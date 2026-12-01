@@ -88,7 +88,8 @@ const ProjectCreateTool = Tool.make("t3_project_create", {
   }),
   success: Schema.Struct({ ...Project.fields, commitError: Schema.optional(Schema.String) }),
   dependencies: [...shared.dependencies, ManagedProjectFolders.ManagedProjectFolders],
-}).annotate(Tool.Destructive, true)
+})
+  .annotate(Tool.Destructive, true)
   // t4 fork (AI-163): projects are added from t4's dashboard, not by agents.
   .annotate(McpSchema.EnabledWhen, hiddenFromAgentThreads);
 const ProjectUpdateTool = Tool.make("t3_project_update", {
@@ -99,7 +100,8 @@ const ProjectUpdateTool = Tool.make("t3_project_update", {
     projectId: ProjectId,
     ...ProjectUpdatePayload.fields,
   }),
-}).annotate(Tool.Destructive, true)
+})
+  .annotate(Tool.Destructive, true)
   // t4 fork (AI-163): projects are added from t4's dashboard, not by agents.
   .annotate(McpSchema.EnabledWhen, hiddenFromAgentThreads);
 const ProjectDeleteTool = Tool.make("t3_project_delete", {
@@ -115,7 +117,8 @@ const ProjectDeleteTool = Tool.make("t3_project_delete", {
     ProjectCloneTracker.ProjectCloneTracker,
     ManagedProjectFolders.ManagedProjectFolders,
   ],
-}).annotate(Tool.Destructive, true)
+})
+  .annotate(Tool.Destructive, true)
   // t4 fork (AI-163): projects are added from t4's dashboard, not by agents.
   .annotate(McpSchema.EnabledWhen, hiddenFromAgentThreads);
 const ProjectCloneTool = Tool.make("t3_project_clone", {
