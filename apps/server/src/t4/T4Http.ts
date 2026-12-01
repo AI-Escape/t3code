@@ -65,7 +65,8 @@ import {
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
 import { questionBrief, type QuestionMessage } from "./questionBrief.ts";
-import { isSettled, shortId } from "./T4Threads.ts";
+import { buildThreadContext, contextItemOf, relatedThreads } from "./T4ThreadContext.ts";
+import { isRetired, isSettled, shortId } from "./T4Threads.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
@@ -746,6 +747,51 @@ export const layer = Layer.mergeAll(
       const threadId = codexTurn ? yield* threadOfCodexTurn(codexTurn) : (params.threadId ?? "");
       const sources = threadId ? yield* wakeSourcesFor(threadId) : null;
       return sources === null ? json({ error: "thread not found" }, 404) : json(sources);
+    }),
+  ),
+
+  // t4 fork (AI-172): what the user typed in a thread, their answers on cards and what is
+  // open, for t4's hooks (after a compaction; before a card is posted). Read on demand.
+  route("GET", "/api/t4/threads/:threadId/context", AuthOrchestrationReadScope, (params) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const threadId = ThreadId.make(params.threadId ?? "");
+      const thread = yield* threads.getThreadShell(threadId);
+      if (thread === null) return json({ error: "thread not found" }, 404);
+      const records = yield* threads.getProjectThreadRecords(
+        { projectId: thread.projectId, threadId },
+        ["turnItems"],
+        { turnItemTypes: ["user_message", "user_input_request"] },
+      );
+      // Open threads outside this one's launch family whose titles look like the same work: the
+      // hook names them before a plan card goes up ("another session is working on same thing").
+      const ledger = yield* T4Ledger.T4Ledger;
+      const store = yield* T4Store.T4Store;
+      const world = yield* ledger.world();
+      const parents = yield* store.spawnParents();
+      const related = relatedThreads({
+        me: thread,
+        threads: world.threads.filter(
+          (candidate) =>
+            candidate.projectId === thread.projectId &&
+            !isRetired(candidate) &&
+            candidate.lineage.relationshipToParent !== "subagent" &&
+            !ledger.isReleaseManager(world, candidate) &&
+            world.standingRoles?.has(candidate.id) !== true,
+        ),
+        parents,
+      }).map((candidate) => ({
+        threadId: candidate.thread.id,
+        shortId: shortId(candidate.thread.id),
+        title: candidate.thread.title,
+        shared: candidate.shared,
+      }));
+      return json({
+        threadId,
+        title: thread.title,
+        ...buildThreadContext(records.turnItems.flatMap((item) => contextItemOf(item) ?? [])),
+        related,
+      });
     }),
   ),
 
