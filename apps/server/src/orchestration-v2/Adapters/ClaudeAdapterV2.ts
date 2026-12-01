@@ -15379,13 +15379,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (yield* Clock.currentTimeMillis) + BACKGROUND_MOVE_TIMEOUT_MS;
             const existing = yield* Ref.get(queryContext);
             const currentTurn = yield* Ref.get(activeTurn);
-            // t4 fork: Claude is not running the turn the steer names - it ended,
-            // or its process is gone - though the record still shows it running
-            // (the record can trail the provider by minutes, AI-165). Declined,
-            // the orchestrator queues the message behind that run; as a protocol
-            // error it was retried five times in two seconds and then dropped,
-            // and usa-rs USA-3606's plan approval never reached the agent
-            // (2026-11-30, a dashboard answer 8 minutes after the turn ended).
+            // t4 fork (AI-173): the record can show a turn running after Claude
+            // ended it. Declined, the message queues behind the run; a protocol
+            // error was retried and dropped.
             if (existing === null || currentTurn?.providerTurnId !== turnInput.providerTurnId) {
               yield* Effect.logInfo("t4: steer declined - Claude is not running that turn", {
                 threadId: turnInput.threadId,
