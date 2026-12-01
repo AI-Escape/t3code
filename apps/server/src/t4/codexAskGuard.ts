@@ -17,7 +17,7 @@ export interface GuardQuestion {
   readonly options?: ReadonlyArray<{ readonly label: string }> | null;
 }
 
-export const codexAskGuardCommand = (env: NodeJS.ProcessEnv = process.env): string | undefined => {
+const codexAskGuardCommand = (env: NodeJS.ProcessEnv = process.env): string | undefined => {
   const command = env.T4_CODEX_ASK_GUARD?.trim();
   return command === undefined || command.length === 0 ? undefined : command;
 };
