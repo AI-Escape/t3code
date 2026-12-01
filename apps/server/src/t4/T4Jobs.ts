@@ -12,8 +12,9 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as FyiDigest from "./fyiDigest.ts";
 import * as T4LegacyImport from "./T4LegacyImport.ts";
 import * as T4AutoArchive from "./T4AutoArchive.ts";
+import * as T4Comms from "./T4Comms.ts";
 import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
-import * as T4Releases from "./T4Releases.ts";
+import * as T4ReleaseWatch from "./T4ReleaseWatch.ts";
 import * as T4Roles from "./T4Roles.ts";
 import * as T4Schedules from "./T4Schedules.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
@@ -50,7 +51,10 @@ export const layer = Layer.effectDiscard(
     yield* scheduler.register("t4-reply-watches", yield* throttled(30_000, replyWatch.sweep));
     yield* scheduler.register("t4-fyi-digests", yield* throttled(60_000, FyiDigest.sweep));
     yield* scheduler.register("t4-release-guard", yield* throttled(120_000, T4ReleaseGuard.sweep));
-    yield* scheduler.register("t4-release-stale", yield* throttled(600_000, T4Releases.sweepStale));
+    // AI-177: owners no longer hear "still queued / still on staging"; the release watch tells
+    // them when their PR is live and tells the release manager about one stuck 24 h after merge.
+    yield* scheduler.register("t4-release-watch", yield* throttled(120_000, T4ReleaseWatch.sweep));
+    yield* scheduler.register("t4-comms-guard", yield* throttled(120_000, T4Comms.sweep));
     yield* scheduler.register("t4-auto-archive", yield* throttled(600_000, T4AutoArchive.sweep));
     yield* scheduler.register("t4-roles", yield* throttled(60_000, T4Roles.sweep));
     yield* scheduler.register(
