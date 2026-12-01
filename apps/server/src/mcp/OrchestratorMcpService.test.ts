@@ -630,6 +630,8 @@ describe("OrchestratorMcpService", () => {
       let finished = false;
       let firstRun = false;
       let pendingRequest: "live" | "message" | null = null;
+      // t4 fork (AI-163): a launched top-level thread, not a delegated task.
+      let topLevel = false;
       const parentProjection = () =>
         ({
           thread: { id: parentThreadId },
@@ -654,14 +656,14 @@ describe("OrchestratorMcpService", () => {
         ordinal: 1,
         status: finished && !firstRun ? ("completed" as const) : ("running" as const),
         // A task's first run is untagged; the child's fork node names the task.
-        ...(firstRun ? {} : { delegatedTaskId: taskId }),
+        ...(firstRun || topLevel ? {} : { delegatedTaskId: taskId }),
       });
       const childProjection = () =>
         ({
           thread: {
             id: childThreadId,
             title: "Child task",
-            forkedFrom: { type: "node", nodeId: taskId },
+            ...(topLevel ? {} : { forkedFrom: { type: "node", nodeId: taskId } }),
           },
           runs: [childRun()],
           contextTransfers: [],
@@ -741,6 +743,13 @@ describe("OrchestratorMcpService", () => {
         const working = yield* service.waitForThread(scope, { threadId: childThreadId });
         assert.equal(working.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
         pendingRequest = null;
+
+        // t4 fork (AI-163): a top-level thread reports back with t3_handoff; end the turn.
+        topLevel = true;
+        const topLevelWait = yield* service.waitForThread(scope, { threadId: childThreadId });
+        assert.isTrue(topLevelWait.timedOut);
+        assert.equal(topLevelWait.next, OrchestratorMcpService.T4_TOP_LEVEL_WAIT_NEXT);
+        topLevel = false;
 
         firstRun = true;
         const first = yield* service.waitForThread(scope, { threadId: childThreadId });

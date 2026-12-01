@@ -149,6 +149,13 @@ import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
 
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
+/**
+ * t4 fork (AI-163): what a wait on a top-level thread says when it runs out. Upstream's tool
+ * description says to call again, and a Codex thread on personal waited on its child in 45 s
+ * calls for minutes (2026-11-29) while a handoff to it sat queued behind its own turn.
+ */
+export const T4_TOP_LEVEL_WAIT_NEXT =
+  "It reports back with t3_handoff, and that wakes you: end your turn now instead of waiting again. While you wait here, messages to you wait too - a handoff that answers you is held until your turn ends.";
 const MAX_WAIT_TIMEOUT_MS = 45_000;
 const TASK_WAKE_EVENTS = [
   { thread: "parent", eventType: "subagent.updated" },
@@ -3984,12 +3991,19 @@ const make = Effect.gen(function* () {
         !childRequests.some(
           (request) => request.status === "pending" && request.responseCapability.type === "live",
         );
+      // t4 fork (AI-163): a top-level thread reports back with t3_handoff, which wakes the caller;
+      // a wait that runs out says to end the turn, not to call again.
+      const handsOff = result.timedOut && !wakesCaller && taskId === undefined;
       return {
         threadId: input.threadId,
         runId: result.run?.id ?? null,
         status,
         timedOut: result.timedOut,
-        ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
+        ...(wakesCaller
+          ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT }
+          : handsOff
+            ? { next: T4_TOP_LEVEL_WAIT_NEXT }
+            : {}),
         ...(result.resultRun === undefined
           ? {}
           : {

@@ -115,6 +115,7 @@ import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolki
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import { T4_ALWAYS_LOAD } from "../t4/alwaysLoad.ts";
 
 const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
   requestUrl(request).pipe(
@@ -1287,37 +1288,7 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, capturingServer));
 });
 
-/**
- * t4 fork: the thread tools every t4 agent uses, loaded into Claude's prompt
- * up front instead of deferred behind tool search - agents fetched them by
- * name 214 times in 57 threads in a day (2026-10-30), each a round trip.
- */
-export const T4_ALWAYS_LOAD = new Set([
-  "t3_handoff",
-  "t3_owed",
-  "t3_decisions",
-  "link_issue",
-  "t3_thread_list",
-  "t3_thread_read",
-  "t3_thread_send",
-  "t3_thread_organize",
-  "t3_thread_update",
-  "schedule_task",
-  "watch_workflow_run",
-  "wait_for_reply",
-  "release_queue",
-  "request_secret",
-  "link_pull_request",
-  "watch_pull_request",
-  "unwatch_pull_request",
-  "list_scheduled_tasks",
-  "delete_scheduled_task",
-  "t3_background_wait",
-  "t3_thread_launch",
-  // Upstream loads this one up front itself (Tool.Meta).
-  "send_to_user",
-]);
-
+export { T4_ALWAYS_LOAD };
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
