@@ -16,7 +16,8 @@ export const T4_PROJECT_ADMIN_REFUSAL =
 /** `McpSchema.EnabledWhen`: offered only to callers that are not an agent thread. */
 export const hiddenFromAgentThreads = (): boolean => {
   const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext);
+  const scope =
+    fiber && Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext);
   return scope === undefined || scope.thread === undefined;
 };
 
@@ -26,7 +27,10 @@ export const refuseAgentThread = McpInvocationContext.McpInvocationContext.pipe(
     scope.thread === undefined
       ? Effect.void
       : Effect.fail(
-          new OrchestratorMcpFailure({ code: "capability_denied", message: T4_PROJECT_ADMIN_REFUSAL }),
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: T4_PROJECT_ADMIN_REFUSAL,
+          }),
         ),
   ),
 );

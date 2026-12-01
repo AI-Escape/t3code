@@ -120,8 +120,7 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
         filters: webhookFilterDrafts(task.schedule.filters),
         savedFilters: webhookFilterDrafts(task.schedule.filters),
       };
-    // t4 fork: one-shot and cron schedules are created by agents, not drafted here.
-    case "once":
+    // t4 fork: cron schedules are created by agents, not drafted here.
     case "cron":
       return DEFAULT_SCHEDULE;
   }

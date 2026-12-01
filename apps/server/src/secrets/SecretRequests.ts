@@ -176,9 +176,8 @@ const make = Effect.gen(function* () {
     if (item.secretStatus !== "pending") {
       return yield* new SecretRequestError({ reason: "already_answered" });
     }
-    // t4 fork: answerable any time while the card is open. The agent asked
-    // without waiting and hears the answer as a message, whether or not its
-    // run is still going.
+    // t4 fork: answerable while the card is open, whether or not its run still goes;
+    // the agent hears the answer as a message.
     // Create before recording so racing answers cannot overwrite values or show saved before storage.
     // Existing values on pending cards finish earlier saves whose recording failed.
     const values =
@@ -223,9 +222,7 @@ const make = Effect.gen(function* () {
     const refs =
       values !== undefined && delivered === undefined
         ? yield* Effect.forEach(fieldNames(item), (field) =>
-            refFor(input.threadId, item.id, field).pipe(
-              Effect.map((ref) => [field, ref] as const),
-            ),
+            refFor(input.threadId, item.id, field).pipe(Effect.map((ref) => [field, ref] as const)),
           )
         : undefined;
     const removeAnswer = Effect.gen(function* () {

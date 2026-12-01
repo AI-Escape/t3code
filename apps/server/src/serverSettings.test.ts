@@ -2610,16 +2610,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       `;
         yield* fileSystem.writeFileString(serverConfig.settingsPath, broken);
 
-      const settings = yield* serverSettings.getSettings;
-      assert.isFalse(settings.projectSettingsFolded);
-      // t4 fork: a readable file without an opt-out still continues threads (continuesAfterServerUpdate).
-      assert.equal(settings.continueThreadsAfterServerUpdate, label !== "malformed JSON");
-      assert.equal(settings.usageHistoryRetentionDays, "unlimited");
-      assert.isTrue(settings.requireConnectDeviceApproval);
-      assert.isFalse(settings.enablePreviewTunnel);
-      assert.isFalse(settings.enableAgentBrowserAccess);
-      assert.equal(settings.defaultRuntimeMode, "approval-required");
-      assert.deepEqual(settings.projectSettingsOverrides, {});
+        const settings = yield* serverSettings.getSettings;
+        assert.isFalse(settings.projectSettingsFolded);
+        // t4 fork: a readable file without an opt-out still continues threads (continuesAfterServerUpdate).
+        assert.equal(settings.continueThreadsAfterServerUpdate, label !== "malformed JSON");
+        assert.equal(settings.usageHistoryRetentionDays, "unlimited");
+        assert.isTrue(settings.requireConnectDeviceApproval);
+        assert.isFalse(settings.enablePreviewTunnel);
+        assert.isFalse(settings.enableAgentBrowserAccess);
+        assert.equal(settings.defaultRuntimeMode, "approval-required");
+        assert.deepEqual(settings.projectSettingsOverrides, {});
 
         assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), broken);
       }).pipe(Effect.provide(layerServerSettings())),

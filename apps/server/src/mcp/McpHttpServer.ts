@@ -1454,7 +1454,10 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
         withToolSpans(
           withT4CallLog(
             withClientInput(
-              withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+              withAdvertisedSchemas(
+                toolkit,
+                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+              ),
             ),
           ),
         ),
