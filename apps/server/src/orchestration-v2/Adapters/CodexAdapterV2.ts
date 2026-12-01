@@ -113,6 +113,7 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import { T4_ALWAYS_LOAD } from "../../t4/alwaysLoad.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -1507,7 +1508,14 @@ const CODEX_T3_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
 // Holds T3 tools Codex must call directly, never from Code Mode. Calls arrive as
 // `t3-code-direct.<tool>`; t3McpToolPresentation.ts must keep resolving that form.
 const CODEX_T3_DIRECT_MCP_SERVER = "t3-code-direct";
-const CODEX_DIRECT_ONLY_T3_TOOLS = ["t3_thread_wait", "delegate_task"];
+const CODEX_DIRECT_ONLY_T3_TOOLS = [
+  "t3_thread_wait",
+  "delegate_task",
+  // t4 fork (AI-163): the thread tools Claude gets up front are Codex's direct tools too.
+  // Codex otherwise reaches them only from its code runner, often after a search, while the
+  // wait above is one of its two direct T3 tools.
+  ...T4_ALWAYS_LOAD,
+];
 
 /** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
 function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {

@@ -618,6 +618,7 @@ describe("OrchestratorMcpService", () => {
       const taskId = NodeId.make("node:mcp-next-task");
       let finished = false;
       let pendingRequest = false;
+      let delegated = true;
       const parentProjection = () =>
         ({
           thread: { id: parentThreadId },
@@ -641,7 +642,7 @@ describe("OrchestratorMcpService", () => {
         id: RunId.make("run:mcp-next-child"),
         ordinal: 1,
         status: finished ? ("completed" as const) : ("running" as const),
-        delegatedTaskId: taskId,
+        ...(delegated ? { delegatedTaskId: taskId } : {}),
       });
       const childProjection = () =>
         ({
@@ -710,6 +711,13 @@ describe("OrchestratorMcpService", () => {
         assert.isTrue(asking.timedOut);
         assert.notProperty(asking, "next");
         pendingRequest = false;
+
+        // t4 fork (AI-163): a top-level thread reports back with t3_handoff; end the turn.
+        delegated = false;
+        const topLevel = yield* service.waitForThread(scope, { threadId: childThreadId });
+        assert.isTrue(topLevel.timedOut);
+        assert.equal(topLevel.next, OrchestratorMcpService.T4_TOP_LEVEL_WAIT_NEXT);
+        delegated = true;
 
         finished = true;
         const completed = yield* service.taskStatus(scope, taskId);

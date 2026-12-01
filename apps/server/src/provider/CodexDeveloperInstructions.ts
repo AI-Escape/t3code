@@ -31,6 +31,21 @@ const toolInstructions = (availability: boolean | T3CodeToolAvailability): strin
     .join("\n\n");
 };
 
+/**
+ * t4 fork (AI-163): Codex's own base prompt says not to end a turn while a next step exists and
+ * to sleep between checks when monitoring - the opposite of how T3 brings a thread back. Claude
+ * Code's prompt has no such rule. A Codex thread on personal polled its child for minutes while
+ * a handoff to it sat queued behind its own turn (2026-11-29).
+ */
+export const T4_CODEX_WAITING_INSTRUCTIONS = `## Waiting in T3
+
+This overrides your base instructions about not ending the turn and sleeping between checks.
+
+- In T3, ending your turn is how you wait. Another thread reports back with \`t3_handoff\`; PR checks (\`watch_pull_request\`), deploys (\`watch_workflow_run\`), people outside T3 (\`wait_for_reply\`), the user's answer to a question and \`schedule_task\` wakes each start a new turn for you. A message sent to you while your turn runs is held until it ends.
+- When the next step is someone else's - another thread, CI, a deploy, a reply, the user - set the watch or wake that brings you back and end your turn. Never sleep and check again, never call \`t3_thread_wait\` again on a top-level thread, and never loop on a log or a process.
+- Ask the user with your question tool (\`request_user_input_async\`): it becomes a card on their dashboard and phone. Then end your turn with everything they decide from as your final message.
+- Your native subagents (\`spawn_agent\`) take slices of this task in this checkout; separate work is a new thread (\`t3_thread_launch\`).`;
+
 export interface CodexRuntimeInfo {
   readonly model: string;
   readonly modelName?: string | undefined;
@@ -51,6 +66,7 @@ export function buildCodexAdditionalContext(
         { kind: "application" as const, value: section },
       ]),
     ),
+    t4_codex_waiting: { kind: "application", value: T4_CODEX_WAITING_INSTRUCTIONS },
     t3_code_runtime: {
       kind: "application",
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
