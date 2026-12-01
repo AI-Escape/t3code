@@ -49,6 +49,7 @@ import * as T4Schedules from "./T4Schedules.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Store from "./T4Store.ts";
+import { threadOfCodexTurn, wakeSourcesFor } from "./T4WakeSources.ts";
 import {
   claimResumeRun,
   nextResumeSlotAt,
@@ -704,6 +705,19 @@ export const layer = Layer.mergeAll(
       const input = yield* body(T4Roles.RunRoleBody);
       const result = yield* T4Roles.runRole(params.id ?? "", input.triggerId);
       return "error" in result ? json(result, 404) : json(result);
+    }),
+  ),
+
+  // t4 fork (AI-168): what will bring a thread back after its turn - for the
+  // turn-end guard hook, which asks at every turn end that says it waits.
+  // A Codex hook names its turn instead (`-` with `?codexTurn=`).
+  route("GET", "/api/t4/threads/:threadId/wake-sources", AuthOrchestrationReadScope, (params) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const codexTurn = new URL(request.url, "http://t4.local").searchParams.get("codexTurn");
+      const threadId = codexTurn ? yield* threadOfCodexTurn(codexTurn) : (params.threadId ?? "");
+      const sources = threadId ? yield* wakeSourcesFor(threadId) : null;
+      return sources === null ? json({ error: "thread not found" }, 404) : json(sources);
     }),
   ),
 
