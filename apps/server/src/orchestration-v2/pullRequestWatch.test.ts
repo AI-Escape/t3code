@@ -1015,8 +1015,14 @@ Review triggered.
         editedAt: "2026-10-02T12:07:00Z",
       };
       const finished = evaluatePullRequestWatch(progress.next, detail(), [outcome]);
-      assert.deepEqual(finished.changes, [{ kind: "remarks", remarks: [outcome] }]);
-      assert.equal(finished.next.wakes, 3);
+      // t4 fork: a bot's conversation comment never wakes (isQuietRemark), so only the outcome
+      // under GraphQL's suffix-less login does.
+      if (login.endsWith("[bot]")) {
+        assert.deepEqual(finished.changes, []);
+      } else {
+        assert.deepEqual(finished.changes, [{ kind: "remarks", remarks: [outcome] }]);
+        assert.equal(finished.next.wakes, 3);
+      }
       assert.deepEqual(evaluatePullRequestWatch(finished.next, detail(), [outcome]).changes, []);
 
       const late = remark("reviewer", queued.createdAt);

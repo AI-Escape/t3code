@@ -1579,10 +1579,10 @@ const exitWhileIdle = (options: {
           "the run must record the awaited task the exited process took with it",
         );
         // Drained effects already dispatched any wake, so a missing one fails here instead of hanging.
-        assert.equal(
+        // t4 fork: unawaited work wakes the agent too (RestartBackgroundNote.isAwaitedWork).
+        assert.isTrue(
           afterExit.runs.some((run) => run.id !== firstRun.id),
-          awaited,
-          "only awaited work wakes the agent without a user message",
+          "lost background work wakes the agent without a user message",
         );
         if (!awaited) return;
         yield* Fiber.join(woken);
@@ -1636,6 +1636,6 @@ it.effect("wakes the agent when Claude empties its roster before stopping awaite
   exitWhileIdle({ awaited: true, signal: "SIGTERM-roster-first" }),
 );
 
-it.effect("records but does not wake for an unawaited shell lost when Claude's process exits", () =>
+it.effect("t4 fork: wakes the agent for an unawaited shell lost when Claude's process exits", () =>
   exitWhileIdle({ awaited: false, signal: "SIGKILL" }),
 );
