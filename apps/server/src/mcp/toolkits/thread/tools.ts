@@ -32,7 +32,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settle your own thread as the last act of finished work: refused for a release manager and while you owe a handoff an answer (`t3_owed`); it retires your worktree's dev environment and applies at turn end. A failed turn or a message that reaches you after it (other than a handoff that asks nothing) leaves it active, and you are told.",
+    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settle your own thread as the last act of finished work: refused for a release manager and while you owe a handoff an answer (`t3_owed`); it retires your worktree's dev environment and applies at turn end. A failed turn or a message that reaches you after it (other than a handoff that asks nothing) leaves it active, and you are told. When the user tells you to keep a thread open or stop settling it, call `keep_open`: settle and archive are then refused for every agent until the user lifts it; `allow_settle` only on their word.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -46,11 +46,15 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
       "archive",
       "unarchive",
       "mark_unread",
+      // t4 fork (AI-167).
+      "keep_open",
+      "allow_settle",
     ]),
     snoozedUntil: Schema.optional(IsoDateTime),
   }),
   success: Schema.Union([
     OrchestrationV2DispatchCommandResult,
+    Schema.Struct({ keepOpen: Schema.Boolean }),
     Schema.Struct({
       settlesWhenTurnEnds: Schema.Literal(true),
       // t4 fork: what settling did (dev footprint retired, pending wakes).

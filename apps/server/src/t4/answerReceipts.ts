@@ -23,7 +23,6 @@ export const dashboardAnswerCommandId = (
       : `t4:dashboard-answer:${random}`,
   );
 
-
 /** The message a message-mode card's answer is sent as (`async-answer:<requestId>`). */
 export const isCardAnswerMessage = (command: {
   readonly createdBy: string;

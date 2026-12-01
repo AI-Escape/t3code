@@ -144,6 +144,7 @@ const MessageBody = Schema.Struct({
   interrupt: Schema.optional(Schema.Boolean),
 });
 const RoleBody = Schema.Struct({ role: Schema.Literals(["owner", "pm"]) });
+const KeepOpenBody = Schema.Struct({ keepOpen: Schema.Boolean });
 const ResumeBody = Schema.Struct({
   dryRun: Schema.optional(Schema.Boolean),
 });
@@ -241,6 +242,8 @@ export const layer = Layer.mergeAll(
         standingRoles: yield* T4Roles.standingRolesForState,
         issueLinks: yield* store.issueLinks(),
         settleRequests: Object.fromEntries(yield* store.settleRequests()),
+        // Threads the user kept open (AI-167): no agent settles or archives them.
+        keepOpen: Object.fromEntries(yield* store.keepOpen()),
         // Release managers' queues (AI-71): the dashboard's "on staging" list,
         // with what shipped in the last three days.
         releaseQueue: yield* store.releaseQueue({
@@ -600,6 +603,22 @@ export const layer = Layer.mergeAll(
   ),
 
   // `t4 run`'s throwaway threads.
+  // AI-167: the dashboard row menu's Keep open / Allow settling.
+  route("POST", "/api/t4/threads/:threadId/keep-open", AuthOrchestrationOperateScope, (params) =>
+    Effect.gen(function* () {
+      const input = yield* body(KeepOpenBody);
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const store = yield* T4Store.T4Store;
+      const threadId = ThreadId.make(params.threadId ?? "");
+      const thread = yield* threads.getThreadShell(threadId);
+      if (thread === null) return json({ error: "thread not found" }, 404);
+      const at = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+      yield* store.setKeepOpen(threadId, input.keepOpen ? { at, by: "user" } : null);
+      if (input.keepOpen) yield* store.clearSettleRequest(threadId);
+      return json({ threadId, keepOpen: input.keepOpen });
+    }),
+  ),
+
   route("POST", "/api/t4/threads/:threadId/delete", AuthOrchestrationOperateScope, (params) =>
     Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;

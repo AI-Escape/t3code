@@ -888,7 +888,12 @@ const layerBase: Layer.Layer<
                 error: stale,
               };
               yield* commandReceipts.upsert(receipt);
-              return { receipt, storedEvents: [], committed: false as const, cancelledEffectIds: [] };
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+              };
             }
           }
 

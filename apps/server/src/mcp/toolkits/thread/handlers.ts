@@ -7,6 +7,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -28,6 +29,7 @@ import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
 import * as T4Settle from "../../../t4/T4Settle.ts";
+import * as T4Store from "../../../t4/T4Store.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function queueEntry(
@@ -381,6 +383,39 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     Effect.gen(function* () {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
+      // t4 fork (AI-167): the user's "keep this open" holds for every agent;
+      // only the user lifts it (dashboard row menu, or allow_settle on their word).
+      const t4Store = yield* Effect.serviceOption(T4Store.T4Store);
+      if (Option.isSome(t4Store)) {
+        const store = t4Store.value;
+        if (input.action === "keep_open" || input.action === "allow_settle") {
+          const keep = input.action === "keep_open";
+          yield* store
+            .setKeepOpen(
+              projection.thread.id,
+              keep ? { at: DateTime.formatIso(yield* DateTime.now), by: "agent" } : null,
+            )
+            .pipe(Effect.mapError(unavailable));
+          if (keep) yield* store.clearSettleRequest(projection.thread.id).pipe(Effect.ignore);
+          return { keepOpen: keep };
+        }
+        if (input.action === "settle" || input.action === "archive") {
+          const kept = (yield* store.keepOpen().pipe(Effect.mapError(unavailable))).get(
+            projection.thread.id,
+          );
+          if (kept !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: T4Settle.keepOpenRefusal(kept),
+            });
+          }
+        }
+      } else if (input.action === "keep_open" || input.action === "allow_settle") {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "keep_open needs t4's session tooling, which this server does not run.",
+        });
+      }
       if (input.action === "settle") {
         // t4 fork: an agent settling its own thread - refused for release
         // managers and while it owes a handoff; carried out by the t4 sweep

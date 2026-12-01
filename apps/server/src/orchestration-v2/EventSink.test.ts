@@ -178,7 +178,9 @@ it.effect("rejects an answer to a question the provider replaced while it was pl
       effects: [],
       events: [requestEvent(id, "resolved")],
     });
-    yield* sink.write({ events: [requestEvent("old", "pending"), requestEvent("open", "pending")] });
+    yield* sink.write({
+      events: [requestEvent("old", "pending"), requestEvent("open", "pending")],
+    });
     // The new card's write cancels the old one after the answer read it as pending.
     yield* sink.write({ events: [requestEvent("old", "cancelled")] });
 

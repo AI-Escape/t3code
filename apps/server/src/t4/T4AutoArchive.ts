@@ -1,8 +1,7 @@
 /**
- * t4 fork: T3's thread list carries every unarchived thread, so settled threads are archived
- * `T4_ARCHIVE_SETTLED_HOURS` (default 48; 0 turns it off) after settling, with subagent threads
- * whose parent is archived or gone. Never archived: release managers, or a thread that is running,
- * waiting on a request or has background work. At most `PER_PASS` a pass.
+ * t4 fork: settled threads are archived `T4_ARCHIVE_SETTLED_HOURS` (default 48; 0 is off) after
+ * settling, with subagents of archived parents. Never: release managers, standing roles, a thread
+ * kept open or with a wake due (AI-167), or one running, asking, or with background work.
  */
 import { CommandId, type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -11,7 +10,9 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Ledger from "./T4Ledger.ts";
+import * as T4Store from "./T4Store.ts";
 import { isRunning, isSettled, shortId } from "./T4Threads.ts";
 
 type Shell = OrchestrationV2ThreadShell;
@@ -29,7 +30,7 @@ const busy = (thread: Shell) =>
 /** The threads to archive now, given the active (non-archived) threads. */
 export const toArchive = (
   threads: ReadonlyArray<Shell>,
-  isReleaseManager: (thread: Shell) => boolean,
+  stays: (thread: Shell) => boolean,
   nowMs: number,
   afterMs: number,
 ): ReadonlyArray<Shell> => {
@@ -44,7 +45,7 @@ export const toArchive = (
     // also unsettles it.
     nowMs - DateTime.toEpochMillis(thread.updatedAt) >= afterMs &&
     !busy(thread) &&
-    !isReleaseManager(thread);
+    !stays(thread);
   const settled = threads.filter(
     (thread) => thread.lineage.relationshipToParent !== "subagent" && longSettled(thread),
   );
@@ -63,13 +64,25 @@ export const toArchive = (
 export const sweep = Effect.gen(function* () {
   if (ARCHIVE_SETTLED_MS === null) return;
   const ledger = yield* T4Ledger.T4Ledger;
+  const store = yield* T4Store.T4Store;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const crypto = yield* SecureRandom.SecureRandom;
   const world = yield* ledger.world();
   const now = yield* Clock.currentTimeMillis;
+  const kept = yield* store.keepOpen();
+  const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
+  const waking = new Set(
+    scheduledTasks._tag === "Some"
+      ? (yield* scheduledTasks.value.list()).tasks.flatMap((task) =>
+          task.threadId !== null && task.enabled && task.nextRunAt !== null ? [task.threadId] : [],
+        )
+      : [],
+  );
   const targets = toArchive(
     world.threads,
     (thread) =>
+      kept.has(thread.id) ||
+      waking.has(thread.id) ||
       ledger.isReleaseManager(world, thread) ||
       T4Ledger.standingRoleOf(world, thread.id) !== undefined,
     now,

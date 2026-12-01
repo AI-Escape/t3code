@@ -33,6 +33,10 @@ const SETTLE_CANCELLED_NOTE =
 
 export type T4SettleRefusal = { readonly refused: string };
 
+/** AI-167: the user said to keep this thread open; only they close it. */
+export const keepOpenRefusal = (kept: T4Store.T4KeepOpen) =>
+  `the user asked to keep this thread open (${kept.by === "user" ? "from the dashboard" : "in chat"}, ${kept.at}) - don't settle or archive it; end your turn in one line. Only the user lifts it: the dashboard row menu, or \`t3_thread_organize\` \`allow_settle\` when they say so`;
+
 export interface T4SettleShape {
   /** Why this thread may not settle, or undefined. */
   readonly refusal: (thread: Shell) => Effect.Effect<string | undefined>;
@@ -60,6 +64,10 @@ const make = Effect.gen(function* () {
       const world = yield* ledger.world();
       if (ledger.isReleaseManager(world, thread)) {
         return "release managers never settle - say 'nothing queued, nothing in flight' in one line and stop";
+      }
+      const kept = (yield* store.keepOpen()).get(thread.id);
+      if (kept !== undefined) {
+        return keepOpenRefusal(kept);
       }
       const role = T4Ledger.standingRoleOf(world, thread.id);
       if (role !== undefined) {
@@ -179,7 +187,12 @@ const make = Effect.gen(function* () {
   const sweep: T4SettleShape["sweep"] = Effect.gen(function* () {
     const requests = yield* store.settleRequests();
     if (requests.size === 0) return;
+    const kept = yield* store.keepOpen();
     for (const [threadId, requestedAt] of requests) {
+      if (kept.has(threadId)) {
+        yield* store.clearSettleRequest(threadId);
+        continue;
+      }
       const thread = yield* threads
         .getThreadShell(threadId as Shell["id"])
         .pipe(Effect.orElseSucceed(() => null));
