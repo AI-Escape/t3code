@@ -1,8 +1,7 @@
 /**
- * t4 fork (AI-143): run a thread's check on an interval and post one message on the reply, at the
- * deadline, or when it keeps failing. AI-166: a `follow` watch posts every new find until its
- * deadline; the check reads `T4_WATCH_SINCE`, moved to the start of each check that found
- * something, so nothing is posted twice. Watches live in t4_meta.
+ * t4 fork (AI-143, AI-166, AI-177): run a thread's check on an interval and post the reply; a
+ * `follow` watch posts every new find until its deadline. A wait never ends by itself: past its
+ * deadline it is overdue on the comms role's daily card and wakes no one. Watches live in t4_meta.
  */
 import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -10,6 +9,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -26,6 +26,31 @@ const OUTPUT_CAP = 8_000;
 export const MIN_EVERY_MS = 60_000;
 export const MAX_EVERY_MS = 60 * 60_000;
 export const MAX_DEADLINE_MS = 14 * 86_400_000;
+/** Past its deadline (or failing), a wait is checked this often - it stays open until answered. */
+const OVERDUE_EVERY_MS = 5 * 60_000;
+const FAILING_EVERY_MS = 30 * 60_000;
+/** A bump makes the wait due again a day later. */
+const BUMP_DUE_MS = 86_400_000;
+
+/** A short id from what identifies a watch (thread, who, start); stable across restarts. */
+const watchId = (w: Pick<Watch, "threadId" | "who" | "since">) => {
+  let h = 5381;
+  for (const ch of `${w.threadId}\u0000${w.who.trim().toLowerCase()}\u0000${w.since}`)
+    h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
+  return `w${h.toString(36)}`;
+};
+
+export const isOverdue = (w: Watch, nowMs: number) => w.follow !== true && nowMs >= w.deadline;
+
+/** How long after its last check a watch is due again. */
+const checkEvery = (w: Watch, nowMs: number) =>
+  w.failures >= MAX_FAILURES
+    ? Math.max(w.everyMs, FAILING_EVERY_MS)
+    : isOverdue(w, nowMs)
+      ? Math.max(w.everyMs, OVERDUE_EVERY_MS)
+      : w.everyMs;
+
+export type WaitAction = "bump" | "go_ahead" | "info" | "drop";
 
 const Watch = Schema.Struct({
   threadId: Schema.String,
@@ -47,6 +72,13 @@ const Watch = Schema.Struct({
   cursor: Schema.optional(Schema.Number),
   /** Messages a follow watch has posted. */
   posted: Schema.optional(Schema.Number),
+  /** AI-177: a stable id for the daily card and `resolve`; filled in on load for older watches. */
+  id: Schema.optional(Schema.String),
+  /** How many times the user had them asked again, and when last. */
+  bumps: Schema.optional(Schema.Number),
+  lastBumpAt: Schema.optional(Schema.Number),
+  /** The thread has been told its check keeps failing (once per failing streak). */
+  failNotified: Schema.optional(Schema.Boolean),
 });
 export type Watch = typeof Watch.Type;
 const Watches = Schema.fromJsonString(Schema.Array(Watch));
@@ -104,12 +136,21 @@ const replyMessage = (w: Watch, output: string) =>
     "The watch has ended. Act on the reply now; to wait for another answer, call wait_for_reply again.",
   ].join("\n");
 
-const deadlineMessage = (w: Watch) =>
-  [
-    `NO REPLY from ${label(w)} by ${pacific(w.deadline)} (asked ${pacific(w.since)}); the watch has ended.`,
-    `Check: \`${w.check}\``,
-    "Decide what's next: follow up with them and wait again, or bring it to the user as a card (wait longer, or go ahead without the answer).",
-  ].join("\n");
+/** What the thread hears when the user decides on its wait (AI-177). */
+const resolveMessage = (w: Watch, action: WaitAction, note: string | null) => {
+  const what = label(w);
+  const said = note ? ` The user's words: ${note}` : "";
+  switch (action) {
+    case "bump":
+      return `The user wants ${what} asked again.${said} Send them one short follow-up where you asked before (an email goes as a draft the user sends), then end your turn in one line. Your wait stays open: t4 still wakes you when they reply.`;
+    case "go_ahead":
+      return `The user says go ahead without ${what}'s answer.${said} Your wait on them has ended. Carry on with your best judgement; a plan card only if the plan itself changes.`;
+    case "info":
+      return `New information on your wait on ${what}, from the user:${said || " (no details given)"} Your wait has ended - act on it. If you still need their answer, call wait_for_reply again.`;
+    case "drop":
+      return `The user dropped your wait on ${what}.${said} Stop waiting on them; if the work can't go on without it, say so in your reply and settle or hand back as your work allows.`;
+  }
+};
 
 const followMessage = (w: Watch, output: string) =>
   [
@@ -129,10 +170,10 @@ const followEndMessage = (w: Watch) =>
 
 const failingMessage = (w: Watch) =>
   [
-    `The wait_for_reply check for ${label(w)} failed ${MAX_FAILURES} times in a row, so the watch has ended.`,
+    `The wait_for_reply check for ${label(w)} failed ${MAX_FAILURES} times in a row. t4 keeps the wait open and retries every 30 minutes, but a broken check never sees their reply.`,
     `Check: \`${w.check}\``,
     `Last error: ${clip(w.lastError ?? "(no output)", 600)}`,
-    "Fix the command (run it yourself first) and call wait_for_reply again.",
+    "Fix the command (run it yourself first) and call wait_for_reply again with the same `who` - that replaces this watch.",
   ].join("\n");
 
 export interface T4ReplyWatchShape {
@@ -151,7 +192,19 @@ export interface T4ReplyWatchShape {
   /** Ends a thread's watches - one by `who`, or all of them. */
   readonly cancel: (threadId: string, who: string | null) => Effect.Effect<ReadonlyArray<Watch>>;
   readonly sweep: Effect.Effect<void>;
-  readonly watches: Effect.Effect<ReadonlyArray<Watch>>;
+  readonly watches: Effect.Effect<ReadonlyArray<Watch & { readonly id: string }>>;
+  /**
+   * AI-177: the user's decision on a wait, delivered to its thread before the wait changes - a
+   * failed delivery leaves the wait as it was, so the decision is never lost.
+   */
+  readonly resolve: (input: {
+    readonly id: string;
+    readonly action: WaitAction;
+    readonly note: string | null;
+  }) => Effect.Effect<
+    { readonly watch: Watch & { readonly id: string }; readonly delivered: boolean },
+    T4ReplyWatchError
+  >;
 }
 
 export class T4ReplyWatch extends Context.Service<T4ReplyWatch, T4ReplyWatchShape>()(
@@ -169,8 +222,10 @@ const make = Effect.gen(function* () {
 
   const load = store.meta(META_KEY).pipe(
     Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeWatches(text))),
+    Effect.map((list) => list.map((w) => (w.id === undefined ? { ...w, id: watchId(w) } : w))),
     Effect.orElseSucceed((): ReadonlyArray<Watch> => []),
   );
+  const withIds = load as Effect.Effect<ReadonlyArray<Watch & { readonly id: string }>>;
   const save = (list: ReadonlyArray<Watch>) =>
     encodeWatches(list).pipe(
       Effect.flatMap((text) => store.setMeta(META_KEY, text)),
@@ -189,7 +244,7 @@ const make = Effect.gen(function* () {
             message: `this thread already waits on ${MAX_PER_THREAD} people (${mine.map((w) => w.who).join(", ")}); cancel one first`,
           });
         }
-        const next: Watch = {
+        let next: Watch = {
           threadId: input.threadId,
           who: input.who,
           about: input.about,
@@ -205,6 +260,7 @@ const make = Effect.gen(function* () {
           lastError: null,
           ...(input.follow === true ? { follow: true, posted: 0 } : {}),
         };
+        next = { ...next, id: watchId(next) };
         yield* save([
           ...all.filter((w) => !(w.threadId === input.threadId && sameWho(w.who, input.who))),
           next,
@@ -303,7 +359,9 @@ const make = Effect.gen(function* () {
         ended.add(w);
         continue;
       }
-      if (now - w.lastCheck < w.everyMs && now < w.deadline) continue;
+      // A follow watch ends at its deadline; a wait only gets checked less often past it.
+      if (now - w.lastCheck < checkEvery(w, now) && !(w.follow === true && now >= w.deadline))
+        continue;
       // The next check looks from here: what this one finds is posted now.
       const startedAt = yield* Clock.currentTimeMillis;
       const result = yield* runCheck(w);
@@ -338,27 +396,29 @@ const make = Effect.gen(function* () {
         });
         continue;
       }
-      if (result.kind === "failed" && w.failures + 1 >= MAX_FAILURES) {
+      if (w.follow === true && now >= w.deadline) {
         ended.add(w);
+        yield* post(w.threadId, followEndMessage(w));
+        yield* Effect.logInfo("t4.reply-watch-follow-ended", { threadId: w.threadId, who: w.who });
+        continue;
+      }
+      const failures = result.kind === "failed" ? w.failures + 1 : 0;
+      let failNotified = failures === 0 ? false : (w.failNotified ?? false);
+      if (result.kind === "failed" && failures >= MAX_FAILURES && !failNotified) {
+        failNotified = true;
         yield* post(w.threadId, failingMessage({ ...w, lastError: result.error }));
         yield* Effect.logWarning("t4.reply-watch-failing", {
           threadId: w.threadId,
           who: w.who,
           error: result.error,
         });
-        continue;
-      }
-      if (now >= w.deadline) {
-        ended.add(w);
-        yield* post(w.threadId, w.follow === true ? followEndMessage(w) : deadlineMessage(w));
-        yield* Effect.logInfo("t4.reply-watch-deadline", { threadId: w.threadId, who: w.who });
-        continue;
       }
       updated.set(w, {
         ...w,
         lastCheck: now,
-        failures: result.kind === "failed" ? w.failures + 1 : 0,
+        failures,
         lastError: result.kind === "failed" ? result.error : null,
+        failNotified,
       });
     }
     if (ended.size === 0 && updated.size === 0) return;
@@ -376,7 +436,59 @@ const make = Effect.gen(function* () {
     );
   }).pipe(Effect.ignoreCause({ log: true }));
 
-  return T4ReplyWatch.of({ watch, cancel, sweep, watches: load });
+  const resolve: T4ReplyWatchShape["resolve"] = Effect.fn("t4.T4ReplyWatch.resolve")(
+    function* (input) {
+      return yield* lock.withPermits(1)(
+        Effect.gen(function* () {
+          const all = (yield* withIds) as ReadonlyArray<Watch & { readonly id: string }>;
+          const w = all.find((candidate) => candidate.id === input.id);
+          if (w === undefined)
+            return yield* new T4ReplyWatchError({
+              message: `no open wait ${input.id} (it was answered, cancelled or its thread closed)`,
+            });
+          const target = yield* liveTarget(w.threadId);
+          let delivered = false;
+          if (target !== null) {
+            const sent = yield* delivery
+              .deliver({
+                target,
+                text: resolveMessage(w, input.action, input.note),
+                force: true,
+                patient: true,
+                createdBy: "system",
+                creationSource: "server",
+              })
+              .pipe(Effect.result);
+            if (Result.isFailure(sent))
+              return yield* new T4ReplyWatchError({
+                message: `couldn't reach the thread waiting on ${w.who}; the wait is unchanged - try again`,
+              });
+            delivered = true;
+          }
+          const now = yield* Clock.currentTimeMillis;
+          const keep = input.action === "bump" && target !== null;
+          const next = {
+            ...w,
+            bumps: (w.bumps ?? 0) + (input.action === "bump" ? 1 : 0),
+            lastBumpAt: input.action === "bump" ? now : w.lastBumpAt,
+            deadline: input.action === "bump" ? now + BUMP_DUE_MS : w.deadline,
+          };
+          yield* save(
+            keep ? all.map((c) => (c.id === w.id ? next : c)) : all.filter((c) => c.id !== w.id),
+          );
+          yield* Effect.logInfo("t4.reply-watch-resolved", {
+            threadId: w.threadId,
+            who: w.who,
+            action: input.action,
+            delivered,
+          });
+          return { watch: next, delivered };
+        }),
+      );
+    },
+  );
+
+  return T4ReplyWatch.of({ watch, cancel, sweep, watches: withIds, resolve });
 });
 
 export const layer = Layer.effect(T4ReplyWatch, make);

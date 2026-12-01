@@ -23,6 +23,7 @@ import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts"
 import * as Project from "../../../project/ProjectService.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { threadPullRequestsOf } from "../../../sourceControl/threadPullRequests.ts";
+import * as T4Comms from "../../../t4/T4Comms.ts";
 import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4Decisions from "../../../t4/T4Decisions.ts";
 import * as T4Delivery from "../../../t4/T4Delivery.ts";
@@ -210,9 +211,15 @@ export const prOfHandoff = (body: string): number | undefined => {
 
 export const releaseNotice = T4Releases.releaseNotice;
 
-type NoticeState = "staging" | "shipped" | "failed" | "dropped";
+type NoticeState = "shipped" | "dropped";
+/**
+ * AI-177: an owner and its waiters hear only that their PR is live (or will never ship from
+ * here). Staging and a failed train reach no one: the release manager routes a failure to the
+ * owner with `t3_handoff` when the owner must fix it, and the next deploy that contains the PR
+ * sends `shipped:` (t4/T4ReleaseWatch.ts sees it even if the release manager doesn't say).
+ */
 const isNoticeState = (state: T4Store.T4ReleaseState): state is NoticeState =>
-  state === "staging" || state === "shipped" || state === "failed" || state === "dropped";
+  state === "shipped" || state === "dropped";
 
 /** When each thread last read release_queue, for its rows' `changed` flag. */
 const lastReads = new Map<string, string>();
@@ -1038,7 +1045,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           '`follow` needs a `check` that reads `$T4_WATCH_SINCE` (e.g. `--since "$T4_WATCH_SINCE"`): it moves past each message t4 posts, so none is posted twice',
         );
       const deadlineMs = T4ReplyWatch.parseDuration(
-        input.deadline ?? (follow ? "7d" : via === "email" ? "2d" : "1h"),
+        input.deadline ?? (follow ? "7d" : via === "email" ? "2d" : "1d"),
       );
       if (deadlineMs === null || deadlineMs < 60_000 || deadlineMs > T4ReplyWatch.MAX_DEADLINE_MS)
         return yield* invalid("`deadline` is a time from 1m to 14d, like 30m, 2h or 3d");
@@ -1086,8 +1093,107 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         who,
         check,
         deadline: T4ReplyWatch.pacific(watch.deadline),
-        next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. You get one message when ${who} replies (checked every ${Math.round(everyMs / 60_000)} min) or at ${T4ReplyWatch.pacific(watch.deadline)} if nobody has; the dashboard shows you as waiting on ${who}. Don't post the user a card while you wait.`,
+        next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. You get one message when ${who} replies (checked every ${Math.round(everyMs / 60_000)} min). If nobody has by ${T4ReplyWatch.pacific(watch.deadline)}, the wait goes on the user's daily waiting-on-people card - you are not woken, and you never card the user about it; their decision (ask again, go ahead, new information) reaches you as a message. Carry on with other work meanwhile if there is any.`,
       };
+    }),
+  ),
+
+  waits: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const me = yield* callerThread;
+      const ledger = yield* T4Ledger.T4Ledger;
+      const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
+      const now = yield* nowMs;
+      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+      if (input.digest === true && !T4Comms.isComms(world, me.id))
+        return yield* invalid("only the comms role posts the daily waiting-on-people card");
+      const open = (yield* replyWatch.watches)
+        .filter((w) => input.all === true || w.follow !== true)
+        .flatMap((w) => {
+          const thread = world.byId.get(w.threadId);
+          return thread === undefined || isRetired(thread) ? [] : [{ w, thread }];
+        })
+        .toSorted(
+          (a, b) =>
+            Number(T4ReplyWatch.isOverdue(b.w, now)) - Number(T4ReplyWatch.isOverdue(a.w, now)) ||
+            a.w.since - b.w.since,
+        );
+      const rows = open.map(({ w, thread }, index) => ({
+        n: index + 1,
+        id: w.id,
+        who: w.who,
+        about: w.about,
+        via: w.via,
+        thread: summaryOf(thread, now),
+        asked: `${T4ReplyWatch.pacific(w.since)} (${ago(w.since, now)} ago)`,
+        due: T4ReplyWatch.pacific(w.deadline),
+        overdue: T4ReplyWatch.isOverdue(w, now),
+        bumps: w.bumps ?? 0,
+        lastBump: w.lastBumpAt === undefined ? null : T4ReplyWatch.pacific(w.lastBumpAt),
+        failing: w.failures > 0 ? w.lastError : null,
+      }));
+      if (input.digest !== true) return { waits: rows, digest: null, next: "" };
+      const overdue = rows.filter((row) => row.overdue).length;
+      if (overdue === 0) {
+        return {
+          waits: rows,
+          digest: null,
+          next: "Nothing is overdue: post no card today. End your turn in one line.",
+        };
+      }
+      const digest = yield* T4Comms.openDigest(
+        me.id,
+        rows.map((row) => row.id),
+      );
+      return {
+        waits: rows,
+        digest: digest.id,
+        next: `Post one \`Update\` card now listing these by number (overdue first), then end your turn. When the user answers, call \`resolve_wait\` once with a decision for every wait their answer names and \`done: true\`. Until then you owe it.`,
+      };
+    }),
+  ),
+
+  resolve_wait: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const me = yield* callerThread;
+      const ledger = yield* T4Ledger.T4Ledger;
+      const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
+      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+      if (!T4Comms.isComms(world, me.id))
+        return yield* invalid(
+          "only the comms role resolves waits - tell it what the user decided, or act on your own wait",
+        );
+      const digest = yield* T4Comms.digestOf(me.id);
+      const results: Array<string> = [];
+      let failed = false;
+      for (const decision of input.decisions ?? []) {
+        const ref = decision.wait.trim();
+        const byNumber = /^#?\d+$/.test(ref)
+          ? digest?.waitIds[Number(ref.replace("#", "")) - 1]
+          : undefined;
+        const id = byNumber ?? ref;
+        const outcome = yield* replyWatch
+          .resolve({ id, action: decision.action, note: decision.note?.trim() || null })
+          .pipe(Effect.result);
+        if (Result.isFailure(outcome)) {
+          failed = true;
+          results.push(`${ref}: NOT SENT - ${outcome.failure.message}`);
+          continue;
+        }
+        const w = outcome.success.watch;
+        results.push(
+          `${ref} (${w.who}${w.about ? `, ${w.about}` : ""}): ${decision.action}${outcome.success.delivered ? " - told its thread" : " - its thread is closed; wait removed"}`,
+        );
+      }
+      let closed = false;
+      if (input.done === true) {
+        if (failed) {
+          results.push("digest left open: a decision above was not sent - fix it and call again");
+        } else {
+          closed = (yield* T4Comms.closeDigest(me.id)) !== undefined;
+        }
+      }
+      return { results, digestClosed: closed };
     }),
   ),
 
@@ -1103,7 +1209,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const notes: Array<string> = [];
       const notified: Array<string> = [];
 
-      // Waiting on a PR this thread doesn't own (AI-93): it hears staging and shipped too.
+      // Waiting on a PR this thread doesn't own (AI-93): it hears when it is live (AI-177).
       for (const [ref, stop] of [
         [input.waitFor, false],
         [input.stopWaiting, true],
@@ -1122,7 +1228,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             ? changed
               ? `no longer waiting on PR #${ref.pr} in ${project.title}`
               : `you weren't waiting on PR #${ref.pr} in ${project.title}`
-            : `waiting on PR #${ref.pr} in ${project.title}: you get its staging and shipped notices as they happen - end your turn, no wake needed`,
+            : `waiting on PR #${ref.pr} in ${project.title}: you hear once, when it is live in production (t4 watches the deploys) - end your turn, no wake needed`,
         );
       }
 
@@ -1213,16 +1319,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               );
               continue;
             }
-            const done = state !== "staging";
-            const ask = state === "failed";
-            const labels = [
-              ...(done ? ["answers your handoff"] : []),
-              ask ? "reply expected" : "no reply needed",
-            ];
-            const header = handoffHeader(me, labels);
-            const footer = ask
-              ? `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true) once it is fixed. \`t3_owed\` lists what you still owe.`
-              : "";
+            const header = handoffHeader(me, ["answers your handoff", "no reply needed"]);
             const body = releaseNotice(
               state,
               prs,
@@ -1231,39 +1328,22 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 .filter((note): note is string => note !== null)
                 .join(" ") || null,
             );
-            if (done) {
-              yield* store
-                .settleHandoffs({ fromThreadId: target.id, toThreadId: me.id })
-                .pipe(Effect.mapError(ledgerUnavailable));
-            }
-            const wakesNote =
-              state === "shipped" || state === "dropped"
-                ? yield* pendingWakesNote(target.id, now)
-                : "";
+            yield* store
+              .settleHandoffs({ fromThreadId: target.id, toThreadId: me.id })
+              .pipe(Effect.mapError(ledgerUnavailable));
+            const wakesNote = yield* pendingWakesNote(target.id, now);
             const delivered = yield* delivery
               .deliver({
                 target,
-                text: header + body + footer + wakesNote,
+                text: header + body + wakesNote,
                 senderThreadId: me.id,
-                patient: !ask,
-                notice: !ask,
+                patient: true,
+                notice: true,
               })
               .pipe(Effect.result);
             if (Result.isFailure(delivered)) {
               notes.push(`couldn't reach "${target.title}": ${delivered.failure.message}`);
               continue;
-            }
-            if (ask) {
-              yield* store
-                .recordHandoff({
-                  kind: "handoff",
-                  fromThreadId: me.id,
-                  fromTitle: me.title,
-                  toThreadId: target.id,
-                  projectId: target.projectId,
-                  summary: body.slice(0, 160),
-                })
-                .pipe(Effect.mapError(ledgerUnavailable));
             }
             notified.push(`${state}: "${target.title}" (${prs.map((pr) => `#${pr}`).join(", ")})`);
           }

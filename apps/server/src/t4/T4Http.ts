@@ -267,8 +267,15 @@ export const layer = Layer.mergeAll(
           Effect.flatMap((service) =>
             service._tag === "Some" ? service.value.watches : Effect.succeed([]),
           ),
-          Effect.map((list) =>
+          Effect.flatMap((list) =>
+            Clock.currentTimeMillis.pipe(Effect.map((nowMs) => ({ list, nowMs }))),
+          ),
+          Effect.map(({ list, nowMs }) =>
             list.map((w) => ({
+              // AI-177: the daily card's id, and whether it is past due there.
+              id: w.id,
+              overdue: T4ReplyWatch.isOverdue(w, nowMs),
+              bumps: w.bumps ?? 0,
               threadId: w.threadId,
               who: w.who,
               about: w.about,

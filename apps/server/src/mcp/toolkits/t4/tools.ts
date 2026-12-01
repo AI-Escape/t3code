@@ -275,7 +275,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
   ...common,
   dependencies: [...common.dependencies, T4ReplyWatch.T4ReplyWatch],
   description:
-    "After you ask a customer, supplier or staff member something (where each answers: the client's AGENTS.md), be woken when they reply, then END YOUR TURN. t4 runs `check` in your checkout every minute or so at no AI cost; its first output reaches you as one message, or a note at `deadline`. `follow: true`: every new message in the conversation (an email thread, an issue chat) wakes you until `deadline` or `cancel`. `email` builds the check from the user's mailbox. Same `who` replaces that watch; `cancel: true` ends it.",
+    "After you ask a customer, supplier or staff member something (where each answers: the client's AGENTS.md), be woken when they reply, then END YOUR TURN. t4 runs `check` in your checkout every minute or so at no AI cost; its first output reaches you as one message. The wait stays open until they reply: past `deadline` it goes on the user's daily waiting-on-people card (you are not woken; never card the user about it), and the user's decision reaches you as a message. `follow: true`: every new message in the conversation (an email thread, an issue chat) wakes you until `deadline` or `cancel`. `email` builds the check from the user's mailbox. Same `who` replaces that watch; `cancel: true` ends it.",
   parameters: Schema.Struct({
     who: Schema.String.annotate({
       description: 'Who you wait on, as the user knows them: "Dolma", "Korin at Vollrath".',
@@ -308,7 +308,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
     deadline: Schema.optional(
       Schema.String.annotate({
         description:
-          "How long to wait: 5m, 1h, 2d (up to 14d). Default 1h for `check`, 2d for `email`; the client's AGENTS.md may set it by urgency.",
+          "When the wait counts as overdue on the user's daily card: 1h, 1d, 3d (up to 14d). Default 1d for `check`, 2d for `email`. Put a real date in `about`.",
       }),
     ),
     every: Schema.optional(
@@ -329,6 +329,73 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
     check: Schema.String,
     deadline: Schema.String,
     next: Schema.String,
+  }),
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+// t4 fork (AI-177): the comms role's daily waiting-on-people card.
+const WaitRow = Schema.Struct({
+  n: Schema.Number,
+  id: Schema.String,
+  who: Schema.String,
+  about: Schema.NullOr(Schema.String),
+  via: Schema.NullOr(Schema.String),
+  thread: ThreadSummary,
+  asked: Schema.String.annotate({
+    description: "When they were asked (Pacific) and how long ago.",
+  }),
+  due: Schema.String,
+  overdue: Schema.Boolean,
+  bumps: Schema.Number,
+  lastBump: Schema.NullOr(Schema.String),
+  failing: Schema.NullOr(Schema.String),
+});
+
+const WaitsTool = Tool.make("waits", {
+  ...common,
+  dependencies: [...common.dependencies, T4ReplyWatch.T4ReplyWatch],
+  description:
+    "Every open wait on a person across this client's threads (wait_for_reply), overdue first, numbered. For the comms role's daily card: `digest: true` records that you are posting it, so the user's answer is owed until `resolve_wait` with `done: true`.",
+  parameters: Schema.Struct({
+    digest: Schema.optional(Schema.Boolean),
+    all: Schema.optional(
+      Schema.Boolean.annotate({ description: "Include conversations followed (`follow`)." }),
+    ),
+  }),
+  success: Schema.Struct({
+    waits: Schema.Array(WaitRow),
+    digest: Schema.NullOr(Schema.String),
+    next: Schema.String,
+  }),
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ResolveWaitTool = Tool.make("resolve_wait", {
+  ...common,
+  dependencies: [...common.dependencies, T4ReplyWatch.T4ReplyWatch],
+  description:
+    "Comms role only: deliver the user's decision on waits to their threads. bump: the thread asks again, the wait stays open; go_ahead: carry on without the answer; info: the user's news (in `note`); drop: stop waiting. Each reaches its thread before the wait changes. `done: true` closes your open digest once every decision in the user's answer is sent.",
+  parameters: Schema.Struct({
+    decisions: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          wait: Schema.String.annotate({
+            description: "The wait's id, or its number on your latest `waits` digest.",
+          }),
+          action: Schema.Literals(["bump", "go_ahead", "info", "drop"]),
+          note: Schema.optional(
+            Schema.String.annotate({ description: "The user's words for this wait." }),
+          ),
+        }),
+      ),
+    ),
+    done: Schema.optional(Schema.Boolean),
+  }),
+  success: Schema.Struct({
+    results: Schema.Array(Schema.String),
+    digestClosed: Schema.Boolean,
   }),
 })
   .annotate(Tool.Destructive, false)
@@ -372,10 +439,10 @@ const PrRef = Schema.Struct({
 const ReleaseQueueTool = Tool.make("release_queue", {
   ...common,
   description: [
-    "The release manager's queue, kept by t4 (the dashboard shows it as what is on staging). Without `prs`: the PRs not yet shipped, oldest first, as compact rows (`changed` marks rows changed since your last read; `detail` for full rows). A release manager sees its whole queue; any other thread sees its own PRs and those it waits on (`all`: the whole project, plus PRs shipped in the last 7 days). Owners hear `staging:` and `shipped:` without reading it, and a PR queued 2 h or staged 4 h gets its owner a note - no wakes to check.",
-    "`waitFor` a PR (any project) blocking your work: you get its staging and shipped notices too; `stopWaiting` undoes it.",
+    "The release manager's queue, kept by t4 (the dashboard shows it as what is on staging). Without `prs`: the PRs not yet shipped, oldest first, as compact rows (`changed` marks rows changed since your last read; `detail` for full rows). A release manager sees its whole queue; any other thread sees its own PRs and those it waits on (`all`: the whole project, plus PRs shipped in the last 7 days). Owners hear only `shipped:` (or `dropped:`), without reading it: t4 watches production deploys and sends it when a deploy contains the PR - no wakes to check.",
+    "`waitFor` a PR (any project, merged or not) blocking your work: you hear once, when it is live in production; `stopWaiting` undoes it.",
     "With `prs` (release manager only): record each PR's state: queued (handed off, not merged), merged (on the release branch), staging, held (waiting on the user, e.g. a promotion they gate), shipped (live), failed, dropped (won't ship from here: withdrawn, cancelled, transferred; removes it). An owner's handoff naming its PR queues it. A write returns only its rows and a count.",
-    "Moving a PR to staging, shipped, failed or dropped notifies its owner (staging: fyi; shipped, dropped: done + fyi; failed: done + ask, `note` as the cause) and its waiters - one message per owner per call; `merged` into a feature branch tells its owner, the thread on that branch and its waiters; `notify: false` records only.",
+    "Moving a PR to shipped or dropped notifies its owner (done + fyi) and its waiters - one message per owner per call. staging and failed notify no one: when a failure needs the owner, `t3_handoff` it to them with `ask`; a failed PR stays yours and its owner hears `shipped:` when a later deploy contains it. `merged` into a feature branch tells its owner, the thread on that branch and its waiters; `notify: false` records only.",
   ].join(" "),
   parameters: Schema.Struct({
     prs: Schema.optional(
@@ -431,5 +498,7 @@ export const T4Toolkit = Toolkit.make(
   SetThreadRoleTool,
   WatchWorkflowRunTool,
   WaitForReplyTool,
+  WaitsTool,
+  ResolveWaitTool,
   ReleaseQueueTool,
 );

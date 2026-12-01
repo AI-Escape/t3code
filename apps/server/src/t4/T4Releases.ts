@@ -2,15 +2,13 @@
  * t4 fork: what release managers, owners and waiters are told about the release queue, so none
  * of them polls it: a release manager's handoffs and wakes carry its queue and debts.
  */
-import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
-import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
-import { ago, isRetired, shortId } from "./T4Threads.ts";
+import { ago, shortId } from "./T4Threads.ts";
 
 type Row = T4Store.T4ReleaseRow;
 
@@ -153,65 +151,8 @@ export const waiterNotice = (
   }
 };
 
-/**
- * How long a state may sit before its owner hears about it. Only queued (handed off, not merged)
- * and staging (unverified) can need the owner; merged and held are the release manager's wait,
- * and 94 of 122 such notes in a week woke owners to say "nothing to do" (AI-125).
- */
-const STALE_AFTER_MS: Partial<Record<Row["state"], number>> = {
-  queued: 2 * 60 * 60_000,
-  staging: 4 * 60 * 60_000,
-};
-const pingedKey = (row: Row) => `release-ping:${row.projectId}:${row.pr}`;
-/** Once per state reached: a note-only edit doesn't send it again (AI-98). */
-const pingedValue = (row: Row) => `${row.state}@${stateSinceOf(row)}`;
-
-/** The note an owner gets when its PR has sat too long in a state that may need it. */
-export const staleNotice = (row: Row, nowMs: number): string | undefined => {
-  const after = STALE_AFTER_MS[row.state];
-  const since = Date.parse(stateSinceOf(row));
-  if (after === undefined || nowMs - since < after) return undefined;
-  const note = row.note ? `: ${row.note.trim().replace(/[.\s]+$/, "")}` : "";
-  const noPoll = "don't schedule a wake or read `release_queue` to check.";
-  return row.state === "queued"
-    ? `release: your PR #${row.pr} has been queued for ${ago(since, nowMs)}, not merged yet${note}. If it waits on you (red checks, a conflict), fix that and tell the release manager with \`t3_handoff\`; otherwise nothing to do - ${noPoll}`
-    : `release: your PR #${row.pr} has been on staging for ${ago(since, nowMs)}${note}. Verify it there if you haven't; \`shipped:\` comes when it is live - ${noPoll}`;
-};
-
-/**
- * Owners whose PR has sat queued or on staging too long hear where it is, once per state, so
- * they stop setting wakes to check for `shipped:` (783 of 840 owner wakes in 98 h, AI-93).
- */
-export const sweepStale = Effect.gen(function* () {
-  const store = yield* T4Store.T4Store;
-  const delivery = yield* T4Delivery.T4Delivery;
-  const threads = yield* ThreadManagementService.ThreadManagementService;
-  const now = yield* Clock.currentTimeMillis;
-  const rows = yield* store.releaseQueue();
-  for (const row of rows) {
-    if (row.ownerThreadId === null) continue;
-    const text = staleNotice(row, now);
-    if (text === undefined) continue;
-    const pinged = yield* store.meta(pingedKey(row)).pipe(Effect.orElseSucceed(() => undefined));
-    if (pinged === pingedValue(row)) continue;
-    yield* store.setMeta(pingedKey(row), pingedValue(row));
-    const owner = yield* threads
-      .getThreadShell(ThreadId.make(row.ownerThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (owner === null || isRetired(owner)) continue;
-    yield* delivery
-      .deliver({
-        target: owner,
-        text,
-        force: true,
-        patient: true,
-        notice: true,
-        createdBy: "system",
-        creationSource: "server",
-      })
-      .pipe(Effect.ignore);
-  }
-}).pipe(Effect.ignoreCause({ log: true }));
+// AI-177: owners no longer hear "still queued / still on staging" (the stale sweep went); the
+// release watch (T4ReleaseWatch.ts) tells them when their PR is live.
 
 /*
  * A PR merged into a feature branch. Only the release manager merges, so every child PR of a PM's

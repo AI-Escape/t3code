@@ -107,7 +107,7 @@ describe("t4 wait_for_reply", () => {
     }),
   );
 
-  it.effect("tells the thread when nobody replied by the deadline", () =>
+  it.effect("past its deadline a wait stays open and wakes no one (AI-177)", () =>
     Effect.gen(function* () {
       const h = harness();
       yield* TestClock.setTime(Date.parse("2026-11-23T20:10:00Z"));
@@ -115,28 +115,78 @@ describe("t4 wait_for_reply", () => {
       yield* h.use((w) => w.sweep);
       yield* TestClock.adjust("5 minutes");
       yield* h.use((w) => w.sweep);
+      expect(h.delivered).toEqual([]);
+      const [open] = yield* h.use((w) => w.watches);
+      expect(open?.who).toBe("Dolma");
+      expect(open?.id).toMatch(/^w[0-9a-z]+$/);
+      expect(T4ReplyWatch.isOverdue(open!, Date.parse("2026-11-23T20:15:00Z"))).toBe(true);
+      // Overdue: checked every 5 minutes instead of every minute.
+      const ranBefore = h.ran.length;
+      yield* TestClock.adjust("2 minutes");
+      yield* h.use((w) => w.sweep);
+      expect(h.ran.length).toBe(ranBefore);
+      yield* TestClock.adjust("4 minutes");
+      yield* h.use((w) => w.sweep);
+      expect(h.ran.length).toBe(ranBefore + 1);
+      // A reply days later still wakes the thread.
+      h.answer.stdout = "Dolma: Net 30 is fine";
+      yield* TestClock.adjust("3 days");
+      yield* h.use((w) => w.sweep);
       expect(h.delivered).toHaveLength(1);
-      expect(h.delivered[0]!.text).toContain(
-        "NO REPLY from Dolma (USA-3097 early-pay terms) by Mon 12:15 PM PT",
-      );
+      expect(h.delivered[0]!.text).toContain("REPLY from Dolma");
       expect(yield* h.use((w) => w.watches)).toEqual([]);
     }),
   );
 
-  it.effect("ends a check that keeps failing, with its error", () =>
+  it.effect("the user's decision reaches the thread before the wait changes", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* TestClock.setTime(Date.parse("2026-11-23T20:10:00Z"));
+      yield* h.use((w) => w.watch({ ...dolma, deadlineMs: 60_000 }));
+      yield* h.use((w) => w.watch({ ...dolma, who: "Devon", about: "Leaf rate" }));
+      const [d1, d2] = yield* h.use((w) => w.watches);
+      const bumped = yield* h.use((w) =>
+        w.resolve({ id: d1!.id, action: "bump", note: "ask before lunch" }),
+      );
+      expect(bumped.delivered).toBe(true);
+      expect(h.delivered[0]!.text).toContain(
+        "The user wants Dolma (USA-3097 early-pay terms) asked again",
+      );
+      expect(h.delivered[0]!.text).toContain("ask before lunch");
+      const kept = (yield* h.use((w) => w.watches)).find((w) => w.id === d1!.id)!;
+      expect(kept.bumps).toBe(1);
+      // Due again a day later.
+      expect(T4ReplyWatch.isOverdue(kept, Date.parse("2026-11-23T20:11:00Z"))).toBe(false);
+      yield* h.use((w) => w.resolve({ id: d2!.id, action: "go_ahead", note: null }));
+      expect(h.delivered[1]!.text).toContain("go ahead without Devon (Leaf rate)'s answer");
+      expect((yield* h.use((w) => w.watches)).map((w) => w.who)).toEqual(["Dolma"]);
+      const missing = yield* h
+        .use((w) => w.resolve({ id: "wnope", action: "drop", note: null }))
+        .pipe(Effect.flip);
+      expect(missing.message).toContain("no open wait");
+    }),
+  );
+
+  it.effect("a check that keeps failing tells the thread once and keeps trying", () =>
     Effect.gen(function* () {
       const h = harness();
       yield* TestClock.setTime(Date.parse("2026-11-23T20:10:00Z"));
       Object.assign(h.answer, { code: 2, stderr: "usars: unknown command 'chat'" });
       yield* h.use((w) => w.watch(dolma));
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 7; i++) {
         yield* h.use((w) => w.sweep);
         yield* TestClock.adjust("61 seconds");
       }
+      // Five a minute apart, then every 30 minutes.
       expect(h.ran).toHaveLength(5);
       expect(h.delivered).toHaveLength(1);
       expect(h.delivered[0]!.text).toContain("failed 5 times in a row");
       expect(h.delivered[0]!.text).toContain("unknown command 'chat'");
+      expect(yield* h.use((w) => w.watches)).toHaveLength(1);
+      yield* TestClock.adjust("30 minutes");
+      yield* h.use((w) => w.sweep);
+      expect(h.ran).toHaveLength(6);
+      expect(h.delivered).toHaveLength(1);
     }),
   );
 

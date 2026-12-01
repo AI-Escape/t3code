@@ -220,3 +220,33 @@ t4's doctrine and skills are updated to name the MCP tools.
 Known V2 migration cost: imported threads keep their transcript but not their
 live provider session; each one's next turn starts a fresh session with a
 ~32k-character excerpt.
+
+## Waits on people and release watches (AI-177)
+
+The user got a card every time a `wait_for_reply` passed its deadline with no answer (usa-rs: 37
+in two weeks, nearly every answer "wait"), and owners got `staging:`, `release failed` and
+"still queued" notices besides `shipped:`. Both now work like the release manager's ledger: an
+entry that only a real event can close, and a guard that nudges whoever owes it.
+
+- **A wait never ends by itself** (`T4ReplyWatch.ts`). Its deadline only makes it overdue; the
+  thread is not woken. It ends on the reply, a cancel, a closed thread, or the user's decision.
+  A failing check tells the thread once and keeps retrying every 30 minutes.
+- **The comms role** (standing role kind `comms`, one per client) posts one daily card from
+  `waits` (`digest: true` opens a debt) and delivers the user's answer with `resolve_wait`: bump
+  (the thread asks again, the wait stays, due a day later), go_ahead, info, drop. Each decision
+  reaches its thread before the wait changes; a failed delivery leaves the wait and the digest
+  open. `T4Comms.ts`' guard nudges an idle comms thread whose answered card is still open
+  (hourly) or that missed a weekday card while waits are overdue (every 6 h). t4's rules hook
+  refuses any other thread's "X hasn't answered" card.
+- **Release watch** (`T4ReleaseWatch.ts`, every 2 min): for each queued or waited-on PR, its
+  merge commit (a PR into a release or feature branch: the first promotion PR merged after it),
+  then the newest successful production deploys on the default branch - a workflow whose name
+  (or a dispatched run's title) says production and deploy/release, not rollback, staging or
+  candidate; the commit it shipped is the full SHA in a dispatched run's title, else its head.
+  When one contains the PR (GitHub compare), the PR is marked shipped, its owner gets `shipped:`
+  (settling its handoff to the release manager) and its waiters theirs. `release_queue` now
+  notifies only on shipped and dropped: staging and a failed train reach no one, and the release
+  manager routes a failure the owner must fix with `t3_handoff` `ask`. A PR merged 24 h without
+  a deploy containing it is told to the release manager once. Replayed over usa-rs's last 45
+  releases: every one detected, 1-36 minutes before the release manager's own `shipped`.
+  `T4_RELEASE_WATCH=off` turns it off.
