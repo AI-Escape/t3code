@@ -318,8 +318,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
     ),
     follow: Schema.optional(
       Schema.Boolean.annotate({
-        description:
-          "Keep watching after each message. Default deadline 7d.",
+        description: "Keep watching after each message. Default deadline 7d.",
       }),
     ),
     cancel: Schema.optional(Schema.Boolean),
