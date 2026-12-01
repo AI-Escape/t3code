@@ -146,7 +146,7 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 const BackgroundWaitTool = Tool.make("t3_background_wait", {
   description:
-    "Keep this thread Working while other background work runs (checks, tests, Monitors need no call). Pass `taskIds`. Not for work left running. `waiting=false` clears; no ids: all. Claude/OpenCode only.",
+    "Keep this thread Working while other background work runs (checks, tests, Monitors need no call). Pass `taskIds`. Not for work left running. `waiting=false` clears; no ids: all.",
   parameters: Schema.Struct({
     taskIds: Schema.optional(
       Schema.Array(TrimmedNonEmptyString).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
@@ -168,7 +168,7 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
   // Only marks which tasks keep the thread Working; Claude Plan mode blocks tools without this.
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutBackgroundWait);
 
 const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
@@ -212,7 +212,7 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
-    'Ask the user for one secret per single-line card, then end your turn; never combine values. Open it, don\'t offer it. You never see the value. The card stays open until they answer; a message then brings a private file path, read only in its command, e.g. `adb pair <ip:port> "$(cat <file>)"` (`delivery: "secretRef"`: a one-use ref for a T3 tool instead). Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value` (no card; returns the file).',
+    'Ask the user for secrets in a private card, one value per single-line input (several: `fields`), then end your turn; never combine values in one. Open it, don\'t offer it. You never see the value. The card stays open until they answer; a message then brings a private file path, read only in its command, e.g. `adb pair <ip:port> "$(cat <file>)"` (`delivery: "secretRef"`: a one-use ref for a T3 tool instead). Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value` (no card; returns the file).',
   parameters: OrchestratorMcpRequestSecretInput,
   success: OrchestratorMcpRequestSecretResult,
   failure: OrchestratorMcpFailure,
@@ -354,7 +354,7 @@ const EnvironmentLinkTool = Tool.make("t3_environment_link", {
 
 const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
   description:
-    "Forget a linked environment. That machine's Connections list its session until revoked there.",
+    "Forget a linked environment. Its session on that machine ends too when the machine answers.",
   parameters: OrchestratorMcpEnvironmentUnlinkInput,
   success: OrchestratorMcpEnvironmentUnlinkResult,
   failure: OrchestratorMcpFailure,

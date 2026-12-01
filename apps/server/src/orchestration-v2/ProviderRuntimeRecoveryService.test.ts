@@ -420,7 +420,7 @@ it.effect("cancels a stale waiting run when no checkpoint capture can finish it"
 });
 
 // t4 fork: a secret card waits on the user too, and its answer arrives as a message.
-it.effect("recovery leaves secret and link cards and an unread steer open", () => {
+it.effect("recovery leaves secret, link and feedback cards and an unread steer open", () => {
   const threadId = ThreadId.make("thread_secret_recovery");
   const runId = RunId.make("run_secret_recovery");
   let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
@@ -469,6 +469,15 @@ it.effect("recovery leaves secret and link cards and an unread steer open", () =
         reason: "Run the suite there.",
       },
       {
+        id: "turn-item:feedback-request:recovery",
+        threadId,
+        runId,
+        nodeId: null,
+        type: "feedback_request",
+        status: "waiting",
+        feedbackStatus: "pending",
+      },
+      {
         id: "turn-item:steer:recovery",
         threadId,
         runId,
@@ -511,13 +520,14 @@ it.effect("recovery leaves secret and link cards and an unread steer open", () =
     const cards = (committedInput?.events ?? []).flatMap((event) =>
       event.type === "turn-item.updated" ? [event.payload] : [],
     );
-    // Nothing in memory waits on either card; the user can still answer both.
+    // Nothing in memory waits on these cards; the user can still answer them.
     // Claude never reported reading the steer, so the orchestrator queues it.
     assert.deepEqual(
       cards.filter(
         (card) =>
           card.type === "secret_request" ||
           card.type === "link_request" ||
+          card.type === "feedback_request" ||
           card.type === "user_message",
       ),
       [],
