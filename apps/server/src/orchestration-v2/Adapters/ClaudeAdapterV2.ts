@@ -452,6 +452,10 @@ const CLAUDE_CONVERSATION_NOT_FOUND = "No conversation found with session ID:";
 const CLAUDE_GROUP_WATCH_SCRIPT = [
   "read -r _ <&4 || exit 1",
   "exec 4<&-",
+  // t4 fork (AI-176): memory stays charged to the cgroup it was allocated in, and t4-shield moves
+  // T3's children out of T3's protected `t3` cgroup within ~0.5 s - after a CLI's start-up pages.
+  // Wait for the move (3 s at most), so the CLI starts in `work`.
+  'i=0; while [ $i -lt 30 ] && read -r cg </proc/self/cgroup && [ "${cg%/t3}" != "$cg" ]; do sleep 0.1; i=$((i + 1)); done',
   "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } </dev/null >/dev/null 2>&1 &",
   'cd -P -- "$1" || exit 125',
   "shift",
