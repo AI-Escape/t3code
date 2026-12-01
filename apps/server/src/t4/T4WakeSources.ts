@@ -1,0 +1,189 @@
+/**
+ * t4 fork (AI-168): what will bring a thread back after its turn ends. t4's
+ * turn-end guard hook (defaults/lib/turn-guard) sends a turn that says
+ * it waits, with none of these set, back once to set what fits.
+ */
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4ReplyWatch from "./T4ReplyWatch.ts";
+import * as T4RunWatch from "./T4RunWatch.ts";
+import * as T4Store from "./T4Store.ts";
+
+export type WakeSourceKind =
+  | "card"
+  | "wake"
+  | "pr-watch"
+  | "run-watch"
+  | "reply-watch"
+  | "background"
+  | "handoff"
+  | "release"
+  | "thread-wait";
+
+export interface WakeSource {
+  readonly kind: WakeSourceKind;
+  readonly detail: string;
+}
+
+export interface WakeSources {
+  readonly threadId: string;
+  readonly sources: ReadonlyArray<WakeSource>;
+  /** Threads the check leaves alone: a delegated child or subagent (its parent hears its end), archived. */
+  readonly exempt: "delegated" | "subagent" | "archived" | null;
+  /** The thread asked to settle at turn end: nothing should wake it. */
+  readonly settling: boolean;
+}
+
+/** Release states still on the way to production: their notices wake the owner. */
+const IN_FLIGHT = new Set(["queued", "merged", "staging", "held"]);
+
+type Shell = Pick<
+  OrchestrationV2ThreadShell,
+  | "id"
+  | "archivedAt"
+  | "delegatedFrom"
+  | "lineage"
+  | "pendingRuntimeRequest"
+  | "pullRequests"
+  | "pendingBackgroundTasks"
+  | "blockedOnThreadWait"
+>;
+
+export interface WakeInputs {
+  readonly shell: Shell;
+  readonly scheduled: ReadonlyArray<{
+    readonly threadId: string | null;
+    readonly enabled: boolean;
+    readonly nextRunAt: unknown;
+    readonly title: string;
+  }>;
+  readonly legacyWakes: number;
+  readonly runWatches: ReadonlyArray<{
+    readonly threadId: string;
+    readonly name: string | null;
+    readonly runId: string;
+  }>;
+  readonly replyWatches: ReadonlyArray<{ readonly threadId: string; readonly who: string }>;
+  readonly handoffs: ReadonlyArray<
+    Pick<T4Store.T4Handoff, "fromThreadId" | "toThreadId" | "kind" | "summary">
+  >;
+  readonly releases: ReadonlyArray<Pick<T4Store.T4ReleaseRow, "ownerThreadId" | "pr" | "state">>;
+  readonly waitingOn: ReadonlyArray<{ readonly pr: number }>;
+  readonly settling: boolean;
+}
+
+const clip = (text: string, max = 80) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+/** The sources, from what was read; pure so it can be tested on its own. */
+export function wakeSourcesOf(input: WakeInputs): WakeSources {
+  const { shell } = input;
+  const id = shell.id;
+  const sources: WakeSource[] = [];
+  if (shell.pendingRuntimeRequest !== null) {
+    sources.push({ kind: "card", detail: shell.pendingRuntimeRequest.kind });
+  }
+  for (const task of input.scheduled) {
+    if (task.threadId === id && task.enabled && task.nextRunAt != null) {
+      sources.push({ kind: "wake", detail: clip(task.title) });
+    }
+  }
+  if (input.legacyWakes > 0)
+    sources.push({ kind: "wake", detail: `${input.legacyWakes} t4 wake(s)` });
+  for (const link of shell.pullRequests ?? []) {
+    if (link.watch !== undefined) sources.push({ kind: "pr-watch", detail: `#${link.number}` });
+  }
+  for (const watch of input.runWatches) {
+    if (watch.threadId === id)
+      sources.push({ kind: "run-watch", detail: watch.name ?? watch.runId });
+  }
+  for (const watch of input.replyWatches) {
+    if (watch.threadId === id) sources.push({ kind: "reply-watch", detail: watch.who });
+  }
+  for (const task of shell.pendingBackgroundTasks ?? []) {
+    sources.push({ kind: "background", detail: clip(task.description ?? task.kind) });
+  }
+  if (shell.blockedOnThreadWait === true)
+    sources.push({ kind: "thread-wait", detail: "t3_thread_wait" });
+  // An open entry from this thread: the other side owes it an answer (a release
+  // request, a child it launched, an ask).
+  for (const handoff of input.handoffs) {
+    if (handoff.fromThreadId === id && handoff.toThreadId !== id) {
+      sources.push({ kind: "handoff", detail: `${handoff.kind}: ${clip(handoff.summary, 60)}` });
+    }
+  }
+  for (const row of input.releases) {
+    if (row.ownerThreadId === id && IN_FLIGHT.has(row.state)) {
+      sources.push({ kind: "release", detail: `PR #${row.pr} ${row.state}` });
+    }
+  }
+  for (const waiter of input.waitingOn)
+    sources.push({ kind: "release", detail: `waiting on PR #${waiter.pr}` });
+  const exempt =
+    shell.archivedAt !== null
+      ? "archived"
+      : shell.delegatedFrom !== undefined
+        ? "delegated"
+        : shell.lineage.relationshipToParent === "subagent"
+          ? "subagent"
+          : null;
+  return { threadId: id, sources, exempt, settling: input.settling };
+}
+
+/** A thread's wake sources, or null when the thread does not exist. Each part read fails soft. */
+export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId: string) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads
+    .getThreadShell(ThreadId.make(threadId))
+    .pipe(Effect.orElseSucceed(() => null));
+  if (shell === null) return null;
+  const store = yield* T4Store.T4Store;
+  const scheduledService = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
+  const scheduled =
+    scheduledService._tag === "Some"
+      ? (yield* scheduledService.value.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] }))))
+          .tasks
+      : [];
+  const runWatch = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
+  const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
+  return wakeSourcesOf({
+    shell,
+    scheduled,
+    legacyWakes: (yield* store.wakes(threadId).pipe(Effect.orElseSucceed(() => []))).length,
+    runWatches: runWatch._tag === "Some" ? yield* runWatch.value.watches : [],
+    replyWatches: replyWatch._tag === "Some" ? yield* replyWatch.value.watches : [],
+    handoffs: yield* store.openHandoffs().pipe(Effect.orElseSucceed(() => [])),
+    releases: yield* store
+      .releaseQueue({ projectId: shell.projectId })
+      .pipe(Effect.orElseSucceed(() => [])),
+    waitingOn: yield* store.releaseWaiters({ threadId }).pipe(Effect.orElseSucceed(() => [])),
+    settling: (yield* store.settleRequests().pipe(Effect.orElseSucceed(() => new Map()))).has(
+      threadId,
+    ),
+  });
+});
+
+/**
+ * The thread a Codex turn belongs to. Codex's Stop hook gets its own turn id,
+ * not T3's thread id (its hooks don't see the thread's shell environment);
+ * T3 indexes Codex native turn ids (migration 065).
+ */
+export const threadOfCodexTurn = Effect.fn("t4.threadOfCodexTurn")(function* (turnId: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly thread_id: string }>`
+    SELECT thread_id
+    FROM orchestration_v2_projection_provider_turns
+    WHERE json_extract(payload_json, '$.nativeTurnRef.driver') = 'codex'
+      AND json_extract(payload_json, '$.nativeTurnRef.nativeId') = ${turnId}
+    LIMIT 1
+  `.pipe(
+    NodeSqliteClient.readOnly,
+    Effect.orElseSucceed(() => []),
+  );
+  return rows[0]?.thread_id ?? null;
+});

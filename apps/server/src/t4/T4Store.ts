@@ -29,6 +29,12 @@ export interface T4Handoff {
   readonly settledAt: string | null;
 }
 
+/** Who kept a thread open: the user from the dashboard, or its agent on the user's word in chat. */
+export interface T4KeepOpen {
+  readonly at: string;
+  readonly by: "user" | "agent";
+}
+
 export interface T4IssueLink {
   readonly threadId: string;
   readonly provider: string;
@@ -257,6 +263,13 @@ export interface T4StoreShape {
   readonly settleRequests: () => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
   readonly setSettleRequest: (threadId: string, at: string) => Effect.Effect<void, StoreError>;
   readonly clearSettleRequest: (threadId: string) => Effect.Effect<void, StoreError>;
+
+  /** AI-167: threads the user asked to keep open - never settled by an agent, never auto-archived. */
+  readonly keepOpen: () => Effect.Effect<ReadonlyMap<string, T4KeepOpen>, StoreError>;
+  readonly setKeepOpen: (
+    threadId: string,
+    value: T4KeepOpen | null,
+  ) => Effect.Effect<void, StoreError>;
 
   readonly wakes: (threadId?: string) => Effect.Effect<ReadonlyArray<T4Wake>, StoreError>;
   readonly wake: (id: number) => Effect.Effect<T4Wake | undefined, StoreError>;
@@ -605,6 +618,30 @@ const make = Effect.gen(function* () {
   const clearSettleRequest: T4StoreShape["clearSettleRequest"] = (threadId) =>
     sql`DELETE FROM t4_settle_requests WHERE thread_id = ${threadId}`.pipe(Effect.asVoid);
 
+  const keepOpen: T4StoreShape["keepOpen"] = () =>
+    sql<{ readonly thread_id: string; readonly set_at: string; readonly set_by: string }>`
+      SELECT thread_id, set_at, set_by FROM t4_keep_open
+    `.pipe(
+      Effect.map(
+        (rows) =>
+          new Map(
+            rows.map((row) => [
+              row.thread_id,
+              { at: row.set_at, by: row.set_by === "agent" ? "agent" : "user" } as const,
+            ]),
+          ),
+      ),
+    );
+
+  const setKeepOpen: T4StoreShape["setKeepOpen"] = (threadId, value) =>
+    (value === null
+      ? sql`DELETE FROM t4_keep_open WHERE thread_id = ${threadId}`
+      : sql`
+          INSERT INTO t4_keep_open (thread_id, set_at, set_by) VALUES (${threadId}, ${value.at}, ${value.by})
+          ON CONFLICT (thread_id) DO UPDATE SET set_at = excluded.set_at, set_by = excluded.set_by
+        `
+    ).pipe(Effect.asVoid);
+
   const wakes: T4StoreShape["wakes"] = (threadId) =>
     (threadId === undefined
       ? sql<WakeRow>`SELECT * FROM t4_wakes ORDER BY due`
@@ -924,6 +961,8 @@ const make = Effect.gen(function* () {
     settleRequests,
     setSettleRequest,
     clearSettleRequest,
+    keepOpen,
+    setKeepOpen,
     wakes,
     wake,
     insertWake,

@@ -61,6 +61,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
+import { onceRetryAt, scheduledFireMessageIds } from "../t4/scheduleRetry.ts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
 import {
@@ -840,11 +841,15 @@ export const layer = Layer.effect(
         const reread = yield* Effect.result(findTask(task.id));
         if (Result.isSuccess(reread) && reread.success === null) return;
         const source = Result.isSuccess(reread) && reread.success !== null ? reread.success : task;
+        // t4 fork (AI-167): a one-shot cut short mid-send stays due.
+        const next =
+          nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now) ??
+          onceRetryAt(source, source.runCount + 1, DateTime.toEpochMillis(now));
         yield* sql`
           UPDATE scheduled_tasks
           SET last_run_status = 'failed',
               last_run_error = ${message},
-              next_run_at = ${nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now)},
+              next_run_at = ${next},
               updated_at = ${iso(now)},
               run_count = run_count + CASE WHEN EXISTS (
                 SELECT 1 FROM scheduled_task_webhook_pending
@@ -964,9 +969,17 @@ export const layer = Layer.effect(
         return;
       const error =
         latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
+      // t4 fork (AI-167): a one-shot whose run was cancelled before it ran (a
+      // restart) stays due; a run that started and stopped is left to its thread.
+      const task = run.status === "cancelled" ? yield* findTask(taskId) : null;
+      const retryAt =
+        task === null
+          ? null
+          : onceRetryAt(task, task.runCount, DateTime.toEpochMillis(yield* localNow));
       const updated = yield* sql`
         UPDATE scheduled_tasks
-        SET last_run_status = 'failed', last_run_error = ${error}
+        SET last_run_status = 'failed', last_run_error = ${error},
+            next_run_at = COALESCE(next_run_at, ${retryAt})
         WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
           AND (last_run_status = 'succeeded'
             OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
@@ -1108,6 +1121,26 @@ export const layer = Layer.effect(
             })
             .pipe(
               Effect.catchTags({
+                // t4 fork (AI-167): a wake for an archived thread brings it back
+                // instead of failing unseen (17 of usa-rs's in two weeks).
+                ThreadManagementThreadArchivedError: (error) =>
+                  retries === 0
+                    ? Effect.fail(error)
+                    : threadManagement
+                        .dispatch({
+                          type: "thread.unarchive",
+                          commandId: CommandId.make(`${commandId}:unarchive`),
+                          threadId,
+                        })
+                        .pipe(
+                          Effect.tap(() =>
+                            Effect.logInfo("t4: unarchived a thread for its scheduled run", {
+                              taskId: active.id,
+                              threadId,
+                            }),
+                          ),
+                          Effect.flatMap(() => sendBound(threadId, projectId, retries - 1)),
+                        ),
                 ThreadManagementThreadNotFoundError: (error) =>
                   retries === 0
                     ? Effect.fail(error)
@@ -1178,10 +1211,19 @@ export const layer = Layer.effect(
             updatedAt: iso(completedAt),
             lastRunAt: startedAtIso,
             // A manual run that starts before a one-time run must not use it up.
-            nextRunAt: nextRunAt(
-              scheduleSource,
-              scheduleSource.schedule.type === "once" ? startedAt : completedAt,
-            ),
+            nextRunAt:
+              nextRunAt(
+                scheduleSource,
+                scheduleSource.schedule.type === "once" ? startedAt : completedAt,
+              ) ??
+              // t4 fork (AI-167): a one-shot whose scheduled send failed stays due.
+              (runSucceeded || trigger !== "scheduled"
+                ? null
+                : onceRetryAt(
+                    scheduleSource,
+                    scheduleSource.runCount + 1,
+                    DateTime.toEpochMillis(completedAt),
+                  )),
             lastRunStatus,
             lastRunError,
             runCount: scheduleSource.runCount + 1,
@@ -1423,7 +1465,15 @@ export const layer = Layer.effect(
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${nextRunAfterRun(decoded.success, now)},
+                    next_run_at = ${
+                      nextRunAfterRun(decoded.success, now) ??
+                      // t4 fork (AI-167): a one-shot a restart caught mid-send stays due.
+                      onceRetryAt(
+                        decoded.success,
+                        decoded.success.runCount + 1,
+                        DateTime.toEpochMillis(now),
+                      )
+                    },
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN EXISTS (
                       SELECT 1 FROM scheduled_task_webhook_pending
@@ -1458,6 +1508,46 @@ export const layer = Layer.effect(
       Effect.catch((cause) =>
         Effect.logWarning("Could not reset interrupted schedule task runs", { cause }),
       ),
+    );
+
+    // t4 fork (AI-167): a restart ends the fibers following recent runs, which
+    // left cancelled wakes marked succeeded; follow those runs again on start.
+    yield* Effect.gen(function* () {
+      const rows = yield* selectAllRows();
+      const since = DateTime.toEpochMillis(yield* localNow) - RUN_OUTCOME_WAIT_MS;
+      const recent = rows.flatMap((row) =>
+        row.last_run_status === "succeeded" &&
+        row.thread_id !== null &&
+        row.last_run_at !== null &&
+        Date.parse(row.last_run_at) >= since
+          ? [{ taskId: row.task_id, threadId: row.thread_id, lastRunAt: row.last_run_at }]
+          : [],
+      );
+      // Each follow may wait hours for its run; start them a little apart.
+      for (const row of recent) {
+        for (const messageId of scheduledFireMessageIds(row.taskId, row.lastRunAt)) {
+          yield* recordRunOutcome(
+            ScheduledTaskId.make(row.taskId),
+            row.lastRunAt,
+            ThreadId.make(row.threadId),
+            MessageId.make(messageId),
+          ).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("t4: could not follow a scheduled run again", {
+                taskId: row.taskId,
+                cause,
+              }),
+            ),
+            Effect.forkIn(serviceScope),
+          );
+        }
+        yield* Effect.sleep(Duration.millis(200));
+      }
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("t4: could not follow recent scheduled runs", { cause }),
+      ),
+      Effect.forkIn(serviceScope),
     );
 
     // t4 fork: an enabled repeating task left with no next run never runs again

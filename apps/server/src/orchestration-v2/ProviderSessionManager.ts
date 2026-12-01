@@ -77,6 +77,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as T4ProviderActivity from "../t4/providerActivity.ts";
 
 // t4 fork: T4_PROVIDER_IDLE_MINUTES replaces the idle timeout for sessions that resume
 // natively (upstream: 2 minutes). T4_KEEP_BACKGROUND_SESSIONS=1 never stops a session
@@ -388,6 +389,22 @@ function releasedRuntimeRequestStatusFor(
 
 function sessionKey(providerSessionId: ProviderSessionId): string {
   return String(providerSessionId);
+}
+
+// t4 fork (AI-165): the app thread an event's record belongs to, for T4ProviderActivity.
+function t4EventThreadId(event: ProviderAdapter.ProviderAdapterV2Event): string | undefined {
+  switch (event.type) {
+    case "turn_item.updated":
+      return event.turnItem.threadId;
+    case "node.updated":
+      return event.node.threadId;
+    case "message.updated":
+      return event.message.threadId;
+    case "provider_thread.updated":
+      return event.providerThread.appThreadId ?? undefined;
+    default:
+      return undefined;
+  }
 }
 
 function sessionScopedArtifactThreadId(
@@ -3161,6 +3178,11 @@ export const layerWithOptions = (
                     return;
                   }
                   yield* publishToSubscribers(entry.eventSubscribers, { type: "event", event });
+                  // t4 fork (AI-165): the stall guard's record of where events got to.
+                  const pumpedThreadId = t4EventThreadId(event);
+                  if (pumpedThreadId !== undefined) {
+                    yield* T4ProviderActivity.touch(pumpedThreadId, "pumped");
+                  }
                   yield* releaseLiveOutput;
                 }),
               ),

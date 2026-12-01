@@ -6117,7 +6117,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
-    // t4 fork: getPendingMessageUserInputs (duplicate questions are dismissed on ingest).
+    // t4 fork: getPendingMessageUserInputs (duplicate questions are dismissed on ingest). A card
+    // whose run ended interrupted or failed is still open while its message-mode request is
+    // pending (AI-165), so only an answered or cancelled card is left out.
     const getPendingMessageUserInputs: ProjectionStoreV2Shape["getPendingMessageUserInputs"] = (
       threadId,
     ) =>
@@ -6143,7 +6145,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             const itemRows = yield* sql<PayloadRow>`
           SELECT payload_json FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId} AND type = 'user_input_request'
-            AND status NOT IN ('completed', 'cancelled', 'failed', 'interrupted')
+            AND status NOT IN ('completed', 'cancelled')
         `;
             const requestIds = new Set(runtimeRequests.map((request) => request.id));
             return {

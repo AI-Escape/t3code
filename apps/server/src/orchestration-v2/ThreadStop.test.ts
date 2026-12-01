@@ -1003,6 +1003,75 @@ it.effect(
         "queued:held",
         "queued:held",
       ]);
+
+      // AI-167: a card answer to the stopping run queues too, and like a typed
+      // message it releases the queue Stop held.
+      const requestId = RuntimeRequestId.make("request:stop-mcp-send");
+      const nodeId = NodeId.make("node:stop-mcp-send:question");
+      yield* projections.apply({
+        id: EventId.make("event:stop-mcp-send:request"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stop-mcp-send:question"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("item:stop-mcp-send:question"),
+          threadId,
+          runId: null,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 50,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "user_input_request",
+          requestId,
+          responseMode: "message",
+          questions: [
+            {
+              id: "ship",
+              header: "Plan",
+              question: "Ship it?",
+              multiSelect: false,
+              options: [{ label: "Approve", description: "Ship." }],
+            },
+          ],
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("respond:stop-mcp-send"),
+        threadId,
+        requestId,
+        answers: { ship: "Approve" },
+      });
+      assert.deepEqual((yield* threadState(threadId)).runs, [
+        "running",
+        "queued",
+        "queued",
+        "queued",
+      ]);
     }).pipe(Effect.provide(layerTest)),
 );
 

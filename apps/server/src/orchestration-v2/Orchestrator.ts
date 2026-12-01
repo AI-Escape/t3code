@@ -17,6 +17,7 @@ import { threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import { redactKeyTitles } from "../t4/redactTitles.ts";
+import { isCardAnswerMessage } from "../t4/answerReceipts.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -8127,7 +8128,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const sentByUserFromClient =
       command.steerFollowUpOfRunId === undefined &&
       command.createdBy === "user" &&
-      (command.creationSource === "web" || command.creationSource === "mobile") &&
+      (command.creationSource === "web" ||
+        command.creationSource === "mobile" ||
+        // t4 fork (AI-167): a card answer is the user's own send, wherever it was given.
+        isCardAnswerMessage(command)) &&
       command.scheduledTaskId === undefined;
     const heldRunsToRelease =
       sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
@@ -11987,7 +11991,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } = yield* projectionStore
           .getRunningTurnContext(command.threadId)
           .pipe(mapDispatchError(command));
-        if (activeRun && activeProviderTurn && activeProviderThread?.providerSessionId) {
+        // t4 fork (AI-167): an answer to a run Stop already reached queues as the
+        // next turn; steered into the stopping run it was never read.
+        if (
+          activeRun &&
+          activeProviderTurn &&
+          activeProviderThread?.providerSessionId &&
+          !(yield* stopReachedRun(command, command.threadId, activeRun.id))
+        ) {
           const activeSession = yield* providerSessions
             .get(activeProviderThread.providerSessionId)
             .pipe(
@@ -13488,6 +13499,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         turnItemStatuses: ["waiting"],
       })
       .pipe(mapDispatchError(input.command));
+    // t4 fork (AI-165): a message-mode question outlives its run - its answer arrives as a
+    // message - so an interrupt leaves its card, node and request open. Closing only the card
+    // left the request pending under an "interrupted" card: the thread no longer showed it as
+    // waiting, and the agent's next question could not replace it (two open cards, both answered).
+    const messageCardNodeIds = new Set(
+      requestCards.turnItems.flatMap((item) =>
+        item.type === "user_input_request" && item.responseMode === "message" ? [item.nodeId] : [],
+      ),
+    );
+    const closingCards = requestCards.turnItems.filter(
+      (item) => item.nodeId === null || !messageCardNodeIds.has(item.nodeId),
+    );
     const cascaded = yield* RunExecutionService.cascadeTerminalizeRunOwnedSubagents({
       run,
       status: "interrupted",
@@ -13505,7 +13528,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
         nodes: new Map(
           input.projection.nodes
-            .filter((node) => node.runId === run.id && !delegatedNodeIds.has(node.id))
+            .filter(
+              (node) =>
+                node.runId === run.id &&
+                !delegatedNodeIds.has(node.id) &&
+                !messageCardNodeIds.has(node.id),
+            )
             .map((node) => [node.id, node]),
         ),
         turnItems: new Map(),
@@ -13516,7 +13544,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 item.runId === run.id &&
                 (item.type === "assistant_message" || item.type === "reasoning"),
             ),
-            ...requestCards.turnItems,
+            ...closingCards,
           ].map((item) => [item.id, item]),
         ),
         linkedChildThreadIds: new Set([run.threadId]),
@@ -13526,6 +13554,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const request of input.projection.runtimeRequests) {
       if (
         request.status !== "pending" ||
+        request.responseCapability.type === "message" ||
         !input.projection.nodes.some((node) => node.id === request.nodeId && node.runId === run.id)
       )
         continue;

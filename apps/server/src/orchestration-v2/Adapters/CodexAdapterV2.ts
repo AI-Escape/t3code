@@ -171,6 +171,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { compactAtTokensFor } from "../../t4/threadCompaction.ts";
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import { codexAskGuard, refusedAnswers } from "../../t4/codexAskGuard.ts";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
@@ -6811,6 +6812,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 `No active Codex turn context for user input request turn ${payload.turnId}.`,
                 payload,
               );
+            }
+            // t4 fork (AI-172): the card check Claude gets from t4's PreToolUse hook.
+            const refused = yield* codexAskGuard(context.input.threadId, payload.questions);
+            if (refused !== undefined) {
+              return {
+                answers: refusedAnswers(payload.questions, refused),
+              } satisfies CodexSchema.ToolRequestUserInputResponse;
             }
 
             const artifacts = yield* buildUserInputRequestArtifacts({

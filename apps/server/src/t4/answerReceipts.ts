@@ -1,0 +1,66 @@
+/**
+ * t4 fork (AI-167): an answer from the dashboard carries a submission id, so a retry of the same
+ * answer replays the first result (the orchestrator's command receipt) instead of answering twice,
+ * and a card closed before the answer landed refuses it with the reason.
+ */
+import { CommandId } from "@t3tools/contracts";
+
+export const RUNTIME_REQUEST_REPLACED_MESSAGE =
+  "This question was closed before your answer arrived - a newer question replaced it or it was dismissed.";
+export const RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE = "This question was already answered.";
+
+const SUBMISSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
+
+/** The command id for a dashboard answer: stable per submission, random without one. */
+export const dashboardAnswerCommandId = (
+  requestId: string,
+  submissionId: string | undefined,
+  random: string,
+): CommandId =>
+  CommandId.make(
+    submissionId !== undefined && SUBMISSION_ID.test(submissionId)
+      ? `t4:dashboard-answer:${requestId}:${submissionId}`
+      : `t4:dashboard-answer:${random}`,
+  );
+
+/** The message a message-mode card's answer is sent as (`async-answer:<requestId>`). */
+export const isCardAnswerMessage = (command: {
+  readonly createdBy: string;
+  readonly messageId: string;
+}): boolean => command.createdBy === "user" && command.messageId.startsWith("async-answer:");
+
+interface AskedQuestion {
+  readonly id: string;
+  readonly question: string;
+  readonly options: ReadonlyArray<{ readonly label: string }>;
+}
+type GivenAnswers = Readonly<Record<string, string | ReadonlyArray<string>>>;
+
+const picksOf = (answer: string | ReadonlyArray<string> | undefined) =>
+  answer === undefined ? [] : typeof answer === "string" ? [answer] : answer;
+
+/** Whether an answer holds words of the user's own, not only option picks. */
+export const hasOwnWords = (
+  questions: ReadonlyArray<AskedQuestion>,
+  answers: GivenAnswers,
+): boolean =>
+  questions.some((question) =>
+    picksOf(answers[question.id]).some(
+      (pick) => !question.options.some((option) => option.label === pick),
+    ),
+  );
+
+/** An answer that reached a closed card, sent to the agent as a plain message. */
+export const closedCardAnswerText = (
+  questions: ReadonlyArray<AskedQuestion>,
+  answers: GivenAnswers,
+  replaced: boolean,
+): string =>
+  [
+    replaced
+      ? "My answer to your earlier question - you replaced it with a newer one before my answer arrived:"
+      : "More on your question, which was already answered:",
+    ...questions.map(
+      (question) => `${question.question}\n${picksOf(answers[question.id]).join("\n")}`,
+    ),
+  ].join("\n\n");

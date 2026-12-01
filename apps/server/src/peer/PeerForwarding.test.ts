@@ -17,6 +17,7 @@ import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -578,6 +579,33 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       expect(failureOf(withUpload)).toMatchObject({ code: "invalid_request" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
       expect((yield* Ref.get(seen)).launches).toHaveLength(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+// t4 fork (AI-163): agent threads don't add projects, here or in a linked environment.
+it.effect("does not let an agent thread bring a repository to a linked environment", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const seen = yield* Ref.make<Seen>(nothingSeen);
+      const b = yield* serveBox(seen, yield* Ref.make(""));
+      const a = yield* makeLaptop;
+      const clone = { repository: "pingdotgg/t3code", destinationPath: "/home/box/t3code" };
+      const register = { title: "t3code", workspaceRoot: "/home/box/t3code" };
+
+      yield* linkTo(a.links, b, "full-access");
+      for (const [name, args] of [
+        ["t3_project_clone", clone],
+        ["t3_project_create", register],
+      ] as const) {
+        // Not offered to an agent thread, so the call is refused as an unknown tool.
+        const refused = yield* a
+          .call("thread:laptop-full", name, { environmentId: box.environmentId, ...args })
+          .pipe(Effect.exit);
+        expect(Exit.isFailure(refused), name).toBe(true);
+      }
+      expect((yield* Ref.get(seen)).clones).toEqual([]);
+      expect((yield* Ref.get(seen)).projects).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
