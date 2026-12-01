@@ -27,7 +27,7 @@ const busy = (thread: Shell) =>
   thread.pendingRuntimeRequest !== null ||
   (thread.pendingBackgroundTasks?.length ?? 0) > 0;
 
-/** The threads to archive now, given the active (non-archived) threads. */
+/** The threads to archive now, given every thread (archived ones included). */
 export const toArchive = (
   threads: ReadonlyArray<Shell>,
   stays: (thread: Shell) => boolean,
@@ -55,8 +55,13 @@ export const toArchive = (
     if (thread.archivedAt !== null || thread.deletedAt !== null || busy(thread)) return false;
     const parentId = thread.lineage.parentThreadId;
     if (parentId === null) return false;
-    // A parent missing from the active threads is archived or gone.
-    return !byId.has(parentId) || archived.has(parentId);
+    const parent = byId.get(parentId);
+    return (
+      parent === undefined ||
+      parent.archivedAt !== null ||
+      parent.deletedAt !== null ||
+      archived.has(parentId)
+    );
   });
   return [...settled, ...helpers].slice(0, PER_PASS);
 };

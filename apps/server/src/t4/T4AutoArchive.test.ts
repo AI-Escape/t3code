@@ -40,6 +40,14 @@ describe("t4 auto-archive", () => {
       thread("helper-of-open", {
         lineage: { parentThreadId: "open", relationshipToParent: "subagent", rootThreadId: "open" },
       }),
+      thread("archived-parent", { ...settledAgo(60), archivedAt: DateTime.makeUnsafe(NOW - HOUR) }),
+      thread("helper-of-archived", {
+        lineage: {
+          parentThreadId: "archived-parent",
+          relationshipToParent: "subagent",
+          rootThreadId: "archived-parent",
+        },
+      }),
       thread("helper-of-gone", {
         lineage: { parentThreadId: "gone", relationshipToParent: "subagent", rootThreadId: "gone" },
       }),
@@ -47,6 +55,6 @@ describe("t4 auto-archive", () => {
     const ids = toArchive(threads, (t) => (t as { id: string }).id === "rm", NOW, 48 * HOUR).map(
       (t) => (t as { id: string }).id,
     );
-    expect(ids).toEqual(["old", "helper-of-old", "helper-of-gone"]);
+    expect(ids).toEqual(["old", "helper-of-old", "helper-of-archived", "helper-of-gone"]);
   });
 });
