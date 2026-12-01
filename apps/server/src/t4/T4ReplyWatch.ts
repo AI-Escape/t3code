@@ -1,15 +1,7 @@
 /**
- * t4 fork (AI-143): run a thread's check on an interval and post one message on the reply, at the
- * deadline, or when it keeps failing. AI-166: a `follow` watch posts every new find until its
- * deadline; the check reads `T4_WATCH_SINCE`, moved to the start of each check that found
- * something, so nothing is posted twice. Watches live in t4_meta.
- *
- * AI-177: a wait on someone never ends by itself. Its deadline only marks it overdue on the
- * user's daily "Waiting on people" card (the comms role's); the thread is not woken. It ends
- * when they reply, the thread cancels it or is closed, or the user decides on that card
- * (`resolve`: bump keeps it, go ahead / info / drop end it). A check that keeps failing tells
- * the thread once and keeps trying. Before this, every silent hour became a card to the user
- * (~37 in two weeks on usa-rs, nearly every answer "wait").
+ * t4 fork (AI-143, AI-166, AI-177): run a thread's check on an interval and post the reply; a
+ * `follow` watch posts every new find until its deadline. A wait never ends by itself: past its
+ * deadline it is overdue on the comms role's daily card and wakes no one. Watches live in t4_meta.
  */
 import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -41,7 +33,7 @@ const FAILING_EVERY_MS = 30 * 60_000;
 const BUMP_DUE_MS = 86_400_000;
 
 /** A short id from what identifies a watch (thread, who, start); stable across restarts. */
-export const watchId = (w: Pick<Watch, "threadId" | "who" | "since">) => {
+const watchId = (w: Pick<Watch, "threadId" | "who" | "since">) => {
   let h = 5381;
   for (const ch of `${w.threadId}\u0000${w.who.trim().toLowerCase()}\u0000${w.since}`)
     h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
@@ -51,7 +43,7 @@ export const watchId = (w: Pick<Watch, "threadId" | "who" | "since">) => {
 export const isOverdue = (w: Watch, nowMs: number) => w.follow !== true && nowMs >= w.deadline;
 
 /** How long after its last check a watch is due again. */
-export const checkEvery = (w: Watch, nowMs: number) =>
+const checkEvery = (w: Watch, nowMs: number) =>
   w.failures >= MAX_FAILURES
     ? Math.max(w.everyMs, FAILING_EVERY_MS)
     : isOverdue(w, nowMs)
@@ -145,7 +137,7 @@ const replyMessage = (w: Watch, output: string) =>
   ].join("\n");
 
 /** What the thread hears when the user decides on its wait (AI-177). */
-export const resolveMessage = (w: Watch, action: WaitAction, note: string | null) => {
+const resolveMessage = (w: Watch, action: WaitAction, note: string | null) => {
   const what = label(w);
   const said = note ? ` The user's words: ${note}` : "";
   switch (action) {

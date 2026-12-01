@@ -103,7 +103,7 @@ const harness = (opts: {
       setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
       deleteMeta: (prefix: string) =>
         Effect.sync(() => {
-          for (const key of [...meta.keys()]) if (key.startsWith(prefix)) meta.delete(key);
+          for (const key of meta.keys()) if (key.startsWith(prefix)) meta.delete(key);
         }),
       updateRelease: (update) => Effect.sync(() => (updates.push(update), row)),
       settleHandoffs: (input) => Effect.sync(() => void settled.push(input)) as never,

@@ -1,18 +1,8 @@
 // @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
 /**
- * t4 fork (AI-177): a PR's owner and the threads waiting on it hear one thing - that it is live
- * in production - and t4 sees that itself, not only when the release manager says so. Every two
- * minutes, for each PR in a release queue (not shipped) or waited on (`release_queue` `waitFor`):
- * its merge commit (a PR into a feature branch follows that branch's PR into the default branch),
- * then the newest successful production deploys on the default branch. A deploy counts when its
- * workflow (or, for a dispatched run, its title) names production and a deploy/release, and is
- * not a rollback, staging or candidate run; the commit it shipped is the full SHA in a dispatched
- * run's title (usa-rs: `automatic-backend-production:<sha>:...`), else its head. Once one contains
- * the merge commit, the PR is marked shipped: its owner gets `shipped:` (answering its handoff to
- * the release manager) and its waiters theirs. A failed train notifies no one; the next deploy
- * that contains the PR does. A PR merged 24 h with no deploy containing it is the release
- * manager's to chase: it hears once. A project with no production deploy workflow keeps the
- * release manager's own `shipped`.
+ * t4 fork (AI-177): marks a queued or waited-on PR shipped once a successful production deploy
+ * contains its merge commit, telling its owner and waiters, and tells the release manager of a PR
+ * merged 24 h and not live. docs/t4/DESIGN.md, "Waits on people and release watches".
  */
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -90,10 +80,10 @@ export const deployedSha = (run: Run) =>
 /** compare(base...head) answers whether head contains base; kept for the server's life. */
 const contains = new Map<string, boolean>();
 
-export const shippedText = (pr: number, run: Run) =>
+const shippedText = (pr: number, run: Run) =>
   `shipped: PR #${pr} is live in production - t4 saw it in "${run.workflowName ?? "a production deploy"}" (${run.updatedAt ? pacific(Date.parse(run.updatedAt)) : "just now"}). Verify, close your Linear.`;
 
-export const rmText = (row: T4Store.T4ReleaseRow, mergedAt: string, nowMs: number) =>
+const rmText = (row: T4Store.T4ReleaseRow, mergedAt: string, nowMs: number) =>
   `t4: PR #${row.pr}${row.ownerTitle ? ` ("${row.ownerTitle}")` : ""} merged ${ago(Date.parse(mergedAt), nowMs)} ago and no production deploy contains it yet. Its owner is not told - routing it is yours: if its release failed and the owner must fix something, \`t3_handoff\` it to them with \`ask\`; if it waits on the next train, nothing to do.`;
 
 export const sweep = Effect.gen(function* () {

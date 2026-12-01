@@ -1,11 +1,7 @@
 /**
- * t4 fork (AI-177): the comms role's daily "Waiting on people" card, kept as a debt so a decision
- * on it can't be lost. A comms thread that lists the waits for its card (`waits` with `digest`)
- * owes the user's answer until it closes the digest (`resolve_wait` with `done`). Every 2 minutes
- * the guard nudges, at most hourly, a comms thread that is idle with its card answered and the
- * digest still open - as the release guard does for a release manager that owes releases. It also
- * nudges, at most every 6 h, a comms thread that has not posted a card in 30 h on a weekday while
- * waits are overdue (a missed check-in). Digests live in t4_meta, one (the latest) per thread.
+ * t4 fork (AI-177): the comms role's daily waiting-on-people card is a debt until `resolve_wait`
+ * closes it; the guard nudges an idle comms thread whose answered card is still open, or that
+ * missed a weekday card while waits are overdue. docs/t4/DESIGN.md has the why.
  */
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -17,7 +13,7 @@ import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4Store from "./T4Store.ts";
 import { isRetired, isRunning, lastActivityMs, shortId } from "./T4Threads.ts";
 
-export const COMMS_KIND = "comms";
+const COMMS_KIND = "comms";
 const META_KEY = "comms-digests";
 const QUIET_MS = 10 * 60_000;
 const NUDGE_EVERY_MS = 60 * 60_000;
@@ -98,10 +94,10 @@ export const pacificWorkHours = (ms: number) => {
   return day !== "Sat" && day !== "Sun" && hour >= 9 && hour < 17;
 };
 
-export const answeredNote = (digest: Digest) =>
+const answeredNote = (digest: Digest) =>
   `t4: the daily waiting-on-people card you posted at ${T4ReplyWatch.pacific(digest.at)} has been answered, and its digest is still open. Read the user's answer, then call \`resolve_wait\` once with a decision for every wait it names (bump, go_ahead, info or drop; nothing for waits they left alone) and \`done: true\`. If you never posted the card, close it with \`resolve_wait\` and \`done: true\` alone. Then end your turn.`;
 
-export const missedNote = (overdue: number) =>
+const missedNote = (overdue: number) =>
   `t4: ${overdue} wait${overdue === 1 ? " is" : "s are"} overdue and you have not posted a waiting-on-people card in over 30 hours. Run your daily check-in now: \`waits\` with \`digest: true\`, then the one card. Then end your turn.`;
 
 export const sweep = Effect.gen(function* () {
