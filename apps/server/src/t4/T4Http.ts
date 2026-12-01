@@ -264,6 +264,8 @@ export const layer = Layer.mergeAll(
               lastCheck:
                 w.lastCheck > 0 ? DateTime.formatIso(DateTime.makeUnsafe(w.lastCheck)) : null,
               failing: w.failures > 0 ? w.lastError : null,
+              // AI-166: following a conversation, not waiting for one answer.
+              follow: w.follow === true,
             })),
           ),
         ),

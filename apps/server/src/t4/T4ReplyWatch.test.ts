@@ -12,7 +12,7 @@ import * as T4Store from "./T4Store.ts";
 const harness = () => {
   const meta = new Map<string, string>();
   const delivered: Array<{ threadId: string; text: string }> = [];
-  const ran: Array<{ check: string; cwd: string | undefined }> = [];
+  const ran: Array<{ check: string; cwd: string | undefined; since?: string }> = [];
   const settled = new Set<string>();
   // What the next check prints: stdout, or a failing exit.
   const answer = { stdout: "", code: 0, stderr: "" };
@@ -43,7 +43,13 @@ const harness = () => {
         Layer.mock(ProcessRunner.ProcessRunner)({
           run: (input) =>
             Effect.sync(() => {
-              ran.push({ check: String(input.args[1]), cwd: input.cwd });
+              ran.push({
+                check: String(input.args[1]),
+                cwd: input.cwd,
+                ...(input.env?.T4_WATCH_SINCE === undefined
+                  ? {}
+                  : { since: input.env.T4_WATCH_SINCE }),
+              });
               return { ...answer, timedOut: false } as never;
             }),
         }),
@@ -74,7 +80,9 @@ describe("t4 wait_for_reply", () => {
       yield* h.use((w) => w.watch(dolma));
 
       yield* h.use((w) => w.sweep);
-      expect(h.ran).toEqual([{ check: dolma.check, cwd: "/srv/Code/usa-rs" }]);
+      expect(h.ran).toEqual([
+        { check: dolma.check, cwd: "/srv/Code/usa-rs", since: "2026-11-23T20:10:00.000Z" },
+      ]);
       expect(h.delivered).toEqual([]);
 
       // Within the minute: no second check.
@@ -149,6 +157,55 @@ describe("t4 wait_for_reply", () => {
       yield* h.use((w) => w.sweep);
       expect(h.ran).toEqual([]);
       expect(h.delivered).toEqual([]);
+      expect(yield* h.use((w) => w.watches)).toEqual([]);
+    }),
+  );
+
+  it.effect("follows a conversation: posts each new message and moves T4_WATCH_SINCE past it", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* TestClock.setTime(Date.parse("2026-11-23T20:10:00Z"));
+      const chat = {
+        ...dolma,
+        check: 'usars chat replies USA-3097 --since "$T4_WATCH_SINCE"',
+        deadlineMs: 2 * 86_400_000,
+        follow: true,
+      };
+      yield* h.use((w) => w.watch(chat));
+
+      h.answer.stdout = "12:12 Dolma: Vollrath is net 30.\n";
+      yield* h.use((w) => w.sweep);
+      expect(h.ran.at(-1)!.since).toBe("2026-11-23T20:10:00.000Z");
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]!.text).toContain("NEW in Dolma (USA-3097 early-pay terms)");
+      expect(h.delivered[0]!.text).toContain("Vollrath is net 30");
+      expect(h.delivered[0]!.text).toContain("You keep following it until");
+      expect((yield* h.use((w) => w.watches))[0]!.posted).toBe(1);
+
+      // Nothing new: no message, and the next check still looks from the last find.
+      h.answer.stdout = "";
+      yield* TestClock.adjust("61 seconds");
+      yield* h.use((w) => w.sweep);
+      expect(h.ran.at(-1)!.since).toBe("2026-11-23T20:10:00.000Z");
+      expect(h.delivered).toHaveLength(1);
+
+      h.answer.stdout = "12:20 Kinslee: they changed terms this morning.\n";
+      yield* TestClock.adjust("61 seconds");
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered).toHaveLength(2);
+      expect(h.delivered[1]!.text).toContain("changed terms");
+
+      h.answer.stdout = "";
+      yield* TestClock.adjust("61 seconds");
+      yield* h.use((w) => w.sweep);
+      expect(h.ran.at(-1)!.since).toBe("2026-11-23T20:12:02.000Z");
+
+      // At its deadline it ends with a note saying how to keep following.
+      yield* TestClock.adjust("2 days");
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered).toHaveLength(3);
+      expect(h.delivered[2]!.text).toContain("Stopped following Dolma");
+      expect(h.delivered[2]!.text).toContain("2 new messages");
       expect(yield* h.use((w) => w.watches)).toEqual([]);
     }),
   );

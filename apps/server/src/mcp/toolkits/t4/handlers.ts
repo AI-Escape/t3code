@@ -1006,7 +1006,6 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               : `You weren't waiting on ${who}; nothing to cancel.`,
         };
       }
-      const now = yield* Clock.currentTimeMillis;
       let check = input.check?.trim() ?? "";
       let via: string | null = null;
       if (input.email !== undefined) {
@@ -1020,7 +1019,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
         check = [
           "email replies",
-          `--since ${DateTime.formatIso(DateTime.makeUnsafe(now))}`,
+          // t4 sets it: when the watch began, or with `follow` the last check that found mail.
+          '--since "$T4_WATCH_SINCE"',
           from.length > 0 ? `--from ${quote(from)}` : null,
           thread.length > 0 ? `--thread ${quote(thread)}` : null,
         ]
@@ -1032,8 +1032,13 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         return yield* invalid(
           "give `check` (a command that prints their reply once it exists) or `email` ({from} / {thread})",
         );
+      const follow = input.follow === true;
+      if (follow && !check.includes("T4_WATCH_SINCE"))
+        return yield* invalid(
+          '`follow` needs a `check` that reads `$T4_WATCH_SINCE` (e.g. `--since "$T4_WATCH_SINCE"`): it moves past each message t4 posts, so none is posted twice',
+        );
       const deadlineMs = T4ReplyWatch.parseDuration(
-        input.deadline ?? (via === "email" ? "2d" : "1h"),
+        input.deadline ?? (follow ? "7d" : via === "email" ? "2d" : "1h"),
       );
       if (deadlineMs === null || deadlineMs < 60_000 || deadlineMs > T4ReplyWatch.MAX_DEADLINE_MS)
         return yield* invalid("`deadline` is a time from 1m to 14d, like 30m, 2h or 3d");
@@ -1065,8 +1070,17 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           cwd: me.worktreePath ?? project?.workspaceRoot ?? null,
           deadlineMs,
           everyMs,
+          follow,
         })
         .pipe(Effect.mapError((error) => invalid(error.message)));
+      if (follow)
+        return {
+          waiting: true,
+          who,
+          check,
+          deadline: T4ReplyWatch.pacific(watch.deadline),
+          next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. Every new message in it reaches you as a message (checked every ${Math.round(everyMs / 60_000)} min) until ${T4ReplyWatch.pacific(watch.deadline)}; the dashboard shows you as following ${who}. Stop with \`cancel: true\` when it no longer needs you.`,
+        };
       return {
         waiting: true,
         who,

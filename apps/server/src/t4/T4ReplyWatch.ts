@@ -1,11 +1,13 @@
 /**
- * t4 fork (AI-143): wake a thread when someone outside t4 answers. t4 runs the thread's check (a
- * command that prints the reply once it exists) on an interval and posts one message on the
- * reply, at the deadline, or when the check keeps failing. Watches live in t4_meta.
+ * t4 fork (AI-143): run a thread's check on an interval and post one message on the reply, at the
+ * deadline, or when it keeps failing. AI-166: a `follow` watch posts every new find until its
+ * deadline; the check reads `T4_WATCH_SINCE`, moved to the start of each check that found
+ * something, so nothing is posted twice. Watches live in t4_meta.
  */
 import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -39,6 +41,12 @@ const Watch = Schema.Struct({
   lastCheck: Schema.Number,
   failures: Schema.Number,
   lastError: Schema.NullOr(Schema.String),
+  /** AI-166: keep watching after a reply. Absent on watches stored before it. */
+  follow: Schema.optional(Schema.Boolean),
+  /** What the next check sees as `T4_WATCH_SINCE` (ms); `since` until something is found. */
+  cursor: Schema.optional(Schema.Number),
+  /** Messages a follow watch has posted. */
+  posted: Schema.optional(Schema.Number),
 });
 export type Watch = typeof Watch.Type;
 const Watches = Schema.fromJsonString(Schema.Array(Watch));
@@ -103,6 +111,22 @@ const deadlineMessage = (w: Watch) =>
     "Decide what's next: follow up with them and wait again, or bring it to the user as a card (wait longer, or go ahead without the answer).",
   ].join("\n");
 
+const followMessage = (w: Watch, output: string) =>
+  [
+    `NEW in ${label(w)} - the conversation you follow (wait_for_reply, follow):`,
+    "",
+    clip(output.trim(), OUTPUT_CAP),
+    "",
+    `You keep following it until ${pacific(w.deadline)}; nothing to call. Act on this if it needs you, then end your turn. When the conversation no longer needs you, stop with wait_for_reply \`cancel: true\`.`,
+  ].join("\n");
+
+const followEndMessage = (w: Watch) =>
+  [
+    `Stopped following ${label(w)}: its deadline, ${pacific(w.deadline)}, has passed (${w.posted ?? 0} new message${w.posted === 1 ? "" : "s"} since ${pacific(w.since)}).`,
+    `Check: \`${w.check}\``,
+    "To keep following, call wait_for_reply with `follow: true` again.",
+  ].join("\n");
+
 const failingMessage = (w: Watch) =>
   [
     `The wait_for_reply check for ${label(w)} failed ${MAX_FAILURES} times in a row, so the watch has ended.`,
@@ -122,6 +146,7 @@ export interface T4ReplyWatchShape {
     readonly cwd: string | null;
     readonly deadlineMs: number;
     readonly everyMs: number;
+    readonly follow?: boolean;
   }) => Effect.Effect<{ readonly watch: Watch; readonly replaced: boolean }, T4ReplyWatchError>;
   /** Ends a thread's watches - one by `who`, or all of them. */
   readonly cancel: (threadId: string, who: string | null) => Effect.Effect<ReadonlyArray<Watch>>;
@@ -178,6 +203,7 @@ const make = Effect.gen(function* () {
           lastCheck: 0,
           failures: 0,
           lastError: null,
+          ...(input.follow === true ? { follow: true, posted: 0 } : {}),
         };
         yield* save([
           ...all.filter((w) => !(w.threadId === input.threadId && sameWho(w.who, input.who))),
@@ -207,6 +233,8 @@ const make = Effect.gen(function* () {
         // BASH_ENV (/etc/t4-env.sh) loads the client's keys and t4's helpers.
         args: ["-c", w.check],
         ...(w.cwd === null ? {} : { cwd: w.cwd }),
+        // Added to the server's environment, not in place of it.
+        env: { T4_WATCH_SINCE: DateTime.formatIso(DateTime.makeUnsafe(w.cursor ?? w.since)) },
         timeout: "90 seconds",
         timeoutBehavior: "timedOutResult",
       })
@@ -276,7 +304,30 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (now - w.lastCheck < w.everyMs && now < w.deadline) continue;
+      // The next check looks from here: what this one finds is posted now.
+      const startedAt = yield* Clock.currentTimeMillis;
       const result = yield* runCheck(w);
+      if (result.kind === "reply" && w.follow === true) {
+        const next: Watch = {
+          ...w,
+          lastCheck: now,
+          failures: 0,
+          lastError: null,
+          cursor: startedAt,
+          posted: (w.posted ?? 0) + 1,
+        };
+        yield* post(w.threadId, followMessage(next, result.output));
+        yield* Effect.logInfo("t4.reply-watch-followed", {
+          threadId: w.threadId,
+          who: w.who,
+          posted: next.posted,
+        });
+        if (now >= w.deadline) {
+          ended.add(w);
+          yield* post(w.threadId, followEndMessage(next));
+        } else updated.set(w, next);
+        continue;
+      }
       if (result.kind === "reply") {
         ended.add(w);
         yield* post(w.threadId, replyMessage(w, result.output));
@@ -299,7 +350,7 @@ const make = Effect.gen(function* () {
       }
       if (now >= w.deadline) {
         ended.add(w);
-        yield* post(w.threadId, deadlineMessage(w));
+        yield* post(w.threadId, w.follow === true ? followEndMessage(w) : deadlineMessage(w));
         yield* Effect.logInfo("t4.reply-watch-deadline", { threadId: w.threadId, who: w.who });
         continue;
       }
