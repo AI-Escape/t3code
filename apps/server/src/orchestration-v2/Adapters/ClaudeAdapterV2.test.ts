@@ -6595,6 +6595,59 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  // t4 fork: a steer into a turn Claude is not running is declined, so the
+  // orchestrator queues it; a protocol error was retried and dropped (USA-3606).
+  it.effect("declines a steer into a turn Claude is not running", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const attemptId = RunAttemptId.make("attempt-steer-ended");
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId,
+        text: "Start the replay.",
+        attachments: [],
+      });
+      yield* harness.runtime.startTurn(input);
+      const exit = yield* harness.runtime
+        .steerTurn({
+          threadId: harness.threadId,
+          runId: input.runId,
+          providerThread: harness.providerThread,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: "turn:attempt-that-ended",
+          }),
+          message: {
+            createdBy: "user",
+            creationSource: "server",
+            messageId: MessageId.make("message-answer-after-turn"),
+            text: "Approve",
+            attachments: [],
+          },
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(exit));
+      const failure = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
+      assert.equal(
+        (failure as { readonly _tag?: string } | undefined)?._tag,
+        "ProviderAdapterSteerDeclinedError",
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   // regression: #23948 Claude holds a steer behind a running foreground tool
   // call and goes silent, so each steer stays pending until Claude starts it.
   it.effect("keeps a steer pending until Claude starts it", () =>
