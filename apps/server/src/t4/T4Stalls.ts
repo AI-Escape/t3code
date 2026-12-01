@@ -33,8 +33,8 @@ const TOOL_ITEM_TYPES = new Set([
 
 const stallNote = (minutes: number) =>
   `(Thread tools: your turn stalled - no output for ${minutes} minutes - and was restarted. Any ` +
-  "messages that arrived meanwhile are above in the conversation. Pick up where you were; if you " +
-  "were waiting on the user's answer to a question, ask it again with your ask-user tool.)";
+  "messages that arrived meanwhile are above in the conversation. Pick up where you were. If you " +
+  "had asked the user a question, it is still open: don't ask again, the answer comes as a message.)";
 
 /** A phone push (Pushover; keys from the environment) linking the t4 dashboard. */
 const pushUser = Effect.fn("t4.T4Stalls.pushUser")(function* (title: string, message: string) {
