@@ -37,7 +37,7 @@ const toolInstructions = (availability: boolean | T3CodeToolAvailability): strin
  * Code's prompt has no such rule. A Codex thread on personal polled its child for minutes while
  * a handoff to it sat queued behind its own turn (2026-11-29).
  */
-export const T4_CODEX_WAITING_INSTRUCTIONS = `## Waiting in T3
+const T4_CODEX_WAITING_INSTRUCTIONS = `## Waiting in T3
 
 This overrides your base instructions about not ending the turn and sleeping between checks.
 

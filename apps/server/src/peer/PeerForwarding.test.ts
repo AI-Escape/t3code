@@ -16,6 +16,7 @@ import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -552,7 +553,8 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("brings a repository to a linked environment, only through full access", () =>
+// t4 fork (AI-163): agent threads don't add projects, here or in a linked environment.
+it.effect("does not let an agent thread bring a repository to a linked environment", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const seen = yield* Ref.make<Seen>(nothingSeen);
@@ -562,46 +564,18 @@ it.effect("brings a repository to a linked environment, only through full access
       const register = { title: "t3code", workspaceRoot: "/home/box/t3code" };
 
       yield* linkTo(a.links, b, "full-access");
-      const cloned = yield* a.call("thread:laptop-full", "t3_project_clone", {
-        environmentId: box.environmentId,
-        ...clone,
-      });
-      expect(cloned.structuredContent).toMatchObject({ cwd: clone.destinationPath });
-      const created = yield* a.call("thread:laptop-full", "t3_project_create", {
-        environmentId: box.environmentId,
-        ...register,
-      });
-      expect(created.structuredContent).toMatchObject(register);
-      expect((yield* Ref.get(seen)).clones).toEqual([clone]);
-      expect((yield* Ref.get(seen)).projects).toMatchObject([register]);
-
-      // A plan-mode agent here may not, and nothing leaves.
-      yield* Ref.set(b.bearers, []);
-      const planned = yield* a.call("thread:laptop-plan", "t3_project_create", {
-        environmentId: box.environmentId,
-        ...register,
-      });
-      expect(failureOf(planned)).toMatchObject({ code: "capability_denied" });
-      expect(yield* Ref.get(b.bearers)).toEqual([]);
-
-      // Nor may a full-access agent through a link with less: the box holds it.
-      yield* linkTo(a.links, b, "auto");
       for (const [name, args] of [
         ["t3_project_clone", clone],
         ["t3_project_create", register],
       ] as const) {
-        const refused = yield* a.call("thread:laptop-full", name, {
-          environmentId: box.environmentId,
-          ...args,
-        });
-        const failure = failureOf(refused);
-        expect(failure, name).toMatchObject({ code: "capability_denied" });
-        // The agent's thread is full access; what holds it is the link's access.
-        expect(failure.message, name).toContain("linked environment");
-        expect(failure.message, name).not.toContain("calling thread");
+        // Not offered to an agent thread, so the call is refused as an unknown tool.
+        const refused = yield* a
+          .call("thread:laptop-full", name, { environmentId: box.environmentId, ...args })
+          .pipe(Effect.exit);
+        expect(Exit.isFailure(refused), name).toBe(true);
       }
-      expect((yield* Ref.get(seen)).clones).toHaveLength(1);
-      expect((yield* Ref.get(seen)).projects).toHaveLength(1);
+      expect((yield* Ref.get(seen)).clones).toEqual([]);
+      expect((yield* Ref.get(seen)).projects).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
