@@ -15378,17 +15378,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const backgroundDeadline =
               (yield* Clock.currentTimeMillis) + BACKGROUND_MOVE_TIMEOUT_MS;
             const existing = yield* Ref.get(queryContext);
-            if (existing === null) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver: CLAUDE_PROVIDER,
-                detail: `Claude provider thread ${turnInput.providerThread.id} has no live query.`,
-              });
-            }
             const currentTurn = yield* Ref.get(activeTurn);
-            if (currentTurn?.providerTurnId !== turnInput.providerTurnId) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+            // t4 fork: Claude is not running the turn the steer names - it ended,
+            // or its process is gone - though the record still shows it running
+            // (the record can trail the provider by minutes, AI-165). Declined,
+            // the orchestrator queues the message behind that run; as a protocol
+            // error it was retried five times in two seconds and then dropped,
+            // and usa-rs USA-3606's plan approval never reached the agent
+            // (2026-11-30, a dashboard answer 8 minutes after the turn ended).
+            if (existing === null || currentTurn?.providerTurnId !== turnInput.providerTurnId) {
+              yield* Effect.logInfo("t4: steer declined - Claude is not running that turn", {
+                threadId: turnInput.threadId,
+                providerTurnId: turnInput.providerTurnId,
+                liveQuery: existing !== null,
+                activeProviderTurnId: currentTurn?.providerTurnId ?? null,
+              });
+              return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
                 driver: CLAUDE_PROVIDER,
-                detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
+                providerThreadId: turnInput.providerThread.id,
+                providerTurnId: turnInput.providerTurnId,
               });
             }
             // Claude echoes this uuid once it accepts the steer.
@@ -15519,14 +15527,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           (effect, turnInput) =>
             effect.pipe(
               Effect.scoped,
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterSteerRunError({
-                    driver: CLAUDE_PROVIDER,
-                    providerThreadId: turnInput.providerThread.id,
-                    providerTurnId: turnInput.providerTurnId,
-                    cause,
-                  }),
+              Effect.mapError((cause) =>
+                cause._tag === "ProviderAdapterSteerDeclinedError"
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterSteerRunError({
+                      driver: CLAUDE_PROVIDER,
+                      providerThreadId: turnInput.providerThread.id,
+                      providerTurnId: turnInput.providerTurnId,
+                      cause,
+                    }),
               ),
             ),
         );
