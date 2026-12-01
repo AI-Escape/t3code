@@ -183,6 +183,7 @@ import {
   t4QuestionsAsMessages,
 } from "../../t4/questionsAsMessages.ts";
 import { awaitsOnItsOwn } from "../../t4/autoAwait.ts";
+import * as T4ProviderActivity from "../../t4/providerActivity.ts";
 import { claudeAutoCompactWindowFor, compactAtTokensFor } from "../../t4/threadCompaction.ts";
 import {
   safetyCheckDeclinedNote,
@@ -1841,6 +1842,10 @@ export const layerQueryRunner: Layer.Layer<
                 conversationMissing = true;
               }
             }),
+          ),
+          // t4 fork (AI-165): when the CLI last sent anything, for the stall guard.
+          Stream.tap((message) =>
+            T4ProviderActivity.touch(input.threadId, "received", message.type),
           ),
           Stream.tap((message) =>
             logProtocolEvent({

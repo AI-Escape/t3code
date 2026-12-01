@@ -18,6 +18,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
+import * as T4ProviderActivity from "./providerActivity.ts";
 import * as T4Store from "./T4Store.ts";
 import { isRunning, shortId } from "./T4Threads.ts";
 
@@ -97,6 +98,29 @@ const silentMinutes = Effect.fn("t4.silentMinutes")(function* (
   return minutes >= silenceMinutes ? Math.round(minutes) : undefined;
 });
 
+/**
+ * AI-165: a silent record with recent provider frames is `provider-active` (leave it); frames after
+ * the record ending in a `result` are `finished-unrecorded` (close it quietly); frames after it
+ * without one are `record-behind`; none, or unknown (Codex), is a real `stalled` agent.
+ */
+export function stallDecision(input: {
+  readonly now: number;
+  readonly recordSilentMinutes: number;
+  readonly silenceMinutes: number;
+  readonly activity: T4ProviderActivity.ProviderActivity | undefined;
+}): "provider-active" | "finished-unrecorded" | "record-behind" | "stalled" {
+  const received = input.activity?.received;
+  if (received === undefined) return "stalled";
+  if (input.now - received < input.silenceMinutes * 60_000) return "provider-active";
+  // A minute's slack: the record's own last write and the frame behind it can be seconds apart.
+  const recordedAt = input.now - input.recordSilentMinutes * 60_000;
+  if (received <= recordedAt + 60_000) return "stalled";
+  return input.activity?.lastFrameType === "result" ? "finished-unrecorded" : "record-behind";
+}
+
+/** Threads whose "record behind" warning was logged, so it repeats at most every 10 minutes. */
+const behindWarnedAt = new Map<string, number>();
+
 export const sweep = Effect.gen(function* () {
   const config = yield* T4Config.T4ServerConfig;
   if (!config.stallRecovery.enabled) return;
@@ -110,6 +134,36 @@ export const sweep = Effect.gen(function* () {
     const minutes = yield* silentMinutes(thread, config.stallRecovery.silenceMinutes);
     if (minutes === undefined) continue;
     const now = yield* Clock.currentTimeMillis;
+    // AI-165: a silent record is not a silent agent. While the provider still sends frames,
+    // T3's record of the turn is behind, not the agent stuck: interrupting cut working turns.
+    const activity = T4ProviderActivity.of(thread.id);
+    const agoSeconds = (at: number | undefined) =>
+      at === undefined ? null : Math.round((now - at) / 1000);
+    const stages = {
+      threadId: thread.id,
+      recordSilentMinutes: minutes,
+      receivedSecondsAgo: agoSeconds(activity?.received),
+      pumpedSecondsAgo: agoSeconds(activity?.pumped),
+      readSecondsAgo: agoSeconds(activity?.read),
+      lastFrameType: activity?.lastFrameType ?? null,
+    };
+    const decision = stallDecision({
+      now,
+      recordSilentMinutes: minutes,
+      silenceMinutes: config.stallRecovery.silenceMinutes,
+      activity,
+    });
+    if (decision === "provider-active") {
+      if ((behindWarnedAt.get(thread.id) ?? 0) < now - 10 * 60_000) {
+        behindWarnedAt.set(thread.id, now);
+        yield* Effect.logWarning("t4: turn record behind its provider - left running", stages);
+      }
+      continue;
+    }
+    const finishedUnrecorded = decision === "finished-unrecorded";
+    if (decision !== "stalled") {
+      yield* Effect.logWarning("t4: turn record stopped while its provider worked", stages);
+    }
     const since = DateTime.formatIso(
       DateTime.makeUnsafe(now - config.stallRecovery.repeatHours * 3600_000),
     );
@@ -127,6 +181,13 @@ export const sweep = Effect.gen(function* () {
         Effect.orElseSucceed(() => false),
       );
     if (!interrupted) continue;
+    if (finishedUnrecorded) {
+      yield* Effect.logInfo("t4: closed a finished turn its record had missed", {
+        threadId: shortId(thread.id),
+        minutes,
+      });
+      continue;
+    }
     yield* store.addStall(thread.id, DateTime.formatIso(DateTime.makeUnsafe(now)));
     if (previous.length > 0) {
       yield* Effect.logInfo("t4: stalled again - interrupted, left for the user", {
