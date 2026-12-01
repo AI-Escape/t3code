@@ -9214,6 +9214,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    // Every shell read decodes every row it returns (4,278 on usa-rs, ~1.6 s), and nearly all of
+    // them are unchanged since the last read. A row's decode is reused while its JSON is identical.
+    const decodedThreadPayloads = new Map<
+      string,
+      {
+        readonly json: string;
+        readonly thread: Effect.Success<ReturnType<typeof decodeThreadPayload>>;
+      }
+    >();
+    const decodeThreadRowPayload = Effect.fnUntraced(function* (row: ShellThreadRow) {
+      const cached = decodedThreadPayloads.get(row.thread_id);
+      if (cached !== undefined && cached.json === row.payload_json) return cached.thread;
+      const thread = yield* decodeThreadPayload(row.payload_json);
+      decodedThreadPayloads.set(row.thread_id, { json: row.payload_json, thread });
+      return thread;
+    });
+
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
       Effect.fnUntraced(function* (input: {
@@ -9241,7 +9258,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
         } = input;
-        const thread = yield* decodeThreadPayload(row.payload_json);
+        const thread = yield* decodeThreadRowPayload(row);
         const latestUserAuthoredMessageAt =
           row.latest_user_authored_message_at === null
             ? null
