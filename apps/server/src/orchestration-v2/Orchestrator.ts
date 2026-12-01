@@ -17,6 +17,7 @@ import { threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import { redactKeyTitles } from "../t4/redactTitles.ts";
+import { isCardAnswerMessage } from "../t4/answerReceipts.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -7851,7 +7852,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const sentByUserFromClient =
       command.steerFollowUpOfRunId === undefined &&
       command.createdBy === "user" &&
-      (command.creationSource === "web" || command.creationSource === "mobile") &&
+      (command.creationSource === "web" ||
+        command.creationSource === "mobile" ||
+        // t4 fork (AI-167): a card answer is the user's own send, wherever it was given.
+        isCardAnswerMessage(command)) &&
       command.scheduledTaskId === undefined;
     const heldRunsToRelease =
       sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
@@ -11550,7 +11554,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } = yield* projectionStore
           .getRunningTurnContext(command.threadId)
           .pipe(mapDispatchError(command));
-        if (activeRun && activeProviderTurn && activeProviderThread?.providerSessionId) {
+        // t4 fork (AI-167): an answer to a run Stop already reached queues as the
+        // next turn; steered into the stopping run it was never read.
+        if (
+          activeRun &&
+          activeProviderTurn &&
+          activeProviderThread?.providerSessionId &&
+          !(yield* stopReachedRun(command, command.threadId, activeRun.id))
+        ) {
           const activeSession = yield* providerSessions
             .get(activeProviderThread.providerSessionId)
             .pipe(
