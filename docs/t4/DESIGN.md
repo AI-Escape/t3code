@@ -123,6 +123,10 @@ newline; selecting the message copies it back as a `copy` fence.
 - `launchPresets` — named model selections for `t3_thread_launch` and the
   operator API.
 - `stallRecovery` — enabled, silence minutes (15), repeat window (6 h).
+- `T4_CODEX_ASK_GUARD` (env) — a script Codex's `request_user_input` runs
+  through first, with the PreToolUse payload Claude Code sends its hooks; a
+  refusal is answered to Codex as the reason instead of posting the card
+  (AI-172; t4 sets it to `/defaults/lib/t4-rules-hook`).
 - Existing settings keep their meaning (`sidebarAutoSettle*` off for t4,
   `continueThreadsAfterServerUpdate` on).
 
@@ -179,6 +183,10 @@ bearer token:
 - `POST /api/t4/threads/:id/restore` — unarchive / unsettle / unsnooze
 - `POST /api/t4/resume-limited` — the limited-thread resume
 - `POST /api/t4/threads/:id/message` — operator message
+- `GET /api/t4/threads/:id/context` — what the user typed in the thread, their
+  card answers, what is open, and up to three open threads outside its launch
+  family whose titles look like the same work (AI-172; read by t4's
+  `t4-rules-hook` after a compaction and before a card goes up)
 
 The t4 dashboard and reaper move to these plus V2's read routes, adapted to
 the V2 thread shape. Dashboard features are unchanged.
