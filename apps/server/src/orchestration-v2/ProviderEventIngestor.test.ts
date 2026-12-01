@@ -1874,8 +1874,17 @@ layer("ProviderEventIngestorV2", (it) => {
       const newer = question("newer", "Start the history backfill now?", 10, {
         type: "message",
       });
+      // AI-165: an interrupted run marked this card's item and node interrupted while its
+      // message-mode request stayed pending - still an open card the newer one replaces.
+      const asked = question("stranded", "Ship the sales order links?", 5, { type: "message" });
+      const stranded = {
+        ...asked,
+        node: { ...asked.node, status: "interrupted" as const },
+        item: { ...asked.item, status: "interrupted" as const },
+      };
       yield* seed(older);
       yield* seed(live);
+      yield* seed(stranded);
       yield* seed(newer);
       // A late update of the older card does not close the newer one.
       yield* ask(older);
@@ -1893,6 +1902,7 @@ layer("ProviderEventIngestorV2", (it) => {
         item: projection.turnItems.find((entry) => entry.id === fixture.item.id)?.status,
       });
       assert.deepEqual(statusOf(older), { request: "cancelled", item: "cancelled" });
+      assert.deepEqual(statusOf(stranded), { request: "cancelled", item: "cancelled" });
       assert.deepEqual(statusOf(newer), { request: "pending", item: "waiting" });
       assert.deepEqual(statusOf(live), { request: "pending", item: "waiting" });
     }),
