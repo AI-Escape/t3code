@@ -117,9 +117,8 @@ newline; selecting the message copies it back as a `copy` fence.
   gone (t4's reaper removes clean ones after 48 h settled) gets it back at
   its next turn, flat paths included: its branch is checked out again, or,
   if the branch is gone, a fresh one of that name starts from `origin/HEAD`;
-  then the project's setup script runs (`t4/restoreWorktree.ts`). Upstream
-  recreated only `<worktrees>/<repo>/<branch>` paths from an existing
-  branch, without setup.
+  then upstream's turn start runs the project's setup script (v0.1.12; t4's
+  own copy went in the v0.1.13 merge).
 - `launchPresets` — named model selections for `t3_thread_launch` and the
   operator API.
 - `stallRecovery` — enabled, silence minutes (15), repeat window (6 h).
