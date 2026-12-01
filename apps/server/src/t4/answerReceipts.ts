@@ -28,3 +28,39 @@ export const isCardAnswerMessage = (command: {
   readonly createdBy: string;
   readonly messageId: string;
 }): boolean => command.createdBy === "user" && command.messageId.startsWith("async-answer:");
+
+interface AskedQuestion {
+  readonly id: string;
+  readonly question: string;
+  readonly options: ReadonlyArray<{ readonly label: string }>;
+}
+type GivenAnswers = Readonly<Record<string, string | ReadonlyArray<string>>>;
+
+const picksOf = (answer: string | ReadonlyArray<string> | undefined) =>
+  answer === undefined ? [] : typeof answer === "string" ? [answer] : answer;
+
+/** Whether an answer holds words of the user's own, not only option picks. */
+export const hasOwnWords = (
+  questions: ReadonlyArray<AskedQuestion>,
+  answers: GivenAnswers,
+): boolean =>
+  questions.some((question) =>
+    picksOf(answers[question.id]).some(
+      (pick) => !question.options.some((option) => option.label === pick),
+    ),
+  );
+
+/** An answer that reached a closed card, sent to the agent as a plain message. */
+export const closedCardAnswerText = (
+  questions: ReadonlyArray<AskedQuestion>,
+  answers: GivenAnswers,
+  replaced: boolean,
+): string =>
+  [
+    replaced
+      ? "My answer to your earlier question - you replaced it with a newer one before my answer arrived:"
+      : "More on your question, which was already answered:",
+    ...questions.map(
+      (question) => `${question.question}\n${picksOf(answers[question.id]).join("\n")}`,
+    ),
+  ].join("\n\n");

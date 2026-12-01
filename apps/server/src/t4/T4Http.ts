@@ -57,7 +57,9 @@ import {
   takeResumeSlot,
 } from "./limitResumePace.ts";
 import {
+  closedCardAnswerText,
   dashboardAnswerCommandId,
+  hasOwnWords,
   RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
@@ -886,52 +888,6 @@ export const layer = Layer.mergeAll(
       const records = yield* readRequests;
       const request = records.runtimeRequests.find((candidate) => candidate.id === input.requestId);
       if (request === undefined) return json({ error: "that question is no longer open" }, 409);
-      const commandId = dashboardAnswerCommandId(
-        request.id,
-        input.submissionId,
-        yield* crypto.uuidV4(),
-      );
-      // AI-167: why a closed card can't take this answer, and the card open now.
-      const refusal = Effect.fn("t4.T4Http.answerRefusal")(function* () {
-        const now = yield* readRequests;
-        const status = now.runtimeRequests.find((r) => r.id === request.id)?.status;
-        if (status === "pending") return undefined;
-        const open = now.runtimeRequests.find(
-          (r) => r.status === "pending" && r.kind === "user_input",
-        );
-        return json(
-          {
-            error:
-              status === "resolved"
-                ? RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE
-                : RUNTIME_REQUEST_REPLACED_MESSAGE,
-            ...(open === undefined ? {} : { openRequestId: open.id }),
-          },
-          409,
-        );
-      });
-      const respond = (id: CommandId, answers: Record<string, string | ReadonlyArray<string>>) =>
-        threads
-          .dispatch({
-            type: "runtime-request.respond",
-            commandId: id,
-            threadId,
-            requestId: request.id,
-            answers,
-          })
-          .pipe(Effect.result);
-      const accepted = (replayed: boolean) => {
-        pendingCache = null;
-        return json({ ok: true, ...(replayed ? { replayed: true } : {}) });
-      };
-      // A retry of a submission that already landed replays its first result.
-      if (request.status !== "pending") {
-        if (input.submissionId !== undefined) {
-          const replay = yield* respond(commandId, {});
-          if (replay._tag === "Success" && replay.success.replayed === true) return accepted(true);
-        }
-        return (yield* refusal()) ?? json({ error: "that question is no longer open" }, 409);
-      }
       const item = records.turnItems.find(
         (candidate) =>
           candidate.type === "user_input_request" && candidate.requestId === request.id,
@@ -958,19 +914,96 @@ export const layer = Layer.mergeAll(
           );
         answers[question.id] = answer;
       }
-      let result = yield* respond(commandId, answers);
+      const commandId = dashboardAnswerCommandId(
+        request.id,
+        input.submissionId,
+        yield* crypto.uuidV4(),
+      );
+      const accepted = (extra: Record<string, unknown> = {}) => {
+        pendingCache = null;
+        return json({ ok: true, ...extra });
+      };
+      // AI-167: an answer that reaches a closed card is never lost. A card the
+      // agent replaced gets it as a message (the user may have typed at length);
+      // one already answered gets it only when it holds words beyond its options.
+      const closed = Effect.fn("t4.T4Http.answerClosedCard")(function* () {
+        const now = yield* readRequests;
+        const status = now.runtimeRequests.find((r) => r.id === request.id)?.status;
+        if (status === "pending") return undefined;
+        const open = now.runtimeRequests.find(
+          (r) => r.status === "pending" && r.kind === "user_input",
+        );
+        const openRequestId = open === undefined ? {} : { openRequestId: open.id };
+        const replaced = status !== "resolved";
+        if (!replaced && !hasOwnWords(questions, answers)) {
+          return json({ error: RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE, ...openRequestId }, 409);
+        }
+        const sent = yield* threads
+          .sendToThread({
+            projectId: thread.projectId,
+            commandId: CommandId.make(`${commandId}:as-message`),
+            threadId,
+            messageId: MessageId.make(`message:${commandId}:as-message`),
+            text: closedCardAnswerText(questions, answers, replaced),
+            attachments: [],
+            mode: "auto",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.result);
+        if (sent._tag === "Failure") {
+          yield* Effect.logWarning("t4: answer to a closed card could not be sent as a message", {
+            threadId: shortId(threadId),
+            requestId: request.id,
+            cause: sent.failure,
+          });
+          return json(
+            {
+              error: replaced
+                ? RUNTIME_REQUEST_REPLACED_MESSAGE
+                : RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
+              ...openRequestId,
+            },
+            409,
+          );
+        }
+        return accepted({ deliveredAsMessage: true, ...openRequestId });
+      });
+      const respond = (id: CommandId) =>
+        threads
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: id,
+            threadId,
+            requestId: request.id,
+            answers,
+          })
+          .pipe(Effect.result);
+      // A retry of a submission that already landed replays its first result.
+      if (request.status !== "pending") {
+        if (input.submissionId !== undefined) {
+          const replay = yield* respond(commandId);
+          if (replay._tag === "Success" && replay.success.replayed === true) {
+            return accepted({ replayed: true });
+          }
+        }
+        return (yield* closed()) ?? json({ error: "that question is no longer open" }, 409);
+      }
+      let result = yield* respond(commandId);
       // A failure recorded under this submission (a lock timeout, say) while the
       // card is still open would replay forever: send it once more under a new id.
       if (
         result._tag === "Failure" &&
         result.failure._tag === "OrchestratorCommandPreviouslyRejectedError" &&
-        (yield* refusal()) === undefined
+        (yield* readRequests).runtimeRequests.find((r) => r.id === request.id)?.status === "pending"
       ) {
-        result = yield* respond(CommandId.make(`${commandId}:${yield* crypto.uuidV4()}`), answers);
+        result = yield* respond(CommandId.make(`${commandId}:${yield* crypto.uuidV4()}`));
       }
-      if (result._tag === "Success") return accepted(result.success.replayed === true);
-      const refused = yield* refusal();
-      if (refused !== undefined) return refused;
+      if (result._tag === "Success") {
+        return accepted(result.success.replayed === true ? { replayed: true } : {});
+      }
+      const handled = yield* closed();
+      if (handled !== undefined) return handled;
       const failure = result.failure;
       const reason =
         "detail" in failure && typeof failure.detail === "string"
