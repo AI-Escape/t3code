@@ -594,6 +594,146 @@ it.effect("a one-time task is removed once its turn completes", () =>
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("a one-time task whose run is cancelled before it ran stays due (AI-167)", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+    const projectId = ProjectId.make("project:test");
+    const ended = yield* Deferred.make<void>();
+    const sent = yield* Ref.make<ReadonlyArray<string>>([]);
+    const run = { id: "run:1", status: "cancelled", rootNodeId: "node:root" };
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            sendToThread: (input) =>
+              Ref.update(sent, (all) => [...all, input.messageId]).pipe(Effect.as({} as never)),
+            getThreadShell: () => Effect.succeed(threadShell(projectId)),
+            getProjectThreadRecords: () =>
+              Effect.map(Ref.get(sent), (all) => {
+                const userMessageId = all.at(-1) ?? "";
+                return {
+                  runs: [{ ...run, userMessageId }],
+                  messages: [{ id: userMessageId, runId: run.id }],
+                  turnItems: [],
+                } as never;
+              }),
+            waitForThread: (input) =>
+              Deferred.await(ended).pipe(
+                Effect.as({ threadId: input.threadId, run, timedOut: false } as never),
+              ),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Scheduler.layer,
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        id: ScheduledTaskId.make("task:once-cancelled"),
+        title: "Verify in production",
+        prompt: "Check the deploy",
+        enabled: true,
+        schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+        projectId,
+        threadId: ThreadId.make("thread:once"),
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const retried = service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
+        Stream.filter(
+          (current) => current?.lastRunStatus === "failed" && current.nextRunAt !== null,
+        ),
+        Stream.runHead,
+      );
+      const recorded = yield* Effect.forkChild(retried);
+      yield* TestClock.adjust("2 minutes");
+      assert.lengthOf(yield* Ref.get(sent), 1);
+      yield* Deferred.succeed(ended, undefined);
+      const due = Option.getOrThrow(yield* Fiber.join(recorded));
+      assert.equal(due?.lastRunError, "The run was cancelled.");
+      assert.equal(due?.runCount, 1);
+      yield* TestClock.adjust("3 minutes");
+      assert.lengthOf(yield* Ref.get(sent), 2);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("a run for an archived thread unarchives it and is sent (AI-167)", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:test");
+    const threadId = ThreadId.make("thread:archived-wake");
+    const archived = yield* Ref.make(true);
+    const sent = yield* Ref.make(0);
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(threadShell(projectId)),
+            dispatch: (command) =>
+              command.type === "thread.unarchive"
+                ? Ref.set(archived, false).pipe(Effect.as({ sequence: 1 } as never))
+                : Effect.die(`unexpected ${command.type}`),
+            sendToThread: () =>
+              Ref.get(archived).pipe(
+                Effect.flatMap((isArchived) =>
+                  isArchived
+                    ? Effect.fail(
+                        new ThreadManagementService.ThreadManagementThreadArchivedError({
+                          threadId,
+                        }),
+                      )
+                    : Ref.update(sent, (n) => n + 1).pipe(Effect.as({} as never)),
+                ),
+              ),
+            getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        id: ScheduledTaskId.make("task:archived-wake"),
+        title: "Check-in",
+        prompt: "Check the queue",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId,
+        threadId,
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      // Archived after the task was saved, as auto-archive or the user does.
+      const result = yield* service.runNow({ id: task.id });
+      assert.equal(result.task.lastRunStatus, "succeeded");
+      assert.isFalse(yield* Ref.get(archived));
+      assert.equal(yield* Ref.get(sent), 1);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a paused one-time task run by hand before its time is kept", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));

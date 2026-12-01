@@ -57,6 +57,7 @@ import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as T4Store from "../../t4/T4Store.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../McpToolAccess.testkit.ts";
@@ -637,6 +638,67 @@ it.effect("rejects an unknown organize target instead of archiving the calling t
     ),
   );
 });
+
+it.effect(
+  "a thread the user kept open refuses settle and archive until it is lifted (AI-167)",
+  () => {
+    const dispatched: Array<unknown> = [];
+    const kept = new Map<string, T4Store.T4KeepOpen>([
+      [threadId, { at: "2026-11-29T23:00:00.000Z", by: "user" }],
+    ]);
+    const store = Layer.mock(T4Store.T4Store)({
+      keepOpen: () => Effect.succeed(new Map(kept)),
+      setKeepOpen: (threadId, value) =>
+        Effect.sync(() => (value === null ? kept.delete(threadId) : kept.set(threadId, value))),
+      clearSettleRequest: () => Effect.void,
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (action: string) =>
+        server
+          .callTool({ name: "t3_thread_organize", arguments: { action } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      for (const action of ["settle", "archive"]) {
+        const refused = yield* call(action);
+        expect(refused.isError).toBe(true);
+        expect(JSON.stringify(refused.content)).toContain(
+          "the user asked to keep this thread open",
+        );
+      }
+      expect(dispatched).toEqual([]);
+      yield* call("allow_settle");
+      expect(kept.size).toBe(0);
+      yield* call("archive");
+      expect(dispatched).toMatchObject([{ type: "thread.archive" }]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provideMerge(store),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+              getProjectThreadRecords: ({ threadId: id }) =>
+                Effect.succeed(
+                  McpToolAccessTestkit.idleThreadProjection(
+                    McpToolAccessTestkit.liveThreadShell(id),
+                  ),
+                ),
+              dispatch: (command) => {
+                dispatched.push(command);
+                return Effect.succeed({ sequence: 1 } as never);
+              },
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
 
 it.effect("keeps unexpected handler defects private through the production registration", () =>
   Effect.gen(function* () {

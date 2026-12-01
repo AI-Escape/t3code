@@ -39,6 +39,10 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import {
+  RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
+  RUNTIME_REQUEST_REPLACED_MESSAGE,
+} from "../t4/answerReceipts.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -356,6 +360,23 @@ const layerBase: Layer.Layer<
 
     // A user can answer after terminal normalization reads the pending request.
     // Recheck inside the write transaction so stale cleanup cannot erase answers.
+    /** t4 fork (AI-167): why an answer's request can no longer take it, read inside the write. */
+    const staleRuntimeRequestAnswer = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
+      for (const event of events) {
+        if (event.type !== "runtime-request.updated" || event.payload.status !== "resolved") {
+          continue;
+        }
+        const current = yield* projectionStore.getRuntimeRequest(event.threadId, event.payload.id);
+        if (current === undefined || current.status === "pending") continue;
+        return current.status === "cancelled"
+          ? RUNTIME_REQUEST_REPLACED_MESSAGE
+          : RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE;
+      }
+      return undefined;
+    });
+
     const guardUserInputCancellations =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (events: ReadonlyArray<OrchestrationV2DomainEvent>) {
@@ -848,6 +869,31 @@ const layerBase: Layer.Layer<
                   cancelledEffectIds: [],
                 };
               }
+            }
+          }
+
+          // t4 fork (AI-167): an answer planned while the provider replaced its
+          // question (that write does not take the thread lock) is refused here,
+          // in the write, so one decision is never answered on two cards.
+          if (input.commandType === "runtime-request.respond") {
+            const stale = yield* staleRuntimeRequestAnswer(input.events);
+            if (stale !== undefined) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                status: "rejected",
+                error: stale,
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+              };
             }
           }
 

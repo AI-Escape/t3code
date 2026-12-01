@@ -188,12 +188,25 @@ const Migration0005 = Effect.gen(function* () {
   `;
 });
 
+// Threads the user asked to keep open (AI-167): settle refused, auto-archive skips them.
+const Migration0006 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS t4_keep_open (
+      thread_id TEXT PRIMARY KEY,
+      set_at TEXT NOT NULL,
+      set_by TEXT NOT NULL
+    ) WITHOUT ROWID
+  `;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
   [3, "T4ReleaseQueue", Migration0003],
   [4, "T4WaitersAndToolCalls", Migration0004],
   [5, "T4Roles", Migration0005],
+  [6, "T4KeepOpen", Migration0006],
 ] as const;
 
 const run = Migrator.make({});
