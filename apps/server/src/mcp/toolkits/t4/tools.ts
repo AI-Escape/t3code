@@ -275,7 +275,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
   ...common,
   dependencies: [...common.dependencies, T4ReplyWatch.T4ReplyWatch],
   description:
-    "After you ask a customer, supplier or staff member something (an email, the client's own chat - the client's AGENTS.md says where each answers), be woken when they reply instead of scheduling wakes to look, then END YOUR TURN. t4 runs `check` in your checkout every minute or so at no AI cost; the first time it prints anything you get one message with that output, or one saying nobody replied by `deadline`. `follow: true` keeps watching a conversation (an email thread, an issue chat): every new message wakes you, until `deadline` or `cancel`. `email` builds the check from the user's mailbox (`email replies`). The dashboard shows you as waiting on `who`. Same `who` again replaces that watch; `cancel: true` ends it (for instance when the answer reached you another way).",
+    "After you ask a customer, supplier or staff member something (where each answers: the client's AGENTS.md), be woken when they reply, then END YOUR TURN. t4 runs `check` in your checkout every minute or so at no AI cost; its first output reaches you as one message, or a note at `deadline`. `follow: true`: every new message in the conversation (an email thread, an issue chat) wakes you until `deadline` or `cancel`. `email` builds the check from the user's mailbox. Same `who` replaces that watch; `cancel: true` ends it.",
   parameters: Schema.Struct({
     who: Schema.String.annotate({
       description: 'Who you wait on, as the user knows them: "Dolma", "Korin at Vollrath".',
@@ -288,7 +288,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
     check: Schema.optional(
       Schema.String.annotate({
         description:
-          'A shell command that prints the reply once it exists and nothing before (exit 0 either way), e.g. `usars chat replies USA-3097 --since "$T4_WATCH_SINCE" --from Dolma`. `$T4_WATCH_SINCE` is when you called (with `follow`, the last check that found something). It must return at once, never wait.',
+          'Prints the reply once it exists, nothing before; exit 0; returns at once. `$T4_WATCH_SINCE` is when you called (with `follow`, the last find): `usars chat replies USA-3097 --since "$T4_WATCH_SINCE" --from Dolma`.',
       }),
     ),
     email: Schema.optional(
@@ -319,7 +319,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
     follow: Schema.optional(
       Schema.Boolean.annotate({
         description:
-          "Keep watching after each message instead of ending at the first. `check` must read `$T4_WATCH_SINCE`. Default deadline 7d.",
+          "Keep watching after each message. Default deadline 7d.",
       }),
     ),
     cancel: Schema.optional(Schema.Boolean),
