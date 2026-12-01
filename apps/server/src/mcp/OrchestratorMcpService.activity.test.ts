@@ -1474,94 +1474,13 @@ it("requestSecret opens a file card unless the agent asks for a secretRef", asyn
   expect(deliveries).toEqual(["file", "file", null]);
 });
 
-it("requestSecret closes its card when the call is aborted while the card is being recorded", async () => {
-  const statuses: Array<string> = [];
-  const projection = () =>
-    ({
-      thread: baseThread({
-        threadId: parentThreadId,
-        title: "Parent",
-        instanceId: parentInstanceId,
-        model: "gpt-5.4",
-      }),
-      runs: [
-        { ...makeRun({ id: activeRunId, ordinal: 1, status: "running" }), rootNodeId: taskId },
-      ],
-      visibleTurnItems: [],
-      turnItems: [],
-      providerTurns: [],
-      runtimeRequests: [],
-      messages: [],
-      contextTransfers: [],
-      subagents: [],
-      updatedAt: now,
-    }) as unknown as OrchestrationV2ThreadProjection;
-
-  await Effect.gen(function* () {
-    const recorded = yield* Deferred.make<void>();
-    const release = yield* Deferred.make<void>();
-    const layer = layerOrchestratorService.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
-            getThreadRecords: () => Effect.sync(projection),
-            getThreadShell: () =>
-              Effect.sync(() => projection().thread as unknown as OrchestrationV2ThreadShell),
-            // The pending card is stored before the dispatch returns to the caller.
-            dispatch: (command) =>
-              Effect.gen(function* () {
-                if (command.type !== "secret_request.record") return {} as never;
-                statuses.push(command.secretStatus);
-                if (command.secretStatus === "pending") {
-                  yield* Deferred.succeed(recorded, undefined);
-                  yield* Deferred.await(release);
-                }
-                return {} as never;
-              }),
-          } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
-          ServerSettings.layerTest(),
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([]),
-          } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
-          Layer.mock(ProjectService.ProjectService)({}),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
-          NodeCrypto.layer,
-        ),
-      ),
-    );
-    yield* Effect.gen(function* () {
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const request = yield* service
-        .requestSecret(makeScope(), {
-          label: "Staging password",
-          reason: "Signs in the QA account.",
-        })
-        .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(recorded);
-      const abort = yield* Fiber.interrupt(request).pipe(
-        Effect.forkChild({ startImmediately: true }),
-      );
-      yield* Deferred.succeed(release, undefined);
-      yield* Fiber.join(abort);
-    }).pipe(Effect.provide(Layer.merge(layer, TestClock.layer())));
-  }).pipe(Effect.runPromise);
-
-  expect(statuses).toEqual(["pending", "cancelled"]);
-});
-
-it("requestSecret delivers a fields card as one file per field", async () => {
+// t4 fork: the card stays open and the files arrive as a message (SecretRequests.answer).
+it("requestSecret opens a fields card as a file request", async () => {
   const dispatched: Array<{
     readonly type: string;
     readonly turnItemId?: string;
     readonly secretStatus?: string;
   }> = [];
-  const files = {
-    email: "/home/user/.t3/userdata/secrets/files/0123456789abcdef0123456789abcdef",
-    password: "/home/user/.t3/userdata/secrets/files/fedcba9876543210fedcba9876543210",
-  };
   const projection = () => {
     const card = dispatched.find((command) => command.type === "secret_request.record");
     return {
@@ -1578,7 +1497,7 @@ it("requestSecret delivers a fields card as one file per field", async () => {
       turnItems:
         card === undefined
           ? []
-          : [{ type: "secret_request", id: card.turnItemId, secretStatus: "saved" }],
+          : [{ type: "secret_request", id: card.turnItemId, secretStatus: "pending" }],
       runtimeRequests: [],
       messages: [],
       contextTransfers: [],
@@ -1600,9 +1519,7 @@ it("requestSecret delivers a fields card as one file per field", async () => {
           getProviders: Effect.succeed([]),
         } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
         Layer.mock(ProjectService.ProjectService)({}),
-        Layer.mock(SecretRequests.SecretRequests)({
-          saveToFile: () => Effect.succeed({ files }),
-        }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
@@ -1635,7 +1552,7 @@ it("requestSecret delivers a fields card as one file per field", async () => {
       reason: "Signs in the QA account.",
       fields,
     });
-    expect(result).toEqual({ status: "saved", files });
+    expect(result.status).toBe("pending");
     expect(dispatched[0]).toMatchObject({
       type: "secret_request.record",
       secretStatus: "pending",
