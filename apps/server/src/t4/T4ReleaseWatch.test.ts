@@ -71,6 +71,7 @@ const harness = (opts: {
   compare?: string;
   prState?: object;
   prList?: ReadonlyArray<object>;
+  row?: Partial<T4Store.T4ReleaseRow>;
 }) => {
   const meta = new Map<string, string>();
   const delivered: Array<{ to: string; text: string }> = [];
@@ -93,11 +94,12 @@ const harness = (opts: {
     stagedAt: null,
     shippedAt: null,
     updatedAt: "2026-12-01T10:30:00.000Z",
+    ...opts.row,
   };
   const layer = Layer.mergeAll(
     Layer.mock(T4Store.T4Store)({
       releaseQueue: () => Effect.succeed([row]),
-      releaseWaiters: () => Effect.succeed([{ projectId: "p1", pr: 4181, threadId: "t-waiter" }]),
+      releaseWaiters: () => Effect.succeed([{ projectId: "p1", pr: row.pr, threadId: "t-waiter" }]),
       releaseManagers: () => Effect.succeed(new Map([["p1", "t-rm"]])),
       meta: (key: string) => Effect.succeed(meta.get(key)),
       setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
@@ -246,6 +248,43 @@ describe("t4 release watch: sweep", () => {
       // The only promotion predates the PR: not live, however much later deploys ran.
       expect(h.delivered).toEqual([]);
       expect(h.updates).toEqual([]);
+    }),
+  );
+
+  it.effect("leaves held rows and another repo's PR numbers alone (usa-rs, 12-02)", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-02T21:46:00Z"));
+      const runs = [
+        {
+          workflowName: "Build & Deploy backend (ECR → ECS)",
+          displayTitle: `automatic-backend-production:${LATER}:1:1`,
+          event: "workflow_dispatch",
+          updatedAt: "2026-12-02T21:32:00Z",
+        },
+      ];
+      // Held for a staff decision: its code is live, the release manager still holds it.
+      const held = harness({ runs, row: { pr: 4424, state: "held" } });
+      yield* T4ReleaseWatch.sweep.pipe(Effect.provide(held.layer));
+      expect(held.updates).toEqual([]);
+      expect(held.delivered).toEqual([]);
+      expect(held.gh.some((a) => a.startsWith("pr view"))).toBe(false);
+      // A theme-repo PR queued in November; this repo's PR of that number merged in August.
+      const foreign = harness({
+        runs,
+        row: { pr: 741, state: "queued", queuedAt: "2026-11-24T19:15:00.000Z" },
+        prState: {
+          state: "MERGED",
+          mergedAt: "2026-08-04T23:17:57Z",
+          baseRefName: "main",
+          mergeCommit: { oid: MERGE },
+        },
+      });
+      yield* T4ReleaseWatch.sweep.pipe(Effect.provide(foreign.layer));
+      expect(foreign.updates).toEqual([]);
+      expect(foreign.delivered).toEqual([]);
+      expect(
+        T4ReleaseWatch.foreignPr({ queuedAt: "2026-11-21T06:12:00Z" }, "2026-11-21T02:42:19Z"),
+      ).toBe(false);
     }),
   );
 

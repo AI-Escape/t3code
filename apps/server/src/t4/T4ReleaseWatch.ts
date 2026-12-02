@@ -77,6 +77,16 @@ export const deployedSha = (run: Run) =>
   run.headSha ??
   "";
 
+/** A PR this repo merged two days or more before the row was queued is another repo's PR. */
+const FOREIGN_MS = 2 * 86_400_000;
+export const foreignPr = (
+  row: Pick<T4Store.T4ReleaseRow, "queuedAt"> | undefined,
+  mergedAt: string | null | undefined,
+) =>
+  row !== undefined &&
+  typeof mergedAt === "string" &&
+  Date.parse(mergedAt) < Date.parse(row.queuedAt) - FOREIGN_MS;
+
 /** compare(base...head) answers whether head contains base; kept for the server's life. */
 const contains = new Map<string, boolean>();
 
@@ -191,6 +201,9 @@ export const sweep = Effect.gen(function* () {
     if (deploys.length === 0) continue;
 
     for (const { pr, row } of prs) {
+      // Held is the release manager's call (a user-gated promotion, a revert, a wait on staff):
+      // the watch never overrides it.
+      if (row?.state === "held") continue;
       const key = cacheKey(projectId, pr);
       const stored = yield* store.meta(key).pipe(Effect.orElseSucceed(() => undefined));
       let cache: Cache =
@@ -223,7 +236,11 @@ export const sweep = Effect.gen(function* () {
           ? yield* decodePrView(viewJson).pipe(Effect.orElseSucceed(() => undefined))
           : undefined;
         if (view?.state === "CLOSED") cache = { ...cache, closed: true };
-        else if (view?.state === "MERGED" && view.mergeCommit) {
+        else if (view?.state === "MERGED" && view.mergeCommit && foreignPr(row, view.mergedAt)) {
+          // Merged long before it was queued: the same number in this repo, not the owner's PR
+          // (another repo's PR filed in this queue). Never look at it again.
+          cache = { ...cache, closed: true };
+        } else if (view?.state === "MERGED" && view.mergeCommit) {
           if (view.baseRefName === defaultBranch) {
             cache = { ...cache, mergeSha: view.mergeCommit.oid, mergedAt: view.mergedAt ?? null };
           } else if (view.baseRefName) {
@@ -353,7 +370,6 @@ export const sweep = Effect.gen(function* () {
 
       if (
         row !== undefined &&
-        row.state !== "held" &&
         cache.mergedAt !== null &&
         cache.rmToldAt === null &&
         now - Date.parse(cache.mergedAt) >= RM_AFTER_MS
