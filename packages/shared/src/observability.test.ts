@@ -158,7 +158,7 @@ describe("truncateTraceAttributes", () => {
 });
 
 describe("observability", () => {
-  it.effect("samples only fast successful routine spans in the local file", () =>
+  it.effect("samples fast successful routine spans, and any span under a millisecond", () =>
     Effect.gen(function* () {
       const names: Array<string> = [];
       const delegates: Array<Tracer.Span> = [];
@@ -184,22 +184,24 @@ describe("observability", () => {
           },
         }),
       });
-      for (const name of ["fast", "routine", "sample", "slow", "failed", "logged", "other"]) {
+      const all = ["fast", "routine", "sample", "slow", "failed", "logged", "other", "quick"];
+      for (const name of all) {
         const span = yield* Effect.makeSpan(name).pipe(
           Effect.provideService(Tracer.Tracer, tracer),
         );
         if (name === "routine") span.attribute("t3.trace.routine", true);
-        else if (name !== "other") span.attribute("db.system.name", "sqlite");
+        else if (name !== "other" && name !== "quick") span.attribute("db.system.name", "sqlite");
         if (name === "logged") span.event("diagnostic", span.status.startTime);
         span.end(
-          span.status.startTime + (name === "slow" ? 10_000_000n : 9_999_999n),
+          span.status.startTime +
+            (name === "slow" ? 10_000_000n : name === "quick" ? 999_999n : 9_999_999n),
           name === "failed" ? Exit.fail("busy") : Exit.void,
         );
       }
       assert.deepEqual(names, ["sample", "slow", "failed", "logged", "other"]);
       assert.deepEqual(
         delegates.map((span) => span.status._tag),
-        Array(7).fill("Ended"),
+        Array(all.length).fill("Ended"),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
