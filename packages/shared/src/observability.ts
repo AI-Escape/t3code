@@ -600,6 +600,7 @@ export const withoutRoutineSpans = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   });
 
 const SLOW_ROUTINE_SPAN_NANOS = 10_000_000n;
+const FAST_SPAN_NANOS = 1_000_000n;
 
 class LocalFileSpan implements Tracer.Span {
   readonly _tag = "Span";
@@ -662,12 +663,16 @@ class LocalFileSpan implements Tracer.Span {
 
   // Keyed per span: background fibers share the boot trace, and recurring ticks reuse one parent span.
   private isDroppableRoutine(endTime: bigint, exit: Exit.Exit<unknown, unknown>): boolean {
+    const nanos = endTime - this.status.startTime;
     return (
-      (this.attributes.get("db.system.name") === "sqlite" ||
+      (((this.attributes.get("db.system.name") === "sqlite" ||
         this.attributes.get(ROUTINE_ATTRIBUTE) === true) &&
+        nanos < SLOW_ROUTINE_SPAN_NANOS) ||
+        // t4 fork (AI-176): any span done in under a millisecond is sampled like a routine one.
+        // On usa-rs they were a quarter of the trace's bytes, written from the main thread.
+        nanos < FAST_SPAN_NANOS) &&
       ExitRuntime.isSuccess(exit) &&
       this.events.length === 0 &&
-      endTime - this.status.startTime < SLOW_ROUTINE_SPAN_NANOS &&
       !this.spanId.endsWith("00")
     );
   }
