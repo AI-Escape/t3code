@@ -73,11 +73,15 @@ type Shell = OrchestrationV2ThreadShell;
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
 const PENDING_CACHE_MS = 15_000;
-let pendingCache: {
-  readonly fingerprint: string;
-  readonly at: number;
-  readonly pending: ReadonlyArray<Record<string, unknown>>;
-} | null = null;
+/** Each waiting thread's rows, while that thread is unchanged (AI-176). */
+const pendingByThread = new Map<
+  string,
+  {
+    readonly key: string;
+    readonly at: number;
+    readonly rows: ReadonlyArray<Record<string, unknown>>;
+  }
+>();
 
 /** The request's session, or a 401/403 response to return instead. */
 const authorize = Effect.fn("t4.T4Http.authorize")(function* (
@@ -307,21 +311,23 @@ export const layer = Layer.mergeAll(
           thread.archivedAt === null,
       );
       // The dashboard and its push loop poll this every few seconds and every
-      // waiting thread costs two reads: reuse the last answer while the same
-      // threads wait, unchanged, for at most PENDING_CACHE_MS.
+      // waiting thread costs two reads: a thread's rows are reused while it is
+      // unchanged, for at most PENDING_CACHE_MS. Per thread, so one thread that
+      // changes no longer re-reads all of them (usa-rs: 31 waiting, AI-176).
       const now = yield* Clock.currentTimeMillis;
-      const fingerprint = waiting
-        .map((thread) => `${thread.id}@${DateTime.formatIso(thread.updatedAt)}`)
-        .join("|");
-      if (
-        pendingCache !== null &&
-        pendingCache.fingerprint === fingerprint &&
-        now - pendingCache.at < PENDING_CACHE_MS
-      ) {
-        return json({ pending: pendingCache.pending });
+      const waitingIds = new Set<string>(waiting.map((thread) => thread.id));
+      for (const id of pendingByThread.keys()) {
+        if (!waitingIds.has(id)) pendingByThread.delete(id);
       }
-      const pending: Array<Record<string, unknown>> = [];
+      const all: Array<Record<string, unknown>> = [];
       for (const thread of waiting) {
+        const key = `${DateTime.formatIso(thread.updatedAt)}|${thread.activeRunId ?? ""}|${thread.pendingRuntimeRequest?.id ?? ""}`;
+        const cached = pendingByThread.get(thread.id);
+        if (cached !== undefined && cached.key === key && now - cached.at < PENDING_CACHE_MS) {
+          all.push(...cached.rows);
+          continue;
+        }
+        const pending: Array<Record<string, unknown>> = [];
         // Only the item types read below, and tool calls of the running turn
         // alone: a release manager's whole history is 200+ MB, and the
         // dashboard polls this every few seconds.
@@ -425,9 +431,11 @@ export const layer = Layer.mergeAll(
             });
           }
         }
+        pendingByThread.set(thread.id, { key, at: now, rows: pending });
+        all.push(...pending);
       }
-      pendingCache = { fingerprint, at: now, pending };
-      return json({ pending });
+
+      return json({ pending: all });
     }),
   ),
 
@@ -987,7 +995,7 @@ export const layer = Layer.mergeAll(
         yield* crypto.uuidV4(),
       );
       const accepted = (extra: Record<string, unknown> = {}) => {
-        pendingCache = null;
+        pendingByThread.clear();
         return json({ ok: true, ...extra });
       };
       // AI-167: an answer that reaches a closed card is never lost. A card the
@@ -1113,7 +1121,7 @@ export const layer = Layer.mergeAll(
           answered.reason === "agent_stopped";
         return json({ error: answered.message }, gone ? 409 : 500);
       }
-      pendingCache = null;
+      pendingByThread.clear();
       return json({ ok: true });
     }),
   ),
