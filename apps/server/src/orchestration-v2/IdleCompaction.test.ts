@@ -8,9 +8,11 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -221,6 +223,36 @@ describe("idleCompactionWindow", () => {
       },
     ];
     expect(idleCompactionWindow(delegating, NOW_MS)?.runId).toBe(runId);
+  });
+
+  it("compacts under t4's lower floor", () => {
+    const small = records({ cacheExpiresInMs: 60 * MINUTE_MS, usedTokens: 120_000 });
+    expect(idleCompactionWindow(small, NOW_MS)).toBeNull();
+    expect(idleCompactionWindow(small, NOW_MS, 100_000)?.runId).toBe(runId);
+  });
+
+  it("compacts while a message-mode question waits, not while a live request does", () => {
+    const asking = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+    const request = {
+      id: RuntimeRequestId.make("request-1"),
+      nodeId: NodeId.make("root-node"),
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input" as const,
+      status: "pending" as const,
+      responseCapability: { type: "message" as const },
+      createdAt: at(-MINUTE_MS),
+      resolvedAt: null,
+    };
+    asking.runtimeRequests = [request];
+    expect(idleCompactionWindow(asking, NOW_MS)?.runId).toBe(runId);
+    asking.runtimeRequests = [
+      {
+        ...request,
+        responseCapability: { type: "live", providerSessionId: ProviderSessionId.make("s") },
+      },
+    ];
+    expect(idleCompactionWindow(asking, NOW_MS)).toBeNull();
   });
 });
 

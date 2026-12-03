@@ -41,6 +41,7 @@ export function idleCompactionWindow(
     contextTransfers,
   }: IdleCompactionRecords,
   nowMs: number,
+  minContextTokens: number = MIN_CONTEXT_TOKENS,
 ): {
   readonly runId: (typeof runs)[number]["id"];
   readonly startMs: number;
@@ -63,7 +64,13 @@ export function idleCompactionWindow(
   // Never compact a compaction, so one idle spell compacts at most once.
   if (message === undefined || message.text.trim().toLowerCase() === "/compact") return null;
   if (
-    runtimeRequests.some((request) => request.status === "pending") ||
+    // t4 fork (AI-181): a message-mode question outlives its turn and is answered by a message, so
+    // a thread waiting on the user's card still compacts; a live request needs this session.
+    runtimeRequests.some(
+      (request) =>
+        request.status === "pending" &&
+        (request.kind !== "user_input" || request.responseCapability.type !== "message"),
+    ) ||
     // A pending merge-back belongs to the user's next message.
     contextTransfers.some(
       (transfer) =>
@@ -99,7 +106,7 @@ export function idleCompactionWindow(
     .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
     .map((turn) => turn.tokenUsage!)
     .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-  if ((usages[0]?.usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
+  if ((usages[0]?.usedTokens ?? 0) < minContextTokens) return null;
   // A request served fully from cache creates no cache entry and reports no
   // TTL, but it still refreshes the cache. Treat it as unknown and skip.
   const expiresAt = usages[0]?.promptCacheExpiresAt;

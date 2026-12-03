@@ -5,6 +5,7 @@ import { inQuietHours, mergeItems, triggerMessage } from "./T4Roles.ts";
 import {
   claudeAutoCompactWindowFor,
   compactAtTokensFor,
+  hasOwnCompactionPoint,
   setThreadCompaction,
 } from "./threadCompaction.ts";
 
@@ -90,6 +91,12 @@ describe("t4 roles", () => {
     assert.equal(compactAtTokensFor("other"), undefined);
     assert.equal(compactAtTokensFor(null), undefined);
     assert.equal(claudeAutoCompactWindowFor(150_000), "183000");
-    setThreadCompaction(new Map());
+    setThreadCompaction(new Map([["t4-rm-1", 150_000]]), { defaultAt: 250_000 });
+    assert.equal(compactAtTokensFor("t4-rm-1"), 150_000);
+    assert.equal(compactAtTokensFor("other"), 250_000);
+    assert.equal(hasOwnCompactionPoint("other"), false);
+    assert.equal(hasOwnCompactionPoint("t4-rm-1"), true);
+    setThreadCompaction(new Map(), { defaultAt: 0 });
+    assert.equal(compactAtTokensFor("other"), undefined);
   });
 });
