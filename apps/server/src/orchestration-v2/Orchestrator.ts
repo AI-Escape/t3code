@@ -34,7 +34,7 @@ import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   MessageId,
-  type NodeId,
+  NodeId,
   type ModelSelection,
   OrchestrationV2Command,
   type OrchestrationV2InternalCommand,
@@ -701,6 +701,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "queued-run.cancel":
     case "queued-run.edit":
     case "runtime-request.respond":
+    case "runtime-request.ask":
     case "runtime-request.delivery.fail":
     case "thread.user-input.dismiss":
     case "checkpoint.rollback":
@@ -11175,6 +11176,138 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const dispatchMessageQuestion = Effect.fn("Orchestrator.dispatchMessageQuestion")(function* (
+    command: Extract<OrchestrationV2InternalCommand, { readonly type: "runtime-request.ask" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const { threadId, questions } = command;
+    const { run, providerThread, providerTurn } = yield* projectionStore
+      .getRunningTurnContext(threadId)
+      .pipe(mapDispatchError(command));
+    const providerSessionId = providerThread?.providerSessionId;
+    if (
+      run?.rootNodeId == null ||
+      providerTurn === undefined ||
+      providerThread === undefined ||
+      providerSessionId == null ||
+      !(yield* providerSessions.ownsMcpCredential({
+        providerSessionId,
+        threadId,
+        mcpCredentialId: command.mcpCredentialId,
+      }))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Asking a question requires an active turn owned by this provider session.",
+      });
+    }
+    const ordinal = yield* projectionStore
+      .getNextTurnItemOrdinal(threadId)
+      .pipe(mapDispatchError(command));
+    const { driver, providerInstanceId } = providerThread;
+    const requestId = yield* idAllocator.allocate
+      .runtimeRequest({ driver })
+      .pipe(mapDispatchError(command));
+    const nodeId = NodeId.make(`node:${requestId}`);
+    const now = yield* DateTime.now;
+    const emitEvent = emit(events, command);
+    const base = { threadId, driver, providerInstanceId, providerSessionId, occurredAt: now };
+    const current = { ...base, runId: run.id, nodeId };
+    yield* emitEvent({
+      ...current,
+      type: "node.updated",
+      payload: {
+        id: nodeId,
+        threadId,
+        runId: run.id,
+        parentNodeId: run.rootNodeId,
+        rootNodeId: run.rootNodeId,
+        kind: "user_input_request",
+        status: "waiting",
+        countsForRun: false,
+        providerThreadId: providerThread.id,
+        providerTurnId: providerTurn.id,
+        nativeItemRef: null,
+        runtimeRequestId: requestId,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    yield* emitEvent({
+      ...current,
+      type: "runtime-request.updated",
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: providerTurn.id,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "message" },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    yield* emitEvent({
+      ...current,
+      type: "turn-item.updated",
+      payload: {
+        id: TurnItemId.make(`turn-item:${requestId}`),
+        threadId,
+        runId: run.id,
+        nodeId,
+        providerThreadId: providerThread.id,
+        providerTurnId: providerTurn.id,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        status: "waiting",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "user_input_request",
+        requestId,
+        questions,
+        responseMode: "message",
+      },
+    });
+    const open = yield* projectionStore
+      .getPendingMessageUserInputs(threadId)
+      .pipe(mapDispatchError(command));
+    for (const request of open.runtimeRequests) {
+      yield* emitEvent({
+        type: "runtime-request.updated",
+        threadId,
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload: { ...request, status: "cancelled", resolvedAt: now },
+      });
+    }
+    for (const node of open.nodes) {
+      yield* emitEvent({
+        type: "node.updated",
+        threadId,
+        nodeId: node.id,
+        ...(node.runId === null ? {} : { runId: node.runId }),
+        occurredAt: now,
+        payload: { ...node, status: "cancelled", completedAt: now },
+      });
+    }
+    for (const item of open.turnItems) {
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId,
+        ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+        ...(item.runId === null ? {} : { runId: item.runId }),
+        occurredAt: now,
+        payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+      });
+    }
+  });
+
   const dispatchSecretRequestRecord = Effect.fn("orchestrationV2.dispatch.secretRequestRecord")(
     function* (
       command: Extract<OrchestrationV2InternalCommand, { readonly type: "secret_request.record" }>,
@@ -16528,6 +16661,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "runtime-request.delivery.fail":
         yield* dispatchRuntimeRequestDeliveryFail(command, events);
+        break;
+      case "runtime-request.ask":
+        yield* dispatchMessageQuestion(command, events);
         break;
       case "thread.background-work.settle":
         yield* dispatchBackgroundWorkSettle(command, events, effects);

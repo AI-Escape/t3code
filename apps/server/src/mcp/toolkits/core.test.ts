@@ -457,10 +457,66 @@ it.effect("captures send_to_user results for providers that drop MCP outputs", (
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(McpProviderSessions.layer),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(NodeCrypto.layer),
       ),
     ),
   ),
 );
+
+it.effect("posts a durable question using the calling provider session", () => {
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const result = yield* server
+      .callTool({
+        name: "request_user_input_async",
+        arguments: {
+          questions: [{ header: "Plan", question: "Proceed?", options: [{ label: "Approve" }] }],
+        },
+      })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      message: expect.stringContaining("End your turn"),
+    });
+    expect(dispatched).toMatchObject([
+      {
+        type: "runtime-request.ask",
+        threadId,
+        mcpCredentialId: scope.thread?.providerSessionId,
+        questions: [
+          {
+            id: "question-1",
+            header: "Plan",
+            question: "Proceed?",
+            options: [{ label: "Approve", description: "Approve" }],
+            allowCustomAnswer: true,
+          },
+        ],
+      },
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerMessageToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: 1, storedEvents: [] };
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("records only failed calls of tools that hand off no work", () => {
   // Recording runs detached from the tool response, so the first event is awaited.

@@ -6,6 +6,7 @@ import {
   type ProviderSetupError,
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { REQUEST_USER_INPUT_ASYNC_TOOL_NAME } from "@t3tools/shared/toolOutput";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -234,6 +235,9 @@ export function makeAntigravityAcpAdapterFlavor(
     supportsNativeGoals: options.supportsNativeGoals ?? Effect.succeed(false),
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,
+    providerMcpInstructions: `## Questions and waiting in T3
+
+Use the t3-code MCP tool \`${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` for user decisions. It opens a card on the user's dashboard and phone and returns immediately. End the turn with your full brief as the final reply, including the decision, relevant links, and screenshots. The user's answer arrives as the next message. For T3 handoffs, checks, deploys, or scheduled wakes, set the watch and end the turn so the next message can resume it.`,
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>

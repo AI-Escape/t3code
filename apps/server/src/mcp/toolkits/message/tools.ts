@@ -1,5 +1,10 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
-import { SEND_TO_USER_MAX_LENGTH, SEND_TO_USER_TOOL_NAME } from "@t3tools/shared/toolOutput";
+import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
+  SEND_TO_USER_MAX_LENGTH,
+  SEND_TO_USER_TOOL_NAME,
+} from "@t3tools/shared/toolOutput";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
@@ -37,4 +42,38 @@ const SendToUserTool = Tool.make(SEND_TO_USER_TOOL_NAME, {
   // Claude Code defers MCP tools behind ToolSearch; Anthropic says to declare this from the first request.
   .annotate(Tool.Meta, { "anthropic/alwaysLoad": true });
 
-export const MessageToolkit = Toolkit.make(SendToUserTool);
+const shortText = TrimmedNonEmptyString.check(Schema.isMaxLength(300));
+const RequestUserInputAsyncTool = Tool.make(REQUEST_USER_INPUT_ASYNC_TOOL_NAME, {
+  description:
+    "Post a question card in your T3 thread. It returns immediately and the answer arrives as a new message. End your turn with the full brief the user needs to answer, including any relevant links and screenshots.",
+  parameters: Schema.Struct({
+    questions: Schema.NonEmptyArray(
+      Schema.Struct({
+        header: shortText,
+        question: TrimmedNonEmptyString.check(Schema.isMaxLength(2000)),
+        options: Schema.optional(
+          Schema.Array(
+            Schema.Struct({
+              label: shortText,
+              description: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(2000))),
+            }),
+          ).check(Schema.isMaxLength(10)),
+        ),
+      }),
+    ).check(Schema.isMaxLength(10)),
+  }),
+  success: Schema.Struct({ message: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SecureRandom.SecureRandom,
+  ],
+})
+  .annotate(Tool.Title, "Ask the user a question")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+export const MessageToolkit = Toolkit.make(SendToUserTool, RequestUserInputAsyncTool);

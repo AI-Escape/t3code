@@ -2631,6 +2631,159 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       }),
   );
 
+  it.effect("opens a message question for the owning turn and resumes it after the turn ends", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("runtime-message-question");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("message-question-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        projectId: ProjectId.make("message-question-project"),
+        title: "Message question",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("message-question-first"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        messageId: MessageId.make("message-question-first"),
+        text: "Ask before implementing.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      });
+      const initial = yield* orchestrator.getThreadProjection(threadId);
+      const run = initial.runs[0]!;
+      const providerThread = initial.providerThreads[0]!;
+      const now = yield* DateTime.now;
+      const providerTurn = {
+        id: ProviderTurnId.make("message-question-turn"),
+        providerThreadId: providerThread.id,
+        nodeId: run.rootNodeId!,
+        runAttemptId: run.activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "running" as const,
+        startedAt: now,
+        completedAt: null,
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("message-question-running"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "running", startedAt: now },
+          },
+          {
+            id: EventId.make("message-question-turn"),
+            type: "provider-turn.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: providerTurn,
+          },
+        ],
+      });
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const mcpCredentialId = "message-question-mcp-credential";
+      const ownership = vi
+        .spyOn(sessions, "ownsMcpCredential")
+        .mockImplementation((input) =>
+          Effect.succeed(
+            input.threadId === threadId &&
+              input.providerSessionId === providerThread.providerSessionId &&
+              input.mcpCredentialId === mcpCredentialId,
+          ),
+        );
+      yield* Effect.addFinalizer(() => Effect.sync(() => ownership.mockRestore()));
+      const ask = {
+        type: "runtime-request.ask",
+        commandId: CommandId.make("message-question-ask"),
+        threadId,
+        mcpCredentialId,
+        questions: [
+          { id: "plan", header: "Plan", question: "Build the integration?", options: [] },
+        ],
+      } as const;
+      const stale = yield* orchestrator
+        .dispatch({
+          ...ask,
+          commandId: CommandId.make("message-question-stale"),
+          mcpCredentialId: "stale-mcp-credential",
+        })
+        .pipe(Effect.result);
+      assert.equal(stale._tag, "Failure");
+      yield* orchestrator.dispatch(ask);
+      yield* orchestrator.dispatch({
+        ...ask,
+        commandId: CommandId.make("message-question-replace"),
+      });
+      const pending = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        pending.runtimeRequests.filter((request) => request.status === "cancelled").length,
+        1,
+      );
+      const request = pending.runtimeRequests.find((candidate) => candidate.status === "pending")!;
+      assert.deepEqual(request.responseCapability, { type: "message" });
+      assert.equal(request.providerTurnId, providerTurn.id);
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("message-question-turn-ended"),
+            type: "provider-turn.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...providerTurn, status: "completed", completedAt: now },
+          },
+          {
+            id: EventId.make("message-question-run-ended"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      const commandId = CommandId.make("message-question-answer");
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId,
+        threadId,
+        requestId: request.id,
+        answers: { plan: "Approve" },
+      });
+      const answered = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        answered.runtimeRequests.find((candidate) => candidate.id === request.id)?.status,
+        "resolved",
+      );
+      assert.equal(
+        answered.messages.find((message) => message.text.endsWith("Approve"))?.text,
+        "Build the integration?\nApprove",
+      );
+      assert.deepEqual(
+        (yield* outbox.listByCommandId(commandId)).map(({ request }) => request.type),
+        ["provider-turn.start"],
+      );
+    }),
+  );
+
   it.effect("answers an async question after its provider exits and commits the answer once", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

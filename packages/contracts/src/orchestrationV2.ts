@@ -4035,10 +4035,14 @@ const OrchestrationV2InternalCommand = Schema.Union([
       }),
     ),
   }),
-  /**
-   * Internal so no client can mark a request saved without the value being
-   * stored.
-   */
+  Schema.Struct({
+    type: Schema.Literal("runtime-request.ask"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    mcpCredentialId: TrimmedNonEmptyString,
+    questions: Schema.NonEmptyArray(OrchestrationV2UserInputQuestion),
+  }),
+  /** Internal so no client can mark a request saved without the value being stored. */
   Schema.Struct({
     type: Schema.Literal("secret_request.record"),
     commandId: CommandId,

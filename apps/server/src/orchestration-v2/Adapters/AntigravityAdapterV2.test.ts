@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ChatFileAttachment,
+  EnvironmentId,
   MessageId,
   NodeId,
   ProjectId,
@@ -3266,10 +3267,22 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           cwd: workspace,
         });
         const threadId = ThreadId.make("thread-antigravity-system-prompt");
+        const providerSessionId = ProviderSessionId.make(
+          "provider-session-antigravity-system-prompt",
+        );
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("antigravity-system-prompt-environment"),
+          threadId,
+          providerSessionId,
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer test-thread-mcp",
+          browserToolsAvailable: true,
+        });
         const modelSelection = { instanceId, model: "gemini-test-low" } as const;
         const session = yield* adapter.openSession({
           threadId,
-          providerSessionId: ProviderSessionId.make("provider-session-antigravity-system-prompt"),
+          providerSessionId,
           modelSelection,
           runtimePolicy,
         });
@@ -3326,13 +3339,23 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         const sessionNew = (yield* fileSystem.readFileString(requestLog))
           .trim()
           .split("\n")
-          .map((line) => JSON.parse(line) as { method?: string; params?: { _meta?: unknown } })
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                method?: string;
+                params?: { _meta?: unknown; mcpServers?: unknown };
+              },
+          )
           .find((request) => request.method === "session/new");
         const append = JSON.stringify(sessionNew?.params?._meta ?? null);
         // Identity stays per turn either way.
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.notInclude(append, "systemPrompt");
         assert.include(sent, "<pull_request_linking>");
+        assert.include(sent, "request_user_input_async");
+        assert.include(sent, "your full brief as the final reply");
+        assert.include(JSON.stringify(sessionNew?.params?.mcpServers), '"name":"t3-code"');
+        assert.include(JSON.stringify(sessionNew?.params?.mcpServers), "Bearer test-thread-mcp");
       }).pipe(Effect.provide(layerSession)),
   );
 });

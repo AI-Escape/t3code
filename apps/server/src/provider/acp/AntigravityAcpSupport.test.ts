@@ -162,11 +162,28 @@ describe("Antigravity Auto", () => {
           ),
         ).toBe("deny");
       }
+      const question = request("MCP Tool request_user_input_async", {
+        ServerName: "t3-code",
+        ToolName: "request_user_input_async",
+      });
+      expect(
+        antigravityPermissionDisposition({ ...policy, approvalPolicy: "on-request" }, question),
+      ).toBe("allow");
+      expect(
+        antigravityPermissionDisposition(
+          { ...policy, sandboxPolicy: { type: "readOnly" } },
+          question,
+        ),
+      ).toBe("deny");
       for (const otherCall of [
         // Names no server, so another MCP server's tool of the same name looks identical.
         request("Running preview_status"),
         request("Run mcp_github_create_issue"),
         request("MCP Tool preview_status", { ServerName: "other", ToolName: "preview_status" }),
+        request("MCP Tool request_user_input_async", {
+          ServerName: "other",
+          ToolName: "request_user_input_async",
+        }),
         request("Run mcp_t3-code_preview_status", {
           CommandLine: "Run mcp_t3-code_preview_status",
         }),
