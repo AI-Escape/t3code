@@ -13,7 +13,7 @@ const CLAUDE_AUTO_COMPACT_RESERVE_TOKENS = 33_000;
  * conversation, so a 150k point (sized for Codex release managers) made the AI-179 PM compact
  * after every request until Claude stopped the turn ("Autocompact is thrashing").
  */
-export const CLAUDE_MIN_COMPACT_AT_TOKENS = 250_000;
+const CLAUDE_MIN_COMPACT_AT_TOKENS = 250_000;
 
 let table: ReadonlyMap<string, number> = new Map();
 let defaultPoint: number | null = null;
@@ -48,5 +48,7 @@ export const idleCompactionMinTokens = (): number | undefined => idleMinTokens ?
  */
 export const claudeAutoCompactWindowFor = (compactAt: number): string =>
   String(
-    Math.round(Math.max(compactAt, CLAUDE_MIN_COMPACT_AT_TOKENS) + CLAUDE_AUTO_COMPACT_RESERVE_TOKENS),
+    Math.round(
+      Math.max(compactAt, CLAUDE_MIN_COMPACT_AT_TOKENS) + CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
+    ),
   );
