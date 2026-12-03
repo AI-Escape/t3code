@@ -933,7 +933,11 @@ export const layer = Layer.mergeAll(
           header: q.header,
           question: q.question,
           multiSelect: q.multiSelect === true,
-          options: q.options.map((o) => ({ label: o.label, description: o.description })),
+          options: q.options.map(({ label, description, preview }) => ({
+            label,
+            description,
+            preview,
+          })),
         })),
         brief:
           brief === undefined
