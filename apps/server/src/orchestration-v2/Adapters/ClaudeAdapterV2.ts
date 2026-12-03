@@ -197,7 +197,11 @@ import {
 } from "../../t4/questionsAsMessages.ts";
 import { awaitsOnItsOwn } from "../../t4/autoAwait.ts";
 import * as T4ProviderActivity from "../../t4/providerActivity.ts";
-import { claudeAutoCompactWindowFor, compactAtTokensFor } from "../../t4/threadCompaction.ts";
+import {
+  claudeAutoCompactWindowFor,
+  compactAtTokensFor,
+  hasOwnCompactionPoint,
+} from "../../t4/threadCompaction.ts";
 import {
   safetyCheckDeclinedNote,
   safetyCheckKind,
@@ -316,12 +320,19 @@ function isClaudeEnvTruthy(value: string | undefined): boolean {
   return value !== undefined && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
+function withT4Compaction(settings: ClaudeSettings, threadId: string): ClaudeSettings;
+function withT4Compaction(
+  settings: ClaudeSettings | undefined,
+  threadId: string,
+): ClaudeSettings | undefined;
 function withT4Compaction(
   settings: ClaudeSettings | undefined,
   threadId: string,
 ): ClaudeSettings | undefined {
   const compactAt = compactAtTokensFor(threadId);
   if (compactAt === undefined || settings === undefined) return settings;
+  // t4's client-wide default yields to a window set on the provider instance.
+  if (settings.autoCompactWindow !== "" && !hasOwnCompactionPoint(threadId)) return settings;
   return { ...settings, autoCompactWindow: claudeAutoCompactWindowFor(compactAt) };
 }
 
@@ -6403,6 +6414,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     cwd: string | null,
     modelSelection: ModelSelection,
     launchArgSettings: ClaudeSdkSettings | undefined,
+    threadId?: string,
   ) {
     // With auto-compaction off Claude never compacts, so there is no threshold to report.
     for (const name of ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"]) {
@@ -6422,8 +6434,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       }
     }
     if (autoCompactEnabled === false) return "";
-    if (adapterOptions.settings.autoCompactWindow !== "")
-      return adapterOptions.settings.autoCompactWindow;
+    const settingsWindow =
+      threadId === undefined
+        ? adapterOptions.settings.autoCompactWindow
+        : withT4Compaction(adapterOptions.settings, threadId).autoCompactWindow;
+    if (settingsWindow !== "") return settingsWindow;
     const validWindow = (value: unknown) => {
       const selected = Option.getOrUndefined(decodeClaudeCompactWindow(value));
       return typeof selected === "number" && selected >= 100_000 && selected <= 1_000_000
@@ -14025,7 +14040,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     Effect.orElseSucceed(() => adapterOptions.settings.idleCompaction),
                   )
                 : adapterOptions.settings.idleCompaction;
-              if (idleCompaction === "off") {
+              // t4 fork (AI-181): only "When you return" asks; before the cache expires the server
+              // already compacted, and a thread it skipped must not wait on a card to resume.
+              if (idleCompaction === "off" || idleCompaction === "beforeCacheExpires") {
                 return { behavior: "completed" as const, result: "continue" as const };
               }
               const ageMinutes =
@@ -14469,7 +14486,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),
             attachmentsDir,
-            settings: adapterOptions.settings,
+            // t4 fork (AI-181): the thread's compaction point reaches Claude here, as its
+            // autoCompactWindow; AI-140 set it only on the launch-arg read, which never carried it.
+            settings: withT4Compaction(adapterOptions.settings, turnInput.threadId),
             // Delegated threads have no one typing, so they never ask for suggestions.
             promptSuggestions:
               !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),
@@ -14892,6 +14911,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               querySession.settingsCwd,
               turnInput.modelSelection,
               querySession.launchArgSettings,
+              turnInput.threadId,
             );
             const context: ActiveClaudeTurnContext = {
               input: turnInput,

@@ -29,6 +29,7 @@ import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Store from "./T4Store.ts";
+import { roleOf } from "./T4Facts.ts";
 import { isRunning, stateOf } from "./T4Threads.ts";
 import { setThreadCompaction } from "./threadCompaction.ts";
 
@@ -555,23 +556,37 @@ export const setReleaseManagerCompaction = Effect.fn("t4.T4Roles.setRmCompaction
   return yield* rmCompaction;
 });
 
-/** Rebuilds the per-thread compaction table from the roles and release managers. */
+/**
+ * Rebuilds the per-thread compaction table: PM threads and standing roles at the standing point
+ * (a role's own replaces it), release managers at theirs, everyone else at the client's default.
+ */
 const syncCompaction = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
+  const config = yield* T4Config.T4ServerConfig;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const rms = yield* store.releaseManagers();
   const rows = yield* store.roles();
   const rm = yield* rmCompaction;
   const table = new Map<string, number>();
-  const rmAt = rm.compactAtTokens ?? rm.defaultCompactAtTokens;
-  if (rmAt !== null && rmAt > 0) for (const threadId of rms.values()) table.set(threadId, rmAt);
+  const set = (threadId: string, at: number | null | undefined) => {
+    if (at != null && at > 0) table.set(threadId, at);
+  };
+  const given = yield* store.threadRoles();
+  const active = yield* threads.getShellSnapshot({ location: "active", unsettledOnly: true });
+  for (const thread of active.threads) {
+    if (roleOf(thread, false, given) === "pm") set(thread.id, config.standingCompactAtTokens);
+  }
+  for (const threadId of rms.values())
+    set(threadId, rm.compactAtTokens ?? rm.defaultCompactAtTokens);
   for (const row of rows) {
     if (!row.enabled || row.threadId === null) continue;
-    const config = yield* configOf(row);
-    if (config?.compactAtTokens != null && config.compactAtTokens > 0) {
-      table.set(row.threadId, config.compactAtTokens);
-    }
+    const own = (yield* configOf(row))?.compactAtTokens;
+    set(row.threadId, own != null && own > 0 ? own : config.standingCompactAtTokens);
   }
-  setThreadCompaction(table);
+  setThreadCompaction(table, {
+    defaultAt: config.compactAtTokens,
+    idleMinTokens: config.idleCompactionMinTokens,
+  });
 }).pipe(Effect.ignoreCause({ log: true }));
 
 const runProbe = Effect.fn("t4.T4Roles.runProbe")(function* (

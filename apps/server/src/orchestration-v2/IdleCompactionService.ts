@@ -14,6 +14,8 @@ import * as FiberMap from "effect/FiberMap";
 import * as Stream from "effect/Stream";
 
 import { forkParked } from "../serverActivation.ts";
+import { everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
+import { idleCompactionMinTokens } from "../t4/threadCompaction.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -100,12 +102,15 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const window = idleCompactionWindow(records, nowMs);
+        const window = idleCompactionWindow(records, nowMs, idleCompactionMinTokens());
         if (window?.runId !== runId) return;
         if (nowMs < window.startMs) {
           yield* Effect.sleep(Duration.millis(window.startMs - nowMs));
           continue;
         }
+        // t4 fork (AI-181): a refused turn would show the thread stopped at its usage limit.
+        if (everyClaudeAccountUsedUp(nowMs, process.env, records.thread.modelSelection.model))
+          return;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           // One compaction per completed run, even across duplicate events.

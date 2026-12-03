@@ -23,6 +23,18 @@ export const T4ServerConfigJson = Schema.Struct({
       compactAtTokens: Schema.optional(Schema.NullOr(Schema.Number)),
     }),
   ),
+  /**
+   * AI-181: compaction points for threads without one of their own (0 or null: the provider's
+   * default), and the context below which an idle Claude thread is not compacted before its
+   * prompt cache expires.
+   */
+  compaction: Schema.optional(
+    Schema.Struct({
+      defaultAtTokens: Schema.optional(Schema.NullOr(Schema.Number)),
+      standingAtTokens: Schema.optional(Schema.NullOr(Schema.Number)),
+      idleMinTokens: Schema.optional(Schema.NullOr(Schema.Number)),
+    }),
+  ),
   /** `issueId`: worktrees at `<worktrees>/<issue id or slug>` (t4); `branch`: upstream. */
   worktreeNaming: Schema.optional(T4WorktreeNaming),
   /** Named model selections for launches (the dashboard's Linear spawn presets). */
@@ -45,6 +57,11 @@ export interface T4ServerConfigShape {
   readonly releaseManagerTitlePrefix: string;
   readonly releaseManagerModel: ModelSelection | null;
   readonly releaseManagerCompactAtTokens: number | null;
+  /** Every thread without a point of its own. */
+  readonly compactAtTokens: number | null;
+  /** Standing roles without their own `compactAtTokens`, and PM threads. */
+  readonly standingCompactAtTokens: number | null;
+  readonly idleCompactionMinTokens: number | null;
   readonly worktreeNaming: "branch" | "issueId";
   readonly launchPresets: Readonly<Record<string, ModelSelection>>;
   readonly stallRecovery: {
@@ -60,6 +77,11 @@ export const defaultT4ServerConfig: T4ServerConfigShape = {
   releaseManagerTitlePrefix: "Release manager",
   releaseManagerModel: null,
   releaseManagerCompactAtTokens: null,
+  // AI-180: 7 days of usa-rs replayed, compacting at 250k cost ~44% less than at ~966k.
+  compactAtTokens: 250_000,
+  standingCompactAtTokens: 150_000,
+  // Claude Code's own floor for idle compaction; below it a cold re-read costs little.
+  idleCompactionMinTokens: 100_000,
   worktreeNaming: "branch",
   launchPresets: {},
   stallRecovery: { enabled: false, silenceMinutes: 15, repeatHours: 6 },
@@ -74,6 +96,18 @@ function resolveT4ServerConfig(json: T4ServerConfigJson): T4ServerConfigShape {
     releaseManagerModel: json.releaseManager?.model ?? d.releaseManagerModel,
     releaseManagerCompactAtTokens:
       json.releaseManager?.compactAtTokens ?? d.releaseManagerCompactAtTokens,
+    compactAtTokens:
+      json.compaction?.defaultAtTokens === undefined
+        ? d.compactAtTokens
+        : json.compaction.defaultAtTokens,
+    standingCompactAtTokens:
+      json.compaction?.standingAtTokens === undefined
+        ? d.standingCompactAtTokens
+        : json.compaction.standingAtTokens,
+    idleCompactionMinTokens:
+      json.compaction?.idleMinTokens === undefined
+        ? d.idleCompactionMinTokens
+        : json.compaction.idleMinTokens,
     worktreeNaming: json.worktreeNaming ?? d.worktreeNaming,
     launchPresets: json.launchPresets ?? d.launchPresets,
     stallRecovery: {

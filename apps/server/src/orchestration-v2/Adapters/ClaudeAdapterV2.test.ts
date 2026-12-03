@@ -141,6 +141,7 @@ import {
   materializeFixtureInput,
   projectionFor,
 } from "../testkit/fixtures/shared.ts";
+import { setThreadCompaction } from "../../t4/threadCompaction.ts";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
   ...(await importOriginal<typeof ClaudeSdk>()),
@@ -9597,6 +9598,76 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("opens Claude with the thread's t4 compaction point", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      setThreadCompaction(new Map(), { defaultAt: 250_000 });
+      yield* Effect.addFinalizer(() => Effect.sync(() => setThreadCompaction(new Map())));
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-compaction-point"),
+          text: "hello",
+          attachments: [],
+        }),
+      );
+      const settings = harness.getOpenedOptions()!.settings as {
+        readonly autoCompactWindow?: number;
+        readonly env?: Record<string, string>;
+      };
+      assert.equal(settings.autoCompactWindow, 283_000);
+      assert.equal(settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "283000");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("resumes without asking when idle threads compact before the cache expires", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, idleCompaction: "beforeCacheExpires" },
+      });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-resume-no-ask"),
+          text: "continue",
+          attachments: [],
+        }),
+      );
+      const answer = yield* Effect.promise(() =>
+        harness.getOpenedOptions()!.onUserDialog!(
+          {
+            dialogKind: "resume_return",
+            payload: { sessionAgeMinutes: 90, estimatedTokens: 120000 },
+          },
+          { signal: new AbortController().signal, requestId: "dialog-resume-no-ask" },
+        ),
+      );
+      assert.deepEqual(answer, { behavior: "completed", result: "continue" });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   it.effect("completes a turn after the resume dialog without a failed tool row", () =>
