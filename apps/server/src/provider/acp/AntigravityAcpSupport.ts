@@ -31,6 +31,7 @@ import {
 } from "@t3tools/provider-acp/server/clientPolicy";
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import { REQUEST_USER_INPUT_ASYNC_TOOL_NAME } from "@t3tools/shared/toolOutput";
 import packageJson from "../../../package.json" with { type: "json" };
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
 
@@ -188,20 +189,17 @@ const ANTIGRAVITY_T3_MCP_TITLE = /^Run mcp_t3-code_(?<tool>[A-Za-z0-9_]+)\??$/;
 // rawInput is the tool's own arguments.
 const ANTIGRAVITY_PROXIED_MCP_TITLE = /^MCP Tool (?<tool>[A-Za-z0-9_]+)\??$/;
 
-function isAntigravityT3McpRequest(request: EffectAcpSchema.RequestPermissionRequest): boolean {
+function antigravityT3McpRequestTool(request: EffectAcpSchema.RequestPermissionRequest) {
   const title = request.toolCall.title?.trim() ?? "";
   const rawInput = unknownRecord(request.toolCall.rawInput);
   const proxiedTool = ANTIGRAVITY_PROXIED_MCP_TITLE.exec(title)?.groups?.tool;
   if (proxiedTool !== undefined) {
-    return (
-      rawInput?.ServerName === "t3-code" &&
-      rawInput.ToolName === proxiedTool &&
-      T3_MCP_TOOL_NAMES.has(proxiedTool)
-    );
+    return rawInput?.ServerName === "t3-code" && rawInput.ToolName === proxiedTool
+      ? proxiedTool
+      : undefined;
   }
-  if (typeof rawInput?.CommandLine === "string") return false;
-  const tool = ANTIGRAVITY_T3_MCP_TITLE.exec(title)?.groups?.tool;
-  return tool !== undefined && T3_MCP_TOOL_NAMES.has(tool);
+  if (typeof rawInput?.CommandLine === "string") return undefined;
+  return ANTIGRAVITY_T3_MCP_TITLE.exec(title)?.groups?.tool;
 }
 
 export function antigravityPermissionDisposition(
@@ -210,11 +208,14 @@ export function antigravityPermissionDisposition(
 ) {
   const disposition = acpPermissionDisposition(policy, request);
   if (disposition === "deny") return "deny";
+  const tool = antigravityT3McpRequestTool(request);
+  if (tool === REQUEST_USER_INPUT_ASYNC_TOOL_NAME) return "allow";
   // T3 authorizes its own MCP server, so Auto and Auto-accept edits run it unasked, as Claude does.
   if (
     (policy.runtimeMode === "auto" || policy.runtimeMode === "auto-accept-edits") &&
     (policy.approvalPolicy === undefined || policy.approvalPolicy === "never") &&
-    isAntigravityT3McpRequest(request)
+    tool !== undefined &&
+    T3_MCP_TOOL_NAMES.has(tool)
   ) {
     return "allow";
   }

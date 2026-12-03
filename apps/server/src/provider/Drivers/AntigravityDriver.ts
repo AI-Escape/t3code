@@ -1,6 +1,7 @@
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   AntigravitySettings,
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderSetupError,
   RuntimeMode,
@@ -35,6 +36,7 @@ import {
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
+import { makeAntigravitySharedLogin } from "../AntigravitySharedLogin.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
@@ -184,6 +186,18 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const profileDirectory = directories.profile;
+    const sharedLoginPath = processEnvironment.T4_ANTIGRAVITY_SHARED_LOGIN?.trim();
+    const sharedLogin =
+      instanceId === defaultInstanceIdForDriver(DRIVER) &&
+      auth.authMethod === "oauth-personal" &&
+      sharedLoginPath &&
+      path.isAbsolute(sharedLoginPath)
+        ? makeAntigravitySharedLogin({
+            instanceId,
+            profileDirectory,
+            sharedPath: path.normalize(sharedLoginPath),
+          })
+        : undefined;
     // Only a session reports whether agy offers Auto, so keep the last answer across restarts.
     const runtimeModesPath = path.join(profileDirectory, "t3-runtime-modes.json");
     const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
@@ -272,6 +286,7 @@ export const AntigravityDriver: ProviderDriver<
             : cause,
         ),
       );
+      yield* sharedLogin?.ensureLink() ?? Effect.void;
       // Use one directory per process; shared cleanup could delete files another session still reads.
       // Remove after the child dies, best-effort on Windows where handles may outlive the kill;
       // the next driver start sweeps leftovers.
@@ -529,6 +544,7 @@ export const AntigravityDriver: ProviderDriver<
       onAuthenticated: publishCatalog,
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
+      ...(sharedLogin === undefined ? {} : { sharedLogin }),
       codeLogin,
     });
 

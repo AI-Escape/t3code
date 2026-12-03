@@ -101,6 +101,11 @@ Claude adapter switches (environment, set in t4's compose):
   absolute paths, no `cd` before the rm (`t4/declineSafetyChecks.ts`).
   Asks from a matched ask rule still reach the user.
 
+Antigravity sessions with T3 MCP use `request_user_input_async` for durable
+question cards. The assistant ends its turn with the full brief, and T3
+delivers the user's answer into the thread as a new message. ACP permission
+requests and native interactive prompts keep their live session handles.
+
 Copy blocks (AI-117): a fenced block with `copy` as its language - a value
 the user pastes somewhere, which t4's doctrine asks agents to write that way -
 renders as its text with a Copy button beside it, no header

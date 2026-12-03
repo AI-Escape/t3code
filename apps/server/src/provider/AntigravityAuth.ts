@@ -30,6 +30,7 @@ import {
   validateAntigravityCallbackUrl,
 } from "./antigravityCallback.ts";
 import type { ProviderAuthController } from "./ProviderAuthService.ts";
+import type { makeAntigravitySharedLogin } from "./AntigravitySharedLogin.ts";
 
 const AUTH_TIMEOUT_MS = 300_000;
 // Once initialized, a healthy agent shows the Google link within seconds; its bundled Python has no
@@ -113,6 +114,7 @@ export interface AntigravityAuthOptions<
   readonly onSignedOut: Effect.Effect<void>;
   readonly forwardCallback?: (callback: URL) => Effect.Effect<void, ProviderSetupError>;
   readonly usesBrowser?: boolean;
+  readonly sharedLogin?: Pick<ReturnType<typeof makeAntigravitySharedLogin>, "signIn" | "signOut">;
   /** Undefined when the runtime signs in through ACP `authenticate` and T3's browser helper. */
   readonly codeLogin?: (input: {
     readonly onAuthorizationUrl: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
@@ -376,7 +378,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       yield* options.onAuthenticated(started, runtime);
     },
     (effect, flow, _stopSessions) =>
-      effect.pipe(
+      (options.sharedLogin?.signIn(effect) ?? effect).pipe(
         Effect.scoped,
         Effect.timeoutOrElse({
           duration: AUTH_TIMEOUT_MS,
@@ -613,16 +615,22 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
           });
           const result = yield* restore(
             Effect.gen(function* () {
-              yield* stopSessions.pipe(Effect.ensuring(stopRemaining));
-              const runtime = yield* options.makeRuntime({});
-              const initialized = yield* runtime.initialize();
-              if (!initialized.agentCapabilities?.auth?.logout) {
-                return yield* setupError(
-                  "logout",
-                  "This Antigravity version does not support sign-out. Update the provider.",
-                );
-              }
-              yield* runtime.request("logout", {});
+              const stop = stopSessions.pipe(Effect.ensuring(stopRemaining));
+              const nativeLogout = Effect.gen(function* () {
+                const runtime = yield* options.makeRuntime({});
+                const initialized = yield* runtime.initialize();
+                if (!initialized.agentCapabilities?.auth?.logout) {
+                  return yield* setupError(
+                    "logout",
+                    "This Antigravity version does not support sign-out. Update the provider.",
+                  );
+                }
+                yield* runtime.request("logout", {});
+              });
+              yield* (
+                options.sharedLogin?.signOut(stop, Effect.scoped(nativeLogout)) ??
+                stop.pipe(Effect.andThen(nativeLogout))
+              );
               yield* options.onSignedOut;
             }).pipe(
               Effect.scoped,

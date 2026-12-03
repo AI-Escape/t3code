@@ -7,7 +7,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -20,6 +22,7 @@ import {
   type AntigravityAuthRuntime,
 } from "./AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { makeAntigravitySharedLogin } from "./AntigravitySharedLogin.ts";
 
 const instanceId = ProviderInstanceId.make("antigravity-auth-test");
 const owner = "t3-auth-session-owner";
@@ -63,6 +66,9 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     readonly beforeInitialize?: Effect.Effect<void>;
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
     readonly codeLogin?: boolean;
+    readonly sharedLogin?: ReturnType<typeof makeAntigravitySharedLogin>;
+    readonly nativeLogout?: Effect.Effect<void>;
+    readonly finishCodeLogin?: Effect.Effect<void>;
   } = {},
 ) {
   const loginCodes: string[] = [];
@@ -79,6 +85,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   let catalog = ["previous-account-model"];
   const auth = yield* makeAntigravityAuth({
     instanceId,
+    ...(options.sharedLogin === undefined ? {} : { sharedLogin: options.sharedLogin }),
     makeRuntime: (input) =>
       Effect.gen(function* () {
         receiveAuthorizationUrl = input.onAuthorizationUrl;
@@ -117,8 +124,9 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
               return started;
             }),
           request: (method) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               events.push(method);
+              if (method === "logout") yield* options.nativeLogout ?? Effect.void;
               return {};
             }),
         } satisfies AntigravityAuthRuntime;
@@ -149,7 +157,9 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
               Effect.andThen(Deferred.succeed(loginCode, undefined)),
               Effect.asVoid,
             ),
-          completed: Deferred.await(loginCode),
+          completed: Deferred.await(loginCode).pipe(
+            Effect.andThen(options.finishCodeLogin ?? Effect.void),
+          ),
         };
       }),
   });
@@ -172,7 +182,108 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   };
 });
 
+const makeSharedProfiles = Effect.fn("makeSharedProfiles")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fs.makeTempDirectoryScoped();
+  const sharedPath = path.join(directory, "shared-token");
+  const profile = Effect.fnUntraced(function* (name: string) {
+    const profileDirectory = path.join(directory, name);
+    const acpDirectory = path.join(profileDirectory, "antigravity-acp");
+    yield* fs.makeDirectory(acpDirectory, { recursive: true });
+    return {
+      token: path.join(acpDirectory, "antigravity-oauth-token"),
+      sharedLogin: makeAntigravitySharedLogin({ instanceId, profileDirectory, sharedPath }),
+    };
+  });
+  return { fs, sharedPath, first: yield* profile("first"), other: yield* profile("other") };
+});
+
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth", (it) => {
+  it.effect("native logout and re-auth share only the credential across two profiles", () =>
+    Effect.gen(function* () {
+      const { fs, sharedPath, first, other } = yield* makeSharedProfiles();
+      yield* first.sharedLogin.ensureLink();
+      yield* other.sharedLogin.ensureLink();
+      yield* fs.writeFileString(first.token, "original credential");
+      const harness = yield* makeHarness({
+        codeLogin: true,
+        sharedLogin: first.sharedLogin,
+        nativeLogout: fs.remove(first.token).pipe(Effect.orDie),
+        finishCodeLogin: fs
+          .writeFileString(first.token, "replacement credential")
+          .pipe(Effect.orDie),
+      });
+
+      yield* harness.auth.controller.logout(Effect.void);
+      assert.isFalse(yield* fs.exists(sharedPath));
+      assert.equal(yield* fs.readLink(first.token), sharedPath);
+      assert.equal(yield* fs.readLink(other.token), sharedPath);
+
+      const login = yield* harness.auth.controller.start(owner);
+      const waiting = yield* Effect.raceFirst(
+        phase(harness.auth, "waiting"),
+        phase(harness.auth, "failed"),
+      );
+      assert.equal(waiting.phase, "waiting", waiting.message ?? undefined);
+      yield* harness.auth.controller.respond!(owner, {
+        instanceId,
+        flowId: login.flowId!,
+        interactionId: login.flowId!,
+        response: { type: "credentials", values: { code: "test-code" } },
+      });
+      yield* Deferred.succeed(harness.authenticated, undefined);
+      yield* Deferred.succeed(harness.discovered, undefined);
+      const signedIn = yield* Effect.raceFirst(
+        phase(harness.auth, "succeeded"),
+        phase(harness.auth, "failed"),
+      );
+      assert.equal(signedIn.phase, "succeeded", signedIn.message ?? undefined);
+      assert.equal(yield* fs.readFileString(sharedPath), "replacement credential");
+      assert.equal(yield* fs.readFileString(other.token), "replacement credential");
+    }),
+  );
+
+  it.effect("repairs the local link and preserves a newer login written during logout", () =>
+    Effect.gen(function* () {
+      const { fs, sharedPath, first, other } = yield* makeSharedProfiles();
+      yield* first.sharedLogin.ensureLink();
+      yield* other.sharedLogin.ensureLink();
+      yield* fs.writeFileString(first.token, "original credential");
+      const harness = yield* makeHarness({
+        sharedLogin: first.sharedLogin,
+        nativeLogout: fs
+          .remove(first.token)
+          .pipe(
+            Effect.andThen(fs.writeFileString(other.token, "newer credential from another client")),
+            Effect.orDie,
+          ),
+      });
+      const result = yield* harness.auth.controller.logout(Effect.void).pipe(Effect.flip);
+      assert.include(result.detail, "login changed during sign-out");
+      assert.equal(yield* fs.readLink(first.token), sharedPath);
+      assert.equal(yield* fs.readFileString(first.token), "newer credential from another client");
+    }),
+  );
+
+  it.effect("keeps a private profile private after native logout", () =>
+    Effect.gen(function* () {
+      const { fs, sharedPath, first, other } = yield* makeSharedProfiles();
+      yield* fs.writeFileString(first.token, "private credential");
+      yield* fs.writeFileString(sharedPath, "shared credential");
+      yield* first.sharedLogin.ensureLink();
+      yield* other.sharedLogin.ensureLink();
+      assert.equal(yield* fs.readFileString(first.token), "private credential");
+      const harness = yield* makeHarness({
+        sharedLogin: first.sharedLogin,
+        nativeLogout: fs.remove(first.token).pipe(Effect.orDie),
+      });
+      yield* harness.auth.controller.logout(Effect.void);
+      yield* first.sharedLogin.ensureLink();
+      assert.isFalse(yield* fs.exists(first.token));
+      assert.equal(yield* fs.readFileString(other.token), "shared credential");
+    }),
+  );
   it.effect("accepts a delayed duplicate after callback completion starts", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

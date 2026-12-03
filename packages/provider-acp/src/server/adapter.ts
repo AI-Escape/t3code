@@ -477,6 +477,7 @@ export interface AcpAdapterV2Flavor {
     EffectAcpSchema.InitializeRequest["clientCapabilities"]
   >["_meta"];
   readonly mcpOverHttp?: boolean;
+  readonly providerMcpInstructions?: string;
   /** The agent has no tool search of its own, so T3 lists optional tools on demand. */
   readonly deferMcpTools?: boolean;
   readonly normalizeSessionUpdate?: (
@@ -9986,6 +9987,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            ...(flavor.providerMcpInstructions === undefined
+              ? {}
+              : { providerMcpInstructions: flavor.providerMcpInstructions }),
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
