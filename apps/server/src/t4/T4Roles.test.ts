@@ -90,7 +90,9 @@ describe("t4 roles", () => {
     assert.equal(compactAtTokensFor("t4-rm-1"), 150_000);
     assert.equal(compactAtTokensFor("other"), undefined);
     assert.equal(compactAtTokensFor(null), undefined);
-    assert.equal(claudeAutoCompactWindowFor(150_000), "183000");
+    // AI-190: Claude never compacts below 250k; Codex keeps the point as set.
+    assert.equal(claudeAutoCompactWindowFor(150_000), "283000");
+    assert.equal(claudeAutoCompactWindowFor(400_000), "433000");
     setThreadCompaction(new Map([["t4-rm-1", 150_000]]), { defaultAt: 250_000 });
     assert.equal(compactAtTokensFor("t4-rm-1"), 150_000);
     assert.equal(compactAtTokensFor("other"), 250_000);

@@ -7,6 +7,14 @@
 /** Claude Code compacts this many tokens short of its `autoCompactWindow`. */
 const CLAUDE_AUTO_COMPACT_RESERVE_TOKENS = 33_000;
 
+/**
+ * AI-190: Claude never compacts below this. A Claude session starts at ~90-135k tokens in usa-rs
+ * and ~145-165k in the t4 repo (system prompt, tools, skills, instructions) before any
+ * conversation, so a 150k point (sized for Codex release managers) made the AI-179 PM compact
+ * after every request until Claude stopped the turn ("Autocompact is thrashing").
+ */
+export const CLAUDE_MIN_COMPACT_AT_TOKENS = 250_000;
+
 let table: ReadonlyMap<string, number> = new Map();
 let defaultPoint: number | null = null;
 let idleMinTokens: number | null = null;
@@ -34,6 +42,11 @@ export const compactAtTokensFor = (threadId: string | null | undefined): number 
 /** Context below which an idle thread is not compacted before its cache expires, if t4 set one. */
 export const idleCompactionMinTokens = (): number | undefined => idleMinTokens ?? undefined;
 
-/** Claude's `autoCompactWindow` setting that makes it compact at `compactAt` tokens. */
+/**
+ * Claude's `autoCompactWindow` setting that makes it compact at `compactAt` tokens, never below
+ * CLAUDE_MIN_COMPACT_AT_TOKENS. Codex takes its point as set.
+ */
 export const claudeAutoCompactWindowFor = (compactAt: number): string =>
-  String(Math.round(compactAt + CLAUDE_AUTO_COMPACT_RESERVE_TOKENS));
+  String(
+    Math.round(Math.max(compactAt, CLAUDE_MIN_COMPACT_AT_TOKENS) + CLAUDE_AUTO_COMPACT_RESERVE_TOKENS),
+  );
