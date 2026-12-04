@@ -575,6 +575,8 @@ export const layer = Layer.effect(
       readonly instance: ProviderInstance;
       readonly cwd: string;
     }>();
+    // t4 fork: queue of runtime-catalog instances to auto-populate once per credential stamp.
+    const autoRefreshes = yield* Queue.unbounded<ProviderInstance>();
     const maintenanceActionStatesRef = yield* Ref.make<
       ReadonlyMap<
         ProviderInstanceId,
@@ -585,6 +587,12 @@ export const layer = Layer.effect(
     const liveSubsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ProviderInstance>>(
       new Map(),
     );
+    // t4 fork: remember the last credential stamp we tried auto-refreshing per instance so an
+    // invalid or expired token never loops on the 1-minute health probe, and guard concurrency.
+    const autoRefreshAttemptedRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, string>>(
+      new Map(),
+    );
+    const autoRefreshInFlightRef = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
     const syncSemaphore = yield* Semaphore.make(1);
 
     const persistProvider = Effect.fn("ProviderRegistry.persistProvider")(function* (
@@ -697,6 +705,41 @@ export const layer = Layer.effect(
         );
       }
     });
+    // t4 fork: auto-populate runtime-catalog providers (Antigravity) once per credential stamp
+    // when a valid token is already on disk and no models are cached yet.
+    const maybeAutoRefreshModels = Effect.fn("ProviderRegistry.maybeAutoRefreshModels")(function* (
+      provider: ServerProvider,
+    ): Effect.fn.Return<void> {
+      if (!provider.enabled || !provider.installed || provider.models.length > 0) return;
+      const instance = yield* instanceRegistry.getInstance(provider.instanceId);
+      if (!instance?.refreshModels || !instance.autoRefreshCredentialStamp) return;
+      const stamp = yield* instance.autoRefreshCredentialStamp.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (!stamp) return;
+      const claimed = yield* Ref.modify(autoRefreshInFlightRef, (inFlight) => {
+        if (inFlight.has(instance.instanceId)) return [false, inFlight] as const;
+        const next = new Set(inFlight);
+        next.add(instance.instanceId);
+        return [true, next] as const;
+      });
+      if (!claimed) return;
+      const alreadyAttempted =
+        (yield* Ref.get(autoRefreshAttemptedRef)).get(instance.instanceId) === stamp;
+      if (alreadyAttempted) {
+        yield* Ref.update(autoRefreshInFlightRef, (inFlight) => {
+          const next = new Set(inFlight);
+          next.delete(instance.instanceId);
+          return next;
+        });
+        return;
+      }
+      yield* Ref.update(autoRefreshAttemptedRef, (attempted) =>
+        new Map(attempted).set(instance.instanceId, stamp),
+      );
+      yield* Queue.offer(autoRefreshes, instance);
+    });
+
     const syncProvider = Effect.fn("syncProvider")(function* (
       provider: ServerProvider,
       options?: {
@@ -720,6 +763,8 @@ export const layer = Layer.effect(
       }
       const providers = yield* upsertProviders([provider], options);
       yield* refreshCompatibility;
+      const merged = providers.find((entry) => entry.instanceId === provider.instanceId);
+      if (merged) yield* maybeAutoRefreshModels(merged);
       return providers;
     });
 
@@ -1166,6 +1211,18 @@ export const layer = Layer.effect(
           }
           return next;
         });
+        // t4 fork: allow rebuilt or re-added instances to auto-refresh models cleanly.
+        yield* Ref.update(autoRefreshAttemptedRef, (previous) => {
+          let changed = false;
+          const next = new Map(previous);
+          for (const instanceId of previous.keys()) {
+            if (!knownInstanceIds.has(instanceId) || rebuiltInstanceIds.has(instanceId)) {
+              next.delete(instanceId);
+              changed = true;
+            }
+          }
+          return changed ? next : previous;
+        });
       }),
     );
     const syncLiveSourcesAndContinue = syncLiveSources.pipe(
@@ -1379,6 +1436,32 @@ export const layer = Layer.effect(
     yield* Stream.runForEach(Stream.fromQueue(workspaceRescans), ({ instance, cwd }) =>
       refreshWorkspaceSnapshot({ instanceId: instance.instanceId, cwd, rescan: instance }).pipe(
         Effect.ignoreCause({ log: true }),
+      ),
+    ).pipe(Effect.forkScoped);
+
+    // t4 fork: drain queued runtime-catalog auto-refreshes without circular dependency on syncProvider.
+    yield* Stream.runForEach(Stream.fromQueue(autoRefreshes), (instance) =>
+      Effect.gen(function* () {
+        if (!instance.refreshModels || !(yield* isCurrentInstance(instance))) return;
+        yield* instance.refreshModels();
+        if (!(yield* isCurrentInstance(instance))) return;
+        yield* refreshInstance(instance.instanceId);
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("provider auto-refresh of models failed", {
+                instanceId: instance.instanceId,
+                cause: Cause.pretty(cause),
+              }),
+        ),
+        Effect.ensuring(
+          Ref.update(autoRefreshInFlightRef, (inFlight) => {
+            const next = new Set(inFlight);
+            next.delete(instance.instanceId);
+            return next;
+          }),
+        ),
       ),
     ).pipe(Effect.forkScoped);
 

@@ -4779,6 +4779,366 @@ it.layer(
           assert.notInclude(unavailable, "ghost_stale");
         }),
     );
+
+    describe("autoRefreshCredentialStamp", () => {
+      const antigravityDriver = ProviderDriverKind.make("antigravity");
+      const antigravityInstanceId = ProviderInstanceId.make("antigravity");
+
+      const makeAntigravitySnapshot = (
+        overrides: Partial<ServerProvider> = {},
+      ): ServerProvider => ({
+        instanceId: antigravityInstanceId,
+        driver: antigravityDriver,
+        status: "warning",
+        enabled: true,
+        installed: true,
+        auth: { status: "unknown", type: "oauth-personal" },
+        checkedAt: "2026-12-03T16:00:00.000Z",
+        version: "1.5.23",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        message: "Antigravity is installed. Google account access is not checked yet.",
+        ...overrides,
+      });
+
+      const neonModel = {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      } as const;
+
+      it.effect(
+        "auto-populates models once on boot when a credential stamp is present and stops after caching",
+        () =>
+          Effect.gen(function* () {
+            const snapshotRef = yield* Ref.make<ServerProvider>(makeAntigravitySnapshot());
+            const refreshCalls = yield* Ref.make(0);
+            const allowRefresh = yield* Deferred.make<void>();
+            const instance = {
+              instanceId: antigravityInstanceId,
+              driverKind: antigravityDriver,
+              continuationIdentity: {
+                driverKind: antigravityDriver,
+                continuationKey: "antigravity:instance:antigravity",
+              },
+              displayName: "Antigravity",
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: antigravityDriver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Ref.get(snapshotRef),
+                refresh: Ref.get(snapshotRef),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              autoRefreshCredentialStamp: Effect.succeed("1:100:587:1000"),
+              refreshModels: () =>
+                Effect.gen(function* () {
+                  yield* Deferred.await(allowRefresh);
+                  yield* Ref.update(refreshCalls, (n) => n + 1);
+                  yield* Ref.set(
+                    snapshotRef,
+                    makeAntigravitySnapshot({
+                      status: "ready",
+                      auth: { status: "authenticated", type: "oauth-personal" },
+                      checkedAt: "2026-12-03T16:00:05.000Z",
+                      models: [neonModel],
+                      message: undefined,
+                    }),
+                  );
+                }),
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+            const layerInstanceRegistry = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === antigravityInstanceId ? instance : undefined),
+                listInstances: Effect.succeed([instance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                  PubSub.subscribe(pubsub),
+                ),
+              },
+            );
+            const scope = yield* Scope.make();
+            yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+            const runtimeServices = yield* Layer.build(
+              ProviderRegistry.layer.pipe(
+                Layer.provide(layerUnusedMutator),
+                Layer.provideMerge(layerInstanceRegistry),
+                Layer.provideMerge(
+                  ServerConfig.layerTest(process.cwd(), {
+                    prefix: "t3-provider-registry-auto-refresh-",
+                  }),
+                ),
+                Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+                Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+              ),
+            ).pipe(Scope.provide(scope));
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              const config = yield* ServerConfig.ServerConfig;
+              const persisted = yield* awaitPersistedProvider(registry, "2026-12-03T16:00:05.000Z");
+              yield* Deferred.succeed(allowRefresh, undefined);
+              yield* Fiber.join(persisted);
+              const settled = yield* registry.getProviders;
+              assert.strictEqual(settled[0]?.status, "ready");
+              assert.strictEqual(settled[0]?.auth.status, "authenticated");
+              assert.deepStrictEqual(
+                settled[0]?.models.map((m) => m.slug),
+                ["gemini-4-neon"],
+              );
+              const filePath = yield* resolveProviderStatusCachePath({
+                cacheDir: config.providerStatusCacheDir,
+                instanceId: antigravityInstanceId,
+              });
+              const cached = yield* readProviderStatusCache(filePath);
+              assert.deepStrictEqual(
+                cached?.models.map((m) => m.slug),
+                ["gemini-4-neon"],
+              );
+              // Subsequent refreshes never re-spawn refreshModels once models are populated.
+              yield* registry.refreshInstance(antigravityInstanceId);
+              assert.strictEqual(yield* Ref.get(refreshCalls), 1);
+            }).pipe(Effect.provide(runtimeServices));
+          }),
+      );
+
+      it.effect(
+        "does not loop when refreshModels fails for the same token stamp and retries once a new token arrives",
+        () =>
+          Effect.gen(function* () {
+            const snapshotRef = yield* Ref.make<ServerProvider>(makeAntigravitySnapshot());
+            const stampRef = yield* Ref.make<string | undefined>(undefined);
+            const refreshCalls = yield* Ref.make(0);
+            const firstAttempt = yield* Deferred.make<void>();
+            const secondAttempt = yield* Deferred.make<void>();
+            const instance = {
+              instanceId: antigravityInstanceId,
+              driverKind: antigravityDriver,
+              continuationIdentity: {
+                driverKind: antigravityDriver,
+                continuationKey: "antigravity:instance:antigravity",
+              },
+              displayName: "Antigravity",
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: antigravityDriver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Ref.get(snapshotRef),
+                refresh: Ref.get(snapshotRef),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              autoRefreshCredentialStamp: Ref.get(stampRef),
+              refreshModels: () =>
+                Effect.gen(function* () {
+                  const attempt = yield* Ref.updateAndGet(refreshCalls, (n) => n + 1);
+                  if (attempt === 1) {
+                    yield* Ref.set(
+                      snapshotRef,
+                      makeAntigravitySnapshot({
+                        status: "warning",
+                        auth: { status: "unauthenticated", type: "oauth-personal" },
+                        checkedAt: "2026-12-03T16:00:05.000Z",
+                        models: [],
+                        message: "Sign in with Google to use Antigravity.",
+                      }),
+                    );
+                    yield* Deferred.succeed(firstAttempt, undefined);
+                    return yield* new ProviderDriverError({
+                      driver: antigravityDriver,
+                      instanceId: antigravityInstanceId,
+                      detail:
+                        "Sign in to Antigravity in provider settings before refreshing models.",
+                    });
+                  }
+                  yield* Ref.set(
+                    snapshotRef,
+                    makeAntigravitySnapshot({
+                      status: "ready",
+                      auth: { status: "authenticated", type: "oauth-personal" },
+                      checkedAt: "2026-12-03T16:01:05.000Z",
+                      models: [neonModel],
+                      message: undefined,
+                    }),
+                  );
+                  yield* Deferred.succeed(secondAttempt, undefined);
+                }),
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+            const layerInstanceRegistry = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === antigravityInstanceId ? instance : undefined),
+                listInstances: Effect.succeed([instance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                  PubSub.subscribe(pubsub),
+                ),
+              },
+            );
+            const scope = yield* Scope.make();
+            yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+            const runtimeServices = yield* Layer.build(
+              ProviderRegistry.layer.pipe(
+                Layer.provide(layerUnusedMutator),
+                Layer.provideMerge(layerInstanceRegistry),
+                Layer.provideMerge(
+                  ServerConfig.layerTest(process.cwd(), {
+                    prefix: "t3-provider-registry-auto-refresh-retry-",
+                  }),
+                ),
+                Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+                Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+              ),
+            ).pipe(Scope.provide(scope));
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              // Without a token file, refresh never spawns.
+              yield* registry.refreshInstance(antigravityInstanceId);
+              assert.strictEqual(yield* Ref.get(refreshCalls), 0);
+
+              // First (bad) token arrives: tries once, fails, and does not loop on repeated probes.
+              yield* Ref.set(stampRef, "1:100:587:1000");
+              yield* registry.refreshInstance(antigravityInstanceId);
+              yield* Deferred.await(firstAttempt);
+              yield* Effect.yieldNow;
+              yield* registry.refreshInstance(antigravityInstanceId);
+              yield* registry.refreshInstance(antigravityInstanceId);
+              assert.strictEqual(yield* Ref.get(refreshCalls), 1);
+
+              // Fresh token arrives with a new stamp: retries once and populates models.
+              yield* Ref.set(stampRef, "1:101:587:2000");
+              yield* registry.refreshInstance(antigravityInstanceId);
+              yield* Deferred.await(secondAttempt);
+              const recovered = yield* registry.refreshInstance(antigravityInstanceId);
+              assert.strictEqual(yield* Ref.get(refreshCalls), 2);
+              assert.strictEqual(recovered[0]?.status, "ready");
+              assert.deepStrictEqual(
+                recovered[0]?.models.map((m) => m.slug),
+                ["gemini-4-neon"],
+              );
+            }).pipe(Effect.provide(runtimeServices));
+          }),
+      );
+
+      it.effect("skips auto-refresh when cached models are already hydrated on boot", () =>
+        Effect.gen(function* () {
+          const snapshotRef = yield* Ref.make<ServerProvider>(makeAntigravitySnapshot());
+          const refreshCalls = yield* Ref.make(0);
+          const instance = {
+            instanceId: antigravityInstanceId,
+            driverKind: antigravityDriver,
+            continuationIdentity: {
+              driverKind: antigravityDriver,
+              continuationKey: "antigravity:instance:antigravity",
+            },
+            displayName: "Antigravity",
+            enabled: true,
+            snapshot: {
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: antigravityDriver,
+                    packageName: null,
+                  }),
+                ),
+              getSnapshot: Ref.get(snapshotRef),
+              refresh: Ref.get(snapshotRef),
+              streamChanges: Stream.empty,
+              applyUsageLimits: () => Effect.void,
+            },
+            autoRefreshCredentialStamp: Effect.succeed("1:100:587:1000"),
+            refreshModels: () => Ref.update(refreshCalls, (n) => n + 1),
+            orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+            textGeneration: {} as ProviderInstance["textGeneration"],
+          } satisfies ProviderInstance;
+          const layerInstanceRegistry = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (id) =>
+                Effect.succeed(id === antigravityInstanceId ? instance : undefined),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                PubSub.subscribe(pubsub),
+              ),
+            },
+          );
+          const configLayer = ServerConfig.layerTest(process.cwd(), {
+            prefix: "t3-provider-registry-auto-refresh-cached-",
+          });
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const baseServices = yield* Layer.build(
+            configLayer.pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ).pipe(Scope.provide(scope));
+
+          // Seed cached ready snapshot with Neon before building ProviderRegistry.
+          yield* Effect.gen(function* () {
+            const config = yield* ServerConfig.ServerConfig;
+            const filePath = yield* resolveProviderStatusCachePath({
+              cacheDir: config.providerStatusCacheDir,
+              instanceId: antigravityInstanceId,
+            });
+            const { message: _omitted, ...cachedWithoutMessage } = makeAntigravitySnapshot({
+              status: "ready",
+              auth: { status: "authenticated", type: "oauth-personal" },
+              models: [neonModel],
+            });
+            yield* writeProviderStatusCache({
+              filePath,
+              provider: cachedWithoutMessage,
+            });
+          }).pipe(Effect.provide(baseServices));
+
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provideMerge(layerInstanceRegistry),
+              Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+              Layer.provideMerge(Layer.succeedContext(baseServices)),
+            ),
+          ).pipe(Scope.provide(scope));
+
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            const providers = yield* registry.refreshInstance(antigravityInstanceId);
+            assert.strictEqual(providers[0]?.status, "ready");
+            assert.deepStrictEqual(
+              providers[0]?.models.map((m) => m.slug),
+              ["gemini-4-neon"],
+            );
+            assert.strictEqual(yield* Ref.get(refreshCalls), 0);
+          }).pipe(Effect.provide(runtimeServices));
+        }),
+      );
+    });
   });
 
   describe("checkClaudeProviderStatus", () => {

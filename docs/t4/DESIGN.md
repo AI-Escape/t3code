@@ -105,6 +105,9 @@ Antigravity sessions with T3 MCP use `request_user_input_async` for durable
 question cards. The assistant ends its turn with the full brief, and T3
 delivers the user's answer into the thread as a new message. ACP permission
 requests and native interactive prompts keep their live session handles.
+`ProviderRegistry` auto-runs `refreshModels` once per OAuth credential stamp
+when Antigravity is installed with an empty catalog so fresh and remote clients
+discover Gemini 4 Neon without spawning on every health check.
 
 Copy blocks (AI-117): a fenced block with `copy` as its language - a value
 the user pastes somewhere, which t4's doctrine asks agents to write that way -

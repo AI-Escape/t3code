@@ -36,7 +36,10 @@ import {
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
-import { makeAntigravitySharedLogin } from "../AntigravitySharedLogin.ts";
+import {
+  makeAntigravitySharedLogin,
+  readAntigravityCredentialStamp,
+} from "../AntigravitySharedLogin.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
@@ -744,6 +747,18 @@ export const AntigravityDriver: ProviderDriver<
       textGeneration,
       auth: authFlow.controller,
       refreshModels,
+      // t4 fork: let ProviderRegistry populate models once when a Google token is already on disk.
+      ...(auth.authMethod === "oauth-personal"
+        ? {
+            autoRefreshCredentialStamp:
+              sharedLogin?.credentialStamp ??
+              Effect.promise(() =>
+                readAntigravityCredentialStamp(
+                  path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token"),
+                ),
+              ),
+          }
+        : {}),
     } satisfies ProviderInstance;
   }),
 };
