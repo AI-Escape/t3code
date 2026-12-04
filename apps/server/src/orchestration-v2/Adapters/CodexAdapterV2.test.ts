@@ -809,16 +809,6 @@ function codexReplayPreamble(input: {
           ...input.turnPolicy,
           summary: "auto",
           ...(input.effort === undefined ? {} : { effort: input.effort }),
-          ...(input.interactionMode === "plan"
-            ? {
-                additionalContext: {
-                  t3_code_interaction_mode: {
-                    kind: "application" as const,
-                    value: T3_CODE_PLAN_MODE_INSTRUCTIONS,
-                  },
-                },
-              }
-            : {}),
           collaborationMode: {
             mode: input.interactionMode ?? "default",
             settings: {
@@ -3033,7 +3023,6 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             "tools.update_plan.enabled": true,
             mcp_optional_startup_grace_ms: 10_000,
             "features.concurrent_reasoning_summaries": true,
-            include_collaboration_mode_instructions: false,
             "shell_environment_policy.set.T3CODE_THREAD_ID": `thread-${scenario}`,
             "mcp_servers.envprobe.env.T3CODE_THREAD_ID": `thread-${scenario}`,
             "mcp_servers.t3-code": {
@@ -3909,6 +3898,193 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+  );
+
+  it.effect(
+    "promotes t4 instructions to developer role and injects Plan/Exit-Plan context when enabled",
+    () => {
+      const setEnv = (overrides: Readonly<Record<string, string | undefined>>) => {
+        const env = process.env;
+        const previous: Record<string, string | undefined> = {};
+        for (const [key, value] of Object.entries(overrides)) {
+          previous[key] = env[key];
+          if (value === undefined) delete env[key];
+          else env[key] = value;
+        }
+        return () => {
+          for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete env[key];
+            else env[key] = value;
+          }
+        };
+      };
+
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-dev-instr-" });
+        yield* fs.writeFileString(`${tempDir}/AGENTS.md`, "Standing rule for AI-200.\n");
+        const emptyDir = `${tempDir}/none`;
+        const restoreEnv = setEnv({
+          T4_CODEX_DEVELOPER_INSTRUCTIONS: "1",
+          T4_DEFAULTS_DIR: tempDir,
+          T4_CLIENT_DIR: emptyDir,
+        });
+
+        const nativeThreadId = "t4-dev-instr-thread";
+        const planTurnId = "t4-dev-instr-plan-turn";
+        const buildTurnId = "t4-dev-instr-build-turn";
+        const preamble = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: planTurnId,
+          prompt: "Plan the change.",
+          interactionMode: "plan",
+        }).map((entry) => {
+          if (entry.type === "expect_outbound" && entry.label === "thread/start") {
+            return {
+              ...entry,
+              frame: {
+                id: 2,
+                method: "thread/start",
+                params: {
+                  developerInstructions: "Standing rule for AI-200.",
+                  config: {
+                    ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                    include_collaboration_mode_instructions: false,
+                    project_doc_max_bytes: 0,
+                  },
+                },
+              },
+            };
+          }
+          if (entry.type === "expect_outbound" && entry.label === "turn/start") {
+            return {
+              ...entry,
+              frame: {
+                ...(entry.frame as Record<string, unknown>),
+                params: {
+                  ...(entry.frame as { params: Record<string, unknown> }).params,
+                  additionalContext: {
+                    t3_code_interaction_mode: {
+                      kind: "application",
+                      value: T3_CODE_PLAN_MODE_INSTRUCTIONS,
+                    },
+                  },
+                },
+              },
+            };
+          }
+          return entry;
+        });
+
+        const transcript = makeCodexReplayTranscript({
+          scenario: "t4-codex-dev-instructions",
+          entries: [
+            ...preamble,
+            {
+              type: "emit_inbound",
+              label: "turn/completed:plan",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: planTurnId, status: "completed" }),
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "turn/start:exit-plan",
+              frame: {
+                id: 4,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [{ type: "text", text: "Build it." }],
+                  cwd: "/workspace",
+                  model: "gpt-5.4",
+                  approvalPolicy: "never",
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  additionalContext: {
+                    t3_code_interaction_mode: {
+                      kind: "application",
+                      value: T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS,
+                    },
+                  },
+                  collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn/start:exit-plan",
+              frame: {
+                id: 4,
+                result: { turn: makeCodexReplayTurn({ id: buildTurnId, status: "inProgress" }) },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn/completed:exit-plan",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: buildTurnId, status: "completed" }),
+                },
+              },
+            },
+          ],
+        });
+
+        const harness = yield* makeCodexReplayHarness(transcript);
+        yield* Effect.ensuring(
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            yield* harness.runtime.startTurn({
+              ...makeCodexTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now,
+                attemptId: RunAttemptId.make("t4-dev-instr-plan-attempt"),
+                text: "Plan the change.",
+              }),
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "plan",
+                cwd: "/workspace",
+              }),
+            });
+            yield* harness.firstTerminal;
+            yield* harness.runtime.startTurn({
+              ...makeCodexTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now,
+                attemptId: RunAttemptId.make("t4-dev-instr-build-attempt"),
+                text: "Build it.",
+              }),
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: "/workspace",
+              }),
+            });
+          }),
+          Effect.sync(restoreEnv),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+    },
   );
 
   it.effect("keeps an asynchronous Codex alert distinguishable from the final answer", () =>

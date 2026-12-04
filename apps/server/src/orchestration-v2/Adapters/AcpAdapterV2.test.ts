@@ -950,6 +950,7 @@ function assertReinjectedInstructions(
   request: string,
 ) {
   const text = blocks[0]?.text ?? "";
+  assert.include(text, "T3 Code interaction mode: Default");
   assert.notInclude(text, "reasonable assumptions");
   assert.include(text, "## T3 Code browser");
   assert.include(text, "T3 Code orchestration");
@@ -1478,6 +1479,7 @@ describe("AcpAdapterV2", () => {
       assert.deepEqual(promptRuntimes, [1, 2], "the next turn runs on a fresh runtime");
       // The fresh runtime has no record of what reached the agent, so it sends T3's notes again.
       assert.include(promptTexts[1] ?? "", "<runtime_info>");
+      assert.include(promptTexts[1] ?? "", "T3 Code interaction mode: Default");
       assert.notInclude(promptTexts[1] ?? "", "reasonable assumptions");
       assert.equal(watchedSessions.length, 2);
       assert.equal(watchedSessions[0], watchedSessions[1]);
@@ -2896,7 +2898,7 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(whitespaceCommand.prompt, "<t3_code_instructions>");
         const firstDefault = yield* runTurn(2, defaultPolicy, "First default request.");
         assert.equal(firstDefault.textBlockCount, 2);
-        assert.notInclude(firstDefault.prompt, "T3 Code interaction mode: Default");
+        assert.include(firstDefault.prompt, "T3 Code interaction mode: Default");
         assert.notInclude(firstDefault.prompt, "reasonable assumptions");
         assert.include(firstDefault.prompt, "## T3 Code browser");
         assert.include(firstDefault.prompt, "T3 Code orchestration");
@@ -8272,6 +8274,7 @@ describe("AcpAdapterV2", () => {
         }),
       );
       const replacementPrompt = yield* Deferred.await(replacementPromptText);
+      assert.include(replacementPrompt, "T3 Code interaction mode: Default");
       assert.notInclude(replacementPrompt, "reasonable assumptions");
       assert.include(replacementPrompt, "<runtime_info>");
     }).pipe(Effect.provide(layerTest)),

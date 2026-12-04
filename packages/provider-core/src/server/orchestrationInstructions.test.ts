@@ -116,14 +116,18 @@ describe("T3 device instructions", () => {
     } as const;
 
     const firstDefault = t3AcpPromptWithInstructions({ prompt: "Fix bug.", state: defaultWithMcp });
+    assert.include(firstDefault, "## T3 Code interaction mode: Default");
     assert.notInclude(firstDefault, "reasonable assumptions");
-    assert.notInclude(firstDefault, "T3 Code interaction mode: Default");
+    assert.notInclude(firstDefault, "materially change the result");
     assert.include(firstDefault, "## T3 Code orchestration");
 
-    assert.equal(
-      t3AcpPromptWithInstructions({ prompt: "Plain prompt.", state: defaultNoMcp }),
-      "Plain prompt.",
-    );
+    const plainDefault = t3AcpPromptWithInstructions({
+      prompt: "Plain prompt.",
+      state: defaultNoMcp,
+    });
+    assert.include(plainDefault, "<t3_code_instructions>");
+    assert.include(plainDefault, "## T3 Code interaction mode: Default");
+    assert.notInclude(plainDefault, "reasonable assumptions");
 
     const enteringPlan = t3AcpPromptWithInstructions({
       prompt: "Plan it.",

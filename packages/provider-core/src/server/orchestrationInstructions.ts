@@ -84,16 +84,19 @@ export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstr
 // its tools, so they need the terminal transport other harnesses never use.
 const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`T3_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T3_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. On Windows, run \`T3_ACP_MCP_CALL\` instead and pipe the JSON to stdin, as in PowerShell \`'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -\`, writing non-ASCII characters as \`\\uXXXX\` escapes.`;
 
-// t4 fork (AI-200): Default mode injects no "make reasonable assumptions" nudge so t4's standing
-// instructions control when to ask the user. Plan mode stays explicit, and leaving Plan mode
-// sends a neutral notice clearing the read-only constraint.
+// t4 fork (AI-200): Default mode uses a neutral notice (no "make reasonable assumptions" or
+// "ask only when..." nudge) so t4's standing instructions control when to ask the user.
 export const T3_CODE_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
 export const T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
 
-Plan mode is no longer active; you may now edit files and execute actions.`;
+Plan mode is no longer active; standard editing and execution are enabled until T3 Code supplies a different interaction-mode instruction.`;
+
+const T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
+
+Standard editing and execution are enabled until T3 Code supplies a different interaction-mode instruction.`;
 
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
@@ -123,9 +126,9 @@ export function t3AcpPromptWithInstructions(input: {
       ? T3_CODE_PLAN_MODE_INSTRUCTIONS
       : input.previousState?.interactionMode === "plan"
         ? T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS
-        : undefined;
+        : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS;
   const instructions = [
-    ...(modeInstruction === undefined ? [] : [modeInstruction]),
+    modeInstruction,
     ...(input.state.hasT3Mcp
       ? [
           T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
@@ -138,7 +141,6 @@ export function t3AcpPromptWithInstructions(input: {
         ]
       : []),
   ];
-  if (instructions.length === 0) return input.prompt;
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 

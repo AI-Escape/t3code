@@ -1709,10 +1709,6 @@ export const CODEX_THREAD_CONFIG = {
   // Tool calls stop waiting on the detailed reasoning summary. Codex applies it only to its
   // built-in OpenAI provider and sends each summary section whole, not as token deltas.
   "features.concurrent_reasoning_summaries": true,
-  // t4 fork (AI-200): suppress Codex's `<collaboration_mode> Default` block ("strongly prefer
-  // making reasonable assumptions and executing...") so t4's standing instructions govern approvals.
-  // Plan mode and exit-Plan transitions are supplied cleanly via `t3_code_interaction_mode`.
-  include_collaboration_mode_instructions: false,
 } as const;
 
 // request_secret can wait an hour; keep Codex's MCP timeout above that.
@@ -1799,6 +1795,10 @@ function codexThreadRuntimeParams(input: {
     ...(developerInstructions === undefined ? {} : { developerInstructions }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      // t4 fork (AI-200): suppress Codex's `<collaboration_mode> Default` block ("strongly prefer
+      // making reasonable assumptions and executing...") so t4's standing instructions govern
+      // approvals. Plan mode and exit-Plan transitions are supplied via `t3_code_interaction_mode`.
+      ...(t4Instructions ? { include_collaboration_mode_instructions: false } : {}),
       // Suppress duplicate `role=user` workspace AGENTS.override.md when promoted to developer role.
       ...(developerInstructions === undefined ? {} : { project_doc_max_bytes: 0 }),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
@@ -8184,19 +8184,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
                 withAppServerDeadline("config/read"),
               );
-            const interactionModeTransition = yield* Ref.modify(threadsInPlanMode, (current) => {
-              if (turnInput.runtimePolicy.interactionMode === "plan") {
-                const next = new Set(current);
-                next.add(threadId);
-                return ["plan" as const, next] as const;
-              }
-              if (current.has(threadId)) {
-                const next = new Set(current);
-                next.delete(threadId);
-                return ["exit-plan" as const, next] as const;
-              }
-              return [undefined, current] as const;
-            });
+            const interactionModeTransition = t4CodexInstructionsActive()
+              ? yield* Ref.modify(threadsInPlanMode, (current) => {
+                  if (turnInput.runtimePolicy.interactionMode === "plan") {
+                    const next = new Set(current);
+                    next.add(threadId);
+                    return ["plan" as const, next] as const;
+                  }
+                  if (current.has(threadId)) {
+                    const next = new Set(current);
+                    next.delete(threadId);
+                    return ["exit-plan" as const, next] as const;
+                  }
+                  return [undefined, current] as const;
+                })
+              : undefined;
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
