@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { ProjectService } from "../../../project/ProjectService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 // Claude 5.1+ returns text written before a tool call only as a short summary; tool input arrives intact.
@@ -45,7 +46,7 @@ const SendToUserTool = Tool.make(SEND_TO_USER_TOOL_NAME, {
 const shortText = TrimmedNonEmptyString.check(Schema.isMaxLength(300));
 const RequestUserInputAsyncTool = Tool.make(REQUEST_USER_INPUT_ASYNC_TOOL_NAME, {
   description:
-    "Post a question card in your T3 thread. It returns immediately and the answer arrives as a new message. End your turn with the full brief the user needs to answer, including any relevant links and screenshots.",
+    "Post a question card and return immediately; the answer arrives as the next message. End your turn with the full brief, links, and screenshots.",
   parameters: Schema.Struct({
     questions: Schema.NonEmptyArray(
       Schema.Struct({
@@ -56,6 +57,7 @@ const RequestUserInputAsyncTool = Tool.make(REQUEST_USER_INPUT_ASYNC_TOOL_NAME, 
             Schema.Struct({
               label: shortText,
               description: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(2000))),
+              preview: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(20_000))),
             }),
           ).check(Schema.isMaxLength(10)),
         ),
@@ -68,6 +70,7 @@ const RequestUserInputAsyncTool = Tool.make(REQUEST_USER_INPUT_ASYNC_TOOL_NAME, 
   dependencies: [
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
+    ProjectService,
     SecureRandom.SecureRandom,
   ],
 })

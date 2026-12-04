@@ -97,4 +97,48 @@ describe("T3 device instructions", () => {
     );
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
   });
+
+  it("omits colliding default-mode nudges on ACP and cleanly enters/exits Plan mode", () => {
+    const defaultWithMcp = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+    } as const;
+    const defaultNoMcp = {
+      interactionMode: "default",
+      hasT3Mcp: false,
+      hasDeviceTools: false,
+    } as const;
+    const planWithMcp = {
+      interactionMode: "plan",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+    } as const;
+
+    const firstDefault = t3AcpPromptWithInstructions({ prompt: "Fix bug.", state: defaultWithMcp });
+    assert.notInclude(firstDefault, "reasonable assumptions");
+    assert.notInclude(firstDefault, "T3 Code interaction mode: Default");
+    assert.include(firstDefault, "## T3 Code orchestration");
+
+    assert.equal(
+      t3AcpPromptWithInstructions({ prompt: "Plain prompt.", state: defaultNoMcp }),
+      "Plain prompt.",
+    );
+
+    const enteringPlan = t3AcpPromptWithInstructions({
+      prompt: "Plan it.",
+      state: planWithMcp,
+      previousState: defaultWithMcp,
+    });
+    assert.include(enteringPlan, "## T3 Code interaction mode: Plan");
+
+    const leavingPlan = t3AcpPromptWithInstructions({
+      prompt: "Build it.",
+      state: defaultWithMcp,
+      previousState: planWithMcp,
+    });
+    assert.include(leavingPlan, "## T3 Code interaction mode: Default");
+    assert.include(leavingPlan, "Plan mode is no longer active");
+    assert.notInclude(leavingPlan, "reasonable assumptions");
+  });
 });

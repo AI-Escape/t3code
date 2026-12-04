@@ -29,7 +29,9 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { McpAttachmentInput } from "./attachment/input.ts";
 import { McpSchema, McpServer } from "effect/ai";
@@ -457,6 +459,11 @@ it.effect("captures send_to_user results for providers that drop MCP outputs", (
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(McpProviderSessions.layer),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedNone,
+          }),
+        ),
         Layer.provide(NodeCrypto.layer),
       ),
     ),
@@ -471,7 +478,13 @@ it.effect("posts a durable question using the calling provider session", () => {
       .callTool({
         name: "request_user_input_async",
         arguments: {
-          questions: [{ header: "Plan", question: "Proceed?", options: [{ label: "Approve" }] }],
+          questions: [
+            {
+              header: "Plan",
+              question: "Proceed?",
+              options: [{ label: "Approve", preview: "![Mockup](/tmp/mockup.png)" }],
+            },
+          ],
         },
       })
       .pipe(
@@ -492,7 +505,9 @@ it.effect("posts a durable question using the calling provider session", () => {
             id: "question-1",
             header: "Plan",
             question: "Proceed?",
-            options: [{ label: "Approve", description: "Approve" }],
+            options: [
+              { label: "Approve", description: "Approve", preview: "![Mockup](/tmp/mockup.png)" },
+            ],
             allowCustomAnswer: true,
           },
         ],
@@ -504,8 +519,93 @@ it.effect("posts a durable question using the calling provider session", () => {
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedNone,
+          }),
+        ),
+        Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: 1, storedEvents: [] };
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+it.effect("refuses request_user_input_async when T4_CODEX_ASK_GUARD denies the card", () => {
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t4-mcp-ask-guard-" });
+    const hook = path.join(dir, "ui-gate");
+    yield* fileSystem.writeFileString(
+      hook,
+      `#!/usr/bin/env node
+const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+if ((data.tool_input?.questions ?? []).some((q) => q.header === "UI")) {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "missing ui-proof in " + (data.cwd ?? "") },
+  }));
+}
+`,
+    );
+    yield* fileSystem.chmod(hook, 0o755);
+    // @effect-diagnostics-next-line processEnvInEffect:off
+    const previous = process.env.T4_CODEX_ASK_GUARD;
+    // @effect-diagnostics-next-line processEnvInEffect:off
+    process.env.T4_CODEX_ASK_GUARD = hook;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        // @effect-diagnostics-next-line processEnvInEffect:off
+        if (previous === undefined) delete process.env.T4_CODEX_ASK_GUARD;
+        // @effect-diagnostics-next-line processEnvInEffect:off
+        else process.env.T4_CODEX_ASK_GUARD = previous;
+      }),
+    );
+    const server = yield* McpServer.McpServer;
+    const result = yield* server
+      .callTool({
+        name: "request_user_input_async",
+        arguments: {
+          questions: [{ header: "UI", question: "Ship screen?", options: [{ label: "Approve" }] }],
+        },
+      })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(result.isError).toBe(true);
+    expect(declaredFailure(result)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("/t3/worktrees/ui-card-test"),
+    });
+    expect(dispatched).toEqual([]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      McpHttpServer.layerMessageToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedNone,
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed({
+                ...McpToolAccessTestkit.liveThreadShell(id),
+                worktreePath: "/t3/worktrees/ui-card-test",
+              }),
             dispatch: (command) =>
               Effect.sync(() => {
                 dispatched.push(command);

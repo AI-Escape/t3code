@@ -81,6 +81,10 @@ import { resolveProviderCompatibility } from "../../provider/providerCompatibili
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
 import * as CodexAdapterV2Testkit from "./CodexAdapterV2.testkit.ts";
+import {
+  T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS,
+  T3_CODE_PLAN_MODE_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { T4_ALWAYS_LOAD } from "../../t4/alwaysLoad.ts";
 
 const replayTranscriptJson = Schema.fromJsonString(CodexReplay.CodexAppServerReplayTranscript);
@@ -805,6 +809,16 @@ function codexReplayPreamble(input: {
           ...input.turnPolicy,
           summary: "auto",
           ...(input.effort === undefined ? {} : { effort: input.effort }),
+          ...(input.interactionMode === "plan"
+            ? {
+                additionalContext: {
+                  t3_code_interaction_mode: {
+                    kind: "application" as const,
+                    value: T3_CODE_PLAN_MODE_INSTRUCTIONS,
+                  },
+                },
+              }
+            : {}),
           collaborationMode: {
             mode: input.interactionMode ?? "default",
             settings: {
@@ -3019,19 +3033,30 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             "tools.update_plan.enabled": true,
             mcp_optional_startup_grace_ms: 10_000,
             "features.concurrent_reasoning_summaries": true,
+            include_collaboration_mode_instructions: false,
             "shell_environment_policy.set.T3CODE_THREAD_ID": `thread-${scenario}`,
             "mcp_servers.envprobe.env.T3CODE_THREAD_ID": `thread-${scenario}`,
             "mcp_servers.t3-code": {
               url: "http://127.0.0.1:43123/mcp",
               tool_timeout_sec: 3_900,
               http_headers: { Authorization: "Bearer secret-codex-token" },
-              disabled_tools: ["t3_thread_wait", "delegate_task", ...T4_ALWAYS_LOAD],
+              disabled_tools: [
+                "t3_thread_wait",
+                "delegate_task",
+                ...T4_ALWAYS_LOAD,
+                "request_user_input_async",
+              ],
             },
             "mcp_servers.t3-code-direct": {
               url: "http://127.0.0.1:43123/mcp",
               tool_timeout_sec: 3_900,
               http_headers: { Authorization: "Bearer secret-codex-token" },
-              enabled_tools: ["t3_thread_wait", "delegate_task", ...T4_ALWAYS_LOAD],
+              enabled_tools: [
+                "t3_thread_wait",
+                "delegate_task",
+                ...T4_ALWAYS_LOAD,
+                "request_user_input_async",
+              ],
               omit_tools_from: ["code_mode", "deferred"],
             },
           },
@@ -3695,6 +3720,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         questionItem?.type === "turn_item.updated" &&
         questionItem.turnItem.type === "user_input_request"
       ) {
+        assert.equal(questionItem.turnItem.questions[0]?.header, "Question");
         assert.deepEqual(
           questionItem.turnItem.questions[0]?.options.map((option) => option.label),
           ["main", "dev"],
@@ -3746,6 +3772,143 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "parses leading t4 card-kind prefixes on async Codex questions and supplies clean Plan/Exit-Plan mode context",
+    () =>
+      Effect.gen(function* () {
+        const planParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "t-plan",
+          codexInput: [{ type: "text", text: "Plan it" }],
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "plan", cwd: "/workspace" },
+          modelSelection: {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-6.2-astra",
+          },
+          interactionModeTransition: "plan",
+        });
+        assert.deepEqual(planParams.additionalContext?.t3_code_interaction_mode, {
+          kind: "application",
+          value: T3_CODE_PLAN_MODE_INSTRUCTIONS,
+        });
+
+        const exitPlanParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "t-plan",
+          codexInput: [{ type: "text", text: "Build it" }],
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: "/workspace",
+          },
+          modelSelection: {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-6.2-astra",
+          },
+          interactionModeTransition: "exit-plan",
+        });
+        assert.deepEqual(exitPlanParams.additionalContext?.t3_code_interaction_mode, {
+          kind: "application",
+          value: T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS,
+        });
+
+        const defaultParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "t-default",
+          codexInput: [{ type: "text", text: "Do it" }],
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: "/workspace",
+          },
+          modelSelection: {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-6.2-astra",
+          },
+        });
+        assert.isUndefined(defaultParams.additionalContext?.t3_code_interaction_mode);
+
+        const nativeThreadId = "async-prefixed-question-thread";
+        const nativeTurnId = "async-prefixed-question-turn";
+        const transcript = makeCodexReplayTranscript({
+          scenario: "async-prefixed-question",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId,
+              prompt: "Ask for plan approval.",
+            }),
+            {
+              type: "emit_inbound",
+              label: "question",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  item: {
+                    type: "agentMessage",
+                    id: "async-plan-question-item",
+                    text: "Plan · Save distributor in cookies?",
+                    delivery: "async",
+                    questions: [
+                      {
+                        title: "Plan · Save distributor in cookies?",
+                        options: ["Approve (Recommended)", "Changes needed"],
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "complete",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(transcript);
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("async-prefixed-question-attempt"),
+            text: "Ask for plan approval.",
+          }),
+        );
+        yield* harness.firstTerminal;
+        const questionItem = harness.events.find(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+        );
+        assert.equal(questionItem?.type, "turn_item.updated");
+        if (
+          questionItem?.type === "turn_item.updated" &&
+          questionItem.turnItem.type === "user_input_request"
+        ) {
+          assert.equal(questionItem.turnItem.questions[0]?.header, "Plan");
+          assert.equal(
+            questionItem.turnItem.questions[0]?.question,
+            "Save distributor in cookies?",
+          );
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect("keeps an asynchronous Codex alert distinguishable from the final answer", () =>

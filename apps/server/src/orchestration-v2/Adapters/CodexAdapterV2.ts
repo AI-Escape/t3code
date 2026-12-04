@@ -171,7 +171,18 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { compactAtTokensFor } from "../../t4/threadCompaction.ts";
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS,
+  T3_CODE_PLAN_MODE_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
+import { REQUEST_USER_INPUT_ASYNC_TOOL_NAME } from "@t3tools/shared/toolOutput";
 import { codexAskGuard, refusedAnswers } from "../../t4/codexAskGuard.ts";
+import {
+  assembleT4CodexDeveloperInstructions,
+  loadCleanedCodexBaseInstructions,
+  parseAsyncQuestionHeader,
+  t4CodexInstructionsActive,
+} from "../../t4/codexInstructions.ts";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
@@ -931,6 +942,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
+    /** t4 fork (AI-200): emit Plan / Exit-Plan mode guidance since Codex's default mode text is off. */
+    readonly interactionModeTransition?: "plan" | "exit-plan";
   }) {
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
     const approvalPolicy =
@@ -995,12 +1008,29 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+    const modeContext =
+      input.interactionModeTransition === "plan"
+        ? {
+            t3_code_interaction_mode: {
+              kind: "application" as const,
+              value: T3_CODE_PLAN_MODE_INSTRUCTIONS,
+            },
+          }
+        : input.interactionModeTransition === "exit-plan"
+          ? {
+              t3_code_interaction_mode: {
+                kind: "application" as const,
+                value: T3_CODE_EXIT_PLAN_MODE_INSTRUCTIONS,
+              },
+            }
+          : undefined;
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      modeContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : { ...t3Context, ...workspaceContext, ...modeContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1679,6 +1709,10 @@ export const CODEX_THREAD_CONFIG = {
   // Tool calls stop waiting on the detailed reasoning summary. Codex applies it only to its
   // built-in OpenAI provider and sends each summary section whole, not as token deltas.
   "features.concurrent_reasoning_summaries": true,
+  // t4 fork (AI-200): suppress Codex's `<collaboration_mode> Default` block ("strongly prefer
+  // making reasonable assumptions and executing...") so t4's standing instructions govern approvals.
+  // Plan mode and exit-Plan transitions are supplied cleanly via `t3_code_interaction_mode`.
+  include_collaboration_mode_instructions: false,
 } as const;
 
 // request_secret can wait an hour; keep Codex's MCP timeout above that.
@@ -1699,6 +1733,9 @@ const CODEX_DIRECT_ONLY_T3_TOOLS = [
   // Codex otherwise reaches them only from its code runner, often after a search, while the
   // wait above is one of its two direct T3 tools.
   ...T4_ALWAYS_LOAD,
+  // t4 fork (AI-200): expose T3's MCP async question tool directly so Codex gets native card
+  // headers, option descriptions/previews, and server-side t4-rules-hook + ui-proof gates.
+  REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
 ];
 
 /** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
@@ -1722,9 +1759,14 @@ function codexThreadRuntimeParams(input: {
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly codexHome?: string;
+  readonly fallbackModel?: string;
+  readonly fallbackCwd?: string | null;
 }): {
   readonly cwd?: string;
   readonly model?: string;
+  readonly baseInstructions?: string;
+  readonly developerInstructions?: string;
   readonly config: Readonly<Record<string, Schema.Json>>;
 } {
   const { mcpSession } = input;
@@ -1736,11 +1778,29 @@ function codexThreadRuntimeParams(input: {
           tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
           http_headers: { Authorization: mcpSession.authorizationHeader },
         };
+  // t4 fork (AI-200): strip conflicting autonomy/permission base prompts and promote t4's
+  // Standing instructions + client + Codex + repo AGENTS.md into `role=developer`.
+  const t4Instructions = t4CodexInstructionsActive();
+  const effectiveModel = input.modelSelection?.model ?? input.fallbackModel;
+  const effectiveCwd = input.runtimePolicy?.cwd ?? input.fallbackCwd;
+  const baseInstructions = t4Instructions
+    ? loadCleanedCodexBaseInstructions({
+        model: effectiveModel,
+        codexHome: input.codexHome,
+      })
+    : undefined;
+  const developerInstructions = t4Instructions
+    ? assembleT4CodexDeveloperInstructions({ cwd: effectiveCwd })
+    : undefined;
   return {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
+    ...(baseInstructions === undefined ? {} : { baseInstructions }),
+    ...(developerInstructions === undefined ? {} : { developerInstructions }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      // Suppress duplicate `role=user` workspace AGENTS.override.md when promoted to developer role.
+      ...(developerInstructions === undefined ? {} : { project_doc_max_bytes: 0 }),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       // t4 fork (AI-140): a standing role's or release manager's compaction point.
       ...(compactAtTokensFor(input.threadId) === undefined
@@ -2173,19 +2233,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const sessionSettings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const sessionEnvironment = resolvedRuntime?.environment ?? adapterOptions.environment;
+        const codexHome =
+          sessionSettings.homePath?.trim() || sessionEnvironment.CODEX_HOME?.trim() || undefined;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
-          environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          settings: sessionSettings,
+          environment: sessionEnvironment,
         });
-        const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
+        const codexZone = codexTimeZone(sessionEnvironment);
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
         const threadsAwaitingContextRestore = yield* Ref.make(new Set<string>());
+        const threadsInPlanMode = yield* Ref.make(new Set<string>());
         // Codex drops client developer messages during compaction but only resends additionalContext
         // when it changes. Restore after turn/completed: items injected mid-turn make the turn sample again.
         const restoreAdditionalContext = Effect.fn("CodexAdapterV2.restoreAdditionalContext")(
@@ -6250,12 +6315,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeItemId: payload.item.id,
                 nativeRequestId: `async:${payload.item.id}`,
                 responseMode: "message",
-                questions: payload.item.questions.map((question, index) => ({
-                  id: String(index),
-                  header: "Question",
-                  question: question.title,
-                  options: (question.options ?? []).map((label) => ({ label, description: "" })),
-                })),
+                questions: payload.item.questions.map((question, index) => {
+                  const parsed = parseAsyncQuestionHeader(question.title);
+                  return {
+                    id: String(index),
+                    header: parsed.header,
+                    question: parsed.question,
+                    options: (question.options ?? []).map((label) => ({ label, description: "" })),
+                  };
+                }),
               });
               yield* emitProviderEvent({
                 type: "node.updated",
@@ -6813,8 +6881,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 payload,
               );
             }
-            // t4 fork (AI-172): the card check Claude gets from t4's PreToolUse hook.
-            const refused = yield* codexAskGuard(context.input.threadId, payload.questions);
+            // t4 fork (AI-172, AI-200): the card check Claude gets from t4's PreToolUse hooks.
+            const refused = yield* codexAskGuard(context.input.threadId, payload.questions, {
+              cwd: context.input.runtimePolicy.cwd,
+            });
             if (refused !== undefined) {
               return {
                 answers: refusedAnswers(payload.questions, refused),
@@ -8114,6 +8184,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
                 withAppServerDeadline("config/read"),
               );
+            const interactionModeTransition = yield* Ref.modify(threadsInPlanMode, (current) => {
+              if (turnInput.runtimePolicy.interactionMode === "plan") {
+                const next = new Set(current);
+                next.add(threadId);
+                return ["plan" as const, next] as const;
+              }
+              if (current.has(threadId)) {
+                const next = new Set(current);
+                next.delete(threadId);
+                return ["exit-plan" as const, next] as const;
+              }
+              return [undefined, current] as const;
+            });
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
@@ -8125,6 +8208,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               omitServiceTier: adapterOptions.resolveRuntime !== undefined,
+              ...(interactionModeTransition === undefined ? {} : { interactionModeTransition }),
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
@@ -8535,6 +8619,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     stdioMcpServers,
                     modelSelection: threadInput.modelSelection,
                     runtimePolicy: threadInput.runtimePolicy,
+                    ...(codexHome === undefined ? {} : { codexHome }),
                   }),
                   // Codex tags the child's MCP calls with thread_source "subagent".
                   ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
@@ -8578,6 +8663,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
                   stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
+                  ...(codexHome === undefined ? {} : { codexHome }),
+                  fallbackModel: input.modelSelection.model,
+                  fallbackCwd: input.runtimePolicy.cwd,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
@@ -9638,6 +9726,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: threadInput.targetThreadId,
                   mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
                   stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
+                  ...(codexHome === undefined ? {} : { codexHome }),
+                  fallbackModel: input.modelSelection.model,
+                  fallbackCwd: input.runtimePolicy.cwd,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
