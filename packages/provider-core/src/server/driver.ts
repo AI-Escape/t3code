@@ -65,6 +65,12 @@ export interface ProviderInstance {
    */
   readonly workspaceRescans?: Stream.Stream<string>;
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
+  /**
+   * t4 fork: credential file stamp for runtime-catalog drivers whose regular health check does
+   * not spawn to discover models. When non-undefined, ProviderRegistry runs `refreshModels` once
+   * per stamp while the merged snapshot has no models yet.
+   */
+  readonly autoRefreshCredentialStamp?: Effect.Effect<string | undefined>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;

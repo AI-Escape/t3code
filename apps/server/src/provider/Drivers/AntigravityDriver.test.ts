@@ -69,6 +69,7 @@ function shellQuote(value: string): string {
 
 const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   options: {
+    readonly instanceId?: ProviderInstanceId;
     readonly config?: Partial<AntigravitySettings>;
     readonly enabled?: boolean;
     /** Extra instance variables, such as ones a parent T3 turn already exported. */
@@ -82,7 +83,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const nodePath = yield* HostProcess.ExecutablePath;
   const baseEnv = yield* HostProcess.Environment;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-driver-" });
-  const instanceId = ProviderInstanceId.make(path.basename(root));
+  const instanceId = options.instanceId ?? ProviderInstanceId.make(path.basename(root));
   const mockAgentPath = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
   );
@@ -870,6 +871,59 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         );
         expect(levelOf(yield* h.instance.snapshot.getSnapshot, "gemini-test-low")).toBe("high");
         yield* h.assertClosed;
+      }),
+  );
+
+  it.effect(
+    "reports autoRefreshCredentialStamp for shared and profile OAuth tokens and omits it for API-key auth",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sharedDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-shared-stamp-" });
+        const sharedToken = path.join(sharedDir, "antigravity-oauth-token");
+
+        const sharedHarness = yield* makeHarness({
+          instanceId: ProviderInstanceId.make("antigravity"),
+          environment: [{ name: "T4_ANTIGRAVITY_SHARED_LOGIN", value: sharedToken }],
+        });
+        expect(sharedHarness.instance.autoRefreshCredentialStamp).toBeDefined();
+        const readSharedStamp = sharedHarness.instance.autoRefreshCredentialStamp!;
+
+        // Missing or empty shared token reports undefined.
+        expect(yield* readSharedStamp).toBeUndefined();
+        yield* fs.writeFileString(sharedToken, "");
+        expect(yield* readSharedStamp).toBeUndefined();
+
+        // Non-empty shared token reports a stamp even before the profile symlink is created.
+        yield* fs.writeFileString(sharedToken, "token-v1");
+        const firstStamp = yield* readSharedStamp;
+        expect(firstStamp).toBeDefined();
+
+        // Replacing the shared token via atomic rename produces a new stamp.
+        const replacement = path.join(sharedDir, "antigravity-oauth-token.next");
+        yield* fs.writeFileString(replacement, "token-v2-longer");
+        yield* fs.rename(replacement, sharedToken);
+        const secondStamp = yield* readSharedStamp;
+        expect(secondStamp).toBeDefined();
+        expect(secondStamp).not.toBe(firstStamp);
+
+        // Private profiles ignore the shared login and follow only their own profile token.
+        const profileAcp = path.join(sharedHarness.profileDirectory, "antigravity-acp");
+        yield* fs.makeDirectory(profileAcp, { recursive: true });
+        yield* fs.writeFileString(path.join(profileAcp, ".t4-private-oauth"), "");
+        expect(yield* readSharedStamp).toBeUndefined();
+        yield* fs.writeFileString(path.join(profileAcp, "antigravity-oauth-token"), "private");
+        const privateStamp = yield* readSharedStamp;
+        expect(privateStamp).toBeDefined();
+        expect(privateStamp).not.toBe(secondStamp);
+
+        // API-key instances do not use OAuth token auto-refresh.
+        const apiKeyHarness = yield* makeHarness({
+          instanceId: ProviderInstanceId.make("antigravity-api"),
+          config: { authMethod: "gemini-api-key", apiKey: "test-key" },
+        });
+        expect(apiKeyHarness.instance.autoRefreshCredentialStamp).toBeUndefined();
       }),
   );
 });

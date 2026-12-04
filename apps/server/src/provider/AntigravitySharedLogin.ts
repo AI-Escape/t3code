@@ -23,6 +23,16 @@ const credentialStamp = async (path: string) => {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
 };
 
+/**
+ * t4 fork: follows symlinks and returns a stamp only for an existing, non-empty credential file.
+ * Any missing or unreadable path returns undefined so health checks never fail on it.
+ */
+export const readAntigravityCredentialStamp = async (path: string): Promise<string | undefined> => {
+  const stat = await NodeFSP.stat(path, { bigint: true }).catch(() => undefined);
+  if (stat === undefined || !stat.isFile() || stat.size === 0n) return undefined;
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+};
+
 export function makeAntigravitySharedLogin(input: {
   readonly instanceId: ProviderInstanceId;
   readonly profileDirectory: string;
@@ -137,8 +147,16 @@ export function makeAntigravitySharedLogin(input: {
     if (!removed) return yield* changed();
   }, Effect.uninterruptible);
 
+  const activeCredentialStamp: Effect.Effect<string | undefined> = usesSharedLogin.pipe(
+    Effect.flatMap((shared) =>
+      Effect.promise(() => readAntigravityCredentialStamp(shared ? sharedPath : profilePath)),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  );
+
   return {
     ensureLink,
+    credentialStamp: activeCredentialStamp,
     signIn: <A, E, R>(task: Effect.Effect<A, E, R>) =>
       usesSharedLogin.pipe(Effect.flatMap((shared) => (shared ? withLock(task) : task))),
     signOut: Effect.fn("AntigravitySharedLogin.signOut")(function* <A, E, R>(
