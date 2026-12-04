@@ -33,11 +33,22 @@ describe("t4 Codex ask guard (AI-172)", () => {
     ).toBeUndefined();
   });
 
-  it("sends the payload Claude Code would", () => {
+  it("sends the payload Claude Code would, including cwd when supplied", () => {
     expect(hookPayload("t1", [question])).toEqual({
       hook_event_name: "PreToolUse",
       tool_name: "AskUserQuestion",
       session_id: "t1",
+      tool_input: {
+        questions: [
+          { question: "Can you ask Devon?", header: "Question", options: [{ label: "Yes" }] },
+        ],
+      },
+    });
+    expect(hookPayload("t1", [question], { cwd: "/t3/worktrees/ai-200" })).toEqual({
+      hook_event_name: "PreToolUse",
+      tool_name: "AskUserQuestion",
+      session_id: "t1",
+      cwd: "/t3/worktrees/ai-200",
       tool_input: {
         questions: [
           { question: "Can you ask Devon?", header: "Question", options: [{ label: "Yes" }] },
@@ -50,19 +61,39 @@ describe("t4 Codex ask guard (AI-172)", () => {
     expect(refusedAnswers([question], "relay").q1?.answers[0]).toContain("relay");
   });
 
-  it.effect("runs the script named by T4_CODEX_ASK_GUARD with the thread id", () =>
+  it.effect("runs comma-separated scripts in T4_CODEX_ASK_GUARD with thread id and cwd", () =>
     Effect.gen(function* () {
       const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-ask-guard-"));
-      const script = NodePath.join(dir, "hook");
+      const rulesScript = NodePath.join(dir, "rules-hook");
+      const uiScript = NodePath.join(dir, "ui-hook");
       NodeFS.writeFileSync(
-        script,
+        rulesScript,
         `#!/usr/bin/env bash\nin=$(cat)\ncase "$in" in *Devon*) printf '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"%s"}}' "$T3CODE_THREAD_ID";; esac\n`,
       );
-      NodeFS.chmodSync(script, 0o755);
+      NodeFS.writeFileSync(
+        uiScript,
+        `#!/usr/bin/env node
+const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+if ((data.tool_input?.questions ?? []).some((q) => q.header === "UI")) {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "ui-gate:" + (data.cwd ?? "") },
+  }));
+}
+`,
+      );
+      NodeFS.chmodSync(rulesScript, 0o755);
+      NodeFS.chmodSync(uiScript, 0o755);
       const previous = process.env.T4_CODEX_ASK_GUARD;
-      process.env.T4_CODEX_ASK_GUARD = script;
+      process.env.T4_CODEX_ASK_GUARD = `${rulesScript},${uiScript}`;
       try {
         expect(yield* codexAskGuard("thread-9", [question])).toBe("thread-9");
+        const uiRefused = yield* codexAskGuard(
+          "thread-9",
+          [{ ...question, header: "UI", question: "Ship screen?" }],
+          { cwd: "/t3/worktrees/demo" },
+        );
+        expect(uiRefused).toContain("ui-gate:");
+        expect(uiRefused).toContain("/t3/worktrees/demo");
         expect(
           yield* codexAskGuard("thread-9", [{ ...question, question: "Ship it?" }]),
         ).toBeUndefined();

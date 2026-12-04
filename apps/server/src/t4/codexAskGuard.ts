@@ -1,9 +1,10 @@
 // @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
-// @effect-diagnostics nodeBuiltinImport:off -- one short hook process per Codex question, outside the adapter's layers.
+// @effect-diagnostics nodeBuiltinImport:off -- short hook process per question, outside the adapter's layers.
 // @effect-diagnostics globalTimers:off -- the hook's own kill timer, inside a plain Promise.
 /**
- * t4 fork (AI-172): Codex's questions get the card check Claude gets from t4's PreToolUse hook
- * (`defaults/lib/t4-rules-hook`, named by `T4_CODEX_ASK_GUARD`). A refused question is answered
+ * t4 fork (AI-172, AI-200): Codex and MCP async questions get the card checks Claude gets from
+ * t4's PreToolUse hooks (`defaults/lib/t4-rules-hook` and `defaults/lib/claude-ui-gate`, named as
+ * one or more comma-separated commands in `T4_CODEX_ASK_GUARD`). A refused question is returned
  * with the reason instead of being posted.
  */
 import * as NodeChildProcess from "node:child_process";
@@ -17,9 +18,17 @@ export interface GuardQuestion {
   readonly options?: ReadonlyArray<{ readonly label: string }> | null;
 }
 
-const codexAskGuardCommand = (env: NodeJS.ProcessEnv = process.env): string | undefined => {
-  const command = env.T4_CODEX_ASK_GUARD?.trim();
-  return command === undefined || command.length === 0 ? undefined : command;
+export interface AskGuardOptions {
+  readonly cwd?: string | null;
+}
+
+const codexAskGuardCommands = (env: NodeJS.ProcessEnv = process.env): ReadonlyArray<string> => {
+  const raw = env.T4_CODEX_ASK_GUARD?.trim();
+  if (raw === undefined || raw.length === 0) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 };
 
 /** The hook's refusal, if its output is one. */
@@ -37,10 +46,15 @@ export const refusalOf = (stdout: string): string | undefined => {
   }
 };
 
-export const hookPayload = (threadId: string, questions: ReadonlyArray<GuardQuestion>) => ({
+export const hookPayload = (
+  threadId: string,
+  questions: ReadonlyArray<GuardQuestion>,
+  options?: AskGuardOptions,
+) => ({
   hook_event_name: "PreToolUse",
   tool_name: "AskUserQuestion",
   session_id: threadId,
+  ...(options?.cwd ? { cwd: options.cwd } : {}),
   tool_input: {
     questions: questions.map((q) => ({
       question: q.question ?? "",
@@ -50,9 +64,14 @@ export const hookPayload = (threadId: string, questions: ReadonlyArray<GuardQues
   },
 });
 
-const runHook = (command: string, threadId: string, questions: ReadonlyArray<GuardQuestion>) =>
+const runHook = (
+  command: string,
+  threadId: string,
+  questions: ReadonlyArray<GuardQuestion>,
+  options?: AskGuardOptions,
+) =>
   new Promise<string>((resolve) => {
-    const input = JSON.stringify(hookPayload(threadId, questions));
+    const input = JSON.stringify(hookPayload(threadId, questions, options));
     let out = "";
     let settled = false;
     const done = (value: string) => {
@@ -69,7 +88,7 @@ const runHook = (command: string, threadId: string, questions: ReadonlyArray<Gua
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
         done("");
-      }, 8000);
+      }, 15_000);
       child.stdout.on("data", (chunk: Buffer) => {
         out += chunk.toString("utf8");
       });
@@ -89,11 +108,16 @@ const runHook = (command: string, threadId: string, questions: ReadonlyArray<Gua
 export const codexAskGuard = Effect.fn("t4.codexAskGuard")(function* (
   threadId: string | null | undefined,
   questions: ReadonlyArray<GuardQuestion>,
+  options?: AskGuardOptions,
 ) {
-  const command = codexAskGuardCommand();
-  if (command === undefined || !threadId || questions.length === 0) return undefined;
-  const stdout = yield* Effect.promise(() => runHook(command, threadId, questions));
-  return refusalOf(stdout);
+  const commands = codexAskGuardCommands();
+  if (commands.length === 0 || !threadId || questions.length === 0) return undefined;
+  for (const command of commands) {
+    const stdout = yield* Effect.promise(() => runHook(command, threadId, questions, options));
+    const refused = refusalOf(stdout);
+    if (refused !== undefined) return refused;
+  }
+  return undefined;
 });
 
 /** Codex's answer to a refused question: the reason, as the answer to each question. */

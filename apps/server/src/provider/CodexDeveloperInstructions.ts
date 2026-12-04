@@ -38,14 +38,12 @@ const toolInstructions = (availability: boolean | T3CodeToolAvailability): strin
  * Code's prompt has no such rule. A Codex thread on personal polled its child for minutes while
  * a handoff to it sat queued behind its own turn (2026-11-29).
  */
-const T4_CODEX_WAITING_INSTRUCTIONS = `## Waiting in T3
+const T4_CODEX_WAITING_INSTRUCTIONS = `## Waiting and cards in T3
 
-This overrides your base instructions about not ending the turn and sleeping between checks.
-
-- In T3, ending your turn is how you wait. Another thread reports back with \`t3_handoff\`; PR checks (\`watch_pull_request\`), deploys (\`watch_workflow_run\`), people outside T3 (\`wait_for_reply\`), the user's answer to a question and \`schedule_task\` wakes each start a new turn for you. A message sent to you while your turn runs is held until it ends.
-- When the next step is someone else's - another thread, CI, a deploy, a reply, the user - set the watch or wake that brings you back and end your turn. Never sleep and check again, never call \`t3_thread_wait\` again on a top-level thread, and never loop on a log or a process.
-- Ask the user with your question tool (\`request_user_input_async\`): it becomes a card on their dashboard and phone. Then end your turn with everything they decide from as your final message.
-- Your native subagents (\`spawn_agent\`) take slices of this task in this checkout; separate work is a new thread (\`t3_thread_launch\`).`;
+- Ending your turn is how you wait: \`t3_handoff\`, \`watch_pull_request\`, \`watch_workflow_run\`, \`wait_for_reply\`, question answers, and \`schedule_task\` each start a new turn. Messages sent mid-turn wait until it ends.
+- When the next step is someone else's, set the watch/wake and end your turn. Never sleep-poll, never call \`t3_thread_wait\` on a top-level thread, and never loop on logs.
+- For user cards, call the \`t3-code-direct\` MCP tool \`request_user_input_async\` (\`header\`: \`Plan\`/\`UI\`/\`Production\`/\`Spend\`/\`Update\`/\`Reminder\`/\`Question\`, \`question\`, \`options\`) - not built-in \`functions.request_user_input_async\` or \`send_message_to_user_async\` - then end your turn with the full brief.
+- Native subagents (\`spawn_agent\`) take slices of this task here; separate work is \`t3_thread_launch\`.`;
 
 export interface CodexRuntimeInfo {
   readonly agentFeedback?: AgentFeedbackMode;
