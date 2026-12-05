@@ -119,8 +119,8 @@ export const antigravityToolBytes = ({ name, description, inputSchema }: McpSche
     ),
   );
 
-// Antigravity 1.5.23 omitted cached declarations as small as 990 bytes from its eager list.
-const ANTIGRAVITY_TOOL_BYTES = 980;
+// The fleet's Antigravity 1.5.23 omitted cached declarations as small as 973 bytes.
+const ANTIGRAVITY_TOOL_BYTES = 950;
 const SHAPE_KEYS = new Set([
   "type",
   "required",
@@ -210,8 +210,10 @@ const launchShape = (properties: ToolProperties): ToolProperties => {
 };
 
 const antigravityDescriptions: Readonly<Record<string, string>> = {
+  create_threads: "Create threads in this checkout. Use t3_thread_launch for a separate worktree.",
   delegate_task:
     "Start a child with only task. Use isolation 'worktree' for a separate checkout. Keep taskId for task_status or task_cancel. Keep secrets out of task.",
+  html_render: "Render an HTML preview, file, or inline HTML as a visual in this thread.",
   preview_open:
     "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
   release_queue: "Read the release queue or wait for a PR to ship.",
@@ -219,6 +221,14 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   t3_handoff:
     "Hand work to a thread. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager. Use check to find the manager without sending.",
   t3_thread_launch: "Launch a thread with its task in message.",
+  t3_thread_list:
+    "List threads newest first. Use allProjects to search every project, cursor for the next page, and detail for model and timestamps. The t4 field includes state, handoffs, and linked issues.",
+  t3_thread_organize:
+    "Omit threadId for your own thread. Settle at the end of finished work after answering handoffs. Snooze needs snoozedUntil. Use keep_open or allow_settle only when the user asks.",
+  t3_thread_read:
+    "Read a thread by id. Use messages for conversation or activity for the full timeline. Limit each read. Use beforePosition for older items and itemId with textOffset to continue a truncated item.",
+  wait_for_reply:
+    "After asking someone, watch for their reply and end the turn. Use email for the user's mailbox or check for a local command. The same who replaces a watch. Use follow for ongoing replies or cancel to stop.",
 };
 
 /** Compact only the Antigravity declaration. The server still decodes every call normally. */

@@ -154,7 +154,7 @@ const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provide(toolHandlerServices),
 );
 
-it.effect("fits every Antigravity tool declaration inside the ACP cache limit", () =>
+it.effect("fits every Antigravity tool declaration under the fleet's eager limit", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
     const tooLargeBefore = new Set<string>();
@@ -164,7 +164,7 @@ it.effect("fits every Antigravity tool declaration inside the ACP cache limit", 
         continue;
       if (antigravityToolBytes(tool) >= 1_000) tooLargeBefore.add(tool.name);
       const compact = compactAntigravityTool(tool);
-      expect(antigravityToolBytes(compact), tool.name).toBeLessThan(1_000);
+      expect(antigravityToolBytes(compact), tool.name).toBeLessThanOrEqual(950);
       expect(compact.inputSchema.required, tool.name).toEqual(tool.inputSchema.required);
       expect(Object.keys(compact.inputSchema.properties ?? {}), tool.name).toEqual(
         Object.keys(tool.inputSchema.properties ?? {}),
