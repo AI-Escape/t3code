@@ -64,7 +64,7 @@ import {
   RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
-import { questionBrief, type QuestionMessage } from "./questionBrief.ts";
+import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
 import { readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
 import { isRetired, isSettled, shortId } from "./T4Threads.ts";
 
@@ -904,12 +904,51 @@ export const layer = Layer.mergeAll(
           })),
         ...sent,
       ].toSorted((a, b) => a.createdAt - b.createdAt);
+      const askedAt = DateTime.toEpochMillis(open.createdAt);
+      const prevAskAt = previousAskAt({
+        askedAt,
+        askedRunId: item.runId,
+        openRequestId: open.id,
+        requestItems: records.turnItems.flatMap((candidate) =>
+          candidate.type === "user_input_request"
+            ? [
+                {
+                  requestId: candidate.requestId,
+                  runId: candidate.runId,
+                  at: DateTime.toEpochMillis(
+                    candidate.startedAt ?? candidate.completedAt ?? candidate.updatedAt,
+                  ),
+                },
+              ]
+            : [],
+        ),
+        runtimeRequests: records.runtimeRequests.map((candidate) => ({
+          id: candidate.id,
+          createdAt: DateTime.toEpochMillis(candidate.createdAt),
+        })),
+        toolItems: sentItems.flatMap((candidate) =>
+          candidate.type === "dynamic_tool"
+            ? [
+                {
+                  runId: candidate.runId,
+                  status: candidate.status,
+                  toolName: candidate.toolName,
+                  output: candidate.output,
+                  at: DateTime.toEpochMillis(
+                    candidate.completedAt ?? candidate.startedAt ?? candidate.updatedAt,
+                  ),
+                },
+              ]
+            : [],
+        ),
+      });
       // AI-116: the brief is kept apart, so later messages (handoffs, the agent's
       // replies) never push it out of the window.
       const brief = questionBrief({
         said,
-        askedAt: DateTime.toEpochMillis(open.createdAt),
+        askedAt,
         askedRunId: item.runId,
+        ...(prevAskAt === undefined ? {} : { prevAskAt }),
       });
       const shown = (m: QuestionMessage<(typeof said)[number]["runId"]>) => ({
         role: m.role,
