@@ -7,6 +7,9 @@ import type * as Effect from "effect/Effect";
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
 
+/** Provider endpoint flag for runtimes with a small per-tool declaration budget. */
+export const MCP_COMPACT_SCHEMA_QUERY = "compact-tool-schemas";
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;

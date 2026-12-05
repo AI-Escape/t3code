@@ -2628,6 +2628,45 @@ const subagentDeviceInstructions: HookCallback = () =>
     },
   });
 
+const managedT4Hooks = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      hooks: Schema.Struct({
+        SessionStart: Schema.Array(
+          Schema.Struct({
+            matcher: Schema.optional(Schema.String),
+            hooks: Schema.Array(Schema.Struct({ command: Schema.optional(Schema.String) })),
+          }),
+        ),
+      }),
+    }),
+  ),
+);
+
+const hasManagedT4CompactionHook = (settings: string) =>
+  Option.exists(managedT4Hooks(settings), ({ hooks }) =>
+    hooks.SessionStart.some(
+      ({ matcher, hooks: commands }) =>
+        matcher === "compact" &&
+        commands.some(({ command }) => command === "/defaults/lib/t4-rules-hook"),
+    ),
+  );
+
+export const claudeT4CompactionHook = (
+  settings: string,
+  readContext: (steersOnly: boolean) => Promise<string>,
+): HookCallback => {
+  // The fleet hook already adds notes and card answers. Only the SDK hook adds unread steers.
+  const managedHook = hasManagedT4CompactionHook(settings);
+  return async (event) => {
+    if (event.hook_event_name !== "SessionStart" || event.source !== "compact") return {};
+    const text = await readContext(managedHook);
+    return text.length === 0
+      ? {}
+      : { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } };
+  };
+};
+
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
@@ -2655,6 +2694,7 @@ export function makeClaudeQueryOptions(input: {
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
+  readonly onCompactSessionStart?: HookCallback;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -2823,13 +2863,18 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    input.onStop !== undefined ||
+    input.onCompactSessionStart !== undefined
       ? {
           hooks: {
             ...(deviceInstructions
               ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
+            ...(input.onCompactSessionStart === undefined
+              ? {}
+              : { SessionStart: [{ matcher: "compact", hooks: [input.onCompactSessionStart] }] }),
           },
         }
       : {}),
@@ -6698,6 +6743,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Map<string, OrchestrationV2PendingBackgroundTask>>(),
         );
+        // t4 fork (AI-205): terminal notifications can beat a wait call for fast jobs.
+        const recentBackgroundTaskCompletions = new Map<string, number>();
+        const backgroundTaskKey = (nativeThreadId: string, taskId: string) =>
+          JSON.stringify([nativeThreadId, taskId]);
         // Survives roster REPLACE levels, which rebuild every entry without the agent's mark.
         const awaitedBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Set<string>>(),
@@ -7591,6 +7640,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeThreadId: string,
             tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
           ) {
+            for (const task of tasks) {
+              recentBackgroundTaskCompletions.delete(
+                backgroundTaskKey(nativeThreadId, task.taskId),
+              );
+            }
             yield* Ref.update(pendingBackgroundTasksByNativeThread, (current) => {
               const updated = new Map(current);
               if (tasks.length === 0) {
@@ -7634,6 +7688,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeThreadId: string,
             task: OrchestrationV2PendingBackgroundTask,
           ) {
+            recentBackgroundTaskCompletions.delete(backgroundTaskKey(nativeThreadId, task.taskId));
             const startedWait = yield* Ref.modify(
               pendingBackgroundTasksByNativeThread,
               (current) => {
@@ -11613,6 +11668,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           const message = input.message;
+          if (
+            input.replayed !== true &&
+            message.type === "system" &&
+            message.subtype === "task_notification" &&
+            (yield* isKnownOpaqueBackgroundTaskOnNativeThread(
+              liveQuery.nativeThreadId,
+              message.task_id,
+            ))
+          ) {
+            const key = backgroundTaskKey(liveQuery.nativeThreadId, message.task_id);
+            recentBackgroundTaskCompletions.delete(key);
+            recentBackgroundTaskCompletions.set(key, yield* Clock.currentTimeMillis);
+            const oldest = recentBackgroundTaskCompletions.keys().next();
+            if (recentBackgroundTaskCompletions.size > 256 && !oldest.done) {
+              recentBackgroundTaskCompletions.delete(oldest.value);
+            }
+          }
           if (message.type === "prompt_suggestion") {
             // Arrives after `result`; offer it only while the completed turn is still the latest.
             // A continuation can settle from buffered frames first, so its suggestion may be a user turn's.
@@ -14246,6 +14318,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           queryPolicy: Effect.Success<ReturnType<typeof queryPolicyForTurn>>,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const readCompactionContext = input.readCompactionContext;
+          const onCompactSessionStart: HookCallback | undefined =
+            readCompactionContext === undefined
+              ? undefined
+              : yield* fileSystem.readFileString("/etc/claude-code/managed-settings.json").pipe(
+                  Effect.orElseSucceed(() => ""),
+                  Effect.map((settings) =>
+                    claudeT4CompactionHook(settings, (steersOnly) =>
+                      runPromise(readCompactionContext(turnInput.threadId, steersOnly)),
+                    ),
+                  ),
+                );
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
           const onStop: HookCallback = () =>
@@ -14524,6 +14608,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             onElicitation,
             onStop,
+            ...(onCompactSessionStart === undefined ? {} : { onCompactSessionStart }),
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
@@ -16054,8 +16139,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
               // t4 fork (AI-125): clearing with no ids clears every task.
               const named = taskIds.length === 0 && !awaited ? [...roster.keys()] : taskIds;
-              const matched = [...new Set(named)].filter((taskId) => roster.has(taskId));
-              if (matched.length === 0) return { matched };
+              const unique = [...new Set(named)];
+              const matched = unique.filter((taskId) => roster.has(taskId));
+              const recentSince = (yield* Clock.currentTimeMillis) - 30 * 60 * 1_000;
+              const alreadyCompleted = unique.filter(
+                (taskId) =>
+                  !roster.has(taskId) &&
+                  (recentBackgroundTaskCompletions.get(backgroundTaskKey(nativeThreadId, taskId)) ??
+                    -Infinity) >= recentSince,
+              );
+              const result = { matched, ...(alreadyCompleted.length ? { alreadyCompleted } : {}) };
+              if (matched.length === 0) return result;
               if (awaited) {
                 yield* addTaskIdsToNativeThreadSet(
                   awaitedBackgroundTasksByNativeThread,
@@ -16076,7 +16170,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 nativeThreadId,
                 active?.nativeThreadId === nativeThreadId ? active : null,
               );
-              return { matched };
+              return result;
             },
             (effect) => sdkMessageLock.withPermits(1)(effect),
           ),

@@ -254,6 +254,11 @@ export interface T4StoreShape {
     identifier: string,
   ) => Effect.Effect<ReadonlyArray<T4IssueLink>, StoreError>;
   readonly linkIssue: (link: T4IssueLink) => Effect.Effect<boolean, StoreError>;
+  readonly transferLinearIssues: (input: {
+    readonly sourceThreadId: string;
+    readonly targetThreadId: string;
+    readonly forkedAt: string;
+  }) => Effect.Effect<void, StoreError>;
   readonly unlinkIssue: (input: {
     readonly threadId: string;
     readonly provider: string;
@@ -595,6 +600,27 @@ const make = Effect.gen(function* () {
       ON CONFLICT (thread_id, provider, identifier) DO NOTHING
       RETURNING identifier
     `.pipe(Effect.map((rows) => rows.length > 0));
+
+  const transferLinearIssues: T4StoreShape["transferLinearIssues"] = Effect.fn(
+    "T4Store.transferLinearIssues",
+  )(function* ({ sourceThreadId, targetThreadId, forkedAt }) {
+    if (sourceThreadId === targetThreadId) return;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`
+          INSERT INTO t4_issue_links (thread_id, provider, identifier, url, title, linked_at)
+          SELECT ${targetThreadId}, provider, identifier, url, title, linked_at
+          FROM t4_issue_links
+          WHERE thread_id = ${sourceThreadId} AND provider = 'linear' AND linked_at <= ${forkedAt}
+          ON CONFLICT (thread_id, provider, identifier) DO NOTHING
+        `;
+        yield* sql`
+          DELETE FROM t4_issue_links
+          WHERE thread_id = ${sourceThreadId} AND provider = 'linear' AND linked_at <= ${forkedAt}
+        `;
+      }),
+    );
+  });
 
   const unlinkIssue: T4StoreShape["unlinkIssue"] = (input) =>
     sql<{ readonly identifier: string }>`
@@ -957,6 +983,7 @@ const make = Effect.gen(function* () {
     issueLinks,
     issueLinksFor,
     linkIssue,
+    transferLinearIssues,
     unlinkIssue,
     settleRequests,
     setSettleRequest,

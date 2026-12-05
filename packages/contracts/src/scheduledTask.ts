@@ -288,6 +288,8 @@ export const ScheduledTask = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   nextRunAt: Schema.NullOr(IsoDateTime),
+  /** Why the upcoming run is waiting for capacity. */
+  heldReason: Schema.optionalKey(Schema.String),
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),

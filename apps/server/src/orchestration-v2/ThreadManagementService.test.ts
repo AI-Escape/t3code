@@ -734,6 +734,7 @@ it.effect("waitForThread returns the cut run once its continuation is declined",
 
 it.effect.each([
   "live",
+  "already-completed",
   "no-match",
   "no-match-clear",
   "no-session",
@@ -784,7 +785,10 @@ it.effect.each([
                     providerThreadId: input.providerThread.id,
                     awaited: input.awaited,
                   });
-                  return { matched: input.taskIds.filter((taskId) => taskId === "tests") };
+                  return {
+                    matched: input.taskIds.filter((taskId) => taskId === "tests"),
+                    ...(state === "already-completed" ? { alreadyCompleted: ["finished"] } : {}),
+                  };
                 }),
             }),
       } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
@@ -816,7 +820,10 @@ it.effect.each([
         return yield* service
           .awaitBackgroundTasks({
             threadId,
-            taskIds: state.startsWith("no-match") ? ["finished"] : ["tests", "finished"],
+            taskIds:
+              state.startsWith("no-match") || state === "already-completed"
+                ? ["finished"]
+                : ["tests", "finished"],
             awaited: state !== "no-match-clear",
           })
           .pipe(Effect.result);
@@ -825,6 +832,11 @@ it.effect.each([
       if (state === "live") {
         expect(result).toMatchObject({
           success: { matched: ["tests"], unmatched: ["finished"] },
+        });
+        expect(calls).toEqual([{ providerThreadId, awaited: true }]);
+      } else if (state === "already-completed") {
+        expect(result).toMatchObject({
+          success: { matched: [], unmatched: [], alreadyCompleted: ["finished"] },
         });
         expect(calls).toEqual([{ providerThreadId, awaited: true }]);
       } else if (state === "no-match") {

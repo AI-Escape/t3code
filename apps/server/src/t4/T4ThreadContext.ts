@@ -4,8 +4,17 @@
  * card goes up so a settled question isn't asked again.
  */
 
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  type OrchestrationV2TurnItem,
+  OrchestrationV2TurnItemJson,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { sharedKeywords } from "./T4Spawn.ts";
 
@@ -19,6 +28,7 @@ export interface ContextItem {
   readonly updatedAt?: unknown;
   readonly createdBy?: string;
   readonly messageId?: string;
+  readonly inputIntent?: string;
   readonly text?: string;
   readonly questions?: ReadonlyArray<{
     readonly id: string;
@@ -30,6 +40,7 @@ export interface ContextItem {
 }
 
 export interface ThreadContext {
+  readonly steers: ReadonlyArray<{ readonly at: string; readonly text: string }>;
   readonly notes: ReadonlyArray<{ readonly at: string; readonly text: string }>;
   readonly answers: ReadonlyArray<{
     readonly at: string;
@@ -58,15 +69,17 @@ const iso = (value: unknown): string => {
 };
 
 /** The part of a projected turn item this reads, or undefined for the kinds it skips. */
-export const contextItemOf = (item: OrchestrationV2TurnItem): ContextItem | undefined => {
+const contextItemOf = (item: OrchestrationV2TurnItem): ContextItem | undefined => {
   if (item.type === "user_message") {
     return {
       type: item.type,
+      status: item.status,
       ordinal: item.ordinal,
       startedAt: item.startedAt,
       updatedAt: item.updatedAt,
       createdBy: item.createdBy,
       messageId: item.messageId,
+      ...(item.inputIntent === undefined ? {} : { inputIntent: item.inputIntent }),
       text: item.text,
     };
   }
@@ -116,6 +129,7 @@ export const buildThreadContext = (
   limits: { readonly notes?: number; readonly answers?: number } = {},
 ): ThreadContext => {
   const sorted = items.toSorted((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
+  const steers: Array<ThreadContext["steers"][number]> = [];
   const notes: Array<ThreadContext["notes"][number]> = [];
   const answers: Array<ThreadContext["answers"][number]> = [];
   const open: Array<ThreadContext["open"][number]> = [];
@@ -123,7 +137,13 @@ export const buildThreadContext = (
     if (item.type === "user_message") {
       const text = userWords(item);
       if (text !== undefined) {
-        notes.push({ at: iso(item.startedAt ?? item.updatedAt), text: clip(text, 1500) });
+        const unreadSteer =
+          item.status === "pending" &&
+          (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
+        (unreadSteer ? steers : notes).push({
+          at: iso(item.startedAt ?? item.updatedAt),
+          text: clip(text, 1500),
+        });
       }
       continue;
     }
@@ -150,10 +170,85 @@ export const buildThreadContext = (
     }
   }
   return {
+    steers: steers.slice(-6),
     notes: notes.slice(-(limits.notes ?? 40)),
     answers: answers.slice(-(limits.answers ?? 60)),
     open,
   };
+};
+
+const decodeItem = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2TurnItemJson));
+
+export const readThreadContext = Effect.fn("t4.readThreadContext")(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  const table = sql`orchestration_v2_projection_turn_items`;
+  const human = sql`thread_id = ${threadId} AND type = 'user_message'
+    AND json_extract(payload_json, '$.createdBy') = 'user'`;
+  const unread = sql`status = 'pending' AND COALESCE(json_extract(payload_json, '$.inputIntent'), '')
+    IN ('steer', 'promoted_queued_to_steer')`;
+  const latest = sql`ORDER BY ordinal DESC, turn_item_id DESC`;
+  const rows = yield* sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM (SELECT payload_json FROM ${table} WHERE ${human} AND ${unread} ${latest} LIMIT 12)
+    UNION ALL
+    SELECT payload_json FROM (SELECT payload_json FROM ${table} WHERE ${human} AND NOT (${unread}) ${latest} LIMIT 80)
+    UNION ALL
+    SELECT payload_json FROM (SELECT payload_json FROM ${table}
+      WHERE thread_id = ${threadId} AND type = 'user_input_request' AND status = 'completed'
+      ${latest} LIMIT 60)
+    UNION ALL
+    SELECT payload_json FROM (SELECT payload_json FROM ${table}
+      WHERE thread_id = ${threadId} AND type = 'user_input_request' AND status IN ('pending', 'running', 'waiting')
+      ${latest} LIMIT 12)
+  `.pipe(NodeSqliteClient.readOnly);
+  return buildThreadContext(
+    rows.flatMap(({ payload_json }) =>
+      Option.match(decodeItem(payload_json), {
+        onNone: () => [],
+        onSome: (item) => contextItemOf(item) ?? [],
+      }),
+    ),
+  );
+});
+
+export const compactionContextText = (context: ThreadContext, steersOnly = false): string => {
+  const sections: string[] = [];
+  let remaining = 8_000;
+  const append = (heading: string, lines: ReadonlyArray<string>) => {
+    const selected: string[] = [];
+    let size = heading.length + 2;
+    for (const line of lines.toReversed()) {
+      if (size + line.length + 3 > remaining) break;
+      size += line.length + 3;
+      selected.push(`- ${line}`);
+    }
+    if (selected.length === 0) return;
+    remaining -= size;
+    sections.push(`${heading}\n${selected.toReversed().join("\n")}`);
+  };
+  append(
+    "User messages still waiting to be read. Address them before continuing background work.",
+    context.steers.map(({ text }) => text),
+  );
+  if (!steersOnly) {
+    const { notes, answers, open } = context;
+    const typed = answers.filter(({ answer, options }) => !options.includes(answer));
+    const picks = answers.filter(({ answer, options }) => options.includes(answer));
+    const cardLine = ({ header, question, answer }: ThreadContext["answers"][number]) =>
+      `[${header || "Question"}] ${question}\nAnswer: ${answer}`;
+    append("What the user wrote on cards", typed.map(cardLine));
+    append(
+      "Cards still waiting for an answer",
+      open.map(({ question }) => question),
+    );
+    append(
+      "What the user wrote in the thread",
+      notes.map(({ text }) => text),
+    );
+    append("Choices the user made on cards", picks.map(cardLine));
+  }
+  return sections.length === 0
+    ? ""
+    : `Context restored after compaction. Carry the user's decisions and conditions forward.\n\n${sections.join("\n\n")}`;
 };
 
 /** Words two scheduled runs share without being the same work. */

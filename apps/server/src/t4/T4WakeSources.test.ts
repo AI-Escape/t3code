@@ -1,6 +1,14 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { ProjectId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
-import { type WakeInputs, wakeSourcesOf } from "./T4WakeSources.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as T4Sql from "./T4Sql.ts";
+import * as T4Store from "./T4Store.ts";
+import { type WakeInputs, wakeSourcesFor, wakeSourcesOf } from "./T4WakeSources.ts";
 
 const shell = (over: Partial<WakeInputs["shell"]> = {}): WakeInputs["shell"] =>
   ({
@@ -28,6 +36,37 @@ const inputs = (over: Partial<WakeInputs> = {}): WakeInputs => ({
 });
 
 const kinds = (input: WakeInputs) => wakeSourcesOf(input).sources.map((s) => s.kind);
+
+it.effect("reports an open release-manager handoff even without a watched or queued PR", () => {
+  const projectId = ProjectId.make("p");
+  const layer = Layer.mergeAll(
+    T4Store.layer.pipe(
+      Layer.provide(T4Sql.layerMemory),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    ),
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (id) => Effect.succeed({ ...shell({ id }), projectId } as never),
+    }),
+  );
+  return Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    yield* store.setReleaseManager(projectId, "rm");
+    yield* store.recordHandoff({
+      kind: "handoff",
+      fromThreadId: "t1",
+      fromTitle: "Owner",
+      toThreadId: "rm",
+      projectId,
+      summary: "Release verification complete",
+    });
+    assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, [
+      { kind: "handoff", detail: "handoff: Release verification complete" },
+    ]);
+    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
+    yield* store.settleHandoffs({ fromThreadId: "t1", toThreadId: "rm" });
+    assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+  }).pipe(Effect.provide(layer));
+});
 
 describe("wakeSourcesOf", () => {
   it("finds nothing for a thread with nothing set", () => {

@@ -88,7 +88,7 @@ const runHook = (
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
         done("");
-      }, 15_000);
+      }, 30_000);
       child.stdout.on("data", (chunk: Buffer) => {
         out += chunk.toString("utf8");
       });

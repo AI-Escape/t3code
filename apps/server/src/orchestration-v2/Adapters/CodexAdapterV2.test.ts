@@ -1741,6 +1741,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     promptSuggestions: Effect.Effect<boolean> = Effect.succeed(false),
     onNotification: (method: string) => Effect.Effect<void> = () => Effect.void,
     models?: CodexAdapterV2.CodexAdapterV2Options["models"],
+    readCompactionContext?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["readCompactionContext"],
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1827,6 +1828,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
         promptSuggestions,
+        ...(readCompactionContext === undefined ? {} : { readCompactionContext }),
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
@@ -5037,11 +5039,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               method: "thread/inject_items",
               params: {
                 threadId: nativeThreadId,
-                items: Object.entries(params.additionalContext ?? {}).map(([key, entry]) => ({
-                  type: "message",
-                  role: "developer",
-                  content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
-                })),
+                items: [
+                  ...Object.entries(params.additionalContext ?? {}).map(([key, entry]) => ({
+                    type: "message",
+                    role: "developer",
+                    content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
+                  })),
+                  {
+                    type: "message",
+                    role: "user",
+                    content: [{ type: "input_text", text: "Keep the greeting editable." }],
+                  },
+                ],
               },
             },
           },
@@ -5089,6 +5098,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           },
         ]),
+        (threadId) => {
+          assert.equal(threadId, "thread-restore-context");
+          return Effect.succeed("Keep the greeting editable.");
+        },
       );
       yield* (yield* McpProviderSessions.McpProviderSessions).set({
         environmentId: EnvironmentId.make("test"),

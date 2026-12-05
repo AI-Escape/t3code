@@ -1,8 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import {
   buildThreadContext,
+  compactionContextText,
   type ContextItem,
+  readThreadContext,
   relatedThreads,
   userWords,
 } from "./T4ThreadContext.ts";
@@ -35,6 +41,86 @@ const card = (
 });
 
 describe("t4 thread context (AI-172)", () => {
+  it.effect("reads the persisted user steer and card answer for the requested thread", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+        turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL,
+        status TEXT NOT NULL, ordinal INTEGER NOT NULL, payload_json TEXT NOT NULL
+      )`;
+      const base = {
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        title: null,
+        driver: null,
+        startedAt: "2026-11-28T17:14:00.000Z",
+        completedAt: null,
+        updatedAt: "2026-11-28T17:14:00.000Z",
+      };
+      const insert = (
+        threadId: string,
+        item: ContextItem & { id: string; ordinal: number; status: string },
+      ) =>
+        sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+          ${item.id}, ${threadId}, ${item.type}, ${item.status}, ${item.ordinal},
+          ${JSON.stringify({ ...base, threadId, ...item })})`;
+      const steer = {
+        ...typed(2, "Please answer the outstanding question."),
+        id: "steer-item",
+        ordinal: 2,
+        status: "pending",
+        inputIntent: "steer",
+        creationSource: "web",
+        attachments: [],
+      };
+      yield* insert("mine", steer);
+      yield* insert("theirs", { ...steer, id: "other-item", text: "Outside this thread." });
+      const approved = {
+        id: "approval-item",
+        ordinal: 1,
+        type: "user_input_request",
+        status: "completed",
+        requestId: "card-request",
+        questions: [{ id: "q", header: "Plan", question: "Approve?", options: [] }],
+        questionAnswer: {
+          requestId: "card-request",
+          answers: { q: "Keep the greeting editable." },
+          attachmentsByQuestionId: {},
+        },
+      };
+      yield* insert("mine", approved);
+      const context = yield* readThreadContext(ThreadId.make("mine"));
+      expect(context.steers.map(({ text }) => text)).toEqual([
+        "Please answer the outstanding question.",
+      ]);
+      expect(context.answers.map(({ answer }) => answer)).toEqual(["Keep the greeting editable."]);
+      expect(compactionContextText(context)).not.toContain("Outside this thread.");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+  it("restores unread human steers and typed card notes ahead of conversational history", () => {
+    const steer = { inputIntent: "steer", status: "pending" } as const;
+    const context = buildThreadContext([
+      typed(1, "Have you posted the card?", steer),
+      typed(2, "Already read", { ...steer, status: "completed" }),
+      typed(3, "Agent message", { ...steer, createdBy: "agent" }),
+      card(4, "completed", "Approve the plan?", "Approve, and keep the greeting editable."),
+      ...Array.from({ length: 40 }, (_, index) => typed(index + 5, "x".repeat(1_500))),
+    ]);
+    expect(context.steers.map(({ text }) => text)).toEqual(["Have you posted the card?"]);
+    expect(context.notes.some(({ text }) => text === "Have you posted the card?")).toBe(false);
+    const restored = compactionContextText(context);
+    expect(restored).toContain("Approve, and keep the greeting editable.");
+    expect(restored.indexOf("Have you posted the card?")).toBeLessThan(
+      restored.indexOf("Approve, and keep the greeting editable."),
+    );
+    expect(restored.length).toBeLessThan(8_200);
+    expect(compactionContextText(context, true)).toContain("Have you posted the card?");
+    expect(compactionContextText(context, true)).not.toContain("greeting editable");
+  });
   it("keeps what the user typed and drops what agents, t4 and schedules sent", () => {
     expect(userWords(typed(1, "Make sure the greeting is editable"))).toBe(
       "Make sure the greeting is editable",

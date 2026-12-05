@@ -2256,28 +2256,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const restoreAdditionalContext = Effect.fn("CodexAdapterV2.restoreAdditionalContext")(
           function* (threadId: string) {
             const context = (yield* Ref.get(additionalContextByThread)).get(threadId);
-            if (!context) return;
-            yield* client.request("thread/inject_items", {
-              threadId,
-              items: Object.entries(context).map(([key, entry]) =>
-                entry.kind === "untrusted"
-                  ? {
-                      type: "message",
-                      role: "user",
-                      content: [
-                        {
-                          type: "input_text",
-                          text: `<external_${key}>${entry.value}</external_${key}>`,
-                        },
-                      ],
-                    }
-                  : {
-                      type: "message",
-                      role: "developer",
-                      content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
-                    },
-              ),
-            });
+            const appThreadId = rootProviderThreads.get(threadId)?.appThreadId;
+            const standingContext =
+              appThreadId == null || input.readCompactionContext === undefined
+                ? ""
+                : yield* input.readCompactionContext(appThreadId);
+            const items = Object.entries(context ?? {}).map(([key, entry]) =>
+              entry.kind === "untrusted"
+                ? {
+                    type: "message",
+                    role: "user",
+                    content: [
+                      {
+                        type: "input_text",
+                        text: `<external_${key}>${entry.value}</external_${key}>`,
+                      },
+                    ],
+                  }
+                : {
+                    type: "message",
+                    role: "developer",
+                    content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
+                  },
+            );
+            if (standingContext.length > 0) {
+              items.push({
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: standingContext }],
+              });
+            }
+            if (items.length > 0) yield* client.request("thread/inject_items", { threadId, items });
           },
           Effect.timeout("10 seconds"),
           Effect.catch((cause) =>

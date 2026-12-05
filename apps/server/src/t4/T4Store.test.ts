@@ -164,6 +164,34 @@ describe("T4Store", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("transfers only Linear issues that were linked when the fork was created", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const issue = {
+        threadId: "source",
+        provider: "linear",
+        identifier: "AI-205",
+        url: "https://linear.app/example/issue/AI-205",
+        title: "Fork continuity",
+        linkedAt: "2026-12-04T20:00:00.000Z",
+      };
+      const fork = {
+        sourceThreadId: "source",
+        targetThreadId: "fork",
+        forkedAt: "2026-12-04T20:05:00.000Z",
+      };
+      const otherTracker = { ...issue, provider: "github" };
+      const relink = { ...issue, linkedAt: "2026-12-04T20:10:00.000Z", identifier: "AI-210" };
+      yield* store.linkIssue(issue);
+      yield* store.linkIssue(otherTracker);
+      yield* store.transferLinearIssues(fork);
+      yield* store.linkIssue(relink);
+      yield* store.transferLinearIssues(fork);
+      assert.deepEqual(yield* store.issueLinks("source"), [otherTracker, relink]);
+      assert.deepEqual(yield* store.issueLinks("fork"), [{ ...issue, threadId: "fork" }]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("keeps release waiters per PR and per thread", () =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;
