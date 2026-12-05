@@ -15,8 +15,9 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 // Claude 5.1+ returns text written before a tool call only as a short summary; tool input arrives intact.
 // It affects only the caller's thread, so read-only sandboxes and plan mode may use it.
 const SendToUserTool = Tool.make(SEND_TO_USER_TOOL_NAME, {
+  // t4 fork (AI-215): question card briefs belong in the final reply, not send_to_user.
   description:
-    "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply.",
+    "Show the user a Markdown message in this thread, exactly as written, when your turn will keep running (such as a draft or code block). Don't use it for a question card's brief; put that in your final reply after asking.",
   parameters: Schema.Struct({
     message: Schema.String.check(
       Schema.isMinLength(1),
