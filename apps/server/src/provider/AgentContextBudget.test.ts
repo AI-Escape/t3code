@@ -18,7 +18,7 @@ import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
-import { antigravityToolBytes, compactAntigravityTool } from "../mcp/advertisedJsonSchema.ts";
+import { antigravityToolBytes, compactAntigravityTools } from "../mcp/advertisedJsonSchema.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
@@ -154,24 +154,28 @@ const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provide(toolHandlerServices),
 );
 
-it.effect("fits every Antigravity tool declaration under the fleet's eager limit", () =>
+it.effect("fits the full Antigravity catalog under the fleet's shared eager budget", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
-    const tooLargeBefore = new Set<string>();
-    for (const { tool, annotations } of mcp.tools) {
+    const tools = mcp.tools.flatMap(({ tool, annotations }) => {
       const visible = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
-      if (visible !== undefined && !visible({ protocolVersion: "2025-06-18", capabilities: {} }))
-        continue;
-      if (antigravityToolBytes(tool) >= 1_000) tooLargeBefore.add(tool.name);
-      const compact = compactAntigravityTool(tool);
-      expect(antigravityToolBytes(compact), tool.name).toBeLessThanOrEqual(950);
-      expect(compact.inputSchema.required, tool.name).toEqual(tool.inputSchema.required);
-      expect(Object.keys(compact.inputSchema.properties ?? {}), tool.name).toEqual(
-        Object.keys(tool.inputSchema.properties ?? {}),
+      return visible === undefined || visible({ protocolVersion: "2025-06-18", capabilities: {} })
+        ? [tool]
+        : [];
+    });
+    const compact = compactAntigravityTools(tools);
+    expect(compact.map(({ name }) => name)).toEqual(tools.map(({ name }) => name));
+    for (const [index, tool] of compact.entries()) {
+      const original = tools[index]!;
+      expect(antigravityToolBytes(tool), tool.name).toBeLessThanOrEqual(950);
+      expect(tool.inputSchema.required, tool.name).toEqual(original.inputSchema.required);
+      expect(Object.keys(tool.inputSchema.properties ?? {}), tool.name).toEqual(
+        Object.keys(original.inputSchema.properties ?? {}),
       );
     }
-    expect(tooLargeBefore.has("schedule_task")).toBe(true);
-    expect(tooLargeBefore.has("t3_thread_launch")).toBe(true);
+    expect(compact.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0)).toBeLessThanOrEqual(
+      32_000,
+    );
   }).pipe(
     Effect.provideService(McpInvocationContext, {
       environmentId: EnvironmentId.make("test"),

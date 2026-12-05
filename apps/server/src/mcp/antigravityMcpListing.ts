@@ -5,26 +5,23 @@ import * as Stream from "effect/Stream";
 import { McpSchema } from "effect/ai";
 import { HttpBody, HttpServerResponse } from "effect/http";
 
-import { compactAntigravityTool } from "./advertisedJsonSchema.ts";
+import { compactAntigravityTools } from "./advertisedJsonSchema.ts";
 
 const json = Schema.fromJsonString(Schema.Unknown);
 const decodeJson = Schema.decodeUnknownResult(json);
 const encodeJson = Schema.encodeSync(json);
-const decodeTool = Schema.decodeUnknownResult(McpSchema.Tool);
+const decodeTools = Schema.decodeUnknownResult(Schema.Array(McpSchema.Tool));
 
 const compactReply = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(compactReply);
   if (!Predicate.isObject(value) || !Predicate.isObject(value.result)) return value;
-  const { tools } = value.result;
-  if (!Array.isArray(tools)) return value;
+  const tools = decodeTools(value.result.tools);
+  if (Result.isFailure(tools)) return value;
   return {
     ...value,
     result: {
       ...value.result,
-      tools: tools.map((entry) => {
-        const tool = decodeTool(entry);
-        return Result.isSuccess(tool) ? compactAntigravityTool(tool.success) : entry;
-      }),
+      tools: compactAntigravityTools(tools.success),
     },
   };
 };
