@@ -162,11 +162,13 @@ function readTrimmedFile(filePath: string): string | undefined {
   }
 }
 
-function findRepoAgentsPath(cwd: string): string | undefined {
+function findRepoInstructionsPath(cwd: string): string | undefined {
   let current = NodePath.resolve(cwd);
   for (let depth = 0; depth < 12; depth += 1) {
     const candidate = NodePath.join(current, "AGENTS.md");
     if (NodeFS.existsSync(candidate)) return candidate;
+    const claudePath = NodePath.join(current, "CLAUDE.md");
+    if (NodeFS.existsSync(claudePath)) return claudePath;
     if (NodeFS.existsSync(NodePath.join(current, ".git"))) return undefined;
     const parent = NodePath.dirname(current);
     if (parent === current) return undefined;
@@ -175,7 +177,7 @@ function findRepoAgentsPath(cwd: string): string | undefined {
   return undefined;
 }
 
-/** Priority order: /defaults/AGENTS.md -> /client/AGENTS.md -> /defaults/codex-AGENTS.md -> repo AGENTS.md. */
+/** Reads fleet instructions, client instructions, Codex instructions, then the repository's instructions. */
 export function assembleT4CodexDeveloperInstructions(input: {
   readonly cwd?: string | null | undefined;
   readonly defaultsDir?: string | undefined;
@@ -189,7 +191,7 @@ export function assembleT4CodexDeveloperInstructions(input: {
     NodePath.join(defaultsDir, "AGENTS.md"),
     NodePath.join(clientDir, "AGENTS.md"),
     NodePath.join(defaultsDir, "codex-AGENTS.md"),
-    ...(input.cwd?.trim() ? [findRepoAgentsPath(input.cwd.trim())] : []),
+    ...(input.cwd?.trim() ? [findRepoInstructionsPath(input.cwd.trim())] : []),
   ].filter(
     (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
   );
