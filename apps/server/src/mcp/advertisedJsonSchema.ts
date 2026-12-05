@@ -119,8 +119,10 @@ export const antigravityToolBytes = ({ name, description, inputSchema }: McpSche
     ),
   );
 
-// The fleet's Antigravity 1.5.23 omitted cached declarations as small as 973 bytes.
 const ANTIGRAVITY_TOOL_BYTES = 950;
+// ACP makes every tool eager. Leave room in Antigravity's shared customization budget for
+// the wrapper it adds to each tool and for workspace instructions.
+const ANTIGRAVITY_CATALOG_BYTES = 32_000;
 const SHAPE_KEYS = new Set([
   "type",
   "required",
@@ -217,18 +219,32 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   preview_open:
     "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
   release_queue: "Read the release queue or wait for a PR to ship.",
-  schedule_task: "Schedule a task or a one-time wake.",
+  schedule_task: "For a wake, set schedule.type to 'once' with delayMs. Update by id.",
   t3_handoff:
-    "Hand work to a thread. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager. Use check to find the manager without sending.",
+    "Send a handoff. Use check to find the release manager. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager.",
   t3_thread_launch: "Launch a thread with its task in message.",
   t3_thread_list:
     "List threads newest first. Use allProjects to search every project, cursor for the next page, and detail for model and timestamps. The t4 field includes state, handoffs, and linked issues.",
   t3_thread_organize:
-    "Omit threadId for your own thread. Settle at the end of finished work after answering handoffs. Snooze needs snoozedUntil. Use keep_open or allow_settle only when the user asks.",
+    "Settle at the end of finished work after answering handoffs. Omit threadId for your own thread. Snooze needs snoozedUntil. Use keep_open or allow_settle only when the user asks.",
   t3_thread_read:
     "Read a thread by id. Use messages for conversation or activity for the full timeline. Limit each read. Use beforePosition for older items and itemId with textOffset to continue a truncated item.",
   wait_for_reply:
     "After asking someone, watch for their reply and end the turn. Use email for the user's mailbox or check for a local command. The same who replaces a watch. Use follow for ongoing replies or cancel to stop.",
+};
+
+const withAntigravityDescription = (
+  tool: McpSchema.Tool,
+  description: string,
+  maxBytes: number,
+) => {
+  let kept = "";
+  for (const word of description.split(/\s+/u)) {
+    const next = kept === "" ? word : `${kept} ${word}`;
+    if (antigravityToolBytes(new McpSchema.Tool({ ...tool, description: next })) > maxBytes) break;
+    kept = next;
+  }
+  return new McpSchema.Tool({ ...tool, description: kept });
 };
 
 /** Compact only the Antigravity declaration. The server still decodes every call normally. */
@@ -254,16 +270,32 @@ export function compactAntigravityTool(tool: McpSchema.Tool): McpSchema.Tool {
   }
 
   const description = antigravityDescriptions[tool.name] ?? tool.description ?? "";
-  const words = description.split(/\s+/u);
-  let kept = "";
-  for (const word of words) {
-    const next = kept === "" ? word : `${kept} ${word}`;
-    if (
-      antigravityToolBytes(new McpSchema.Tool({ ...compact, description: next })) >
-      ANTIGRAVITY_TOOL_BYTES
-    )
-      break;
-    kept = next;
-  }
-  return new McpSchema.Tool({ ...compact, description: kept });
+  return withAntigravityDescription(compact, description, ANTIGRAVITY_TOOL_BYTES);
+}
+
+export function compactAntigravityTools(
+  tools: ReadonlyArray<McpSchema.Tool>,
+): ReadonlyArray<McpSchema.Tool> {
+  const compact = tools.map(compactAntigravityTool);
+  const bytes = compact.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0);
+  if (bytes <= ANTIGRAVITY_CATALOG_BYTES) return compact;
+
+  const schemas = compact.map(
+    (tool) =>
+      new McpSchema.Tool({
+        ...tool,
+        inputSchema: shapeOnly(tool.inputSchema, false) as McpSchema.ToolJson,
+        description: "",
+      }),
+  );
+  const schemaBytes = schemas.map(antigravityToolBytes);
+  const headroom = ANTIGRAVITY_CATALOG_BYTES - schemaBytes.reduce((sum, size) => sum + size, 0);
+  const descriptionBytes = Math.max(0, Math.floor(headroom / schemas.length));
+  return schemas.map((tool, index) =>
+    withAntigravityDescription(
+      tool,
+      antigravityDescriptions[tool.name] ?? compact[index]?.description ?? "",
+      Math.min(ANTIGRAVITY_TOOL_BYTES, schemaBytes[index]! + descriptionBytes),
+    ),
+  );
 }
