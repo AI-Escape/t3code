@@ -124,6 +124,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import * as T4Store from "../t4/T4Store.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -1693,6 +1694,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
+  const t4Store = Option.getOrUndefined(yield* Effect.serviceOption(T4Store.T4Store));
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
@@ -17077,9 +17079,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
     }
+    const dispatched = dispatchWithReceiptEffect(command);
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
-      dispatchWithReceiptEffect(command),
+      command.type === "thread.fork" && command.sideChat !== true && t4Store !== undefined
+        ? dispatched.pipe(
+            Effect.tap((result) => {
+              // An accepted fork becomes the issue owner. A side chat keeps working for its parent.
+              const created = result.storedEvents.find(
+                ({ event }) =>
+                  event.type === "thread.created" &&
+                  event.threadId === command.targetThreadId &&
+                  event.payload.lineage.parentThreadId === command.sourceThreadId,
+              )?.event;
+              if (created === undefined) return Effect.void;
+              return Effect.gen(function* () {
+                if (result.replayed) {
+                  const target = yield* findThread(command.targetThreadId);
+                  if (target === null || target.deletedAt !== null) return;
+                }
+                yield* t4Store.transferLinearIssues({
+                  sourceThreadId: command.sourceThreadId,
+                  targetThreadId: command.targetThreadId,
+                  forkedAt: DateTime.formatIso(created.occurredAt),
+                });
+              }).pipe(mapDispatchError(command));
+            }),
+          )
+        : dispatched,
     );
     // A fork holds its source's lock, so a source deletion and its fork never interleave. A
     // parent's lock comes before its side chats' locks. A side chat fork from a side chat or a

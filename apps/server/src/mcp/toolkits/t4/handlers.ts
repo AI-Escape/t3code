@@ -46,6 +46,7 @@ import {
   whereOf,
 } from "../../../t4/T4Threads.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { canReadToolOutputFile } from "../../largeToolOutput.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
 import { HandoffTool, T4Toolkit } from "./tools.ts";
 
@@ -738,7 +739,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
     Effect.gen(function* () {
       const ledger = yield* T4Ledger.T4Ledger;
       const now = yield* nowMs;
-      const { caller } = yield* readCaller();
+      const { caller, scope: invocation } = yield* readCaller();
+      const canSpill = canReadToolOutputFile(invocation);
       const days = input.days ?? 14;
       const cutoffMs = now - days * 86_400_000;
       const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
@@ -771,14 +773,13 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         const answer = Array.isArray(raw) ? raw.map(String).join(", ") : String(raw);
         const labels = new Set((question?.options ?? []).map((option) => option.label));
         const picked = answer.split(",").map((part) => part.trim());
+        const questionText = question?.question ?? question?.header ?? entry.questionId;
         decisions.push({
           answeredAt: entry.resolvedAt,
           threadId: thread.id,
           threadTitle: thread.title,
-          question: (question?.question ?? question?.header ?? entry.questionId)
-            .replaceAll(/\s+/g, " ")
-            .slice(0, 160),
-          answer: answer.replaceAll(/\s+/g, " "),
+          question: canSpill ? questionText : questionText.replaceAll(/\s+/g, " ").slice(0, 160),
+          answer: canSpill ? answer : answer.replaceAll(/\s+/g, " "),
           isNote: !(labels.has(answer) || picked.every((part) => labels.has(part))),
         });
       }
@@ -808,6 +809,10 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         const key = `${entry.question}\u0000${entry.answer}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        if (canSpill) {
+          kept.push(entry);
+          continue;
+        }
         const short = {
           ...entry,
           question: entry.question.slice(0, 120),

@@ -32,6 +32,7 @@ export const T4ServerConfigJson = Schema.Struct({
     Schema.Struct({
       defaultAtTokens: Schema.optional(Schema.NullOr(Schema.Number)),
       standingAtTokens: Schema.optional(Schema.NullOr(Schema.Number)),
+      pmAtTokens: Schema.optional(Schema.NullOr(Schema.Number)),
       idleMinTokens: Schema.optional(Schema.NullOr(Schema.Number)),
     }),
   ),
@@ -59,8 +60,9 @@ export interface T4ServerConfigShape {
   readonly releaseManagerCompactAtTokens: number | null;
   /** Every thread without a point of its own. */
   readonly compactAtTokens: number | null;
-  /** Standing roles without their own `compactAtTokens`, and PM threads. */
+  /** Standing roles without their own `compactAtTokens`. */
   readonly standingCompactAtTokens: number | null;
+  readonly pmCompactAtTokens: number | null;
   readonly idleCompactionMinTokens: number | null;
   readonly worktreeNaming: "branch" | "issueId";
   readonly launchPresets: Readonly<Record<string, ModelSelection>>;
@@ -73,13 +75,16 @@ export interface T4ServerConfigShape {
   readonly devRetireGlob: string | null;
 }
 
+const DEFAULT_STANDING_COMPACT_AT_TOKENS = 150_000;
+
 export const defaultT4ServerConfig: T4ServerConfigShape = {
   releaseManagerTitlePrefix: "Release manager",
   releaseManagerModel: null,
   releaseManagerCompactAtTokens: null,
   // AI-180: 7 days of usa-rs replayed, compacting at 250k cost ~44% less than at ~966k.
   compactAtTokens: 250_000,
-  standingCompactAtTokens: 150_000,
+  standingCompactAtTokens: DEFAULT_STANDING_COMPACT_AT_TOKENS,
+  pmCompactAtTokens: DEFAULT_STANDING_COMPACT_AT_TOKENS,
   // Claude Code's own floor for idle compaction; below it a cold re-read costs little.
   idleCompactionMinTokens: 100_000,
   worktreeNaming: "branch",
@@ -89,8 +94,12 @@ export const defaultT4ServerConfig: T4ServerConfigShape = {
   devRetireGlob: null,
 };
 
-function resolveT4ServerConfig(json: T4ServerConfigJson): T4ServerConfigShape {
+export function resolveT4ServerConfig(json: T4ServerConfigJson): T4ServerConfigShape {
   const d = defaultT4ServerConfig;
+  const standingCompactAtTokens =
+    json.compaction?.standingAtTokens === undefined
+      ? d.standingCompactAtTokens
+      : json.compaction.standingAtTokens;
   return {
     releaseManagerTitlePrefix: json.releaseManager?.titlePrefix ?? d.releaseManagerTitlePrefix,
     releaseManagerModel: json.releaseManager?.model ?? d.releaseManagerModel,
@@ -100,10 +109,11 @@ function resolveT4ServerConfig(json: T4ServerConfigJson): T4ServerConfigShape {
       json.compaction?.defaultAtTokens === undefined
         ? d.compactAtTokens
         : json.compaction.defaultAtTokens,
-    standingCompactAtTokens:
-      json.compaction?.standingAtTokens === undefined
-        ? d.standingCompactAtTokens
-        : json.compaction.standingAtTokens,
+    standingCompactAtTokens,
+    pmCompactAtTokens:
+      json.compaction?.pmAtTokens === undefined
+        ? standingCompactAtTokens
+        : json.compaction.pmAtTokens,
     idleCompactionMinTokens:
       json.compaction?.idleMinTokens === undefined
         ? d.idleCompactionMinTokens

@@ -214,12 +214,13 @@ const layerSession = Layer.mergeAll(
 
 describe("AntigravityAdapterV2 compaction", () => {
   it.live.each([
-    { nativeGoals: false, compact: false },
-    { nativeGoals: true, compact: false },
-    { nativeGoals: false, compact: true },
+    { nativeGoals: false, compact: false, automatic: false },
+    { nativeGoals: true, compact: false, automatic: false },
+    { nativeGoals: false, compact: true, automatic: false },
+    { nativeGoals: false, compact: false, automatic: true },
   ])(
-    "negotiates native goals ($nativeGoals) and advertised compaction ($compact)",
-    ({ nativeGoals, compact }) =>
+    "restores context after compaction (manual $compact, automatic $automatic) and negotiates goals ($nativeGoals)",
+    ({ nativeGoals, compact, automatic }) =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const fileSystem = yield* FileSystem.FileSystem;
@@ -234,6 +235,7 @@ describe("AntigravityAdapterV2 compaction", () => {
         const goalSupport = yield* Ref.make(false);
         const startupMilestone = yield* Deferred.make<void>();
         const consumeStartupCommands = yield* Deferred.make<void>();
+        const restorationDispatched = yield* Deferred.make<void>();
         const workspaceCommands = yield* Ref.make<{
           readonly names: ReadonlyArray<string>;
           readonly cwd: string;
@@ -253,12 +255,37 @@ describe("AntigravityAdapterV2 compaction", () => {
                   T3_ACP_ANTIGRAVITY: "1",
                   T3_ACP_AVAILABLE_COMMANDS: compact ? "compact" : "",
                   T3_ACP_REQUEST_LOG_PATH: requestLog,
+                  ...(automatic
+                    ? { T3_ACP_AGENT_VERSION: "1.5.23", T3_ACP_COMPACTION_PROMPT_ORDINALS: "1" }
+                    : {}),
                 },
               },
             }).pipe(
               Effect.provideService(SecureRandom.SecureRandom, crypto),
               Effect.map((runtime) => ({
                 ...runtime,
+                ...(automatic
+                  ? {
+                      prompt: (
+                        params: Parameters<typeof runtime.prompt>[0],
+                        options: Parameters<typeof runtime.prompt>[1],
+                      ) => {
+                        const restoring = params.prompt.some(
+                          (block) =>
+                            block.type === "text" && block.text === "Keep the greeting editable.",
+                        );
+                        return runtime
+                          .prompt(params, options)
+                          .pipe(
+                            Effect.tap(() =>
+                              restoring
+                                ? Deferred.succeed(restorationDispatched, undefined)
+                                : Deferred.await(restorationDispatched),
+                            ),
+                          );
+                      },
+                    }
+                  : {}),
                 drainEvents: Deferred.succeed(startupMilestone, undefined).pipe(
                   Effect.andThen(runtime.drainEvents),
                 ),
@@ -295,6 +322,10 @@ describe("AntigravityAdapterV2 compaction", () => {
             providerSessionId: ProviderSessionId.make("provider-session-antigravity-compaction"),
             modelSelection,
             runtimePolicy,
+            readCompactionContext: (id) => {
+              assert.equal(id, threadId);
+              return Effect.succeed("Keep the greeting editable.");
+            },
           })
           .pipe(Effect.forkScoped);
         yield* Deferred.await(startupMilestone);
@@ -322,8 +353,9 @@ describe("AntigravityAdapterV2 compaction", () => {
           now: yield* DateTime.now,
           messageText: "Compact the conversation.",
         });
-        if (compact) {
-          yield* compactThread!(turnInput);
+        if (compact || automatic) {
+          if (automatic) yield* session.startTurn(turnInput);
+          else yield* compactThread!(turnInput);
           const events = yield* session.events.pipe(
             Stream.takeUntil((event) => event.type === "turn.terminal"),
             Stream.runCollect,
@@ -336,6 +368,24 @@ describe("AntigravityAdapterV2 compaction", () => {
                 event.turnItem.status === "completed",
             ),
           );
+          if (!automatic)
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                modelSelection,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                messageText: "Continue the work.",
+                ordinal: 2,
+              }),
+            );
+          if (!automatic)
+            yield* session.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
         } else {
           const error = yield* compactThread!(turnInput).pipe(Effect.flip);
           assert.instanceOf(error, ProviderAdapter.ProviderAdapterTurnStartError);
@@ -347,7 +397,16 @@ describe("AntigravityAdapterV2 compaction", () => {
           .map((line) => JSON.parse(line) as { method?: string; params?: { prompt?: unknown } })
           .filter((request) => request.method === "session/prompt")
           .map((request) => request.params?.prompt);
-        assert.deepEqual(prompts, compact ? [[{ type: "text", text: "/compact" }]] : []);
+        if (compact || automatic) {
+          assert.lengthOf(prompts, 2);
+          if (compact) assert.deepEqual(prompts[0], [{ type: "text", text: "/compact" }]);
+          assert.deepEqual((prompts[1] as ReadonlyArray<unknown>)[0], {
+            type: "text",
+            text: "Keep the greeting editable.",
+          });
+        } else {
+          assert.deepEqual(prompts, []);
+        }
       }).pipe(Effect.provide(layerSession)),
   );
 });
@@ -3356,6 +3415,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.include(sent, "your full brief as the final reply");
         assert.include(JSON.stringify(sessionNew?.params?.mcpServers), '"name":"t3-code"');
         assert.include(JSON.stringify(sessionNew?.params?.mcpServers), "Bearer test-thread-mcp");
+        assert.include(JSON.stringify(sessionNew?.params?.mcpServers), "compact-tool-schemas=1");
       }).pipe(Effect.provide(layerSession)),
   );
 });

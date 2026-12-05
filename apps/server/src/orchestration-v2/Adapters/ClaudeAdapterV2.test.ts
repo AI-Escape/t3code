@@ -958,6 +958,41 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
 });
 
 describe("ClaudeAdapterV2 T3 tool instructions", () => {
+  it.each([false, true])(
+    "restores compaction context once with managed hook present: %s",
+    async (managed) => {
+      const settings = managed
+        ? JSON.stringify({
+            hooks: {
+              SessionStart: [
+                {
+                  matcher: "compact",
+                  hooks: [{ type: "command", command: "/defaults/lib/t4-rules-hook" }],
+                },
+              ],
+            },
+          })
+        : "";
+      const hook = ClaudeAdapterV2.claudeT4CompactionHook(settings, (steersOnly) =>
+        Promise.resolve(steersOnly ? "Unread steer" : "Unread steer and typed card note"),
+      );
+      const input = {
+        hook_event_name: "SessionStart" as const,
+        session_id: "native-session",
+        transcript_path: "/transcript.jsonl",
+        cwd: "/workspace",
+      };
+      const options = { signal: new AbortController().signal };
+      assert.deepEqual(await hook({ ...input, source: "startup" }, undefined, options), {});
+      assert.deepEqual(await hook({ ...input, source: "compact" }, undefined, options), {
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: managed ? "Unread steer" : "Unread steer and typed card note",
+        },
+      });
+    },
+  );
+
   const options = (input: {
     readonly mcp: boolean;
     readonly deviceToolsAvailable: boolean;
@@ -15105,6 +15140,25 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         claudeSdkFrame({ ...wakeNotification, uuid: "00000000-0000-4000-8000-000000000303" }),
       );
       yield* nextRoster((tasks) => tasks.length === 1);
+      const finished = yield* awaitBackgroundTasks({
+        providerThread: harness.providerThread,
+        taskIds: [WAKE_TASK_ID, "unknown-task"],
+        awaited: true,
+      });
+      assert.deepStrictEqual(finished, { matched: [], alreadyCompleted: [WAKE_TASK_ID] });
+      const otherThread = yield* awaitBackgroundTasks({
+        providerThread: {
+          ...harness.providerThread,
+          nativeThreadRef: {
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeId: "other-session",
+            strength: "strong",
+          },
+        },
+        taskIds: [WAKE_TASK_ID],
+        awaited: true,
+      });
+      assert.deepStrictEqual(otherThread, { matched: [] });
       yield* Queue.offer(
         harness.sdkMessages,
         roster(["dev-server", WAKE_TASK_ID], "00000000-0000-4000-8000-000000000304"),

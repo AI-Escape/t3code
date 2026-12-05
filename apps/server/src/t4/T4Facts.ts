@@ -73,7 +73,9 @@ export const factsFor = Effect.fn("t4.factsFor")(function* (
       ),
       roleKind: T4Ledger.standingRoleOf(world, id)?.kind ?? null,
       roleTitle: T4Ledger.standingRoleOf(world, id)?.title ?? null,
-      parentThreadId: parents.get(id) ?? null,
+      parentThreadId:
+        parents.get(id) ??
+        (thread.lineage.relationshipToParent === "fork" ? thread.lineage.parentThreadId : null),
       owes: f.owes,
       owedBy: f.owedBy,
       issues: links.filter((link) => link.threadId === id).map((link) => link.identifier),

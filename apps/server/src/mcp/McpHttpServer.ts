@@ -53,6 +53,8 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { compactAntigravityListing } from "./antigravityMcpListing.ts";
+import * as LargeToolOutput from "./largeToolOutput.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -61,7 +63,10 @@ import * as McpWebhookTransport from "./McpWebhookTransport.ts";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+import {
+  MCP_COMPACT_SCHEMA_QUERY,
+  MCP_TOOL_EXPOSURE_HEADER,
+} from "@t3tools/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -404,10 +409,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+    const compactTools =
+      admitted.thread !== undefined &&
+      request.method === "POST" &&
+      new URL(request.url, "http://mcp.local").searchParams.get(MCP_COMPACT_SCHEMA_QUERY) === "1";
+    const listTools =
+      compactTools &&
+      (request.headers["mcp-method"] === "tools/list" ||
+        (request.headers["mcp-method"] === undefined &&
+          (yield* request.json.pipe(
+            Effect.map(isToolsList),
+            Effect.orElseSucceed(() => false),
+          ))));
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
+      Effect.map((response) => (listTools ? compactAntigravityListing(response) : response)),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>
         linkExpiresAt === undefined
@@ -422,6 +440,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   }) satisfies McpAuthMiddleware;
 }).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
 
+const isToolsList = (payload: unknown): boolean =>
+  Array.isArray(payload)
+    ? payload.some(isToolsList)
+    : Predicate.isObject(payload) && payload.method === "tools/list";
+
 const layerMcpAuthMiddleware = HttpRouter.middleware<{
   provides: McpInvocationContext.McpInvocationContext;
 }>()(makeMcpAuthMiddleware).layer;
@@ -434,6 +457,7 @@ const SNAPSHOT_TEXT_FLOOR_CHARS = 2_000;
 const MAX_SNAPSHOT_LOG_ENTRIES = 40;
 const MAX_SNAPSHOT_LOG_TEXT_CHARS = 500;
 const MAX_SNAPSHOT_IDENTIFIER_CHARS = 2_048;
+const UNSUPPORTED_ARIA_TREE = "accessibilityTree (use preview_evaluate)";
 
 const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
@@ -474,12 +498,12 @@ const halveToFloor = (chars: number) =>
     ? Math.max(SNAPSHOT_TEXT_FLOOR_CHARS, Math.floor(chars / 2))
     : Math.floor(chars / 2);
 
-const boundSnapshotMetadata = (metadata: SnapshotMetadata) => {
+const boundSnapshotMetadata = (metadata: SnapshotMetadata, maxBytes = MAX_SNAPSHOT_TEXT_BYTES) => {
   const omitted: Array<string> = [];
   const { accessibilityTree, ...withoutTree } = metadata;
   const ariaTree = typeof accessibilityTree === "string" ? accessibilityTree : undefined;
   if (accessibilityTree !== undefined && ariaTree === undefined) {
-    omitted.push("accessibilityTree (use preview_evaluate)");
+    omitted.push(UNSUPPORTED_ARIA_TREE);
   }
   const tail = <A>(entries: ReadonlyArray<A>, label: string) => {
     if (entries.length > MAX_SNAPSHOT_LOG_ENTRIES) {
@@ -527,7 +551,7 @@ const boundSnapshotMetadata = (metadata: SnapshotMetadata) => {
     ...lists,
   });
   let text = encodeJsonText(value());
-  while (utf8Length(text) > MAX_SNAPSHOT_TEXT_BYTES) {
+  while (utf8Length(text) > maxBytes) {
     // Logs shed first, oldest first. Below the floors, the locator-bearing tree goes last.
     const key =
       shedOrder.find((candidate) => lists[candidate].length > 0) ??
@@ -795,34 +819,72 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 },
                 ...(screenshotPath === undefined ? {} : { screenshotPath }),
               };
-              const bounded = boundSnapshotMetadata(metadata);
-              return new McpSchema.CallToolResult({
-                isError: false,
-                structuredContent:
-                  bounded.omitted.length === 0
-                    ? bounded.value
-                    : { ...bounded.value, omitted: bounded.omitted },
-                content: [
-                  {
-                    type: "text",
-                    text: encodeJsonText({
-                      url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
-                    }),
+              const images =
+                includeImage && png
+                  ? [{ type: "image" as const, data: png, mimeType: "image/png" as const }]
+                  : [];
+              const formatSnapshot = (
+                bounded: ReturnType<typeof boundSnapshotMetadata>,
+                fullOutput?: LargeToolOutput.SavedOutput,
+              ) =>
+                new McpSchema.CallToolResult({
+                  isError: false,
+                  structuredContent: {
+                    ...bounded.value,
+                    ...(bounded.omitted.length === 0 ? {} : { omitted: bounded.omitted }),
+                    ...(fullOutput === undefined ? {} : { fullOutput }),
                   },
-                  { type: "text", text: bounded.text },
-                  ...(bounded.omitted.length === 0
-                    ? []
-                    : [
-                        {
-                          type: "text" as const,
-                          text: `Snapshot text was bounded. Omitted: ${bounded.omitted.join("; ")}.`,
-                        },
-                      ]),
-                  ...(includeImage && png
-                    ? [{ type: "image" as const, data: png, mimeType: "image/png" as const }]
-                    : []),
-                ],
-              });
+                  content: [
+                    {
+                      type: "text",
+                      text: encodeJsonText({
+                        url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
+                      }),
+                    },
+                    { type: "text", text: bounded.text },
+                    ...(bounded.omitted.length === 0
+                      ? []
+                      : [
+                          {
+                            type: "text" as const,
+                            text: `Snapshot text was bounded. Omitted: ${bounded.omitted.join("; ")}.`,
+                          },
+                        ]),
+                    ...(fullOutput === undefined
+                      ? []
+                      : [
+                          {
+                            type: "text" as const,
+                            text: LargeToolOutput.fullOutputNotice(fullOutput),
+                          },
+                        ]),
+                    ...images,
+                  ],
+                });
+              const bounded = boundSnapshotMetadata(metadata);
+              const inline = formatSnapshot(bounded);
+              if (!LargeToolOutput.canReadToolOutputFile(invocation)) return inline;
+              const maximum = LargeToolOutput.MAX_INLINE_TOOL_OUTPUT_BYTES;
+              const unbounded = () =>
+                formatSnapshot({ value: metadata, text: encodeJsonText(metadata), omitted: [] });
+              const needsFile =
+                LargeToolOutput.inlineToolOutputBytes(inline) > maximum ||
+                bounded.omitted.some((entry) => entry !== UNSUPPORTED_ARIA_TREE) ||
+                (bounded.omitted.length > 0 &&
+                  LargeToolOutput.inlineToolOutputBytes(unbounded()) > maximum);
+              if (!needsFile) return inline;
+
+              const fullOutput = yield* LargeToolOutput.saveFullToolOutput(tool.name, metadata);
+              if (fullOutput === undefined) return unbounded();
+              let preview = formatSnapshot(bounded, fullOutput);
+              const bytes = LargeToolOutput.inlineToolOutputBytes(preview);
+              if (bytes > maximum) {
+                const budget = Math.max(0, utf8Length(bounded.text) - (bytes - maximum));
+                preview = formatSnapshot(boundSnapshotMetadata(metadata, budget), fullOutput);
+              }
+              return LargeToolOutput.inlineToolOutputBytes(preview) <= maximum
+                ? preview
+                : LargeToolOutput.previewSavedToolOutput(preview, metadata, fullOutput);
             }),
           ),
           Effect.provide(saveServices),
@@ -1383,6 +1445,72 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, advertisingServer));
 });
 
+const withToolOutputSpill = Effect.fn("McpHttpServer.withToolOutputSpill")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const path = yield* Effect.serviceOption(Path.Path);
+  const random = yield* Effect.serviceOption(SecureRandom.SecureRandom);
+  if (Option.isNone(config) || Option.isNone(fs) || Option.isNone(path) || Option.isNone(random)) {
+    return yield* registration;
+  }
+  const spillingServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function* (options) {
+      const { name, outputSchema } = options.tool;
+      if (!LargeToolOutput.SPILLED_TOOL_NAMES.has(name)) return yield* server.addTool(options);
+      return yield* server.addTool({
+        ...options,
+        tool: new McpSchema.Tool({
+          ...options.tool,
+          outputSchema:
+            outputSchema === undefined
+              ? undefined
+              : {
+                  type: "object",
+                  anyOf: [
+                    outputSchema,
+                    {
+                      type: "object",
+                      properties: {
+                        truncated: { const: true },
+                        preview: { type: "string" },
+                        fullOutput: {
+                          type: "object",
+                          properties: {
+                            path: { type: "string" },
+                            bytes: { type: "integer" },
+                            lines: { type: "integer" },
+                          },
+                          required: ["path", "bytes", "lines"],
+                        },
+                      },
+                      required: ["truncated", "preview", "fullOutput"],
+                    },
+                  ],
+                },
+        }),
+        handle: Effect.fnUntraced(function* (payload) {
+          const result = yield* options.handle(payload);
+          const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+          return result instanceof McpSchema.InputRequired ||
+            !LargeToolOutput.canReadToolOutputFile(Option.getOrUndefined(scope))
+            ? result
+            : yield* LargeToolOutput.spillOversizedToolOutput(name, result).pipe(
+                Effect.provideService(ServerConfig.ServerConfig, config.value),
+                Effect.provideService(FileSystem.FileSystem, fs.value),
+                Effect.provideService(Path.Path, path.value),
+                Effect.provideService(SecureRandom.SecureRandom, random.value),
+              );
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, spillingServer));
+});
+
 /**
  * t4 fork: write calls a restart can cut are logged as they start and end, so the restart note
  * tells the agent which went through (t4/toolCallLog.ts, AI-93).
@@ -1450,13 +1578,15 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
 ) =>
   Layer.effectDiscard(
     withToolAnalytics(
-      withToolResultCapture(
-        withToolSpans(
-          withT4CallLog(
-            withClientInput(
-              withAdvertisedSchemas(
-                toolkit,
-                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+      withToolOutputSpill(
+        withToolResultCapture(
+          withToolSpans(
+            withT4CallLog(
+              withClientInput(
+                withAdvertisedSchemas(
+                  toolkit,
+                  McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+                ),
               ),
             ),
           ),
@@ -1620,6 +1750,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  LargeToolOutput.layerOutputReaper,
 );
 
 const layerToolExposure = Layer.effect(

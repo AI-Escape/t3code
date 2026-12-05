@@ -53,7 +53,9 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, antigravityToolBytes } from "./advertisedJsonSchema.ts";
+import { MAX_INLINE_TOOL_OUTPUT_BYTES } from "./largeToolOutput.ts";
+import { MCP_COMPACT_SCHEMA_QUERY } from "@t3tools/provider-core/server/mcpSession";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -917,12 +919,94 @@ it.effect("keeps the snapshot text under the agent's output ceiling", () =>
       expect(parsed.consoleEntries[0]?.text).toBe("entry 60");
       expect(notice?.type === "text" ? notice.text : "").toContain("accessibilityTree");
       expect(notice?.type === "text" ? notice.text : "").toContain("60 older console entries");
+      const full = (
+        snapshot.structuredContent as {
+          fullOutput: { path: string; bytes: number; lines: number };
+        }
+      ).fullOutput;
       expect(snapshot.structuredContent).toEqual({
         ...parsed,
         omitted: expect.arrayContaining(["60 older console entries"]),
+        fullOutput: full,
       });
+      expect(full.path).toMatch(/[/\\]mcp-tool-output[/\\]preview_snapshot-.*\.txt$/u);
+      const saved = yield* (yield* FileSystem.FileSystem).readFileString(full.path);
+      expect(Buffer.byteLength(saved)).toBe(full.bytes);
+      expect(saved.split("\n").length - 1).toBe(full.lines);
+      const { data: _pixels, ...screenshot } = oversized.screenshot;
+      expect(decodeJsonText(saved)).toEqual({ ...oversized, screenshot });
+      expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThanOrEqual(
+        MAX_INLINE_TOOL_OUTPUT_BYTES,
+      );
     }),
   ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("saves an oversized legacy ARIA tree when the other snapshot fields fit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const accessibilityTree = {
+        nodes: Array.from({ length: 2_000 }, (_, i) => ({ nodeId: `${i}` })),
+      };
+      yield* serveSnapshots("mcp-legacy-aria", { ...snapshotResult, accessibilityTree });
+      const snapshot = yield* callSnapshot({ includeImage: false });
+      const { fullOutput } = snapshot.structuredContent as { fullOutput: { path: string } };
+      const saved = yield* (yield* FileSystem.FileSystem).readFileString(fullOutput.path);
+      expect(decodeJsonText(saved)).toMatchObject({ accessibilityTree });
+      expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThanOrEqual(
+        MAX_INLINE_TOOL_OUTPUT_BYTES,
+      );
+    }),
+  ).pipe(Effect.provide(layerTest)),
+);
+
+const SpillProbeToolkit = Toolkit.make(
+  Tool.make("pull_request_read", {
+    parameters: Schema.Struct({ large: Schema.Boolean }),
+    success: Schema.Struct({ diff: Schema.String }),
+  }),
+);
+
+const longDiff = `--- a/file\n+++ b/file\n${"+ line with unicode 😀\n".repeat(2_000)}end\n`;
+const layerSpillProbe = McpHttpServer.toolkitRegistration(
+  SpillProbeToolkit,
+  McpToolAccess.toLayer(SpillProbeToolkit, {
+    pull_request_read: McpToolAccess.reads(({ large }) =>
+      Effect.succeed({ diff: large ? longDiff : "short" }),
+    ),
+  }),
+).pipe(
+  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-spill-test-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+it.effect("keeps small tool results intact and writes every byte of oversized results", () =>
+  Effect.gen(function* () {
+    const small = yield* callTool("pull_request_read", { large: false });
+    expect(small.structuredContent).toEqual({ diff: "short" });
+
+    const result = yield* callTool("pull_request_read", { large: true });
+    const { fullOutput, preview, truncated } = result.structuredContent as {
+      fullOutput: { path: string; bytes: number; lines: number };
+      preview: string;
+      truncated: boolean;
+    };
+    expect(truncated).toBe(true);
+    expect(preview).toContain("--- a/file");
+    expect(result.content[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining(fullOutput.path),
+    });
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
+      MAX_INLINE_TOOL_OUTPUT_BYTES,
+    );
+    const fs = yield* FileSystem.FileSystem;
+    const saved = yield* fs.readFileString(fullOutput.path);
+    expect(decodeJsonText(saved)).toEqual({ diff: longDiff });
+    expect(Buffer.byteLength(saved)).toBe(fullOutput.bytes);
+    expect(saved.split("\n").length - 1).toBe(fullOutput.lines);
+  }).pipe(Effect.provide(layerSpillProbe)),
 );
 
 // regression: #10501 keep preview snapshots usable by the agent
@@ -1219,7 +1303,8 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
       };
       const ProbeToolkit = Toolkit.make(
         Tool.make("probe", {
-          description: "Reports success.",
+          description: "Reports success. ".repeat(100),
+          parameters: Schema.Struct({ requiredText: Schema.String }),
           success: Schema.Struct({ ok: Schema.Boolean }),
         }),
       );
@@ -1270,37 +1355,47 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
         expect.arrayContaining(["2026-07-28", "2025-06-18"]),
       );
 
-      const toolsResponse = yield* httpClient.post("/mcp", {
-        headers: {
-          accept: "application/json, text/event-stream",
-          "mcp-method": "tools/list",
-          "mcp-protocol-version": "2026-07-28",
-        },
-        body: HttpBody.text(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 3,
-            method: "tools/list",
-            params: {
-              _meta: {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+      const toolsList = (url: string) =>
+        httpClient.post(url, {
+          headers: {
+            accept: "application/json, text/event-stream",
+            "mcp-method": "tools/list",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 3,
+              method: "tools/list",
+              params: {
+                _meta: {
+                  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+                },
               },
-            },
-          }),
-          "application/json",
-        ),
-      });
+            }),
+            "application/json",
+          ),
+        });
+      const toolsResponse = yield* toolsList("/mcp");
       expect(toolsResponse.status).toBe(200);
       const tools = (yield* toolsResponse.json) as {
         error?: unknown;
-        result: { tools: ReadonlyArray<{ name: string }> };
+        result: McpSchema.ListToolsResult;
       };
       expect(tools.error).toBeUndefined();
       expect(tools.result.tools).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: "probe" })]),
       );
+      const original = tools.result.tools[0]!;
+      const shortResponse = yield* toolsList(`/mcp?${MCP_COMPACT_SCHEMA_QUERY}=1`);
+      expect(shortResponse.status).toBe(200);
+      const compact = (yield* shortResponse.json) as { result: McpSchema.ListToolsResult };
+      const shortened = compact.result.tools[0]!;
+      expect(antigravityToolBytes(original)).toBeGreaterThan(1_000);
+      expect(antigravityToolBytes(shortened)).toBeLessThan(1_000);
+      expect(shortened.inputSchema).toEqual(original.inputSchema);
 
       // The Go MCP SDK sends this without request metadata, though 2026-07-28 does not define it.
       const rootsChanged = (
@@ -1346,6 +1441,18 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
         result: { protocolVersion: string };
       };
       expect(initialized.result.protocolVersion).toBe("2025-06-18");
+
+      const legacyList = yield* httpClient.post(`/mcp?${MCP_COMPACT_SCHEMA_QUERY}=1`, {
+        headers: {
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": initializeResponse.headers["mcp-session-id"]!,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: HttpBody.text('{"jsonrpc":"2.0","id":4,"method":"tools/list"}', "application/json"),
+      });
+      expect(legacyList.status).toBe(200);
+      const legacy = (yield* legacyList.json) as { result: McpSchema.ListToolsResult };
+      expect(legacy.result.tools).toEqual(compact.result.tools);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

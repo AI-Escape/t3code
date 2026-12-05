@@ -24,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -78,6 +79,8 @@ import {
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as T4ProviderActivity from "../t4/providerActivity.ts";
+import { compactionContextText, readThreadContext } from "../t4/T4ThreadContext.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 
 // t4 fork: T4_PROVIDER_IDLE_MINUTES replaces the idle timeout for sessions that resume
 // natively (upstream: 2 minutes). T4_KEEP_BACKGROUND_SESSIONS=1 never stops a session
@@ -514,6 +517,27 @@ export const layerWithOptions = (
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const t4ServerConfig = yield* Config.String("T4_SERVER_CONFIG").pipe(
+        Effect.orElseSucceed(() => ""),
+      );
+      const t4ContextSql = t4ServerConfig.trim()
+        ? Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient))
+        : undefined;
+      const readCompactionContext =
+        t4ContextSql === undefined
+          ? undefined
+          : Effect.fn("t4.readCompactionContext")((threadId: ThreadId, steersOnly?: boolean) =>
+              readThreadContext(threadId).pipe(
+                Effect.map((context) => compactionContextText(context, steersOnly)),
+                Effect.provideService(SqlClient.SqlClient, t4ContextSql),
+                Effect.timeout("3 seconds"),
+                Effect.catch(() =>
+                  Effect.logWarning("Could not restore thread context after compaction", {
+                    threadId,
+                  }).pipe(Effect.as("")),
+                ),
+              ),
+            );
       const agentScope = yield* AgentScope;
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
@@ -3347,6 +3371,7 @@ export const layerWithOptions = (
                     modelSelection: input.modelSelection,
                     runtimePolicy: input.runtimePolicy,
                     promptSuggestions: promptSuggestionsEnabled,
+                    ...(readCompactionContext === undefined ? {} : { readCompactionContext }),
                     ...(input.resumeFromSession === undefined
                       ? {}
                       : { resumeFromSession: input.resumeFromSession }),

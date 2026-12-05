@@ -1,12 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { McpServer } from "effect/ai";
+import { McpSchema, McpServer } from "effect/ai";
 
 import { AssetSigner } from "../assets/AssetSigner.ts";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
@@ -17,6 +18,8 @@ import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import { antigravityToolBytes, compactAntigravityTool } from "../mcp/advertisedJsonSchema.ts";
+import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
   CLAUDE_PROVIDER,
@@ -149,6 +152,50 @@ const codexAdditionalContext = () =>
 const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(toolHandlerServices),
+);
+
+it.effect("fits every Antigravity tool declaration inside the ACP cache limit", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const tooLargeBefore = new Set<string>();
+    for (const { tool, annotations } of mcp.tools) {
+      const visible = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
+      if (visible !== undefined && !visible({ protocolVersion: "2025-06-18", capabilities: {} }))
+        continue;
+      if (antigravityToolBytes(tool) >= 1_000) tooLargeBefore.add(tool.name);
+      const compact = compactAntigravityTool(tool);
+      expect(antigravityToolBytes(compact), tool.name).toBeLessThan(1_000);
+      expect(compact.inputSchema.required, tool.name).toEqual(tool.inputSchema.required);
+      expect(Object.keys(compact.inputSchema.properties ?? {}), tool.name).toEqual(
+        Object.keys(tool.inputSchema.properties ?? {}),
+      );
+    }
+    expect(tooLargeBefore.has("schedule_task")).toBe(true);
+    expect(tooLargeBefore.has("t3_thread_launch")).toBe(true);
+  }).pipe(
+    Effect.provideService(McpInvocationContext, {
+      environmentId: EnvironmentId.make("test"),
+      thread: {
+        threadId: ThreadId.make("antigravity-budget"),
+        providerSessionId: "antigravity-budget",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+      },
+      client: undefined,
+      issuedAt: 0,
+      requestNamespace: "antigravity-budget",
+      capabilities: new Set([
+        "preview",
+        "orchestration",
+        "worktree",
+        "device",
+        "pull-requests",
+        "issues",
+      ] as const),
+      workflows: true,
+      linkedEnvironments: true,
+    }),
+    Effect.provide(layerAdvertisedTools),
+  ),
 );
 
 // Claude Code loads these tools up front instead of behind ToolSearch, outside this budget.

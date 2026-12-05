@@ -333,6 +333,7 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.heldReason === undefined ? {} : { heldReason: task.heldReason }),
     ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
       ? {}
       : { webhookUrl: task.webhook.url }),
@@ -1085,6 +1086,7 @@ export function scheduledTaskRows(tasks: ReadonlyArray<OrchestratorMcpScheduledT
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.heldReason === undefined ? {} : { heldReason: task.heldReason }),
     promptPreview: task.prompt.slice(
       0,
       textPageEnd(task.prompt, 0, SCHEDULED_TASK_PROMPT_PREVIEW_CHARS),

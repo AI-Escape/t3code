@@ -26,6 +26,7 @@ import {
   type ProviderDriverKind,
   type ProviderRequestKind,
   type ProviderThreadId,
+  type ProviderTurnId,
   type ProviderUserInputAnswers,
   type RuntimeMode,
   type RuntimeRequestId,
@@ -477,6 +478,7 @@ export interface AcpAdapterV2Flavor {
     EffectAcpSchema.InitializeRequest["clientCapabilities"]
   >["_meta"];
   readonly mcpOverHttp?: boolean;
+  readonly compactMcpToolSchemas?: boolean;
   readonly providerMcpInstructions?: string;
   /** The agent has no tool search of its own, so T3 lists optional tools on demand. */
   readonly deferMcpTools?: boolean;
@@ -628,6 +630,8 @@ export interface AcpAdapterV2Flavor {
     readonly finalize: boolean;
   }) => Effect.Effect<ReadonlyArray<AcpSubagentTranscriptEntry>>;
   readonly supportsCompaction?: boolean;
+  /** t4 fork: restore standing user decisions after compaction. */
+  readonly restoreThreadContextAfterCompaction?: boolean;
   /** Sends `/compact` as a prompt, only to sessions whose advertised commands include `compact`. */
   readonly compactViaAdvertisedCommand?: boolean;
   /**
@@ -1174,12 +1178,17 @@ const writeAcpMcpCallLauncher = Effect.fn("AcpAdapterV2.writeAcpMcpCallLauncher"
 function acpMcpContext(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
   self: SelfInvocation,
-  mcpOverHttp: boolean | undefined,
-  deferMcpTools: boolean | undefined,
+  flavor: AcpAdapterV2Flavor,
   callLauncher: string | undefined,
 ): AcpMcpContext {
   if (session === undefined) {
     return { servers: [], acpServers: [], httpServers: [] };
+  }
+  let endpointUrl = session.endpoint;
+  if (flavor.compactMcpToolSchemas === true) {
+    const endpoint = new URL(endpointUrl);
+    endpoint.searchParams.set(McpProviderSession.MCP_COMPACT_SCHEMA_QUERY, "1");
+    endpointUrl = endpoint.href;
   }
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
@@ -1190,29 +1199,29 @@ function acpMcpContext(
         args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
         env: [
           { name: "ELECTRON_RUN_AS_NODE", value: "1" },
-          { name: "T3_ACP_MCP_ENDPOINT", value: session.endpoint },
+          { name: "T3_ACP_MCP_ENDPOINT", value: endpointUrl },
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
         ],
       },
     ],
     acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
     httpServers:
-      mcpOverHttp === true
+      flavor.mcpOverHttp === true
         ? [
             {
               type: "http",
               name: "t3-code",
-              url: session.endpoint,
+              url: endpointUrl,
               headers: [
                 { name: "Authorization", value: session.authorizationHeader },
-                ...(deferMcpTools === true
+                ...(flavor.deferMcpTools === true
                   ? [{ name: McpProviderSession.MCP_TOOL_EXPOSURE_HEADER, value: "deferred" }]
                   : []),
               ],
             },
           ]
         : [],
-    endpoint: session.endpoint,
+    endpoint: endpointUrl,
     authorization: session.authorizationHeader,
     processEnvironment: {
       // The thread id every process the agent starts inherits, so a tool run
@@ -2408,16 +2417,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   const callLauncher = yield* writeAcpMcpCallLauncher(host.paths.stateDir);
   const readMcpContext = (threadId: ThreadId | null) =>
     threadId === null
-      ? Effect.succeed(
-          acpMcpContext(undefined, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
-        )
+      ? Effect.succeed(acpMcpContext(undefined, self, flavor, callLauncher))
       : mcpSessions
           .read(threadId)
-          .pipe(
-            Effect.map((session) =>
-              acpMcpContext(session, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
-            ),
-          );
+          .pipe(Effect.map((session) => acpMcpContext(session, self, flavor, callLauncher)));
   const driver = flavor.driver;
   const continuationRequests = options.continuationRequests;
 
@@ -2749,6 +2752,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const deliveredAppContext = yield* Ref.make(new Map<string, ReadonlyMap<string, string>>());
         // Unique markers keep delayed prompt completions from clearing later compactions.
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
+        const restoredStandingContext = new Map<string, symbol>();
+        let restoreActiveCompactionContext:
+          | ((context: ActiveAcpTurn, marker: symbol) => Effect.Effect<void>)
+          | undefined;
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
         // The next prompt in a compacted session resends T3's instructions and runtime notes.
@@ -2766,9 +2773,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             if (alreadyMarked) return;
           }
+          const marker = Symbol();
           yield* Ref.update(compactionMarkers, (current) =>
-            new Map(current).set(sessionId, Symbol()),
+            new Map(current).set(sessionId, marker),
           );
+          restoredStandingContext.delete(sessionId);
           yield* Ref.update(deliveredAppContext, (current) => {
             if (!current.has(sessionId)) return current;
             const updated = new Map(current);
@@ -2779,6 +2788,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (currentTurn !== null && currentTurn.nativeThreadId === sessionId) {
             currentTurn.appContextOffered = undefined;
             currentTurn.appContextCommittedSequence.clear();
+            if (
+              compactionId !== undefined &&
+              restoreActiveCompactionContext !== undefined &&
+              !isCompactCommand(currentTurn.input.message) &&
+              !currentTurn.promptSettled &&
+              !currentTurn.finalized
+            ) {
+              // The provider's notification reader must be free to receive the steer response.
+              yield* restoreActiveCompactionContext(currentTurn, marker).pipe(
+                Effect.forkIn(sessionScope),
+              );
+            }
           }
         });
         const advertisedCommandNames = yield* SubscriptionRef.make(
@@ -8895,6 +8916,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(promptRuntimeInstructions, new Map());
             yield* Ref.set(deliveredAppContext, new Map());
             yield* Ref.set(compactionMarkers, new Map());
+            restoredStandingContext.clear();
             yield* Ref.set(completedCompactionIds, new Set());
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* continuationPermit.withPermit(
@@ -10017,6 +10039,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          const standingContext =
+            compactionMarker !== undefined &&
+            restoredStandingContext.get(sessionId) !== compactionMarker &&
+            !isNativeSlashCommand &&
+            flavor.restoreThreadContextAfterCompaction === true &&
+            input.readCompactionContext !== undefined
+              ? yield* input.readCompactionContext(turnInput.threadId)
+              : "";
           const deliveredContext = (yield* Ref.get(deliveredAppContext)).get(sessionId);
           const appContextEntries = unsentAcpAppContext(
             turnInput.appContext,
@@ -10063,6 +10093,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               })),
             );
           }
+          if (standingContext.length > 0) prompt.unshift({ type: "text", text: standingContext });
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
           }
@@ -10092,6 +10123,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(promptRuntimeInstructions, new Map());
           yield* Ref.set(deliveredAppContext, new Map());
           yield* Ref.set(compactionMarkers, new Map());
+          restoredStandingContext.clear();
           yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
@@ -10150,6 +10182,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 }
               | undefined;
             readonly compactSession: AcpAdapterV2Flavor["compactSession"];
+            readonly standingContextMarker?: symbol;
           },
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
@@ -10192,6 +10225,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason !== "error"
                   ) {
                     const promptParts = settle.promptParts;
+                    if (
+                      settle.standingContextMarker !== undefined &&
+                      (yield* Ref.get(compactionMarkers)).get(context.nativeThreadId) ===
+                        settle.standingContextMarker
+                    ) {
+                      restoredStandingContext.set(
+                        context.nativeThreadId,
+                        settle.standingContextMarker,
+                      );
+                    }
                     yield* Ref.update(promptInstructionStates, (current) => {
                       if (promptParts?.instructionState === undefined) return current;
                       const updated = new Map(current);
@@ -10229,6 +10272,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         return current;
                       const updated = new Map(current);
                       updated.delete(context.nativeThreadId);
+                      restoredStandingContext.delete(context.nativeThreadId);
                       return updated;
                     });
                   } else {
@@ -10834,143 +10878,193 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return yield* runtimeTransitionPermit.withPermit(startTurnUnlocked(turnInput));
         });
 
+        const sendSteeringPrompt = Effect.fn("AcpAdapterV2.sendSteeringPrompt")(
+          function* (turnInput: {
+            readonly providerTurnId: ProviderTurnId;
+            readonly text: string;
+            readonly attachmentBlocks: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+            readonly appContext?: ProviderAdapter.ProviderAdapterV2SteerInput["appContext"];
+            readonly isNativeSlashCommand: boolean;
+            readonly restoration?: { readonly marker: symbol; readonly promptSequence: number };
+          }) {
+            const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
+              Effect.gen(function* () {
+                const context = yield* Ref.get(activeTurn);
+                if (
+                  context === null ||
+                  context.finalized ||
+                  context.interrupted ||
+                  context.providerTurnId !== turnInput.providerTurnId
+                ) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
+                  });
+                }
+                const generation = yield* Ref.get(runtimeCallbackGeneration);
+                const checkPromptOutcome =
+                  flavor.watchPromptOutcome === undefined
+                    ? undefined
+                    : yield* flavor.watchPromptOutcome(context.nativeThreadId);
+                const dispatched = yield* Deferred.make<void, never>();
+                const steered = yield* runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.gen(function* () {
+                    if (context.finalized || context.interrupted) return false;
+                    const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
+                      context.nativeThreadId,
+                    );
+                    if (
+                      turnInput.restoration !== undefined &&
+                      (context.promptSettled ||
+                        context.promptSequence !== turnInput.restoration.promptSequence ||
+                        compactionMarker !== turnInput.restoration.marker)
+                    )
+                      return false;
+                    const seenAppContext =
+                      context.appContextOffered ??
+                      (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
+                    const appContextEntries = unsentAcpAppContext(
+                      turnInput.appContext,
+                      seenAppContext,
+                      turnInput.isNativeSlashCommand,
+                    );
+                    const appContextBefore = context.appContextOffered;
+                    const appContextOffered =
+                      appContextEntries.length === 0
+                        ? undefined
+                        : mergeAcpAppContext(seenAppContext, appContextEntries);
+                    const steerAppContext =
+                      appContextOffered === undefined
+                        ? undefined
+                        : {
+                            entries: appContextEntries,
+                            offered: appContextOffered,
+                            before: appContextBefore,
+                            compactionMarker,
+                            sequence: ++context.appContextSequence,
+                          };
+                    if (appContextOffered !== undefined) {
+                      context.appContextOffered = appContextOffered;
+                    }
+                    const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
+                      ...appContextEntries.map((entry) => ({
+                        type: "text" as const,
+                        text: formatAcpAppContextEntry(entry),
+                      })),
+                      { type: "text", text: turnInput.text },
+                      ...turnInput.attachmentBlocks,
+                    ];
+                    // The steer prompt carries the turn on, also past a prompt that already settled.
+                    const released = context.foregroundIdle;
+                    context.foregroundIdle = yield* Deferred.make<void>();
+                    if (yield* Deferred.isDone(context.promptWireSettled)) {
+                      context.promptWireSettled = yield* Deferred.make<void, never>();
+                    }
+                    context.promptSettled = false;
+                    context.promptSettledStatus = null;
+                    context.backgroundFinalizeGeneration += 1;
+                    context.promptSentAt = yield* Clock.currentTimeMillis;
+                    context.lastProgressAt = context.promptSentAt;
+                    const watchdog = context.inactivityWatchdog;
+                    context.inactivityWatchdog = undefined;
+                    if (watchdog !== undefined) {
+                      yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
+                    }
+                    if (promptInactivityTimeoutMillis !== undefined) {
+                      context.inactivityWatchdog = yield* watchPromptInactivity(
+                        context,
+                        generation,
+                        promptInactivityTimeoutMillis,
+                        checkPromptOutcome,
+                      ).pipe(Effect.forkIn(sessionScope));
+                    }
+                    const releasedForSteer = context.foregroundIdle;
+                    yield* followPrompt(
+                      context,
+                      (superseded) =>
+                        sendPromptWhenIdle(
+                          context,
+                          () =>
+                            runtime.prompt(
+                              { prompt: steerPrompt },
+                              { dispatched, released: releasedForSteer },
+                            ),
+                          superseded,
+                        ),
+                      {
+                        generation,
+                        checkPromptOutcome,
+                        promptParts: null,
+                        appContext: steerAppContext,
+                        compactSession: undefined,
+                        ...(turnInput.restoration === undefined
+                          ? {}
+                          : { standingContextMarker: turnInput.restoration.marker }),
+                      },
+                    ).pipe(Effect.forkIn(sessionScope));
+                    yield* Deferred.succeed(released, undefined);
+                    return true;
+                  }),
+                );
+                if (!Option.contains(steered, true)) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
+                  });
+                }
+                return [dispatched, context] as const;
+              }),
+            );
+            yield* Deferred.await(dispatched);
+            // A wake run sent no prompt, so its inactivity watchdog waits for this one.
+            yield* Deferred.succeed(context.promptDispatched, undefined);
+          },
+        );
+
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
         ) {
-          const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: turnInput.message.text,
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const attachmentBlocks = yield* promptAttachmentBlocks(
+          yield* sendSteeringPrompt({
+            providerTurnId: turnInput.providerTurnId,
             text,
-            turnInput.message.attachments,
-          );
-          const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
-            Effect.gen(function* () {
-              const context = yield* Ref.get(activeTurn);
-              if (
-                context === null ||
-                context.finalized ||
-                context.interrupted ||
-                context.providerTurnId !== turnInput.providerTurnId
-              ) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
-                });
-              }
-              const generation = yield* Ref.get(runtimeCallbackGeneration);
-              const checkPromptOutcome =
-                flavor.watchPromptOutcome === undefined
-                  ? undefined
-                  : yield* flavor.watchPromptOutcome(context.nativeThreadId);
-              const dispatched = yield* Deferred.make<void, never>();
-              const steered = yield* runRuntimeCallbackAtGeneration(
-                generation,
-                Effect.gen(function* () {
-                  if (context.finalized || context.interrupted) return false;
-                  const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
-                    context.nativeThreadId,
-                  );
-                  const seenAppContext =
-                    context.appContextOffered ??
-                    (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
-                  const appContextEntries = unsentAcpAppContext(
-                    turnInput.appContext,
-                    seenAppContext,
-                    isNativeSlashCommand,
-                  );
-                  const appContextBefore = context.appContextOffered;
-                  const appContextOffered =
-                    appContextEntries.length === 0
-                      ? undefined
-                      : mergeAcpAppContext(seenAppContext, appContextEntries);
-                  const steerAppContext =
-                    appContextOffered === undefined
-                      ? undefined
-                      : {
-                          entries: appContextEntries,
-                          offered: appContextOffered,
-                          before: appContextBefore,
-                          compactionMarker,
-                          sequence: ++context.appContextSequence,
-                        };
-                  if (appContextOffered !== undefined) {
-                    context.appContextOffered = appContextOffered;
-                  }
-                  const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
-                    ...appContextEntries.map((entry) => ({
-                      type: "text" as const,
-                      text: formatAcpAppContextEntry(entry),
-                    })),
-                    { type: "text", text },
-                    ...attachmentBlocks,
-                  ];
-                  // The steer prompt carries the turn on, also past a prompt that already settled.
-                  const released = context.foregroundIdle;
-                  context.foregroundIdle = yield* Deferred.make<void>();
-                  if (yield* Deferred.isDone(context.promptWireSettled)) {
-                    context.promptWireSettled = yield* Deferred.make<void, never>();
-                  }
-                  context.promptSettled = false;
-                  context.promptSettledStatus = null;
-                  context.backgroundFinalizeGeneration += 1;
-                  context.promptSentAt = yield* Clock.currentTimeMillis;
-                  context.lastProgressAt = context.promptSentAt;
-                  const watchdog = context.inactivityWatchdog;
-                  context.inactivityWatchdog = undefined;
-                  if (watchdog !== undefined) {
-                    yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
-                  }
-                  if (promptInactivityTimeoutMillis !== undefined) {
-                    context.inactivityWatchdog = yield* watchPromptInactivity(
-                      context,
-                      generation,
-                      promptInactivityTimeoutMillis,
-                      checkPromptOutcome,
-                    ).pipe(Effect.forkIn(sessionScope));
-                  }
-                  const releasedForSteer = context.foregroundIdle;
-                  yield* followPrompt(
-                    context,
-                    (superseded) =>
-                      sendPromptWhenIdle(
-                        context,
-                        () =>
-                          runtime.prompt(
-                            { prompt: steerPrompt },
-                            { dispatched, released: releasedForSteer },
-                          ),
-                        superseded,
-                      ),
-                    {
-                      generation,
-                      checkPromptOutcome,
-                      promptParts: null,
-                      appContext: steerAppContext,
-                      compactSession: undefined,
-                    },
-                  ).pipe(Effect.forkIn(sessionScope));
-                  yield* Deferred.succeed(released, undefined);
-                  return true;
-                }),
-              );
-              if (!Option.contains(steered, true)) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
-                });
-              }
-              return [dispatched, context] as const;
-            }),
-          );
-          yield* Deferred.await(dispatched);
-          // A wake run sent no prompt, so its inactivity watchdog waits for this one.
-          yield* Deferred.succeed(context.promptDispatched, undefined);
+            attachmentBlocks: yield* promptAttachmentBlocks(text, turnInput.message.attachments),
+            appContext: turnInput.appContext,
+            isNativeSlashCommand: turnInput.message.text.trimStart().startsWith("/"),
+          });
         });
+
+        if (
+          steersWithPrompt &&
+          flavor.restoreThreadContextAfterCompaction === true &&
+          input.readCompactionContext !== undefined
+        ) {
+          const readContext = input.readCompactionContext;
+          // Repeated compactions in the same turn can defer to the next prompt.
+          const restoredTurns = new WeakSet<ActiveAcpTurn>();
+          restoreActiveCompactionContext = Effect.fn("AcpAdapterV2.restoreActiveCompactionContext")(
+            function* (context, marker) {
+              if (restoredTurns.has(context)) return;
+              restoredTurns.add(context);
+              const promptSequence = context.promptSequence;
+              const text = yield* readContext(context.input.threadId);
+              if (text.length === 0) return;
+              yield* sendSteeringPrompt({
+                providerTurnId: context.providerTurnId,
+                text,
+                attachmentBlocks: [],
+                isNativeSlashCommand: false,
+                restoration: { marker, promptSequence },
+              }).pipe(Effect.ignore);
+            },
+          );
+        }
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {

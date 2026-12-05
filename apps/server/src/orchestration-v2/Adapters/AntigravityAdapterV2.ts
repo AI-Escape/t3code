@@ -235,6 +235,7 @@ export function makeAntigravityAcpAdapterFlavor(
     supportsNativeGoals: options.supportsNativeGoals ?? Effect.succeed(false),
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,
+    compactMcpToolSchemas: true,
     providerMcpInstructions: `## Questions and waiting in T3
 
 Use the t3-code MCP tool \`${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` for user decisions. It opens a card on the user's dashboard and phone and returns immediately. End the turn with your full brief as the final reply, including the decision, relevant links, and screenshots. The user's answer arrives as the next message. For T3 handoffs, checks, deploys, or scheduled wakes, set the watch and end the turn so the next message can resume it.`,
@@ -311,6 +312,7 @@ Use the t3-code MCP tool \`${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` for user deci
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,
+    restoreThreadContextAfterCompaction: true,
     requiresSignIn: isAntigravitySignInRequiredError,
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.

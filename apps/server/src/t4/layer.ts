@@ -12,10 +12,12 @@ import * as T4Settle from "./T4Settle.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 
+// T4Store gets t4's own database; nothing else sees that SqlClient.
+export const layerStore = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
+
 export const layer = Layer.mergeAll(T4Settle.layer, T4RunWatch.layer, T4ReplyWatch.layer).pipe(
   Layer.provideMerge(T4Delivery.layer),
   Layer.provideMerge(T4Ledger.layer),
-  // T4Store gets t4's own database; nothing else sees that SqlClient.
-  Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layer))),
+  Layer.provideMerge(layerStore),
   Layer.provideMerge(T4Config.layer),
 );

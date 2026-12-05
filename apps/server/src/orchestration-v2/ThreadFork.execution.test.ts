@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   CheckpointId,
   CheckpointRef,
@@ -22,6 +23,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -34,6 +36,8 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as T4Sql from "../t4/T4Sql.ts";
+import * as T4Store from "../t4/T4Store.ts";
 
 const forkCases = (
   [
@@ -63,10 +67,11 @@ const forkCases = (
   return { driver, status, instanceId, modelSelection, layer };
 });
 
-it.effect("a persisted fork leaves PR watching with its parent until explicitly opted in", () =>
+it.effect("a persisted fork takes its parent's Linear links while PR watching stays behind", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const eventSink = yield* EventSink.EventSinkV2;
+    const issues = yield* T4Store.T4Store;
     const now = yield* DateTime.now;
     const { instanceId, modelSelection } = forkCases[0]!;
     const sourceThreadId = ThreadId.make("fork-watch-source");
@@ -80,7 +85,7 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
       commandId: CommandId.make("fork-watch-create"),
       threadId: sourceThreadId,
       projectId: ProjectId.make("fork-watch-project"),
-      title: "Watching source",
+      title: "AI-205 Watching source",
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -89,6 +94,15 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
       createdBy: "user",
       creationSource: "web",
     });
+    const issue = {
+      threadId: sourceThreadId,
+      provider: "linear",
+      identifier: "AI-205",
+      url: "https://linear.app/example/issue/AI-205",
+      title: "Fork continuity",
+      linkedAt: DateTime.formatIso(now),
+    };
+    yield* issues.linkIssue(issue);
     yield* eventSink.write({
       events: [
         {
@@ -141,6 +155,11 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
     });
     const fork = yield* orchestrator.getThreadShell(targetThreadId);
     assert.isNotNull(fork);
+    assert.equal(fork.title, "AI-205 Watching source fork");
+    assert.equal(fork.lineage.parentThreadId, sourceThreadId);
+    assert.deepEqual(yield* issues.issueLinksFor("linear", issue.identifier), [
+      { ...issue, threadId: targetThreadId },
+    ]);
     assert.deepEqual(fork.pullRequests, [
       {
         ...key,
@@ -205,7 +224,15 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
     ]);
     assert.deepEqual(stoppedFork?.pendingBackgroundTasks, []);
     assert.deepEqual(yield* orchestrator.getThreadShell(sourceThreadId), parentBefore);
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
+  }).pipe(
+    Effect.provide(
+      forkCases[0]!.layer.pipe(
+        Layer.provideMerge(
+          T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory), Layer.provide(NodeCrypto.layer)),
+        ),
+      ),
+    ),
+  ),
 );
 
 it.effect.each(forkCases)(

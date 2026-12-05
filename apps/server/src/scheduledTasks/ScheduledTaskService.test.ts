@@ -19,6 +19,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -594,13 +595,22 @@ it.effect("a one-time task is removed once its turn completes", () =>
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a one-time task whose run is cancelled before it ran stays due (AI-167)", () =>
+it.effect.each([
+  { status: "cancelled", failureClass: undefined, error: "The run was cancelled.", retry: true },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Weekly usage limit reached",
+    retry: true,
+  },
+  { status: "failed", failureClass: "unknown", error: "Provider failed", retry: false },
+] as const)("a one-time task records $error and retries only eligible failures", (outcome) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
     const projectId = ProjectId.make("project:test");
     const ended = yield* Deferred.make<void>();
     const sent = yield* Ref.make<ReadonlyArray<string>>([]);
-    const run = { id: "run:1", status: "cancelled", rootNodeId: "node:root" };
+    const run = { id: "run:1", status: outcome.status, rootNodeId: "node:root" };
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -616,7 +626,18 @@ it.effect("a one-time task whose run is cancelled before it ran stays due (AI-16
                 return {
                   runs: [{ ...run, userMessageId }],
                   messages: [{ id: userMessageId, runId: run.id }],
-                  turnItems: [],
+                  turnItems:
+                    outcome.failureClass === undefined
+                      ? []
+                      : [
+                          {
+                            type: "error",
+                            status: "failed",
+                            runId: run.id,
+                            nodeId: run.rootNodeId,
+                            failure: { class: outcome.failureClass, message: outcome.error },
+                          },
+                        ],
                 } as never;
               }),
             waitForThread: (input) =>
@@ -651,9 +672,7 @@ it.effect("a one-time task whose run is cancelled before it ran stays due (AI-16
       });
       const retried = service.subscribeList().pipe(
         Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
-        Stream.filter(
-          (current) => current?.lastRunStatus === "failed" && current.nextRunAt !== null,
-        ),
+        Stream.filter((current) => current?.lastRunStatus === "failed"),
         Stream.runHead,
       );
       const recorded = yield* Effect.forkChild(retried);
@@ -661,10 +680,11 @@ it.effect("a one-time task whose run is cancelled before it ran stays due (AI-16
       assert.lengthOf(yield* Ref.get(sent), 1);
       yield* Deferred.succeed(ended, undefined);
       const due = Option.getOrThrow(yield* Fiber.join(recorded));
-      assert.equal(due?.lastRunError, "The run was cancelled.");
+      assert.equal(due?.lastRunError, outcome.error);
+      assert.equal(due?.nextRunAt, outcome.retry ? "2026-11-01T07:04:00.000Z" : null);
       assert.equal(due?.runCount, 1);
       yield* TestClock.adjust("3 minutes");
-      assert.lengthOf(yield* Ref.get(sent), 2);
+      assert.lengthOf(yield* Ref.get(sent), outcome.retry ? 2 : 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -1421,7 +1441,7 @@ it.effect(
       const claudeLaunched = yield* Deferred.make<void>();
       yield* Effect.scoped(
         Effect.gen(function* () {
-          yield* Layer.build(
+          const services = yield* Layer.build(
             Layer.provideMerge(
               ScheduledTaskService.layer,
               Layer.mergeAll(
@@ -1453,11 +1473,21 @@ it.effect(
           // The Claude run is due first; the Codex run after it went out, so it was held.
           yield* Deferred.await(codexLaunched);
           assert.deepEqual(yield* Ref.get(launched), ["codex"]);
+          const service = Context.get(services, ScheduledTaskService.ScheduledTaskService);
+          const { tasks } = yield* service.list();
+          assert.equal(
+            tasks.find((task) => task.id === "claude-wake")?.heldReason,
+            "Waiting for a Claude account to become available.",
+          );
+          assert.isUndefined(tasks.find((task) => task.id === "codex-wake")?.heldReason);
 
           markUsedUp(0, 2_000); // the dashboard cleared the mark
           yield* TestClock.adjust("5 seconds");
           yield* Deferred.await(claudeLaunched);
           assert.deepEqual(yield* Ref.get(launched), ["codex", "claudeAgent"]);
+          assert.isUndefined(
+            (yield* service.list()).tasks.find((task) => task.id === "claude-wake")?.heldReason,
+          );
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),

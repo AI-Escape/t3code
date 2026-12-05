@@ -557,8 +557,7 @@ export const setReleaseManagerCompaction = Effect.fn("t4.T4Roles.setRmCompaction
 });
 
 /**
- * Rebuilds the per-thread compaction table: PM threads and standing roles at the standing point
- * (a role's own replaces it), release managers at theirs, everyone else at the client's default.
+ * Rebuilds the per-thread compaction table from the PM, standing role, and release manager points.
  */
 const syncCompaction = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
@@ -574,7 +573,7 @@ const syncCompaction = Effect.gen(function* () {
   const given = yield* store.threadRoles();
   const active = yield* threads.getShellSnapshot({ location: "active", unsettledOnly: true });
   for (const thread of active.threads) {
-    if (roleOf(thread, false, given) === "pm") set(thread.id, config.standingCompactAtTokens);
+    if (roleOf(thread, false, given) === "pm") set(thread.id, config.pmCompactAtTokens);
   }
   for (const threadId of rms.values())
     set(threadId, rm.compactAtTokens ?? rm.defaultCompactAtTokens);

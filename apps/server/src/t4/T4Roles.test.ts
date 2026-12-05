@@ -1,5 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
 
+import { resolveT4ServerConfig, T4ServerConfigJson } from "./T4Config.ts";
 import { roleOf } from "./T4Facts.ts";
 import { inQuietHours, mergeItems, triggerMessage } from "./T4Roles.ts";
 import {
@@ -24,6 +26,7 @@ const empty = {
 };
 const item = (id: string) => ({ id, title: `issue ${id}`, url: `https://x/${id}` });
 const now = Date.parse("2026-11-23T20:00:00.000Z");
+const decodeConfig = Schema.decodeSync(T4ServerConfigJson);
 
 describe("t4 roles", () => {
   it("records a trigger's first run as a baseline without pending items", () => {
@@ -101,4 +104,17 @@ describe("t4 roles", () => {
     setThreadCompaction(new Map(), { defaultAt: 0 });
     assert.equal(compactAtTokensFor("other"), undefined);
   });
+
+  it.each([
+    { compaction: { standingAtTokens: 175_000 }, expected: 175_000 },
+    { compaction: { standingAtTokens: 150_000, pmAtTokens: 350_000 }, expected: 350_000 },
+    { compaction: { standingAtTokens: 150_000, pmAtTokens: null }, expected: null },
+  ])(
+    "resolves a $expected PM compaction point alongside standing roles",
+    ({ compaction, expected }) => {
+      const config = resolveT4ServerConfig(decodeConfig({ compaction }));
+      assert.equal(config.pmCompactAtTokens, expected);
+      assert.equal(config.standingCompactAtTokens, compaction.standingAtTokens);
+    },
+  );
 });

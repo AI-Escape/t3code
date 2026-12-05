@@ -94,14 +94,15 @@ const handlers = {
           awaited: waiting,
         })
         .pipe(
-          Effect.map((result) =>
-            result.unmatched.length === 0
-              ? result
-              : {
-                  ...result,
-                  note: `${result.unmatched.join(", ")}: no such running task - already finished, so nothing to wait on.`,
-                },
-          ),
+          Effect.map((result) => ({
+            ...result,
+            ...(waiting && result.matched.length === 0 && result.alreadyCompleted?.length
+              ? { status: "already_completed" as const, taskIds: result.alreadyCompleted }
+              : {}),
+            ...(result.unmatched.length === 0
+              ? {}
+              : { note: `No known background task for ${result.unmatched.join(", ")}.` }),
+          })),
           Effect.mapError(
             (cause) =>
               new OrchestratorMcpFailure({

@@ -65,7 +65,7 @@ import {
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
 import { questionBrief, type QuestionMessage } from "./questionBrief.ts";
-import { buildThreadContext, contextItemOf, relatedThreads } from "./T4ThreadContext.ts";
+import { readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
 import { isRetired, isSettled, shortId } from "./T4Threads.ts";
 
 type Shell = OrchestrationV2ThreadShell;
@@ -773,11 +773,7 @@ export const layer = Layer.mergeAll(
       const threadId = ThreadId.make(params.threadId ?? "");
       const thread = yield* threads.getThreadShell(threadId);
       if (thread === null) return json({ error: "thread not found" }, 404);
-      const records = yield* threads.getProjectThreadRecords(
-        { projectId: thread.projectId, threadId },
-        ["turnItems"],
-        { turnItemTypes: ["user_message", "user_input_request"] },
-      );
+      const context = yield* readThreadContext(threadId);
       // Open threads outside this one's launch family whose titles look like the same work: the
       // hook names them before a plan card goes up ("another session is working on same thing").
       const ledger = yield* T4Ledger.T4Ledger;
@@ -804,7 +800,7 @@ export const layer = Layer.mergeAll(
       return json({
         threadId,
         title: thread.title,
-        ...buildThreadContext(records.turnItems.flatMap((item) => contextItemOf(item) ?? [])),
+        ...context,
         related,
       });
     }),

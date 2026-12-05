@@ -1631,9 +1631,9 @@ it.effect.each(["t3_thread_interrupt", "t3_workflow_stop"])(
     ),
 );
 
-it.effect(
-  "t3_background_wait marks work from a turn Claude started before T3 started its run",
-  () =>
+it.effect.each(["running", "completed"] as const)(
+  "t3_background_wait handles %s work from a turn Claude started before T3 started its run",
+  (status) =>
     Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const result = yield* server
@@ -1648,7 +1648,17 @@ it.effect(
           }),
           Effect.provideService(McpSchema.McpServerClient, client),
         );
-      expect(result.structuredContent).toEqual({ matched: ["checks"], unmatched: [] });
+      expect(result.structuredContent).toEqual(
+        status === "running"
+          ? { matched: ["checks"], unmatched: [] }
+          : {
+              matched: [],
+              unmatched: [],
+              status: "already_completed",
+              taskIds: ["checks"],
+              alreadyCompleted: ["checks"],
+            },
+      );
     }).pipe(
       Effect.provide(
         layerOrchestratorToolkit.pipe(
@@ -1659,7 +1669,11 @@ it.effect(
               getThreadShell: (id) =>
                 Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { activeRunId: null })),
               awaitBackgroundTasks: ({ taskIds }) =>
-                Effect.succeed({ matched: taskIds, unmatched: [] }),
+                Effect.succeed(
+                  status === "running"
+                    ? { matched: taskIds, unmatched: [] }
+                    : { matched: [], unmatched: [], alreadyCompleted: taskIds },
+                ),
             }),
           ),
           Layer.provide(ServerSettings.layerTest()),
@@ -2052,10 +2066,13 @@ it.effect(
 
 it.effect("list_scheduled_tasks rows preview each prompt and read one task in full by id", () => {
   const longPrompt = `WAKE note: ${"check the deploy and report. ".repeat(40)}`;
+  const heldReason = "Waiting for a Claude account to become available.";
   const tasks = [
     {
       ...(scheduledTask("task-long", "auto") as object),
       prompt: longPrompt,
+      nextRunAt: "2026-10-02T00:00:00.000Z",
+      heldReason,
       webhook: { path: "/hooks/x", url: "https://t3.example/hooks/x", hasSecret: false },
     },
     scheduledTask("task-short", "auto"),
@@ -2075,8 +2092,9 @@ it.effect("list_scheduled_tasks rows preview each prompt and read one task in fu
           enabled: true,
           boundThreadId: null,
           schedule: { type: "interval", everyMs: 3_600_000 },
-          nextRunAt: null,
+          nextRunAt: "2026-10-02T00:00:00.000Z",
           lastRunStatus: "never",
+          heldReason,
           promptPreview: longPrompt.slice(0, 120),
           promptLength: longPrompt.length,
         },
@@ -2102,6 +2120,7 @@ it.effect("list_scheduled_tasks rows preview each prompt and read one task in fu
         scheduledTaskId: "task-long",
         prompt: longPrompt,
         webhookUrl: "https://t3.example/hooks/x",
+        heldReason,
       }),
     });
 

@@ -163,7 +163,7 @@ When the user names a skill in their request, use it faithfully. The user's inst
     }
   });
 
-  it("assembles t4 developer instructions in priority order and finds repo AGENTS.md from subdirectories", () => {
+  it("assembles developer instructions in order and finds AGENTS.md or CLAUDE.md within the repo", () => {
     const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-dev-instr-"));
     try {
       const defaultsDir = NodePath.join(root, "defaults");
@@ -172,8 +172,8 @@ When the user names a skill in their request, use it faithfully. The user's inst
       const subDir = NodePath.join(repoDir, "apps", "web");
       NodeFS.mkdirSync(defaultsDir, { recursive: true });
       NodeFS.mkdirSync(clientDir, { recursive: true });
-      NodeFS.mkdirSync(NodePath.join(repoDir, ".git"), { recursive: true });
       NodeFS.mkdirSync(subDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repoDir, ".git"), "gitdir: /example/worktrees/repo");
 
       NodeFS.writeFileSync(NodePath.join(defaultsDir, "AGENTS.md"), "# Standing\nFleet rules.");
       NodeFS.writeFileSync(NodePath.join(clientDir, "AGENTS.md"), "# Client\nClient rules.");
@@ -181,13 +181,15 @@ When the user names a skill in their request, use it faithfully. The user's inst
         NodePath.join(defaultsDir, "codex-AGENTS.md"),
         "Container paths for Codex.",
       );
-      NodeFS.writeFileSync(NodePath.join(repoDir, "AGENTS.md"), "# Repo\nRepo rules.");
+      const repoAgents = NodePath.join(repoDir, "AGENTS.md");
+      const repoClaude = NodePath.join(repoDir, "CLAUDE.md");
+      NodeFS.writeFileSync(repoAgents, "# Repo\nRepo rules.");
+      NodeFS.writeFileSync(repoClaude, "CLAUDE-only repo rules.");
+      NodeFS.writeFileSync(NodePath.join(root, "CLAUDE.md"), "Instructions outside the repo.");
 
-      const assembled = assembleT4CodexDeveloperInstructions({
-        cwd: subDir,
-        defaultsDir,
-        clientDir,
-      });
+      const assemble = () =>
+        assembleT4CodexDeveloperInstructions({ cwd: subDir, defaultsDir, clientDir });
+      const assembled = assemble();
       expect(assembled).toBeDefined();
       const idxStanding = assembled!.indexOf("# Standing");
       const idxClient = assembled!.indexOf("# Client");
@@ -197,6 +199,13 @@ When the user names a skill in their request, use it faithfully. The user's inst
       expect(idxClient).toBeGreaterThan(idxStanding);
       expect(idxCodex).toBeGreaterThan(idxClient);
       expect(idxRepo).toBeGreaterThan(idxCodex);
+      expect(assembled).not.toContain("CLAUDE-only repo rules.");
+
+      NodeFS.rmSync(repoAgents);
+      expect(assemble()).toContain("CLAUDE-only repo rules.");
+
+      NodeFS.rmSync(repoClaude);
+      expect(assemble()).not.toContain("Instructions outside the repo.");
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });
     }

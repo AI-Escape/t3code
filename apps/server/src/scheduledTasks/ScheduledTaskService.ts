@@ -329,6 +329,7 @@ function iso(value: DateTime.DateTime): string {
 const RUN_OUTCOME_WAIT_MS = 24 * 60 * 60 * 1_000;
 const HELD_OCCURRENCE_ERROR =
   "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+const CLAUDE_LIMIT_HOLD_REASON = "Waiting for a Claude account to become available.";
 const UNSUCCESSFUL_RUN_ERRORS = {
   failed: "The run failed.",
   interrupted: "The run was stopped.",
@@ -967,11 +968,13 @@ export const layer = Layer.effect(
         messages.find((message) => message.id === messageId)?.runId !== run.id
       )
         return;
-      const error =
-        latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
-      // t4 fork (AI-167): a one-shot whose run was cancelled before it ran (a
-      // restart) stays due; a run that started and stopped is left to its thread.
-      const task = run.status === "cancelled" ? yield* findTask(taskId) : null;
+      const failure = latestRootProviderFailure(run, turnItems);
+      const error = failure?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
+      // t4 fork: a cancelled or rate-limited one-shot stays due for retry.
+      const task =
+        run.status === "cancelled" || failure?.class === "usage_limit"
+          ? yield* findTask(taskId)
+          : null;
       const retryAt =
         task === null
           ? null
@@ -979,7 +982,8 @@ export const layer = Layer.effect(
       const updated = yield* sql`
         UPDATE scheduled_tasks
         SET last_run_status = 'failed', last_run_error = ${error},
-            next_run_at = COALESCE(next_run_at, ${retryAt})
+            next_run_at = CASE WHEN enabled = 1 AND json_extract(schedule_json, '$.type') = 'once'
+              THEN COALESCE(next_run_at, ${retryAt}) ELSE next_run_at END
         WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
           AND (last_run_status = 'succeeded'
             OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
@@ -1357,7 +1361,7 @@ export const layer = Layer.effect(
 
     // t4 fork: while every Claude account is used up, a run that would start a
     // Claude turn stays due and goes out once one frees, not as a refused turn.
-    const heldTasks = new Set<string>();
+    const heldTasks = new Map<ScheduledTaskId, string | null>();
     /** The Claude model a run would start a turn on, or null when it runs on another provider. */
     const claudeModelOf = (task: ScheduledTask) =>
       task.threadId === null
@@ -1383,14 +1387,16 @@ export const layer = Layer.effect(
         ? yield* claudeModelOf(task)
         : null;
       const held = model !== null && everyClaudeAccountUsedUp(nowMs, process.env, model);
-      if (held && !heldTasks.has(task.id)) {
+      const wasHeld = heldTasks.get(task.id) === task.nextRunAt;
+      if (held && !wasHeld) {
         yield* Effect.logInfo("t4: holding a scheduled run until a Claude account frees up", {
           taskId: task.id,
           model,
         });
       }
-      if (held) heldTasks.add(task.id);
+      if (held) heldTasks.set(task.id, task.nextRunAt);
       else heldTasks.delete(task.id);
+      if (held !== wasHeld) yield* PubSub.publish(changesPubSub, undefined);
       return held;
     });
 
@@ -1593,7 +1599,11 @@ export const layer = Layer.effect(
     const list: ScheduledTaskService["Service"]["list"] = () =>
       listRows().pipe(
         Effect.map((tasks) => ({
-          tasks,
+          tasks: tasks.map((task) =>
+            task.enabled && task.nextRunAt !== null && heldTasks.get(task.id) === task.nextRunAt
+              ? { ...task, heldReason: CLAUDE_LIMIT_HOLD_REASON }
+              : task,
+          ),
           timeZone: DateTime.zoneToString(DateTime.zoneMakeLocal()),
         })),
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),

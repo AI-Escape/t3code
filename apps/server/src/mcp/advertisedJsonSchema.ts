@@ -1,5 +1,5 @@
 import * as Predicate from "effect/Predicate";
-import { Tool } from "effect/ai";
+import { McpSchema, Tool } from "effect/ai";
 
 type Json = unknown;
 type JsonObject = { [key: string]: Json };
@@ -109,3 +109,148 @@ const compact = (schema: Json, optional: boolean): Json => {
  */
 export const advertisedJsonSchema = (tool: Tool.Any) =>
   compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
+
+// agy caches this envelope with Go's JSON encoder, which also escapes HTML characters.
+export const antigravityToolBytes = ({ name, description, inputSchema }: McpSchema.Tool) =>
+  Buffer.byteLength(
+    JSON.stringify({ name, description: description ?? "", parameters: inputSchema }).replace(
+      /[<>&\u2028\u2029]/gu,
+      (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    ),
+  );
+
+const ANTIGRAVITY_TOOL_BYTES = 999;
+const SHAPE_KEYS = new Set([
+  "type",
+  "required",
+  "items",
+  "anyOf",
+  "oneOf",
+  "allOf",
+  "enum",
+  "const",
+  "additionalProperties",
+  "$ref",
+  "$defs",
+  "properties",
+]);
+
+const shapeOnly = (value: Json, keepEnums = true): Json => {
+  if (Array.isArray(value)) return value.map((item) => shapeOnly(item, keepEnums));
+  if (!Predicate.isObject(value)) return value;
+  const shape: JsonObject = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!SHAPE_KEYS.has(key) || (key === "enum" && !keepEnums)) continue;
+    shape[key] =
+      (key === "properties" || key === "$defs") && Predicate.isObject(entry)
+        ? Object.fromEntries(
+            Object.entries(entry).map(([name, property]) => [name, shapeOnly(property, keepEnums)]),
+          )
+        : shapeOnly(entry, keepEnums);
+  }
+  if (Array.isArray(shape.anyOf)) {
+    const branches = [
+      ...new Map(shape.anyOf.map((branch) => [JSON.stringify(branch), branch])).values(),
+    ];
+    const { anyOf: _anyOf, ...rest } = shape;
+    if (branches.length === 1 && Predicate.isObject(branches[0])) {
+      return { ...branches[0], ...rest };
+    }
+    shape.anyOf = branches;
+  }
+  return shape;
+};
+
+const objectShape = { type: "object" } as const;
+const objectArrayShape = { type: "array", items: objectShape } as const;
+type ToolProperties = NonNullable<McpSchema.ToolJson["properties"]>;
+type ToolProperty = ToolProperties[string];
+
+// Keep the wake variants and timings visible. The handler still checks the fields each type needs.
+const scheduleShape = (schema: ToolProperty | undefined): ToolProperty => {
+  if (!Predicate.isObject(schema) || !Array.isArray(schema.anyOf)) return schema ?? objectShape;
+  const branches = schema.anyOf.filter(
+    (branch): branch is { properties: JsonObject } =>
+      Predicate.isObject(branch) && Predicate.isObject(branch.properties),
+  );
+  if (branches.length !== schema.anyOf.length) return schema;
+  const types = [...new Set(branches.map((branch) => tagOf(branch, "type")))];
+  return {
+    ...objectShape,
+    properties: {
+      ...Object.assign({}, ...branches.map((branch) => branch.properties)),
+      type: { type: "string", enum: types },
+      dedupe: objectShape,
+      filters: objectArrayShape,
+      signature: objectShape,
+    },
+    required: ["type"],
+  };
+};
+
+const launchShape = (properties: ToolProperties): ToolProperties => {
+  const workspace = properties.workspaceStrategy;
+  return {
+    ...properties,
+    attachments: objectArrayShape,
+    delegatedFrom: objectShape,
+    modelSelection: objectShape,
+    workflowRun: objectShape,
+    workspaceStrategy:
+      Predicate.isObject(workspace) && Predicate.isObject(workspace.properties)
+        ? {
+            ...workspace,
+            properties: Object.fromEntries(
+              Object.entries(workspace.properties).filter(([name]) => name !== "repositories"),
+            ),
+          }
+        : (workspace ?? objectShape),
+  };
+};
+
+const antigravityDescriptions: Readonly<Record<string, string>> = {
+  delegate_task:
+    "Start a child with only task. Use isolation 'worktree' for a separate checkout. Keep taskId for task_status or task_cancel. Keep secrets out of task.",
+  preview_open:
+    "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
+  release_queue: "Read the release queue or wait for a PR to ship.",
+  schedule_task: "Create or update scheduled work. A wake uses type 'once'.",
+  t3_thread_launch: "Launch a thread with its task in message.",
+};
+
+/** Compact only the Antigravity declaration. The server still decodes every call normally. */
+export function compactAntigravityTool(tool: McpSchema.Tool): McpSchema.Tool {
+  if (antigravityToolBytes(tool) <= ANTIGRAVITY_TOOL_BYTES) return tool;
+
+  let schema = shapeOnly(tool.inputSchema, tool.name !== "t3_thread_launch") as McpSchema.ToolJson;
+  const properties = schema.properties;
+  if (properties !== undefined) {
+    if (tool.name === "schedule_task") {
+      schema = {
+        ...schema,
+        properties: { ...properties, schedule: scheduleShape(properties.schedule) },
+      };
+    } else if (tool.name === "t3_thread_launch") {
+      schema = { ...schema, properties: launchShape(properties) };
+    }
+  }
+  let compact = new McpSchema.Tool({ ...tool, inputSchema: schema, description: "" });
+  if (antigravityToolBytes(compact) > ANTIGRAVITY_TOOL_BYTES - 40) {
+    schema = shapeOnly(schema, false) as McpSchema.ToolJson;
+    compact = new McpSchema.Tool({ ...compact, inputSchema: schema });
+  }
+
+  const description = antigravityDescriptions[tool.name] ?? tool.description ?? "";
+  const words = description.split(/\s+/u);
+  let kept = "";
+  for (const word of words) {
+    const next = kept === "" ? word : `${kept} ${word}`;
+    if (
+      antigravityToolBytes(new McpSchema.Tool({ ...compact, description: next })) >
+      ANTIGRAVITY_TOOL_BYTES
+    )
+      break;
+    kept = next;
+  }
+  return new McpSchema.Tool({ ...compact, description: kept });
+}
