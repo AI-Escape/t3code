@@ -53,7 +53,11 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { advertisedJsonSchema, antigravityToolBytes } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  antigravityToolBytes,
+  compactAntigravityTool,
+} from "./advertisedJsonSchema.ts";
 import { MAX_INLINE_TOOL_OUTPUT_BYTES } from "./largeToolOutput.ts";
 import { MCP_COMPACT_SCHEMA_QUERY } from "@t3tools/provider-core/server/mcpSession";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -72,12 +76,34 @@ import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
+import { T4Toolkit } from "./toolkits/t4/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const threadId = ThreadId.make("thread-mcp-test");
 const alternateTabId = PreviewTabId.make("tab-mcp-alternate");
 const decodeJsonText = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
+it("keeps Antigravity handoff, schedule and release declarations below the eager cutoff", () => {
+  for (const tool of [
+    T4Toolkit.tools.t3_handoff,
+    T4Toolkit.tools.release_queue,
+    OrchestratorToolkit.tools.schedule_task,
+  ]) {
+    const original = new McpSchema.Tool({
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: advertisedJsonSchema(tool),
+    });
+    const compact = compactAntigravityTool(original);
+    expect(antigravityToolBytes(compact), tool.name).toBeLessThanOrEqual(980);
+    expect(Object.keys(compact.inputSchema.properties ?? {})).toEqual(
+      Object.keys(original.inputSchema.properties ?? {}),
+    );
+    expect(compact.inputSchema.required).toEqual(original.inputSchema.required);
+  }
+});
+
 const invocation = {
   environmentId,
   requestNamespace: "provider-session-mcp-test",

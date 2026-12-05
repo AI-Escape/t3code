@@ -119,7 +119,8 @@ export const antigravityToolBytes = ({ name, description, inputSchema }: McpSche
     ),
   );
 
-const ANTIGRAVITY_TOOL_BYTES = 999;
+// Antigravity 1.5.23 omitted cached declarations as small as 990 bytes from its eager list.
+const ANTIGRAVITY_TOOL_BYTES = 980;
 const SHAPE_KEYS = new Set([
   "type",
   "required",
@@ -214,7 +215,9 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   preview_open:
     "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
   release_queue: "Read the release queue or wait for a PR to ship.",
-  schedule_task: "Create or update scheduled work. A wake uses type 'once'.",
+  schedule_task: "Schedule a task or a one-time wake.",
+  t3_handoff:
+    "Hand work to a thread. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager. Use check to find the manager without sending.",
   t3_thread_launch: "Launch a thread with its task in message.",
 };
 
