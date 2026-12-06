@@ -107,6 +107,7 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as T4 from "./t4/layer.ts";
 import * as T4Http from "./t4/T4Http.ts";
+import * as T4Usage from "./t4/T4Usage.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
@@ -932,7 +933,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
     // t4 fork: the operator API for the t4 dashboard.
-    T4Http.layer.pipe(HttpRouter.provideRequest(T4.layer)),
+    T4Http.layer.pipe(HttpRouter.provideRequest(T4Usage.layer.pipe(Layer.provideMerge(T4.layer)))),
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
