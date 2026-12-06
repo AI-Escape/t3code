@@ -67,6 +67,7 @@ import {
 import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
 import { readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
 import { isRetired, isSettled, shortId } from "./T4Threads.ts";
+import * as T4Usage from "./T4Usage.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
@@ -200,6 +201,35 @@ const RESUME_NOTE =
   "have been stopped while you were idle - bring it back only if you need it.)";
 
 export const layer = Layer.mergeAll(
+  route("GET", "/api/t4/usage", AuthOrchestrationReadScope, () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const params = new URL(request.url, "http://t4.local").searchParams;
+      const daysRaw = Number(params.get("days") ?? "30");
+      const days =
+        daysRaw === 1 || daysRaw === 7 || daysRaw === 30 || daysRaw === 90 ? daysRaw : 30;
+      const timeZone = params.get("tz") ?? undefined;
+      const projectId = params.get("project") || null;
+      const sinceDay = params.get("sinceDay") ?? undefined;
+      const untilDay = params.get("untilDay") ?? undefined;
+      const sinceTime = params.get("sinceTime") ?? undefined;
+      const untilTime = params.get("untilTime") ?? undefined;
+      const fresh = params.get("fresh") === "1";
+      const usage = yield* T4Usage.T4Usage;
+      const report = yield* usage.readUsage({
+        days,
+        ...(timeZone ? { timeZone } : {}),
+        projectId,
+        ...(sinceDay ? { sinceDay } : {}),
+        ...(untilDay ? { untilDay } : {}),
+        ...(sinceTime ? { sinceTime } : {}),
+        ...(untilTime ? { untilTime } : {}),
+        fresh,
+      });
+      return json(report);
+    }),
+  ),
+
   route("GET", "/api/t4/state", AuthOrchestrationReadScope, () =>
     Effect.gen(function* () {
       const ledger = yield* T4Ledger.T4Ledger;
