@@ -919,7 +919,7 @@ it.effect(
         );
         assert.equal(
           reply?.type === "user_message" ? reply.text : undefined,
-          "What next?\nPrep, USA-1\nUSA-2",
+          "> What next?\n\n- Prep, USA-1\n- USA-2",
         );
       }
       yield* orchestrator.dispatch({

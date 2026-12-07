@@ -2619,8 +2619,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         assert.equal(answered.messages.at(-1)?.runId, answered.runs.at(-1)?.id);
         assert.equal(
           answered.messages.at(-1)?.text,
-          // t4 fork: multi-select picks one per line.
-          "Which color?\nBlue\n\nWhich sizes?\nSmall\nLarge",
+          // t4 fork (AI-225): quoted questions and bulleted multi-select picks.
+          "> Which color?\n\nBlue\n\n> Which sizes?\n\n- Small\n- Large",
         );
         assert.deepEqual(
           (yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
@@ -2775,7 +2775,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       );
       assert.equal(
         answered.messages.find((message) => message.text.endsWith("Approve"))?.text,
-        "Build the integration?\nApprove",
+        "> Build the integration?\n\nApprove",
       );
       assert.deepEqual(
         (yield* outbox.listByCommandId(commandId)).map(({ request }) => request.type),
@@ -2906,7 +2906,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         });
       }
       assert.equal(answered.messages.length, 1);
-      assert.equal(answered.messages[0]?.text, "Which color?\nBlue\n\nWhich sizes?\nNone selected");
+      assert.equal(
+        answered.messages[0]?.text,
+        "> Which color?\n\nBlue\n\n> Which sizes?\n\nNone selected",
+      );
       assert.equal(answered.messages[0]?.role, "user");
       assert.equal(answered.runs.length, 1);
       assert.deepEqual(
@@ -2961,7 +2964,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       });
       const answered = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(answered.messages.length, 1);
-      assert.equal(answered.messages[0]?.text, "Which color?\n\nWhich sizes?\nSmall");
+      assert.equal(answered.messages[0]?.text, "> Which color?\n\n> Which sizes?\n\n- Small");
       assert.deepEqual(answered.messages[0]?.attachments, [screenshot]);
     }),
   );

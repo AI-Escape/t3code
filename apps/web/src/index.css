@@ -2129,6 +2129,16 @@ code {
   color: inherit;
 }
 
+/* t4 fork (AI-225): dim quoted text (such as card questions) inside user message bubbles. */
+.chat-markdown.user-message-markdown blockquote {
+  border-inline-start-color: color-mix(
+    in srgb,
+    var(--contrast-message-foreground) 35%,
+    transparent
+  );
+  color: color-mix(in srgb, var(--contrast-message-foreground) 68%, transparent);
+}
+
 .composer-tiptap blockquote {
   margin: 0.65rem 0;
 }

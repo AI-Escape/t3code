@@ -39,6 +39,50 @@ type GivenAnswers = Readonly<Record<string, string | ReadonlyArray<string>>>;
 const picksOf = (answer: string | ReadonlyArray<string> | undefined) =>
   answer === undefined ? [] : typeof answer === "string" ? [answer] : answer;
 
+const normalizeNewlines = (text: string): string => text.replace(/\r\n?/g, "\n");
+
+const quoteQuestionText = (question: string): string => {
+  const trimmed = normalizeNewlines(question).trim();
+  if (trimmed.length === 0) return "";
+  return trimmed
+    .split("\n")
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+};
+
+const formatMultiSelectPick = (pick: string): string =>
+  normalizeNewlines(pick)
+    .trim()
+    .split("\n")
+    .map((line, index) => (index === 0 ? `- ${line}` : line.length > 0 ? `  ${line}` : ""))
+    .join("\n");
+
+/**
+ * t4 fork (AI-225): format one card question and answer for a message-mode reply.
+ * Each question line starts with `>` followed by a blank line so Markdown does not
+ * fold the answer into the blockquote, and multi-select picks render as `- ` bullets
+ * with indented continuation lines for multi-line notes.
+ */
+export const formatQuestionAnswerReply = (
+  question: string,
+  answer: string | ReadonlyArray<string> | undefined,
+): string => {
+  const quoted = quoteQuestionText(question);
+  const body =
+    answer === undefined
+      ? ""
+      : typeof answer === "string"
+        ? normalizeNewlines(answer).trim()
+        : answer
+            .map((pick) => normalizeNewlines(pick).trim())
+            .filter((pick) => pick.length > 0)
+            .map(formatMultiSelectPick)
+            .join("\n");
+  if (quoted.length === 0) return body;
+  if (body.length === 0) return quoted;
+  return `${quoted}\n\n${body}`;
+};
+
 /** Whether an answer holds words of the user's own, not only option picks. */
 export const hasOwnWords = (
   questions: ReadonlyArray<AskedQuestion>,
@@ -60,7 +104,7 @@ export const closedCardAnswerText = (
     replaced
       ? "My answer to your earlier question - you replaced it with a newer one before my answer arrived:"
       : "More on your question, which was already answered:",
-    ...questions.map(
-      (question) => `${question.question}\n${picksOf(answers[question.id]).join("\n")}`,
+    ...questions.map((question) =>
+      formatQuestionAnswerReply(question.question, answers[question.id]),
     ),
   ].join("\n\n");
