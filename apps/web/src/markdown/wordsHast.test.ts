@@ -523,4 +523,39 @@ describe("wordsHast", () => {
     expect(anchor.children).toEqual([{ type: "text", value: basename }]);
     expect(isMarkdownFileLinkLabel(basename, String(anchor.properties.href))).toBe(true);
   });
+
+  it("keeps quoted card questions outside the answer paragraph and preserves bulleted notes", () => {
+    const markdown = [
+      "> The Outlook draft now has the original JavaScript attached.",
+      "",
+      "Why attach a js file?",
+      "",
+      "> Which batches should I run?",
+      "",
+      "- Batch 1 - skip fleet-2",
+      "  keep the old copy",
+      "- Batch 2",
+    ].join("\n");
+    expect(
+      wordsHtml(markdown, {
+        breaks: true,
+        extensions: { userMessage: true, leadingWhitespace: true },
+      }),
+    ).toBe(
+      [
+        '<blockquote dir="ltr">',
+        "<p>The Outlook draft now has the original JavaScript attached.</p>",
+        "</blockquote>",
+        '<p dir="ltr">Why attach a js file?</p>',
+        '<blockquote dir="ltr">',
+        "<p>Which batches should I run?</p>",
+        "</blockquote>",
+        '<ul dir="ltr">',
+        "<li>Batch 1 - skip fleet-2<br>",
+        "keep the old copy</li>",
+        "<li>Batch 2</li>",
+        "</ul>",
+      ].join("\n"),
+    );
+  });
 });

@@ -17,7 +17,7 @@ import { threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import { redactKeyTitles } from "../t4/redactTitles.ts";
-import { isCardAnswerMessage } from "../t4/answerReceipts.ts";
+import { formatQuestionAnswerReply, isCardAnswerMessage } from "../t4/answerReceipts.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -11937,7 +11937,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Array.isArray(answer) &&
             answer.length === 0
           ) {
-            replies.push(`${question.question}\nNone selected`);
+            // t4 fork (AI-225): quote question lines with `>` and separate from the answer.
+            replies.push(formatQuestionAnswerReply(question.question, "None selected"));
             continue;
           }
           const answered = isMessageQuestionAnswer(answer);
@@ -11951,12 +11952,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
           if (!answered) {
-            replies.push(question.question);
+            // t4 fork (AI-225): quote attachment-only questions with `>`.
+            replies.push(formatQuestionAnswerReply(question.question, undefined));
             continue;
           }
-          // t4 fork: multi-select picks one per line - option labels may hold commas.
-          const text = typeof answer === "string" ? answer : answer.join("\n");
-          replies.push(`${question.question}\n${text.trim()}`);
+          // t4 fork (AI-225): quote question lines with `>` and format multi-select picks as bullets.
+          replies.push(formatQuestionAnswerReply(question.question, answer));
         }
         if (replies.length === 0) {
           return yield* new OrchestratorDispatchError({
