@@ -10,6 +10,7 @@ import * as Ref from "effect/Ref";
 
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as FyiDigest from "./fyiDigest.ts";
+import * as T4ArchivedHandoffs from "./T4ArchivedHandoffs.ts";
 import * as T4LegacyImport from "./T4LegacyImport.ts";
 import * as T4AutoArchive from "./T4AutoArchive.ts";
 import * as T4Comms from "./T4Comms.ts";
@@ -56,6 +57,11 @@ export const layer = Layer.effectDiscard(
     yield* scheduler.register("t4-release-watch", yield* throttled(120_000, T4ReleaseWatch.sweep));
     yield* scheduler.register("t4-comms-guard", yield* throttled(120_000, T4Comms.sweep));
     yield* scheduler.register("t4-auto-archive", yield* throttled(600_000, T4AutoArchive.sweep));
+    yield* T4ArchivedHandoffs.start();
+    yield* scheduler.register(
+      "t4-archived-handoffs",
+      yield* throttled(60_000, T4ArchivedHandoffs.sweep),
+    );
     yield* scheduler.register("t4-roles", yield* throttled(60_000, T4Roles.sweep));
     yield* scheduler.register(
       "t4-schedule-models",

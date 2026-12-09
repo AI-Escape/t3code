@@ -4,8 +4,10 @@
  */
 import { type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { ago, shortId } from "./T4Threads.ts";
@@ -220,3 +222,119 @@ export const featureMergeNotice = (
       return `release: ${list}, which you are waiting on, merged into \`${base}\`. It reaches production when that branch ships.`;
   }
 };
+
+const MAX_APPROVAL_ANCESTOR_HOPS = 5;
+
+/**
+ * The user's latest word in a thread - the last question they answered and the last message they
+ * typed - for a handoff to the release manager. When a child thread has no direct user messages or
+ * card answers of its own, walks up spawn/lineage parents (across projects, skipping release
+ * managers) and attaches the ancestor's verified line labeled as parent-thread approval (AI-232).
+ */
+export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
+  me: OrchestrationV2ThreadShell,
+  world: T4Ledger.T4World,
+  now: number,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const store = yield* T4Store.T4Store;
+  const ledger = yield* T4Ledger.T4Ledger;
+
+  const readLines = (thread: OrchestrationV2ThreadShell) =>
+    threads
+      .getProjectThreadRecords(
+        { projectId: thread.projectId, threadId: thread.id },
+        ["messages", "runtimeRequests", "turnItems"],
+        { messageRoles: ["user"], turnItemTypes: ["user_input_request"] },
+      )
+      .pipe(
+        Effect.map((records) => {
+          const lines: Array<string> = [];
+          const resolvedInputs = records.runtimeRequests.filter(
+            (request) =>
+              request.kind === "user_input" &&
+              request.status === "resolved" &&
+              request.resolvedAt !== null,
+          );
+          const resolvedIds = new Set(resolvedInputs.map((request) => request.id as string));
+          const answered = resolvedInputs.toSorted(
+            (left, right) =>
+              DateTime.toEpochMillis(right.resolvedAt!) - DateTime.toEpochMillis(left.resolvedAt!),
+          )[0];
+          if (answered !== undefined && answered.resolvedAt !== null) {
+            const item = records.turnItems.find(
+              (candidate) =>
+                candidate.type === "user_input_request" && candidate.requestId === answered.id,
+            );
+            const questions = item?.type === "user_input_request" ? item.questions : [];
+            for (const [questionId, raw] of Object.entries(answered.answers ?? {})) {
+              const question = questions.find((q) => q.id === questionId);
+              const answer = Array.isArray(raw) ? raw.map(String).join(", ") : String(raw);
+              const asked = (question?.question ?? question?.header ?? questionId)
+                .replaceAll(/\s+/g, " ")
+                .slice(0, 160);
+              lines.push(
+                `- answered "${asked}": "${answer.replaceAll(/\s+/g, " ").slice(0, 300)}" (${ago(DateTime.toEpochMillis(answered.resolvedAt), now)})`,
+              );
+            }
+          }
+          const typed = records.messages
+            .filter(
+              (message) =>
+                message.role === "user" &&
+                message.createdBy === "user" &&
+                message.senderThreadId === undefined &&
+                message.linkedSender === undefined &&
+                message.scheduledTaskId === undefined &&
+                message.notification === undefined &&
+                message.delegatedCompletion === undefined &&
+                message.idleCompaction === undefined &&
+                message.text.trim().length > 0 &&
+                !(
+                  message.id.startsWith("async-answer:") &&
+                  resolvedIds.has(message.id.slice("async-answer:".length))
+                ),
+            )
+            .toSorted(
+              (left, right) =>
+                DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
+            )[0];
+          if (typed !== undefined) {
+            lines.push(
+              `- typed: "${typed.text.replaceAll(/\s+/g, " ").slice(0, 300)}" (${ago(DateTime.toEpochMillis(typed.createdAt), now)})`,
+            );
+          }
+          return lines;
+        }),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
+
+  const ownLines = yield* readLines(me);
+  if (ownLines.length > 0) {
+    return `The user's latest word in this thread (from T3, not the sender):\n${ownLines.join("\n")}\n\n`;
+  }
+
+  const parents = yield* store
+    .spawnParents()
+    .pipe(Effect.orElseSucceed(() => new Map<string, string>()));
+  const visited = new Set<string>([me.id]);
+  let cursor = me;
+  for (let hop = 0; hop < MAX_APPROVAL_ANCESTOR_HOPS; hop += 1) {
+    const parentId = parents.get(cursor.id) ?? cursor.lineage.parentThreadId;
+    if (parentId === null || visited.has(parentId)) break;
+    visited.add(parentId);
+    const parent = world.byId.get(parentId);
+    if (parent === undefined || ledger.isReleaseManager(world, parent)) break;
+    const parentLines = yield* readLines(parent);
+    if (parentLines.length > 0) {
+      const relation = hop === 0 ? "parent" : "ancestor";
+      return (
+        `The user's latest word in ${relation} thread "${parent.title}" (${shortId(parent.id)}) ` +
+        `(from T3, not the sender; parent-thread approval, this child thread has no direct user messages):\n` +
+        `${parentLines.join("\n")}\n\n`
+      );
+    }
+    cursor = parent;
+  }
+  return "";
+});

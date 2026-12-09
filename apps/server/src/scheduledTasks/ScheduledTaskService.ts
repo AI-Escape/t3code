@@ -61,7 +61,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
-import { onceRetryAt } from "../t4/scheduleRetry.ts";
+import { cronRetryAt, onceRetryAt } from "../t4/scheduleRetry.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -561,6 +561,17 @@ export const layer = Layer.effect(
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    // t4 fork (AI-232): consecutive retry attempts scheduled for a cron task's current regular slot.
+    const cronRetries = yield* Ref.make<
+      ReadonlyMap<ScheduledTaskId, { readonly regularNextRunAt: string; readonly attempts: number }>
+    >(new Map());
+    const clearCronRetries = (taskId: ScheduledTaskId) =>
+      Ref.update(cronRetries, (current) => {
+        if (!current.has(taskId)) return current;
+        const next = new Map(current);
+        next.delete(taskId);
+        return next;
+      });
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
@@ -1026,6 +1037,7 @@ export const layer = Layer.effect(
           RETURNING task_id
         `;
       if (run.status === "completed") {
+        yield* clearCronRetries(taskId);
         const cleared = yield* clearHeldWarning();
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
@@ -1061,25 +1073,62 @@ export const layer = Layer.effect(
       }
       const failure = latestRootProviderFailure(run, turnItems);
       const error = failure?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
-      // t4 fork: a cancelled or rate-limited one-shot stays due for retry.
+      // t4 fork (AI-167, AI-232): a cancelled or rate-limited one-shot or recurring cron task stays
+      // due for bounded retry; cron retries never collide with or cross the next regular tick.
       const task =
         run.status === "cancelled" || failure?.class === "usage_limit"
           ? yield* findTask(taskId)
           : null;
+      const outcomeNowMs = task === null ? 0 : DateTime.toEpochMillis(yield* localNow);
+      const retryState =
+        task !== null && task.schedule.type === "cron" && task.nextRunAt !== null
+          ? (yield* Ref.get(cronRetries)).get(taskId)
+          : undefined;
+      const priorAttempts =
+        retryState !== undefined && retryState.regularNextRunAt === task?.nextRunAt
+          ? retryState.attempts
+          : 0;
       const retryAt =
         task === null
           ? null
-          : onceRetryAt(task, task.runCount, DateTime.toEpochMillis(yield* localNow));
-      const updated = yield* sql`
+          : task.schedule.type === "cron"
+            ? cronRetryAt(task, priorAttempts, outcomeNowMs)
+            : onceRetryAt(task, task.runCount, outcomeNowMs);
+      const expectedCronNext =
+        task !== null && task.schedule.type === "cron" ? task.nextRunAt : null;
+      const updated = yield* sql<{ readonly task_id: string; readonly next_run_at: string | null }>`
         UPDATE scheduled_tasks
         SET last_run_status = 'failed', last_run_error = ${error},
-            next_run_at = CASE WHEN enabled = 1 AND json_extract(schedule_json, '$.type') = 'once'
-              THEN COALESCE(next_run_at, ${retryAt}) ELSE next_run_at END
+            next_run_at = CASE
+              WHEN enabled = 1 AND json_extract(schedule_json, '$.type') = 'once'
+                THEN COALESCE(next_run_at, ${retryAt})
+              WHEN enabled = 1 AND json_extract(schedule_json, '$.type') = 'cron'
+                AND ${retryAt} IS NOT NULL
+                AND ${expectedCronNext} IS NOT NULL
+                AND next_run_at = ${expectedCronNext}
+                AND julianday(${retryAt}) < julianday(next_run_at)
+                THEN ${retryAt}
+              ELSE next_run_at
+            END
         WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
           AND (last_run_status = 'succeeded'
             OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
-        RETURNING task_id
+        RETURNING task_id, next_run_at
       `;
+      if (
+        updated.length > 0 &&
+        task !== null &&
+        task.schedule.type === "cron" &&
+        retryAt !== null &&
+        expectedCronNext !== null &&
+        updated[0]?.next_run_at === retryAt
+      ) {
+        yield* Ref.update(cronRetries, (current) => {
+          const next = new Map(current);
+          next.set(taskId, { regularNextRunAt: expectedCronNext, attempts: priorAttempts + 1 });
+          return next;
+        });
+      }
       if (updated.length > 0) yield* notifyChanged;
       yield* finished;
     });
@@ -1940,6 +1989,7 @@ export const layer = Layer.effect(
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
       );
+      if (!scheduleUnchanged) yield* clearCronRetries(id);
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
     });
@@ -1987,6 +2037,7 @@ export const layer = Layer.effect(
       if (updated.length === 0) {
         return yield* taskError("Schedule task not found.", { taskId: input.id });
       }
+      yield* clearCronRetries(input.id);
       yield* notifyChanged;
       return {
         task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
@@ -2027,6 +2078,7 @@ export const layer = Layer.effect(
 
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
       deleteRow(input.id).pipe(
+        Effect.andThen(clearCronRetries(input.id)),
         Effect.andThen(forgetWebhookTask(input.id)),
         Effect.andThen(notifyChanged),
         Effect.as({ id: input.id }),

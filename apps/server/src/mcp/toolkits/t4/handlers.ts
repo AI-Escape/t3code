@@ -102,72 +102,6 @@ const callerThread = Effect.gen(function* () {
 const nowMs = Clock.currentTimeMillis;
 
 /**
- * The user's latest word in an owner's thread - the last question they
- * answered and the last message they typed - for a handoff to the release
- * manager. It read the owner's thread to check the merge word on 117 of 136
- * reads, 5 MB in a day (usa-rs, 2026-10-30); now the handoff carries it.
- */
-const latestUserWord = Effect.fn("t4.latestUserWord")(function* (me: Shell, now: number) {
-  const { threads } = yield* readCaller();
-  const records = yield* threads
-    .getProjectThreadRecords(
-      { projectId: me.projectId, threadId: me.id },
-      ["messages", "runtimeRequests", "turnItems"],
-      { messageRoles: ["user"], turnItemTypes: ["user_input_request"] },
-    )
-    .pipe(Effect.orElseSucceed(() => null));
-  if (records === null) return "";
-  const lines: Array<string> = [];
-  const answered = records.runtimeRequests
-    .filter(
-      (request) =>
-        request.kind === "user_input" &&
-        request.status === "resolved" &&
-        request.resolvedAt !== null,
-    )
-    .toSorted(
-      (left, right) =>
-        DateTime.toEpochMillis(right.resolvedAt!) - DateTime.toEpochMillis(left.resolvedAt!),
-    )[0];
-  if (answered !== undefined && answered.resolvedAt !== null) {
-    const item = records.turnItems.find(
-      (candidate) => candidate.type === "user_input_request" && candidate.requestId === answered.id,
-    );
-    const questions = item?.type === "user_input_request" ? item.questions : [];
-    for (const [questionId, raw] of Object.entries(answered.answers ?? {})) {
-      const question = questions.find((q) => q.id === questionId);
-      const answer = Array.isArray(raw) ? raw.map(String).join(", ") : String(raw);
-      const asked = (question?.question ?? question?.header ?? questionId)
-        .replaceAll(/\s+/g, " ")
-        .slice(0, 160);
-      lines.push(
-        `- answered "${asked}": "${answer.replaceAll(/\s+/g, " ").slice(0, 300)}" (${ago(DateTime.toEpochMillis(answered.resolvedAt), now)})`,
-      );
-    }
-  }
-  const typed = records.messages
-    .filter(
-      (message) =>
-        message.role === "user" &&
-        message.createdBy === "user" &&
-        message.senderThreadId === undefined &&
-        message.scheduledTaskId === undefined,
-    )
-    .toSorted(
-      (left, right) =>
-        DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-    )[0];
-  if (typed !== undefined) {
-    lines.push(
-      `- typed: "${typed.text.replaceAll(/\s+/g, " ").slice(0, 300)}" (${ago(DateTime.toEpochMillis(typed.createdAt), now)})`,
-    );
-  }
-  return lines.length === 0
-    ? ""
-    : `The user's latest word in this thread (from T3, not the sender):\n${lines.join("\n")}\n\n`;
-});
-
-/**
  * t4 fork: owners schedule a check for `shipped:`; 31 of 59 such wakes fired
  * after it had arrived (usa-rs, 2026-10-30). Name them so the owner deletes
  * the ones that were only for this release.
@@ -492,7 +426,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   ];
   const toReleaseManager =
     !meIsRm && (target === undefined || ledger.isReleaseManager(world, target));
-  const userWord = toReleaseManager ? yield* latestUserWord(me, now) : "";
+  const userWord = toReleaseManager ? yield* T4Releases.latestUserWordFor(me, world, now) : "";
   // t4 fork: a release manager's queue and debts ride on the handoff, and it answers through
   // release_queue, so it gets no footer (AI-93: 984 queue reads and 514 t3_owed in 98 h).
   // Queued first, so the brief the release manager reads already lists it.

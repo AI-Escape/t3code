@@ -1,6 +1,7 @@
 // @effect-diagnostics processEnvInEffect:off -- t4 account tests swap the container's Claude account env.
 // @effect-diagnostics nodeBuiltinImport:off - the test writes Claude account files in a temp folder.
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { cronRetryAt } from "../t4/scheduleRetry.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -813,6 +814,304 @@ it.effect.each([
       assert.lengthOf(yield* Ref.get(sent), outcome.retry ? 2 : 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it("cronRetryAt enforces enabled, attempt cap, valid nextRunAt, and strict < boundary (AI-232)", () => {
+  const base = Date.parse("2026-11-15T07:00:00.000Z");
+  const task = {
+    enabled: true,
+    schedule: { type: "cron" },
+    nextRunAt: "2026-11-15T08:00:00.000Z",
+  };
+  assert.equal(cronRetryAt(task, 0, base), "2026-11-15T07:02:00.000Z");
+  assert.equal(cronRetryAt(task, 1, base), "2026-11-15T07:05:00.000Z");
+  assert.equal(cronRetryAt(task, 2, base), "2026-11-15T07:10:00.000Z");
+  assert.isNull(cronRetryAt(task, 3, base));
+  assert.isNull(cronRetryAt({ ...task, enabled: false }, 0, base));
+  assert.isNull(cronRetryAt({ ...task, nextRunAt: null }, 0, base));
+  assert.isNull(cronRetryAt({ ...task, schedule: { type: "once" } }, 0, base));
+  // Exact collision with the next regular cron occurrence is rejected.
+  assert.isNull(cronRetryAt({ ...task, nextRunAt: "2026-11-15T07:02:00.000Z" }, 0, base));
+});
+
+it.effect.each([
+  { status: "cancelled", failureClass: undefined, error: "The run was cancelled.", retry: true },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Weekly usage limit reached",
+    retry: true,
+  },
+  { status: "failed", failureClass: "unknown", error: "Provider failed", retry: false },
+] as const)(
+  "a recurring cron task retries $error with bounded backoff and cap without crossing next tick (AI-232)",
+  (outcome) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-15T06:59:55.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const sent = yield* Ref.make<ReadonlyArray<string>>([]);
+      const gates = yield* Ref.make<ReadonlyArray<Deferred.Deferred<void>>>([]);
+      const outcomes = yield* Ref.make<
+        ReadonlyArray<{
+          readonly status: "completed" | "cancelled" | "failed";
+          readonly failureClass?: string | undefined;
+          readonly error?: string | undefined;
+        }>
+      >([outcome, outcome, outcome, outcome, { status: "completed" }, outcome]);
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: (input) =>
+                Effect.gen(function* () {
+                  const gate = yield* Deferred.make<void>();
+                  yield* Ref.update(sent, (all) => [...all, input.messageId]);
+                  yield* Ref.update(gates, (all) => [...all, gate]);
+                  return {} as never;
+                }),
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getThreadRecords: () =>
+                Effect.succeed({ runs: [], messages: [], providerThreads: [] } as never),
+              getProjectThreadRecords: (_thread, _fields, filter) =>
+                Effect.gen(function* () {
+                  const all = yield* Ref.get(sent);
+                  const queue = yield* Ref.get(outcomes);
+                  const targetMsg = filter?.scheduledRunMessageId ?? filter?.messageIds?.[0];
+                  const index = Math.max(0, targetMsg ? all.indexOf(targetMsg) : all.length - 1);
+                  const current = queue[index] ?? outcome;
+                  const runId = `run:${index + 1}`;
+                  const userMessageId = all[index] ?? "";
+                  return {
+                    runs: [
+                      { id: runId, status: current.status, rootNodeId: "node:root", userMessageId },
+                    ],
+                    messages: [{ id: userMessageId, runId }],
+                    turnItems:
+                      current.failureClass === undefined
+                        ? []
+                        : [
+                            {
+                              type: "error",
+                              status: "failed",
+                              runId,
+                              nodeId: "node:root",
+                              failure: { class: current.failureClass, message: current.error },
+                            },
+                          ],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Effect.gen(function* () {
+                  const index = Math.max(0, Number(String(input.runId).split(":")[1] ?? "1") - 1);
+                  const gate = (yield* Ref.get(gates))[index];
+                  if (gate !== undefined) yield* Deferred.await(gate);
+                  const current = (yield* Ref.get(outcomes))[index] ?? outcome;
+                  return {
+                    threadId: input.threadId,
+                    run: { id: input.runId, status: current.status, rootNodeId: "node:root" },
+                    timedOut: false,
+                  } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:cron-retry"),
+          title: "Hourly triage",
+          prompt: "Run triage",
+          enabled: true,
+          schedule: { type: "cron", expression: "0 * * * *" },
+          projectId,
+          threadId: ThreadId.make("thread:cron"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+
+        const finishAndWait = (expectedIndex: number, expectedStatus: "failed" | "succeeded") =>
+          Effect.gen(function* () {
+            const waiter = yield* Effect.forkChild(
+              service.subscribeList().pipe(
+                Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
+                Stream.filter(
+                  (current) =>
+                    current !== undefined &&
+                    current.runCount === expectedIndex + 1 &&
+                    current.lastRunStatus === expectedStatus,
+                ),
+                Stream.runHead,
+              ),
+            );
+            const gate = (yield* Ref.get(gates))[expectedIndex]!;
+            yield* Deferred.succeed(gate, undefined);
+            return Option.getOrThrow(yield* Fiber.join(waiter));
+          });
+
+        // Initial tick fires at 07:00; advance 5s past due so the forked poll completes.
+        yield* TestClock.adjust("10 seconds");
+        assert.lengthOf(yield* Ref.get(sent), 1);
+        const first = yield* finishAndWait(0, "failed");
+        assert.equal(first?.lastRunError, outcome.error);
+        if (!outcome.retry) {
+          assert.equal(first?.nextRunAt, "2026-11-15T08:00:00.000Z");
+          yield* TestClock.adjust("15 minutes");
+          assert.lengthOf(yield* Ref.get(sent), 1);
+          return;
+        }
+        // Retry 1: +2 min from 07:00:05 -> 07:02:05.
+        assert.equal(first?.nextRunAt, "2026-11-15T07:02:05.000Z");
+        yield* TestClock.adjust("125 seconds");
+        assert.lengthOf(yield* Ref.get(sent), 2);
+        const second = yield* finishAndWait(1, "failed");
+        // Retry 2: +5 min from 07:02:10 -> 07:07:10.
+        assert.equal(second?.nextRunAt, "2026-11-15T07:07:10.000Z");
+        yield* TestClock.adjust("305 seconds");
+        assert.lengthOf(yield* Ref.get(sent), 3);
+        const third = yield* finishAndWait(2, "failed");
+        // Retry 3: +10 min from 07:07:15 -> 07:17:15.
+        assert.equal(third?.nextRunAt, "2026-11-15T07:17:15.000Z");
+        yield* TestClock.adjust("605 seconds");
+        assert.lengthOf(yield* Ref.get(sent), 4);
+        const fourth = yield* finishAndWait(3, "failed");
+        // Attempt cap reached: reverts to regular next cron tick (08:00:00).
+        assert.equal(fourth?.nextRunAt, "2026-11-15T08:00:00.000Z");
+
+        // Next regular tick (08:00:00) succeeds and resets retry state.
+        yield* TestClock.adjust("2565 seconds");
+        assert.lengthOf(yield* Ref.get(sent), 5);
+        yield* Deferred.succeed((yield* Ref.get(gates))[4]!, undefined);
+        // Following tick (09:00:00) gets a fresh +2 min retry when it fails again.
+        yield* TestClock.adjust("60 minutes");
+        assert.lengthOf(yield* Ref.get(sent), 6);
+        const afterReset = yield* finishAndWait(5, "failed");
+        assert.equal(afterReset?.nextRunAt, "2026-11-15T09:02:05.000Z");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "a cron retry never crosses or collides with the next regular cron occurrence (AI-232)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-15T06:59:55.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const sent = yield* Ref.make<ReadonlyArray<string>>([]);
+      const gates = yield* Ref.make<ReadonlyArray<Deferred.Deferred<void>>>([]);
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: (input) =>
+                Effect.gen(function* () {
+                  const gate = yield* Deferred.make<void>();
+                  yield* Ref.update(sent, (all) => [...all, input.messageId]);
+                  yield* Ref.update(gates, (all) => [...all, gate]);
+                  return {} as never;
+                }),
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getThreadRecords: () =>
+                Effect.succeed({ runs: [], messages: [], providerThreads: [] } as never),
+              getProjectThreadRecords: (_thread, _fields, filter) =>
+                Effect.map(Ref.get(sent), (all) => {
+                  const targetMsg = filter?.scheduledRunMessageId ?? filter?.messageIds?.[0];
+                  const index = Math.max(0, targetMsg ? all.indexOf(targetMsg) : all.length - 1);
+                  const runId = `run:${index + 1}`;
+                  const userMessageId = all[index] ?? "";
+                  return {
+                    runs: [{ id: runId, status: "failed", rootNodeId: "node:root", userMessageId }],
+                    messages: [{ id: userMessageId, runId }],
+                    turnItems: [
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId,
+                        nodeId: "node:root",
+                        failure: { class: "usage_limit", message: "Rate limit" },
+                      },
+                    ],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Effect.gen(function* () {
+                  const index = Math.max(0, Number(String(input.runId).split(":")[1] ?? "1") - 1);
+                  const gate = (yield* Ref.get(gates))[index];
+                  if (gate !== undefined) yield* Deferred.await(gate);
+                  return {
+                    threadId: input.threadId,
+                    run: { id: input.runId, status: "failed", rootNodeId: "node:root" },
+                    timedOut: false,
+                  } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:cron-5m"),
+          title: "Every 5 minutes",
+          prompt: "Ping",
+          enabled: true,
+          schedule: { type: "cron", expression: "*/5 * * * *" },
+          projectId,
+          threadId: ThreadId.make("thread:cron-5m"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const finish = (expectedIndex: number) =>
+          Effect.gen(function* () {
+            const waiter = yield* Effect.forkChild(
+              service.subscribeList().pipe(
+                Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
+                Stream.filter(
+                  (current) =>
+                    current !== undefined &&
+                    current.runCount === expectedIndex + 1 &&
+                    current.lastRunStatus === "failed",
+                ),
+                Stream.runHead,
+              ),
+            );
+            yield* Deferred.succeed((yield* Ref.get(gates))[expectedIndex]!, undefined);
+            return Option.getOrThrow(yield* Fiber.join(waiter));
+          });
+
+        // Fires at 07:00; +2m retry (07:02:05) fits before regular 07:05:00 tick.
+        yield* TestClock.adjust("10 seconds");
+        const first = yield* finish(0);
+        assert.equal(first?.nextRunAt, "2026-11-15T07:02:05.000Z");
+
+        // Retry fires at 07:02:05; +5m retry (07:07:10) would cross 07:05:00, so keep 07:05:00.
+        yield* TestClock.adjust("125 seconds");
+        const second = yield* finish(1);
+        assert.equal(second?.nextRunAt, "2026-11-15T07:05:00.000Z");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("a run for an archived thread unarchives it and is sent (AI-167)", () =>

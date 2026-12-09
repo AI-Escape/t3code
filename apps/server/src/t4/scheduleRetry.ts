@@ -1,19 +1,43 @@
 /**
- * t4 fork (AI-167): a one-time wake whose launch was cut short - its send failed, a restart caught
- * it mid-send, or its run was cancelled before it ran - stays due: 2, 10 and 30 minutes later.
- * After the third retry it stays failed. Repeating tasks have their next occurrence.
+ * t4 fork (AI-167, AI-232): bounded retries for cancelled or usage-limited scheduled runs.
+ * One-shots retry at +2, +10, +30 min; recurring crons retry at +2, +5, +10 min before next tick.
  */
 import * as DateTime from "effect/DateTime";
 
-const RETRY_MINUTES = [2, 10, 30] as const;
+const ONCE_RETRY_MINUTES = [2, 10, 30] as const;
+const CRON_RETRY_MINUTES = [2, 5, 10] as const;
 
-/** When the task runs again, given its run count with the missed run counted; null when spent. */
+/** When a one-time task runs again, given its run count with the missed run counted; null when spent. */
 export const onceRetryAt = (
   task: { readonly enabled: boolean; readonly schedule: { readonly type: string } },
   runsSoFar: number,
   nowMs: number,
 ): string | null => {
-  const minutes = RETRY_MINUTES[runsSoFar - 1];
+  const minutes = ONCE_RETRY_MINUTES[runsSoFar - 1];
   if (!task.enabled || task.schedule.type !== "once" || minutes === undefined) return null;
   return DateTime.formatIso(DateTime.makeUnsafe(nowMs + minutes * 60_000));
+};
+
+/**
+ * When a recurring cron task retries after a cancelled or rate-limited run, given `priorAttempts`
+ * already scheduled for its current `nextRunAt` slot; null when disabled, spent, or at/past the
+ * next regular cron occurrence.
+ */
+export const cronRetryAt = (
+  task: {
+    readonly enabled: boolean;
+    readonly schedule: { readonly type: string };
+    readonly nextRunAt: string | null;
+  },
+  priorAttempts: number,
+  nowMs: number,
+): string | null => {
+  const minutes = CRON_RETRY_MINUTES[priorAttempts];
+  if (!task.enabled || task.schedule.type !== "cron" || minutes === undefined) return null;
+  if (task.nextRunAt === null) return null;
+  const regularNextMs = Date.parse(task.nextRunAt);
+  if (!Number.isFinite(regularNextMs)) return null;
+  const candidateMs = nowMs + minutes * 60_000;
+  if (candidateMs >= regularNextMs) return null;
+  return DateTime.formatIso(DateTime.makeUnsafe(candidateMs));
 };
