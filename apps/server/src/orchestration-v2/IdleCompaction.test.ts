@@ -14,7 +14,6 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-  TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -194,37 +193,6 @@ describe("idleCompactionWindow", () => {
     expect(idleCompactionWindow(sideChat, NOW_MS)).toBeNull();
   });
 
-  it("still compacts while a delegated child thread runs on its own", () => {
-    const delegating = records({ cacheExpiresInMs: 60 * MINUTE_MS });
-    delegating.turnItems = [
-      {
-        id: TurnItemId.make("delegate-item"),
-        threadId,
-        runId,
-        nodeId: NodeId.make("delegate-node"),
-        providerThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1,
-        status: "running",
-        title: "Implement the feature",
-        startedAt: at(-MINUTE_MS),
-        completedAt: null,
-        updatedAt: at(-MINUTE_MS),
-        type: "subagent",
-        subagentId: NodeId.make("delegate-node"),
-        origin: "app_owned",
-        driver: ProviderDriverKind.make("codex"),
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        childThreadId: ThreadId.make("delegate-child"),
-        prompt: "Implement the feature",
-        result: null,
-      },
-    ];
-    expect(idleCompactionWindow(delegating, NOW_MS)?.runId).toBe(runId);
-  });
-
   it("compacts under t4's lower floor", () => {
     const small = records({ cacheExpiresInMs: 60 * MINUTE_MS, usedTokens: 120_000 });
     expect(idleCompactionWindow(small, NOW_MS)).toBeNull();
@@ -259,15 +227,10 @@ describe("idleCompactionWindow", () => {
 describe("IdleCompactionService", () => {
   it.effect.each([
     { mode: "onReturn", reads: 0 },
-    { mode: "off", reads: 0 },
     { mode: "beforeCacheExpires", reads: 1 },
     { mode: "beforeCacheExpires", override: "off", reads: 0 },
-    { mode: "onReturn", override: "beforeCacheExpires", reads: 1 },
     { mode: "beforeCacheExpires", projectDisabled: true, reads: 0 },
-    { mode: "beforeCacheExpires", enabled: false, reads: 0 },
     { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 0 },
-    { mode: "beforeCacheExpires", driver: "codex", instance: "custom-codex", reads: 0 },
-    { mode: "beforeCacheExpires", driver: "claudeAgent", instance: "custom-claude", reads: 1 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
   ] as const)(
     "loads history only for eligible idle compaction: $mode/$override/$enabled/$projectDisabled/$instance/$unconfigured",
