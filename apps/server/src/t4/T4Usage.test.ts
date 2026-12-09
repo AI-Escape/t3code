@@ -358,6 +358,47 @@ describe("T4Usage", () => {
     expect(report.roles.find((r) => r.key === "owner")?.costUsd).toBeCloseTo(14, 5);
   });
 
+  it("reports every Gemini 4 Neon effort and serving name as one priced row (AI-229)", () => {
+    const win = resolveUsageWindow(
+      { days: 7, timeZone: "America/Los_Angeles", sinceDay: "2026-11-30", untilDay: "2026-12-06" },
+      Date.parse("2026-12-06T16:00:00Z"),
+    );
+    // As agy writes them: XHigh by its serving name and its display name, High by its bare name.
+    const neon = (model: string, rateModel?: string) =>
+      rec({
+        provider: "antigravity",
+        model,
+        ...(rateModel ? { rateModel } : {}),
+        sessionId: "33333333-3333-4333-8333-333333333333",
+      });
+    const report = aggregateClientUsage({
+      window: win,
+      attribution: sampleAttribution(),
+      rates: RATES,
+      pricing: { status: "fresh", fetchedAt: "2026-12-06T16:00:00Z", knownModels: RATES.size },
+      scanDurationMs: 1,
+      readAt: "2026-12-06T16:00:00Z",
+      cached: false,
+      files: [
+        {
+          provider: "antigravity",
+          filePath: "/ag/33333333-3333-4333-8333-333333333333.db",
+          records: [
+            neon("gemini-4-neon-s", "gemini-4-neon"),
+            neon("gemini-4-neon-xhigh", "gemini-4-neon"),
+            neon("gemini-4-neon-high"),
+            neon("gemini-4-neon"),
+          ],
+        },
+      ],
+    });
+    expect(report.models.map((m) => [m.provider, m.model, m.records, m.unpricedRecords])).toEqual([
+      ["antigravity", "gemini-4-neon", 4, 0],
+    ]);
+    // 4 records x 1M uncached input @ $1/M
+    expect(report.models[0]!.costUsd).toBeCloseTo(4, 5);
+  });
+
   it("builds 24 aligned hourly slots for 24h windows", () => {
     const win = resolveUsageWindow(
       { days: 1, timeZone: "America/Los_Angeles" },

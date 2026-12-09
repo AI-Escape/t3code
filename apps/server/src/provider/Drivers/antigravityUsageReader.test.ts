@@ -478,6 +478,57 @@ describe("readAntigravityUsage", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("prices Gemini 4 Neon XHigh (id 1535) under its serving and display names", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const dir = yield* tempDir;
+      yield* seedDatabase(path.join(dir, "neon-xhigh.db"), (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          // agy names XHigh "gemini-4-neon-s" in field 19 and "Gemini 4 Neon (XHigh)" in field 21.
+          for (const [idx, [field, name]] of (
+            [
+              [19, "gemini-4-neon-s"],
+              [21, "Gemini 4 Neon (XHigh)"],
+            ] as const
+          ).entries()) {
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              idx,
+              new Uint8Array(protoBytes(1, [...protoNumber(3, 1535), ...protoText(field, name)])),
+            ]);
+          }
+          // A step with only the id: learned from the names above, not "antigravity-model-1535".
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+            50,
+            new Uint8Array(protoBytes(9, [...protoNumber(1, 1535), ...protoNumber(2, 10)])),
+          ]);
+        }),
+      );
+      // A file with no names at all falls back to the offline id table.
+      yield* seedDatabase(path.join(dir, "neon-xhigh-bare.db"), (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+            0,
+            new Uint8Array(protoBytes(9, [...protoNumber(1, 1535), ...protoNumber(2, 20)])),
+          ]);
+        }),
+      );
+      const result = yield* readAntigravityUsage(dir, 0);
+      assert.deepStrictEqual(result.errors, []);
+      const models = records(result).map(({ model, rateModel }) => rateModel ?? model);
+      assert.isAbove(models.length, 1);
+      assert.deepStrictEqual([...new Set(models)], ["gemini-4-neon"]);
+      const table = parseRateTable({
+        "gemini-4-neon": { input_cost_per_token: 1e-6, output_cost_per_token: 4e-6 },
+      });
+      assert.deepStrictEqual(
+        [...new Set(records(result).map((record) => priceUsage(table, record).costSource))],
+        ["modelPriced"],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("merges Antigravity aliases that bridge previously separate step records", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;

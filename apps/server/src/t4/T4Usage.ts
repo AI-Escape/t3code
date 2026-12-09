@@ -736,9 +736,12 @@ function mapModel(
 ): UsageRecord {
   const mapped = aliases?.get(record.model);
   if (mapped === undefined) {
-    if (record.provider === "antigravity" && record.rateModel === undefined) {
-      const rateModel = antigravityRateModel(record.model);
-      return rateModel !== record.model ? { ...record, rateModel } : record;
+    if (record.provider === "antigravity") {
+      // t4 (AI-229): one row per model, as for Claude and Codex - Antigravity's effort, routing
+      // and serving names (gemini-4-neon-xhigh, gemini-4-neon-s) report as the model they price as.
+      const { rateModel, ...rest } = record;
+      const model = rateModel ?? antigravityRateModel(record.model);
+      return model === record.model && rateModel === undefined ? record : { ...rest, model };
     }
     return record;
   }
