@@ -12180,6 +12180,55 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   );
 
   it.effect(
+    "recognizes fast completions before roster registration across a busy completion cache",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        const awaitBackgroundTasks = harness.runtime.awaitBackgroundTasks;
+        if (awaitBackgroundTasks === undefined) throw new Error("Missing background wait support");
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-fast-completions"),
+            text: "Run short background checks.",
+            attachments: [],
+          }),
+        );
+        for (let index = 0; index < 300; index++) {
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeNotification,
+              task_id: `fast-task-${index}`,
+              uuid: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+            }),
+          );
+        }
+        assert.deepStrictEqual(
+          yield* awaitBackgroundTasks({
+            providerThread: harness.providerThread,
+            taskIds: ["fast-task-0", "fast-task-299", "unknown"],
+            awaited: true,
+          }),
+          { matched: [], alreadyCompleted: ["fast-task-0", "fast-task-299"] },
+        );
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
     "matches background waits, pending-work checks, wakes, and restarts after init adopts a new session id",
     () =>
       Effect.gen(function* () {

@@ -713,6 +713,14 @@ const SpillProbeToolkit = Toolkit.make(
     parameters: Schema.Struct({ large: Schema.Boolean }),
     success: Schema.Struct({ diff: Schema.String }),
   }),
+  Tool.make("t3_thread_list", {
+    parameters: Schema.Struct({ large: Schema.Boolean }),
+    success: Schema.Struct({ diff: Schema.String }),
+  }),
+  Tool.make("ci_logs", {
+    parameters: Schema.Struct({ large: Schema.Boolean }),
+    success: Schema.Struct({ diff: Schema.String }),
+  }),
 );
 
 const longDiff = `--- a/file\n+++ b/file\n${"+ line with unicode 😀\n".repeat(2_000)}end\n`;
@@ -720,6 +728,12 @@ const layerSpillProbe = McpHttpServer.toolkitRegistration(
   SpillProbeToolkit,
   McpToolAccess.toLayer(SpillProbeToolkit, {
     pull_request_read: McpToolAccess.reads(({ large }) =>
+      Effect.succeed({ diff: large ? longDiff : "short" }),
+    ),
+    t3_thread_list: McpToolAccess.reads(({ large }) =>
+      Effect.succeed({ diff: large ? longDiff : "short" }),
+    ),
+    ci_logs: McpToolAccess.reads(({ large }) =>
       Effect.succeed({ diff: large ? longDiff : "short" }),
     ),
   }),
@@ -734,26 +748,29 @@ it.effect("keeps small tool results intact and writes every byte of oversized re
     const small = yield* callTool("pull_request_read", { large: false });
     expect(small.structuredContent).toEqual({ diff: "short" });
 
-    const result = yield* callTool("pull_request_read", { large: true });
-    const { fullOutput, preview, truncated } = result.structuredContent as {
-      fullOutput: { path: string; bytes: number; lines: number };
-      preview: string;
-      truncated: boolean;
-    };
-    expect(truncated).toBe(true);
-    expect(preview).toContain("--- a/file");
-    expect(result.content[0]).toMatchObject({
-      type: "text",
-      text: expect.stringContaining(fullOutput.path),
-    });
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
-      MAX_INLINE_TOOL_OUTPUT_BYTES,
-    );
-    const fs = yield* FileSystem.FileSystem;
-    const saved = yield* fs.readFileString(fullOutput.path);
-    expect(decodeJsonText(saved)).toEqual({ diff: longDiff });
-    expect(Buffer.byteLength(saved)).toBe(fullOutput.bytes);
-    expect(saved.split("\n").length - 1).toBe(fullOutput.lines);
+    for (const name of ["pull_request_read", "t3_thread_list", "ci_logs"]) {
+      const result = yield* callTool(name, { large: true });
+      const { fullOutput, preview, truncated } = result.structuredContent as {
+        fullOutput: { path: string; bytes: number; lines: number };
+        preview: string;
+        truncated: boolean;
+      };
+      expect(truncated).toBe(true);
+      expect(preview).toContain("--- a/file");
+      expect(result.content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining(fullOutput.path),
+      });
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(
+        MAX_INLINE_TOOL_OUTPUT_BYTES,
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const saved = yield* fs.readFileString(fullOutput.path);
+      expect(decodeJsonText(saved)).toEqual({ diff: longDiff });
+      expect(Buffer.byteLength(saved)).toBe(fullOutput.bytes);
+      expect(saved.split("\n").length - 1).toBe(fullOutput.lines);
+      expect((yield* fs.stat(fullOutput.path)).mode & 0o777).toBe(0o600);
+    }
   }).pipe(Effect.provide(layerSpillProbe)),
 );
 

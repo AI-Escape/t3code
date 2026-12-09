@@ -3,8 +3,8 @@
  * turn-end guard hook (defaults/lib/turn-guard) sends a turn that says
  * it waits, with none of these set, back once to set what fits.
  */
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
-import { ThreadId } from "@t3tools/contracts";
+import type { OrchestrationV2Subagent, OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { isOrchestrationV2WorkActive, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -22,6 +22,7 @@ export type WakeSourceKind =
   | "run-watch"
   | "reply-watch"
   | "background"
+  | "child-task"
   | "handoff"
   | "release"
   | "thread-wait";
@@ -64,6 +65,9 @@ export interface WakeInputs {
     readonly title: string;
   }>;
   readonly legacyWakes: number;
+  readonly childTasks: ReadonlyArray<
+    Pick<OrchestrationV2Subagent, "origin" | "status" | "title" | "id" | "completionWake">
+  >;
   readonly runWatches: ReadonlyArray<{
     readonly threadId: string;
     readonly name: string | null;
@@ -107,6 +111,15 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
   }
   for (const task of shell.pendingBackgroundTasks ?? []) {
     sources.push({ kind: "background", detail: clip(task.description ?? task.kind) });
+  }
+  for (const task of input.childTasks) {
+    if (
+      task.origin === "app_owned" &&
+      task.completionWake === "always" &&
+      isOrchestrationV2WorkActive(task.status)
+    ) {
+      sources.push({ kind: "child-task", detail: clip(task.title ?? task.id) });
+    }
   }
   if (shell.blockedOnThreadWait === true)
     sources.push({ kind: "thread-wait", detail: "t3_thread_wait" });
@@ -153,6 +166,12 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
   const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
   return wakeSourcesOf({
     shell,
+    childTasks: yield* threads
+      .getThreadRecords(ThreadId.make(threadId), ["subagents"], { omitSettledSubagents: true })
+      .pipe(
+        Effect.map((records) => records.subagents),
+        Effect.orElseSucceed(() => []),
+      ),
     scheduled,
     legacyWakes: (yield* store.wakes(threadId).pipe(Effect.orElseSucceed(() => []))).length,
     runWatches: runWatch._tag === "Some" ? yield* runWatch.value.watches : [],

@@ -778,30 +778,36 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           answeredAt: entry.resolvedAt,
           threadId: thread.id,
           threadTitle: thread.title,
-          question: canSpill ? questionText : questionText.replaceAll(/\s+/g, " ").slice(0, 160),
-          answer: canSpill ? answer : answer.replaceAll(/\s+/g, " "),
+          question: questionText,
+          answer,
           isNote: !(labels.has(answer) || picked.every((part) => labels.has(part))),
         });
       }
       // Notes only unless asked: every new thread calls this, and with every
       // "Approve + merge when green" pick it returned ~160 KB (usa-rs,
       // 2026-10-30, 341 of 503 entries were picks).
-      const needle = input.search?.trim().toLowerCase() ?? "";
+      const terms = [...new Set(input.search?.trim().toLowerCase().split(/\s+/u).filter(Boolean))];
+      const ranked = decisions
+        .map((entry) => {
+          if (terms.length === 0) return { entry, matches: 0 };
+          const fields = [entry.question, entry.answer, entry.threadTitle].map((text) =>
+            text.toLowerCase(),
+          );
+          const matches = terms.filter((term) => fields.some((text) => text.includes(term))).length;
+          return { entry, matches };
+        })
+        .filter(({ matches }) => terms.length === 0 || matches > 0)
+        .sort(
+          (left, right) =>
+            right.matches - left.matches ||
+            right.entry.answeredAt.localeCompare(left.entry.answeredAt),
+        );
       const seen = new Set<string>();
       const kept: typeof decisions = [];
       let omittedPicks = 0;
       let size = 0;
       let truncated = false;
-      for (const entry of decisions.toSorted((left, right) =>
-        right.answeredAt.localeCompare(left.answeredAt),
-      )) {
-        if (
-          needle !== "" &&
-          ![entry.question, entry.answer, entry.threadTitle].some((text) =>
-            text.toLowerCase().includes(needle),
-          )
-        )
-          continue;
+      for (const { entry } of ranked) {
         if (!entry.isNote && input.picks !== true) {
           omittedPicks += 1;
           continue;
@@ -809,19 +815,28 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         const key = `${entry.question}\u0000${entry.answer}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        if (canSpill) {
-          kept.push(entry);
+        if (input.limit !== undefined && kept.length >= input.limit) {
+          truncated = true;
           continue;
         }
-        const short = {
-          ...entry,
-          question: entry.question.slice(0, 120),
-          answer: entry.answer.slice(0, 800),
-        };
-        size += short.question.length + short.answer.length + short.threadTitle.length + 120;
-        if (size > 20_000) {
+        const question =
+          input.full === true
+            ? entry.question
+            : entry.question.replaceAll(/\s+/g, " ").slice(0, 160).toWellFormed();
+        const answer =
+          canSpill || input.full === true
+            ? entry.answer
+            : entry.answer.replaceAll(/\s+/g, " ").slice(0, 800).toWellFormed();
+        const short = { ...entry, question, answer };
+        if (question.length < entry.question.length || answer.length < entry.answer.length) {
           truncated = true;
-          break;
+        }
+        if (!canSpill) {
+          size += question.length + answer.length + entry.threadTitle.length + 120;
+          if (size > 20_000) {
+            truncated = true;
+            break;
+          }
         }
         kept.push(short);
       }

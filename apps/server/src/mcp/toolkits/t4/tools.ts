@@ -136,15 +136,17 @@ const DecisionEntry = Schema.Struct({
 const DecisionsTool = Tool.make("t3_decisions", {
   ...common,
   description:
-    'The user\'s typed answers to ask-user questions - notes they wrote instead of picking an option, each a standing rule - newest first: this project (or `all` projects) over the last `days` (default 14). `picks` adds the plain option picks ("Approve", "Merge"); `search` keeps entries whose question, answer or thread title contain it.',
+    "The user's question-card notes (standing rules) in this project, last 14 days. `all`: all projects; `picks`: include option picks. `search`: case-insensitive OR across question, answer and title; most matches, then newest.",
   parameters: Schema.Struct({
     days: Schema.optional(Schema.Number),
     all: Schema.optional(Schema.Boolean),
-    picks: Schema.optional(
-      Schema.Boolean.annotate({ description: "Include option picks too (default: notes only)." }),
-    ),
-    search: Schema.optional(
-      Schema.String.annotate({ description: "Case-insensitive text to filter by." }),
+    picks: Schema.optional(Schema.Boolean),
+    search: Schema.optional(Schema.String),
+    limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+    full: Schema.optional(
+      Schema.Boolean.annotate({
+        description: "Full questions, not 160-char previews; large output saved to file.",
+      }),
     ),
   }),
   success: Schema.Struct({
@@ -154,7 +156,7 @@ const DecisionsTool = Tool.make("t3_decisions", {
     }),
     truncated: Schema.Boolean.annotate({
       description:
-        "Older entries were cut to keep the answer short; narrow with `search` or `days`.",
+        "Text or entries were shortened; pass `full: true`, remove `limit` or narrow `search` and `days` to recover them.",
     }),
   }),
 })

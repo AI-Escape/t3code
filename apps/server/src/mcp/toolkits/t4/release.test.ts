@@ -4,6 +4,9 @@ import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as FileSystem from "effect/FileSystem";
+import * as ServerConfig from "../../../config.ts";
 import { McpSchema, McpServer } from "effect/ai";
 import { describe } from "vite-plus/test";
 
@@ -238,12 +241,79 @@ const call = (as: ThreadId, name: string, args: Record<string, unknown>) =>
         Effect.provideService(McpSchema.McpServerClient, client),
       );
     const text = result.content[0];
-    const body = text?.type === "text" ? JSON.parse(text.text) : undefined;
+    const body =
+      result.structuredContent ?? (text?.type === "text" ? JSON.parse(text.text) : undefined);
     return { isError: result.isError === true, body: result.structuredContent ?? body } as {
       isError: boolean;
       body: any;
     };
   });
+
+it.effect(
+  "decision search ranks all matching terms before slicing and recovers full questions on demand",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE orchestration_v2_projection_runtime_requests (
+      thread_id TEXT, node_id TEXT, kind TEXT, status TEXT, resolved_at TEXT, payload_json TEXT)`;
+      yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+      node_id TEXT, type TEXT, payload_json TEXT)`;
+      const fullQuestion = "Review ".repeat(5000) + "Oura Home";
+      const entries = [
+        {
+          id: "older",
+          time: "2026-01-01T01:00:00.000Z",
+          question: fullQuestion,
+          answer: "Health rule",
+        },
+        { id: "newer", time: "2026-01-01T02:00:00.000Z", question: "Health", answer: "Newer note" },
+        {
+          id: "pick",
+          time: "2026-01-01T03:00:00.000Z",
+          question: "Health Oura Home",
+          answer: "Approve",
+        },
+      ];
+      for (const entry of entries) {
+        yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests VALUES (${OWNER}, ${entry.id},
+        'user_input', 'resolved', ${entry.time}, ${JSON.stringify({ id: entry.id, answers: { "0": entry.answer } })})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (${entry.id}, 'user_input_request',
+        ${JSON.stringify({ requestId: entry.id, questions: [{ id: "0", question: entry.question, options: [{ label: "Approve" }] }] })})`;
+      }
+      const compact = yield* call(OWNER, "t3_decisions", { search: "HEALTH oura home", limit: 1 });
+      expect(compact.body).toMatchObject({
+        decisions: [{ answer: "Health rule", question: fullQuestion.slice(0, 160) }],
+        omittedPicks: 1,
+        truncated: true,
+      });
+      expect(compact.body.decisions).toHaveLength(1);
+      const all = yield* call(OWNER, "t3_decisions", { search: "Health Oura Home" });
+      expect(all.body.decisions.map((row: { answer: string }) => row.answer)).toEqual([
+        "Health rule",
+        "Newer note",
+      ]);
+      const full = yield* call(OWNER, "t3_decisions", { search: "Health Oura Home", full: true });
+      expect(full.body.truncated).toBe(true);
+      const fs = yield* FileSystem.FileSystem;
+      const saved = yield* fs.readFileString(full.body.fullOutput.path);
+      expect(JSON.parse(saved)).toMatchObject({
+        decisions: [{ question: fullQuestion, answer: "Health rule" }, { answer: "Newer note" }],
+        omittedPicks: 1,
+        truncated: false,
+      });
+      const stat = yield* fs.stat(full.body.fullOutput.path);
+      expect(stat.mode & 0o777).toBe(0o600);
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-decisions-test-" }),
+          ),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
 
 it.effect(
   "an owner's handoff queues its PR; the release manager moves it and owners hear once",

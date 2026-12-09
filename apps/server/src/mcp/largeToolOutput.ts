@@ -18,6 +18,8 @@ export const SPILLED_TOOL_NAMES = new Set([
   "pull_request_read",
   "preview_snapshot",
   "t3_thread_read",
+  "t3_thread_list",
+  "ci_logs",
   "t3_decisions",
   "release_queue",
 ]);
