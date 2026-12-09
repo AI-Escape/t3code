@@ -1,7 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -57,6 +58,11 @@ const CHILD = ThreadId.make("t4-child-0001");
 const BRANCH_PM = ThreadId.make("t4-pm-0001");
 const CHILD2 = ThreadId.make("t4-child-0002");
 const LAUNCHER_PM = ThreadId.make("t4-pm-0002");
+const CROSS_PARENT = ThreadId.make("t4-parent-cross");
+const GRANDCHILD = ThreadId.make("t4-grandchild-0001");
+const MID_PARENT = ThreadId.make("t4-midparent-0001");
+const RM_CHILD = ThreadId.make("t4-rm-child-0001");
+const OTHER_PROJECT = ProjectId.make("project:other-pm");
 const linkedTo = (number: number, baseBranch: string) => ({
   host: "github.com",
   repository: "acme/app",
@@ -125,6 +131,35 @@ const shells = new Map([
     },
   ],
   [
+    CROSS_PARENT,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(CROSS_PARENT),
+      projectId: OTHER_PROJECT,
+      title: "Home dashboard rollout",
+    },
+  ],
+  [
+    MID_PARENT,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(MID_PARENT),
+      title: "Sub-PM: batch 1",
+    },
+  ],
+  [
+    GRANDCHILD,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(GRANDCHILD),
+      title: "AI-232 Child fix",
+    },
+  ],
+  [
+    RM_CHILD,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(RM_CHILD),
+      title: "Fix merge conflict",
+    },
+  ],
+  [
     RM,
     {
       ...McpToolAccessTestkit.liveThreadShell(RM),
@@ -162,6 +197,14 @@ const scopeOf = (threadId: ThreadId): McpInvocationContext.McpInvocationScope =>
 const delivered: Array<{ to: string; text: string; notice: boolean; patient: boolean }> = [];
 const dispatched: Array<{ type: string; threadId?: string; number?: number; watching?: boolean }> =
   [];
+const threadRecords = new Map<
+  string,
+  {
+    readonly messages: ReadonlyArray<Record<string, unknown>>;
+    readonly runtimeRequests: ReadonlyArray<Record<string, unknown>>;
+    readonly turnItems: ReadonlyArray<Record<string, unknown>>;
+  }
+>();
 
 const ledgerLayer = Layer.effect(
   T4Ledger.T4Ledger,
@@ -195,7 +238,12 @@ const layer = McpHttpServer.layerT4Toolkit.pipe(
     Layer.mergeAll(
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: (id) => Effect.succeed(shells.get(id as ThreadId) ?? null),
-        getProjectThreadRecords: () => Effect.fail("no records" as never),
+        getProjectThreadRecords: (thread) => {
+          const found = threadRecords.get(`${thread.projectId}:${thread.threadId}`);
+          return found === undefined
+            ? Effect.fail("no records" as never)
+            : Effect.succeed(found as never);
+        },
         dispatch: (command) =>
           Effect.sync(() => {
             dispatched.push(command as never);
@@ -528,5 +576,185 @@ it.effect(
         prs: [{ pr: 4301, state: "merged", owner: "USA-9 Fix" }],
       });
       expect(delivered).toEqual([]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "a child handoff to the release manager carries its parent's verified approval when the child has none (AI-232)",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const projectId = McpToolAccessTestkit.liveThreadShell(OWNER).projectId;
+      const at = DateTime.makeUnsafe("2026-12-08T05:00:00.000Z");
+      const earlier = DateTime.makeUnsafe("2026-12-08T04:55:00.000Z");
+      threadRecords.clear();
+
+      // Cross-project parent holds both a resolved card answer (+ its async-answer echo) and a typed message.
+      threadRecords.set(`${OTHER_PROJECT}:${CROSS_PARENT}`, {
+        runtimeRequests: [
+          {
+            id: "req-plan-1",
+            kind: "user_input",
+            status: "resolved",
+            resolvedAt: at,
+            answers: { q1: "Approve" },
+          },
+        ],
+        turnItems: [
+          {
+            type: "user_input_request",
+            requestId: "req-plan-1",
+            questions: [{ id: "q1", header: "Plan", question: "Ship all 5 batches?" }],
+          },
+        ],
+        messages: [
+          {
+            id: "async-answer:req-plan-1",
+            role: "user",
+            createdBy: "user",
+            text: "> Ship all 5 batches?\nApprove",
+            createdAt: at,
+          },
+          {
+            id: "msg-user-1",
+            role: "user",
+            createdBy: "user",
+            text: "Approve all 5 batches",
+            createdAt: earlier,
+          },
+        ],
+      });
+
+      // Child has only an agent launch prompt and an automated PR-watch notification (no direct user message).
+      threadRecords.set(`${projectId}:${CHILD2}`, {
+        runtimeRequests: [],
+        turnItems: [],
+        messages: [
+          {
+            id: "msg-launch",
+            role: "user",
+            createdBy: "agent",
+            senderThreadId: CROSS_PARENT,
+            text: "Own PR #49",
+            createdAt: at,
+          },
+          {
+            id: "msg-pr-watch",
+            role: "user",
+            createdBy: "user",
+            notification: { source: { kind: "monitor" }, outcome: "updated", summary: "merged" },
+            text: "Pull request #59 was merged",
+            createdAt: at,
+          },
+        ],
+      });
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: CROSS_PARENT,
+        fromTitle: "Home dashboard rollout",
+        toThreadId: CHILD2,
+        projectId,
+        summary: "Own PR #49",
+      });
+
+      delivered.length = 0;
+      const res = yield* call(CHILD2, "t3_handoff", { message: "PR #49 green, ready to merge" });
+      expect(res.isError).toBe(false);
+      expect(delivered).toHaveLength(1);
+      const childText = delivered[0]!.text;
+      expect(childText).toContain(
+        'The user\'s latest word in parent thread "Home dashboard rollout"',
+      );
+      expect(childText).toContain("parent-thread approval");
+      expect(childText).toContain('answered "Ship all 5 batches?": "Approve"');
+      expect(childText).toContain('typed: "Approve all 5 batches"');
+      expect(childText).not.toContain("> Ship all 5 batches?");
+
+      // Grandchild walks past a silent intermediate parent to the grandparent.
+      threadRecords.set(`${projectId}:${MID_PARENT}`, {
+        runtimeRequests: [],
+        turnItems: [],
+        messages: [],
+      });
+      threadRecords.set(`${projectId}:${GRANDCHILD}`, {
+        runtimeRequests: [],
+        turnItems: [],
+        messages: [],
+      });
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: CROSS_PARENT,
+        fromTitle: "Home dashboard rollout",
+        toThreadId: MID_PARENT,
+        projectId,
+        summary: "Coordinate batch 1",
+      });
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: MID_PARENT,
+        fromTitle: "Sub-PM: batch 1",
+        toThreadId: GRANDCHILD,
+        projectId,
+        summary: "Own AI-232",
+      });
+      delivered.length = 0;
+      yield* call(GRANDCHILD, "t3_handoff", { message: "PR #60 green" });
+      expect(delivered[0]!.text).toContain(
+        'The user\'s latest word in ancestor thread "Home dashboard rollout"',
+      );
+      expect(delivered[0]!.text).toContain("parent-thread approval");
+
+      // Once the child has its own direct user word, it uses its own and does not attach parent's.
+      threadRecords.set(`${projectId}:${CHILD2}`, {
+        runtimeRequests: [],
+        turnItems: [],
+        messages: [
+          {
+            id: "msg-direct",
+            role: "user",
+            createdBy: "user",
+            text: "Hold off until tomorrow",
+            createdAt: at,
+          },
+        ],
+      });
+      delivered.length = 0;
+      yield* call(CHILD2, "t3_handoff", { message: "PR #50 update" });
+      expect(delivered[0]!.text).toContain("The user's latest word in this thread");
+      expect(delivered[0]!.text).toContain('typed: "Hold off until tomorrow"');
+      expect(delivered[0]!.text).not.toContain("parent-thread approval");
+
+      // A child spawned by the release manager never inherits the release manager's own messages.
+      threadRecords.set(`${projectId}:${RM}`, {
+        runtimeRequests: [],
+        turnItems: [],
+        messages: [
+          {
+            id: "msg-rm-old",
+            role: "user",
+            createdBy: "user",
+            text: "Force merge PR #1",
+            createdAt: earlier,
+          },
+        ],
+      });
+      threadRecords.set(`${projectId}:${RM_CHILD}`, {
+        runtimeRequests: [],
+        turnItems: [],
+        messages: [],
+      });
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: RM,
+        fromTitle: "Release manager — app",
+        toThreadId: RM_CHILD,
+        projectId,
+        summary: "Fix conflict",
+      });
+      delivered.length = 0;
+      yield* call(RM_CHILD, "t3_handoff", { message: "PR #61 rebased" });
+      expect(delivered[0]!.text).not.toContain("Force merge PR #1");
+      expect(delivered[0]!.text).not.toContain("parent-thread approval");
+      threadRecords.clear();
     }).pipe(Effect.provide(layer)),
 );

@@ -33,12 +33,24 @@ function requesterClosed(
   );
 }
 
+/** A target that is archived or deleted cannot receive or answer a handoff (AI-232). */
+function targetClosed(
+  entry: Pick<T4Store.T4Handoff, "toThreadId">,
+  byId: ReadonlyMap<string, Shell>,
+): boolean {
+  const to = byId.get(entry.toThreadId);
+  return to === undefined || to.deletedAt !== null || to.archivedAt !== null;
+}
+
 /** Open entries that still bind someone. */
 function liveEntries(
   entries: ReadonlyArray<T4Store.T4Handoff>,
   byId: ReadonlyMap<string, Shell>,
 ): ReadonlyArray<T4Store.T4Handoff> {
-  return entries.filter((entry) => entry.settledAt === null && !requesterClosed(entry, byId));
+  return entries.filter(
+    (entry) =>
+      entry.settledAt === null && !requesterClosed(entry, byId) && !targetClosed(entry, byId),
+  );
 }
 
 /** The standing role a thread holds (AI-140), if any. */
