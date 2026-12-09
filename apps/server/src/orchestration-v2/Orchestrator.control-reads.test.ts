@@ -893,8 +893,23 @@ it.effect(
           );
         }
       }
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("workspace-control"),
+        threadId,
+        worktreePath: "/new-repo",
+      });
+      const thread = yield* projections.getThread(threadId);
+      assert.equal(thread.title, "After");
+      assert.equal(thread.modelSelection.model, "gpt-6");
+      assert.equal(thread.runtimeMode, "approval-required");
+      assert.deepEqual(
+        (yield* projections.getThreadProviderContext(threadId)).providerSessions,
+        [],
+      );
       // t4 fork: a multi-select question asked as a message (Claude under
       // T4_CLAUDE_QUESTIONS_AS_MESSAGES) is answered with a list of picks.
+      // Runs after workspace-control because message-mode answers start an active turn.
       {
         const requestId = RuntimeRequestId.make("request:multi");
         const nodeId = NodeId.make("node:multi");
@@ -997,20 +1012,6 @@ it.effect(
           "> What next?\n\n- Prep, USA-1\n- USA-2",
         );
       }
-      yield* orchestrator.dispatch({
-        type: "thread.metadata.update",
-        commandId: CommandId.make("workspace-control"),
-        threadId,
-        worktreePath: "/new-repo",
-      });
-      const thread = yield* projections.getThread(threadId);
-      assert.equal(thread.title, "After");
-      assert.equal(thread.modelSelection.model, "gpt-6");
-      assert.equal(thread.runtimeMode, "approval-required");
-      assert.deepEqual(
-        (yield* projections.getThreadProviderContext(threadId)).providerSessions,
-        [],
-      );
       yield* sql`INSERT INTO orchestration_v2_projection_turn_items
         (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
           type, status, ordinal, updated_at, payload_json)

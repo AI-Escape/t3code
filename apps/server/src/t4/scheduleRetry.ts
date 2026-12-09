@@ -17,16 +17,3 @@ export const onceRetryAt = (
   if (!task.enabled || task.schedule.type !== "once" || minutes === undefined) return null;
   return DateTime.formatIso(DateTime.makeUnsafe(nowMs + minutes * 60_000));
 };
-
-/** The message ids a scheduled or manual fire at `lastRunAt` was sent as (ScheduledTaskService's fire key). */
-export const scheduledFireMessageIds = (
-  taskId: string,
-  lastRunAt: string,
-): ReadonlyArray<string> => {
-  const ms = Date.parse(lastRunAt);
-  return Number.isFinite(ms)
-    ? (["scheduled", "manual"] as const).map(
-        (trigger) => `scheduled-task-message:${taskId}:${ms}:${trigger}`,
-      )
-    : [];
-};

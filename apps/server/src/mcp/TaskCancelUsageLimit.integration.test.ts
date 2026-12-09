@@ -661,7 +661,8 @@ const withListedDelegate = <A, E>(
         issuedAt: 1,
       });
       const owner = scopeOf(parentThreadId);
-      const listed = yield* service.listThreads(owner, { allProjects: true });
+      // t4 fork (AI-93): compact rows omit pendingBackgroundTasks unless detail: true.
+      const listed = yield* service.listThreads(owner, { allProjects: true, detail: true });
       const pending = listed.threads.find(
         (thread) => thread.threadId === parentThreadId,
       )!.pendingBackgroundTasks;
