@@ -191,9 +191,11 @@ const makeSharedProfiles = Effect.fn("makeSharedProfiles")(function* () {
     const profileDirectory = path.join(directory, name);
     const acpDirectory = path.join(profileDirectory, "antigravity-acp");
     yield* fs.makeDirectory(acpDirectory, { recursive: true });
+    const sharedLogin = makeAntigravitySharedLogin({ instanceId, profileDirectory, sharedPath });
+    yield* Effect.addFinalizer(() => Effect.sync(() => sharedLogin.stopWatching()));
     return {
       token: path.join(acpDirectory, "antigravity-oauth-token"),
-      sharedLogin: makeAntigravitySharedLogin({ instanceId, profileDirectory, sharedPath }),
+      sharedLogin,
     };
   });
   return { fs, sharedPath, first: yield* profile("first"), other: yield* profile("other") };
@@ -283,6 +285,64 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       assert.isFalse(yield* fs.exists(first.token));
       assert.equal(yield* fs.readFileString(other.token), "shared credential");
     }),
+  );
+
+  it.effect(
+    "promotes an atomic-rename code login and clears shared logout even after the symlink was replaced",
+    () =>
+      Effect.gen(function* () {
+        const { fs, sharedPath, first, other } = yield* makeSharedProfiles();
+        yield* first.sharedLogin.ensureLink();
+        yield* other.sharedLogin.ensureLink();
+        yield* fs.writeFileString(sharedPath, "original credential");
+
+        // Simulate agy 1.5.27 replacing the symlink via atomic temp-file rename on login,
+        // and calling ensureLink again during post-login runtime startup inside signIn.
+        const atomicLogin = Effect.gen(function* () {
+          const tmp = `${first.token}.tmp`;
+          yield* fs.writeFileString(tmp, "atomic replacement credential");
+          yield* fs.rename(tmp, first.token);
+          yield* first.sharedLogin.ensureLink();
+        }).pipe(Effect.orDie);
+
+        const harness = yield* makeHarness({
+          codeLogin: true,
+          sharedLogin: first.sharedLogin,
+          nativeLogout: fs.remove(first.token).pipe(Effect.orDie),
+          finishCodeLogin: atomicLogin,
+        });
+
+        const login = yield* harness.auth.controller.start(owner);
+        const waiting = yield* Effect.raceFirst(
+          phase(harness.auth, "waiting"),
+          phase(harness.auth, "failed"),
+        );
+        assert.equal(waiting.phase, "waiting", waiting.message ?? undefined);
+        yield* harness.auth.controller.respond!(owner, {
+          instanceId,
+          flowId: login.flowId!,
+          interactionId: login.flowId!,
+          response: { type: "credentials", values: { code: "test-code" } },
+        });
+        yield* Deferred.succeed(harness.authenticated, undefined);
+        yield* Deferred.succeed(harness.discovered, undefined);
+        const signedIn = yield* Effect.raceFirst(
+          phase(harness.auth, "succeeded"),
+          phase(harness.auth, "failed"),
+        );
+        assert.equal(signedIn.phase, "succeeded", signedIn.message ?? undefined);
+        assert.equal(yield* fs.readLink(first.token), sharedPath);
+        assert.equal(yield* fs.readFileString(sharedPath), "atomic replacement credential");
+        assert.equal(yield* fs.readFileString(other.token), "atomic replacement credential");
+
+        // Simulate agy 1.5.27 replacing the symlink again before native logout runs.
+        const detachedTmp = `${first.token}.detached`;
+        yield* fs.writeFileString(detachedTmp, "detached credential");
+        yield* fs.rename(detachedTmp, first.token);
+        yield* harness.auth.controller.logout(Effect.void);
+        assert.isFalse(yield* fs.exists(sharedPath));
+        assert.equal(yield* fs.readLink(first.token), sharedPath);
+      }),
   );
 
   it.effect("signs in through the CLI's code login, then authenticates a fresh process", () =>

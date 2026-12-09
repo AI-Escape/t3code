@@ -462,6 +462,13 @@ export const AntigravityDriver: ProviderDriver<
             sharedPath: path.normalize(sharedLoginPath),
           })
         : undefined;
+    if (sharedLogin !== undefined) {
+      yield* Scope.addFinalizer(
+        driverScope,
+        Effect.sync(() => sharedLogin.stopWatching()),
+      );
+      sharedLogin.startWatching();
+    }
     // Only a session reports whether agy offers Auto, so keep the last answer across restarts.
     const runtimeModesPath = path.join(profileDirectory, "t3-runtime-modes.json");
     const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
