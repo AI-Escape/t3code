@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   readToolOutputImage,
@@ -102,15 +103,14 @@ function strip(
 }
 
 /** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served.
- * Read-file previews use viewedImagePath, and context handoffs skip tools. */
+ * A viewedImagePath previews the file itself, so its item serves none; context handoffs skip tools. */
 export function stripUnservedToolOutputImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
   if (item.type !== "dynamic_tool" || typeof item.output !== "object" || item.output === null) {
     return item;
   }
-  // t4 fork: a Read of an image file previews from viewedImagePath, so its copy is not served.
-  const served = item.viewedImagePath === undefined ? undefined : [];
+  const served = viewedImagePreviewPath(item.viewedImagePath) === undefined ? undefined : [];
   const output = strip(item.output, undefined, { output: item.output, served }, 0);
   return output === item.output ? item : { ...item, output };
 }

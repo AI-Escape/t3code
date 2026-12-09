@@ -32,11 +32,11 @@ export function MarkdownCopyBlock({ code }: { code: string }) {
         size="sm"
         className="shrink-0 self-center select-none"
         data-thread-find-ignore=""
-        aria-label={isCopied ? gt("Copied") : gt("Copy")}
+        aria-label={isCopied ? gt`Copied` : gt`Copy`}
         onClick={() => copyToClipboard(value)}
       >
         {isCopied ? <CheckIcon /> : <CopyIcon />}
-        {isCopied ? gt("Copied") : gt("Copy")}
+        {isCopied ? gt`Copied` : gt`Copy`}
       </Button>
     </div>
   );
