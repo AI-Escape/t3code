@@ -2158,12 +2158,17 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         Layer.build,
       );
       const httpClient = yield* HttpClient.HttpClient;
-      const session = (token: string, exposure?: "deferred" | "deferred-proxy") =>
+      const session = (
+        token: string,
+        exposure?: "deferred" | "deferred-proxy",
+        extraHeaders?: Record<string, string>,
+      ) =>
         Effect.gen(function* () {
           const headers = {
             accept: "application/json, text/event-stream",
             authorization: `Bearer ${token}`,
             ...(exposure === undefined ? {} : { "t3-tool-exposure": exposure }),
+            ...extraHeaders,
           };
           const initialize = yield* httpClient.post("/mcp", {
             headers,
@@ -2230,9 +2235,18 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
 
       const deferring = yield* session("deferringToken", "deferred");
       const proxying = yield* session("proxyToken", "deferred-proxy");
+      const direct = yield* session("otherToken", undefined, { "t3-direct-tools": "1" });
       const other = yield* session("otherToken");
       expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
-      expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
+      // t4 fork (AI-230): deferred-proxy (Antigravity) keeps T4_ALWAYS_LOAD tools direct too.
+      expect(yield* proxying.listed).toEqual([
+        "delegate_task",
+        "schedule_task",
+        "tool_call",
+        "tool_search",
+      ]);
+      // t4 fork (AI-163/AI-200): Codex's t3-direct-tools server keeps T4_ALWAYS_LOAD direct.
+      expect(yield* direct.listed).toEqual(["delegate_task", "schedule_task"]);
       expect(yield* other.listed).toEqual([
         "delegate_task",
         "device_close",
@@ -2268,7 +2282,12 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           },
         ],
       });
-      expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
+      expect(yield* proxying.listed).toEqual([
+        "delegate_task",
+        "schedule_task",
+        "tool_call",
+        "tool_search",
+      ]);
 
       expect(
         (yield* proxying.call("tool_search", { query: "remind me tomorrow" })).result

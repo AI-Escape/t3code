@@ -59,6 +59,8 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   readonly clientCapabilities?: AcpSessionRuntime.AcpSessionRuntimeOptions["clientCapabilities"];
   /** Conversational sessions only; helpers and probes leave the system prompt untouched. */
   readonly sessionSystemPromptAppend?: string;
+  /** t4 fork (AI-230): keep named client MCP servers eager on `agy acp` 1.5.26+. */
+  readonly eagerMcpServers?: ReadonlyArray<string>;
   readonly authMethod?: AntigravityAuthMethod;
 }
 
@@ -77,6 +79,8 @@ function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<numbe
 
 // `agy acp` 1.5.1 offers every model to every ACP client; older runtimes allowlist editors.
 export const OPEN_MODEL_ACCESS_RELEASE = [1, 5, 1] as const;
+// `agy acp` 1.5.26 loads client MCP servers lazily unless listed in `_meta.antigravity.eagerMcpServers`.
+const LAZY_CLIENT_MCP_RELEASE = [1, 5, 26] as const;
 // `agy acp` 1.5.0 steers a running turn with the next prompt; the 1.4 harness queues it.
 const PROMPT_STEERING_RELEASE = [1, 5, 0] as const;
 
@@ -107,10 +111,23 @@ export const antigravityAppendsSystemPrompt = (
 export function antigravitySessionMeta(
   initializeResult: EffectAcpSchema.InitializeResponse,
   systemPromptAppend?: string,
+  eagerMcpServers?: ReadonlyArray<string>,
 ): EffectAcpSchema.NewSessionRequest["_meta"] | undefined {
-  return systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
-    ? { antigravity: { systemPrompt: { append: systemPromptAppend } } }
-    : undefined;
+  const parsed = parseAntigravityVersion(initializeResult.agentInfo?.version);
+  const includeEagerMcp =
+    eagerMcpServers !== undefined &&
+    eagerMcpServers.length > 0 &&
+    parsed !== undefined &&
+    compareVersions(parsed, LAZY_CLIENT_MCP_RELEASE) >= 0;
+  const includeAppend =
+    systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult);
+  if (!includeAppend && !includeEagerMcp) return undefined;
+  return {
+    antigravity: {
+      ...(includeAppend ? { systemPrompt: { append: systemPromptAppend } } : {}),
+      ...(includeEagerMcp ? { eagerMcpServers: [...eagerMcpServers] } : {}),
+    },
+  };
 }
 
 export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
@@ -131,7 +148,11 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
       acceptsUnadvertisedHttpMcp: true,
       clientInfo: { name: "t3-code", title: "T3 Code", version: packageJson.version },
       sessionMeta: (initializeResult) =>
-        antigravitySessionMeta(initializeResult, input.sessionSystemPromptAppend),
+        antigravitySessionMeta(
+          initializeResult,
+          input.sessionSystemPromptAppend,
+          input.eagerMcpServers,
+        ),
       clientCapabilities: {
         ...input.clientCapabilities,
         // Advertising writes swaps the agent's diff edits for whole-file client_edit_file.

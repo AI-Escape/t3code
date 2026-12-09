@@ -2070,6 +2070,12 @@ const layerDeferredListing = McpServer.visibility(
       if (mode === undefined || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }
+      if (
+        mode === "deferred-proxy" &&
+        (T4_ALWAYS_LOAD.has(target) || target === "request_user_input_async")
+      ) {
+        return true;
+      }
       return exposure.isListed(providerSessionId, target, mode);
     });
   }),

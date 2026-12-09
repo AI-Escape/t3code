@@ -84,6 +84,28 @@ describe("Antigravity system prompt append", () => {
         : undefined,
     );
   });
+
+  it("sends eagerMcpServers only on agy acp 1.5.26+ (t4 AI-230)", () => {
+    const oldInit = {
+      protocolVersion: 1,
+      agentInfo: { name: "agy", version: "1.5.23" },
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    };
+    const newInit = {
+      protocolVersion: 1,
+      agentInfo: { name: "agy", version: "1.5.27" },
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    };
+    expect(antigravitySessionMeta(oldInit, "<append/>", ["t3-code"])).toEqual({
+      antigravity: { systemPrompt: { append: "<append/>" } },
+    });
+    expect(antigravitySessionMeta(newInit, "<append/>", ["t3-code"])).toEqual({
+      antigravity: {
+        systemPrompt: { append: "<append/>" },
+        eagerMcpServers: ["t3-code"],
+      },
+    });
+  });
 });
 
 describe("Antigravity Auto", () => {

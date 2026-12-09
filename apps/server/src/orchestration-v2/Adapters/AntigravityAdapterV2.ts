@@ -20,6 +20,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { buildT4AntigravitySystemPromptAppend } from "../../t4/antigravityInstructions.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -179,7 +180,12 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            // t4 fork (AI-230): protect fleet/client instructions from Antigravity's rules budget
+            // via systemPrompt.append and keep `t3-code`'s core tools eager on 1.5.26+.
+            sessionSystemPromptAppend: buildT4AntigravitySystemPromptAppend(
+              PULL_REQUEST_LINKING_INSTRUCTIONS,
+            ),
+            eagerMcpServers: ["t3-code"],
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
