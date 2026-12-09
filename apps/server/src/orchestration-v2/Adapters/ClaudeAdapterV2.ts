@@ -12338,17 +12338,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             input.replayed !== true &&
             message.type === "system" &&
-            message.subtype === "task_notification" &&
-            (yield* isKnownOpaqueBackgroundTaskOnNativeThread(
-              liveQuery.nativeThreadId,
-              message.task_id,
-            ))
+            message.subtype === "task_notification"
           ) {
             const key = backgroundTaskKey(liveQuery.nativeThreadId, message.task_id);
             recentBackgroundTaskCompletions.delete(key);
             recentBackgroundTaskCompletions.set(key, yield* Clock.currentTimeMillis);
             const oldest = recentBackgroundTaskCompletions.keys().next();
-            if (recentBackgroundTaskCompletions.size > 256 && !oldest.done) {
+            if (recentBackgroundTaskCompletions.size > 2_048 && !oldest.done) {
               recentBackgroundTaskCompletions.delete(oldest.value);
             }
           }

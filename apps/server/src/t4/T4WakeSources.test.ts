@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId } from "@t3tools/contracts";
+import { NodeId, ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -26,6 +26,7 @@ const inputs = (over: Partial<WakeInputs> = {}): WakeInputs => ({
   shell: shell(),
   scheduled: [],
   legacyWakes: 0,
+  childTasks: [],
   runWatches: [],
   replyWatches: [],
   handoffs: [],
@@ -46,6 +47,7 @@ it.effect("reports an open release-manager handoff even without a watched or que
     ),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed({ ...shell({ id }), projectId } as never),
+      getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
     }),
   );
   return Effect.gen(function* () {
@@ -112,6 +114,29 @@ describe("wakeSourcesOf", () => {
       }),
     );
     assert.deepStrictEqual(result, ["card", "pr-watch", "background", "thread-wait"]);
+  });
+
+  it("counts unfinished async delegated tasks, not completed siblings or native tasks", () => {
+    const task = {
+      origin: "app_owned",
+      completionWake: "always",
+      title: "Build sibling",
+      id: NodeId.make("child-1"),
+      status: "running",
+    } as const;
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          childTasks: [
+            task,
+            { ...task, status: "completed" },
+            { ...task, origin: "provider_native" },
+            { ...task, completionWake: "settled_only" },
+          ],
+        }),
+      ).sources,
+      [{ kind: "child-task", detail: "Build sibling" }],
+    );
   });
 
   it("counts a PR on its way to production, not one shipped", () => {

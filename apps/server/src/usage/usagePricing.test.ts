@@ -53,6 +53,29 @@ describe("usage pricing", () => {
     expect(cacheSavingsUsd(table, record("example-model"), overrides)).toBe(1.5);
   });
 
+  it("uses a normalized model override unless the displayed variant has its own override", () => {
+    const table = parseRateTable({ "example-model": rate(1) });
+    const normalized = { ...record("example-model (high)", 99), rateModel: "example-model" };
+    const base = {
+      inputCostPerMillionTokens: 2,
+      outputCostPerMillionTokens: 8,
+      cacheReadCostPerMillionTokens: 0.5,
+      cacheWriteCostPerMillionTokens: 3,
+    };
+    const overrides = createOverrideRateTable({ "example-model": base });
+    expect(priceUsage(table, normalized, overrides)).toMatchObject({
+      costUsd: 13.5,
+      costSource: "modelPriced",
+    });
+    expect(cacheSavingsUsd(table, normalized, overrides)).toBe(1.5);
+    const exact = createOverrideRateTable({
+      "example-model": base,
+      "example-model (high)": { ...base, inputCostPerMillionTokens: 4 },
+    });
+    expect(priceUsage(table, normalized, exact).costUsd).toBe(15.5);
+    expect(cacheSavingsUsd(table, normalized, exact)).toBe(3.5);
+  });
+
   it("splits cost by category and prices the speed premium", () => {
     const table = parseRateTable({
       "claude-opus-5-5": {

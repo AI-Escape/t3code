@@ -347,6 +347,16 @@ function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
   return rate ?? lookupRate(table, record.model);
 }
 
+function overrideRate(
+  overrides: RateTable | undefined,
+  record: PricedRecord,
+): ModelRate | undefined {
+  return (
+    overrides?.get(record.model.trim()) ??
+    (record.rateModel === undefined ? undefined : overrides?.get(record.rateModel.trim()))
+  );
+}
+
 export interface PricedUsage {
   readonly costUsd: number;
   readonly costSource: UsageCostSource;
@@ -381,8 +391,8 @@ export function priceUsageWithCacheSavings(
   record: PricedRecord,
   overrides?: RateTable,
 ): PricedUsageWithSavings {
-  const { model, totals, reportedCostUsd } = record;
-  const override = overrides?.get(model.trim());
+  const { totals, reportedCostUsd } = record;
+  const override = overrideRate(overrides, record);
   const reported =
     override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
       ? reportedCostUsd
@@ -449,7 +459,7 @@ export function cacheSavingsUsd(
   record: PricedRecord,
   overrides?: RateTable,
 ): number {
-  const rate = overrides?.get(record.model.trim()) ?? recordRate(table, record);
+  const rate = overrideRate(overrides, record) ?? recordRate(table, record);
   if (rate === null) return 0;
   const rates = ratesAt(rate, record.speed, record.totals, record.modelCalls);
   return record.totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
