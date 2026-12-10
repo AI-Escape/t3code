@@ -108,7 +108,7 @@ export type ModelManifestData = typeof ModelManifestSchema.Type;
 
 const decodeManifest = Schema.decodeUnknownEffect(ModelManifestSchema);
 
-// t4 fork: every manifest T3 loads gets t4's Fable effort default (t4/fableEffortDefault.ts).
+// t4 fork: every manifest T3 loads gets t4's Claude effort defaults (t4/fableEffortDefault.ts).
 export const BUNDLED_MODEL_MANIFEST: ModelManifestData = applyT4FableEffortDefault(
   Schema.decodeUnknownSync(ModelManifestSchema)(bundledManifestJson),
 );
