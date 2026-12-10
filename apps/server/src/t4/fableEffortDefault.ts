@@ -1,12 +1,14 @@
 /**
- * t4 fork: Fable's effort defaults to high (AI-78). Upstream's manifest says medium and replaces
- * the bundled one when newer, so this applies to every manifest T3 loads (bundled, cached, fetched).
+ * t4 fork: Fable defaults to high (AI-78) and Opus 5.5 defaults to xhigh (AI-251). Upstream's
+ * manifest says medium and replaces the bundle when newer, so this runs on every manifest T3 loads.
  */
 import type { ModelManifestData } from "../provider/ModelManifest.ts";
 import { isFableModel } from "./claudeAccounts.ts";
 
 const CLAUDE_PROVIDER = "claudeAgent";
 const T4_FABLE_DEFAULT_EFFORT = "high";
+const T4_OPUS_5_5_SLUG = "claude-opus-5-5";
+const T4_OPUS_5_5_DEFAULT_EFFORT = "xhigh";
 
 type Profile = ModelManifestData["providers"] extends infer P
   ? P extends Readonly<Record<string, { readonly profiles: Readonly<Record<string, infer R>> }>>
@@ -33,24 +35,29 @@ export function applyT4FableEffortDefault(
 ): ModelManifestData {
   const catalog = manifest.providers?.[CLAUDE_PROVIDER];
   if (!catalog) return manifest;
-  const fableProfiles = new Set(
-    catalog.models.flatMap((model) =>
-      isFableModel(model.slug) && model.profile !== undefined ? [model.profile] : [],
-    ),
-  );
-  if (fableProfiles.size === 0) return manifest;
+  const profileEffort = new Map<string, string>();
+  for (const model of catalog.models) {
+    if (model.profile === undefined) continue;
+    if (isFableModel(model.slug)) {
+      profileEffort.set(model.profile, effort);
+    } else if (model.slug === T4_OPUS_5_5_SLUG) {
+      profileEffort.set(model.profile, T4_OPUS_5_5_DEFAULT_EFFORT);
+    }
+  }
+  if (profileEffort.size === 0) return manifest;
   const profiles = Object.fromEntries(
     Object.entries(catalog.profiles).map(([name, profile]): [string, Profile] => {
+      const targetEffort = profileEffort.get(name);
       const capabilities = profile.capabilities;
       const descriptors = capabilities?.optionDescriptors;
-      if (!fableProfiles.has(name) || !capabilities || !descriptors) return [name, profile];
+      if (targetEffort === undefined || !capabilities || !descriptors) return [name, profile];
       return [
         name,
         {
           ...profile,
           capabilities: {
             ...capabilities,
-            optionDescriptors: descriptors.map((d) => withDefault(d, effort)),
+            optionDescriptors: descriptors.map((d) => withDefault(d, targetEffort)),
           },
         },
       ];
