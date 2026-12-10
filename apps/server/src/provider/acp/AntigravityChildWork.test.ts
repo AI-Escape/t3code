@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- fixtures name transcript files by URL.
+// @effect-diagnostics nodeBuiltinImport:off -- fixtures name transcript files by URL and seed sqlite summary DBs.
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,6 +13,7 @@ import {
   describeAntigravitySubagentLaunches,
   readAntigravityChildrenAtWork,
   readAntigravityChildWork,
+  readAntigravityDetachedChildrenAtWork,
   readAntigravityPendingReply,
   readAntigravitySubagentTranscript,
   transcriptToSubagentEntries,
@@ -448,6 +450,279 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         }),
       ).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "treats children stopped by agy broadcast restart/cancel notices as idle until messaged again (AI-254)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-stop-notice-" });
+        const zombie = CHILD;
+        const revived = "0a591388-d9d9-439d-a2a0-90932fd25b39";
+        const fresh = "24db7534-c201-4c64-acf0-6e8305a661b7";
+        const writeJson = (segments: ReadonlyArray<string>, value: unknown) => {
+          const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+          return fs
+            .makeDirectory(path.dirname(file), { recursive: true })
+            .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
+        };
+        const launchChild = (childId: string, callId: string, timestamp: string) =>
+          Effect.all([
+            writeJson([ROOT, ".system_generated", "subagents", `${childId}.json`], {
+              conversationId: childId,
+              subagentDescriptor: { typeName: "self", role: LAUNCH.role },
+              state: "SUBAGENT_STATE_ALIVE",
+            }),
+            writeJson([childId, ".system_generated", "messages", "launch.json"], {
+              sender: ROOT,
+              timestamp,
+              content: LAUNCH.prompt,
+              sourceMetadata: {
+                tool: {
+                  conversationId: ROOT,
+                  toolCall: { id: callId, name: "invoke_subagent" },
+                },
+              },
+            }),
+          ]);
+
+        // Both zombie and revived launched before the server restart and never reported back.
+        yield* launchChild(zombie, "call_zombie", "2026-12-10T20:19:44.880976229Z");
+        yield* launchChild(revived, "call_revived", "2026-12-10T20:20:00.000000000Z");
+
+        // agy writes a broadcast low-priority system notice (no sourceMetadata.conversationId).
+        yield* writeJson([ROOT, ".system_generated", "messages", "restart-notice.json"], {
+          id: "restart-notice",
+          recipient: ROOT,
+          sender: "system",
+          priority: "MESSAGE_PRIORITY_LOW",
+          timestamp: "2026-12-10T20:23:01.149047391Z",
+          hideFromUser: true,
+          content:
+            "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message.",
+        });
+
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_zombie", "call_revived"],
+          }),
+        ).toEqual([]);
+        expect(
+          yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }),
+        ).toEqual([]);
+
+        // Reviving one child via send_message and launching a new child after the notice both resume tracking.
+        yield* writeJson([revived, ".system_generated", "messages", "wake.json"], {
+          sender: ROOT,
+          timestamp: "2026-12-10T20:23:20.000000000Z",
+          content: "Please continue.",
+          sourceMetadata: {
+            tool: { conversationId: ROOT, toolCall: { id: "call_wake", name: "send_message" } },
+          },
+        });
+        yield* launchChild(fresh, "call_fresh", "2026-12-10T20:23:28.643461220Z");
+
+        expect(
+          (yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_zombie", "call_revived", "call_fresh"],
+          })).toSorted(),
+        ).toEqual(["call_fresh", "call_revived"]);
+        expect(
+          (yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }))
+            .map((child) => child.nativeTaskId)
+            .toSorted(),
+        ).toEqual(["call_fresh", "call_revived"]);
+
+        // A later user force-cancellation notice stops all of them again.
+        yield* writeJson([ROOT, ".system_generated", "messages", "cancel-notice.json"], {
+          id: "cancel-notice",
+          recipient: ROOT,
+          sender: "system",
+          priority: "MESSAGE_PRIORITY_LOW",
+          timestamp: "2026-12-10T20:25:00.000000000Z",
+          content:
+            "[Notice] All your subagents and background tasks have been stopped due to user force cancellation.",
+        });
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_zombie", "call_revived", "call_fresh"],
+          }),
+        ).toEqual([]);
+        expect(
+          yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }),
+        ).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "cross-checks conversation_summaries.db to drop idle or killed children while preserving running, waking, and background-waiting children (AI-254)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-summaries-" });
+        const idleChild = "988b3222-5b1f-463e-9635-9372f63cd58e";
+        const runningChild = "24db7534-c201-4c64-acf0-6e8305a661b7";
+        const waitingBgChild = "0bd43a9c-4958-45f4-bf8d-5225509d2a08";
+        const killedChild = "ec0b2113-ac88-4d80-a53c-d41c37d42941";
+        const wakingChild = "0a591388-d9d9-439d-a2a0-90932fd25b39";
+        const launchingChild = "12fa77b0-d2fe-4f6d-9ead-7310e6eb63ef";
+        const writeJson = (segments: ReadonlyArray<string>, value: unknown) => {
+          const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+          return fs
+            .makeDirectory(path.dirname(file), { recursive: true })
+            .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
+        };
+        const launchChild = (childId: string, callId: string, timestamp: string) =>
+          Effect.all([
+            writeJson([ROOT, ".system_generated", "subagents", `${childId}.json`], {
+              conversationId: childId,
+              subagentDescriptor: { typeName: "self", role: LAUNCH.role },
+              state: "SUBAGENT_STATE_ALIVE",
+            }),
+            writeJson([childId, ".system_generated", "messages", "launch.json"], {
+              sender: ROOT,
+              timestamp,
+              content: LAUNCH.prompt,
+              sourceMetadata: {
+                tool: {
+                  conversationId: ROOT,
+                  toolCall: { id: callId, name: "invoke_subagent" },
+                },
+              },
+            }),
+          ]);
+
+        yield* launchChild(idleChild, "call_idle_summary", "2026-12-10T20:19:44.880976229Z");
+        yield* launchChild(runningChild, "call_running", "2026-12-10T20:23:28.643461220Z");
+        yield* launchChild(waitingBgChild, "call_waiting_bg", "2026-12-10T20:24:00.000000000Z");
+        yield* launchChild(killedChild, "call_killed_summary", "2026-12-10T20:15:00.000000000Z");
+        yield* launchChild(wakingChild, "call_waking", "2026-12-10T20:10:00.000000000Z");
+        yield* writeJson([wakingChild, ".system_generated", "messages", "wake.json"], {
+          sender: ROOT,
+          timestamp: "2026-12-10T20:25:00.000000000Z",
+          content: "One more check",
+          sourceMetadata: {
+            tool: { conversationId: ROOT, toolCall: { id: "call_wake_2", name: "send_message" } },
+          },
+        });
+        yield* launchChild(launchingChild, "call_launching", "2026-12-10T20:26:00.000000000Z");
+
+        const dbPath = path.join(profile, "antigravity-acp", "conversation_summaries.db");
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`
+            CREATE TABLE conversation_summaries (
+              conversation_id TEXT PRIMARY KEY,
+              status TEXT NOT NULL DEFAULT "",
+              not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+              killed NUMERIC NOT NULL DEFAULT 0,
+              step_count INTEGER NOT NULL DEFAULT 0,
+              last_modified_time DATETIME NOT NULL
+            );
+          `);
+          const insert = db.prepare(
+            "INSERT INTO conversation_summaries (conversation_id, status, not_fully_idle, killed, step_count, last_modified_time) VALUES (?, ?, ?, ?, ?, ?)",
+          );
+          // Stopped/idle after running 77 steps (Go SQLite timestamp format) -> NOT at work.
+          insert.run(
+            idleChild,
+            "CASCADE_RUN_STATUS_IDLE",
+            0,
+            0,
+            77,
+            "2026-12-10 20:22:43.29358205+00:00",
+          );
+          // Actively running -> AT WORK.
+          insert.run(
+            runningChild,
+            "CASCADE_RUN_STATUS_RUNNING",
+            1,
+            0,
+            15,
+            "2026-12-10 20:24:10.000000000+00:00",
+          );
+          // Planner idle while waiting on its own background task (`not_fully_idle = 1`) -> AT WORK.
+          insert.run(
+            waitingBgChild,
+            "CASCADE_RUN_STATUS_IDLE",
+            1,
+            0,
+            40,
+            "2026-12-10 20:24:30.000000000+00:00",
+          );
+          // Killed in summary DB -> NOT at work.
+          insert.run(
+            killedChild,
+            "CASCADE_RUN_STATUS_IDLE",
+            0,
+            1,
+            108,
+            "2026-12-10 20:14:00.000000000+00:00",
+          );
+          // Previously idle before a newer send_message (`20:25:00Z`) -> STILL AT WORK.
+          insert.run(
+            wakingChild,
+            "CASCADE_RUN_STATUS_IDLE",
+            0,
+            0,
+            50,
+            "2026-12-10 20:12:00.000000000+00:00",
+          );
+          // Freshly created step-1 child before planner transitions to RUNNING -> STILL AT WORK.
+          insert.run(
+            launchingChild,
+            "CASCADE_RUN_STATUS_IDLE",
+            0,
+            0,
+            1,
+            "2026-12-10 20:26:00.010000000+00:00",
+          );
+        } finally {
+          db.close();
+        }
+
+        const expected = ["call_launching", "call_running", "call_waiting_bg", "call_waking"];
+        expect(
+          (yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: [
+              "call_idle_summary",
+              "call_running",
+              "call_waiting_bg",
+              "call_killed_summary",
+              "call_waking",
+              "call_launching",
+            ],
+          })).toSorted(),
+        ).toEqual(expected);
+        expect(
+          (yield* readAntigravityDetachedChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          }))
+            .map((child) => child.nativeTaskId)
+            .toSorted(),
+        ).toEqual(expected);
+      }),
   );
 
   it.effect(

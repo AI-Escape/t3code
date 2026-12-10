@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/contracts";
 import type { AcpSubagentTranscriptEntry } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -1284,34 +1285,179 @@ const messageTime = (message: ChildMessage, missing: number) => {
   return Number.isNaN(time) ? missing : time;
 };
 
-/** Latest report per child in the parent's inbox; an undated report counts as the latest. */
-function lastReportTimes(parentInbox: ReadonlyArray<ChildMessage>) {
-  const reported = new Map<string | undefined, number>();
-  for (const message of parentInbox) {
-    // A child that ends its turn without send_message is reported by the runtime's
-    // "has gone idle" notice, which names the child only in its metadata.
-    const childId =
-      message.sender === "system" ? message.sourceMetadata?.conversationId : message.sender;
-    const time = messageTime(message, Number.POSITIVE_INFINITY);
-    reported.set(childId, Math.max(reported.get(childId) ?? Number.NEGATIVE_INFINITY, time));
-  }
-  return reported;
+// t4 fork (AI-254): agy writes a broadcast stop notice into the parent's inbox on server restart
+// and force cancellation (no child id), and tracks live run status in `conversation_summaries.db`.
+const SUBAGENTS_STOPPED_NOTICE = /^\[Notice\]\s+All your subagents\b.*\bhave been stopped\b/i;
+const SUMMARY_IDLE_GRACE_MS = 5_000;
+
+interface ParentInboxReports {
+  readonly byChild: ReadonlyMap<string, number>;
+  readonly stoppedAllAt: number | undefined;
 }
 
-/** A reported child is at work again once the parent writes to it (e.g. `send_message`) after its report. */
+interface AntigravityConversationSummary {
+  readonly status: string;
+  readonly notFullyIdle: boolean;
+  readonly killed: boolean;
+  readonly stepCount: number;
+  readonly lastModifiedAt: number;
+}
+
+function toSqliteBool(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized !== "" && normalized !== "0" && normalized !== "false";
+  }
+  return false;
+}
+
+function parseAntigravityTimestamp(value: string | null | undefined): number {
+  if (typeof value !== "string") return Number.NaN;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return Number.NaN;
+  // Go's SQLite driver writes `YYYY-MM-DD HH:MM:SS.fffffffff+00:00` (space separator, nanosecond precision).
+  const normalized = trimmed
+    .replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/, "$1T$2")
+    .replace(/(\.\d{3})\d+/, "$1");
+  return Date.parse(normalized);
+}
+
+async function readAntigravityConversationSummaries(
+  profileRoot: string,
+  childIds: ReadonlySet<string>,
+): Promise<ReadonlyMap<string, AntigravityConversationSummary>> {
+  const summaries = new Map<string, AntigravityConversationSummary>();
+  if (childIds.size === 0) return summaries;
+  const databasePath = (
+    await antigravityManagedPath(
+      profileRoot,
+      ["antigravity-acp", "conversation_summaries.db"],
+      "file",
+    )
+  )?.path;
+  if (databasePath === undefined) return summaries;
+  const ids = [...childIds];
+  let database: NodeSqlite.DatabaseSync | undefined;
+  try {
+    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = database
+      .prepare(
+        `SELECT conversation_id, status, not_fully_idle, killed, step_count, last_modified_time
+         FROM conversation_summaries
+         WHERE conversation_id IN (${placeholders})`,
+      )
+      .all(...ids) as ReadonlyArray<{
+      readonly conversation_id?: unknown;
+      readonly status?: unknown;
+      readonly not_fully_idle?: unknown;
+      readonly killed?: unknown;
+      readonly step_count?: unknown;
+      readonly last_modified_time?: unknown;
+    }>;
+    for (const row of rows) {
+      if (typeof row.conversation_id !== "string") continue;
+      summaries.set(row.conversation_id, {
+        status: typeof row.status === "string" ? row.status : "",
+        notFullyIdle: toSqliteBool(row.not_fully_idle),
+        killed: toSqliteBool(row.killed),
+        stepCount: typeof row.step_count === "number" ? row.step_count : 0,
+        lastModifiedAt: parseAntigravityTimestamp(
+          typeof row.last_modified_time === "string" ? row.last_modified_time : undefined,
+        ),
+      });
+    }
+  } catch {
+    // Missing table/columns or transient lock: fall back to inbox-based tracking.
+    return new Map();
+  } finally {
+    database?.close();
+  }
+  return summaries;
+}
+
+function latestParentInstructionTime(
+  childInbox: ReadonlyArray<ChildMessage>,
+  rootSessionId: string,
+): number | undefined {
+  let latest: number | undefined;
+  for (const message of childInbox) {
+    if (message.sender !== rootSessionId) continue;
+    const time = messageTime(message, Number.NaN);
+    if (!Number.isNaN(time)) {
+      latest = latest === undefined ? time : Math.max(latest, time);
+    }
+  }
+  return latest;
+}
+
+function summaryProvesChildIdle(
+  summary: AntigravityConversationSummary | undefined,
+  lastInstructionAt: number | undefined,
+  nowMs: number,
+): boolean {
+  if (summary === undefined) return false;
+  if (summary.killed) return true;
+  if (summary.status !== "CASCADE_RUN_STATUS_IDLE" || summary.notFullyIdle) return false;
+  if (Number.isNaN(summary.lastModifiedAt) || lastInstructionAt === undefined) return false;
+  // Require the idle summary timestamp to be at or after the latest parent instruction
+  // so a freshly messaged child isn't marked idle before agy starts its new turn.
+  if (summary.lastModifiedAt < lastInstructionAt) return false;
+  // A child with >= 2 steps ran past its initial step-0 launch envelope and returned to idle.
+  // A 0-1 step child waits a short grace so a freshly created conversation isn't raced before step 1.
+  return summary.stepCount >= 2 || nowMs - lastInstructionAt >= SUMMARY_IDLE_GRACE_MS;
+}
+
+/** Latest report per child in the parent's inbox; an undated report counts as the latest. */
+function lastReportTimes(parentInbox: ReadonlyArray<ChildMessage>): ParentInboxReports {
+  const byChild = new Map<string, number>();
+  let stoppedAllAt: number | undefined;
+  for (const message of parentInbox) {
+    if (message.sender === "system") {
+      // t4 fork (AI-254): broadcast stop notices apply to all children instructed at or before `time`.
+      if (message.content !== undefined && SUBAGENTS_STOPPED_NOTICE.test(message.content.trim())) {
+        const time = messageTime(message, Number.NaN);
+        if (!Number.isNaN(time)) {
+          stoppedAllAt = stoppedAllAt === undefined ? time : Math.max(stoppedAllAt, time);
+        }
+        continue;
+      }
+      // A child that ends its turn without send_message is reported by the runtime's
+      // "has gone idle" notice, which names the child only in its metadata.
+      const childId = message.sourceMetadata?.conversationId;
+      if (childId === undefined) continue;
+      const time = messageTime(message, Number.POSITIVE_INFINITY);
+      byChild.set(childId, Math.max(byChild.get(childId) ?? Number.NEGATIVE_INFINITY, time));
+      continue;
+    }
+    const time = messageTime(message, Number.POSITIVE_INFINITY);
+    byChild.set(
+      message.sender,
+      Math.max(byChild.get(message.sender) ?? Number.NEGATIVE_INFINITY, time),
+    );
+  }
+  return { byChild, stoppedAllAt };
+}
+
+/** A reported or stopped child is at work again once the parent writes to it (e.g. `send_message`) afterwards. */
 function instructedSinceReport(
-  reported: ReadonlyMap<string | undefined, number>,
+  reported: ParentInboxReports,
   childId: string,
   childInbox: ReadonlyArray<ChildMessage>,
   rootSessionId: string,
 ) {
-  const lastReport = reported.get(childId);
-  if (lastReport === undefined) return true;
-  return childInbox.some(
-    (message) =>
-      message.sender === rootSessionId &&
-      messageTime(message, Number.NEGATIVE_INFINITY) > lastReport,
-  );
+  const childReport = reported.byChild.get(childId);
+  const stopBoundary =
+    childReport === undefined
+      ? reported.stoppedAllAt
+      : reported.stoppedAllAt === undefined
+        ? childReport
+        : Math.max(childReport, reported.stoppedAllAt);
+  if (stopBoundary === undefined) return true;
+  const lastInstructed = latestParentInstructionTime(childInbox, rootSessionId);
+  return lastInstructed !== undefined && lastInstructed > stopBoundary;
 }
 
 function swarmRoleLabel(descriptorRole: string | undefined): string | undefined {
@@ -1661,6 +1807,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
     readonly childSessionIds?: ReadonlyMap<string, string>;
   }) {
     if (!NATIVE_ID.test(input.rootSessionId)) return [];
+    const nowMs = yield* Clock.currentTimeMillis;
     const read = async (): Promise<ReadonlyArray<string>> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return [];
@@ -1684,8 +1831,10 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         detachedCount += 1;
         childIds.add(convId);
       }
-      let reported: ReadonlyMap<string | undefined, number> | null | undefined;
-      const getReported = async (): Promise<ReadonlyMap<string | undefined, number> | null> => {
+      // t4 fork (AI-254): cross-check agy's conversation_summaries.db alongside inbox reports.
+      const summaries = await readAntigravityConversationSummaries(profileRoot, childIds);
+      let reported: ParentInboxReports | null | undefined;
+      const getReported = async (): Promise<ParentInboxReports | null> => {
         if (reported === undefined) {
           try {
             reported = lastReportTimes(await readInbox(profileRoot, input.rootSessionId));
@@ -1708,21 +1857,37 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
       const atWork = new Set<string>();
       for (const childId of childIds) {
         const swarmMember = swarmMembers.get(childId);
+        const summary = summaries.get(childId);
         let childMessages: ReadonlyArray<ChildMessage> | undefined;
         if (swarmMember !== undefined) {
           // Swarm workers report board notices into the coordinator inbox while still active;
           // live roster state in members.json takes precedence over historical inbox entries.
           if (swarmMember.killed || swarmMember.parked || swarmMember.stopped) continue;
+          if (summary?.killed === true) continue;
         } else {
           const reportedAt = await getReported();
           if (reportedAt === null) continue;
-          if (reportedAt.has(childId)) {
+          if (summary?.killed === true) continue;
+          if (
+            reportedAt.byChild.has(childId) ||
+            reportedAt.stoppedAllAt !== undefined ||
+            summary !== undefined
+          ) {
             try {
               childMessages = await readInbox(profileRoot, childId);
             } catch {
               continue;
             }
             if (!instructedSinceReport(reportedAt, childId, childMessages, input.rootSessionId)) {
+              continue;
+            }
+            if (
+              summaryProvesChildIdle(
+                summary,
+                latestParentInstructionTime(childMessages, input.rootSessionId),
+                nowMs,
+              )
+            ) {
               continue;
             }
           }
@@ -1773,6 +1938,7 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
   "readAntigravityDetachedChildrenAtWork",
 )(function* (input: { readonly profileDirectory: string; readonly rootSessionId: string }) {
   if (!NATIVE_ID.test(input.rootSessionId)) return [];
+  const nowMs = yield* Clock.currentTimeMillis;
   const read = async () => {
     const children: Array<{
       readonly nativeTaskId: string;
@@ -1785,12 +1951,25 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
     const childIds = await listDetachedChildIds(profileRoot, input.rootSessionId);
     if (childIds === undefined || childIds.length === 0) return children;
     const reported = lastReportTimes(await readInbox(profileRoot, input.rootSessionId));
+    // t4 fork (AI-254): cross-check agy's conversation_summaries.db alongside inbox reports.
+    const summaries = await readAntigravityConversationSummaries(profileRoot, new Set(childIds));
     for (const childId of childIds) {
       const record = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
       if (record === undefined || record.state === "SUBAGENT_STATE_KILLED") continue;
+      const summary = summaries.get(childId);
+      if (summary?.killed === true) continue;
       const childInbox = await readInbox(profileRoot, childId).catch(() => undefined);
       if (childInbox === undefined) continue;
       if (!instructedSinceReport(reported, childId, childInbox, input.rootSessionId)) continue;
+      if (
+        summaryProvesChildIdle(
+          summary,
+          latestParentInstructionTime(childInbox, input.rootSessionId),
+          nowMs,
+        )
+      ) {
+        continue;
+      }
       const launchMessage = childInbox.find(
         (message) => detachedLaunchCall(message, input.rootSessionId)?.name === "invoke_subagent",
       );
