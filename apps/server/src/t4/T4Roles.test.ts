@@ -1,9 +1,41 @@
 import { assert, describe, it } from "@effect/vitest";
+import {
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { resolveT4ServerConfig, T4ServerConfigJson } from "./T4Config.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import {
+  defaultT4ServerConfig,
+  resolveT4ServerConfig,
+  T4ServerConfig,
+  T4ServerConfigJson,
+} from "./T4Config.ts";
+import { T4Delivery, type T4DeliverInput } from "./T4Delivery.ts";
 import { roleOf } from "./T4Facts.ts";
-import { inQuietHours, mergeItems, triggerMessage } from "./T4Roles.ts";
+import {
+  briefUpdatedMessage,
+  checkInMessage,
+  forceCheckInMessage,
+  inQuietHours,
+  mergeItems,
+  saveRole,
+  triggerMessage,
+} from "./T4Roles.ts";
+import { T4Store, type T4RoleRow } from "./T4Store.ts";
 import {
   claudeAutoCompactWindowFor,
   compactAtTokensFor,
@@ -68,6 +100,74 @@ describe("t4 roles", () => {
     assert.include(text, "~/.config/t4/roles/role-1.md");
   });
 
+  it("includes the live role brief in scheduled check-in prompts when present", () => {
+    const withBrief = checkInMessage(
+      { id: "role-lin", title: "Linear orchestrator - usa-rs" },
+      { label: "Untracked sweep", prompt: "Sweep email, Slack, and issue chats." },
+      "Stop pitching held backlog issues.",
+    );
+    assert.include(
+      withBrief,
+      "Scheduled check-in - **Untracked sweep** (Linear orchestrator - usa-rs).",
+    );
+    assert.include(withBrief, "Current brief:\nStop pitching held backlog issues.");
+    assert.include(withBrief, "Sweep email, Slack, and issue chats.");
+    assert.include(withBrief, "~/.config/t4/roles/role-lin.md");
+
+    const withoutBrief = checkInMessage(
+      { id: "role-lin", title: "Linear orchestrator - usa-rs" },
+      { label: "Untracked sweep", prompt: "Sweep email." },
+      "   ",
+    );
+    assert.notInclude(withoutBrief, "Current brief:");
+    assert.include(withoutBrief, "Sweep email.");
+  });
+
+  it("includes live brief, check-in prompts, and notebook in on-demand check-ins", () => {
+    const single = forceCheckInMessage(
+      { id: "role-lin", title: "Linear orchestrator - usa-rs" },
+      {
+        brief: "Sweep email and Slack.",
+        checkIns: [{ id: "c1", label: "Daily", cron: "0 12 * * 1-5", prompt: "Run the sweep." }],
+      },
+    );
+    assert.include(single, "Check-in requested (Linear orchestrator - usa-rs).");
+    assert.include(single, "Current brief:\nSweep email and Slack.");
+    assert.include(single, "Run the sweep.");
+    assert.include(single, "~/.config/t4/roles/role-lin.md");
+
+    const multi = forceCheckInMessage(
+      { id: "role-trio", title: "Trio ops" },
+      {
+        brief: "",
+        checkIns: [
+          { id: "c1", label: "Weekly", cron: "0 9 * * 0", prompt: "Review glucose." },
+          { id: "c2", label: "Monthly", cron: "0 9 1 * *", prompt: "Check TestFlight." },
+        ],
+      },
+    );
+    assert.notInclude(multi, "Current brief:");
+    assert.include(multi, "**Weekly:**\nReview glucose.");
+    assert.include(multi, "**Monthly:**\nCheck TestFlight.");
+  });
+
+  it("formats brief update notifications for existing role threads", () => {
+    const updated = briefUpdatedMessage(
+      { id: "role-lin", title: "Linear orchestrator - usa-rs" },
+      "Cross-reference email, Slack, and dashboard issue chats.",
+    );
+    assert.isTrue(updated.startsWith("t4 role brief updated - **Linear orchestrator - usa-rs**:"));
+    assert.include(updated, "Cross-reference email, Slack, and dashboard issue chats.");
+    assert.include(updated, "~/.config/t4/roles/role-lin.md");
+    assert.include(updated, "no card needed");
+
+    const cleared = briefUpdatedMessage(
+      { id: "role-lin", title: "Linear orchestrator - usa-rs" },
+      "   ",
+    );
+    assert.include(cleared, "(brief cleared)");
+  });
+
   it("knows quiet hours in Pacific time, across midnight", () => {
     const quiet = { start: "22:00", end: "07:00" };
     // 2026-11-24T06:30Z is 22:30 PST on the 23rd; 15:00Z is 07:00 PST.
@@ -116,5 +216,141 @@ describe("t4 roles", () => {
       assert.equal(config.pmCompactAtTokens, expected);
       assert.equal(config.standingCompactAtTokens, compaction.standingAtTokens);
     },
+  );
+
+  it.effect("delivers brief edits to an existing enabled role thread and syncs check-ins", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("proj-1");
+      const threadId = ThreadId.make("t4-role-existing");
+      const shell = liveThreadShell(threadId);
+      const storedRoles = new Map<string, T4RoleRow>();
+      const meta = new Map<string, string>();
+      const delivered: Array<T4DeliverInput> = [];
+      const upsertedCheckIns: Array<{ prompt: string }> = [];
+
+      const initialConfig = {
+        brief: "Old brief.",
+        model: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+        compactAtTokens: 250_000,
+        checkIns: [{ id: "daily", label: "Daily", cron: "0 12 * * 1-5", prompt: "Sweep now." }],
+        triggers: [],
+        quietHours: null,
+        maxTriggerTurnsPerDay: 50,
+      };
+      storedRoles.set("role-1", {
+        id: "role-1",
+        kind: "linear-orchestrator",
+        title: "Linear orchestrator - usa-rs",
+        projectId,
+        threadId,
+        enabled: true,
+        configJson: JSON.stringify(initialConfig),
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+
+      const layer = Layer.mergeAll(
+        SecureRandom.layerWebCrypto,
+        Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
+        Layer.mock(ServerSettingsService)({}),
+        Layer.mock(T4Store)({
+          roles: () => Effect.sync(() => [...storedRoles.values()]),
+          upsertRole: (row) =>
+            Effect.sync(() => {
+              storedRoles.set(row.id, row);
+            }),
+          meta: (key) => Effect.sync(() => meta.get(key)),
+          setMeta: (key, value) =>
+            Effect.sync(() => {
+              meta.set(key, value);
+            }),
+          deleteMeta: () => Effect.void,
+          releaseManagers: () => Effect.succeed(new Map()),
+          threadRoles: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProjectService)({
+          getById: (id) =>
+            Effect.succeed(
+              id === projectId
+                ? Option.some({ id: projectId, workspaceRoot: "/srv/Code/usa-rs" } as never)
+                : Option.none(),
+            ),
+        }),
+        Layer.mock(ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(id === threadId ? shell : null),
+          getShellSnapshot: () => Effect.succeed({ threads: [shell] } as never),
+          dispatch: () => Effect.void as never,
+        }),
+        Layer.mock(ThreadLaunchService)({
+          launch: () =>
+            Effect.succeed({
+              projection: { thread: { id: ThreadId.make("t4-role-new") } },
+            } as never),
+        }),
+        Layer.mock(ScheduledTaskService)({
+          upsert: (input) =>
+            Effect.sync(() => {
+              upsertedCheckIns.push({ prompt: input.prompt });
+              return { task: { id: ScheduledTaskId.make("task-1") } } as never;
+            }),
+          delete: () => Effect.void as never,
+        }),
+        Layer.mock(T4Delivery)({
+          deliver: (input) =>
+            Effect.sync(() => {
+              delivered.push(input);
+              return {
+                messageId: MessageId.make("msg-1"),
+                delivery: "started",
+                how: "started",
+              };
+            }),
+        }),
+      );
+
+      yield* Effect.provide(
+        Effect.gen(function* () {
+          // 1. Editing the brief notifies the existing thread and refreshes check-in prompt.
+          const updated = yield* saveRole({
+            id: "role-1",
+            kind: "linear-orchestrator",
+            title: "Linear orchestrator - usa-rs",
+            projectId,
+            enabled: true,
+            config: { ...initialConfig, brief: "New sweep brief." },
+          });
+          assert.isFalse("error" in updated);
+          assert.equal(delivered.length, 1);
+          assert.equal(delivered[0]!.target.id, threadId);
+          assert.isTrue(delivered[0]!.patient);
+          assert.include(delivered[0]!.text, "t4 role brief updated");
+          assert.include(delivered[0]!.text, "New sweep brief.");
+          assert.include(upsertedCheckIns.at(-1)!.prompt, "Current brief:\nNew sweep brief.");
+
+          // 2. Re-saving with the same brief (ignoring whitespace) sends no duplicate notice.
+          yield* saveRole({
+            id: "role-1",
+            kind: "linear-orchestrator",
+            title: "Linear orchestrator - usa-rs",
+            projectId,
+            enabled: true,
+            config: { ...initialConfig, brief: "  New sweep brief.  " },
+          });
+          assert.equal(delivered.length, 1);
+
+          // 3. Creating a brand-new role uses roleIntro only (no duplicate brief-updated notice).
+          const created = yield* saveRole({
+            kind: "sentry-watch",
+            title: "Sentry watch",
+            projectId,
+            enabled: true,
+            config: { ...initialConfig, brief: "Watch Sentry." },
+          });
+          assert.isFalse("error" in created);
+          assert.equal(delivered.length, 1);
+        }),
+        layer,
+      );
+    }),
   );
 });
