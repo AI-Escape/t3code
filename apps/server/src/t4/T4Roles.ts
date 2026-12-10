@@ -230,6 +230,51 @@ export const triggerMessage = (
   return `${sections.join("\n\n")}\n\nHandle them as your role skill says. If none needs anything, end your turn in one line.\n${roleFooter(role)}`;
 };
 
+/** Prompt for a scheduled check-in: carries the live role brief so edits and compactions never drift (AI-241). */
+export const checkInMessage = (
+  role: { readonly id: string; readonly title: string },
+  checkIn: { readonly label: string; readonly prompt: string },
+  brief: string,
+): string => {
+  const trimmedBrief = brief.trim();
+  const briefSection = trimmedBrief ? `Current brief:\n${trimmedBrief}\n\n` : "";
+  return `Scheduled check-in - **${checkIn.label || "check-in"}** (${role.title}).\n\n${briefSection}${checkIn.prompt.trim()}\n\n${roleFooter(role)}`;
+};
+
+/** Prompt for an on-demand check-in ("Check in now" / `t4-role run`): includes live brief and check-in prompts (AI-241). */
+export const forceCheckInMessage = (
+  role: { readonly id: string; readonly title: string },
+  config: Pick<RoleConfig, "brief" | "checkIns">,
+): string => {
+  const trimmedBrief = config.brief.trim();
+  const checkIns = config.checkIns.filter((c) => c.prompt.trim().length > 0);
+  const parts = [`Check-in requested (${role.title}). Do your regular check-in now.`];
+  if (trimmedBrief) parts.push(`Current brief:\n${trimmedBrief}`);
+  if (checkIns.length === 1) {
+    parts.push(checkIns[0]!.prompt.trim());
+  } else if (checkIns.length > 1) {
+    parts.push(
+      checkIns.map((c) => `**${c.label || "Check-in"}:**\n${c.prompt.trim()}`).join("\n\n"),
+    );
+  }
+  parts.push(roleFooter(role));
+  return parts.join("\n\n");
+};
+
+/** Delivered to a running standing-role thread when its brief changes in Settings -> Roles (AI-241). */
+export const briefUpdatedMessage = (
+  role: { readonly id: string; readonly title: string },
+  brief: string,
+): string =>
+  [
+    `t4 role brief updated - **${role.title}**:`,
+    "",
+    brief.trim() || "(brief cleared)",
+    "",
+    `Record this in your notebook (\`~/.config/t4/roles/${role.id}.md\`) and follow it on future wakes. Acknowledge in one line; no card needed.`,
+    roleFooter(role),
+  ].join("\n");
+
 const roleIntro = (role: T4Store.T4RoleRow, config: RoleConfig) => {
   const checkIns = config.checkIns.map((c) => `- ${c.label}: \`${c.cron}\``).join("\n") || "- none";
   const triggers =
@@ -385,7 +430,7 @@ const syncCheckIns = Effect.fn("t4.T4Roles.syncCheckIns")(function* (
       .upsert({
         ...(existing === undefined ? {} : { id: ScheduledTaskId.make(existing) }),
         title: `${row.title}: ${checkIn.label || "check-in"}`,
-        prompt: `Scheduled check-in - **${checkIn.label || "check-in"}** (${row.title}).\n\n${checkIn.prompt.trim()}\n\n${roleFooter(row)}`,
+        prompt: checkInMessage(row, checkIn, config.brief),
         enabled: true,
         schedule: { type: "cron", expression: checkIn.cron.trim() },
         projectId: ProjectId.make(row.projectId),
@@ -468,6 +513,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     createdAt: previous?.createdAt ?? iso(now),
     updatedAt: iso(now),
   };
+  let launchedNewThread = false;
   if (!isRm && row.enabled && threadId === null) {
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
     const launched = yield* launches.launch({
@@ -489,6 +535,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     });
     threadId = launched.projection.thread.id;
     row = { ...row, threadId };
+    launchedNewThread = true;
   }
   threadId = row.threadId;
   yield* store.upsertRole(row);
@@ -509,9 +556,34 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     }
   }
   yield* syncCheckIns(row, input.config, modelSelection);
+  const before = previous === undefined ? undefined : yield* configOf(previous);
+  // AI-241: deliver brief edits to an existing enabled role thread so they take effect immediately.
+  if (
+    !launchedNewThread &&
+    row.enabled &&
+    threadId !== null &&
+    before !== undefined &&
+    before.brief.trim() !== input.config.brief.trim()
+  ) {
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell !== null && shell.deletedAt === null) {
+      const delivery = yield* T4Delivery.T4Delivery;
+      yield* delivery
+        .deliver({
+          target: shell,
+          text: briefUpdatedMessage(row, input.config.brief),
+          force: true,
+          patient: true,
+          createdBy: "system",
+          creationSource: "server",
+        })
+        .pipe(Effect.ignore);
+    }
+  }
   // Trigger states of triggers that were removed.
   const kept = new Set(input.config.triggers.map((trigger) => trigger.id));
-  const before = previous === undefined ? undefined : yield* configOf(previous);
   for (const trigger of before?.triggers ?? []) {
     if (!kept.has(trigger.id))
       yield* store.deleteMeta(triggerKey(id, trigger.id)).pipe(Effect.ignore);
@@ -711,7 +783,7 @@ const tickRole = Effect.fn("t4.T4Roles.tickRole")(function* (
     yield* delivery
       .deliver({
         target: shell,
-        text: `Check-in requested from the dashboard (${row.title}). Do your regular check-in now.`,
+        text: forceCheckInMessage(row, config),
         force: true,
         patient: true,
         createdBy: "user",
