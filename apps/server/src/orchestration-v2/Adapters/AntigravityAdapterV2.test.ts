@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ChatFileAttachment,
+  CommandId,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -58,11 +59,15 @@ import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as EffectWorker from "../EffectWorker.ts";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
+import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -1851,7 +1856,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
  * A session whose prompt reports one running command and returns end_turn, as agy 1.5.11 does
  * for `run_command` once `WaitMsBeforeAsync` passes. The test sends every later frame.
  */
-const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")(function* (
+const makeRunningCommandAdapter = Effect.fn("makeRunningCommandAdapter")(function* (
   commandInput: Record<string, unknown>,
   /** The prompt launches one agy 1.5 subagent instead; its records live below this profile. */
   detachedChildProfile?: string,
@@ -1921,7 +1926,6 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   const scheduledFinalizes = yield* Queue.unbounded<Duration.Input>();
   const promptSettledWithBackgroundWork = yield* Queue.unbounded<void>();
   const instanceId = ProviderInstanceId.make("antigravity-wake-test");
-  const threadId = ThreadId.make("thread-antigravity-wake");
   const selfInvocation = yield* resolveSelfInvocation();
   const profileDirectory = options?.profileDirectory ?? detachedChildProfile;
   const adapterOptions: AntigravityAdapterV2Options = {
@@ -2097,12 +2101,41 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               Queue.offer(promptSettledWithBackgroundWork, undefined),
           },
         });
+  return {
+    adapter,
+    command,
+    usage,
+    offers,
+    scheduledFinalizes,
+    promptSettledWithBackgroundWork,
+    send,
+    requestPermission: (...args: Parameters<NonNullable<typeof requestPermission>>) =>
+      requestPermission === undefined
+        ? Effect.die("the adapter must handle permission requests")
+        : requestPermission(...args),
+    cancels: () => cancels,
+    prompts,
+    releaseSteer: Deferred.succeed(releaseSteer, undefined),
+    runtimeDies: Effect.suspend(
+      () =>
+        terminate?.(
+          new EffectAcpErrors.AcpTransportError({ detail: "agent exited", cause: "exit" }),
+        ) ?? Effect.die("the adapter must watch its runtime"),
+    ),
+  };
+});
+
+const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")(function* (
+  ...args: Parameters<typeof makeRunningCommandAdapter>
+) {
+  const { adapter, ...controls } = yield* makeRunningCommandAdapter(...args);
+  const threadId = ThreadId.make("thread-antigravity-wake");
   const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-    runtimeMode: options?.runtimeMode ?? "full-access",
+    runtimeMode: args[3]?.runtimeMode ?? "full-access",
     interactionMode: "default",
     cwd: process.cwd(),
   });
-  const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+  const modelSelection = { instanceId: adapter.instanceId, model: "gemini-test-low" } as const;
   const session = yield* adapter.openSession({
     threadId,
     providerSessionId: ProviderSessionId.make("provider-session-antigravity-wake"),
@@ -2137,7 +2170,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         id: threadId,
         projectId: ProjectId.make("project-antigravity-wake"),
         title: "Antigravity wake",
-        providerInstanceId: instanceId,
+        providerInstanceId: adapter.instanceId,
         modelSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
@@ -2174,15 +2207,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     });
 
   return {
+    ...controls,
     session,
     providerThread,
     threadId,
-    command,
-    usage,
-    offers,
-    scheduledFinalizes,
-    promptSettledWithBackgroundWork,
-    send,
     events,
     startTurn,
     until,
@@ -2193,19 +2221,6 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         event.type === "turn_item.updated" &&
         event.turnItem.type === "assistant_message" &&
         event.turnItem.status === "completed",
-    ),
-    requestPermission: (...args: Parameters<NonNullable<typeof requestPermission>>) =>
-      requestPermission === undefined
-        ? Effect.die("the adapter must handle permission requests")
-        : requestPermission(...args),
-    cancels: () => cancels,
-    prompts,
-    releaseSteer: Deferred.succeed(releaseSteer, undefined),
-    runtimeDies: Effect.suspend(
-      () =>
-        terminate?.(
-          new EffectAcpErrors.AcpTransportError({ detail: "agent exited", cause: "exit" }),
-        ) ?? Effect.die("the adapter must watch its runtime"),
     ),
   };
 });
@@ -3311,6 +3326,161 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       );
       assert.lengthOf(offers, 0, "the open run needs no continuation");
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "runs the parent's queued message after Antigravity stops its native child (AI-254)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-stopped-child-" });
+        const writeRecord = Effect.fnUntraced(function* (
+          sessionId: string,
+          directory: string,
+          filename: string,
+          value: unknown,
+        ) {
+          const records = path.join(
+            profile,
+            "antigravity-acp",
+            "brain",
+            sessionId,
+            ".system_generated",
+            directory,
+          );
+          yield* fs.makeDirectory(records, { recursive: true });
+          yield* fs.writeFileString(path.join(records, filename), JSON.stringify(value));
+        });
+        yield* writeRecord("mock-session-1", "subagents", "child-1.json", {
+          conversationId: "child-1",
+          state: "SUBAGENT_STATE_ALIVE",
+        });
+        yield* writeRecord("child-1", "messages", "launch.json", {
+          sender: "mock-session-1",
+          timestamp: "2026-12-10T20:19:44.880976229Z",
+          sourceMetadata: { tool: { toolCall: { id: "call_research", name: "invoke_subagent" } } },
+        });
+        const followUp = "Review the parent results.";
+        const reply = "I reviewed the results.";
+        const {
+          adapter,
+          prompts,
+          send,
+          usage,
+          scheduledFinalizes,
+          promptSettledWithBackgroundWork,
+        } = yield* makeRunningCommandAdapter({}, profile, undefined, {
+          onSteerPrompt: ({ send }) =>
+            send({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: reply },
+            }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = ThreadId.make("thread:agy-stopped-child");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create"),
+            threadId,
+            projectId: ProjectId.make("project:agy-stopped-child"),
+            title: "Parent with native child",
+            modelSelection: { instanceId: adapter.instanceId, model: "gemini-test-low" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const sendMessage = (
+            id: string,
+            text: string,
+            mode: "start_immediately" | "queue_after_active",
+          ) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(id),
+              messageId: MessageId.make(id),
+              threadId,
+              text,
+              attachments: [],
+              dispatchMode: { type: mode },
+              createdBy: "user",
+              creationSource: "web",
+            });
+          yield* sendMessage("initial", "Have a child research it.", "start_immediately");
+          yield* worker.drain();
+          yield* Queue.take(promptSettledWithBackgroundWork);
+          yield* sendMessage("queued", followUp, "queue_after_active");
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            before.runs.map((run) => run.status),
+            ["running", "queued"],
+          );
+          assert.equal(before.subagents[0]?.status, "running");
+
+          const queued = before.runs[1]!;
+          const waitForRun = (id: RunId, status: "starting" | "completed") =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === id &&
+                  event.payload.status === status,
+              ),
+              Stream.runHead,
+              Effect.forkScoped,
+            );
+          const firstCompleted = yield* waitForRun(before.runs[0]!.id, "completed");
+          const queuedStarted = yield* waitForRun(queued.id, "starting");
+          const queuedCompleted = yield* waitForRun(queued.id, "completed");
+          // Reproduce agy's stop-all notice without a child report or a change to the child registry.
+          yield* writeRecord("mock-session-1", "messages", "cancel.json", {
+            sender: "system",
+            timestamp: "2026-12-10T20:23:01.149047391Z",
+            content:
+              "[Notice] All your subagents and background tasks have been stopped due to user force cancellation.",
+          });
+          yield* send(usage);
+          const finalize = yield* Queue.poll(scheduledFinalizes);
+          assert.isTrue(
+            Option.isSome(finalize),
+            "the stopped child must release turn finalization",
+          );
+          yield* TestClock.adjust(Option.getOrThrow(finalize));
+          yield* Fiber.join(firstCompleted);
+          yield* worker.drain();
+          yield* Fiber.join(queuedStarted);
+          yield* worker.drain();
+          yield* Fiber.join(queuedCompleted);
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            after.runs.map((run) => run.status),
+            ["completed", "completed"],
+          );
+          assert.equal(after.subagents[0]?.status, "idle");
+          assert.deepEqual(prompts[1]?.prompt, [{ type: "text", text: followUp }]);
+          assert.include(
+            after.messages.find(
+              (message) => message.runId === queued.id && message.role === "assistant",
+            )?.text ?? "",
+            reply,
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "agy-stopped-child" },
+              ProviderAdapterRegistry.layerSingle(adapter),
+              { runEffectWorker: false },
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(layerSession)),
   );
 
   it.effect(

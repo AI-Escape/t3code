@@ -12285,6 +12285,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "resume-started",
     "resume-untagged",
     "queued-resume",
+    "background-wake",
     "rearm",
     "snooze-race",
     "archive",
@@ -12554,6 +12555,49 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       });
       if (snooze)
         assert.equal(DateTime.toEpochMillis(armedShell.snoozedUntil!), Date.parse(resetAt));
+      if (scenario === "background-wake") {
+        const wake = (suffix: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`recovery:background-wake:${suffix}`),
+            messageId: MessageId.make(`recovery:background-wake:${suffix}`),
+            threadId,
+            text: "Background task completed.",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "provider",
+            notification: {
+              source: { kind: "background_task" },
+              outcome: "updated",
+              summary: "Background activity updated",
+            },
+          });
+        yield* wake("before-reset");
+        const first = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          first.runs.map((row) => row.status),
+          ["failed", "queued"],
+        );
+        yield* TestClock.adjust("1 minute");
+        // A provider wake can beat the recovery sweep even after the reset is due.
+        yield* wake("at-reset");
+        const stillLimited = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        )!;
+        assert.equal(stillLimited.status, "failed");
+        assert.equal(stillLimited.lastErrorClass, "usage_limit");
+        assert.deepEqual(stillLimited.limitRecovery, armedShell.limitRecovery);
+        const resume = limitRecoveryCommand(stillLimited, true, Date.parse(resetAt))!;
+        yield* orchestrator.dispatch(resume);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          after.runs.map((row) => row.status),
+          ["failed", "queued", "queued", "starting"],
+        );
+        assert.equal(after.runs[3]?.usageLimitContinuationOfRunId, run.id);
+        return;
+      }
       if (scenario === "cancel-resume-keep-snooze") {
         yield* TestClock.adjust("10 seconds");
         yield* orchestrator.dispatch({

@@ -8627,7 +8627,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.steerFollowUpOfRunId === undefined
         ? undefined
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource;
+    // t4 fork (AI-287): preserve the failed run until recovery starts. A provider
+    // wake can otherwise start immediately on an idle thread and erase the limit.
+    const backgroundWake =
+      isBufferedProviderNotification(command) ||
+      noticeKind === "background_task" ||
+      noticeKind === "command" ||
+      noticeKind === "subagent";
+    const wakeFailure =
+      backgroundWake &&
+      activeRun === undefined &&
+      latestRun?.providerInstanceId === modelSelection.instanceId
+        ? latestRootProviderFailure(latestRun, projection.turnItems)
+        : null;
+    const recovery = projection.thread.limitRecovery;
+    const limitedWakeRun =
+      wakeFailure?.class === "usage_limit" &&
+      wakeFailure.resetAt != null &&
+      (Date.parse(wakeFailure.resetAt) > DateTime.toEpochMillis(yield* DateTime.now) ||
+        (recovery?.autoResume === true &&
+          recovery.runId === latestRun?.id &&
+          recovery.resetAt === wakeFailure.resetAt))
+        ? (latestRun ?? undefined)
+        : undefined;
+    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? limitedWakeRun;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
@@ -8649,6 +8672,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       shouldQueue &&
       // A steer whose run ended keeps the thread's selection, as it did before it queued.
       queueBehindRun !== steerFollowUpSource &&
+      limitedWakeRun === undefined &&
       steerWhenReadyRunId === undefined &&
       command.modelSelection === undefined &&
       queuedRunStop === undefined &&
@@ -12159,6 +12183,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         existing !== undefined &&
         (existing.secretStatus !== "pending" || command.secretStatus === "pending");
       const pending = command.secretStatus === "pending";
+      // t4 fork (AI-287): a new ask replaces the thread's waiting secret card,
+      // even if its label changed. Close and open in the same command.
+      if (existing === undefined && pending) {
+        for (const older of projection.turnItems) {
+          if (older.type !== "secret_request" || older.secretStatus !== "pending") continue;
+          yield* emit(
+            events,
+            command,
+          )({
+            type: "turn-item.updated",
+            threadId: command.threadId,
+            ...(older.runId === null ? {} : { runId: older.runId }),
+            ...(older.nodeId === null ? {} : { nodeId: older.nodeId }),
+            occurredAt: now,
+            payload: {
+              ...older,
+              status: "cancelled",
+              secretStatus: "cancelled",
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        }
+      }
       const nodeId = existing?.nodeId ?? command.nodeId;
       const turnItem: OrchestrationV2TurnItem = unchanged
         ? existing

@@ -248,7 +248,12 @@ const seedRunningTurn = Effect.fn("seedRunningTurn")(function* (
     },
   });
 
-  const record = (commandId: string, nodeId: NodeId, turnItemId: TurnItemId) =>
+  const record = (
+    commandId: string,
+    nodeId: NodeId,
+    turnItemId: TurnItemId,
+    label = "Booking details",
+  ) =>
     orchestrator.dispatch({
       type: "secret_request.record",
       commandId: CommandId.make(commandId),
@@ -256,7 +261,7 @@ const seedRunningTurn = Effect.fn("seedRunningTurn")(function* (
       runId: seededRunId,
       nodeId,
       turnItemId,
-      label: "Booking details",
+      label,
       reason: "To check the passenger in.",
       secretStatus: "pending" as const,
     });
@@ -281,6 +286,24 @@ const seedRunningTurn = Effect.fn("seedRunningTurn")(function* (
     readCard,
   };
 });
+
+it.effect("leaves only the latest secret card waiting when asks overlap or change labels", () =>
+  Effect.gen(function* () {
+    const { record, readCard, rootNodeId } = yield* seedRunningTurn("secret-replacement");
+    const firstId = TurnItemId.make("turn-item:secret:avalara-first");
+    const secondId = TurnItemId.make("turn-item:secret:avalara-second");
+    const first = record("secret:avalara-first", rootNodeId, firstId, "Avalara key");
+    const second = record("secret:avalara-second", rootNodeId, secondId, "Avalara credentials");
+    yield* Effect.all([first, second], { concurrency: "unbounded" });
+    const statuses = Effect.all([readCard(firstId), readCard(secondId)]).pipe(
+      Effect.map((cards) => cards.map((card) => card?.secretStatus)),
+    );
+    const after = yield* statuses;
+    assert.sameMembers(after, ["pending", "cancelled"]);
+    yield* Effect.all([first, second], { concurrency: "unbounded" });
+    assert.deepEqual(yield* statuses, after);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 /**
  * A pending secret card must stay closable after a steering restart replaces the

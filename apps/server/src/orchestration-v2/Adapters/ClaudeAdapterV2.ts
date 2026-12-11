@@ -5095,6 +5095,25 @@ function isClaudeToolResultError(toolResult: ClaudeToolResultContentBlock): bool
   }
 }
 
+function claudeBackgroundBashTaskId(
+  toolResult: Extract<ClaudeToolResultContentBlock, { type: "tool_result" }>,
+  output: ClaudeNativeToolOutput,
+  input: ClaudeNativeToolInput,
+): string | undefined {
+  const structured = output.type === "structured_tool_use_result" ? output.value : undefined;
+  const taskId =
+    typeof structured === "object" && structured !== null
+      ? Reflect.get(structured, "backgroundTaskId")
+      : undefined;
+  if (typeof taskId === "string" && taskId.trim().length > 0) return taskId.trim();
+  // Only an explicitly backgrounded call can use the text fallback. Foreground stdout can contain the same text.
+  if (inputRecordValue(input, "run_in_background") !== true) return undefined;
+  const content = toolResult.content;
+  const text =
+    typeof content === "string" ? content : content?.find((part) => part.type === "text")?.text;
+  return text?.match(/^Command running in background with ID: ([\w-]+)(?=\s|[.,:]|$)/)?.[1];
+}
+
 function toolNameFromClaudeToolResult(toolResult: ClaudeToolResultContentBlock): string {
   switch (toolResult.type) {
     case "bash_code_execution_tool_result":
@@ -8225,19 +8244,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             task: OrchestrationV2PendingBackgroundTask,
           ) {
             recentBackgroundTaskCompletions.delete(backgroundTaskKey(nativeThreadId, task.taskId));
-            const startedWait = yield* Ref.modify(
+            const { startedWait, next } = yield* Ref.modify(
               pendingBackgroundTasksByNativeThread,
               (current) => {
                 const roster = new Map(rosterForNativeThread(current, nativeThreadId));
                 const previous = roster.get(task.taskId);
+                const next = { ...previous, ...task };
+                // The Bash result and task_started can describe the same job. Preserve a manual release.
                 const startedWait =
-                  task.kind === "monitor"
-                    ? previous?.kind !== "monitor"
-                    : task.kind === "command" &&
-                      previous?.command === undefined &&
-                      isClaudeSleepTimer(task.command);
-                roster.set(task.taskId, task);
-                return [startedWait, new Map(current).set(nativeThreadId, roster)] as const;
+                  (awaitsOnItsOwn(next) && (previous === undefined || !awaitsOnItsOwn(previous))) ||
+                  (next.kind === "command" &&
+                    previous?.command === undefined &&
+                    isClaudeSleepTimer(next.command));
+                roster.set(task.taskId, next);
+                return [
+                  { startedWait, next },
+                  new Map(current).set(nativeThreadId, roster),
+                ] as const;
               },
             );
             if (startedWait) {
@@ -8252,7 +8275,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 [task.taskId],
               );
             }
-            yield* rememberOpaqueTasks([task]);
+            yield* rememberOpaqueTasks([next]);
             yield* markWakeEligibleOpaqueBackgroundTasks(nativeThreadId, [task.taskId]);
           });
 
@@ -12223,19 +12246,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             };
             yield* upsertPendingBackgroundTask(input.nativeThreadId, started);
-            // t4 fork (AI-125, AI-133): checks, tests, builds, devbox jobs and Monitors are waited on without t3_background_wait.
-            if (awaitsOnItsOwn(started)) {
-              yield* addTaskIdsToNativeThreadSet(
-                awaitedBackgroundTasksByNativeThread,
-                input.nativeThreadId,
-                [started.taskId],
-              );
-              yield* addTaskIdsToNativeThreadSet(
-                autoAwaitedBackgroundTasksByNativeThread,
-                input.nativeThreadId,
-                [started.taskId],
-              );
-            }
             rosterChanged = true;
           } else if (message.type === "system" && message.subtype === "task_notification") {
             yield* endClaudeMonitorTasks((taskId) => taskId === message.task_id);
@@ -13671,6 +13681,38 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 toolInput: EMPTY_CLAUDE_NATIVE_TOOL_INPUT,
                 parentToolUseId,
               }));
+            // t4 fork (AI-287): Claude can call t3_background_wait before it emits task_started.
+            if (
+              message.type === "user" &&
+              toolResult.type === "tool_result" &&
+              toolCall.toolName === "Bash" &&
+              !isClaudeToolResultError(toolResult) &&
+              claudeToolNonExecutionKind(message, toolResult.tool_use_id) === undefined
+            ) {
+              const taskId = claudeBackgroundBashTaskId(toolResult, output, toolCall.input);
+              if (
+                taskId !== undefined &&
+                !recentBackgroundTaskCompletions.has(
+                  backgroundTaskKey(liveQuery.nativeThreadId, taskId),
+                )
+              ) {
+                yield* upsertPendingBackgroundTask(liveQuery.nativeThreadId, {
+                  ...backgroundTaskLaunch(context, toolResult.tool_use_id),
+                  ...claudePendingBackgroundTask({
+                    taskId,
+                    taskType: "local_bash",
+                    startedByMonitor: false,
+                    description: firstStringInputField(toolCall.input, ["description"]),
+                    parentTaskId:
+                      parentToolUseId === null
+                        ? undefined
+                        : (yield* Ref.get(sessionSubagentTaskIdsByToolUseId)).get(parentToolUseId),
+                    toolUseId: toolResult.tool_use_id,
+                  }),
+                });
+                yield* emitRosterUpdate(liveQuery.nativeThreadId, context);
+              }
+            }
             const appOutput =
               parentToolUseId === null &&
               toolCall.runId !== null &&

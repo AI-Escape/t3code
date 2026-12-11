@@ -12229,7 +12229,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   );
 
   it.effect(
-    "tracks auto-awaited devbox jobs across live waits, completions, and explicit releases",
+    "registers Bash background results before task_started and preserves auto-await behavior",
     () =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarness;
@@ -12276,6 +12276,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             uuid: "00000000-0000-4000-8000-000000000701",
             session_id: WAKE_NATIVE_SESSION,
           }),
+        );
+        const bashResult = (toolUseId: string, content: string, taskId?: string) =>
+          claudeSdkFrame({
+            type: "user",
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: toolUseId, content }],
+            },
+            parent_tool_use_id: null,
+            session_id: WAKE_NATIVE_SESSION,
+            ...(taskId === undefined ? {} : { tool_use_result: { backgroundTaskId: taskId } }),
+          });
+        yield* harness.offerAndWait(bashResult("toolu_devbox_job", "Command started.", "devbox-1"));
+        yield* harness.offerAndWait(
+          bashResult("toolu_manual_script", "Command running in background with ID: manual-1"),
+        );
+        assert.deepStrictEqual(
+          yield* awaitBackgroundTasks({
+            providerThread: harness.providerThread,
+            taskIds: ["devbox-1", "manual-1"],
+            awaited: true,
+          }),
+          { matched: ["devbox-1", "manual-1"], autoAwaited: ["devbox-1"] },
         );
         yield* harness.offerAndWait(
           claudeSdkFrame({
@@ -12363,6 +12386,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         );
         yield* harness.offerAndWait(
+          bashResult("toolu_devbox_job_2", "Command started.", "heavy-1"),
+        );
+        yield* awaitBackgroundTasks({
+          providerThread: harness.providerThread,
+          taskIds: ["heavy-1"],
+          awaited: false,
+        });
+        yield* harness.offerAndWait(
           claudeSdkFrame({
             type: "system",
             subtype: "task_started",
@@ -12375,11 +12406,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             session_id: WAKE_NATIVE_SESSION,
           }),
         );
-        yield* awaitBackgroundTasks({
-          providerThread: harness.providerThread,
-          taskIds: ["heavy-1"],
-          awaited: false,
-        });
         assert.deepStrictEqual(
           yield* awaitBackgroundTasks({
             providerThread: harness.providerThread,
