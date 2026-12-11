@@ -399,6 +399,47 @@ describe("T4Usage", () => {
     expect(report.models[0]!.costUsd).toBeCloseTo(4, 5);
   });
 
+  it("prices gpt-6.3-astra Codex records via fallback rates even on cached tables without 6.3 (AI-284)", () => {
+    const win = resolveUsageWindow(
+      { days: 7, timeZone: "America/Los_Angeles", sinceDay: "2026-11-30", untilDay: "2026-12-06" },
+      Date.parse("2026-12-06T16:00:00Z"),
+    );
+    const report = aggregateClientUsage({
+      window: win,
+      attribution: sampleAttribution(),
+      rates: RATES,
+      pricing: { status: "cached", fetchedAt: "2026-12-06T16:00:00Z", knownModels: RATES.size },
+      scanDurationMs: 1,
+      readAt: "2026-12-06T16:00:00Z",
+      cached: false,
+      files: [
+        {
+          provider: "codex",
+          filePath: "/codex/44444444-4444-4444-8444-444444444444.jsonl",
+          records: [
+            rec({
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              sessionId: "44444444-4444-4444-8444-444444444444",
+              totals: {
+                uncachedInputTokens: 100_000,
+                cachedInputTokens: 50_000,
+                cacheCreationTokens: 0,
+                outputTokens: 10_000,
+                reasoningTokens: 4_000,
+              },
+            }),
+          ],
+        },
+      ],
+    });
+    expect(report.models).toHaveLength(1);
+    expect(report.models[0]!.model).toBe("gpt-6.3-astra");
+    expect(report.models[0]!.unpricedRecords).toBe(0);
+    // 100k * $8/1M + 50k * $0.40/1M + 10k * $40/1M = $0.80 + $0.02 + $0.40 = $1.22
+    expect(report.models[0]!.costUsd).toBeCloseTo(1.22, 6);
+  });
+
   it("builds 24 aligned hourly slots for 24h windows", () => {
     const win = resolveUsageWindow(
       { days: 1, timeZone: "America/Los_Angeles" },
