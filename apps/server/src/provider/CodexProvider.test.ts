@@ -283,7 +283,13 @@ it("marks the most preferred available model as default", () => {
   );
 
   const withAstra63 = applyPreferredCodexDefaultModel([
-    { slug: "gpt-6-astra", name: "GPT-6-Astra", isCustom: false, isDefault: true, capabilities: null },
+    {
+      slug: "gpt-6-astra",
+      name: "GPT-6-Astra",
+      isCustom: false,
+      isDefault: true,
+      capabilities: null,
+    },
     { slug: "gpt-6.2-astra", name: "GPT-6.2-Astra", isCustom: false, capabilities: null },
     { slug: "gpt-6.3-astra", name: "GPT-6.3-Astra", isCustom: false, capabilities: null },
   ]);
