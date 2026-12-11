@@ -3005,35 +3005,6 @@ const make = Effect.gen(function* () {
           "orchestration_error",
           `Could not record the secret request: ${errorMessage(error)}`,
         );
-      // t4 fork: asking again for the same secret replaces the card still
-      // open, so the user sees one card for it.
-      for (const older of cards) {
-        if (
-          older.secretStatus !== "pending" ||
-          older.label !== input.label ||
-          older.runId === null ||
-          older.nodeId === null
-        ) {
-          continue;
-        }
-        yield* threadManagement
-          .dispatch({
-            type: "secret_request.record",
-            commandId: CommandId.make(`secret-request:${older.id}:replaced`),
-            threadId,
-            runId: older.runId,
-            nodeId: older.nodeId,
-            turnItemId: older.id,
-            label: older.label,
-            reason: older.reason,
-            ...(older.url === undefined ? {} : { url: older.url }),
-            ...(older.placeholder === undefined ? {} : { placeholder: older.placeholder }),
-            ...(older.delivery === undefined ? {} : { delivery: older.delivery }),
-            ...(older.fields === undefined ? {} : { fields: older.fields }),
-            secretStatus: "cancelled",
-          })
-          .pipe(Effect.mapError(recordFailure));
-      }
       // t4 fork: asking does not wait (upstream waited up to an hour, then
       // closed the card). The card stays open until the user answers, and
       // SecretRequests.answer sends the agent the file or secretRef as a message.

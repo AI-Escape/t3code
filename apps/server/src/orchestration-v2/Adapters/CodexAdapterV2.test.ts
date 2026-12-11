@@ -2381,6 +2381,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         })
         .pipe(Effect.exit);
       assert.equal(Exit.isFailure(steered), scenario.rejected);
+      if (Exit.isFailure(steered)) {
+        assert.equal(
+          Option.getOrThrow(Cause.findErrorOption(steered.cause))._tag,
+          "ProviderAdapterSteerDeclinedError",
+        );
+      }
       yield* harness.firstTerminal;
       assert.equal(harness.terminalEvents()[0]?.status, scenario.end);
       assert.deepEqual(

@@ -9287,9 +9287,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 activeTurn = yield* Deferred.await(activeTurn.capacityRetryPending);
               }
               if (activeTurn === undefined) {
-                return yield* toProtocolError(
-                  `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
-                );
+                return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                  driver: CODEX_PROVIDER,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                });
               }
 
               yield* applyServiceTier(threadId, turnInput.modelSelection);
@@ -9352,14 +9354,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             },
             (effect, turnInput) =>
               effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterSteerRunError({
-                      driver: CODEX_PROVIDER,
-                      providerThreadId: turnInput.providerThread.id,
-                      providerTurnId: turnInput.providerTurnId,
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  cause._tag === "ProviderAdapterSteerDeclinedError"
+                    ? cause
+                    : isCodexAppServerRequestError(cause) &&
+                        cause.method === "turn/steer" &&
+                        cause.errorMessage === "no active turn to steer"
+                      ? new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                          driver: CODEX_PROVIDER,
+                          providerThreadId: turnInput.providerThread.id,
+                          providerTurnId: turnInput.providerTurnId,
+                        })
+                      : new ProviderAdapter.ProviderAdapterSteerRunError({
+                          driver: CODEX_PROVIDER,
+                          providerThreadId: turnInput.providerThread.id,
+                          providerTurnId: turnInput.providerTurnId,
+                          cause,
+                        }),
                 ),
               ),
           ),
