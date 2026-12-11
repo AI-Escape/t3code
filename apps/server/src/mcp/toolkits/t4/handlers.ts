@@ -33,6 +33,7 @@ import * as T4Ledger from "../../../t4/T4Ledger.ts";
 import * as T4Releases from "../../../t4/T4Releases.ts";
 import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
+import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
 import * as ToolCallLog from "../../../t4/toolCallLog.ts";
 import {
@@ -782,48 +783,54 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
     Effect.gen(function* () {
       const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
-      const now = yield* nowMs;
+      const t4Spawn = yield* Effect.serviceOption(T4Spawn.T4Spawn);
       const issue = yield* parseIssue(input);
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
-      const thread =
-        input.thread === undefined ? yield* callerThread : yield* resolveRef(input.thread, world);
-      const holders = (yield* store
-        .issueLinksFor(issue.provider, issue.identifier)
-        .pipe(Effect.mapError(ledgerUnavailable)))
-        .map((link) => world.byId.get(link.threadId))
-        .filter(
-          (holder): holder is Shell =>
-            holder !== undefined && holder.id !== thread.id && !isRetired(holder),
-        );
-      const owner = holders[0];
-      if (owner !== undefined && input.force !== true) {
-        return yield* invalid(
-          `${issue.identifier} is owned by "${owner.title}" (${shortId(owner.id)}) - message that thread, or pass force to take it over`,
-        );
-      }
-      const linkedAt = DateTime.formatIso(DateTime.makeUnsafe(now));
-      const linked = yield* store
-        .linkIssue({
-          threadId: thread.id,
-          provider: issue.provider,
-          identifier: issue.identifier,
-          url: issue.url,
-          title: input.title ?? null,
-          linkedAt,
-        })
-        .pipe(Effect.mapError(ledgerUnavailable));
-      return {
-        linked,
-        alreadyLinked: !linked,
-        issue: {
-          provider: issue.provider,
-          identifier: issue.identifier,
-          url: issue.url,
-          title: input.title ?? null,
-          linkedAt,
-        },
-        previousOwner: owner === undefined ? null : summaryOf(owner, now),
-      };
+      const runLink = Effect.gen(function* () {
+        const now = yield* nowMs;
+        const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+        const thread =
+          input.thread === undefined ? yield* callerThread : yield* resolveRef(input.thread, world);
+        const holders = (yield* store
+          .issueLinksFor(issue.provider, issue.identifier)
+          .pipe(Effect.mapError(ledgerUnavailable)))
+          .map((link) => world.byId.get(link.threadId))
+          .filter(
+            (holder): holder is Shell =>
+              holder !== undefined && holder.id !== thread.id && !isRetired(holder),
+          );
+        const owner = holders[0];
+        if (owner !== undefined && input.force !== true) {
+          return yield* invalid(
+            `${issue.identifier} is owned by "${owner.title}" (${shortId(owner.id)}) - message that thread, or pass force to take it over`,
+          );
+        }
+        const linkedAt = DateTime.formatIso(DateTime.makeUnsafe(now));
+        const linked = yield* store
+          .linkIssue({
+            threadId: thread.id,
+            provider: issue.provider,
+            identifier: issue.identifier,
+            url: issue.url,
+            title: input.title ?? null,
+            linkedAt,
+          })
+          .pipe(Effect.mapError(ledgerUnavailable));
+        return {
+          linked,
+          alreadyLinked: !linked,
+          issue: {
+            provider: issue.provider,
+            identifier: issue.identifier,
+            url: issue.url,
+            title: input.title ?? null,
+            linkedAt,
+          },
+          previousOwner: owner === undefined ? null : summaryOf(owner, now),
+        };
+      });
+      return Option.isSome(t4Spawn)
+        ? yield* t4Spawn.value.withLaunchLock({ issues: [issue.identifier] }, runLink)
+        : yield* runLink;
     }),
   ),
 

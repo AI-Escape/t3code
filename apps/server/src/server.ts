@@ -116,6 +116,7 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as T4 from "./t4/layer.ts";
 import * as T4Http from "./t4/T4Http.ts";
+import * as T4Spawn from "./t4/T4Spawn.ts";
 import * as T4Usage from "./t4/T4Usage.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -1391,6 +1392,8 @@ const layerMakeServer = Layer.unwrap(
     return layerServerApplication.pipe(
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
+      // t4 fork: shared by /api/t4/launch and MCP t3_thread_launch so overlapping starts serialize.
+      Layer.provide(T4Spawn.layer),
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
         McpGateway.layer.pipe(

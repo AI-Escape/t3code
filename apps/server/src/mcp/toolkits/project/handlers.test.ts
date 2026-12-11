@@ -17,7 +17,9 @@ import {
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
@@ -36,10 +38,15 @@ import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import * as T4Ledger from "../../../t4/T4Ledger.ts";
+import * as T4Spawn from "../../../t4/T4Spawn.ts";
+import * as T4Sql from "../../../t4/T4Sql.ts";
+import * as T4Store from "../../../t4/T4Store.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -1079,4 +1086,308 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
       message: expect.stringMatching(/scratch|no project/i),
     });
   }),
+);
+
+const makeT4McpLaunchHarness = Effect.fn("test.makeT4McpLaunchHarness")(function* (options?: {
+  readonly onFirstLaunch?: () => Effect.Effect<void, string>;
+}) {
+  const projectId = ProjectId.make("project:client-target");
+  const caller: OrchestrationV2ThreadShell = {
+    ...liveThreadShell(ThreadId.make("t4-caller-0001"), { runtimeMode: "full-access" }),
+    projectId,
+    title: "Orchestrator",
+  };
+  const threads = new Map<ThreadId, OrchestrationV2ThreadShell>([[caller.id, caller]]);
+  const pendingBranches = new Set<string>();
+  const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  let firstCall = true;
+
+  const base = clientLaunchHarness({
+    runtimeModeCeiling: "full-access",
+    callerThread: caller,
+    launched,
+  });
+
+  const storeLayer = T4Store.layer.pipe(
+    Layer.provideMerge(T4Sql.layerMemory),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+  const t4Overrides = Layer.mergeAll(
+    storeLayer,
+    T4Spawn.layer,
+    Layer.mock(T4Ledger.T4Ledger)({
+      world: () =>
+        Effect.sync(() => {
+          const list = [...threads.values()];
+          return {
+            threads: list,
+            byId: new Map(list.map((thread) => [thread.id as string, thread])),
+            releaseManagers: new Set<string>(),
+            open: [],
+            live: [],
+          };
+        }),
+      isReleaseManager: () => false,
+      facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+    }),
+    Layer.mock(ThreadManagement.ThreadManagementService)({
+      getThreadShell: (threadId) => Effect.sync(() => threads.get(threadId) ?? null),
+    }),
+    Layer.mock(ThreadLaunch.ThreadLaunchService)({
+      checkWorktreeBase: ({ projectId: pid, workspaceStrategy }) =>
+        workspaceStrategy.type === "worktree" &&
+        workspaceStrategy.branch !== undefined &&
+        pendingBranches.has(workspaceStrategy.branch)
+          ? Effect.fail(
+              new ThreadLaunch.ThreadLaunchBranchExistsError({
+                projectId: pid,
+                projectTitle: "Client target",
+                branch: workspaceStrategy.branch,
+              }),
+            )
+          : Effect.void,
+      pendingWorktreeBranches: () => Effect.sync(() => [...pendingBranches]),
+      launch: (input) =>
+        Effect.gen(function* () {
+          if (firstCall) {
+            firstCall = false;
+            if (options?.onFirstLaunch !== undefined) {
+              yield* options.onFirstLaunch().pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ThreadLaunch.ThreadLaunchError({
+                      operation: "create-thread",
+                      commandId: input.commandId,
+                      projectId: input.projectId,
+                      cause,
+                    }),
+                ),
+              );
+            }
+          }
+          const threadId = input.threadId ?? ThreadId.make(`thread:${launched.length + 1}`);
+          const existing = threads.get(threadId);
+          if (existing !== undefined) {
+            return {
+              threadId,
+              projection: { thread: existing, runs: [] },
+              resumed: true,
+            } as unknown as ThreadLaunch.ThreadLaunchResult;
+          }
+          launched.push(input);
+          const branch =
+            input.workspaceStrategy.type === "worktree"
+              ? (input.workspaceStrategy.branch ?? null)
+              : null;
+          if (branch !== null) pendingBranches.add(branch);
+          const shell: OrchestrationV2ThreadShell = {
+            ...liveThreadShell(threadId),
+            projectId: input.projectId,
+            title: input.title,
+            modelSelection: input.modelSelection,
+            status: "preparing",
+            branch,
+            worktreePath: null,
+          };
+          threads.set(threadId, shell);
+          return {
+            threadId,
+            projection: { thread: shell, runs: [] },
+            resumed: false,
+          } as unknown as ThreadLaunch.ThreadLaunchResult;
+        }),
+    }),
+  );
+
+  // Build once so concurrent tool calls share the same T4Spawn, T4Store, and T4Ledger instances.
+  const built = yield* Layer.build(Layer.merge(base.dependencies, t4Overrides));
+  const toolkit = yield* ProjectToolkit.pipe(
+    Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+    Effect.provide(built),
+  );
+
+  const callLaunch = (params: {
+    readonly title: string;
+    readonly message?: string;
+    readonly issues?: ReadonlyArray<string>;
+    readonly anyway?: boolean;
+    readonly clientRequestId?: string;
+    readonly branch?: string;
+  }) =>
+    toolkit
+      .handle("t3_thread_launch", {
+        projectId,
+        title: params.title,
+        ...(params.message === undefined ? {} : { message: params.message }),
+        ...(params.issues === undefined ? {} : { issues: [...params.issues] }),
+        ...(params.anyway === undefined ? {} : { anyway: params.anyway }),
+        ...(params.clientRequestId === undefined
+          ? {}
+          : { clientRequestId: params.clientRequestId }),
+        ...(params.branch === undefined
+          ? {}
+          : {
+              workspaceStrategy: {
+                type: "worktree" as const,
+                baseRef: "main",
+                branch: params.branch,
+                startFromOrigin: false,
+              },
+            }),
+      })
+      .pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.provide(built),
+        Effect.map((chunks) => chunks.at(-1)?.result),
+      );
+
+  return { projectId, callLaunch, launched };
+});
+
+it.effect(
+  "t3_thread_launch directs overlapping ordinary starts to the first working thread with its link, and gives forced starts a distinct branch",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const harness = yield* makeT4McpLaunchHarness({
+        onFirstLaunch: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      const title = "USA-4581 Confirm how ATS Manufacturing can get set up for EDI";
+
+      const firstFiber = yield* harness
+        .callLaunch({
+          title,
+          message: "Own USA-4581",
+          issues: ["USA-4581"],
+          branch: "max/usa-4581-edi",
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      const secondFiber = yield* harness
+        .callLaunch({
+          title,
+          message: "Duplicate ordinary start",
+          issues: ["USA-4581"],
+          branch: "max/usa-4581-edi",
+        })
+        .pipe(Effect.forkChild);
+      const forcedFiber = yield* harness
+        .callLaunch({
+          title,
+          message: "Explicit separate session",
+          issues: ["USA-4581"],
+          branch: "max/usa-4581-edi",
+          anyway: true,
+        })
+        .pipe(Effect.forkChild);
+
+      yield* Deferred.succeed(release, undefined);
+      const [first, second, forced] = yield* Effect.all([
+        Fiber.join(firstFiber),
+        Fiber.join(secondFiber),
+        Fiber.join(forcedFiber),
+      ]);
+
+      expect(first).toMatchObject({ projectId: harness.projectId });
+      const firstResult = first as { readonly threadId: string; readonly link: string };
+
+      expect(second).toMatchObject({ code: "invalid_request" });
+      const refusedMessage = (second as { readonly message: string }).message;
+      expect(refusedMessage).toContain("USA-4581 is owned by");
+      expect(refusedMessage).toContain(firstResult.link);
+      expect(refusedMessage).toContain("running");
+
+      expect(forced).toMatchObject({ projectId: harness.projectId });
+      expect((forced as { readonly threadId: string }).threadId).not.toBe(firstResult.threadId);
+      expect(harness.launched).toHaveLength(2);
+      const branches = harness.launched.map((item) =>
+        item.workspaceStrategy.type === "worktree" ? item.workspaceStrategy.branch : undefined,
+      );
+      expect(branches[0]).toBe("max/usa-4581-edi");
+      expect(branches[1]).toMatch(/^max\/usa-4581-edi-[0-9a-f]{4}$/);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch replays concurrent identical clientRequestId calls and recovers when an overlapping first attempt fails",
+  () =>
+    Effect.gen(function* () {
+      const enteredRetry = yield* Deferred.make<void>();
+      const releaseRetry = yield* Deferred.make<void>();
+      const retryHarness = yield* makeT4McpLaunchHarness({
+        onFirstLaunch: () =>
+          Deferred.succeed(enteredRetry, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseRetry)),
+          ),
+      });
+
+      const a = yield* retryHarness
+        .callLaunch({
+          title: "USA-4582 Retry test",
+          message: "Own USA-4582",
+          issues: ["USA-4582"],
+          branch: "max/usa-4582",
+          clientRequestId: "same-retry-key",
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(enteredRetry);
+      const b = yield* retryHarness
+        .callLaunch({
+          title: "USA-4582 Retry test",
+          message: "Own USA-4582",
+          issues: ["USA-4582"],
+          branch: "max/usa-4582",
+          clientRequestId: "same-retry-key",
+        })
+        .pipe(Effect.forkChild);
+
+      yield* Deferred.succeed(releaseRetry, undefined);
+      const [firstRetry, secondRetry] = yield* Effect.all([Fiber.join(a), Fiber.join(b)]);
+      expect(firstRetry).toMatchObject({ projectId: retryHarness.projectId });
+      expect(secondRetry).toMatchObject({
+        threadId: (firstRetry as { readonly threadId: string }).threadId,
+      });
+      expect(retryHarness.launched).toHaveLength(1);
+
+      const enteredFail = yield* Deferred.make<void>();
+      const releaseFail = yield* Deferred.make<void>();
+      const failHarness = yield* makeT4McpLaunchHarness({
+        onFirstLaunch: () =>
+          Deferred.succeed(enteredFail, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseFail)),
+            Effect.andThen(Effect.fail("launch failed")),
+          ),
+      });
+
+      const failedFirst = yield* failHarness
+        .callLaunch({
+          title: "USA-4583 Failure recovery",
+          message: "First attempt",
+          issues: ["USA-4583"],
+          branch: "max/usa-4583",
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(enteredFail);
+      const okSecond = yield* failHarness
+        .callLaunch({
+          title: "USA-4583 Failure recovery",
+          message: "Second attempt",
+          issues: ["USA-4583"],
+          branch: "max/usa-4583",
+        })
+        .pipe(Effect.forkChild);
+
+      yield* Deferred.succeed(releaseFail, undefined);
+      const [failResult, okResult] = yield* Effect.all([
+        Fiber.join(failedFirst),
+        Fiber.join(okSecond),
+      ]);
+      expect(failResult).toMatchObject({ code: "orchestration_error" });
+      expect(okResult).toMatchObject({ projectId: failHarness.projectId });
+      expect(failHarness.launched).toHaveLength(1);
+    }),
 );
