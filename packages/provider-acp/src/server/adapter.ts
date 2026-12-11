@@ -776,6 +776,13 @@ export interface AcpAdapterV2Flavor {
    * tool ends. With `deferFinalizeForBackgroundWork`, the turn stays open until then.
    */
   readonly toolOutlivesPrompt?: (toolCall: AcpToolCallState) => boolean;
+  /** Matches an opaque task id the agent saw (e.g. `<sessionId>/task-N`) for an outliving tool on this thread. */
+  readonly matchesOutlivingTaskId?: (input: {
+    readonly nativeThreadId: string;
+    readonly taskId: string;
+  }) => boolean;
+  /** Returned by `t3_background_wait` when every matched/completed outliving tool was already held automatically. */
+  readonly autoAwaitedOutlivingNote?: string;
   /**
    * Finalize a settled turn held only by running commands once the session has been silent for
    * `timeout`, so a command that never reports back cannot leave the thread in Working forever.
@@ -3416,6 +3423,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const detachedUnawaitedTools = yield* Ref.make<ReadonlyMap<string, ActiveAcpTurn>>(
           new Map(),
         );
+        // t4 fork (AI-133): recently finished outliving tools (e.g. Antigravity `run_command`), so
+        // a `t3_background_wait` arriving just after completion reports `already_completed`.
+        const recentCompletedOutlivingTools = new Map<
+          string,
+          {
+            readonly nativeThreadId: string;
+            readonly toolCallId: string;
+            readonly completedAt: number;
+            readonly autoAwaited: boolean;
+          }
+        >();
+        const outlivingCompletionKey = (nativeThreadId: string, toolCallId: string) =>
+          `${nativeThreadId}\u0000${toolCallId}`;
+        const RECENT_OUTLIVING_COMPLETION_TTL_MS = 30 * 60 * 1_000;
+        const RECENT_OUTLIVING_COMPLETION_LIMIT = 2_048;
         const endedDetachedBackgroundCommandLimit = 16;
         const detachedBackgroundCommandTurn = (taskId: string) =>
           Ref.get(detachedBackgroundCommands).pipe(Effect.map((turns) => turns.get(taskId)));
@@ -6348,6 +6370,36 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (toolCall.status === "failed" && context.stoppedToolCallIds.has(toolCall.toolCallId)
               ? "interrupted"
               : undefined);
+          if (flavor.toolOutlivesPrompt?.(toolCall) === true) {
+            const completionKey = outlivingCompletionKey(
+              context.nativeThreadId,
+              toolCall.toolCallId,
+            );
+            const effectiveStatus = stoppedStatus ?? toolStatus(toolCall.status);
+            if (
+              effectiveStatus === "pending" ||
+              effectiveStatus === "running" ||
+              effectiveStatus === "waiting"
+            ) {
+              recentCompletedOutlivingTools.delete(completionKey);
+            } else if (effectiveStatus === "completed" || effectiveStatus === "failed") {
+              const completedAt = yield* Clock.currentTimeMillis;
+              recentCompletedOutlivingTools.delete(completionKey);
+              recentCompletedOutlivingTools.set(completionKey, {
+                nativeThreadId: context.nativeThreadId,
+                toolCallId: toolCall.toolCallId,
+                completedAt,
+                autoAwaited: !context.unawaitedToolCallIds.has(toolCall.toolCallId),
+              });
+              const oldest = recentCompletedOutlivingTools.keys().next();
+              if (
+                recentCompletedOutlivingTools.size > RECENT_OUTLIVING_COMPLETION_LIMIT &&
+                !oldest.done
+              ) {
+                recentCompletedOutlivingTools.delete(oldest.value);
+              }
+            }
+          }
           if (
             followsAgentWorkState &&
             projectedStatus === undefined &&
@@ -12778,7 +12830,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ),
           ),
           // The held turn already waits on these commands; their tool calls carry no task id,
-          // so any id matches while one runs on this thread.
+          // so task ids are validated against the flavor's pattern or known toolCallIds.
           ...(flavor.toolOutlivesPrompt === undefined
             ? {}
             : {
@@ -12788,35 +12840,114 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   awaited,
                 }) {
                   const outlives = flavor.toolOutlivesPrompt;
-                  const context = yield* Ref.get(activeTurn);
+                  const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
                   if (
                     outlives === undefined ||
                     !defersFinalizeForBackgroundWork ||
-                    context === null ||
-                    context.finalized ||
-                    context.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
+                    nativeThreadId == null
                   ) {
                     return { matched: [] };
                   }
-                  const runningOutliving = [...context.tools.values()].filter(
-                    (tool) => toolStatus(tool.status) === "running" && outlives(tool),
-                  );
+                  const context = yield* Ref.get(activeTurn);
+                  const activeContext =
+                    context !== null &&
+                    !context.finalized &&
+                    context.nativeThreadId === nativeThreadId
+                      ? context
+                      : null;
+                  const runningOutliving =
+                    activeContext === null
+                      ? []
+                      : [...activeContext.tools.values()].filter(
+                          (tool) => toolStatus(tool.status) === "running" && outlives(tool),
+                        );
+                  const unique = [...new Set(taskIds)];
+                  const matchesKnownId = (taskId: string, toolCallIds: ReadonlySet<string>) =>
+                    toolCallIds.has(taskId) ||
+                    (flavor.matchesOutlivingTaskId !== undefined
+                      ? flavor.matchesOutlivingTaskId({ nativeThreadId, taskId })
+                      : true);
+
                   if (awaited) {
-                    if (runningOutliving.length === 0) return { matched: [] };
-                    for (const tool of runningOutliving) {
-                      context.unawaitedToolCallIds.delete(tool.toolCallId);
+                    if (runningOutliving.length > 0) {
+                      const runningIds = new Set(runningOutliving.map((tool) => tool.toolCallId));
+                      const matched = unique.filter((taskId) => matchesKnownId(taskId, runningIds));
+                      if (matched.length === 0) return { matched: [] };
+                      const allAlreadyHeld = runningOutliving.every(
+                        (tool) => !activeContext!.unawaitedToolCallIds.has(tool.toolCallId),
+                      );
+                      for (const tool of runningOutliving) {
+                        activeContext!.unawaitedToolCallIds.delete(tool.toolCallId);
+                      }
+                      return {
+                        matched,
+                        ...(allAlreadyHeld
+                          ? {
+                              autoAwaited: matched,
+                              ...(flavor.autoAwaitedOutlivingNote === undefined
+                                ? {}
+                                : { autoAwaitedNote: flavor.autoAwaitedOutlivingNote }),
+                            }
+                          : {}),
+                      };
                     }
-                    return { matched: [...new Set(taskIds)] };
+                    const recentSince =
+                      (yield* Clock.currentTimeMillis) - RECENT_OUTLIVING_COMPLETION_TTL_MS;
+                    const recentForThread: Array<{
+                      readonly toolCallId: string;
+                      readonly autoAwaited: boolean;
+                    }> = [];
+                    for (const [key, entry] of recentCompletedOutlivingTools) {
+                      if (entry.completedAt < recentSince) {
+                        recentCompletedOutlivingTools.delete(key);
+                        continue;
+                      }
+                      if (entry.nativeThreadId === nativeThreadId) {
+                        recentForThread.push(entry);
+                      }
+                    }
+                    if (recentForThread.length === 0) return { matched: [] };
+                    const completedIds = new Set(recentForThread.map((entry) => entry.toolCallId));
+                    const alreadyCompleted = unique.filter((taskId) =>
+                      matchesKnownId(taskId, completedIds),
+                    );
+                    if (alreadyCompleted.length === 0) return { matched: [] };
+                    const autoAwaited = alreadyCompleted.filter((taskId) => {
+                      const exact = recentForThread.find((entry) => entry.toolCallId === taskId);
+                      return exact !== undefined
+                        ? exact.autoAwaited
+                        : recentForThread.some((entry) => entry.autoAwaited);
+                    });
+                    return {
+                      matched: [],
+                      alreadyCompleted,
+                      ...(autoAwaited.length > 0
+                        ? {
+                            autoAwaited,
+                            ...(flavor.autoAwaitedOutlivingNote === undefined
+                              ? {}
+                              : { autoAwaitedNote: flavor.autoAwaitedOutlivingNote }),
+                          }
+                        : {}),
+                    };
                   }
+
+                  if (activeContext === null) return { matched: [] };
                   const held = runningOutliving.filter(
-                    (tool) => !context.unawaitedToolCallIds.has(tool.toolCallId),
+                    (tool) => !activeContext.unawaitedToolCallIds.has(tool.toolCallId),
                   );
                   if (held.length === 0) return { matched: [] };
+                  const heldIds = new Set(held.map((tool) => tool.toolCallId));
+                  const matched =
+                    unique.length === 0
+                      ? []
+                      : unique.filter((taskId) => matchesKnownId(taskId, heldIds));
+                  if (unique.length > 0 && matched.length === 0) return { matched: [] };
                   for (const tool of held) {
-                    context.unawaitedToolCallIds.add(tool.toolCallId);
+                    activeContext.unawaitedToolCallIds.add(tool.toolCallId);
                   }
-                  yield* rearmDeferredFinalize(context);
-                  return { matched: [...new Set(taskIds)] };
+                  yield* rearmDeferredFinalize(activeContext);
+                  return { matched };
                 }),
               }),
           interruptTurn: Effect.fn("AcpAdapterV2.interruptTurn")(

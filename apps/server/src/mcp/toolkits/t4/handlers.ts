@@ -1274,14 +1274,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               continue;
             }
             const header = handoffHeader(me, ["answers your handoff", "no reply needed"]);
-            const body = releaseNotice(
-              state,
-              prs,
-              rows
-                .map((row) => row.note)
-                .filter((note): note is string => note !== null)
-                .join(" ") || null,
-            );
+            const body = releaseNotice(state, prs, T4Releases.joinReleaseNotes(rows));
             yield* store
               .settleHandoffs({ fromThreadId: target.id, toThreadId: me.id })
               .pipe(Effect.mapError(ledgerUnavailable));
@@ -1351,11 +1344,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 );
             for (const [base, rows] of merges) {
               const told = new Set<string>([me.id]);
-              const noteOf = (list: ReadonlyArray<T4Store.T4ReleaseRow>) =>
-                list
-                  .map((row) => row.note)
-                  .filter((note): note is string => note !== null)
-                  .join(" ") || null;
+              const noteOf = T4Releases.joinReleaseNotes;
               const byOwner = new Map<string, Array<T4Store.T4ReleaseRow>>();
               for (const row of rows) {
                 if (row.ownerThreadId === null) {

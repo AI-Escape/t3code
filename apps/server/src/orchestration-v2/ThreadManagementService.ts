@@ -553,6 +553,8 @@ export interface ThreadManagementServiceShape {
       readonly matched: ReadonlyArray<string>;
       readonly unmatched: ReadonlyArray<string>;
       readonly alreadyCompleted?: ReadonlyArray<string>;
+      readonly autoAwaited?: ReadonlyArray<string>;
+      readonly autoAwaitedNote?: string;
     },
     ThreadManagementBackgroundWaitError
   >;
@@ -1845,7 +1847,7 @@ const make = Effect.gen(function* () {
         reason: "unsupported",
       });
     }
-    const { matched, alreadyCompleted } = yield* runtime.value
+    const { matched, alreadyCompleted, autoAwaited, autoAwaitedNote } = yield* runtime.value
       .awaitBackgroundTasks({ providerThread, taskIds: input.taskIds, awaited: input.awaited })
       .pipe(
         Effect.timeout("15 seconds"),
@@ -1869,6 +1871,8 @@ const make = Effect.gen(function* () {
       matched,
       unmatched: input.taskIds.filter((taskId) => !knownIds.has(taskId)),
       ...(alreadyCompleted?.length ? { alreadyCompleted } : {}),
+      ...(autoAwaited?.length ? { autoAwaited } : {}),
+      ...(autoAwaitedNote === undefined ? {} : { autoAwaitedNote }),
     };
   });
 

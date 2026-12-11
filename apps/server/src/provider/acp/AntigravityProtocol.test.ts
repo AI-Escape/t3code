@@ -10,6 +10,7 @@ import {
   antigravitySubagentOutput,
   antigravityToolOutlivesPrompt,
   classifyAntigravitySubagentToolCall,
+  isAntigravityBackgroundTaskId,
   isAntigravityUserInputRequest,
   makeAntigravityUserInputResponse,
   normalizeAntigravitySessionUpdate,
@@ -597,6 +598,20 @@ describe("Antigravity tool results", () => {
     expect(antigravityToolOutlivesPrompt(normalizeAntigravityToolCall(event.toolCall))).toBe(
       outlives,
     );
+  });
+
+  it("matches only Antigravity background task ids belonging to the thread's native session", () => {
+    expect(isAntigravityBackgroundTaskId("mock-session-1", "mock-session-1/task-2")).toBe(true);
+    expect(
+      isAntigravityBackgroundTaskId(
+        "b0eb6678-79c6-44a0-a343-1545daf78575",
+        "b0eb6678-79c6-44a0-a343-1545daf78575/task-196",
+      ),
+    ).toBe(true);
+    expect(isAntigravityBackgroundTaskId("mock-session-1", "other-session/task-2")).toBe(false);
+    expect(isAntigravityBackgroundTaskId("mock-session-1", "mock-session-1/task-")).toBe(false);
+    expect(isAntigravityBackgroundTaskId("mock-session-1", "placeholder")).toBe(false);
+    expect(isAntigravityBackgroundTaskId("", "/task-1")).toBe(false);
   });
 
   it("removes inline images while preserving valid tool content and the local image path", () => {

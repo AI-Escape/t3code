@@ -17,6 +17,7 @@ import * as Project from "../../../project/ProjectService.ts";
 import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4Delivery from "../../../t4/T4Delivery.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
+import * as T4Releases from "../../../t4/T4Releases.ts";
 import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
 import * as T4Sql from "../../../t4/T4Sql.ts";
@@ -47,6 +48,20 @@ describe("t4 release queue helpers", () => {
     expect(releaseNotice("failed", [9], "Backend tests: test_quotes fails on main")).toBe(
       "release failed on your PR #9: Backend tests: test_quotes fails on main",
     );
+  });
+
+  it("deduplicates identical trimmed release notes while preserving order", () => {
+    expect(
+      T4Releases.joinReleaseNotes([
+        { note: "Live in production through the combined t4 release." },
+        { note: "Live in production through the combined t4 release.  " },
+        { note: null },
+        { note: "   " },
+        { note: "Second distinct note." },
+        { note: "Live in production through the combined t4 release." },
+      ]),
+    ).toBe("Live in production through the combined t4 release. Second distinct note.");
+    expect(T4Releases.joinReleaseNotes([{ note: null }, { note: "  " }])).toBeNull();
   });
 });
 
@@ -445,8 +460,16 @@ it.effect(
 
       const shipped = yield* call(RM, "release_queue", {
         prs: [
-          { pr: 2340, state: "shipped" },
-          { pr: 2341, state: "shipped" },
+          {
+            pr: 2340,
+            state: "shipped",
+            note: "Live in production through the combined t4 release.",
+          },
+          {
+            pr: 2341,
+            state: "shipped",
+            note: "Live in production through the combined t4 release. ",
+          },
         ],
       });
       expect(shipped.body.notified).toEqual([
@@ -456,7 +479,12 @@ it.effect(
       // shipped answers the owner's handoff but asks nothing: it waits for a running turn too.
       expect(delivered[0]).toMatchObject({ to: OWNER, patient: true });
       expect(delivered[0]!.text).toContain("answers your handoff");
-      expect(delivered[0]!.text).toContain("shipped: PRs #2340, #2341 live in production");
+      expect(delivered[0]!.text).toContain(
+        "shipped: PRs #2340, #2341 live in production. Verify, close your Linear. Live in production through the combined t4 release.",
+      );
+      expect(
+        delivered[0]!.text.split("Live in production through the combined t4 release.").length - 1,
+      ).toBe(1);
       expect(delivered[1]!.text).toContain("You are no longer waiting on it");
       expect((yield* store.openHandoffs()).map((h) => h.fromThreadId)).toEqual([OTHER]);
       expect(yield* store.releaseWaiters({ threadId: WAITER })).toEqual([]);

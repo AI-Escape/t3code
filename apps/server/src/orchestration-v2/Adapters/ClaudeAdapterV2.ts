@@ -2720,7 +2720,7 @@ const CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS = `
 
 ### Background work you wait on
 
-Background checks, tests and Monitors are waited on for you. For other background work you resume on, call \`t3_background_wait\` with \`taskIds: ["<id>"]\`. Not for work you leave running or PRs. Load deferred tools with ToolSearch first.
+Checks, tests, builds, devbox jobs and Monitors are waited on for you. For other background work you resume on, call \`t3_background_wait\` with \`taskIds: ["<id>"]\`. Not for work left running or PRs. Load deferred tools via ToolSearch.
 `;
 
 // Claude 5.1+ returns text written before a tool call as a progress update, which the API
@@ -7082,12 +7082,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Map<string, OrchestrationV2PendingBackgroundTask>>(),
         );
-        // t4 fork (AI-205): terminal notifications can beat a wait call for fast jobs.
-        const recentBackgroundTaskCompletions = new Map<string, number>();
+        // t4 fork (AI-205, AI-133): terminal notifications can beat a wait call for fast jobs.
+        const recentBackgroundTaskCompletions = new Map<
+          string,
+          { readonly completedAt: number; readonly autoAwaited: boolean }
+        >();
         const backgroundTaskKey = (nativeThreadId: string, taskId: string) =>
           JSON.stringify([nativeThreadId, taskId]);
         // Survives roster REPLACE levels, which rebuild every entry without the agent's mark.
         const awaitedBackgroundTasksByNativeThread = yield* Ref.make(
+          new Map<string, Set<string>>(),
+        );
+        // Tracks which live tasks T3 auto-awaited, so redundant `t3_background_wait` calls say so.
+        const autoAwaitedBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Set<string>>(),
         );
         // Wake eligibility is separate from the Waiting roster. It survives empty
@@ -7517,6 +7524,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* moveRefMapKey(lastTurnRouteByNativeThread, fromId, toId);
           yield* moveRefMapKey(pendingBackgroundTasksByNativeThread, fromId, toId);
           yield* moveRefMapKey(awaitedBackgroundTasksByNativeThread, fromId, toId);
+          yield* moveRefMapKey(autoAwaitedBackgroundTasksByNativeThread, fromId, toId);
           yield* moveRefMapKey(wakeEligibleBackgroundTasksByNativeThread, fromId, toId);
           yield* moveRefMapKey(opaqueBackgroundTaskReplayTombstonesByNativeThread, fromId, toId);
           yield* moveRefMapKey(wakeBuffers, fromId, toId);
@@ -8195,16 +8203,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
             }
             const listed = new Set(tasks.map((task) => task.taskId));
-            yield* Ref.update(awaitedBackgroundTasksByNativeThread, (current) => {
-              const awaited = current.get(nativeThreadId);
-              if (awaited === undefined) return current;
-              const kept = new Set([...awaited].filter((taskId) => listed.has(taskId)));
-              if (kept.size === awaited.size) return current;
-              const updated = new Map(current);
-              if (kept.size === 0) updated.delete(nativeThreadId);
-              else updated.set(nativeThreadId, kept);
-              return updated;
-            });
+            const pruneToListed = (ref: Ref.Ref<Map<string, Set<string>>>) =>
+              Ref.update(ref, (current) => {
+                const existing = current.get(nativeThreadId);
+                if (existing === undefined) return current;
+                const kept = new Set([...existing].filter((taskId) => listed.has(taskId)));
+                if (kept.size === existing.size) return current;
+                const updated = new Map(current);
+                if (kept.size === 0) updated.delete(nativeThreadId);
+                else updated.set(nativeThreadId, kept);
+                return updated;
+              });
+            yield* pruneToListed(awaitedBackgroundTasksByNativeThread);
+            yield* pruneToListed(autoAwaitedBackgroundTasksByNativeThread);
           });
 
         const upsertPendingBackgroundTask =
@@ -8235,6 +8246,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 nativeThreadId,
                 [task.taskId],
               );
+              yield* addTaskIdsToNativeThreadSet(
+                autoAwaitedBackgroundTasksByNativeThread,
+                nativeThreadId,
+                [task.taskId],
+              );
             }
             yield* rememberOpaqueTasks([task]);
             yield* markWakeEligibleOpaqueBackgroundTasks(nativeThreadId, [task.taskId]);
@@ -8257,11 +8273,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return [true, updated] as const;
           }).pipe(
             Effect.tap(() =>
-              clearTaskIdFromNativeThreadSet(
-                awaitedBackgroundTasksByNativeThread,
-                nativeThreadId,
-                taskId,
-              ),
+              Effect.all([
+                clearTaskIdFromNativeThreadSet(
+                  awaitedBackgroundTasksByNativeThread,
+                  nativeThreadId,
+                  taskId,
+                ),
+                clearTaskIdFromNativeThreadSet(
+                  autoAwaitedBackgroundTasksByNativeThread,
+                  nativeThreadId,
+                  taskId,
+                ),
+              ]),
             ),
           );
 
@@ -8277,6 +8300,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return updated;
             });
             yield* clearNativeThreadTaskIdSet(awaitedBackgroundTasksByNativeThread, nativeThreadId);
+            yield* clearNativeThreadTaskIdSet(
+              autoAwaitedBackgroundTasksByNativeThread,
+              nativeThreadId,
+            );
             yield* endClaudeMonitorTasks((_taskId, task) => task.nativeThreadId === nativeThreadId);
           });
 
@@ -12196,10 +12223,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             };
             yield* upsertPendingBackgroundTask(input.nativeThreadId, started);
-            // t4 fork (AI-125): checks, tests and Monitors are waited on without t3_background_wait.
+            // t4 fork (AI-125, AI-133): checks, tests, builds, devbox jobs and Monitors are waited on without t3_background_wait.
             if (awaitsOnItsOwn(started)) {
               yield* addTaskIdsToNativeThreadSet(
                 awaitedBackgroundTasksByNativeThread,
+                input.nativeThreadId,
+                [started.taskId],
+              );
+              yield* addTaskIdsToNativeThreadSet(
+                autoAwaitedBackgroundTasksByNativeThread,
                 input.nativeThreadId,
                 [started.taskId],
               );
@@ -12340,9 +12372,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             message.type === "system" &&
             message.subtype === "task_notification"
           ) {
+            const autoAwaited =
+              (yield* Ref.get(autoAwaitedBackgroundTasksByNativeThread))
+                .get(liveQuery.nativeThreadId)
+                ?.has(message.task_id) === true;
             const key = backgroundTaskKey(liveQuery.nativeThreadId, message.task_id);
             recentBackgroundTaskCompletions.delete(key);
-            recentBackgroundTaskCompletions.set(key, yield* Clock.currentTimeMillis);
+            recentBackgroundTaskCompletions.set(key, {
+              completedAt: yield* Clock.currentTimeMillis,
+              autoAwaited,
+            });
             const oldest = recentBackgroundTaskCompletions.keys().next();
             if (recentBackgroundTaskCompletions.size > 2_048 && !oldest.done) {
               recentBackgroundTaskCompletions.delete(oldest.value);
@@ -17126,15 +17165,31 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               // t4 fork (AI-125): clearing with no ids clears every task.
               const named = taskIds.length === 0 && !awaited ? [...roster.keys()] : taskIds;
               const unique = [...new Set(named)];
+              const autoAwaitedLive =
+                (yield* Ref.get(autoAwaitedBackgroundTasksByNativeThread)).get(nativeThreadId) ??
+                new Set<string>();
               const matched = unique.filter((taskId) => roster.has(taskId));
               const recentSince = (yield* Clock.currentTimeMillis) - 30 * 60 * 1_000;
-              const alreadyCompleted = unique.filter(
-                (taskId) =>
-                  !roster.has(taskId) &&
-                  (recentBackgroundTaskCompletions.get(backgroundTaskKey(nativeThreadId, taskId)) ??
-                    -Infinity) >= recentSince,
-              );
-              const result = { matched, ...(alreadyCompleted.length ? { alreadyCompleted } : {}) };
+              const alreadyCompleted: Array<string> = [];
+              const autoAwaited: Array<string> = [];
+              for (const taskId of unique) {
+                if (roster.has(taskId)) {
+                  if (awaited && autoAwaitedLive.has(taskId)) autoAwaited.push(taskId);
+                  continue;
+                }
+                const completed = recentBackgroundTaskCompletions.get(
+                  backgroundTaskKey(nativeThreadId, taskId),
+                );
+                if (completed !== undefined && completed.completedAt >= recentSince) {
+                  alreadyCompleted.push(taskId);
+                  if (awaited && completed.autoAwaited) autoAwaited.push(taskId);
+                }
+              }
+              const result = {
+                matched,
+                ...(alreadyCompleted.length ? { alreadyCompleted } : {}),
+                ...(autoAwaited.length ? { autoAwaited } : {}),
+              };
               if (matched.length === 0) return result;
               if (awaited) {
                 yield* addTaskIdsToNativeThreadSet(
@@ -17146,6 +17201,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 for (const taskId of matched) {
                   yield* clearTaskIdFromNativeThreadSet(
                     awaitedBackgroundTasksByNativeThread,
+                    nativeThreadId,
+                    taskId,
+                  );
+                  yield* clearTaskIdFromNativeThreadSet(
+                    autoAwaitedBackgroundTasksByNativeThread,
                     nativeThreadId,
                     taskId,
                   );

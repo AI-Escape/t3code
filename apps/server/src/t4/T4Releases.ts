@@ -113,6 +113,19 @@ export const compactEntry = (
   };
 };
 
+/** Joins distinct trimmed PR notes in first-seen order so combined releases never repeat them. */
+export const joinReleaseNotes = (rows: ReadonlyArray<Pick<Row, "note">>): string | null => {
+  const seen = new Set<string>();
+  const unique: Array<string> = [];
+  for (const row of rows) {
+    const trimmed = row.note?.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+  }
+  return unique.length === 0 ? null : unique.join(" ");
+};
+
 /** One release notice per owner and state (release_queue). */
 export const releaseNotice = (
   state: "staging" | "shipped" | "failed" | "dropped",

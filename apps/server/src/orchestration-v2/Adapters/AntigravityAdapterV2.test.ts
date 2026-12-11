@@ -2635,6 +2635,105 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect(
+    "reports auto-awaited note for running or recently completed commands and rejects unknown, expired or daemon ids",
+    () =>
+      Effect.gen(function* () {
+        const { session, providerThread, command, send, startTurn, ...run } =
+          yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 });
+        yield* startTurn(1, false);
+        yield* run.throughPromptSettled;
+
+        // While the non-daemon command runs, waiting=true matches and reports it was already held.
+        const runningWait = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["mock-session-1/task-2", "other-session/task-2", "bogus"],
+          awaited: true,
+        });
+        assert.deepEqual(runningWait.matched, ["mock-session-1/task-2"]);
+        assert.deepEqual(runningWait.autoAwaited, ["mock-session-1/task-2"]);
+        assert.include(runningWait.autoAwaitedNote ?? "", "already waited on for you");
+
+        // Releasing with waiting=false then re-awaiting with waiting=true is no longer redundant.
+        const released = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["mock-session-1/task-2"],
+          awaited: false,
+        });
+        assert.deepEqual(released.matched, ["mock-session-1/task-2"]);
+        const reawaited = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["mock-session-1/task-2"],
+          awaited: true,
+        });
+        assert.deepEqual(reawaited, { matched: ["mock-session-1/task-2"] });
+
+        // Once the command completes, a late wait call gets alreadyCompleted instead of task_not_found.
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...command,
+          status: "completed",
+          rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+        });
+        yield* run.until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === command.toolCallId &&
+            event.turnItem.status === "completed",
+        );
+
+        const afterComplete = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["mock-session-1/task-2", "other-session/task-9", "placeholder"],
+          awaited: true,
+        });
+        assert.deepEqual(afterComplete.matched, []);
+        assert.deepEqual(afterComplete.alreadyCompleted, ["mock-session-1/task-2"]);
+        assert.deepEqual(afterComplete.autoAwaited, ["mock-session-1/task-2"]);
+        assert.include(afterComplete.autoAwaitedNote ?? "", "already waited on for you");
+
+        // Unknown / cross-thread ids alone still produce no match (ThreadManagementService -> task_not_found).
+        const bogus = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["other-session/task-2", "placeholder"],
+          awaited: true,
+        });
+        assert.deepEqual(bogus, { matched: [] });
+
+        // After the 30-minute TTL expires, old completions are evicted.
+        yield* TestClock.adjust("31 minutes");
+        const expired = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["mock-session-1/task-2"],
+          awaited: true,
+        });
+        assert.deepEqual(expired, { matched: [] });
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not record completed daemon commands as alreadyCompleted for t3_background_wait",
+    () =>
+      Effect.gen(function* () {
+        const { session, providerThread, command, send, startTurn, ...run } =
+          yield* openSessionWithRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
+        yield* startTurn(1, false);
+        yield* run.throughTerminal;
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...command,
+          status: "completed",
+          rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+        });
+        const result = yield* session.awaitBackgroundTasks!({
+          providerThread,
+          taskIds: ["mock-session-1/task-2"],
+          awaited: true,
+        });
+        assert.deepEqual(result, { matched: [] });
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   // agy 1.5.11 reads a prompt sent mid-turn as a steer: it answers the running prompt end_turn
   // and goes on under the new one. session/cancel would end its running commands and subagents.
   it.effect("steers a running prompt with the next one and leaves its work running", () =>

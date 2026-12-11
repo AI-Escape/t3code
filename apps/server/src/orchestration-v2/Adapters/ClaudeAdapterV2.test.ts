@@ -12229,6 +12229,181 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   );
 
   it.effect(
+    "tracks auto-awaited devbox jobs across live waits, completions, and explicit releases",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        const awaitBackgroundTasks = harness.runtime.awaitBackgroundTasks;
+        if (awaitBackgroundTasks === undefined) throw new Error("Missing background wait support");
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-auto-awaited-devbox"),
+            text: "Run a devbox replay job and a manual script.",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            message: {
+              model: "claude-sonnet-4-6",
+              id: "msg_devbox_and_manual",
+              type: "message",
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_devbox_job",
+                  name: "Bash",
+                  input: {
+                    command: "devbox job --cpus 4 -- python3 replay.py",
+                    run_in_background: true,
+                  },
+                },
+                {
+                  type: "tool_use",
+                  id: "toolu_manual_script",
+                  name: "Bash",
+                  input: { command: "python3 custom_script.py", run_in_background: true },
+                },
+              ],
+            },
+            parent_tool_use_id: null,
+            uuid: "00000000-0000-4000-8000-000000000701",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: "devbox-1",
+            tool_use_id: "toolu_devbox_job",
+            description: "devbox job",
+            is_backgrounded: true,
+            task_type: "local_bash",
+            uuid: "00000000-0000-4000-8000-000000000702",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: "manual-1",
+            tool_use_id: "toolu_manual_script",
+            description: "custom script",
+            is_backgrounded: true,
+            task_type: "local_bash",
+            uuid: "00000000-0000-4000-8000-000000000703",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+
+        // Auto-awaited devbox job is reported in autoAwaited; manual script is not.
+        assert.deepStrictEqual(
+          yield* awaitBackgroundTasks({
+            providerThread: harness.providerThread,
+            taskIds: ["devbox-1"],
+            awaited: true,
+          }),
+          { matched: ["devbox-1"], autoAwaited: ["devbox-1"] },
+        );
+        assert.deepStrictEqual(
+          yield* awaitBackgroundTasks({
+            providerThread: harness.providerThread,
+            taskIds: ["devbox-1", "manual-1"],
+            awaited: true,
+          }),
+          { matched: ["devbox-1", "manual-1"], autoAwaited: ["devbox-1"] },
+        );
+
+        // When the auto-awaited task finishes before a wait call, alreadyCompleted preserves autoAwaited.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...wakeNotification,
+            task_id: "devbox-1",
+            uuid: "00000000-0000-4000-8000-000000000704",
+          }),
+        );
+        assert.deepStrictEqual(
+          yield* awaitBackgroundTasks({
+            providerThread: harness.providerThread,
+            taskIds: ["devbox-1"],
+            awaited: true,
+          }),
+          { matched: [], alreadyCompleted: ["devbox-1"], autoAwaited: ["devbox-1"] },
+        );
+
+        // Explicitly releasing an auto-awaited task clears its autoAwaited status if re-awaited later.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            message: {
+              model: "claude-sonnet-4-6",
+              id: "msg_devbox_2",
+              type: "message",
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_devbox_job_2",
+                  name: "Bash",
+                  input: { command: "heavy --mem 6 -- python3 replay.py", run_in_background: true },
+                },
+              ],
+            },
+            parent_tool_use_id: null,
+            uuid: "00000000-0000-4000-8000-000000000705",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: "heavy-1",
+            tool_use_id: "toolu_devbox_job_2",
+            description: "heavy replay",
+            is_backgrounded: true,
+            task_type: "local_bash",
+            uuid: "00000000-0000-4000-8000-000000000706",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* awaitBackgroundTasks({
+          providerThread: harness.providerThread,
+          taskIds: ["heavy-1"],
+          awaited: false,
+        });
+        assert.deepStrictEqual(
+          yield* awaitBackgroundTasks({
+            providerThread: harness.providerThread,
+            taskIds: ["heavy-1"],
+            awaited: true,
+          }),
+          { matched: ["heavy-1"] },
+        );
+
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
     "matches background waits, pending-work checks, wakes, and restarts after init adopts a new session id",
     () =>
       Effect.gen(function* () {

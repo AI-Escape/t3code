@@ -82,6 +82,20 @@ export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): bo
   return toolCall.kind === "execute" && !(Predicate.isObject(input) && input.IsDaemon === true);
 }
 
+const ANTIGRAVITY_BACKGROUND_TASK_ID_SUFFIX = /^\/task-\d+$/;
+
+/** Antigravity reports background `run_command` task ids as `<nativeSessionId>/task-<N>`. */
+export function isAntigravityBackgroundTaskId(nativeThreadId: string, taskId: string): boolean {
+  return (
+    nativeThreadId.length > 0 &&
+    taskId.startsWith(nativeThreadId) &&
+    ANTIGRAVITY_BACKGROUND_TASK_ID_SUFFIX.test(taskId.slice(nativeThreadId.length))
+  );
+}
+
+export const ANTIGRAVITY_AUTO_AWAITED_NOTE =
+  "already waited on for you - non-daemon background commands and schedules stay held automatically; call t3_background_wait only with waiting=false to release one early";
+
 /** Native questions share the permission method, but their choices are not approvals. */
 export function isAntigravityUserInputRequest(
   request: EffectAcpSchema.RequestPermissionRequest,
