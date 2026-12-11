@@ -2204,6 +2204,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
             ),
           ),
         checkWorktreeBase: launches.checkWorktreeBase,
+        pendingWorktreeBranches: launches.pendingWorktreeBranches,
         isNonGitProject: launches.isNonGitProject,
         childWorktreeRepositories: launches.childWorktreeRepositories,
         resolveClientWorkspaceStrategy: launches.resolveClientWorkspaceStrategy,
@@ -3281,6 +3282,112 @@ it.effect.each([{ requested: "werkstatt/baseline", blocking: "werkstatt" }])(
           launchInput({ command: commandId, thread: "thread:branch-conflict", workspace }),
         );
         yield* check(testCase.requested);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "reserves explicit worktree branches during async preparation and releases them on completion or failure",
+  () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const finishFirst = yield* Deferred.make<void, GitCommandError>();
+      const gitBranches = new Set<string>(["main"]);
+      let firstRun = true;
+      const harness = makeHarness({
+        hasCommit: () => Effect.succeed(true),
+        git: {
+          listLocalBranchNames: () => Effect.sync(() => [...gitBranches]),
+        },
+        createWorktree: (input) =>
+          Effect.gen(function* () {
+            if (firstRun) {
+              firstRun = false;
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(finishFirst);
+            }
+            if (input.newRefName) gitBranches.add(input.newRefName);
+            return {
+              worktree: {
+                path: `/worktrees/${input.newRefName ?? "wt"}`,
+                refName: input.newRefName ?? input.refName,
+              },
+            };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const branch = "max/usa-4581-edi";
+        const firstCommandId = CommandId.make("launch:pending-1");
+        const firstThreadId = ThreadId.make("thread:pending-1");
+
+        yield* launches.launch(
+          launchInput({
+            command: firstCommandId,
+            thread: firstThreadId,
+            workspace: { type: "worktree", baseRef: "main", branch },
+          }),
+        );
+        yield* Deferred.await(started);
+
+        // Git has not created the branch yet, but the pending reservation still blocks reuse.
+        assert.deepEqual(yield* launches.pendingWorktreeBranches(projectId), [branch]);
+        assert.deepEqual(yield* launches.pendingWorktreeBranches(otherProjectId), []);
+        const existsErr = yield* launches
+          .checkWorktreeBase({
+            projectId,
+            workspaceStrategy: { type: "worktree", baseRef: "main", branch },
+          })
+          .pipe(Effect.flip);
+        assert.equal(existsErr._tag, "ThreadLaunchBranchExistsError");
+        const conflictErr = yield* launches
+          .checkWorktreeBase({
+            projectId,
+            workspaceStrategy: { type: "worktree", baseRef: "main", branch: `${branch}/child` },
+          })
+          .pipe(Effect.flip);
+        assert.equal(conflictErr._tag, "ThreadLaunchBranchConflictError");
+        // Retrying the same commandId or targeting another project is still allowed.
+        yield* launches.checkWorktreeBase({
+          commandId: firstCommandId,
+          projectId,
+          workspaceStrategy: { type: "worktree", baseRef: "main", branch },
+        });
+        yield* launches.checkWorktreeBase({
+          projectId: otherProjectId,
+          workspaceStrategy: { type: "worktree", baseRef: "main", branch },
+        });
+
+        // A failed preparation must release its pending branch so a later launch can use it.
+        yield* Deferred.fail(
+          finishFirst,
+          new GitCommandError({
+            operation: "createWorktree",
+            command: "git worktree add",
+            cwd: project.workspaceRoot,
+            detail: "simulated fetch failure",
+          }),
+        );
+        yield* setupTracker.awaitWorkspaceRelease(firstThreadId);
+        assert.deepEqual(yield* launches.pendingWorktreeBranches(projectId), []);
+        yield* launches.checkWorktreeBase({
+          projectId,
+          workspaceStrategy: { type: "worktree", baseRef: "main", branch },
+        });
+
+        // A completed preparation hands off to Git and clears the pending entry.
+        const secondThreadId = ThreadId.make("thread:pending-2");
+        yield* launches.launch(
+          launchInput({
+            command: CommandId.make("launch:pending-2"),
+            thread: secondThreadId,
+            workspace: { type: "worktree", baseRef: "main", branch },
+          }),
+        );
+        yield* setupTracker.awaitWorkspaceRelease(secondThreadId);
+        assert.deepEqual(yield* launches.pendingWorktreeBranches(projectId), []);
+        assert.isTrue(gitBranches.has(branch));
       }).pipe(Effect.provide(harness.layer));
     }),
 );

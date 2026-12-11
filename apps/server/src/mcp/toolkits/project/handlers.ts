@@ -23,7 +23,6 @@ import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
-import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
@@ -436,218 +435,282 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 startFromOrigin: projectSettings.newWorktreesStartFromOrigin,
               }
             : requestedStrategy;
-        // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
-        // t4 fork: an explicit branch that already exists gets a `-<4 hex>` suffix, as t4's
-        // dashboard launches do (t4/T4Http.ts); upstream refuses it.
+        // t4 fork: spawn rules - serialized issue ownership, live-thread guard, pending branch check.
+        const t4Ledger = yield* Effect.serviceOption(T4Ledger.T4Ledger);
+        const t4Config = yield* Effect.serviceOption(T4Config.T4ServerConfig);
+        const t4Store = yield* Effect.serviceOption(T4Store.T4Store);
+        const t4Spawn = yield* Effect.serviceOption(T4Spawn.T4Spawn);
+        const issues = input.issues ?? [];
         const checkWorktreeBase = (workspaceStrategy: NonNullable<typeof strategy>) =>
           ThreadLaunch.ThreadLaunchService.pipe(
             Effect.flatMap((launches) =>
               launches.checkWorktreeBase({ projectId, workspaceStrategy }),
             ),
           );
-        if (!replaying && strategy?.type === "worktree" && strategy.branch !== undefined) {
-          const exists = yield* checkWorktreeBase(strategy).pipe(
-            Effect.as(false),
-            Effect.catchTags({ ThreadLaunchBranchExistsError: () => Effect.succeed(true) }),
-            Effect.orElseSucceed(() => false),
-          );
-          if (exists) {
-            const suffix = (yield* Random.nextIntBetween(0, 0xffff)).toString(16).padStart(4, "0");
-            strategy = { ...strategy, branch: `${strategy.branch}-${suffix}` };
-          }
-        }
-        if (!replaying && strategy?.type === "worktree")
-          yield* checkWorktreeBase(strategy).pipe(
-            Effect.mapError(
-              (error) =>
-                new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message: `${error.message} No thread was created. ${worktreeCheckHint(error, strategy)}`,
-                }),
-            ),
-          );
-        // t4 fork: spawn rules - live-thread guard, issue ownership, spawn footer.
-        const t4Ledger = yield* Effect.serviceOption(T4Ledger.T4Ledger);
-        const t4Config = yield* Effect.serviceOption(T4Config.T4ServerConfig);
-        const t4Store = yield* Effect.serviceOption(T4Store.T4Store);
-        const issues = input.issues ?? [];
-        let launchMessage = input.message;
-        if (Option.isSome(t4Ledger) && Option.isSome(t4Store)) {
-          const before = yield* T4Spawn.beforeLaunch({
-            caller,
-            projectId,
-            issues,
-            // A replayed launch is its own live thread; keep only the message it built.
-            anyway: input.anyway === true || replaying,
-            title: input.title,
-            message: input.message,
-          }).pipe(
-            Effect.provideService(T4Ledger.T4Ledger, t4Ledger.value),
-            Effect.provideService(T4Store.T4Store, t4Store.value),
-            Effect.mapError(unavailable),
-          );
-          if ("refused" in before) {
+        const runLaunch = Effect.gen(function* () {
+          const lockedLaunched =
+            !replaying && input.clientRequestId !== undefined
+              ? yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable))
+              : launched;
+          const lockedLaunchedModel =
+            lockedLaunched === null || lockedLaunched.deletedAt !== null
+              ? undefined
+              : lockedLaunched.modelSelection;
+          const isReplaying = lockedLaunchedModel !== undefined;
+          if (lockedLaunched !== null && isReplaying && lockedLaunched.projectId !== projectId)
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
-              message: before.refused,
+              message: "A launch retry must use the original project.",
+            });
+          let launchMessage = input.message;
+          let preparingBranches: ReadonlyArray<string> = [];
+          if (Option.isSome(t4Ledger) && Option.isSome(t4Store)) {
+            const before = yield* T4Spawn.beforeLaunch({
+              caller,
+              projectId,
+              issues,
+              // A replayed launch is its own live thread; keep only the message it built.
+              anyway: input.anyway === true || isReplaying,
+              title: input.title,
+              message: input.message,
+            }).pipe(
+              Effect.provideService(T4Ledger.T4Ledger, t4Ledger.value),
+              Effect.provideService(T4Store.T4Store, t4Store.value),
+              Effect.mapError(unavailable),
+            );
+            if ("refused" in before) {
+              const message =
+                before.owner === undefined
+                  ? before.refused
+                  : T4Spawn.formatIssueOwnerRefusal({
+                      issue: before.issue,
+                      owner: before.owner,
+                      link: McpInvocationContext.threadLinkFor(
+                        scope,
+                        before.owner.threadId,
+                        before.owner.title,
+                      ),
+                    });
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message,
+              });
+            }
+            launchMessage = before.message;
+            preparingBranches = before.preparingBranches;
+          }
+          // Reject unresolved base refs and blocked branch names before accepting a launch.
+          // t4 fork: an explicit branch held by Git or a pending checkout gets a -<4 hex> suffix.
+          let resolvedStrategy = strategy;
+          if (!isReplaying && resolvedStrategy?.type === "worktree") {
+            const worktreeStrategy = resolvedStrategy;
+            if (worktreeStrategy.branch !== undefined) {
+              const desiredBranch = worktreeStrategy.branch;
+              const taken = new Set(preparingBranches);
+              let candidate = yield* T4Spawn.pickAvailableBranch(desiredBranch, taken);
+              for (let attempt = 0; ; attempt += 1) {
+                const candidateStrategy = { ...worktreeStrategy, branch: candidate };
+                const checked = yield* checkWorktreeBase(candidateStrategy).pipe(Effect.result);
+                if (checked._tag === "Success") {
+                  resolvedStrategy = candidateStrategy;
+                  break;
+                }
+                const error = checked.failure;
+                const suffixable =
+                  error._tag === "ThreadLaunchBranchExistsError" ||
+                  (error._tag === "ThreadLaunchBranchConflictError" &&
+                    error.conflictingBranch.startsWith(`${candidate}/`));
+                if (!suffixable || attempt >= 15) {
+                  return yield* new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: `${error.message} No thread was created. ${worktreeCheckHint(error, candidateStrategy)}`,
+                  });
+                }
+                taken.add(candidate);
+                candidate = yield* T4Spawn.pickAvailableBranch(desiredBranch, taken);
+              }
+            } else {
+              yield* checkWorktreeBase(worktreeStrategy).pipe(
+                Effect.mapError(
+                  (error) =>
+                    new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: `${error.message} No thread was created. ${worktreeCheckHint(error, worktreeStrategy)}`,
+                    }),
+                ),
+              );
+            }
+          }
+          const preset =
+            input.modelPreset === undefined || Option.isNone(t4Config)
+              ? undefined
+              : t4Config.value.launchPresets[input.modelPreset];
+          if (input.modelPreset !== undefined && preset === undefined)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `No model preset named "${input.modelPreset}" is configured.`,
+            });
+          // t4 fork: a launch that names no model gets the client's default
+          // (T4DefaultModel), not the launching thread's model.
+          const clientDefault = Option.isSome(t4Config)
+            ? yield* T4DefaultModel.clientDefaultModelSelection(projectId)
+            : undefined;
+          // A caller outside a thread has nothing to inherit, so it starts with the
+          // project's effective defaults, as the composer does. Its mode stays
+          // within the ceiling it was approved with.
+          const projectDefaults = caller === undefined ? projectSettings : undefined;
+          const modelSelection =
+            lockedLaunchedModel ??
+            preset ??
+            validatedModelSelection ??
+            clientDefault ??
+            caller?.modelSelection ??
+            (projectDefaults
+              ? resolveNewThreadModelSelection({
+                  defaultSelection: projectDefaults.defaultModelSelection,
+                  fallbackSelection: projectDefaults.fallbackModelSelection,
+                  providers: yield* ProviderRegistry.ProviderRegistry.pipe(
+                    Effect.flatMap((registry) => registry.getProviders),
+                  ),
+                  settings: projectDefaults,
+                  projectId,
+                  now: DateTime.toEpochMillis(yield* DateTime.now),
+                }).selection
+              : null) ??
+            undefined;
+          if (modelSelection === undefined)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
+            });
+          // t4 fork: an agent's own modelSelection must be one of the user's (T4ModelPolicy).
+          if (
+            caller !== undefined &&
+            !isReplaying &&
+            preset === undefined &&
+            input.modelSelection !== undefined
+          ) {
+            const refusal = yield* T4ModelPolicy.unlistedModelRefusal({
+              projectId,
+              selection: input.modelSelection,
+              callerSelection: caller.modelSelection,
+              byPreset: true,
+            });
+            if (refusal !== undefined)
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: refusal,
+              });
+          }
+          let startedRuntimeMode =
+            projectDefaults !== undefined && input.runtimeMode === undefined
+              ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
+                  Effect.orElseSucceed(() => runtimeMode),
+                )
+              : runtimeMode;
+          if (!isReplaying) {
+            const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+            startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
+              modelSelection,
+              supportedRuntimeModes: providers.find(
+                (provider) => provider.instanceId === modelSelection.instanceId,
+              )?.supportedRuntimeModes,
             });
           }
-          launchMessage = before.message;
-        }
-        const preset =
-          input.modelPreset === undefined || Option.isNone(t4Config)
-            ? undefined
-            : t4Config.value.launchPresets[input.modelPreset];
-        if (input.modelPreset !== undefined && preset === undefined)
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: `No model preset named "${input.modelPreset}" is configured.`,
-          });
-        // t4 fork: a launch that names no model gets the client's default
-        // (T4DefaultModel), not the launching thread's model.
-        const clientDefault = Option.isSome(t4Config)
-          ? yield* T4DefaultModel.clientDefaultModelSelection(projectId)
-          : undefined;
-        // A caller outside a thread has nothing to inherit, so it starts with the
-        // project's effective defaults, as the composer does. Its mode stays
-        // within the ceiling it was approved with.
-        const projectDefaults = caller === undefined ? projectSettings : undefined;
-        const modelSelection =
-          launchedModel ??
-          preset ??
-          validatedModelSelection ??
-          clientDefault ??
-          caller?.modelSelection ??
-          (projectDefaults
-            ? resolveNewThreadModelSelection({
-                defaultSelection: projectDefaults.defaultModelSelection,
-                fallbackSelection: projectDefaults.fallbackModelSelection,
-                providers: yield* ProviderRegistry.ProviderRegistry.pipe(
-                  Effect.flatMap((registry) => registry.getProviders),
-                ),
-                settings: projectDefaults,
-                projectId,
-                now: DateTime.toEpochMillis(yield* DateTime.now),
-              }).selection
-            : null) ??
-          undefined;
-        if (modelSelection === undefined)
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message:
-              "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
-          });
-        // t4 fork: an agent's own modelSelection must be one of the user's (T4ModelPolicy).
-        if (
-          caller !== undefined &&
-          !replaying &&
-          preset === undefined &&
-          input.modelSelection !== undefined
-        ) {
-          const refusal = yield* T4ModelPolicy.unlistedModelRefusal({
+          const result = yield* ThreadMessageIntake.launchThread({
+            commandId,
+            threadId,
             projectId,
-            selection: input.modelSelection,
-            callerSelection: caller.modelSelection,
-            byPreset: true,
-          });
-          if (refusal !== undefined)
-            return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: refusal });
-        }
-        let startedRuntimeMode =
-          projectDefaults !== undefined && input.runtimeMode === undefined
-            ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
-                Effect.orElseSucceed(() => runtimeMode),
-              )
-            : runtimeMode;
-        if (!replaying) {
-          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-          startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
+            title: firstLineTitle(input.title) ?? input.title,
+            ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
+            ...(input.generateTitle === true ? {} : { titleRenamed: true }),
             modelSelection,
-            supportedRuntimeModes: providers.find(
-              (provider) => provider.instanceId === modelSelection.instanceId,
-            )?.supportedRuntimeModes,
-          });
-        }
-        const result = yield* ThreadMessageIntake.launchThread({
-          commandId,
-          threadId,
-          projectId,
-          title: firstLineTitle(input.title) ?? input.title,
-          ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
-          ...(input.generateTitle === true ? {} : { titleRenamed: true }),
-          modelSelection,
-          runtimeMode: startedRuntimeMode,
-          interactionMode,
-          // A worker gets its caller's tools as they are now; later changes stay with the caller.
-          ...(caller?.toolOverrides === undefined ? {} : { toolOverrides: caller.toolOverrides }),
-          workspaceStrategy: strategy ?? { type: "root" },
-          // A blank message is no message: clients that fill every optional field send "".
-          ...(!input.message?.trim() && attachments.length === 0
-            ? {}
-            : {
-                initialMessage: {
-                  messageId,
-                  ...(caller === undefined ? {} : { senderThreadId: caller.id }),
-                  text: launchMessage ?? "",
-                  attachments,
-                  ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
-                },
-              }),
-          createdBy: "agent",
-          creationSource: "mcp",
-          ...(linkOrigin === undefined ? {} : { linkOrigin }),
-          // Kept only alongside linkOrigin: thread.create drops it otherwise.
-          ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
-          // A link's word for it, like `delegatedFrom`: nothing else may name a run.
-          ...(linkOrigin === undefined || input.workflowRun === undefined
-            ? {}
-            : { workflowRun: input.workflowRun }),
-        }).pipe(
-          Effect.mapError((error) => {
-            if (error._tag === "AttachmentClaimError") {
-              return new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: error.message,
-              });
-            }
-            if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
-              return new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: error.message,
-              });
-            }
-            // The administrator's ceiling refuses the mode; say so rather than "unavailable".
-            if (error._tag === "ThreadLaunchError" && isAboveCeilingError(error.cause)) {
-              return new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: error.cause.message,
-              });
-            }
-            return unavailable();
-          }),
-        );
-        const thread = result.projection.thread;
-        if (!replaying && Option.isSome(t4Ledger) && Option.isSome(t4Store)) {
-          yield* T4Spawn.afterLaunch({
-            caller,
-            threadId: thread.id,
-            projectId: thread.projectId,
-            issues,
-            message: input.message,
+            runtimeMode: startedRuntimeMode,
+            interactionMode,
+            // A worker gets its caller's tools as they are now; later changes stay with the caller.
+            ...(caller?.toolOverrides === undefined ? {} : { toolOverrides: caller.toolOverrides }),
+            workspaceStrategy: resolvedStrategy ?? { type: "root" },
+            // A blank message is no message: clients that fill every optional field send "".
+            ...(!input.message?.trim() && attachments.length === 0
+              ? {}
+              : {
+                  initialMessage: {
+                    messageId,
+                    ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                    text: launchMessage ?? "",
+                    attachments,
+                    ...(input.outputSchema === undefined
+                      ? {}
+                      : { outputSchema: input.outputSchema }),
+                  },
+                }),
+            createdBy: "agent",
+            creationSource: "mcp",
+            ...(linkOrigin === undefined ? {} : { linkOrigin }),
+            // Kept only alongside linkOrigin: thread.create drops it otherwise.
+            ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+            // A link's word for it, like `delegatedFrom`: nothing else may name a run.
+            ...(linkOrigin === undefined || input.workflowRun === undefined
+              ? {}
+              : { workflowRun: input.workflowRun }),
           }).pipe(
-            Effect.provideService(T4Store.T4Store, t4Store.value),
-            Effect.ignoreCause({ log: true }),
+            Effect.mapError((error) => {
+              if (error._tag === "AttachmentClaimError") {
+                return new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: error.message,
+                });
+              }
+              if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
+                return new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: error.message,
+                });
+              }
+              // The administrator's ceiling refuses the mode; say so rather than "unavailable".
+              if (error._tag === "ThreadLaunchError" && isAboveCeilingError(error.cause)) {
+                return new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: error.cause.message,
+                });
+              }
+              return unavailable();
+            }),
           );
-        }
-        const run = result.projection.runs.find((run) => run.userMessageId === messageId);
-        return {
-          threadId: thread.id,
-          link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
-          projectId: thread.projectId,
-          modelSelection: thread.modelSelection,
-          runId: run?.id ?? null,
-          status: run?.status ?? null,
-        };
+          const thread = result.projection.thread;
+          if (!isReplaying && Option.isSome(t4Ledger) && Option.isSome(t4Store)) {
+            yield* T4Spawn.afterLaunch({
+              caller,
+              threadId: thread.id,
+              projectId: thread.projectId,
+              issues,
+              message: input.message,
+            }).pipe(
+              Effect.provideService(T4Store.T4Store, t4Store.value),
+              Effect.ignoreCause({ log: true }),
+            );
+          }
+          const run = result.projection.runs.find((run) => run.userMessageId === messageId);
+          return {
+            threadId: thread.id,
+            link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
+            projectId: thread.projectId,
+            modelSelection: thread.modelSelection,
+            runId: run?.id ?? null,
+            status: run?.status ?? null,
+          };
+        });
+        return Option.isSome(t4Spawn)
+          ? yield* t4Spawn.value.withLaunchLock(
+              {
+                projectId,
+                issues,
+                branch: strategy?.type === "worktree" ? strategy.branch : undefined,
+              },
+              runLaunch,
+            )
+          : yield* runLaunch;
       }),
     // The launched thread carries the caller's link, if it has one.
     "stamped",

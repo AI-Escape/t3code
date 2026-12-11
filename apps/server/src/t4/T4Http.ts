@@ -31,7 +31,6 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -492,94 +491,96 @@ export const layer = Layer.mergeAll(
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const config = yield* T4Config.T4ServerConfig;
       const crypto = yield* SecureRandom.SecureRandom;
+      const spawn = yield* T4Spawn.T4Spawn;
       const issues = input.issues ?? [];
-      const before = yield* T4Spawn.beforeLaunch({
-        caller: undefined,
-        projectId: input.projectId,
-        issues,
-        anyway: input.force === true,
-        title: input.title,
-        message: input.message,
-      });
-      if ("refused" in before) return json({ error: before.refused }, 409);
-      const modelSelection =
-        (input.modelPreset === undefined ? undefined : config.launchPresets[input.modelPreset]) ??
-        input.modelSelection ??
-        (yield* clientDefaultModelSelection(input.projectId));
-      if (modelSelection === undefined)
-        return json(
-          { error: "pass modelPreset or modelSelection (the client has no default model)" },
-          400,
-        );
-      const id = yield* crypto.uuidV4().pipe(Effect.orDie);
-      // V2 creates the worktree after accepting the launch, so a branch that
-      // already exists would fail later; take a fresh one beside it now.
-      let branch = input.branch;
-      if (branch !== undefined) {
-        const projects = yield* Project.ProjectService;
-        const project = Option.getOrUndefined(yield* projects.getById(input.projectId));
-        if (project === undefined) return json({ error: "project not found" }, 404);
-        const refused = yield* T4Spawn.worktreeRefusal(project);
-        if (refused !== undefined) return json({ error: refused }, 400);
-        const processes = yield* ProcessRunner.ProcessRunner;
-        const exists = yield* processes
-          .run({
-            command: "git",
-            args: [
-              "-C",
-              project.workspaceRoot,
-              "show-ref",
-              "--verify",
-              "--quiet",
-              `refs/heads/${branch}`,
-            ],
-            timeout: "15 seconds",
-          })
-          .pipe(
-            Effect.map((out) => out.code === 0),
-            Effect.orElseSucceed(() => false),
-          );
-        if (exists) branch = `${branch}-${id.slice(0, 4)}`;
-      }
-      const result = yield* launches.launch({
-        commandId: CommandId.make(`t4:launch:${id}`),
-        threadId: ThreadId.make(`t4-${id}`),
-        projectId: input.projectId,
-        title: input.title,
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        workspaceStrategy:
-          input.branch === undefined
-            ? { type: "root" }
-            : {
-                type: "worktree",
-                baseRef: input.baseRef ?? "main",
-                branch: branch ?? input.branch,
-                startFromOrigin: true,
-              },
-        initialMessage: {
-          messageId: MessageId.make(`t4:launch:${id}`),
-          text: input.message,
-          attachments: [],
-        },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      const thread = result.projection.thread;
-      yield* T4Spawn.afterLaunch({
-        caller: undefined,
-        threadId: thread.id,
-        projectId: thread.projectId,
-        issues,
-        message: input.message,
-      });
-      return json({
-        threadId: thread.id,
-        title: thread.title,
-        worktreePath: thread.worktreePath,
-        branch: thread.branch,
-      });
+      return yield* spawn.withLaunchLock(
+        { projectId: input.projectId, issues, branch: input.branch },
+        Effect.gen(function* () {
+          const before = yield* T4Spawn.beforeLaunch({
+            caller: undefined,
+            projectId: input.projectId,
+            issues,
+            anyway: input.force === true,
+            title: input.title,
+            message: input.message,
+          });
+          if ("refused" in before) {
+            return json(
+              before.owner === undefined
+                ? { error: before.refused }
+                : { error: before.refused, owner: before.owner },
+              409,
+            );
+          }
+          const modelSelection =
+            (input.modelPreset === undefined
+              ? undefined
+              : config.launchPresets[input.modelPreset]) ??
+            input.modelSelection ??
+            (yield* clientDefaultModelSelection(input.projectId));
+          if (modelSelection === undefined)
+            return json(
+              { error: "pass modelPreset or modelSelection (the client has no default model)" },
+              400,
+            );
+          const id = yield* crypto.uuidV4().pipe(Effect.orDie);
+          // V2 creates the worktree after accepting the launch, so a branch that
+          // already exists or is pending checkout would fail later; take a fresh one now.
+          let branch = input.branch;
+          if (branch !== undefined) {
+            const projects = yield* Project.ProjectService;
+            const project = Option.getOrUndefined(yield* projects.getById(input.projectId));
+            if (project === undefined) return json({ error: "project not found" }, 404);
+            const refused = yield* T4Spawn.worktreeRefusal(project);
+            if (refused !== undefined) return json({ error: refused }, 400);
+            const taken = new Set<string>([
+              ...(yield* T4Spawn.localBranchNames(project.workspaceRoot)),
+              ...(yield* launches.pendingWorktreeBranches(input.projectId)),
+              ...before.preparingBranches,
+            ]);
+            branch = yield* T4Spawn.pickAvailableBranch(branch, taken, id.slice(0, 4));
+          }
+          const result = yield* launches.launch({
+            commandId: CommandId.make(`t4:launch:${id}`),
+            threadId: ThreadId.make(`t4-${id}`),
+            projectId: input.projectId,
+            title: input.title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy:
+              input.branch === undefined
+                ? { type: "root" }
+                : {
+                    type: "worktree",
+                    baseRef: input.baseRef ?? "main",
+                    branch: branch ?? input.branch,
+                    startFromOrigin: true,
+                  },
+            initialMessage: {
+              messageId: MessageId.make(`t4:launch:${id}`),
+              text: input.message,
+              attachments: [],
+            },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const thread = result.projection.thread;
+          yield* T4Spawn.afterLaunch({
+            caller: undefined,
+            threadId: thread.id,
+            projectId: thread.projectId,
+            issues,
+            message: input.message,
+          });
+          return json({
+            threadId: thread.id,
+            title: thread.title,
+            worktreePath: thread.worktreePath,
+            branch: thread.branch,
+          });
+        }),
+      );
     }),
   ),
 

@@ -1,26 +1,45 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
   MessageId,
   NodeId,
+  ProjectId,
+  ProviderInstanceId,
   ProviderSessionId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2ThreadShell,
+  type Project as ProjectRecord,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as Project from "../project/ProjectService.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
+import * as T4Config from "./T4Config.ts";
 import * as T4Http from "./T4Http.ts";
+import * as T4Ledger from "./T4Ledger.ts";
+import * as T4Spawn from "./T4Spawn.ts";
+import * as T4Sql from "./T4Sql.ts";
+import * as T4Store from "./T4Store.ts";
 
 it.effect("returns option previews verbatim on live and message-mode question cards", () =>
   Effect.gen(function* () {
@@ -265,4 +284,303 @@ it.effect("drops send_to_user before a refused ask while keeping the accepted ca
     };
     expect(card.brief.parts?.map((p) => p.text)).toEqual(["Fresh brief", "Card is open."]);
   }),
+);
+
+const makeLaunchHttpHarness = Effect.fn("test.makeLaunchHttpHarness")(function* (options?: {
+  readonly onFirstLaunch?: () => Effect.Effect<void, string>;
+  readonly gitBranches?: ReadonlyArray<string>;
+  readonly isGitRepo?: boolean;
+}) {
+  const projectId = ProjectId.make("project:usa-rs");
+  const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+  const pendingBranches = new Map<ProjectId, Set<string>>();
+  const launchedInputs: Array<ThreadLaunch.ThreadLaunchInput> = [];
+  let firstCall = true;
+
+  const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+  yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+  const storeLayer = T4Store.layer.pipe(
+    Layer.provideMerge(T4Sql.layerMemory),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+  const services = yield* Layer.build(
+    Layer.mergeAll(
+      storeLayer,
+      T4Spawn.layer,
+      NodeCrypto.layer,
+      Layer.succeed(T4Config.T4ServerConfig, {
+        ...T4Config.defaultT4ServerConfig,
+        launchPresets: {
+          codex: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-astra" },
+        },
+      }),
+      Layer.mock(EnvironmentAuth)({
+        authenticateHttpRequest: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("dashboard"),
+            subject: "dashboard",
+            method: "bearer-access-token",
+            scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          }),
+      }),
+      Layer.mock(T4Ledger.T4Ledger)({
+        world: () =>
+          Effect.sync(() => {
+            const list = [...threads.values()];
+            return {
+              threads: list,
+              byId: new Map(list.map((thread) => [thread.id as string, thread])),
+              releaseManagers: new Set<string>(),
+              open: [],
+              live: [],
+            };
+          }),
+        isReleaseManager: () => false,
+        facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+      }),
+      Layer.mock(Project.ProjectService)({
+        getById: (id) =>
+          Effect.succeed(
+            id === projectId
+              ? Option.some({
+                  id,
+                  title: "usa-rs",
+                  workspaceRoot: "/srv/Code/usa-rs",
+                } as unknown as ProjectRecord)
+              : Option.none(),
+          ),
+      }),
+      Layer.mock(ProcessRunner.ProcessRunner)({
+        run: (cmd) => {
+          const ok = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
+            code: ChildProcessSpawner.ExitCode(code),
+            stdout,
+            stderr: "",
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          });
+          if (cmd.args.includes("--is-inside-work-tree")) {
+            return Effect.succeed(options?.isGitRepo === false ? ok("", 128) : ok("true\n", 0));
+          }
+          if (cmd.args.includes("for-each-ref")) {
+            return Effect.succeed(ok(`${(options?.gitBranches ?? ["main"]).join("\n")}\n`));
+          }
+          return Effect.succeed(ok(""));
+        },
+      }),
+      Layer.mock(ThreadLaunch.ThreadLaunchService)({
+        pendingWorktreeBranches: (pid) => Effect.sync(() => [...(pendingBranches.get(pid) ?? [])]),
+        launch: (input) =>
+          Effect.gen(function* () {
+            if (firstCall) {
+              firstCall = false;
+              if (options?.onFirstLaunch !== undefined) {
+                yield* options.onFirstLaunch().pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ThreadLaunch.ThreadLaunchError({
+                        operation: "create-thread",
+                        commandId: input.commandId,
+                        projectId: input.projectId,
+                        cause,
+                      }),
+                  ),
+                );
+              }
+            }
+            launchedInputs.push(input);
+            const branch =
+              input.workspaceStrategy.type === "worktree"
+                ? (input.workspaceStrategy.branch ?? null)
+                : null;
+            if (input.workspaceStrategy.type === "worktree" && branch !== null) {
+              let set = pendingBranches.get(input.projectId);
+              if (set === undefined) pendingBranches.set(input.projectId, (set = new Set()));
+              set.add(branch);
+            }
+            const threadId = input.threadId ?? ThreadId.make(`t4-${launchedInputs.length}`);
+            const shell: OrchestrationV2ThreadShell = {
+              ...liveThreadShell(threadId),
+              projectId: input.projectId,
+              title: input.title,
+              status: "preparing",
+              branch,
+              worktreePath: null,
+            };
+            threads.set(threadId, shell);
+            return {
+              threadId,
+              projection: idleThreadProjection(shell),
+              resumed: false,
+            };
+          }),
+      }),
+    ),
+  );
+
+  const postLaunch = (payload: Record<string, unknown>) =>
+    Effect.promise(() =>
+      handler(
+        new Request("http://t4.local/api/t4/launch", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+        Context.makeUnsafe(services.mapUnsafe),
+      ),
+    ).pipe(
+      Effect.flatMap((response) =>
+        Effect.promise(() => response.json() as Promise<Record<string, unknown>>).pipe(
+          Effect.map((body) => ({ status: response.status, body })),
+        ),
+      ),
+    );
+
+  return { projectId, postLaunch, launchedInputs, threads };
+});
+
+it.effect(
+  "POST /api/t4/launch directs an overlapping ordinary start to the first working owner with HTTP 409",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const harness = yield* makeLaunchHttpHarness({
+        onFirstLaunch: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      const payload = {
+        projectId: harness.projectId,
+        title: "USA-4581 Confirm how ATS Manufacturing can get set up for EDI",
+        message: "Own USA-4581 end to end",
+        branch: "max/usa-4581-confirm-edi",
+        issues: ["USA-4581"],
+        modelPreset: "codex",
+      };
+
+      const firstFiber = yield* harness.postLaunch(payload).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      const secondFiber = yield* harness
+        .postLaunch({ ...payload, message: "Second overlapping launch with user notes" })
+        .pipe(Effect.forkChild);
+
+      yield* Deferred.succeed(release, undefined);
+      const [first, second] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(secondFiber)]);
+
+      expect(first.status).toBe(200);
+      expect(first.body).toMatchObject({
+        title: payload.title,
+        branch: "max/usa-4581-confirm-edi",
+      });
+      expect(harness.launchedInputs).toHaveLength(1);
+
+      expect(second.status).toBe(409);
+      expect(second.body).toEqual({
+        error: expect.stringContaining("USA-4581 is owned by"),
+        owner: {
+          threadId: first.body.threadId,
+          title: payload.title,
+          state: "running",
+        },
+      });
+    }),
+);
+
+it.effect(
+  "POST /api/t4/launch gives an overlapping forced start its own branch even while the first checkout is pending",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const harness = yield* makeLaunchHttpHarness({
+        onFirstLaunch: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      const base = {
+        projectId: harness.projectId,
+        title: "USA-4581 Confirm how ATS Manufacturing can get set up for EDI",
+        message: "Own USA-4581",
+        branch: "max/usa-4581-confirm-edi",
+        issues: ["USA-4581"],
+        modelPreset: "codex",
+      };
+
+      const firstFiber = yield* harness.postLaunch(base).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      const forcedFiber = yield* harness
+        .postLaunch({ ...base, force: true })
+        .pipe(Effect.forkChild);
+
+      yield* Deferred.succeed(release, undefined);
+      const [first, forced] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(forcedFiber)]);
+
+      expect(first.status).toBe(200);
+      expect(forced.status).toBe(200);
+      expect(first.body.threadId).not.toBe(forced.body.threadId);
+      expect(first.body.branch).toBe("max/usa-4581-confirm-edi");
+      expect(forced.body.branch).toMatch(/^max\/usa-4581-confirm-edi-[0-9a-f]{4}$/);
+      expect(harness.launchedInputs).toHaveLength(2);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/launch lets a waiting start proceed when the first attempt fails and keeps non-conflict error shapes",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const harness = yield* makeLaunchHttpHarness({
+        onFirstLaunch: () =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(Effect.fail("simulated launch error")),
+          ),
+      });
+      const payload = {
+        projectId: harness.projectId,
+        title: "USA-4581 Retry after failure",
+        message: "Own USA-4581",
+        branch: "max/usa-4581-retry",
+        issues: ["USA-4581"],
+        modelPreset: "codex",
+      };
+
+      const firstFiber = yield* harness.postLaunch(payload).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      const secondFiber = yield* harness.postLaunch(payload).pipe(Effect.forkChild);
+
+      yield* Deferred.succeed(release, undefined);
+      const [first, second] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(secondFiber)]);
+
+      expect(first.status).toBe(500);
+      expect(first.body).toEqual({ error: "t4 api request failed" });
+      expect(second.status).toBe(200);
+      expect(second.body.branch).toBe("max/usa-4581-retry");
+      expect(harness.launchedInputs).toHaveLength(1);
+
+      const missingModel = yield* harness.postLaunch({
+        projectId: harness.projectId,
+        title: "No model",
+        message: "Hello",
+      });
+      expect(missingModel.status).toBe(400);
+      expect(missingModel.body).toEqual({
+        error: "pass modelPreset or modelSelection (the client has no default model)",
+      });
+
+      const missingProject = yield* harness.postLaunch({
+        projectId: ProjectId.make("project:missing"),
+        title: "Missing project",
+        message: "Hello",
+        branch: "feat/missing",
+        modelPreset: "codex",
+      });
+      expect(missingProject.status).toBe(404);
+      expect(missingProject.body).toEqual({ error: "project not found" });
+    }),
 );

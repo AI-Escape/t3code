@@ -276,6 +276,10 @@ export class ThreadLaunchService extends Context.Service<
       | ThreadLaunchRepositoryUnusableError
       | TaskFolderError
     >;
+    /** t4 fork (AI-275): explicit worktree branches reserved by in-flight preparations. */
+    readonly pendingWorktreeBranches: (
+      projectId: ProjectId,
+    ) => Effect.Effect<ReadonlyArray<string>>;
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
     /**
@@ -342,7 +346,50 @@ const make = Effect.gen(function* () {
       : Effect.succeed(strategy.branch ?? null);
   const preparationScope = yield* Scope.make("sequential");
   const scheduledLaunches = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
+  // t4 fork (AI-275): explicit branches held by scheduled worktree preparations before Git creates them.
+  const pendingWorktreeBranches = yield* Ref.make<
+    ReadonlyMap<CommandId, { readonly projectId: ProjectId; readonly branch: string }>
+  >(new Map());
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
+
+  const reservePendingBranch = (
+    commandId: CommandId,
+    projectId: ProjectId,
+    branch: string | undefined,
+  ) =>
+    branch === undefined
+      ? Effect.void
+      : Ref.update(pendingWorktreeBranches, (current) => {
+          const next = new Map(current);
+          next.set(commandId, { projectId, branch });
+          return next;
+        });
+
+  const releasePendingBranch = (commandId: CommandId) =>
+    Ref.update(pendingWorktreeBranches, (current) => {
+      if (!current.has(commandId)) return current;
+      const next = new Map(current);
+      next.delete(commandId);
+      return next;
+    });
+
+  const pendingBranchesForProject = (projectId: ProjectId, excludeCommandId?: CommandId) =>
+    Ref.get(pendingWorktreeBranches).pipe(
+      Effect.map((current) => {
+        const branches: Array<string> = [];
+        for (const [entryCommandId, entry] of current) {
+          if (entry.projectId === projectId && entryCommandId !== excludeCommandId) {
+            branches.push(entry.branch);
+          }
+        }
+        return branches;
+      }),
+    );
+
+  const pendingWorktreeBranchesForProject: ThreadLaunchService["Service"]["pendingWorktreeBranches"] =
+    Effect.fn("ThreadLaunchService.pendingWorktreeBranches")(function* (projectId) {
+      return yield* pendingBranchesForProject(projectId);
+    });
 
   const mapError =
     (input: PreparationInput, operation: ThreadLaunchError["operation"], threadId?: ThreadId) =>
@@ -541,7 +588,12 @@ const make = Effect.gen(function* () {
         baseRef,
       });
     if (branch === undefined) return;
-    if (localBranches.includes(branch))
+    // t4 fork (AI-275): include branches already reserved by in-flight preparations.
+    const takenBranches = [
+      ...localBranches,
+      ...(yield* pendingBranchesForProject(project.id, commandId)),
+    ];
+    if (takenBranches.includes(branch))
       return yield* new ThreadLaunchBranchExistsError({
         projectId: project.id,
         projectTitle: project.title,
@@ -549,7 +601,7 @@ const make = Effect.gen(function* () {
       });
     // Provisioning flattens temporary names that collide, so only explicit names are refused.
     if (isTemporaryWorktreeBranch(branch)) return;
-    const conflictingBranch = localBranches.find(
+    const conflictingBranch = takenBranches.find(
       (existing) => existing.startsWith(`${branch}/`) || branch.startsWith(`${existing}/`),
     );
     if (conflictingBranch !== undefined)
@@ -1231,6 +1283,7 @@ const make = Effect.gen(function* () {
             .pipe(Effect.mapError(mapError(input, "release-run", threadId)));
         }
         workspaceReleased = true;
+        yield* releasePendingBranch(input.commandId);
         yield* releaseWorkspace;
       }).pipe(Effect.uninterruptible);
       yield* setupTracker.stageStatus(threadId, "agent", "done");
@@ -1438,6 +1491,9 @@ const make = Effect.gen(function* () {
       input.workspaceStrategy.type === "worktree" || input.reusedWorktree !== undefined
         ? yield* setupTracker.holdWorkspace(threadId)
         : Effect.void;
+    const pendingBranch =
+      input.workspaceStrategy.type === "worktree" ? input.workspaceStrategy.branch : undefined;
+    yield* reservePendingBranch(input.commandId, input.projectId, pendingBranch);
     const preparation = Effect.gen(function* () {
       const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
       if (
@@ -1474,7 +1530,12 @@ const make = Effect.gen(function* () {
         ),
       ),
       Effect.ignoreCause,
-      Effect.ensuring(Effect.andThen(releaseWorkspace, releasePreparation(input.commandId))),
+      Effect.ensuring(
+        releasePendingBranch(input.commandId).pipe(
+          Effect.andThen(releasePreparation(input.commandId)),
+          Effect.andThen(releaseWorkspace),
+        ),
+      ),
       Effect.forkIn(preparationScope),
     );
   });
@@ -1773,7 +1834,13 @@ const make = Effect.gen(function* () {
               threadId,
               runId,
             );
-          }).pipe(Effect.onError(() => releasePreparation(input.commandId)));
+          }).pipe(
+            Effect.onError(() =>
+              releasePendingBranch(input.commandId).pipe(
+                Effect.andThen(releasePreparation(input.commandId)),
+              ),
+            ),
+          );
         }
         const projection = yield* threads
           .getThreadProjection(threadId)
@@ -1809,7 +1876,11 @@ const make = Effect.gen(function* () {
       if (run?.status !== "preparing" || workspacePreparation === undefined) return;
       if (!(yield* reservePreparation(input.commandId))) return;
       yield* scheduleRunPreparation(input, thread, run, workspacePreparation).pipe(
-        Effect.onError(() => releasePreparation(input.commandId)),
+        Effect.onError(() =>
+          releasePendingBranch(input.commandId).pipe(
+            Effect.andThen(releasePreparation(input.commandId)),
+          ),
+        ),
       );
     }).pipe(Effect.exit);
     if (Exit.isFailure(scheduled)) {
@@ -1928,6 +1999,7 @@ const make = Effect.gen(function* () {
   return ThreadLaunchService.of({
     launch,
     checkWorktreeBase,
+    pendingWorktreeBranches: pendingWorktreeBranchesForProject,
     isNonGitProject,
     childWorktreeRepositories,
     resolveClientWorkspaceStrategy,

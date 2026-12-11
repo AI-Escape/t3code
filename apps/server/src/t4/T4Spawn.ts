@@ -1,24 +1,106 @@
 /**
- * t4 fork: what a launch adds to T3's, like t4's `cmd_spawn`. With no issue named it refuses while
- * other threads are live in the project unless `anyway`; named issues are checked by ownership
- * alone and linked. A parent gets a `spawn` ledger entry, the child's prompt a spawn footer. A
- * worktree launch into a non-git project is refused up front (upstream treats a git error as fine).
+ * t4 fork: launch coordination, issue ownership, live-thread guards, and branch selection.
+ * Serializes overlapping starts per issue/project branch so concurrent callers see the winner.
  */
-import type { OrchestrationV2ThreadShell, ProjectId } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadShell, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Random from "effect/Random";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
-import { isRetired, isRunning, lastActivityMs, shortId, stateOf, whereOf } from "./T4Threads.ts";
+import {
+  isRetired,
+  isRunning,
+  lastActivityMs,
+  shortId,
+  stateOf,
+  type T4ThreadState,
+  whereOf,
+} from "./T4Threads.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
+interface T4IssueOwner {
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly state: T4ThreadState;
+}
+
 const LIVE_WINDOW_MS = 3 * 3600_000;
 
-const normalizeIssue = (identifier: string) => identifier.trim().toUpperCase();
+const normalizeIssues = (issues: ReadonlyArray<string>): ReadonlyArray<string> => [
+  ...new Set(
+    issues.map((identifier) => identifier.trim().toUpperCase()).filter((id) => id.length > 0),
+  ),
+];
+
+interface KeyLock {
+  readonly semaphore: Semaphore.Semaphore;
+  waiters: number;
+}
+
+const withKeyLock = <A, E, R>(
+  locks: Map<string, KeyLock>,
+  key: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      let entry = locks.get(key);
+      if (entry === undefined) {
+        entry = { semaphore: Semaphore.makeUnsafe(1), waiters: 0 };
+        locks.set(key, entry);
+      }
+      entry.waiters += 1;
+      return entry;
+    }),
+    (entry) => entry.semaphore.withPermit(effect),
+    (entry) =>
+      Effect.sync(() => {
+        entry.waiters -= 1;
+        if (entry.waiters === 0 && locks.get(key) === entry) {
+          locks.delete(key);
+        }
+      }),
+  );
+
+export class T4Spawn extends Context.Service<
+  T4Spawn,
+  {
+    readonly withLaunchLock: <A, E, R>(
+      input: {
+        readonly projectId?: ProjectId | undefined;
+        readonly issues?: ReadonlyArray<string> | undefined;
+        readonly branch?: string | undefined;
+      },
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+  }
+>()("t3/t4/T4Spawn") {}
+
+const make = () => {
+  const locks = new Map<string, KeyLock>();
+  const withLaunchLock: T4Spawn["Service"]["withLaunchLock"] = (input, effect) => {
+    const keys: Array<string> = [];
+    for (const issue of normalizeIssues(input.issues ?? [])) {
+      keys.push(`issue:${issue}`);
+    }
+    if (input.projectId !== undefined && input.branch !== undefined) {
+      keys.push(`branch:${input.projectId}`);
+    }
+    const sorted = [...new Set(keys)].toSorted();
+    return sorted.reduceRight((acc, key) => withKeyLock(locks, key, acc), effect);
+  };
+  return T4Spawn.of({ withLaunchLock });
+};
+
+export const layer = Layer.sync(T4Spawn, make);
 
 const COMMON_WORDS = new Set(
   "with from into that this when then than them they have make adds update thread work about after before more less only each does dont should still also fork".split(
@@ -72,7 +154,71 @@ export const worktreeRefusal = Effect.fn("t4.worktreeRefusal")(function* (projec
     : `project "${project.title}" (${project.workspaceRoot}) is not a git repository, so it can't hold a worktree - nothing was created. Launch in the repo's own project.`;
 });
 
-/** Refusal text, or the message to launch with. */
+/** Local git branch names in `workspaceRoot`, or empty when Git cannot list them. */
+export const localBranchNames = Effect.fn("t4.localBranchNames")(function* (workspaceRoot: string) {
+  const processes = yield* ProcessRunner.ProcessRunner;
+  return yield* processes
+    .run({
+      command: "git",
+      args: ["-C", workspaceRoot, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+      timeout: "15 seconds",
+    })
+    .pipe(
+      Effect.map((out) =>
+        out.code === 0
+          ? out.stdout
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0)
+          : [],
+      ),
+      Effect.orElseSucceed((): ReadonlyArray<string> => []),
+    );
+});
+
+const branchTaken = (candidate: string, taken: ReadonlySet<string>): boolean => {
+  if (taken.has(candidate)) return true;
+  for (const existing of taken) {
+    if (existing.startsWith(`${candidate}/`)) return true;
+  }
+  return false;
+};
+
+/** Keeps `desired` when free; otherwise suffixes it to avoid Git and pending-checkout collisions. */
+export const pickAvailableBranch = Effect.fn("t4.pickAvailableBranch")(function* (
+  desired: string,
+  taken: ReadonlySet<string>,
+  firstSuffix?: string,
+) {
+  if (!branchTaken(desired, taken)) return desired;
+  if (firstSuffix !== undefined && firstSuffix.length > 0) {
+    const first = `${desired}-${firstSuffix}`;
+    if (!branchTaken(first, taken)) return first;
+  }
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const suffix = (yield* Random.nextIntBetween(0, 0xffff)).toString(16).padStart(4, "0");
+    const candidate = `${desired}-${suffix}`;
+    if (!branchTaken(candidate, taken)) return candidate;
+  }
+  for (let n = 2; ; n += 1) {
+    const candidate = `${desired}-${n}`;
+    if (!branchTaken(candidate, taken)) return candidate;
+  }
+});
+
+/** Agent-facing ownership refusal that carries a usable link to the working thread. */
+export function formatIssueOwnerRefusal(input: {
+  readonly issue: string;
+  readonly owner: T4IssueOwner;
+  readonly link: string;
+}): string {
+  const detail = `${shortId(input.owner.threadId)}, ${input.owner.state}`;
+  return input.link.startsWith("[")
+    ? `${input.issue} is owned by ${input.link} (${detail}) - message that thread, or pass anyway`
+    : `${input.issue} is owned by "${input.owner.title}" (${detail}, ${input.link}) - message that thread, or pass anyway`;
+}
+
+/** Refusal details (with live issue owner when applicable), or the message and pending branches. */
 export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
   readonly caller: Shell | undefined;
   readonly projectId: ProjectId;
@@ -85,6 +231,26 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
   const store = yield* T4Store.T4Store;
   const now = yield* Clock.currentTimeMillis;
   const world = yield* ledger.world();
+  const issues = normalizeIssues(input.issues);
+
+  if (!input.anyway) {
+    for (const identifier of issues) {
+      const owner = (yield* store.issueLinksFor("linear", identifier))
+        .map((link) => world.byId.get(link.threadId))
+        .find((thread): thread is Shell => thread !== undefined && !isRetired(thread));
+      if (owner !== undefined) {
+        return {
+          refused: `${identifier} is owned by "${owner.title}" (${shortId(owner.id)}) - message that thread, or pass anyway`,
+          issue: identifier,
+          owner: {
+            threadId: owner.id,
+            title: owner.title,
+            state: stateOf(owner, now),
+          } satisfies T4IssueOwner,
+        } as const;
+      }
+    }
+  }
 
   const live = world.threads.filter(
     (thread) =>
@@ -95,7 +261,7 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
       thread.lineage.relationshipToParent !== "subagent" &&
       (isRunning(thread) || now - lastActivityMs(thread) < LIVE_WINDOW_MS),
   );
-  if (input.caller !== undefined && !input.anyway && input.issues.length === 0) {
+  if (input.caller !== undefined && !input.anyway && issues.length === 0) {
     if (live.length > 0) {
       const listing = live
         .slice(0, 10)
@@ -106,13 +272,14 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
         .join("\n");
       return {
         refused: `these threads are live in this project - if one already owns this work, message it instead.\n${listing}\nRe-run with anyway when the work is genuinely separate.`,
+        owner: undefined,
       } as const;
     }
   }
 
   // Naming an issue skips the live-thread guard, so a thread on the same work under another issue
   // still needs a word: the user relayed between such threads by hand (AI-125).
-  if (input.caller !== undefined && !input.anyway && input.issues.length > 0) {
+  if (input.caller !== undefined && !input.anyway && issues.length > 0) {
     const similar = live.flatMap((thread) => {
       const shared = sharedKeywords(input.title, thread.title);
       return shared.length === 0 ? [] : [{ thread, shared }];
@@ -127,20 +294,19 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
         .join("\n");
       return {
         refused: `these live threads look like the same work - if one already owns it, message it instead.\n${listing}\nRe-run with anyway when the work is genuinely separate.`,
+        owner: undefined,
       } as const;
     }
   }
 
-  for (const identifier of input.issues.map(normalizeIssue)) {
-    const owner = (yield* store.issueLinksFor("linear", identifier))
-      .map((link) => world.byId.get(link.threadId))
-      .find((thread): thread is Shell => thread !== undefined && !isRetired(thread));
-    if (owner !== undefined && !input.anyway) {
-      return {
-        refused: `${identifier} is owned by "${owner.title}" (${shortId(owner.id)}) - message that thread, or pass anyway`,
-      } as const;
-    }
-  }
+  const preparingBranches = world.threads.flatMap((thread) =>
+    thread.projectId === input.projectId &&
+    !isRetired(thread) &&
+    thread.status === "preparing" &&
+    thread.branch !== null
+      ? [thread.branch]
+      : [],
+  );
 
   const footer =
     input.caller === undefined
@@ -148,6 +314,7 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
       : spawnFooter(input.caller, ledger.isReleaseManager(world, input.caller));
   return {
     message: input.message === undefined ? undefined : input.message + footer,
+    preparingBranches,
   } as const;
 });
 
@@ -161,7 +328,7 @@ export const afterLaunch = Effect.fn("t4.afterLaunch")(function* (input: {
 }) {
   const store = yield* T4Store.T4Store;
   const linkedAt = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
-  for (const identifier of input.issues.map(normalizeIssue)) {
+  for (const identifier of normalizeIssues(input.issues)) {
     yield* store.linkIssue({
       threadId: input.threadId,
       provider: "linear",
