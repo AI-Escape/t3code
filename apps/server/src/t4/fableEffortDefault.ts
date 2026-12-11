@@ -1,6 +1,6 @@
 /**
- * t4 fork: Fable defaults to high (AI-78) and Opus 5.5 defaults to xhigh (AI-251). Upstream's
- * manifest says medium and replaces the bundle when newer, so this runs on every manifest T3 loads.
+ * t4 fork: Fable (AI-78) and Opus 5.5 (AI-251 -> AI-269) default to high. Upstream's manifest says
+ * medium and replaces the bundle when newer, so this runs on every manifest T3 loads.
  */
 import type { ModelManifestData } from "../provider/ModelManifest.ts";
 import { isFableModel } from "./claudeAccounts.ts";
@@ -8,7 +8,7 @@ import { isFableModel } from "./claudeAccounts.ts";
 const CLAUDE_PROVIDER = "claudeAgent";
 const T4_FABLE_DEFAULT_EFFORT = "high";
 const T4_OPUS_5_5_SLUG = "claude-opus-5-5";
-const T4_OPUS_5_5_DEFAULT_EFFORT = "xhigh";
+const T4_OPUS_5_5_DEFAULT_EFFORT = "high";
 
 type Profile = ModelManifestData["providers"] extends infer P
   ? P extends Readonly<Record<string, { readonly profiles: Readonly<Record<string, infer R>> }>>
