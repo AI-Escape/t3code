@@ -1177,6 +1177,118 @@ it.effect.each(["running", "completed"] as const)(
     ),
 );
 
+it.effect(
+  "t3_background_wait tells the agent when every matched or completed task was already auto-awaited",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const callWait = (args: {
+        readonly taskIds?: ReadonlyArray<string>;
+        readonly waiting?: boolean;
+      }) =>
+        server.callTool({ name: "t3_background_wait", arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            capabilities: new Set<McpInvocationContext.McpCapability>([
+              "orchestration",
+              "background-wait",
+            ]),
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+      const liveAuto = yield* callWait({ taskIds: ["devbox-job"] });
+      expect(liveAuto.structuredContent).toEqual({
+        matched: ["devbox-job"],
+        unmatched: [],
+        note: "already waited on for you - checks, tests, builds, devbox jobs and Monitors need no call",
+      });
+
+      const doneAuto = yield* callWait({ taskIds: ["fast-check"] });
+      expect(doneAuto.structuredContent).toEqual({
+        matched: [],
+        unmatched: [],
+        alreadyCompleted: ["fast-check"],
+        status: "already_completed",
+        taskIds: ["fast-check"],
+        note: "already waited on for you - checks, tests, builds, devbox jobs and Monitors need no call",
+      });
+
+      const customNote = yield* callWait({ taskIds: ["agy-cmd"] });
+      expect(customNote.structuredContent).toEqual({
+        matched: ["agy-cmd"],
+        unmatched: [],
+        note: "custom already-held note",
+      });
+
+      // Mixed auto-awaited + manually awaited task needs the call, so no unnecessary-call note.
+      const mixed = yield* callWait({ taskIds: ["devbox-job", "manual"] });
+      expect(mixed.structuredContent).toEqual({
+        matched: ["devbox-job", "manual"],
+        unmatched: [],
+      });
+
+      // Releasing with waiting=false never says it was already waited on.
+      const cleared = yield* callWait({ taskIds: ["devbox-job"], waiting: false });
+      expect(cleared.structuredContent).toEqual({
+        matched: ["devbox-job"],
+        unmatched: [],
+      });
+    }).pipe(
+      Effect.provide(
+        layerOrchestratorToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { activeRunId: null })),
+              awaitBackgroundTasks: ({ taskIds, awaited }) => {
+                if (taskIds.includes("fast-check")) {
+                  return Effect.succeed({
+                    matched: [],
+                    unmatched: [],
+                    alreadyCompleted: ["fast-check"],
+                    ...(awaited ? { autoAwaited: ["fast-check"] } : {}),
+                  });
+                }
+                if (taskIds.includes("agy-cmd")) {
+                  return Effect.succeed({
+                    matched: ["agy-cmd"],
+                    unmatched: [],
+                    ...(awaited
+                      ? { autoAwaited: ["agy-cmd"], autoAwaitedNote: "custom already-held note" }
+                      : {}),
+                  });
+                }
+                return Effect.succeed({
+                  matched: taskIds,
+                  unmatched: [],
+                  ...(awaited ? { autoAwaited: taskIds.filter((id) => id === "devbox-job") } : {}),
+                });
+              },
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+          Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
+          Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+          Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+          Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+          Layer.provide(
+            Layer.merge(
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              HandoffTestkit.layerUnused,
+            ),
+          ),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        ),
+      ),
+    ),
+);
+
 it.effect("discovers workflow stop targets and requires orchestration capability", () => {
   const threadId = ThreadId.make("workflow-parent");
   const shell = McpToolAccessTestkit.liveThreadShell(threadId);

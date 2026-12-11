@@ -949,6 +949,9 @@ it.effect.each([
                   });
                   return {
                     matched: input.taskIds.filter((taskId) => taskId === "tests"),
+                    ...(state === "live"
+                      ? { autoAwaited: ["tests"], autoAwaitedNote: "already held" }
+                      : {}),
                     ...(state === "already-completed" ? { alreadyCompleted: ["finished"] } : {}),
                   };
                 }),
@@ -993,7 +996,12 @@ it.effect.each([
 
       if (state === "live") {
         expect(result).toMatchObject({
-          success: { matched: ["tests"], unmatched: ["finished"] },
+          success: {
+            matched: ["tests"],
+            unmatched: ["finished"],
+            autoAwaited: ["tests"],
+            autoAwaitedNote: "already held",
+          },
         });
         expect(calls).toEqual([{ providerThreadId, awaited: true }]);
       } else if (state === "already-completed") {

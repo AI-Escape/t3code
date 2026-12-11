@@ -11,6 +11,7 @@ import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import { AUTO_AWAITED_BACKGROUND_TASK_NOTE } from "../../../t4/autoAwait.ts";
 import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4Delivery from "../../../t4/T4Delivery.ts";
 import * as T4Facts from "../../../t4/T4Facts.ts";
@@ -95,15 +96,30 @@ const handlers = {
           awaited: waiting,
         })
         .pipe(
-          Effect.map((result) => ({
-            ...result,
-            ...(waiting && result.matched.length === 0 && result.alreadyCompleted?.length
-              ? { status: "already_completed" as const, taskIds: result.alreadyCompleted }
-              : {}),
-            ...(result.unmatched.length === 0
-              ? {}
-              : { note: `No known background task for ${result.unmatched.join(", ")}.` }),
-          })),
+          Effect.map((result) => {
+            const autoAwaited = new Set(result.autoAwaited ?? []);
+            const knownIds = [...result.matched, ...(result.alreadyCompleted ?? [])];
+            const allAutoAwaited =
+              waiting && knownIds.length > 0 && knownIds.every((taskId) => autoAwaited.has(taskId));
+            const notes: Array<string> = [];
+            if (result.unmatched.length > 0) {
+              notes.push(`No known background task for ${result.unmatched.join(", ")}.`);
+            }
+            if (allAutoAwaited) {
+              notes.push(result.autoAwaitedNote ?? AUTO_AWAITED_BACKGROUND_TASK_NOTE);
+            }
+            return {
+              matched: result.matched,
+              unmatched: result.unmatched,
+              ...(result.alreadyCompleted?.length
+                ? { alreadyCompleted: result.alreadyCompleted }
+                : {}),
+              ...(waiting && result.matched.length === 0 && result.alreadyCompleted?.length
+                ? { status: "already_completed" as const, taskIds: result.alreadyCompleted }
+                : {}),
+              ...(notes.length === 0 ? {} : { note: notes.join(" ") }),
+            };
+          }),
           Effect.mapError(
             (cause) =>
               new OrchestratorMcpFailure({

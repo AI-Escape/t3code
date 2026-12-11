@@ -875,7 +875,12 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly taskIds: ReadonlyArray<string>;
     readonly awaited: boolean;
   }) => Effect.Effect<
-    { readonly matched: ReadonlyArray<string>; readonly alreadyCompleted?: ReadonlyArray<string> },
+    {
+      readonly matched: ReadonlyArray<string>;
+      readonly alreadyCompleted?: ReadonlyArray<string>;
+      readonly autoAwaited?: ReadonlyArray<string>;
+      readonly autoAwaitedNote?: string;
+    },
     ProviderAdapterV2Error
   >;
   readonly interruptTurn: (
