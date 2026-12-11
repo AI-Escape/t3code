@@ -30,27 +30,28 @@ const effortOf = (manifest: ModelManifestData, model: string, explicit?: string)
     explicit,
   );
 
+const defaultEffortOptions = (manifest: ModelManifestData, profile: string) => {
+  const descriptor = manifest.providers?.claudeAgent?.profiles[
+    profile
+  ]?.capabilities?.optionDescriptors?.find((d) => d.id === "effort");
+  assert.strictEqual(descriptor?.type, "select");
+  return descriptor?.type === "select"
+    ? descriptor.options.filter((o) => o.isDefault).map((o) => o.id)
+    : [];
+};
+
 describe("t4 Claude effort defaults", () => {
-  it("defaults Opus 5.5 to xhigh and Fable to high in the bundled manifest; other models keep theirs", () => {
+  it("defaults Opus 5.5 and Fable to high in the bundled manifest; other models keep theirs", () => {
     // Upstream's file marks medium for both Opus 5.5 and Fable.
     assert.strictEqual(effortOf(rawBundledManifest, "claude-opus-5-5"), "medium");
     assert.strictEqual(effortOf(rawBundledManifest, "claude-fable-5-2"), "medium");
 
-    assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "claude-opus-5-5"), "xhigh");
-    assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "opus"), "xhigh");
+    assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "claude-opus-5-5"), "high");
+    assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "opus"), "high");
     assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "claude-fable-5-2"), "high");
     assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "fable"), "high");
 
-    const opusEffortDescriptor = BUNDLED_MODEL_MANIFEST.providers?.claudeAgent?.profiles[
-      "opus-5-5"
-    ]?.capabilities?.optionDescriptors?.find((d) => d.id === "effort");
-    assert.strictEqual(opusEffortDescriptor?.type, "select");
-    if (opusEffortDescriptor?.type === "select") {
-      assert.deepStrictEqual(
-        opusEffortDescriptor.options.filter((o) => o.isDefault).map((o) => o.id),
-        ["xhigh"],
-      );
-    }
+    assert.deepStrictEqual(defaultEffortOptions(BUNDLED_MODEL_MANIFEST, "opus-5-5"), ["high"]);
 
     for (const untouched of ["claude-sonnet-5-5", "claude-opus-5", "claude-haiku-5-5"]) {
       assert.strictEqual(
@@ -60,7 +61,7 @@ describe("t4 Claude effort defaults", () => {
     }
 
     // Explicit effort selections still win.
-    for (const chosen of ["high", "medium", "low"]) {
+    for (const chosen of ["xhigh", "medium", "low"]) {
       assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "claude-opus-5-5", chosen), chosen);
     }
     assert.strictEqual(effortOf(BUNDLED_MODEL_MANIFEST, "claude-fable-5-2", "low"), "low");
@@ -68,17 +69,17 @@ describe("t4 Claude effort defaults", () => {
 
   it("applies the same defaults directly through applyT4FableEffortDefault", () => {
     const applied = applyT4FableEffortDefault(rawBundledManifest);
-    assert.strictEqual(effortOf(applied, "claude-opus-5-5"), "xhigh");
-    assert.strictEqual(effortOf(applied, "opus"), "xhigh");
+    assert.strictEqual(effortOf(applied, "claude-opus-5-5"), "high");
+    assert.strictEqual(effortOf(applied, "opus"), "high");
+    assert.deepStrictEqual(defaultEffortOptions(applied, "opus-5-5"), ["high"]);
     assert.strictEqual(effortOf(applied, "claude-fable-5-2"), "high");
     assert.strictEqual(effortOf(applied, "fable"), "high");
-    assert.strictEqual(
-      effortOf(applied, "claude-sonnet-5-5"),
-      effortOf(rawBundledManifest, "claude-sonnet-5-5"),
-    );
+    for (const untouched of ["claude-sonnet-5-5", "claude-opus-5", "claude-haiku-5-5"]) {
+      assert.strictEqual(effortOf(applied, untouched), effortOf(rawBundledManifest, untouched));
+    }
   });
 
-  it.effect("applies Opus 5.5 xhigh and Fable high to fetched and disk-cached manifests", () => {
+  it.effect("applies Opus 5.5 and Fable high defaults to fetched and disk-cached manifests", () => {
     const remotePayload = {
       ...rawBundledManifest,
       updatedAt: "2099-01-01T00:00:00Z",
@@ -100,9 +101,11 @@ describe("t4 Claude effort defaults", () => {
     return Effect.gen(function* () {
       const service = yield* makeModelManifest;
       const fetched = yield* service.refresh;
-      assert.strictEqual(effortOf(fetched, "claude-opus-5-5"), "xhigh");
-      assert.strictEqual(effortOf(fetched, "opus"), "xhigh");
+      assert.strictEqual(effortOf(fetched, "claude-opus-5-5"), "high");
+      assert.strictEqual(effortOf(fetched, "opus"), "high");
+      assert.deepStrictEqual(defaultEffortOptions(fetched, "opus-5-5"), ["high"]);
       assert.strictEqual(effortOf(fetched, "claude-fable-5-2"), "high");
+      assert.strictEqual(effortOf(fetched, "fable"), "high");
       assert.strictEqual(
         effortOf(fetched, "claude-sonnet-5-5"),
         effortOf(rawBundledManifest, "claude-sonnet-5-5"),
@@ -110,9 +113,11 @@ describe("t4 Claude effort defaults", () => {
 
       const rebooted = yield* makeModelManifest;
       const cached = yield* rebooted.current;
-      assert.strictEqual(effortOf(cached, "claude-opus-5-5"), "xhigh");
-      assert.strictEqual(effortOf(cached, "opus"), "xhigh");
+      assert.strictEqual(effortOf(cached, "claude-opus-5-5"), "high");
+      assert.strictEqual(effortOf(cached, "opus"), "high");
+      assert.deepStrictEqual(defaultEffortOptions(cached, "opus-5-5"), ["high"]);
       assert.strictEqual(effortOf(cached, "claude-fable-5-2"), "high");
+      assert.strictEqual(effortOf(cached, "fable"), "high");
     }).pipe(Effect.scoped, Effect.provide(testLayer));
   });
 
