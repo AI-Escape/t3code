@@ -237,4 +237,59 @@ describe("usage pricing", () => {
       );
     }
   });
+
+  it("prices gpt-6.3-astra with built-in fallback rates when absent from LiteLLM, and defers when present", () => {
+    const empty = parseRateTable({});
+    expect(empty.size).toBe(0);
+
+    // Short context (<= 272k): $8/1M input, $0.40/1M cached read, $10/1M cache write, $40/1M output
+    const shortRecord = {
+      model: "gpt-6.3-astra",
+      reportedCostUsd: null,
+      speed: "standard" as UsageSpeed,
+      totals: {
+        uncachedInputTokens: 100_000,
+        cachedInputTokens: 100_000,
+        cacheCreationTokens: 50_000,
+        outputTokens: 10_000,
+        reasoningTokens: 5_000,
+      },
+    };
+    const standard = priceUsage(empty, shortRecord);
+    expect(standard.costSource).toBe("modelPriced");
+    expect(standard.costUsd).toBeCloseTo(
+      100_000 * 8e-6 + 100_000 * 4e-7 + 50_000 * 1e-5 + 10_000 * 4e-5,
+      12,
+    );
+    expect(priceUsage(empty, { ...shortRecord, speed: "fast" }).costUsd).toBeCloseTo(
+      2 * standard.costUsd,
+      12,
+    );
+    expect(lookupRate(empty, "openai/gpt-6.3-astra")).not.toBeNull();
+
+    // Long context (> 272k): $16/1M input, $0.80/1M cached read, $20/1M cache write, $60/1M output
+    const longRecord = {
+      model: "gpt-6.3-astra",
+      reportedCostUsd: null,
+      speed: "standard" as UsageSpeed,
+      totals: {
+        uncachedInputTokens: 100_000,
+        cachedInputTokens: 200_000,
+        cacheCreationTokens: 0,
+        outputTokens: 10_000,
+        reasoningTokens: 0,
+      },
+    };
+    expect(priceUsage(empty, longRecord).costUsd).toBeCloseTo(
+      100_000 * 1.6e-5 + 200_000 * 8e-7 + 10_000 * 6e-5,
+      12,
+    );
+
+    // Live LiteLLM entry overrides the fallback cleanly.
+    const live = parseRateTable({ "gpt-6.3-astra": rate(5e-6, 5e-7) });
+    expect(priceUsage(live, shortRecord).costUsd).toBeCloseTo(
+      100_000 * 5e-6 + 100_000 * 5e-7 + 50_000 * 5e-6 + 10_000 * 2.5e-5,
+      12,
+    );
+  });
 });

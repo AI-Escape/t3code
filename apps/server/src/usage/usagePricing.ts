@@ -299,6 +299,29 @@ const UNPRICEABLE_MODELS = new Set([
   "fable",
 ]);
 
+// t4 fork (AI-284): fallback rates for newly released models before a client refreshes
+// LiteLLM's cached table; live LiteLLM entries in `table` always take precedence.
+const BUILTIN_FALLBACK_RATES: RateTable = parseRateTable({
+  "openai/gpt-6.3-astra": {
+    input_cost_per_token: 8e-6,
+    output_cost_per_token: 4e-5,
+    cache_read_input_token_cost: 4e-7,
+    cache_creation_input_token_cost: 1e-5,
+    input_cost_per_token_priority: 1.6e-5,
+    output_cost_per_token_priority: 8e-5,
+    cache_read_input_token_cost_priority: 8e-7,
+    cache_creation_input_token_cost_priority: 2e-5,
+    input_cost_per_token_above_272k_tokens: 1.6e-5,
+    output_cost_per_token_above_272k_tokens: 6e-5,
+    cache_read_input_token_cost_above_272k_tokens: 8e-7,
+    cache_creation_input_token_cost_above_272k_tokens: 2e-5,
+    input_cost_per_token_above_272k_tokens_priority: 3.2e-5,
+    output_cost_per_token_above_272k_tokens_priority: 1.2e-4,
+    cache_read_input_token_cost_above_272k_tokens_priority: 1.6e-6,
+    cache_creation_input_token_cost_above_272k_tokens_priority: 4e-5,
+  },
+});
+
 // Immutable tables permit caching rates across twice-per-record pricing lookups.
 const resolvedRates = new WeakMap<RateTable, Map<string, ModelRate | null>>();
 
@@ -328,7 +351,7 @@ function resolveRate(table: RateTable, model: string): ModelRate | null {
   const key = stripVariantSuffix(normalizeRateKey(model));
   const bareName = bareModelName(key);
   if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) return null;
-  return table.get(key) ?? null;
+  return table.get(key) ?? BUILTIN_FALLBACK_RATES.get(key) ?? null;
 }
 
 export type PricedRecord = Pick<

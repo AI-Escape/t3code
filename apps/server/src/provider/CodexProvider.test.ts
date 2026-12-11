@@ -281,6 +281,57 @@ it("marks the most preferred available model as default", () => {
       { slug: "gpt-5.4", isDefault: undefined },
     ],
   );
+
+  const withAstra63 = applyPreferredCodexDefaultModel([
+    {
+      slug: "gpt-6-astra",
+      name: "GPT-6-Astra",
+      isCustom: false,
+      isDefault: true,
+      capabilities: null,
+    },
+    { slug: "gpt-6.2-astra", name: "GPT-6.2-Astra", isCustom: false, capabilities: null },
+    { slug: "gpt-6.3-astra", name: "GPT-6.3-Astra", isCustom: false, capabilities: null },
+  ]);
+  assert.deepStrictEqual(
+    withAstra63.map((model) => ({ slug: model.slug, isDefault: model.isDefault })),
+    [
+      { slug: "gpt-6-astra", isDefault: undefined },
+      { slug: "gpt-6.2-astra", isDefault: undefined },
+      { slug: "gpt-6.3-astra", isDefault: true },
+    ],
+  );
+});
+
+it("labels GPT-6.3 Astra persistent reasoning effort cleanly", () => {
+  const capabilities = mapCodexModelCapabilities({
+    additionalSpeedTiers: ["fast"],
+    defaultReasoningEffort: "medium",
+    defaultServiceTier: null,
+    description: "GPT-6.3 Astra",
+    displayName: "GPT-6.3-Astra",
+    hidden: false,
+    id: "gpt-6.3-astra",
+    isDefault: false,
+    model: "gpt-6.3-astra",
+    serviceTiers: [{ id: "priority", name: "Fast", description: "2x speed, increased usage" }],
+    supportedReasoningEfforts: [
+      { effort: "high", reasoningEffort: "high", description: "High" },
+      { effort: "persistent", reasoningEffort: "persistent", description: "Keep working" },
+    ].map(({ reasoningEffort, description }) => ({ reasoningEffort, description })),
+  });
+
+  const reasoning = capabilities.optionDescriptors?.find((d) => d.id === "reasoningEffort");
+  if (reasoning?.type !== "select") {
+    assert.fail("expected select reasoningEffort descriptor");
+  }
+  assert.deepStrictEqual(
+    reasoning.options.map((o) => ({ id: o.id, label: o.label })),
+    [
+      { id: "high", label: "High" },
+      { id: "persistent", label: "Persistent" },
+    ],
+  );
 });
 
 it("reports native quota only for an OpenAI login on a native route", () => {
