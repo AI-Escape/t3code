@@ -73,6 +73,7 @@ import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestr
 import { PreviewToolkit } from "../../apps/server/src/mcp/toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "../../apps/server/src/mcp/toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "../../apps/server/src/mcp/toolkits/project/tools.ts";
+import { T4Toolkit } from "../../apps/server/src/mcp/toolkits/t4/tools.ts";
 import {
   CHILD_PULL_REQUEST_REPORT_NEXT,
   PullRequestsToolkit,
@@ -502,6 +503,8 @@ export const normalizeToolInput = (name: string, input: unknown) => {
 // description, and schema through unchanged.
 const t3SourceTools: ReadonlyArray<Tool.Any> = [
   OrchestratorToolkit,
+  // t4 fork: replay card history with the same tool description agents see.
+  { tools: { t3_decisions: T4Toolkit.tools.t3_decisions } },
   ThreadToolkit,
   AttachmentToolkit,
   ProjectToolkit,

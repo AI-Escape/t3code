@@ -129,14 +129,14 @@ const DecisionEntry = Schema.Struct({
   answer: Schema.String,
   isNote: Schema.Boolean.annotate({
     description:
-      "The answer is not one of the offered options: the user wrote it, and it is a standing rule.",
+      "True when the answer contains more than option picks. A note may include a choice. Its wording determines scope and duration.",
   }),
 });
 
 const DecisionsTool = Tool.make("t3_decisions", {
   ...common,
   description:
-    "The user's question-card notes (standing rules) in this project, last 14 days. `all`: all projects; `picks`: include option picks. `search`: case-insensitive OR across question, answer and title; most matches, then newest.",
+    "Card notes for this project (14 days). `isNote` alone sets no rule. `all` covers all projects. `picks` adds choices. `search` matches question, answer or title (case-insensitive OR), most hits then newest.",
   parameters: Schema.Struct({
     days: Schema.optional(Schema.Number),
     all: Schema.optional(Schema.Boolean),
