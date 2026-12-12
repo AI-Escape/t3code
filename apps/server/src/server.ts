@@ -960,8 +960,6 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
-    // t4 fork: the operator API for the t4 dashboard.
-    T4Http.layer.pipe(HttpRouter.provideRequest(T4Usage.layer.pipe(Layer.provideMerge(T4.layer)))),
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
@@ -983,12 +981,17 @@ const layerMakeRoutes = Layer.mergeAll(
       ),
     ),
   ),
-  McpHttpServer.layer.pipe(
-    Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
-    Layer.provide(McpOAuth.layerMcpClientAuthenticator),
-    // t4 fork: session tooling services.
-    Layer.provide(T4.layer),
-    Layer.provide(ProjectionStoreV2.layer),
+  // t4 fork: the dashboard reads the same built-in tool registry that serves /mcp.
+  T4Http.layer.pipe(
+    HttpRouter.provideRequest(T4Usage.layer.pipe(Layer.provideMerge(T4.layer))),
+    HttpRouter.provideRequest(
+      McpHttpServer.layer.pipe(
+        Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+        Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+        Layer.provide(T4.layer),
+        Layer.provide(ProjectionStoreV2.layer),
+      ),
+    ),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
