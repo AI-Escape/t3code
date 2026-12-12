@@ -41,6 +41,98 @@ import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 
+it.effect("requires read access and pages shipped releases by deployment time with all ties", () =>
+  Effect.gen(function* () {
+    const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+    yield* Effect.addFinalizer(() => Effect.promise(dispose));
+    const services = yield* Layer.build(
+      Layer.mergeAll(
+        T4Store.layer.pipe(
+          Layer.provide(T4Sql.layerMemory),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+        Layer.mock(EnvironmentAuth)({
+          authenticateHttpRequest: (request) =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("dashboard"),
+              subject: "dashboard",
+              method: "bearer-access-token",
+              scopes: request.headers.authorization ? [AuthOrchestrationReadScope] : [],
+            }),
+        }),
+      ),
+    );
+    const store = Context.get(services, T4Store.T4Store);
+    const get = (query: string, read = true) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://t4.local/api/t4/releases?${query}`, {
+            headers: read ? { authorization: "Bearer fixture" } : {},
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+    const at = "2026-12-12T09:15:00.000Z";
+    const run = { projectId: "p", state: "shipped", releaseId: "run:1", deployedAt: at } as const;
+    yield* store.updateRelease({ ...run, pr: 3, at: "2026-12-12T10:00:00.000Z" });
+    yield* store.updateRelease({ ...run, pr: 4, at: "2026-12-12T10:01:00.000Z" });
+    yield* store.updateRelease({
+      projectId: "p",
+      pr: 3,
+      state: "shipped",
+      releaseId: "manual:2",
+      issue: "AI-20, AI-25",
+      ownerThreadId: "owner",
+      at: "2026-12-12T10:02:00.000Z",
+    });
+    yield* store.updateRelease({ ...run, projectId: "other", pr: 3, at });
+    yield* store.updateRelease({
+      projectId: "p",
+      pr: 1,
+      state: "shipped",
+      at: "2026-12-01T01:00:00Z",
+    });
+    expect((yield* get("", false)).status).toBe(403);
+    for (const query of ["limit=0", "limit=101", "before=invalid", "projectId="]) {
+      expect((yield* get(query)).status).toBe(400);
+    }
+    const first = yield* get("limit=1");
+    expect(first.status).toBe(200);
+    const release = {
+      id: `p:run:1:${at}`,
+      projectId: "p",
+      at,
+      confirmed: false,
+      items: [
+        { pr: 3, issue: "AI-20, AI-25", ownerThreadId: "owner" },
+        { pr: 4, issue: null, ownerThreadId: null },
+      ],
+    };
+    expect(yield* Effect.promise(() => first.json())).toEqual({
+      releases: [
+        {
+          ...release,
+          id: `other:run:1:${at}`,
+          projectId: "other",
+          items: [{ pr: 3, issue: null, ownerThreadId: null }],
+        },
+        release,
+      ],
+      hasMore: true,
+    });
+    const scoped = yield* get("projectId=p&limit=1");
+    expect(yield* Effect.promise(() => scoped.json())).toEqual({
+      releases: [release],
+      hasMore: true,
+    });
+    const next = yield* get(`before=${encodeURIComponent(at)}`);
+    expect(yield* Effect.promise(() => next.json())).toMatchObject({
+      releases: [{ at: "2026-12-01T01:00:00.000Z", confirmed: true, items: [{ pr: 1 }] }],
+      hasMore: false,
+    });
+  }),
+);
+
 it.effect("returns option previews verbatim on live and message-mode question cards", () =>
   Effect.gen(function* () {
     const shell = liveThreadShell(ThreadId.make("thread"));

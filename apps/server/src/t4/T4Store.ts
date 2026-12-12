@@ -108,6 +108,16 @@ export interface T4ReleaseUpdate {
   readonly commitSha?: string | undefined;
   readonly note?: string | undefined;
   readonly at?: string | undefined;
+  readonly releaseId?: string | undefined;
+  readonly deployedAt?: string | undefined;
+}
+
+interface Release {
+  readonly id: string;
+  readonly projectId: string;
+  readonly at: string;
+  readonly confirmed: boolean;
+  readonly items: Array<Pick<T4ReleaseRow, "pr" | "issue" | "ownerThreadId">>;
 }
 
 /**
@@ -295,6 +305,15 @@ export interface T4StoreShape {
     readonly projectId?: string | undefined;
     readonly shippedSince?: string | undefined;
   }) => Effect.Effect<ReadonlyArray<T4ReleaseRow>, StoreError>;
+  readonly releaseStates: (
+    projectId: string,
+    prs: ReadonlyArray<number>,
+  ) => Effect.Effect<ReadonlyMap<number, string>, StoreError>;
+  readonly releaseHistory: (input: {
+    readonly projectId?: string | undefined;
+    readonly before?: string | undefined;
+    readonly limit: number;
+  }) => Effect.Effect<{ releases: ReadonlyArray<Release>; hasMore: boolean }, StoreError>;
   readonly updateRelease: (update: T4ReleaseUpdate) => Effect.Effect<T4ReleaseRow, StoreError>;
   /**
    * An owner's handoff names its PR: queue it, unless the release manager
@@ -426,6 +445,8 @@ interface ReleaseDbRow {
   readonly merged_at: string | null;
   readonly staged_at: string | null;
   readonly shipped_at: string | null;
+  readonly release_id: string | null;
+  readonly deployed_at: string | null;
   readonly updated_at: string;
 }
 
@@ -727,21 +748,94 @@ const make = Effect.gen(function* () {
     );
 
   const releaseQueue: T4StoreShape["releaseQueue"] = (input) => {
-    const since = input?.shippedSince ?? "9999";
-    return (
-      input?.projectId === undefined
-        ? sql<ReleaseDbRow>`
-            SELECT * FROM t4_release_queue
-            WHERE state != 'shipped' OR shipped_at >= ${since}
-            ORDER BY queued_at
-          `
-        : sql<ReleaseDbRow>`
-            SELECT * FROM t4_release_queue
-            WHERE project_id = ${input.projectId} AND (state != 'shipped' OR shipped_at >= ${since})
-            ORDER BY queued_at
-          `
-    ).pipe(Effect.map((rows) => rows.map(releaseOf)));
+    const project =
+      input?.projectId === undefined ? sql`` : sql`AND project_id = ${input.projectId}`;
+    const recent =
+      input?.shippedSince === undefined
+        ? sql``
+        : sql`
+      UNION ALL
+      SELECT * FROM t4_release_queue INDEXED BY t4_release_recent
+      WHERE state = 'shipped' AND shipped_at >= ${input.shippedSince} ${project}
+    `;
+    return sql<ReleaseDbRow>`
+      SELECT * FROM t4_release_queue WHERE state != 'shipped' ${project}
+      ${recent}
+      ORDER BY queued_at, project_id, pr
+    `.pipe(Effect.map((rows) => rows.map(releaseOf)));
   };
+
+  const releaseStates: T4StoreShape["releaseStates"] = (projectId, prs) =>
+    sql<Pick<ReleaseDbRow, "pr" | "state">>`
+      SELECT pr, state FROM t4_release_queue WHERE project_id = ${projectId} AND ${sql.in("pr", prs)}
+    `.pipe(Effect.map((rows) => new Map(rows.map((row) => [Number(row.pr), row.state]))));
+
+  const releaseHistory: T4StoreShape["releaseHistory"] = Effect.fn("T4Store.releaseHistory")(
+    function* ({ projectId, before = "9999", limit }) {
+      const project = projectId === undefined ? sql`` : sql`AND project_id = ${projectId}`;
+      const shipped = sql`state = 'shipped' AND release_id IS NOT NULL ${project}`;
+      // Only pre-upgrade rows need inference. A shared revision can span seconds;
+      // a single old batch can contain different merge commits within one second.
+      // Group before applying the cursor so the rest of a batch cannot reappear.
+      const rows = yield* sql<{
+        project_id: string;
+        release_id: string;
+        at: string;
+        deployed_at: string | null;
+        pr: number;
+        issue: string | null;
+        owner_thread_id: string | null;
+      }>`
+        WITH revisions AS (
+          SELECT project_id, pr, issue, owner_thread_id,
+            max(strftime('%Y-%m-%dT%H:%M:%fZ', shipped_at)) OVER (
+              PARTITION BY project_id, CASE
+                WHEN length(commit_sha) BETWEEN 7 AND 40 AND commit_sha NOT GLOB '*[^0-9a-fA-F]*'
+                THEN lower(commit_sha) ELSE pr END
+            ) AS stamp
+          FROM t4_release_queue INDEXED BY t4_release_legacy
+          WHERE state = 'shipped' AND release_id IS NULL AND shipped_at IS NOT NULL ${project}
+        ), legacy AS (
+          SELECT project_id, pr, issue, owner_thread_id, 'legacy:' || substr(stamp, 1, 19) AS release_id,
+            max(stamp) OVER (PARTITION BY project_id, substr(stamp, 1, 19)) AS at
+          FROM revisions
+        ), times AS (
+          SELECT coalesce(deployed_at, shipped_at) AS at FROM t4_release_queue
+          WHERE ${shipped} AND coalesce(deployed_at, shipped_at) < ${before}
+          UNION
+          SELECT at FROM legacy WHERE at < ${before}
+          ORDER BY at DESC LIMIT ${limit + 1}
+        )
+        SELECT project_id, release_id, coalesce(deployed_at, shipped_at) AS at, deployed_at,
+          pr, issue, owner_thread_id
+        FROM t4_release_queue
+        WHERE ${shipped} AND coalesce(deployed_at, shipped_at) IN times
+        UNION ALL
+        SELECT project_id, release_id, at, NULL, pr, issue, owner_thread_id
+        FROM legacy WHERE at IN times
+        ORDER BY at DESC, project_id, release_id, pr
+      `;
+      const releases: Array<Release> = [];
+      for (const row of rows) {
+        const last = releases.at(-1);
+        if (releases.length >= limit && last?.at !== row.at) return { releases, hasMore: true };
+        // GitHub keeps the run id on a re-run. A second deployment at a
+        // different time must remain distinct even when both fit on one page.
+        const id = `${row.project_id}:${row.release_id}:${row.at}`;
+        const item = { pr: Number(row.pr), issue: row.issue, ownerThreadId: row.owner_thread_id };
+        if (last?.id === id) last.items.push(item);
+        else
+          releases.push({
+            id,
+            projectId: row.project_id,
+            at: row.at,
+            confirmed: row.deployed_at === null,
+            items: [item],
+          });
+      }
+      return { releases, hasMore: false };
+    },
+  );
 
   const writeRelease = (
     update: T4ReleaseUpdate,
@@ -754,18 +848,22 @@ const make = Effect.gen(function* () {
           SELECT * FROM t4_release_queue WHERE project_id = ${update.projectId} AND pr = ${update.pr}
         `;
         const row = decide(found[0] === undefined ? undefined : releaseOf(found[0]), at);
+        // A repeated release report can correct the issue or owner, but cannot
+        // move a shipped PR into another batch or replace a run with a confirmation.
+        const shipment =
+          row.state !== "shipped"
+            ? undefined
+            : found[0]?.state === "shipped"
+              ? { releaseId: found[0].release_id, deployedAt: found[0].deployed_at }
+              : update;
         yield* sql`
           INSERT OR REPLACE INTO t4_release_queue
             (project_id, pr, title, owner_thread_id, owner_title, issue, state, commit_sha, note,
-             queued_at, merged_at, staged_at, shipped_at, updated_at)
+             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at)
           VALUES (${row.projectId}, ${row.pr}, ${row.title}, ${row.ownerThreadId}, ${row.ownerTitle},
                   ${row.issue}, ${row.state}, ${row.commitSha}, ${row.note}, ${row.queuedAt},
-                  ${row.mergedAt}, ${row.stagedAt}, ${row.shippedAt}, ${row.updatedAt})
-        `;
-        // Shipped rows only matter for a while (the dashboard's recent list).
-        yield* sql`
-          DELETE FROM t4_release_queue
-          WHERE state = 'shipped' AND shipped_at < datetime(${at}, '-30 days')
+                  ${row.mergedAt}, ${row.stagedAt}, ${row.shippedAt}, ${row.updatedAt},
+                  ${shipment?.releaseId ?? null}, ${shipment?.deployedAt ?? null})
         `;
         return row;
       }),
@@ -998,6 +1096,8 @@ const make = Effect.gen(function* () {
     recentStalls,
     addStall,
     releaseQueue,
+    releaseStates,
+    releaseHistory,
     updateRelease,
     dropRelease,
     queueRelease,

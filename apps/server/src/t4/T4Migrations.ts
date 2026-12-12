@@ -200,6 +200,24 @@ const Migration0006 = Effect.gen(function* () {
   `;
 });
 
+// shipped_at is when the queue heard about a shipment. Only a successful
+// production run supplies deployed_at. Older confirmations stay untouched.
+const Migration0007 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`ALTER TABLE t4_release_queue ADD COLUMN release_id TEXT`;
+  yield* sql`ALTER TABLE t4_release_queue ADD COLUMN deployed_at TEXT`;
+  yield* sql`CREATE INDEX t4_release_open ON t4_release_queue (project_id, queued_at)
+    WHERE state != 'shipped'`;
+  yield* sql`CREATE INDEX t4_release_recent ON t4_release_queue (shipped_at)
+    WHERE state = 'shipped'`;
+  yield* sql`CREATE INDEX t4_release_legacy ON t4_release_queue (project_id, commit_sha, shipped_at)
+    WHERE state = 'shipped' AND release_id IS NULL`;
+  yield* sql`CREATE INDEX t4_release_history ON t4_release_queue (coalesce(deployed_at, shipped_at))
+    WHERE state = 'shipped' AND release_id IS NOT NULL`;
+  yield* sql`CREATE INDEX t4_project_history ON t4_release_queue (project_id, coalesce(deployed_at, shipped_at))
+    WHERE state = 'shipped' AND release_id IS NOT NULL`;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -207,6 +225,7 @@ const t4MigrationEntries = [
   [4, "T4WaitersAndToolCalls", Migration0004],
   [5, "T4Roles", Migration0005],
   [6, "T4KeepOpen", Migration0006],
+  [7, "T4ReleaseHistory", Migration0007],
 ] as const;
 
 const run = Migrator.make({});

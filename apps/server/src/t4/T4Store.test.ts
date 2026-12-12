@@ -164,6 +164,66 @@ describe("T4Store", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("retains pre-upgrade batches and shared revisions across exclusive history pages", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const old = { projectId: "t4", state: "shipped" } as const;
+      for (let i = 0; i < 8; i++) {
+        yield* store.updateRelease({
+          ...old,
+          pr: 321 + i,
+          commitSha: (321 + i).toString(16).padStart(40, "0"),
+          at: `2026-11-09T10:05:42.00${i}Z`,
+        });
+      }
+      for (const pr of [12, 13]) {
+        yield* store.updateRelease({
+          ...old,
+          pr,
+          commitSha: "abcdef1234",
+          at: `2026-11-09T10:05:${pr}Z`,
+        });
+      }
+      yield* store.updateRelease({ ...old, pr: 14, at: "2026-11-09T10:05:11.100Z" });
+      yield* store.updateRelease({
+        ...old,
+        projectId: "other",
+        pr: 12,
+        commitSha: "abcdef1234",
+        at: "2026-11-09T10:05:13Z",
+      });
+      for (const [i, state] of (
+        ["queued", "held", "merged", "staging", "failed"] as const
+      ).entries()) {
+        yield* store.updateRelease({
+          projectId: "t4",
+          pr: 100 + i,
+          state,
+          at: "2026-12-12T12:00:00Z",
+        });
+      }
+      const first = yield* store.releaseHistory({ limit: 1 });
+      assert.isTrue(first.hasMore);
+      assert.equal(first.releases.length, 1);
+      assert.equal(first.releases[0]?.at, "2026-11-09T10:05:42.007Z");
+      assert.isTrue(first.releases[0]?.confirmed);
+      assert.deepEqual(
+        first.releases[0]?.items.map((item) => item.pr),
+        [321, 322, 323, 324, 325, 326, 327, 328],
+      );
+      const second = yield* store.releaseHistory({ limit: 1, before: first.releases[0]?.at });
+      assert.isTrue(second.hasMore);
+      assert.deepEqual(
+        second.releases.map((release) => release.items.map((item) => item.pr)),
+        [[12], [12, 13]],
+      );
+      const last = yield* store.releaseHistory({ limit: 1, before: second.releases[0]?.at });
+      assert.isFalse(last.hasMore);
+      assert.deepEqual(last.releases[0]?.items, [{ pr: 14, issue: null, ownerThreadId: null }]);
+      assert.equal((yield* store.releaseQueue({ shippedSince: "2026-12-09" })).length, 5);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("transfers only Linear issues that were linked when the fork was created", () =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;

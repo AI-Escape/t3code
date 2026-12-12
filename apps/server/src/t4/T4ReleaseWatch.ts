@@ -6,6 +6,7 @@
  */
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -196,7 +197,18 @@ export const sweep = Effect.gen(function* () {
       runsJson ? yield* decodeRuns(runsJson).pipe(Effect.orElseSucceed(() => [])) : []
     )
       .filter(isProductionRun)
-      .toSorted((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
+      .map((run) => ({
+        ...run,
+        updatedAt: DateTime.make(run.updatedAt ?? "").pipe(
+          Option.map(DateTime.formatIso),
+          Option.getOrUndefined,
+        ),
+      }))
+      .toSorted((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+      .slice(0, NEWEST_DEPLOYS)
+      // Later runs usually contain the PR too. Prefer the first matching run
+      // in the existing lookback, using undated runs only as a fallback.
+      .sort((a, b) => (a.updatedAt ?? "9999").localeCompare(b.updatedAt ?? "9999"));
     // No production deploy workflow here: the release manager's own `shipped` stays the signal.
     if (deploys.length === 0) continue;
 
@@ -297,8 +309,8 @@ export const sweep = Effect.gen(function* () {
       let shippedBy: Run | undefined;
       if (cache.mergeSha !== null) {
         const mergedMs = cache.mergedAt ? Date.parse(cache.mergedAt) : 0;
-        for (const run of deploys.slice(0, NEWEST_DEPLOYS)) {
-          if (run.updatedAt && Date.parse(run.updatedAt) < mergedMs) break;
+        for (const run of deploys) {
+          if (run.updatedAt && Date.parse(run.updatedAt) < mergedMs) continue;
           const head = deployedSha(run);
           if (head.length === 0) continue;
           if (head === cache.mergeSha) {
@@ -331,6 +343,12 @@ export const sweep = Effect.gen(function* () {
               projectId,
               pr,
               state: "shipped",
+              releaseId:
+                shippedBy.databaseId === undefined
+                  ? `revision:${deployedSha(shippedBy)}`
+                  : `run:${shippedBy.databaseId}`,
+              deployedAt: shippedBy.updatedAt,
+              at: DateTime.formatIso(DateTime.makeUnsafe(now)),
               note: `live in "${shippedBy.workflowName ?? "production"}" (seen by t4)`,
             })
             .pipe(Effect.ignore);
