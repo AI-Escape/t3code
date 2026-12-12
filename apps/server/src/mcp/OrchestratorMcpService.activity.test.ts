@@ -1209,6 +1209,7 @@ it("requestSecret returns the unsaved note for a declined, cancelled or timed-ou
       const ask = service.requestSecret(makeScope(), {
         label: "Staging password",
         reason: "Signs in the QA account.",
+        steps: [{ instruction: "Enter the staging account password." }],
         delivery: "file",
         clientRequestId: "staging-password",
       });
@@ -1278,6 +1279,7 @@ it("requestSecret opens a file card unless the agent asks for a secretRef", asyn
         const result = yield* service.requestSecret(makeScope(), {
           label: "Proofpoint password",
           reason: "Signs the system in to Proofpoint.",
+          steps: [{ instruction: "Enter the password for the service account." }],
           ...options,
         });
         expect(result.status).toBe("pending");
@@ -1363,11 +1365,31 @@ it("requestSecret opens a fields card as a file request", async () => {
     }
     expect(dispatched).toEqual([]);
 
-    const result = yield* service.requestSecret(makeScope(), {
+    const ask = {
       label: "Staging login",
       reason: "Signs in the QA account.",
       fields,
-    });
+      clientRequestId: "login",
+    };
+    const email = { instruction: "Enter your QA email.", fields: ["email"] };
+    const password = { instruction: "Enter the password.", fields: ["password"] };
+    for (const steps of [
+      undefined,
+      [],
+      [{ instruction: "  " }, email, password],
+      [email],
+      [email, email],
+      [email, password, email],
+      [email, { ...password, fields: ["pin"] }],
+    ]) {
+      const refused = yield* service
+        .requestSecret(makeScope(), { ...ask, steps })
+        .pipe(Effect.flip);
+      expect(refused.code).toBe("invalid_request");
+    }
+    expect(dispatched).toEqual([]);
+    const steps = [{ instruction: "Open the staging sign-in page." }, email, password];
+    const result = yield* service.requestSecret(makeScope(), { ...ask, steps });
     expect(result.status).toBe("pending");
     expect(dispatched[0]).toMatchObject({
       type: "secret_request.record",
@@ -1375,5 +1397,7 @@ it("requestSecret opens a fields card as a file request", async () => {
       delivery: "file",
       fields,
     });
+    expect((yield* service.requestSecret(makeScope(), ask)).status).toBe("pending");
+    expect(dispatched).toHaveLength(1);
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

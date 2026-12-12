@@ -248,6 +248,7 @@ const make = Effect.gen(function* () {
         ...(item.placeholder === undefined ? {} : { placeholder: item.placeholder }),
         ...(item.delivery === undefined ? {} : { delivery: item.delivery }),
         ...(item.fields === undefined ? {} : { fields: item.fields }),
+        ...(item.setup === undefined ? {} : { setup: item.setup }),
         secretStatus,
         wake: {
           messageId: MessageId.make(`message:secret-request:${item.id}`),

@@ -211,6 +211,41 @@ export const buildThreadContext = (
 
 const decodeItem = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2TurnItemJson));
 
+// Older secret cards put instructions in the final reply. Read it only when that card opens.
+// Some providers omit the phase, so use their last synchronous reply after the run finishes.
+export const readSecretBrief = Effect.fn("t4.readSecretBrief")(function* (
+  threadId: ThreadId,
+  requestId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{ readonly brief: string | null }>`
+    SELECT CASE WHEN json_type(card.payload_json, '$.setup') IS NULL THEN (
+      SELECT substr(json_extract(reply.payload_json, '$.text'), 1, 16000)
+      FROM orchestration_v2_projection_turn_items AS reply
+        INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx
+      WHERE reply.run_id = card.run_id AND reply.thread_id = card.thread_id
+        AND reply.provider_turn_id IS card.provider_turn_id
+        AND reply.provider_thread_id IS card.provider_thread_id
+        AND reply.ordinal > card.ordinal AND reply.parent_item_id IS NULL
+        AND reply.type = 'assistant_message' AND reply.status = 'completed'
+        AND json_extract(reply.payload_json, '$.streaming') = 0
+        AND json_extract(reply.payload_json, '$.delivery') IS NOT 'async'
+        AND (json_extract(reply.payload_json, '$.phase') = 'final_answer' OR (
+          json_type(reply.payload_json, '$.phase') IS NULL AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs
+            WHERE run_id = card.run_id AND thread_id = card.thread_id AND status = 'completed'
+          )
+        ))
+      ORDER BY reply.ordinal DESC LIMIT 1
+    ) END AS brief
+    FROM orchestration_v2_projection_turn_items AS card
+    WHERE card.turn_item_id = ${requestId} AND card.thread_id = ${threadId}
+      AND card.type = 'secret_request' AND card.status = 'waiting'
+      AND json_extract(card.payload_json, '$.secretStatus') = 'pending'
+  `.pipe(NodeSqliteClient.readOnly);
+  return row;
+});
+
 export const readThreadContext = Effect.fn("t4.readThreadContext")(function* (threadId: ThreadId) {
   const sql = yield* SqlClient.SqlClient;
   const table = sql`orchestration_v2_projection_turn_items`;

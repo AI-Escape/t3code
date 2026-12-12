@@ -14,6 +14,7 @@ import {
   ProjectId,
   ScheduledTaskId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
 } from "@t3tools/contracts";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
@@ -64,7 +65,7 @@ import {
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
 import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
-import { readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
+import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
 import { isRetired, isSettled, shortId } from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
 
@@ -155,12 +156,16 @@ const AnswerBody = Schema.Struct({
   /** t4 fork (AI-167): one per answer the user gives; a retry sends the same id. */
   submissionId: Schema.optional(Schema.String),
 });
-/** t4 fork: the dashboard's answer to a secret card - the value, or a decline. */
-const SecretBody = Schema.Struct({
-  requestId: Schema.String,
-  secret: Schema.optional(Schema.String),
-  decline: Schema.optional(Schema.Boolean),
-});
+// Reject mixed answers instead of dropping the extra keys when decoding the union.
+const saveSecret = { requestId: TurnItemId, decline: Schema.optional(Schema.Literal(false)) };
+const decodeSecretBody = Schema.decodeUnknownOption(
+  Schema.Union([
+    Schema.Struct({ ...saveSecret, secret: TrimmedNonEmptyString }),
+    Schema.Struct({ ...saveSecret, values: Schema.Record(Schema.String, TrimmedNonEmptyString) }),
+    Schema.Struct({ requestId: TurnItemId, decline: Schema.Literal(true) }),
+  ]),
+  { onExcessProperty: "error" },
+);
 const MessageBody = Schema.Struct({
   text: Schema.String,
   interrupt: Schema.optional(Schema.Boolean),
@@ -401,7 +406,10 @@ export const layer = Layer.mergeAll(
           .pipe(Effect.orElseSucceed(() => null));
         if (records === null) continue;
         const toolItems =
-          thread.activeRunId === null
+          thread.activeRunId === null ||
+          !records.runtimeRequests.some(
+            (r) => r.status === "pending" && r.responseCapability.type === "live",
+          )
             ? []
             : yield* threads
                 .getProjectThreadRecords(
@@ -446,7 +454,10 @@ export const layer = Layer.mergeAll(
             createdAt: DateTime.formatIso(item.startedAt ?? item.updatedAt),
             kind: "secret",
             title: `Enter a secret: ${item.label}`,
-            detail: item.reason || null,
+            detail: item.setup?.purpose ?? (item.reason || null),
+            fields: item.fields,
+            setupUrl: item.url,
+            steps: item.setup?.steps,
             options: [],
             label: item.label,
             placeholder: item.placeholder ?? null,
@@ -1197,26 +1208,44 @@ export const layer = Layer.mergeAll(
     }),
   ),
 
-  // t4 fork: the dashboard answers a secret card itself. The value goes
-  // straight to SecretRequests, as T3's own card sends it, and never into a log.
+  route("GET", "/api/t4/threads/:threadId/secret", AuthOrchestrationReadScope, (params) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const requestId = new URL(request.url, "http://t4.local").searchParams.get("requestId");
+      if (!requestId?.trim()) return json({ error: "missing requestId" }, 400);
+      const card = yield* readSecretBrief(ThreadId.make(params.threadId ?? ""), requestId);
+      return card === undefined
+        ? json({ error: "that secret request is no longer open" }, 409)
+        : json(card);
+    }),
+  ),
+
   route("POST", "/api/t4/threads/:threadId/secret", AuthOrchestrationOperateScope, (params) =>
     Effect.gen(function* () {
-      const input = yield* body(SecretBody);
-      const secret = input.secret?.trim() ?? "";
-      if (input.decline !== true && secret.length === 0)
-        return json({ error: "enter the secret, or decline" }, 400);
+      // JSON and schema errors can quote private input. Never pass them to the route logger.
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeSecretBody);
+      if (Option.isNone(decoded))
+        return json({ error: "enter all requested values, or decline" }, 400);
+      const input = decoded.value;
       const secrets = yield* SecretRequests.SecretRequests;
       const answered = yield* secrets
         .answer({
           threadId: ThreadId.make(params.threadId ?? ""),
-          turnItemId: TurnItemId.make(input.requestId),
-          answer: input.decline === true ? { type: "decline" } : { type: "save", secret },
+          turnItemId: input.requestId,
+          answer:
+            input.decline === true
+              ? { type: "decline" }
+              : "values" in input
+                ? { type: "save", values: input.values }
+                : { type: "save", secret: input.secret },
         })
         .pipe(
           Effect.as(undefined),
           Effect.catchTags({ SecretRequestError: (error) => Effect.succeed(error) }),
         );
       if (answered !== undefined) {
+        if (answered.reason === "fields_mismatch") return json({ error: answered.message }, 400);
         const gone =
           answered.reason === "not_found" ||
           answered.reason === "already_answered" ||
@@ -1225,7 +1254,11 @@ export const layer = Layer.mergeAll(
       }
       pendingByThread.clear();
       return json({ ok: true });
-    }),
+    }).pipe(
+      Effect.catchCause(() =>
+        Effect.succeed(json({ error: "could not answer the secret request" }, 500)),
+      ),
+    ),
   ),
 
   route("POST", "/api/t4/resume-limited", AuthOrchestrationOperateScope, () =>
