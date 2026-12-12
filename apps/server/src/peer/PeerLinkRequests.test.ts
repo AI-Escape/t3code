@@ -2,10 +2,14 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   CommandId,
   EventId,
   MessageId,
   NodeId,
+  type OrchestrationV2TurnItem,
   OrchestratorMcpFailure,
   ProjectId,
   ProviderDriverKind,
@@ -23,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as HandoffTestkit from "./handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
@@ -31,6 +36,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -51,6 +57,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as T4Http from "../t4/T4Http.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -196,10 +203,10 @@ const makeLaptopWith = (
     const here = yield* Layer.build(layerHere);
     const server = Context.get(here, McpServer.McpServer);
     return {
+      here,
       links: Context.get(linking, PeerLinks.PeerLinks),
       linksSql: Context.get(linking, SqlClient.SqlClient),
       requests: Context.get(here, PeerLinkRequests.PeerLinkRequests),
-      secrets: Context.get(here, SecretRequests.SecretRequests),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       sink: Context.get(here, EventSink.EventSinkV2),
       projections: Context.get(here, ProjectionStore.ProjectionStoreV2),
@@ -640,6 +647,196 @@ it.live("the agent asks without waiting, and the user links the box after its tu
   ),
 );
 
+// t4 fork: the dashboard talks to the same orchestrator and private store as the native card.
+const dashboard = (a: Laptop) =>
+  Effect.gen(function* () {
+    const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+    yield* Effect.addFinalizer(() => Effect.promise(dispose));
+    const auth = yield* Layer.build(
+      Layer.mock(EnvironmentAuth)({
+        authenticateHttpRequest: (request) =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("dashboard"),
+            subject: "dashboard",
+            method: "bearer-access-token",
+            scopes: request.headers.authorization
+              ? [AuthOrchestrationReadScope, AuthOrchestrationOperateScope]
+              : [],
+          }),
+      }),
+    );
+    const services = Context.merge(a.here, auth);
+    return (path: string, body?: string, authorized = true) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://t4.local/api/t4/${path}`, {
+            headers: authorized ? { authorization: "Bearer fixture" } : {},
+            ...(body === undefined ? {} : { method: "POST", body }),
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+  });
+
+it.live("the dashboard receives each setup step and saves only a complete private answer", () =>
+  Effect.gen(function* () {
+    const a = yield* makeLaptop;
+    yield* seedThread(a);
+    const request = yield* dashboard(a);
+    const fields = [
+      { name: "email", label: "Email", secret: false, placeholder: "you@example.org" },
+      { name: "password", label: "Password" },
+    ];
+    const steps = [
+      { instruction: "Open the account page." },
+      { instruction: "Enter the account details.", fields: ["email", "password"] },
+    ];
+    const ask = {
+      label: "Account",
+      reason: "Connect the account.",
+      url: "https://example.org/setup",
+      fields,
+      steps,
+    };
+    expect((yield* a.callSecret(ask)).structuredContent).toMatchObject({ status: "pending" });
+    yield* endRun(a);
+    const card = (yield* a.orchestrator.getThreadProjection(threadId)).turnItems.find(
+      (item) => item.type === "secret_request",
+    )!;
+    expect(card).toMatchObject({
+      reason: "Connect the account.\n1. Open the account page.\n2. Enter the account details.",
+    });
+    const requestId = card.id;
+    const pending = yield* request("pending");
+    expect(yield* Effect.promise(() => pending.json())).toMatchObject({
+      pending: [{ requestId, detail: ask.reason, fields, setupUrl: ask.url, steps }],
+    });
+    const path = `threads/${encodeURIComponent(threadId)}/secret`;
+    const current = yield* request(`${path}?requestId=${encodeURIComponent(requestId)}`);
+    expect(yield* Effect.promise(() => current.json())).toEqual({ brief: null });
+    const values = { email: "private@example.org", password: "disposable-password" };
+    const save = JSON.stringify({ requestId, values });
+    expect((yield* request(path, save, false)).status).toBe(403);
+    for (const invalid of [
+      { secret: values.password },
+      { values: { email: values.email } },
+      { values: { ...values, extra: "extra" } },
+      { values: { ...values, email: "  " } },
+      { values: { ...values, email: [values.email] } },
+      { values, secret: values.password },
+      { values, decline: true },
+    ]) {
+      const response = yield* request(path, JSON.stringify({ requestId, ...invalid }));
+      expect(response.status).toBe(400);
+      const error = yield* Effect.promise(() => response.text());
+      for (const value of Object.values(values)) expect(error).not.toContain(value);
+    }
+    expect((yield* request(path, save.slice(0, -1))).status).toBe(400);
+    expect((yield* outcomeMessages(a)).messages).toHaveLength(0);
+    expect((yield* request(path, save)).status).toBe(200);
+    expect((yield* request(path, save)).status).toBe(409);
+    const { messages } = yield* outcomeMessages(a);
+    expect(messages).toHaveLength(1);
+    const fs = yield* FileSystem.FileSystem;
+    const stored = yield* storedText(a, "secret_request");
+    for (const [name, value] of Object.entries(values)) {
+      const file = new RegExp(`- ${name}: (\\S+)`).exec(messages[0]!.text)![1]!;
+      expect(yield* fs.readFileString(file)).toBe(value);
+      expect(stored).not.toContain(value);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("an open legacy card can read only its own turn's final instructions", () =>
+  Effect.gen(function* () {
+    const a = yield* makeLaptop;
+    yield* seedThread(a);
+    const request = yield* dashboard(a);
+    const requestId = TurnItemId.make("turn-item:secret-request:thread%3Alaptop:legacy");
+    yield* a.orchestrator.dispatch({
+      type: "secret_request.record",
+      commandId: CommandId.make("legacy-request"),
+      threadId,
+      runId,
+      nodeId: rootNode,
+      turnItemId: requestId,
+      label: "API key",
+      reason: "Connect the account.",
+      secretStatus: "pending",
+    });
+    yield* endRun(a);
+    const path = `threads/${threadId}/secret`;
+    const url = `${path}?requestId=${encodeURIComponent(requestId)}`;
+    expect((yield* request(url, undefined, false)).status).toBe(403);
+    expect((yield* request(path)).status).toBe(400);
+    expect(
+      (yield* request(`threads/other/secret?requestId=${encodeURIComponent(requestId)}`)).status,
+    ).toBe(409);
+    expect((yield* request(`${path}?requestId=another`)).status).toBe(409);
+    const brief = () =>
+      request(url).pipe(Effect.flatMap((response) => Effect.promise(() => response.json())));
+    const next = yield* a.projections.getNextTurnItemOrdinal(threadId);
+    const now = yield* DateTime.now;
+    const base = (offset: number) => ({
+      id: TurnItemId.make(`item-${offset}`),
+      threadId,
+      runId,
+      nodeId: rootNode,
+      providerThreadId: ProviderThreadId.make("provider-thread:laptop"),
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: next + offset,
+      status: "completed" as const,
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      messageId: MessageId.make(`message-${offset}`),
+    });
+    const insert = (payload: OrchestrationV2TurnItem) =>
+      a.projections.apply({
+        id: EventId.make(`event-${payload.id}`),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload,
+      });
+    const final = {
+      type: "assistant_message",
+      text: "Create a new key and copy it here.",
+      phase: "final_answer",
+      streaming: false,
+    } as const;
+    yield* insert({ ...base(-2), ...final });
+    yield* insert({ ...base(2), ...final, phase: "commentary" });
+    yield* insert({ ...base(1), ...final, delivery: "async" });
+    yield* insert({ ...base(4), ...final, text: "Other run", runId: RunId.make("other") });
+    yield* insert({
+      ...base(5),
+      type: "user_message",
+      text: "Private user message",
+      createdBy: "user",
+      creationSource: "web",
+      attachments: [],
+      inputIntent: "steer",
+    });
+    yield* insert({
+      ...base(6),
+      type: "dynamic_tool",
+      toolName: "example",
+      input: "Private tool history",
+    });
+    expect(yield* brief()).toEqual({ brief: null });
+    yield* insert({ ...base(3), ...final });
+    expect(yield* brief()).toEqual({ brief: final.text });
+    expect((yield* request(path, JSON.stringify({ requestId, decline: true }))).status).toBe(200);
+    expect((yield* request(url)).status).toBe(409);
+  }),
+);
+
+const keySteps = [{ instruction: "Open API keys and copy a new key." }];
+
 // t4 fork: a secret card works like a link card - the agent asks without
 // waiting, the card outlives the turn, and the answer arrives as a message.
 it.live("a secret card stays open after the turn, and its answer reaches the agent", () =>
@@ -649,6 +846,7 @@ it.live("a secret card stays open after the turn, and its answer reaches the age
       const ask = {
         label: "E2B API key",
         reason: "Sign up at e2b.dev and copy the key.",
+        steps: keySteps,
         delivery: "file",
         clientRequestId: "e2b-key",
       };
@@ -682,11 +880,12 @@ it.live("a secret card stays open after the turn, and its answer reaches the age
       expect(yield* a.projections.getSettlementCandidates(threadId)).toEqual([]);
 
       // The user enters it long after; the agent hears where it is.
-      yield* a.secrets.answer({
-        threadId,
-        turnItemId: card!.id,
-        answer: { type: "save", secret: "e2b_live_value" },
-      });
+      const request = yield* dashboard(a);
+      const saved = yield* request(
+        `threads/${threadId}/secret`,
+        JSON.stringify({ requestId: card!.id, secret: "e2b_live_value" }),
+      );
+      expect(saved.status).toBe(200);
       expect((yield* secretCard())[0]).toMatchObject({
         status: "completed",
         secretStatus: "saved",
@@ -718,8 +917,18 @@ it.live("asking again for the same secret replaces the card still open", () =>
   withBoth((a) =>
     Effect.gen(function* () {
       yield* seedThread(a);
-      yield* a.callSecret({ label: "E2B API key", reason: "First ask.", clientRequestId: "one" });
-      yield* a.callSecret({ label: "E2B API key", reason: "Second ask.", clientRequestId: "two" });
+      yield* a.callSecret({
+        label: "E2B API key",
+        reason: "First ask.",
+        steps: keySteps,
+        clientRequestId: "one",
+      });
+      yield* a.callSecret({
+        label: "E2B API key",
+        reason: "Second ask.",
+        steps: keySteps,
+        clientRequestId: "two",
+      });
       const cards = (yield* a.orchestrator.getThreadProjection(threadId)).turnItems.filter(
         (item) => item.type === "secret_request",
       );
@@ -735,7 +944,12 @@ it.live("stopping the thread closes its open secret card", () =>
   withBoth((a) =>
     Effect.gen(function* () {
       yield* seedThread(a);
-      yield* a.callSecret({ label: "E2B API key", reason: "Ask.", clientRequestId: "stop" });
+      yield* a.callSecret({
+        label: "E2B API key",
+        reason: "Ask.",
+        steps: keySteps,
+        clientRequestId: "stop",
+      });
       yield* endRun(a);
       yield* a.orchestrator.dispatch({
         type: "thread.stop",

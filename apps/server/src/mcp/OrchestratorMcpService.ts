@@ -180,7 +180,7 @@ const secretRequestResult = (
     case "pending":
       return {
         status: "pending",
-        note: "The card is open and stays open until the user answers. End your turn now, with what the secret is for and where to get it in your final message. When the user enters it, a message brings you the file path (or the secretRef you asked for). Do not ask again or schedule a re-ask for it.",
+        note: "The card stays open until the user answers. End your turn now. A message will bring you the file path or secretRef. Do not ask again or schedule a re-ask.",
       };
     case "saved":
       return {
@@ -3000,6 +3000,24 @@ const make = Effect.gen(function* () {
       // A retry with the same clientRequestId finds its card as it stands.
       const existing = cards.find((card) => card.id === turnItemId);
       if (existing !== undefined) return secretRequestResult(existing.secretStatus);
+      // t4 fork: validate only new cards, including when an older caller retries without steps.
+      const { steps } = input;
+      if (!steps?.length || steps.some((step) => !step.instruction.trim())) {
+        return yield* failure(
+          "invalid_request",
+          "Give setup steps with a nonblank instruction in each.",
+        );
+      }
+      const assigned = steps.flatMap((step) => step.fields ?? []);
+      if (
+        assigned.length !== (input.fields?.length ?? 0) ||
+        input.fields?.some((field) => !assigned.includes(field.name))
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Assign each named field to exactly one step. Omit step fields for a single unnamed value.",
+        );
+      }
       const recordFailure = (error: unknown) =>
         failure(
           "orchestration_error",
@@ -3017,7 +3035,10 @@ const make = Effect.gen(function* () {
           nodeId: run.rootNodeId,
           turnItemId,
           label: input.label,
-          reason: input.reason,
+          reason: [input.reason, ...steps.map((step, i) => `${i + 1}. ${step.instruction}`)].join(
+            "\n",
+          ),
+          setup: { purpose: input.reason, steps },
           ...(input.url === undefined ? {} : { url: input.url }),
           ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
           // t4 fork (AI-112): a file unless the agent asked for a secretRef. Agents' shells

@@ -41,6 +41,7 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
+  OrchestrationV2SecretRequestSteps,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
@@ -1025,10 +1026,14 @@ const RequestSecretFields = Schema.Array(
 
 export const OrchestratorMcpRequestSecretInput = Schema.Struct({
   label: TrimmedNonEmptyString.annotate({
-    description: "Card title, such as 'GitHub webhook secret'.",
+    description: "Card title.",
   }),
   reason: TrimmedNonEmptyString.annotate({
-    description: "What it is for and where to get it. A link goes in `url`.",
+    description: "Purpose.",
+  }),
+  // t4 fork: only a new card needs steps. Pasted values and retries can omit them.
+  steps: Schema.optional(OrchestrationV2SecretRequestSteps).annotate({
+    description: "Required on cards. Give setup steps in order. An unnamed input comes last.",
   }),
   url: Schema.optional(
     TrimmedNonEmptyString.check(
@@ -1037,24 +1042,23 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
       }),
     ),
   ).annotate({
-    description: "Sign-in or setup page for the value. Shown as a button.",
+    description: "Sign-in or setup page.",
   }),
   placeholder: Schema.optional(TrimmedNonEmptyString),
   // t4 fork (AI-112): file is the default; a secretRef fits only a T3 tool that takes one.
   delivery: Schema.optional(Schema.Literals(["secretRef", "file"])).annotate({
-    description: "file (default) for a command; secretRef only for a T3 tool that takes one.",
+    description: "Use file (default) for commands.",
   }),
   fields: Schema.optional(RequestSecretFields).annotate({
-    description:
-      "Values only the user has, in one card, e.g. email + password. Each reaches you as its own file.",
+    description: "One single-line input and file per value. Never combine values.",
   }),
   value: Schema.optional(PastedSecretValue).annotate({
-    description: "Pasted in this thread; no card.",
+    description: "Pasted here. Save to a file without a card.",
   }),
   /** Default 10 minutes. */
   timeoutMs: Schema.optional(
     Schema.Int.check(Schema.isBetween({ minimum: 1_000, maximum: 60 * 60 * 1_000 })),
-  ).annotate({ description: "Ignored: the card stays open until the user answers." }),
+  ).annotate({ description: "Ignored. The card stays open." }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId).annotate({
     description: "Retry key for this ask. New key after a decline or cancel.",
   }),

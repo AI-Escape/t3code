@@ -1975,6 +1975,21 @@ export const OrchestrationV2SecretRequestField = Schema.Struct({
 });
 export type OrchestrationV2SecretRequestField = typeof OrchestrationV2SecretRequestField.Type;
 
+// t4 fork: native cards display the complete reason. The dashboard places inputs beside steps.
+export const OrchestrationV2SecretRequestSteps = Schema.Array(
+  Schema.Struct({
+    instruction: TrimmedNonEmptyString.annotate({ description: "One action for the user." }),
+    fields: Schema.optional(Schema.Array(TrimmedNonEmptyString)).annotate({
+      description: "Field names to enter here. Use each name exactly once across all steps.",
+    }),
+  }),
+).check(Schema.isMinLength(1));
+
+const SecretRequestSetup = Schema.Struct({
+  purpose: TrimmedNonEmptyString,
+  steps: OrchestrationV2SecretRequestSteps,
+});
+
 const OrchestrationV2SecretRequestFields = {
   type: Schema.Literal("secret_request"),
   label: TrimmedNonEmptyString,
@@ -1983,6 +1998,7 @@ const OrchestrationV2SecretRequestFields = {
   placeholder: Schema.optional(Schema.String),
   delivery: Schema.optional(OrchestrationV2SecretRequestDelivery),
   fields: Schema.optional(Schema.Array(OrchestrationV2SecretRequestField)),
+  setup: Schema.optional(SecretRequestSetup),
   secretStatus: OrchestrationV2SecretRequestStatus,
 } as const;
 
@@ -4424,6 +4440,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     placeholder: Schema.optional(Schema.String),
     delivery: Schema.optional(OrchestrationV2SecretRequestDelivery),
     fields: Schema.optional(Schema.Array(OrchestrationV2SecretRequestField)),
+    setup: Schema.optional(SecretRequestSetup),
     secretStatus: OrchestrationV2SecretRequestStatus,
     /**
      * t4 fork: tells the agent how the card ended, in the same commit that

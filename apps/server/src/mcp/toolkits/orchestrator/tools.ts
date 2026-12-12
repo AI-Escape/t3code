@@ -220,7 +220,7 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
-    'Ask the user for secrets in a private card, one value per single-line input (several: `fields`), then end your turn; never combine values in one. Open it, don\'t offer it. You never see the value. The card stays open until they answer; a message then brings a private file path, read only in its command, e.g. `adb pair <ip:port> "$(cat <file>)"` (`delivery: "secretRef"`: a one-use ref for a T3 tool instead). Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value` (no card; returns the file).',
+    'Open a private card with setup `steps` naming each field once, then end your turn. Asked how? Call now. A reply brings private file paths (read only inside commands, e.g. `adb pair <ip:port> "$(cat <file>)"`) or a one-use `secretRef` for a T3 tool.',
   parameters: OrchestratorMcpRequestSecretInput,
   success: OrchestratorMcpRequestSecretResult,
   failure: OrchestratorMcpFailure,
