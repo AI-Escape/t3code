@@ -1201,11 +1201,17 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             "only this project's release manager records releases - hand your PR over with `t3_handoff` (no `to`)",
           );
         }
-        const before = new Map(
-          (yield* store
-            .releaseQueue({ projectId: me.projectId, shippedSince: "0000" })
-            .pipe(Effect.mapError(ledgerUnavailable))).map((row) => [row.pr, row]),
-        );
+        const before = yield* store
+          .releaseStates(
+            me.projectId,
+            updates.map((update) => update.pr),
+          )
+          .pipe(Effect.mapError(ledgerUnavailable));
+        const crypto = yield* SecureRandom.SecureRandom;
+        const batch = {
+          releaseId: `manual:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
+          at: DateTime.formatIso(DateTime.makeUnsafe(now)),
+        };
         const changed: Array<T4Store.T4ReleaseRow> = [];
         // A dropped PR's waiters, read before the drop removes them.
         const droppedWaiters = new Map<number, ReadonlyArray<T4Store.T4ReleaseWaiter>>();
@@ -1243,6 +1249,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               projectId: me.projectId,
               pr: update.pr,
               state: update.state,
+              ...(update.state === "shipped" ? batch : {}),
               ownerThreadId: owner?.id,
               ownerTitle: owner?.title,
               title: update.title ?? owner?.title,
@@ -1254,7 +1261,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             })
             .pipe(Effect.mapError(ledgerUnavailable));
           written.push(row);
-          if (before.get(row.pr)?.state !== row.state) changed.push(row);
+          if (before.get(row.pr) !== row.state) changed.push(row);
         }
         if (input.notify !== false) {
           const groups = new Map<string, Array<T4Store.T4ReleaseRow>>();

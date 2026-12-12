@@ -510,6 +510,11 @@ it.effect(
       const recent = yield* call(RM, "release_queue", { all: true });
       expect(recent.body.entries.map((e: { pr: number }) => e.pr)).toEqual([2340, 2341, 2399]);
       expect(recent.body.entries[0]).toMatchObject({ commit: "abc1234", state: "shipped" });
+      const history = yield* store.releaseHistory({ limit: 1 });
+      expect(history).toMatchObject({
+        releases: [{ confirmed: true, items: [{ pr: 2340 }, { pr: 2341 }] }],
+        hasMore: false,
+      });
 
       // A PR that will not ship from here is dropped: it leaves the queue, its owner's handoff is
       // answered and its waiters hear it, instead of sitting held for days.
@@ -531,6 +536,19 @@ it.effect(
       expect(after.body.entries.map((e: { pr: number }) => e.pr)).toEqual([2340, 2341]);
       const dropAgain = yield* call(RM, "release_queue", { prs: [{ pr: 2399, state: "dropped" }] });
       expect(dropAgain.body.notes).toContain("PR #2399 was not in the queue - nothing to drop");
+
+      // A separate call at the same instant forms a new release. A retried PR stays in its original group.
+      const repeated = yield* call(RM, "release_queue", {
+        prs: [
+          { pr: 2340, state: "shipped" },
+          { pr: 2342, state: "shipped" },
+        ],
+      });
+      expect(repeated.body.notified).toEqual([]);
+      const tied = yield* store.releaseHistory({ limit: 1 });
+      expect(tied.releases).toHaveLength(2);
+      expect(tied.releases).toContainEqual(history.releases[0]);
+      expect(tied.hasMore).toBe(false);
     }).pipe(Effect.provide(layer)),
 );
 

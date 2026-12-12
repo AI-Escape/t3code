@@ -170,7 +170,15 @@ describe("t4 release watch: sweep", () => {
       yield* TestClock.setTime(Date.parse("2026-12-01T19:10:00Z"));
       const h = harness({
         runs: [
+          { workflowName: "Deploy Production", headSha: MERGE },
           {
+            databaseId: 802,
+            workflowName: "Deploy Production",
+            headSha: MERGE,
+            updatedAt: "2026-12-01T19:06:00Z",
+          },
+          {
+            databaseId: 801,
             workflowName: "Build & Deploy backend (ECR → ECS)",
             displayTitle: `automatic-backend-production:${LATER}:1:1`,
             headSha: LATER,
@@ -180,7 +188,16 @@ describe("t4 release watch: sweep", () => {
         ],
       });
       yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
-      expect(h.updates).toMatchObject([{ projectId: "p1", pr: 4181, state: "shipped" }]);
+      expect(h.updates).toMatchObject([
+        {
+          projectId: "p1",
+          pr: 4181,
+          state: "shipped",
+          releaseId: "run:801",
+          deployedAt: "2026-12-01T19:02:36.000Z",
+          at: "2026-12-01T19:10:00.000Z",
+        },
+      ]);
       expect(h.settled).toEqual([{ fromThreadId: "t-owner", toThreadId: "t-rm" }]);
       expect(h.delivered.map((d) => d.to)).toEqual(["t-owner", "t-waiter"]);
       expect(h.delivered[0]!.text).toContain("shipped: PR #4181 is live in production");
@@ -189,6 +206,20 @@ describe("t4 release watch: sweep", () => {
       );
       expect(h.removed).toEqual([{ projectId: "p1", pr: 4181, threadId: "t-waiter" }]);
       expect(h.gh.some((a) => a.includes(`compare/${MERGE}...${LATER}`))).toBe(true);
+    }),
+  );
+
+  it.effect("keeps a deploy with no run time as a confirmation and still tells its owner", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-01T19:10:00Z"));
+      const h = harness({
+        runs: [{ workflowName: "Deploy Production", headSha: MERGE, updatedAt: "unavailable" }],
+      });
+      yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
+      expect(h.updates).toMatchObject([
+        { releaseId: `revision:${MERGE}`, deployedAt: undefined, at: "2026-12-01T19:10:00.000Z" },
+      ]);
+      expect(h.delivered.map((d) => d.to)).toEqual(["t-owner", "t-waiter"]);
     }),
   );
 

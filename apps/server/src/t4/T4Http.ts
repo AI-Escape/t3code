@@ -120,6 +120,20 @@ const route = <E, R>(
     ),
   );
 
+const decodeReleaseQuery = Schema.decodeUnknownOption(
+  Schema.Struct({
+    projectId: Schema.optional(ProjectId),
+    limit: Schema.optional(
+      Schema.NumberFromString.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 100 })),
+    ),
+    before: Schema.optional(
+      Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/)).pipe(
+        Schema.decodeTo(Schema.DateTimeUtcFromString),
+      ),
+    ),
+  }),
+);
+
 const LaunchBody = Schema.Struct({
   projectId: ProjectId,
   title: Schema.String,
@@ -226,6 +240,24 @@ export const layer = Layer.mergeAll(
         fresh,
       });
       return json(report);
+    }),
+  ),
+
+  route("GET", "/api/t4/releases", AuthOrchestrationReadScope, () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const params = new URL(request.url, "http://t4.local").searchParams;
+      const query = decodeReleaseQuery(Object.fromEntries(params));
+      if (Option.isNone(query)) return json({ error: "Invalid release history query" }, 400);
+      const { projectId, limit = 15, before } = query.value;
+      const store = yield* T4Store.T4Store;
+      return json(
+        yield* store.releaseHistory({
+          projectId,
+          limit,
+          before: before === undefined ? undefined : DateTime.formatIso(before),
+        }),
+      );
     }),
   ),
 

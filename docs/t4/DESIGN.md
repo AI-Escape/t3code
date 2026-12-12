@@ -192,6 +192,12 @@ bearer token:
 
 - `GET /api/t4/state` — ledger, release managers, issue links, wakes
   (scheduled tasks posted into threads), settle requests, per-thread facts
+- `GET /api/t4/releases` — shipped releases on demand. Use the last group's UTC
+  `at` as the exclusive `before` cursor. The page includes all groups tied at
+  that time, even across projects. `confirmed: true` means the time is when
+  t4 learned of the shipment. Otherwise it is the successful production run's
+  completion time. The queue keeps its own confirmation time so a late report
+  still appears in the dashboard's three-day overview.
 - `GET /api/t4/pending` — every pending question and approval, with text and
   options (the dashboard's approvals and phone pushes)
 - `GET /api/t4/archived` — archived thread shells (V2's HTTP shell lists
