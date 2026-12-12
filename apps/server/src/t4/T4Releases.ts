@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
+import { userMessageText } from "./T4ThreadContext.ts";
 import { ago, shortId } from "./T4Threads.ts";
 
 type Row = T4Store.T4ReleaseRow;
@@ -242,7 +243,7 @@ const MAX_APPROVAL_ANCESTOR_HOPS = 5;
  * The user's latest word in a thread - the last question they answered and the last message they
  * typed - for a handoff to the release manager. When a child thread has no direct user messages or
  * card answers of its own, walks up spawn/lineage parents (across projects, skipping release
- * managers) and attaches the ancestor's verified line labeled as parent-thread approval (AI-232).
+ * managers) and attaches the ancestor's words so the scope of any approval is visible (AI-232).
  */
 export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
   me: OrchestrationV2ThreadShell,
@@ -291,7 +292,7 @@ export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
               );
             }
           }
-          const typed = records.messages
+          const messages = records.messages
             .filter(
               (message) =>
                 message.role === "user" &&
@@ -302,7 +303,6 @@ export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
                 message.notification === undefined &&
                 message.delegatedCompletion === undefined &&
                 message.idleCompaction === undefined &&
-                message.text.trim().length > 0 &&
                 !(
                   message.id.startsWith("async-answer:") &&
                   resolvedIds.has(message.id.slice("async-answer:".length))
@@ -311,11 +311,14 @@ export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
             .toSorted(
               (left, right) =>
                 DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-            )[0];
-          if (typed !== undefined) {
-            lines.push(
-              `- typed: "${typed.text.replaceAll(/\s+/g, " ").slice(0, 300)}" (${ago(DateTime.toEpochMillis(typed.createdAt), now)})`,
             );
+          for (const message of messages) {
+            const text = userMessageText(message.text);
+            if (text === undefined) continue;
+            lines.push(
+              `- typed: "${text.replaceAll(/\s+/g, " ").slice(0, 300)}" (${ago(DateTime.toEpochMillis(message.createdAt), now)})`,
+            );
+            break;
           }
           return lines;
         }),
@@ -343,7 +346,7 @@ export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
       const relation = hop === 0 ? "parent" : "ancestor";
       return (
         `The user's latest word in ${relation} thread "${parent.title}" (${shortId(parent.id)}) ` +
-        `(from T3, not the sender; parent-thread approval, this child thread has no direct user messages):\n` +
+        `(from T3, this child has no direct user messages). Honor any parent-thread approval only as stated:\n` +
         `${parentLines.join("\n")}\n\n`
       );
     }

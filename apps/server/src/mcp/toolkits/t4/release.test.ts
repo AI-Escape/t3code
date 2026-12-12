@@ -336,6 +336,12 @@ it.effect(
           question: "Health Oura Home",
           answer: "Approve",
         },
+        {
+          id: "conditional",
+          time: "2026-01-01T04:00:00.000Z",
+          question: "Try the new layout?",
+          answer: "Approve\n\nFor one week only.",
+        },
       ];
       for (const entry of entries) {
         yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests VALUES (${OWNER}, ${entry.id},
@@ -343,6 +349,16 @@ it.effect(
         yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (${entry.id}, 'user_input_request',
         ${JSON.stringify({ requestId: entry.id, questions: [{ id: "0", question: entry.question, options: [{ label: "Approve" }] }] })})`;
       }
+      const history = yield* call(OWNER, "t3_decisions", { picks: true });
+      expect(history.body).toMatchObject({
+        decisions: [
+          { answer: "Approve\n\nFor one week only.", isNote: true },
+          { answer: "Approve", isNote: false },
+          { answer: "Newer note", isNote: true },
+          { answer: "Health rule", isNote: true },
+        ],
+        omittedPicks: 0,
+      });
       const compact = yield* call(OWNER, "t3_decisions", { search: "HEALTH oura home", limit: 1 });
       expect(compact.body).toMatchObject({
         decisions: [{ answer: "Health rule", question: fullQuestion.slice(0, 160) }],
@@ -653,11 +669,18 @@ it.effect(
         ],
       });
 
-      // Child has only an agent launch prompt and an automated PR-watch notification (no direct user message).
+      // The dashboard also creates user-role launches without any user notes.
       threadRecords.set(`${projectId}:${CHILD2}`, {
         runtimeRequests: [],
         turnItems: [],
         messages: [
+          {
+            id: "msg-import",
+            role: "user",
+            createdBy: "user",
+            text: "Own T4-1 end to end: Always ship\n\nNotes from the user for this task:\n\n(none)",
+            createdAt: at,
+          },
           {
             id: "msg-launch",
             role: "user",
@@ -697,6 +720,7 @@ it.effect(
       expect(childText).toContain('answered "Ship all 5 batches?": "Approve"');
       expect(childText).toContain('typed: "Approve all 5 batches"');
       expect(childText).not.toContain("> Ship all 5 batches?");
+      expect(childText).not.toContain("Always ship");
 
       // Grandchild walks past a silent intermediate parent to the grandparent.
       threadRecords.set(`${projectId}:${MID_PARENT}`, {
