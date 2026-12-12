@@ -188,6 +188,15 @@ it.effect("fits the full Antigravity catalog under the fleet's shared eager budg
     expect(compact.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0)).toBeLessThanOrEqual(
       32_000,
     );
+    // t4 fork: the catalog-wide pass must keep the editor's wording ahead of short built-ins.
+    const edited = compactAntigravityTools(
+      tools,
+      new Map(tools.map(({ name }) => [name, "Edited <&> ".repeat(100)])),
+    );
+    expect(edited.find((tool) => tool.name === "t3_handoff")?.description).toMatch(/^Edited/u);
+    expect(edited.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0)).toBeLessThanOrEqual(
+      32_000,
+    );
   }).pipe(
     Effect.provideService(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("test"),

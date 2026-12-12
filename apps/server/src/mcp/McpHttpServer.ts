@@ -55,7 +55,7 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
-import { compactAntigravityListing } from "./antigravityMcpListing.ts";
+import { agentToolListing } from "./antigravityMcpListing.ts";
 import * as LargeToolOutput from "./largeToolOutput.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -132,6 +132,8 @@ import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 import { T4_ALWAYS_LOAD } from "../t4/alwaysLoad.ts";
+import { hiddenFromAgentThreads } from "../t4/projectAdmin.ts";
+import { makeDescriptionReader } from "../t4/toolDescriptions.ts";
 
 const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
   requestUrl(request).pipe(
@@ -335,6 +337,7 @@ const FORGE_LOOKUP_WAIT = Duration.seconds(1);
 
 const makeMcpAuthMiddleware = Effect.gen(function* () {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
+  const descriptions = yield* makeDescriptionReader;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
@@ -459,23 +462,29 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
-    const compactTools =
+    // t4 fork: change only the descriptions of tools already listed for this thread.
+    const listTools =
       admitted.thread !== undefined &&
       request.method === "POST" &&
-      new URL(request.url, "http://mcp.local").searchParams.get(MCP_COMPACT_SCHEMA_QUERY) === "1";
-    const listTools =
-      compactTools &&
       (request.headers["mcp-method"] === "tools/list" ||
         (request.headers["mcp-method"] === undefined &&
           (yield* request.json.pipe(
             Effect.map(isToolsList),
             Effect.orElseSucceed(() => false),
           ))));
+    const overrides = listTools ? yield* descriptions : undefined;
+    const compactTools =
+      listTools &&
+      new URL(request.url, "http://mcp.local").searchParams.get(MCP_COMPACT_SCHEMA_QUERY) === "1";
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
-      Effect.map((response) => (listTools ? compactAntigravityListing(response) : response)),
+      Effect.map((response) =>
+        overrides && (overrides.size > 0 || compactTools)
+          ? agentToolListing(response, overrides, compactTools)
+          : response,
+      ),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>
         linkExpiresAt === undefined
@@ -1892,18 +1901,36 @@ const isToolRegistrationEnabled = (
   return enabledWhen(client?.initializePayload ?? enabledWhenFallbackClient);
 };
 
+// t4 fork: the editor needs originals, including conditional tools, but never peer- or CLI-only tools.
+export const registeredAgentTools = Effect.map(McpServer.McpServer, (server) =>
+  server.tools
+    .flatMap(({ tool, annotations }) => {
+      const enabled = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
+      if (
+        enabled === McpInvocationContext.hiddenFromThreads ||
+        enabled === McpInvocationContext.linkedCallersOnly ||
+        enabled === hiddenFromAgentThreads
+      )
+        return [];
+      return [{ name: tool.name, description: tool.description ?? "" }];
+    })
+    .sort((a, b) => a.name.localeCompare(b.name)),
+);
+
 const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const descriptions = yield* makeDescriptionReader;
     return McpToolExposure.make(
-      () =>
+      Effect.map(descriptions, (overrides) =>
         server.tools.map(({ tool, annotations }) => ({
           name: tool.name,
-          description: tool.description ?? "",
+          description: overrides.get(tool.name) ?? tool.description ?? "",
           inputSchema: tool.inputSchema,
           isEnabled: () => isToolRegistrationEnabled(annotations),
         })),
+      ),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
   }),

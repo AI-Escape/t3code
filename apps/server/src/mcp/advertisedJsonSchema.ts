@@ -299,7 +299,13 @@ const withAntigravityDescription = (
 };
 
 /** Compact only the Antigravity declaration. The server still decodes every call normally. */
-export function compactAntigravityTool(tool: McpSchema.Tool): McpSchema.Tool {
+export function compactAntigravityTool(
+  original: McpSchema.Tool,
+  override?: string,
+): McpSchema.Tool {
+  // t4 fork: count edited text against both budgets before considering a built-in summary.
+  const tool =
+    override === undefined ? original : new McpSchema.Tool({ ...original, description: override });
   if (antigravityToolBytes(tool) <= ANTIGRAVITY_TOOL_BYTES) return tool;
 
   let schema = shapeOnly(tool.inputSchema, tool.name !== "t3_thread_launch") as McpSchema.ToolJson;
@@ -322,14 +328,15 @@ export function compactAntigravityTool(tool: McpSchema.Tool): McpSchema.Tool {
     compact = new McpSchema.Tool({ ...compact, inputSchema: schema });
   }
 
-  const description = antigravityDescriptions[tool.name] ?? tool.description ?? "";
+  const description = override ?? antigravityDescriptions[tool.name] ?? tool.description ?? "";
   return withAntigravityDescription(compact, description, ANTIGRAVITY_TOOL_BYTES);
 }
 
 export function compactAntigravityTools(
   tools: ReadonlyArray<McpSchema.Tool>,
+  overrides?: ReadonlyMap<string, string>,
 ): ReadonlyArray<McpSchema.Tool> {
-  const compact = tools.map(compactAntigravityTool);
+  const compact = tools.map((tool) => compactAntigravityTool(tool, overrides?.get(tool.name)));
   const bytes = compact.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0);
   if (bytes <= ANTIGRAVITY_CATALOG_BYTES) return compact;
 
@@ -347,7 +354,10 @@ export function compactAntigravityTools(
   return schemas.map((tool, index) =>
     withAntigravityDescription(
       tool,
-      antigravityDescriptions[tool.name] ?? compact[index]?.description ?? "",
+      overrides?.get(tool.name) ??
+        antigravityDescriptions[tool.name] ??
+        compact[index]?.description ??
+        "",
       Math.min(ANTIGRAVITY_TOOL_BYTES, schemaBytes[index]! + descriptionBytes),
     ),
   );

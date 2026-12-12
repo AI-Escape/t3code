@@ -24,15 +24,24 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { Tool } from "effect/ai";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
-import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import { McpSessionRegistry } from "../mcp/McpSessionRegistry.ts";
+import {
+  idleThreadProjection,
+  liveThreadShell,
+  liveThreadsLayer,
+} from "../mcp/McpToolAccess.testkit.ts";
+import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Http from "./T4Http.ts";
@@ -40,6 +49,56 @@ import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+
+it.effect(
+  "requires read access and returns just the registered tool names and original descriptions",
+  () =>
+    Effect.gen(function* () {
+      const mcp = McpHttpServer.layerMcpTransport(McpHttpServer.layerToolSearch).pipe(
+        Layer.provide(liveThreadsLayer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.mock(McpSessionRegistry)({})),
+        Layer.provide(NodeServices.layer),
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(
+        T4Http.layer.pipe(HttpRouter.provideRequest(mcp)),
+        { disableLogger: true },
+      );
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mock(EnvironmentAuth)({
+          authenticateHttpRequest: (request) =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("dashboard"),
+              subject: "dashboard",
+              method: "bearer-access-token",
+              scopes: request.headers.authorization ? [AuthOrchestrationReadScope] : [],
+            }),
+        }),
+      );
+      const get = (read: boolean) =>
+        Effect.promise(() =>
+          handler(
+            new Request("http://t4.local/api/t4/tool-descriptions", {
+              headers: read ? { authorization: "Bearer fixture" } : {},
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+      expect((yield* get(false)).status).toBe(403);
+      const response = yield* get(true);
+      expect(response.status).toBe(200);
+      expect(yield* Effect.promise(() => response.json())).toEqual({
+        tools: [
+          { name: "tool_call", description: expect.any(String) },
+          {
+            name: "tool_search",
+            description: Tool.getDescription(ToolSearchToolkit.tools.tool_search),
+          },
+        ],
+      });
+    }),
+);
 
 it.effect("requires read access and pages shipped releases by deployment time with all ties", () =>
   Effect.gen(function* () {

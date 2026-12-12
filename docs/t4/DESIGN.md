@@ -192,6 +192,12 @@ bearer token:
 
 - `GET /api/t4/state` — ledger, release managers, issue links, wakes
   (scheduled tasks posted into threads), settle requests, per-thread facts
+- `GET /api/t4/tool-descriptions` — original names and descriptions from the
+  agent tool registry. The editor needs these originals to show what removing
+  an override restores. Agent lists and searches read `tool-descriptions.json`
+  in `/defaults/private` and `/client` at request time because a reopened
+  provider can reuse its credential. Nonblank client text wins over shared
+  text. Outside MCP clients receive the originals.
 - `GET /api/t4/releases` — shipped releases on demand. Use the last group's UTC
   `at` as the exclusive `before` cursor. The page includes all groups tied at
   that time, even across projects. `confirmed: true` means the time is when

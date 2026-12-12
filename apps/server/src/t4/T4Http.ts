@@ -31,6 +31,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
@@ -219,6 +220,9 @@ const RESUME_NOTE =
   "have been stopped while you were idle - bring it back only if you need it.)";
 
 export const layer = Layer.mergeAll(
+  route("GET", "/api/t4/tool-descriptions", AuthOrchestrationReadScope, () =>
+    Effect.map(McpHttpServer.registeredAgentTools, (tools) => json({ tools })),
+  ),
   route("GET", "/api/t4/usage", AuthOrchestrationReadScope, () =>
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;

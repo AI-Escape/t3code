@@ -18,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -86,6 +87,22 @@ const environmentId = EnvironmentId.make("environment-mcp-test");
 const threadId = ThreadId.make("thread-mcp-test");
 const alternateTabId = PreviewTabId.make("tab-mcp-alternate");
 const decodeJsonText = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
+// t4 fork: give each server its own mounts and edit the files while it runs.
+const descriptionFiles = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const defaults = yield* fs.makeTempDirectoryScoped();
+  const client = yield* fs.makeTempDirectoryScoped();
+  yield* fs.makeDirectory(`${defaults}/private`);
+  return {
+    layer: ConfigProvider.layer(
+      ConfigProvider.fromEnv({ env: { T4_DEFAULTS_DIR: defaults, T4_CLIENT_DIR: client } }),
+    ),
+    shared: (text: string) =>
+      fs.writeFileString(`${defaults}/private/tool-descriptions.json`, text),
+    client: (text: string) => fs.writeFileString(`${client}/tool-descriptions.json`, text),
+  };
+});
 
 it("keeps Antigravity handoff, schedule and release declarations below the eager cutoff", () => {
   for (const tool of [
@@ -1587,6 +1604,8 @@ it.effect("hides tools for links and refuses another environment while the beta 
 it.effect("offers agent feedback tools only while the setting is on, to every client", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      const files = yield* descriptionFiles;
+      yield* files.client('{"t3_feedback":"Client-only feedback instructions."}');
       const agentScope: McpInvocationContext.McpThreadInvocationScope = {
         environmentId,
         requestNamespace: "agentToken",
@@ -1616,6 +1635,7 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
+        Layer.provide(files.layer),
         Layer.provide(Layer.succeedContext(settingsContext)),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(Layer.mock(Feedback.FeedbackService)({})),
@@ -1709,6 +1729,12 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
       for (const token of ["agentToken", "cliToken"]) {
         expect(yield* listed(token)).toEqual(["t3_feedback"]);
       }
+      expect((yield* rpc("agentToken", "tools/list", {})).result?.tools).toMatchObject([
+        { description: "Client-only feedback instructions." },
+      ]);
+      expect((yield* rpc("cliToken", "tools/list", {})).result?.tools).toMatchObject([
+        { description: Tool.getDescription(FeedbackToolkit.tools.t3_feedback) },
+      ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -2057,6 +2083,7 @@ it.effect(
 it.effect("lists optional tools to a deferring client only after tool_search loads them", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      const files = yield* descriptionFiles;
       const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
         environmentId,
         requestNamespace: token,
@@ -2133,6 +2160,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
+        Layer.provide(files.layer),
         Layer.provide(ServerSettings.layerTest()),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
@@ -2179,6 +2207,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         token: string,
         exposure?: "deferred" | "deferred-proxy",
         extraHeaders?: Record<string, string>,
+        url = "/mcp",
       ) =>
         Effect.gen(function* () {
           const headers = {
@@ -2196,7 +2225,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           });
           const rpcRaw = (method: string, params: object) =>
             httpClient
-              .post("/mcp", {
+              .post(url, {
                 headers: {
                   ...headers,
                   "mcp-session-id": initialize.headers["mcp-session-id"]!,
@@ -2219,14 +2248,12 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
                   .find((message) => message.id === 2),
               ),
             );
+          const tools = rpc("tools/list", {}).pipe(
+            Effect.map((body) => (body as { result: McpSchema.ListToolsResult }).result.tools),
+          );
           return {
-            listed: rpc("tools/list", {}).pipe(
-              Effect.map((body) =>
-                (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools
-                  .map((listed) => listed.name)
-                  .sort(),
-              ),
-            ),
+            tools,
+            listed: tools.pipe(Effect.map((rows) => rows.map((row) => row.name).sort())),
             callRaw: (name: string, args: object) =>
               rpcRaw("tools/call", { name, arguments: args }),
             call: (name: string, args: object) =>
@@ -2371,6 +2398,55 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       });
       expect(badArgs.result?.isError).toBe(true);
       expect(badArgs.result?.content?.[0]?.text).toContain("Expected inputSchema:");
+      // t4 fork: the same registry serves fresh sessions after an edit. Only the wording changes.
+      const original = yield* direct.tools;
+      yield* files.shared(
+        JSON.stringify({
+          delegate_task: "Shared delegation.",
+          schedule_task: "Shared scheduling.",
+          preview_open: "Shared preview.",
+        }),
+      );
+      const long = "Client calendar. " + "Later <&> ".repeat(200);
+      yield* files.client(
+        JSON.stringify({
+          delegate_task: "  ",
+          schedule_task: long,
+          preview_open: "Client viewport.",
+          disabled_secret: "Hidden viewport.",
+          invented: "Fake viewport.",
+        }),
+      );
+      const fresh = yield* session("otherToken", undefined, { "t3-direct-tools": "1" });
+      expect(yield* fresh.tools).toEqual(
+        original.map((tool) => ({
+          ...tool,
+          description: tool.name === "delegate_task" ? "Shared delegation." : long,
+        })),
+      );
+      const compact = yield* session(
+        "proxyToken",
+        "deferred-proxy",
+        {},
+        `/mcp?${MCP_COMPACT_SCHEMA_QUERY}=1`,
+      );
+      const schedule = (yield* compact.tools).find((tool) => tool.name === "schedule_task")!;
+      expect(schedule.description).toMatch(/^Client calendar\./u);
+      expect(antigravityToolBytes(schedule)).toBeLessThanOrEqual(950);
+      for (const client of [deferring, proxying]) {
+        expect(
+          (yield* client.call("tool_search", { query: "viewport" })).result?.structuredContent,
+        ).toMatchObject({ tools: [{ name: "preview_open", description: "Client viewport." }] });
+        expect(
+          (yield* client.call("tool_search", { query: "browser" })).result?.structuredContent,
+        ).toEqual({ tools: [] });
+      }
+      yield* files.client('{"preview_open": 1}');
+      expect(
+        (yield* deferring.tools).find((tool) => tool.name === "preview_open")?.description,
+      ).toBe("Shared preview.");
+      yield* files.shared("malformed");
+      expect(yield* fresh.tools).toEqual(original);
       expect(yield* other.listed).toEqual([
         "delegate_task",
         "device_close",
