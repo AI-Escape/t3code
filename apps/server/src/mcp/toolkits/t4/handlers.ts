@@ -33,6 +33,7 @@ import * as T4Ledger from "../../../t4/T4Ledger.ts";
 import * as T4Releases from "../../../t4/T4Releases.ts";
 import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
+import { captureLinked } from "../../../t4/T4Settle.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
 import * as ToolCallLog from "../../../t4/toolCallLog.ts";
@@ -785,6 +786,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const store = yield* T4Store.T4Store;
       const t4Spawn = yield* Effect.serviceOption(T4Spawn.T4Spawn);
       const issue = yield* parseIssue(input);
+      let ownerId: ThreadId | undefined;
       const runLink = Effect.gen(function* () {
         const now = yield* nowMs;
         const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
@@ -815,6 +817,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             linkedAt,
           })
           .pipe(Effect.mapError(ledgerUnavailable));
+        if (linked && issue.provider === "linear") ownerId = thread.id;
         return {
           linked,
           alreadyLinked: !linked,
@@ -828,9 +831,16 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           previousOwner: owner === undefined ? null : summaryOf(owner, now),
         };
       });
-      return Option.isSome(t4Spawn)
+      const result = Option.isSome(t4Spawn)
         ? yield* t4Spawn.value.withLaunchLock({ issues: [issue.identifier] }, runLink)
         : yield* runLink;
+      if (ownerId)
+        yield* captureLinked({
+          threadId: ownerId,
+          identifiers: [issue.identifier],
+          linkedAt: result.issue.linkedAt,
+        });
+      return result;
     }),
   ),
 
@@ -1256,7 +1266,10 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               issue:
                 update.issue ??
                 (owner === undefined ? undefined : (issueIdIn(owner.title) ?? undefined)),
-              commitSha: update.commit?.trim() || undefined,
+              // t4 fork: a shipped update names the deployed train. Preserve the PR merge SHA.
+              ...(update.state === "shipped"
+                ? { deployedSha: update.commit?.trim() }
+                : { commitSha: update.commit?.trim() || undefined }),
               note: update.note?.trim() || undefined,
             })
             .pipe(Effect.mapError(ledgerUnavailable));

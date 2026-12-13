@@ -218,6 +218,13 @@ const Migration0007 = Effect.gen(function* () {
     WHERE state = 'shipped' AND release_id IS NOT NULL`;
 });
 
+// A release train may deploy a revision other than the PR's merge commit.
+const Migration0008 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`ALTER TABLE t4_release_queue ADD COLUMN deployed_sha TEXT`;
+  yield* sql`CREATE INDEX t4_release_owner ON t4_release_queue (owner_thread_id, state, shipped_at)`;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -226,6 +233,7 @@ const t4MigrationEntries = [
   [5, "T4Roles", Migration0005],
   [6, "T4KeepOpen", Migration0006],
   [7, "T4ReleaseHistory", Migration0007],
+  [8, "T4DeployedRevision", Migration0008],
 ] as const;
 
 const run = Migrator.make({});

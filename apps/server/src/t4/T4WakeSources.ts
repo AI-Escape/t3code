@@ -11,6 +11,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import { type Completion, unavailable } from "./T4Completion.ts";
+import * as T4Settle from "./T4Settle.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Store from "./T4Store.ts";
@@ -33,6 +35,7 @@ export interface WakeSource {
 }
 
 export interface WakeSources {
+  readonly completion?: Completion;
   readonly threadId: string;
   readonly sources: ReadonlyArray<WakeSource>;
   /** Threads the check leaves alone: a delegated child or subagent (its parent hears its end), archived. */
@@ -164,7 +167,8 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
       : [];
   const runWatch = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
   const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
-  return wakeSourcesOf({
+  const settle = yield* Effect.serviceOption(T4Settle.T4Settle);
+  const wake = wakeSourcesOf({
     shell,
     childTasks: yield* threads
       .getThreadRecords(ThreadId.make(threadId), ["subagents"], { omitSettledSubagents: true })
@@ -176,15 +180,17 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
     legacyWakes: (yield* store.wakes(threadId).pipe(Effect.orElseSucceed(() => []))).length,
     runWatches: runWatch._tag === "Some" ? yield* runWatch.value.watches : [],
     replyWatches: replyWatch._tag === "Some" ? yield* replyWatch.value.watches : [],
-    handoffs: yield* store.openHandoffs().pipe(Effect.orElseSucceed(() => [])),
+    handoffs: yield* store.openHandoffs([threadId]).pipe(Effect.orElseSucceed(() => [])),
     releases: yield* store
-      .releaseQueue({ projectId: shell.projectId })
+      .releaseQueue({ ownerThreadId: threadId })
       .pipe(Effect.orElseSucceed(() => [])),
     waitingOn: yield* store.releaseWaiters({ threadId }).pipe(Effect.orElseSucceed(() => [])),
     settling: (yield* store.settleRequests().pipe(Effect.orElseSucceed(() => new Map()))).has(
       threadId,
     ),
   });
+  const completion = settle._tag === "Some" ? yield* settle.value.inspect(shell) : unavailable;
+  return { ...wake, completion };
 });
 
 /**

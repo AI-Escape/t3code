@@ -235,6 +235,15 @@ describe("T4Store", () => {
       assert.equal((yield* store.releaseQueue({ projectId: "p" })).length, 0);
       const recent = yield* store.releaseQueue({ shippedSince: "2026-11-09T00:00:00Z" });
       assert.equal(recent[0]?.shippedAt, "2026-11-09T11:30:00Z");
+      yield* store.queueRelease({ projectId: "other", pr: 13, ...owner });
+      yield* store.queueRelease({ projectId: "p", pr: 14, ownerThreadId: "sibling" });
+      const mine = { shippedSince: "2026-11-09", ownerThreadId: "owner" };
+      assert.sameMembers(
+        (yield* store.releaseQueue(mine)).map((row) => row.pr),
+        [12, 13],
+      );
+      assert.deepEqual(yield* store.releaseQueue({ ...mine, projectId: "p" }), recent);
+      assert.deepEqual(yield* store.releaseQueue({ ...mine, ownerThreadId: "stranger" }), []);
       // Handed off again after it shipped: a fresh entry.
       const requeued = yield* store.queueRelease({
         projectId: "p",
