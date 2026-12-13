@@ -251,7 +251,12 @@ const isMessageQuestionAnswer = Schema.is(
 // t4 fork: only the recovery caller supplies this check. Run it under the thread lock
 // after planning, before committing any message, queue entry or implicit reactivation.
 export const T4RecoveryCheck = Context.Reference<
-  { readonly commandId: CommandId; readonly current: Effect.Effect<boolean> } | undefined
+  | {
+      readonly commandId: CommandId;
+      readonly current: Effect.Effect<boolean>;
+      readonly eligible: (shell: OrchestrationV2ThreadShell) => boolean;
+    }
+  | undefined
 >("t3/t4/RecoveryCheck", { defaultValue: () => undefined });
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
@@ -18138,7 +18143,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     // t4 fork: only a regular send may restart existing work before the final check.
     const check =
-      command.type === "message.dispatch" && command.createdBy === "system"
+      command.type === "message.dispatch" &&
+      command.createdBy === "system" &&
+      command.creationSource === "server" &&
+      /^t4:recovery:[0-9a-f]{64}$/.test(command.commandId) &&
+      command.messageId === "message:" + command.commandId
         ? yield* T4RecoveryCheck
         : undefined;
     const recovery = check?.commandId === command.commandId ? check : undefined;
@@ -18249,18 +18258,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
-    if (
-      recovery &&
-      (!(yield* recovery.current) ||
+    if (recovery) {
+      const threadId = commandThreadId(command);
+      const shell = (yield* recovery.current)
+        ? yield* projectionStore.getThreadShell(threadId).pipe(mapDispatchError(command))
+        : null;
+      if (
+        !shell ||
+        !recovery.eligible(shell) ||
         !plan.events.some(
           (event) => event.type === "run.created" && event.payload.status === "starting",
-        ))
-    ) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: "The recovery notice is no longer needed.",
-      });
+        )
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The recovery notice is no longer needed.",
+        });
+      }
     }
 
     if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {

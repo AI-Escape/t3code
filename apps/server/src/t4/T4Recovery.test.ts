@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   MessageId,
   type OrchestrationV2ThreadShell,
   ProjectId,
@@ -20,6 +21,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Registry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as Harness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -79,6 +81,22 @@ const ask = (fromThreadId: string, toThreadId: string) => ({
 
 const open = (revision: string) => JSON.stringify({ version: 1, reason: "verification", revision });
 
+const createThread = (threadId: ThreadId) =>
+  ({
+    type: "thread.create",
+    commandId: CommandId.make("create-" + threadId),
+    threadId,
+    projectId: ProjectId.make("p"),
+    title: "private-title",
+    modelSelection: { instanceId, model: "gpt-5.1-codex" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  }) as const;
+
 it.effect("breaks an idle PM cycle once through the scheduler and real command store", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -88,20 +106,7 @@ it.effect("breaks an idle PM cycle once through the scheduler and real command s
     const solo = ThreadId.make("solo");
     const busy = ThreadId.make("busy");
     for (const threadId of [pm, child, solo, busy]) {
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create-" + threadId),
-        threadId,
-        projectId: ProjectId.make("p"),
-        title: "private-title",
-        modelSelection: { instanceId, model: "gpt-5.1-codex" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        createdBy: "user",
-        creationSource: "web",
-      });
+      yield* orchestrator.dispatch(createThread(threadId));
     }
     yield* store.setThreadRole(pm, "pm");
     yield* store.recordHandoff({ ...ask(pm, child), kind: "spawn" });
@@ -184,6 +189,80 @@ it.effect("breaks an idle PM cycle once through the scheduler and real command s
       ["starting"],
     );
   }).pipe(Effect.provide(app)),
+);
+
+it.effect.each(["completed", "cancelled", "snoozed"] as const)(
+  "leaves a thread %s between selection and commit unchanged",
+  (event) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const receipts = yield* Receipts.OrchestrationCommandReceiptRepository;
+      const store = yield* T4Store.T4Store;
+      const threadId = ThreadId.make("race");
+      yield* orchestrator.dispatch(createThread(threadId));
+      yield* store.setMeta("completion-open:" + threadId, open("race"));
+      yield* TestClock.adjust("11 minutes");
+      const attempts: CommandId[] = [];
+      const layer = bind({
+        getShellSnapshot: orchestrator.getShellSnapshot,
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            attempts.push(command.commandId);
+            const now = yield* DateTime.now;
+            if (event === "snoozed") {
+              yield* orchestrator.dispatch({
+                type: "thread.snooze",
+                commandId: CommandId.make("snooze"),
+                threadId,
+                snoozedUntil: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+              });
+            } else {
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("resume"),
+                messageId: MessageId.make("user-resume"),
+                threadId,
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+                text: "resume",
+                attachments: [],
+              });
+              const run = (yield* orchestrator.getThreadRecords(threadId, ["runs"])).runs[0]!;
+              yield* sink
+                .write({
+                  events: [
+                    {
+                      id: EventId.make("run-ended"),
+                      type: "run.updated",
+                      threadId,
+                      runId: run.id,
+                      occurredAt: now,
+                      payload: { ...run, status: event, completedAt: now },
+                    },
+                  ],
+                })
+                .pipe(Effect.orDie);
+            }
+            return yield* orchestrator.dispatch(command);
+          }),
+      });
+      yield* sweep.pipe(Effect.provide(layer));
+      yield* sweep.pipe(Effect.provide(layer));
+      assert.lengthOf(attempts, 1);
+      assert.equal((yield* receipts.getByCommandId({ commandId: attempts[0]! }))._tag, "None");
+      const after = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+      assert.deepEqual(
+        after.messages.map((item) => item.createdBy),
+        event === "snoozed" ? [] : ["user"],
+      );
+      assert.deepEqual(
+        after.runs.map((run) => run.status),
+        event === "snoozed" ? [] : [event],
+      );
+      if (event === "snoozed") assert.isNotNull(after.thread.snoozedUntil);
+    }).pipe(Effect.provide(app)),
 );
 
 const idle = (id: string): OrchestrationV2ThreadShell => ({

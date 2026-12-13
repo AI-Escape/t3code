@@ -245,6 +245,7 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, cl
 
 const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
   choice: Recovery,
+  selected: OrchestrationV2ThreadShell,
   previous: string | undefined,
 ) {
   const store = yield* T4Store.T4Store;
@@ -297,7 +298,15 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
         " Respect the latest user instructions and any holds. This notice grants no approval. If an event is already pending, leave it in place.",
     })
     .pipe(
-      Effect.provideService(T4RecoveryCheck, { commandId, current }),
+      Effect.provideService(T4RecoveryCheck, {
+        commandId,
+        current,
+        eligible: (shell) =>
+          shell.id === selected.id &&
+          shell.latestRunId === selected.latestRunId &&
+          shell.worktreePath === selected.worktreePath &&
+          !blocked(shell, now),
+      }),
       Effect.timeout("30 seconds"),
       Effect.result,
     );
@@ -322,12 +331,14 @@ export const sweep = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
   const ids = yield* store.recoveryPage();
   if (ids.length === 0) return;
-  const { choices } = yield* candidates(ids);
+  const { world, choices } = yield* candidates(ids);
   if (choices.length === 0) return;
   const states = yield* store.metaValues(choices.map(keyOf));
   let attempts = 0;
   for (const choice of choices) {
-    if (yield* attemptRecovery(choice, states.get(keyOf(choice)))) attempts++;
+    const selected = world.byId.get(choice.threadId);
+    if (selected && (yield* attemptRecovery(choice, selected, states.get(keyOf(choice)))))
+      attempts++;
     if (attempts >= 2) break;
   }
 }).pipe(Effect.catchCause(() => Effect.logWarning("t4: owner recovery scan unavailable")));
