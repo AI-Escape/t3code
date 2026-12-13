@@ -28,6 +28,7 @@ import {
   type CompletionFacts,
 } from "./T4Completion.ts";
 import {
+  afterDeferral,
   issueDeferred,
   readCompletionIntents,
   scopeDeferred,
@@ -107,25 +108,6 @@ function unlinkedAssignment(
       return decision?.action !== "defer" || decision.at <= item.at;
     })
   );
-}
-
-// A later request has no remaining original issue to check. Keep the deferral
-// intact and require evidence tying the request to a replacement assignment.
-function afterDeferral(
-  intent: CompletionIntent | undefined,
-  original: ReadonlyArray<T4Store.T4IssueLink>,
-) {
-  const request = intent?.work?.["*"];
-  if (
-    request &&
-    original.length &&
-    original.every(
-      (link) =>
-        issueDeferred(intent, link) &&
-        (intent?.dispositions?.[link.identifier]?.at ?? "") < request.at,
-    )
-  )
-    return request;
 }
 
 /** AI-167: the user said to keep this thread open; only they close it. */

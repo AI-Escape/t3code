@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
@@ -392,6 +393,30 @@ export interface T4StoreShape {
   ) => Effect.Effect<ReadonlyArray<T4ToolCall>, StoreError>;
 
   readonly meta: (key: string) => Effect.Effect<string | undefined, StoreError>;
+  readonly metaValues: (
+    keys: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
+  readonly compareSetMeta: (
+    key: string,
+    expected: string | undefined,
+    value: string,
+  ) => Effect.Effect<boolean, StoreError>;
+  readonly recoveryPage: () => Effect.Effect<
+    {
+      readonly ids: ReadonlyArray<string>;
+      readonly overflow: boolean;
+      readonly example: { readonly handoff: string; readonly project: string } | undefined;
+    },
+    StoreError
+  >;
+  readonly recoveryWaits: (ids: ReadonlyArray<string>) => Effect.Effect<
+    {
+      readonly waiting: ReadonlySet<string>;
+      readonly ciWatches: ReadonlySet<string>;
+      readonly invalidWatchLists: ReadonlyArray<string>;
+    },
+    StoreError
+  >;
   readonly setMeta: (key: string, value: string) => Effect.Effect<void, StoreError>;
   readonly deleteMeta: (keyPrefix: string) => Effect.Effect<void, StoreError>;
   readonly roles: (
@@ -511,6 +536,9 @@ const releaseOf = (row: ReleaseDbRow): T4ReleaseRow => ({
 });
 
 const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const openPrefix = "completion-open:";
+export const recoveryFamilyLimit = 256;
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -1183,11 +1211,162 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const setMeta: T4StoreShape["setMeta"] = (key, value) =>
-    sql`
+  const setMeta: T4StoreShape["setMeta"] = (key, value) => {
+    // Keep the recovery cursor proportional to unfinished outcomes. Thread ids may share a prefix.
+    if (key.startsWith(openPrefix) && value === "")
+      return sql`DELETE FROM t4_meta WHERE key = ${key}`.pipe(Effect.asVoid);
+    return sql`
       INSERT INTO t4_meta (key, value) VALUES (${key}, ${value})
       ON CONFLICT (key) DO UPDATE SET value = excluded.value
     `.pipe(Effect.asVoid);
+  };
+
+  const metaValues: T4StoreShape["metaValues"] = (keys) =>
+    sql<{
+      key: string;
+      value: string;
+    }>`SELECT key, value FROM t4_meta WHERE ${sql.in("key", keys)}`.pipe(
+      Effect.map((rows) => new Map(rows.map(({ key, value }) => [key, value]))),
+    );
+
+  const compareSetMeta: T4StoreShape["compareSetMeta"] = (key, expected, value) =>
+    (expected === undefined
+      ? sql`INSERT OR IGNORE INTO t4_meta (key, value) VALUES (${key}, ${value}) RETURNING key`
+      : sql`UPDATE t4_meta SET value = ${value} WHERE key = ${key} AND value = ${expected} RETURNING key`
+    ).pipe(Effect.map((rows) => rows.length === 1));
+
+  const recoveryPage = Effect.fn("t4.T4Store.recoveryPage")(function* () {
+    // Advance both cursors even past held, already handled or oversized families.
+    const page = 4;
+    const lookahead = recoveryFamilyLimit + 1;
+    const cursors = yield* metaValues(["recovery-from", "recovery-open"]);
+    const from = cursors.get("recovery-from") ?? "";
+    const open = cursors.get("recovery-open") ?? openPrefix;
+    const asks = yield* sql<{ id: string }>`
+      SELECT DISTINCT from_thread_id AS id FROM t4_handoffs
+      WHERE settled_at IS NULL AND from_thread_id > ${from}
+      ORDER BY from_thread_id LIMIT ${lookahead}`;
+    const markers = yield* sql<{ key: string }>`
+      SELECT key FROM t4_meta
+      WHERE key > ${open} AND key < 'completion-open;' AND value <> ''
+      ORDER BY key LIMIT ${lookahead}`;
+    const seeds = [
+      ...asks.slice(0, page).map((row) => row.id),
+      ...markers.slice(0, page).map((row) => row.key.slice(openPrefix.length)),
+    ];
+    // Each cursor can admit one maximum-size family. Move past overflow but never
+    // cut off the tail of a family, since a missing peer could have a hold.
+    const rows =
+      seeds.length === 0
+        ? []
+        : yield* sql<{ seedIndex: number; ordinal: number; id: string | null }>`
+      WITH shared(id) AS MATERIALIZED (
+        SELECT thread_id FROM t4_release_managers
+        UNION SELECT thread_id FROM t4_roles WHERE enabled AND thread_id IS NOT NULL
+      )
+      SELECT seed.key AS seedIndex, member.key AS ordinal,
+        CASE WHEN member.value NOT IN shared THEN member.value END AS id
+      FROM json_each(${encodeIds(seeds)}) seed,
+        json_each((
+          WITH RECURSIVE family(id) AS (
+            SELECT seed.value
+            UNION
+            SELECT h.to_thread_id FROM family f JOIN t4_handoffs h ON h.from_thread_id = f.id
+            WHERE h.settled_at IS NULL AND f.id NOT IN shared
+            UNION
+            SELECT h.from_thread_id FROM family f JOIN t4_handoffs h ON h.to_thread_id = f.id
+            WHERE h.settled_at IS NULL AND f.id NOT IN shared
+            LIMIT ${recoveryFamilyLimit + 1}
+          )
+          SELECT json_group_array(id) FROM family
+        )) member`;
+    const families = seeds.map(() => ({ members: new Set<string>(), overflow: false }));
+    for (const row of rows) {
+      const family = families[row.seedIndex]!;
+      if (row.ordinal === recoveryFamilyLimit) family.overflow = true;
+      if (row.id !== null) family.members.add(row.id);
+    }
+    const ids = new Set<string>();
+    let oversized: string | undefined;
+    const take = (keys: ReadonlyArray<string>, offset: number, reset: string) => {
+      const seen = new Set<string>();
+      let size = 0;
+      for (const [index, key] of keys.entries()) {
+        // Past the four seeds, skip only consecutive known members. Even an
+        // incomplete family can advance the cursor, but none of it can be sent.
+        const id = key.slice(reset.length);
+        if (seen.has(id)) continue;
+        if (index >= page) return keys[index - 1]!;
+        const { members, overflow } = families[offset + index]!;
+        if (overflow) oversized ??= id;
+        else if (size + members.size > recoveryFamilyLimit) return keys[index - 1]!;
+        else size += members.size;
+        for (const member of members) {
+          seen.add(member);
+          if (!overflow) ids.add(member);
+        }
+      }
+      return keys.length === lookahead ? keys[lookahead - 1]! : reset;
+    };
+    const nextFrom = take(
+      asks.map((row) => row.id),
+      0,
+      "",
+    );
+    const nextOpen = take(
+      markers.map((row) => row.key),
+      Math.min(asks.length, page),
+      openPrefix,
+    );
+    if (nextFrom !== from) yield* setMeta("recovery-from", nextFrom);
+    if (nextOpen !== open) yield* setMeta("recovery-open", nextOpen);
+    const example =
+      oversized === undefined
+        ? undefined
+        : (yield* sql<{ handoff: string; project: string }>`
+      SELECT id AS handoff, project_id AS project FROM t4_handoffs
+      WHERE settled_at IS NULL AND (from_thread_id = ${oversized} OR to_thread_id = ${oversized})
+      LIMIT 1`)[0];
+    return { ids: [...ids], overflow: oversized !== undefined, example };
+  });
+
+  const recoveryWaits: T4StoreShape["recoveryWaits"] = (ids) =>
+    sql<{ id: string | null; source: string | null }>`
+      WITH watches AS MATERIALIZED (
+        SELECT key, CASE WHEN json_valid(value) THEN value ELSE 'null' END AS value
+        FROM t4_meta WHERE key IN ('workflow-run-watches', 'workflow-commit-watches', 'reply-watches')
+      ), owners AS (
+        SELECT m.key, CASE WHEN json_type(m.value) = 'array' AND w.type = 'object'
+          AND json_type(w.value, '$.threadId') = 'text'
+          THEN nullif(trim(json_extract(w.value, '$.threadId')), '') END AS id
+        FROM watches m LEFT JOIN json_each(m.value) w
+        WHERE json_type(m.value) != 'array' OR w.key IS NOT NULL
+      )
+      SELECT id, key AS source FROM owners WHERE id IS NULL OR ${sql.in("id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_keep_open WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_settle_requests WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_release_waiters WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_wakes WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT owner_thread_id, NULL FROM t4_release_queue
+        WHERE state != 'shipped' AND state IN ('queued','merged','staging','held')
+          AND ${sql.in("owner_thread_id", ids)}
+    `.pipe(
+      Effect.map((rows) => {
+        const waiting = new Set<string>();
+        const invalidWatchLists: string[] = [];
+        const ciWatches = new Set<string>();
+        for (const { id, source } of rows) {
+          if (
+            id !== null &&
+            (source === "workflow-run-watches" || source === "workflow-commit-watches")
+          )
+            ciWatches.add(id);
+          else if (id !== null) waiting.add(id);
+          else if (source !== null) invalidWatchLists.push(source);
+        }
+        return { waiting, ciWatches, invalidWatchLists };
+      }),
+    );
 
   const deleteMeta: T4StoreShape["deleteMeta"] = (keyPrefix) =>
     sql`DELETE FROM t4_meta WHERE substr(key, 1, ${keyPrefix.length}) = ${keyPrefix}`.pipe(
@@ -1279,6 +1458,10 @@ const make = Effect.gen(function* () {
     toolCall,
     takeRestartToolCalls,
     meta,
+    metaValues,
+    compareSetMeta,
+    recoveryPage,
+    recoveryWaits,
     setMeta,
     deleteMeta,
     roles,

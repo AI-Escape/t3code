@@ -257,6 +257,25 @@ export function issueDeferred(intent: CompletionIntent | undefined, link: T4Issu
   );
 }
 
+// A later request has no remaining original issue to check. Keep the deferral
+// intact and require evidence tying the request to a replacement assignment.
+export function afterDeferral(
+  intent: CompletionIntent | undefined,
+  original: ReadonlyArray<T4IssueLink>,
+) {
+  const request = intent?.work?.["*"];
+  if (
+    request &&
+    original.length &&
+    original.every(
+      (link) =>
+        issueDeferred(intent, link) &&
+        (intent?.dispositions?.[link.identifier]?.at ?? "") < request.at,
+    )
+  )
+    return request;
+}
+
 const decodeScope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({

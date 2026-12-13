@@ -250,6 +250,17 @@ const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
 );
 
+// t4 fork: only the recovery caller supplies this check. Run it under the thread lock
+// after planning, before committing any message, queue entry or implicit reactivation.
+export const T4RecoveryCheck = Context.Reference<
+  | {
+      readonly commandId: CommandId;
+      readonly current: Effect.Effect<boolean>;
+      readonly eligible: (shell: OrchestrationV2ThreadShell) => boolean;
+    }
+  | undefined
+>("t3/t4/RecoveryCheck", { defaultValue: () => undefined });
+
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
   {
@@ -18161,11 +18172,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    // t4 fork: only a regular send may restart existing work before the final check.
+    const check =
+      command.type === "message.dispatch" &&
+      command.createdBy === "system" &&
+      command.creationSource === "server" &&
+      /^t4:recovery:[0-9a-f]{64}$/.test(command.commandId) &&
+      command.messageId === "message:" + command.commandId
+        ? yield* T4RecoveryCheck
+        : undefined;
+    const recovery = check?.commandId === command.commandId ? check : undefined;
+
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
+      recovery === undefined &&
       command.type === "message.dispatch" &&
       command.restartContinuationOfRunId === undefined &&
       command.steerFollowUpOfRunId === undefined &&
@@ -18265,6 +18288,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       ),
     );
+
+    if (recovery) {
+      const threadId = commandThreadId(command);
+      const shell = (yield* recovery.current)
+        ? yield* projectionStore.getThreadShell(threadId).pipe(mapDispatchError(command))
+        : null;
+      if (
+        !shell ||
+        !recovery.eligible(shell) ||
+        !plan.events.some(
+          (event) => event.type === "run.created" && event.payload.status === "starting",
+        )
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The recovery notice is no longer needed.",
+        });
+      }
+    }
 
     if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
       // A settle that ended nothing still records its receipt: a replayed Stop

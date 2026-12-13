@@ -14,6 +14,7 @@ import * as T4ArchivedHandoffs from "./T4ArchivedHandoffs.ts";
 import * as T4LegacyImport from "./T4LegacyImport.ts";
 import * as T4AutoArchive from "./T4AutoArchive.ts";
 import * as T4Comms from "./T4Comms.ts";
+import * as T4Recovery from "./T4Recovery.ts";
 import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
 import * as T4ReleaseWatch from "./T4ReleaseWatch.ts";
 import * as T4Roles from "./T4Roles.ts";
@@ -44,6 +45,7 @@ export const layer = Layer.effectDiscard(
     // Once, after V2's own legacy import has created the thread shells.
     yield* scheduler.register("t4-legacy-import", yield* throttled(3600_000, T4LegacyImport.run));
     yield* scheduler.register("t4-settle-requests", yield* throttled(60_000, settle.sweep));
+    yield* scheduler.register("t4-owner-recovery", yield* throttled(60_000, T4Recovery.sweep));
     yield* scheduler.register("t4-stall-recovery", yield* throttled(60_000, T4Stalls.sweep));
     const runWatch = yield* T4RunWatch.T4RunWatch;
     yield* scheduler.register("t4-workflow-runs", yield* throttled(30_000, runWatch.sweep));
