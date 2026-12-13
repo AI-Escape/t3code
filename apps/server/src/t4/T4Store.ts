@@ -223,7 +223,9 @@ export type T4SetRole = "owner" | "pm";
 const isSetRole = (role: unknown): role is T4SetRole => role === "owner" || role === "pm";
 
 export interface T4StoreShape {
-  readonly openHandoffs: () => Effect.Effect<ReadonlyArray<T4Handoff>, StoreError>;
+  readonly openHandoffs: (
+    threadIds?: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<T4Handoff>, StoreError>;
   readonly allHandoffs: () => Effect.Effect<ReadonlyArray<T4Handoff>, StoreError>;
   /** Opens a (from, to) entry, or updates the summary of the one already open. */
   readonly recordHandoff: (input: {
@@ -247,18 +249,26 @@ export interface T4StoreShape {
     messageIds: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlySet<string>, StoreError>;
 
-  readonly releaseManagers: () => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
+  readonly releaseManagers: (
+    threadIds?: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
   /** Roles threads were given (AI-58): thread id -> "pm" | "owner". */
-  readonly threadRoles: () => Effect.Effect<ReadonlyMap<string, T4SetRole>, StoreError>;
+  readonly threadRoles: (
+    threadIds?: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyMap<string, T4SetRole>, StoreError>;
   readonly setThreadRole: (threadId: string, role: T4SetRole) => Effect.Effect<void, StoreError>;
   /** Who launched whom: child thread id -> the thread that launched it (spawn entries). */
-  readonly spawnParents: () => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
+  readonly spawnParents: (
+    threadIds?: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
   readonly setReleaseManager: (
     projectId: string,
     threadId: string,
   ) => Effect.Effect<void, StoreError>;
 
-  readonly issueLinks: (threadId?: string) => Effect.Effect<ReadonlyArray<T4IssueLink>, StoreError>;
+  readonly issueLinks: (
+    threadIds?: string | ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<T4IssueLink>, StoreError>;
   readonly issueLinksFor: (
     provider: string,
     identifier: string,
@@ -356,7 +366,9 @@ export interface T4StoreShape {
   readonly meta: (key: string) => Effect.Effect<string | undefined, StoreError>;
   readonly setMeta: (key: string, value: string) => Effect.Effect<void, StoreError>;
   readonly deleteMeta: (keyPrefix: string) => Effect.Effect<void, StoreError>;
-  readonly roles: () => Effect.Effect<ReadonlyArray<T4RoleRow>, StoreError>;
+  readonly roles: (
+    threadIds?: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<T4RoleRow>, StoreError>;
   readonly upsertRole: (row: T4RoleRow) => Effect.Effect<void, StoreError>;
   readonly deleteRole: (id: string) => Effect.Effect<void, StoreError>;
 }
@@ -477,10 +489,20 @@ const make = Effect.gen(function* () {
     Effect.map((uuid) => uuid.replaceAll("-", "").slice(0, 10)),
   );
 
-  const openHandoffs: T4StoreShape["openHandoffs"] = () =>
-    sql<HandoffRow>`SELECT * FROM t4_handoffs WHERE settled_at IS NULL ORDER BY created_at`.pipe(
+  const whereThreads = (ids?: ReadonlyArray<string>) =>
+    ids === undefined ? sql`` : sql`WHERE ${sql.in("thread_id", ids)}`;
+
+  const openHandoffs: T4StoreShape["openHandoffs"] = (ids) => {
+    // SQLite can seek both partial indexes when each branch includes settled_at.
+    const filter =
+      ids === undefined
+        ? sql`settled_at IS NULL`
+        : sql`(settled_at IS NULL AND ${sql.in("from_thread_id", ids)})
+          OR (settled_at IS NULL AND ${sql.in("to_thread_id", ids)})`;
+    return sql<HandoffRow>`SELECT * FROM t4_handoffs WHERE ${filter} ORDER BY created_at`.pipe(
       Effect.map((rows) => rows.map(handoffOf)),
     );
+  };
 
   const allHandoffs: T4StoreShape["allHandoffs"] = () =>
     sql<HandoffRow>`SELECT * FROM t4_handoffs ORDER BY created_at`.pipe(
@@ -557,14 +579,14 @@ const make = Effect.gen(function* () {
           SELECT message_id FROM t4_notices WHERE ${sql.in("message_id", messageIds)}
         `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.message_id))));
 
-  const releaseManagers: T4StoreShape["releaseManagers"] = () =>
+  const releaseManagers: T4StoreShape["releaseManagers"] = (ids) =>
     sql<{ readonly project_id: string; readonly thread_id: string }>`
-      SELECT project_id, thread_id FROM t4_release_managers
+      SELECT project_id, thread_id FROM t4_release_managers ${whereThreads(ids)}
     `.pipe(Effect.map((rows) => new Map(rows.map((row) => [row.project_id, row.thread_id]))));
 
-  const threadRoles: T4StoreShape["threadRoles"] = () =>
+  const threadRoles: T4StoreShape["threadRoles"] = (ids) =>
     sql<{ readonly thread_id: string; readonly role: string }>`
-      SELECT thread_id, role FROM t4_thread_roles
+      SELECT thread_id, role FROM t4_thread_roles ${whereThreads(ids)}
     `.pipe(
       Effect.map(
         (rows) =>
@@ -587,10 +609,11 @@ const make = Effect.gen(function* () {
   );
 
   // The first launch of a thread names its parent; settled entries count too.
-  const spawnParents: T4StoreShape["spawnParents"] = () =>
+  const spawnParents: T4StoreShape["spawnParents"] = (ids) =>
     sql<{ readonly from_thread_id: string; readonly to_thread_id: string }>`
       SELECT from_thread_id, to_thread_id FROM t4_handoffs
-      WHERE kind = 'spawn' ORDER BY created_at DESC
+      WHERE kind = 'spawn' ${ids === undefined ? sql`` : sql`AND ${sql.in("to_thread_id", ids)}`}
+      ORDER BY created_at DESC
     `.pipe(
       Effect.map((rows) => new Map(rows.map((row) => [row.to_thread_id, row.from_thread_id]))),
     );
@@ -601,11 +624,11 @@ const make = Effect.gen(function* () {
       ON CONFLICT (project_id) DO UPDATE SET thread_id = excluded.thread_id
     `.pipe(Effect.asVoid);
 
-  const issueLinks: T4StoreShape["issueLinks"] = (threadId) =>
-    (threadId === undefined
-      ? sql<IssueRow>`SELECT * FROM t4_issue_links ORDER BY linked_at`
-      : sql<IssueRow>`SELECT * FROM t4_issue_links WHERE thread_id = ${threadId} ORDER BY linked_at`
-    ).pipe(Effect.map((rows) => rows.map(issueOf)));
+  const issueLinks: T4StoreShape["issueLinks"] = (ids) =>
+    sql<IssueRow>`
+      SELECT * FROM t4_issue_links ${whereThreads(typeof ids === "string" ? [ids] : ids)}
+      ORDER BY linked_at
+    `.pipe(Effect.map((rows) => rows.map(issueOf)));
 
   const issueLinksFor: T4StoreShape["issueLinksFor"] = (provider, identifier) =>
     sql<IssueRow>`
@@ -1025,7 +1048,7 @@ const make = Effect.gen(function* () {
       Effect.asVoid,
     );
 
-  const roles: T4StoreShape["roles"] = () =>
+  const roles: T4StoreShape["roles"] = (ids) =>
     sql<{
       readonly id: string;
       readonly kind: string;
@@ -1036,7 +1059,7 @@ const make = Effect.gen(function* () {
       readonly config_json: string;
       readonly created_at: string;
       readonly updated_at: string;
-    }>`SELECT * FROM t4_roles ORDER BY created_at`.pipe(
+    }>`SELECT * FROM t4_roles ${whereThreads(ids)} ORDER BY created_at`.pipe(
       Effect.map((rows) =>
         rows.map((row): T4RoleRow => ({
           id: row.id,

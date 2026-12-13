@@ -10,6 +10,7 @@ import {
   EnvironmentId,
   NodeId,
   OrchestratorMcpThreadReadResult,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
@@ -53,6 +54,9 @@ import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as T4Config from "../../t4/T4Config.ts";
+import * as T4Ledger from "../../t4/T4Ledger.ts";
+import * as T4Sql from "../../t4/T4Sql.ts";
 import * as T4Store from "../../t4/T4Store.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
@@ -1580,6 +1584,67 @@ it.effect(
     );
   },
 );
+
+// t4 fork: the ledger used to rebuild every active and archived shell after paging.
+it.effect("t3_thread_list counts off-page handoffs without loading unrelated sessions", () => {
+  const shell = (id: string) => McpToolAccessTestkit.liveThreadShell(ThreadId.make(id));
+  const owner = shell("owner");
+  const sender = { ...shell("sender"), projectId: ProjectId.make("other-project") };
+  const settled = { ...shell("settled"), settledOverride: "settled" as const };
+  const unrelated = shell("unrelated");
+  const active = [owner, sender, settled, unrelated];
+  const reads: Array<ReadonlyArray<ThreadId>> = [];
+  const threads = {
+    listProjectThreads: () => Effect.succeed(active),
+    getShellSnapshot: (options) => {
+      expect(options?.location).toBe("active");
+      const selected = active.filter((t) => options?.threadIds?.includes(t.id) ?? true);
+      reads.push(selected.map((t) => t.id));
+      return Effect.succeed({
+        schemaVersion: 1,
+        snapshotSequence: 1,
+        threads: selected,
+        archivedThreads: [],
+      });
+    },
+  } satisfies Partial<ThreadManagement.ThreadManagementService["Service"]>;
+  const ledger = T4Ledger.layer.pipe(
+    Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)(threads)),
+    Layer.provide(Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig)),
+    Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+    Layer.provide(NodeCrypto.layer),
+  );
+  return Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    for (const [from, to] of [
+      [sender, owner],
+      [settled, owner],
+      [owner, settled],
+      [sender, unrelated],
+    ] as const) {
+      yield* store.recordHandoff({
+        kind: "handoff",
+        fromThreadId: from.id,
+        fromTitle: from.title,
+        toThreadId: to.id,
+        projectId: to.projectId,
+        summary: "Please check",
+      });
+    }
+    const result = yield* callAsClient("t3_thread_list", { allProjects: true, limit: 1 });
+    expect(result.structuredContent).toMatchObject({
+      total: 4,
+      nextCursor: 1,
+      threads: [{ threadId: owner.id, t4: { owes: 1, owedBy: 1 } }],
+    });
+    expect(reads).toEqual([[owner.id], [sender.id, settled.id]]);
+    const empty = yield* callAsClient("t3_thread_list", { allProjects: true, cursor: 4 });
+    expect(empty.structuredContent).toMatchObject({ total: 4, threads: [] });
+    expect(reads).toHaveLength(2);
+  }).pipe(
+    Effect.provide(layerOrchestratorToolkitWith({ threads }).pipe(Layer.provideMerge(ledger))),
+  );
+});
 
 it.effect("list_scheduled_tasks rows preview each prompt and read one task in full by id", () => {
   const longPrompt = `WAKE note: ${"check the deploy and report. ".repeat(40)}`;

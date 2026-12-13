@@ -5,7 +5,7 @@
  * Behaviour contract: `record_handoff`, `settle_owed`, `requester_closed`,
  * `rm_threads`, `find_rm` and `cmd_owed` in t4's `t3agents.py`.
  */
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -74,6 +74,7 @@ export interface T4StandingRole {
 
 export interface T4World {
   readonly threads: ReadonlyArray<Shell>;
+  /** Also includes off-page counterparts for checking whether handoffs still count. */
   readonly byId: ReadonlyMap<string, Shell>;
   readonly releaseManagers: ReadonlySet<string>;
   /** Thread id -> its standing role (AI-140); absent in older fixtures. */
@@ -83,8 +84,8 @@ export interface T4World {
 }
 
 export interface T4LedgerShape {
-  /** Every thread (active and archived, deleted excluded) with the ledger. */
-  readonly world: () => Effect.Effect<T4World, T4LedgerError>;
+  /** Without a selection, every non-deleted thread. With one, facts are valid only for those shells. */
+  readonly world: (selected?: ReadonlyArray<Shell>) => Effect.Effect<T4World, T4LedgerError>;
   readonly isReleaseManager: (world: T4World, thread: Pick<Shell, "id" | "title">) => boolean;
   /** `find_rm()`: the project's release manager, recording a title-matched one. */
   readonly findReleaseManager: (
@@ -111,15 +112,40 @@ const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const fail = (cause: unknown) => new T4LedgerError({ cause });
 
-  const world: T4LedgerShape["world"] = Effect.fn("t4.T4Ledger.world")(function* () {
-    const snapshot = yield* threadManagement.getShellSnapshot();
-    const threads = [...snapshot.threads, ...snapshot.archivedThreads].filter(
-      (thread) => thread.deletedAt === null,
-    );
+  const world: T4LedgerShape["world"] = Effect.fn("t4.T4Ledger.world")(function* (
+    selected?: ReadonlyArray<Shell>,
+  ) {
+    const ids = selected?.map((thread) => thread.id);
+    let shells = selected;
+    if (shells === undefined) {
+      const snapshot = yield* threadManagement.getShellSnapshot();
+      shells = [...snapshot.threads, ...snapshot.archivedThreads];
+    }
+    const threads = shells.filter((thread) => thread.deletedAt === null);
     const byId = new Map(threads.map((thread) => [thread.id as string, thread]));
-    const rms = yield* store.releaseManagers();
-    const open = yield* store.openHandoffs();
-    const roles = yield* store.roles();
+    const open = yield* store.openHandoffs(ids);
+    if (selected !== undefined) {
+      // Only direct counterparts affect these counts. An absent or archived peer
+      // voids the entry, but a settled recipient can still owe an answer.
+      const missing = new Set<ThreadId>();
+      for (const entry of open) {
+        if (!byId.has(entry.fromThreadId) && !targetClosed(entry, byId)) {
+          missing.add(ThreadId.make(entry.fromThreadId));
+        }
+        if (!byId.has(entry.toThreadId) && !requesterClosed(entry, byId)) {
+          missing.add(ThreadId.make(entry.toThreadId));
+        }
+      }
+      if (missing.size > 0) {
+        const peers = yield* threadManagement.getShellSnapshot({
+          location: "active",
+          threadIds: [...missing],
+        });
+        for (const peer of peers.threads) byId.set(peer.id, peer);
+      }
+    }
+    const rms = yield* store.releaseManagers(ids);
+    const roles = yield* store.roles(ids);
     return {
       threads,
       byId,

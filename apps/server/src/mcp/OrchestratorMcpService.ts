@@ -152,6 +152,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as T4Facts from "../t4/T4Facts.ts";
 // t4 fork: agents delegate only on models the user chose.
 import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
 
@@ -3915,14 +3916,21 @@ const make = Effect.gen(function* () {
         page = filtered.slice(cursor, cursor + limit);
       }
       const nextCursor = cursor + limit < total ? cursor + limit : null;
+      // t4 fork: reuse the filtered page before compact rows discard the shell fields.
+      const facts = yield* T4Facts.optionalFactsFor(page);
       return {
         projectId,
         currentThreadId: parent?.thread.id ?? null,
-        threads: page.map((shell) =>
-          input.detail === true
-            ? listItemFromShell(scope, shell, nowMs)
-            : compactListItemFromShell(scope, shell, nowMs),
-        ),
+        threads: page.map((shell) => {
+          const thread =
+            input.detail === true
+              ? listItemFromShell(scope, shell, nowMs)
+              : compactListItemFromShell(scope, shell, nowMs);
+          const t4 = facts.get(shell.id);
+          if (t4 === undefined) return thread;
+          const { parentThreadId, ...rest } = t4;
+          return { ...thread, t4: input.detail === true || parentThreadId !== null ? t4 : rest };
+        }),
         nextCursor,
         total,
         ...(input.detail === true || page.length === 0 ? {} : { more: COMPACT_THREAD_LIST_MORE }),
@@ -4050,8 +4058,10 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      // t4 fork: an explicit read can also be of an archived thread.
+      const t4 = (yield* T4Facts.optionalFactsFor([shell])).get(shell.id);
       return {
-        thread,
+        thread: t4 === undefined ? thread : { ...thread, t4 },
         recentRuns,
         items,
         nextPosition: items.at(-1)?.position ?? null,
