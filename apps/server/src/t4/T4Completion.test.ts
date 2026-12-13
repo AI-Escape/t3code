@@ -6,6 +6,7 @@ import {
   AuthSessionId,
   type OrchestrationV2ThreadShell,
   ProjectId,
+  ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -757,16 +758,62 @@ it.effect("requires the named assignment even when an existing issue has identic
 
 it.effect("keeps active native goals open and permits finished unlinked work without Linear", () =>
   Effect.gen(function* () {
-    const { state, service } = yield* fixture();
+    const { state, service, store } = yield* fixture();
     const guard = yield* service();
     state.shell = { ...state.shell, goal: { objective: "Deliver all changes", status: "active" } };
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    const key = "completion-open:" + id;
+    const previous = yield* store.meta(key);
+    expect(previous).not.toContain("Deliver all changes");
+    expect(previous).toContain("9ce68ce5e52724535291d1492f0b611c0c5dd6132a579e2983c00816e8d52148");
+    expect(previous).toContain('"only":true');
+    expect(previous).toContain('"active":true');
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expect(yield* store.meta(key)).toBe(previous);
     state.shell = {
       ...state.shell,
       goal: { objective: "Deliver all changes", status: "complete" },
     };
+    expect((yield* guard.inspect(state.shell)).reason).toBe("none");
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    const current = yield* guard.authorize(state.shell);
+    expect(yield* current).toBe(true);
+    yield* guard.request(state.shell);
+    const completed = state.shell;
+    state.shell = { ...completed, activeProviderThreadId: ProviderThreadId.make("replacement") };
+    expect(yield* current).toBe(false);
+    state.shell = {
+      ...completed,
+      goal: { objective: "Verify another outcome", status: "complete" },
+    };
+    expect(yield* current).toBe(false);
+    yield* guard.sweep;
+    expect(state.dispatched).toBe(0);
     expect(state.calls).toBe(0);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("separates issue deferrals from an independently unfinished native goal", () =>
+  Effect.gen(function* () {
+    const { state, service, store, link, event } = yield* fixture();
+    const guard = yield* service();
+    yield* link;
+    state.issue.checked = 0;
+    const objective = "Verify delivery";
+    for (const status of ["blocked", "usage_limited", "budget_limited", "active"] as const) {
+      state.shell = { ...state.shell, goal: { objective, status } };
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      const marker = yield* store.meta("completion-open:" + id);
+      expect(marker).toContain('"only":false');
+      expect(marker).toContain('"active":' + (status === "active"));
+      expect(marker).not.toContain(objective);
+    }
+    yield* event(13, "Defer DEMO-1.");
+    expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
+    state.shell = { ...state.shell, goal: { objective, status: "complete" } };
+    expect((yield* guard.inspect(state.shell)).reason).toBe("none");
+    expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    expect(state.calls).toBe(4);
   }).pipe(Effect.provide(layer)),
 );
 

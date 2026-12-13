@@ -61,6 +61,13 @@ const decodeOpen = Schema.decodeUnknownEffect(
       version: Schema.Literal(1),
       reason: Schema.Literals(["scope", "verification"]),
       revision: Schema.String,
+      goal: Schema.optionalKey(
+        Schema.Struct({
+          digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+          only: Schema.Boolean,
+          active: Schema.Boolean,
+        }),
+      ),
     }),
   ),
 );
@@ -295,12 +302,16 @@ const make = Effect.gen(function* () {
       intent?.intent === "stop" &&
       links.every((link) => Date.parse(intent.at) >= Date.parse(link.linkedAt));
     const goal = shell.goal != null && shell.goal.status !== "complete" && !stopped;
+    const goalId = shell.goal
+      ? yield* digest([id, shell.activeProviderThreadId, shell.goal.objective])
+      : undefined;
     const signature = yield* digest([
       shell.projectId,
       shell.worktreePath,
       links.map((link) => [link.identifier, link.linkedAt]),
       intent,
       shell.goal?.status,
+      goalId,
       releases.map((row) => [
         row.projectId,
         row.pr,
@@ -317,6 +328,7 @@ const make = Effect.gen(function* () {
       missing,
       stopped,
       goal,
+      goalId,
       links,
       intent,
       releases,
@@ -329,9 +341,15 @@ const make = Effect.gen(function* () {
   const inspect = Effect.fn("t4.T4Settle.inspect")(
     function* (shell: Shell) {
       const state = yield* local(shell);
-      const reason = scopeDeferred(state.stored, state.intent, state.links)
-        ? undefined
-        : state.marker?.reason;
+      const completedGoal =
+        state.marker?.reason === "scope" &&
+        state.marker.goal?.only &&
+        shell.goal?.status === "complete" &&
+        state.marker.goal.digest === state.goalId;
+      const reason =
+        completedGoal || scopeDeferred(state.stored, state.intent, state.links)
+          ? undefined
+          : state.marker?.reason;
       const active =
         !state.stopped && state.links.some((link) => !issueDeferred(state.intent, link));
       const unassigned = !active && afterDeferral(state.intent, state.links);
@@ -405,11 +423,13 @@ const make = Effect.gen(function* () {
       );
       let unassigned = !!pendingWork && !stopped;
       const independent =
-        first.goal ||
-        (!stopped &&
-          (unlinkedAssignment(intent, links) ||
-            [...observed.keys()].some((id) => !links.some((link) => link.identifier === id)) ||
-            (!links.length && marker?.reason === "scope" && shell.goal?.status !== "complete")));
+        !stopped &&
+        (unlinkedAssignment(intent, links) ||
+          [...observed.keys()].some((id) => !links.some((link) => link.identifier === id)) ||
+          (!links.length &&
+            marker?.reason === "scope" &&
+            shell.goal?.status !== "complete" &&
+            !(first.goal && marker.goal?.only)));
       const blocking: string[] = [];
       for (const [index, issue] of issues.entries()) {
         const { identifier } = issue;
@@ -454,7 +474,7 @@ const make = Effect.gen(function* () {
         )
           blocking.push(identifier);
       }
-      const scope = independent || unassigned || blocking.length > 0;
+      const scope = first.goal || independent || unassigned || blocking.length > 0;
       let verification = missingVerifier;
       if (!scope) {
         for (const row of supported) {
@@ -478,15 +498,21 @@ const make = Effect.gen(function* () {
           : expected;
       // A fork changes the command fence, but a reminder for the same outstanding
       // outcomes must survive a different worktree, owner and representation.
+      const attributable = !unassigned && !independent && !missingVerifier && !assignments.length;
       const nextMarker = open
         ? encode({
             version: 1,
             reason: result.reason,
-            ...(blocking.length &&
-            !unassigned &&
-            !independent &&
-            !missingVerifier &&
-            !assignments.length
+            ...(first.goal && first.goalId
+              ? {
+                  goal: {
+                    digest: first.goalId,
+                    active: shell.goal?.status === "active",
+                    only: attributable && !blocking.length,
+                  },
+                }
+              : {}),
+            ...(blocking.length && attributable
               ? {
                   attribution: {
                     workAt: at,
