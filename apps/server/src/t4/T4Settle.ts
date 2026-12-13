@@ -266,7 +266,20 @@ const make = Effect.gen(function* () {
         row.deployedSha,
       ]),
     ]);
-    return { facts, signature, held, missing, stopped, goal, links, intent, releases, marker, now };
+    return {
+      facts,
+      signature,
+      held,
+      missing,
+      stopped,
+      goal,
+      links,
+      intent,
+      releases,
+      marker,
+      stored,
+      now,
+    };
   });
 
   const inspect = Effect.fn("t4.T4Settle.inspect")(
@@ -436,70 +449,82 @@ const make = Effect.gen(function* () {
             ]),
           })
         : "";
-      if (next !== expected || nextMarker !== (marker ? encode(marker) : "")) {
-        if (encode((yield* readIntent(id, links)) ?? null) !== encode(intent ?? null))
+      // Re-read after any helper or verifier I/O. A new instruction, link, release, hold or debt
+      // must win even when it arrived silently, without advancing latestUserMessageAt.
+      const recheck = Effect.fnUntraced(
+        function* (beforeClear: boolean) {
+          const current = yield* threads.getThreadShell(id);
+          if (
+            !current ||
+            current.deletedAt != null ||
+            current.archivedAt != null ||
+            current.id !== id ||
+            current.projectId !== shell.projectId ||
+            current.worktreePath !== shell.worktreePath
+          )
+            return recovery.unavailable;
+          if (
+            current.latestRunId !== shell.latestRunId ||
+            current.activeRunId !== shell.activeRunId ||
+            current.latestUserMessageAt?.epochMilliseconds !==
+              shell.latestUserMessageAt?.epochMilliseconds
+          )
+            return SETTLE_CANCELLED_NOTE;
+          if (requestedAt !== undefined) {
+            if (
+              isRunning(current) ||
+              isSettled(current) ||
+              (yield* store.settleRequests()).get(id) !== requestedAt
+            )
+              return recovery.wait;
+            if (
+              current.latestUserMessageAt &&
+              current.latestUserMessageAt.epochMilliseconds > Date.parse(requestedAt)
+            ) {
+              if (!sql) return SETTLE_CANCELLED_NOTE;
+              const later = yield* sql<{ readonly message_id: string }>`
+                SELECT message_id FROM orchestration_v2_projection_messages
+                WHERE thread_id = ${id} AND role = 'user' AND updated_at > ${requestedAt} LIMIT 33
+              `.pipe(NodeSqliteClient.readOnly);
+              const notices = yield* store.noticeIds(later.map((m) => m.message_id));
+              if (
+                !later.length ||
+                later.length > 32 ||
+                later.some((m) => !notices.has(m.message_id))
+              )
+                return SETTLE_CANCELLED_NOTE;
+            }
+          }
+          const final = yield* local(current);
+          if (
+            final.signature !== first.signature ||
+            (beforeClear ? final.stored !== first.stored : !!final.marker) ||
+            (yield* store.meta(`completion-baseline:${id}`)) !== (beforeClear ? expected : next)
+          )
+            return recovery.unavailable;
+          return recovery[decideCompletion(final.facts).reason];
+        },
+        Effect.orElseSucceed(() => recovery.unavailable),
+      );
+      if (next !== expected || nextMarker !== (first.stored ?? "")) {
+        if (!open && first.stored) {
+          const refused = yield* recheck(true);
+          if (refused) return refused;
+        } else if (encode((yield* readIntent(id, links)) ?? null) !== encode(intent ?? null))
           return recovery.unavailable;
         const written = yield* store.writeCompletion({
           threadId: id,
           links,
           expected,
           ...(next === undefined ? {} : { baseline: next }),
+          expectedMarker: first.stored,
           marker: nextMarker,
         });
         if (!written) return recovery.unavailable;
       }
       if (open) return recovery[result.reason];
 
-      // Re-read after any helper or verifier I/O. A new instruction, link, release, hold or debt
-      // must win even when it arrived silently, without advancing latestUserMessageAt.
-      const fresh = Effect.gen(function* () {
-        const current = yield* threads.getThreadShell(id);
-        if (
-          !current ||
-          current.deletedAt != null ||
-          current.archivedAt != null ||
-          current.id !== id ||
-          current.projectId !== shell.projectId ||
-          current.worktreePath !== shell.worktreePath
-        )
-          return recovery.unavailable;
-        if (
-          current.latestRunId !== shell.latestRunId ||
-          current.activeRunId !== shell.activeRunId ||
-          current.latestUserMessageAt?.epochMilliseconds !==
-            shell.latestUserMessageAt?.epochMilliseconds
-        )
-          return SETTLE_CANCELLED_NOTE;
-        if (requestedAt !== undefined) {
-          if (
-            isRunning(current) ||
-            isSettled(current) ||
-            (yield* store.settleRequests()).get(id) !== requestedAt
-          )
-            return recovery.wait;
-          if (
-            current.latestUserMessageAt &&
-            current.latestUserMessageAt.epochMilliseconds > Date.parse(requestedAt)
-          ) {
-            if (!sql) return SETTLE_CANCELLED_NOTE;
-            const later = yield* sql<{ readonly message_id: string }>`
-          SELECT message_id FROM orchestration_v2_projection_messages
-          WHERE thread_id = ${id} AND role = 'user' AND updated_at > ${requestedAt} LIMIT 33
-        `.pipe(NodeSqliteClient.readOnly);
-            const notices = yield* store.noticeIds(later.map((m) => m.message_id));
-            if (!later.length || later.length > 32 || later.some((m) => !notices.has(m.message_id)))
-              return SETTLE_CANCELLED_NOTE;
-          }
-        }
-        const final = yield* local(current);
-        if (
-          final.signature !== first.signature ||
-          final.marker ||
-          (yield* store.meta(`completion-baseline:${id}`)) !== next
-        )
-          return recovery.unavailable;
-        return recovery[decideCompletion(final.facts).reason];
-      }).pipe(Effect.orElseSucceed(() => recovery.unavailable));
+      const fresh = recheck(false);
       const refusal = yield* fresh;
       if (refusal) return refusal;
       return {

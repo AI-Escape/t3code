@@ -298,6 +298,7 @@ export interface T4StoreShape {
     readonly links: ReadonlyArray<T4IssueLink>;
     readonly expected: string | undefined;
     readonly baseline?: string;
+    readonly expectedMarker?: string | undefined;
     readonly marker?: string;
   }) => Effect.Effect<boolean, StoreError>;
   readonly transferLinearIssues: (input: {
@@ -780,12 +781,15 @@ const make = Effect.gen(function* () {
     links,
     expected,
     baseline,
+    expectedMarker,
     marker,
   }) =>
     sql.withTransaction(
       Effect.gen(function* () {
         const key = `completion-baseline:${threadId}`;
         if ((yield* meta(key)) !== expected) return false;
+        if (marker !== undefined && (yield* meta(`completion-open:${threadId}`)) !== expectedMarker)
+          return false;
         const current = (yield* issueLinks(threadId)).filter((link) => link.provider === "linear");
         if (
           current.length !== links.length ||

@@ -367,6 +367,33 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect("preserves a newer verification marker and a late hold on the same baseline", () =>
+  Effect.gen(function* () {
+    const { store, state, service, link } = yield* fixture();
+    const guard = yield* service();
+    yield* link;
+    state.issue.checked = 0;
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    const key = "completion-open:" + id;
+    const prior = yield* store.meta(key);
+    state.issue.checked = 1;
+    state.duringRead = store.setKeepOpen(id, { at: at(18), by: "user" }).pipe(Effect.orDie);
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
+    expect(yield* store.meta(key)).toBe(prior);
+    yield* store.setKeepOpen(id, null);
+    const update = {
+      threadId: id,
+      links: yield* store.issueLinks(id),
+      expected: yield* store.meta("completion-baseline:" + id),
+      expectedMarker: prior,
+    };
+    const pending = encode({ version: 1, reason: "verification", revision: "d".repeat(64) });
+    expect(yield* store.writeCompletion({ ...update, marker: pending })).toBe(true);
+    expect(yield* store.writeCompletion({ ...update, marker: "" })).toBe(false);
+    expect(yield* store.meta(key)).toBe(pending);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("does not install a late link observation or resurrect a transferred obligation", () =>
   Effect.gen(function* () {
     const { store, state, service, link, shell, event } = yield* fixture();
