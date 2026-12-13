@@ -5,14 +5,23 @@
  * reads and writes rows, so every caller (MCP tools, HTTP routes, jobs, the
  * legacy import) shares one copy of the persistence code.
  */
+import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+
+import {
+  encodeForkIntent,
+  readCompletionIntents,
+  type CompletionIntent,
+} from "./T4ThreadContext.ts";
 
 export type T4HandoffKind = "handoff" | "spawn";
 
@@ -89,6 +98,8 @@ export interface T4ReleaseRow {
   readonly issue: string | null;
   readonly state: T4ReleaseState;
   readonly commitSha: string | null;
+  readonly releaseId?: string | null;
+  readonly deployedSha?: string | null;
   readonly note: string | null;
   readonly queuedAt: string;
   readonly mergedAt: string | null;
@@ -109,6 +120,7 @@ export interface T4ReleaseUpdate {
   readonly note?: string | undefined;
   readonly at?: string | undefined;
   readonly releaseId?: string | undefined;
+  readonly deployedSha?: string | undefined;
   readonly deployedAt?: string | undefined;
 }
 
@@ -153,6 +165,8 @@ export const applyReleaseUpdate = (
           updatedAt: at,
         }
       : existing;
+  const shipment =
+    state !== "shipped" ? undefined : existing?.state === "shipped" ? existing : update;
   // held and failed stamp nothing: a hold can come before or after the merge.
   const reached = (target: "merged" | "staging") =>
     target === "merged"
@@ -166,6 +180,11 @@ export const applyReleaseUpdate = (
     ownerTitle: update.ownerTitle ?? base.ownerTitle,
     issue: update.issue ?? base.issue,
     commitSha: update.commitSha ?? base.commitSha,
+    releaseId: shipment?.releaseId ?? null,
+    deployedSha:
+      shipment?.deployedSha && /^[a-f0-9]{40}$/.test(shipment.deployedSha)
+        ? shipment.deployedSha
+        : null,
     note:
       update.note ?? (update.state !== undefined && update.state !== base.state ? null : base.note),
     mergedAt: base.mergedAt ?? (reached("merged") ? at : null),
@@ -274,6 +293,14 @@ export interface T4StoreShape {
     identifier: string,
   ) => Effect.Effect<ReadonlyArray<T4IssueLink>, StoreError>;
   readonly linkIssue: (link: T4IssueLink) => Effect.Effect<boolean, StoreError>;
+  readonly writeCompletion: (input: {
+    readonly threadId: string;
+    readonly links: ReadonlyArray<T4IssueLink>;
+    readonly expected: string | undefined;
+    readonly baseline?: string;
+    readonly expectedMarker?: string | undefined;
+    readonly marker?: string;
+  }) => Effect.Effect<boolean, StoreError>;
   readonly transferLinearIssues: (input: {
     readonly sourceThreadId: string;
     readonly targetThreadId: string;
@@ -313,6 +340,7 @@ export interface T4StoreShape {
   /** A release manager's queue: rows not shipped, plus those shipped since `shippedSince`. */
   readonly releaseQueue: (input?: {
     readonly projectId?: string | undefined;
+    readonly ownerThreadId?: string | undefined;
     readonly shippedSince?: string | undefined;
   }) => Effect.Effect<ReadonlyArray<T4ReleaseRow>, StoreError>;
   readonly releaseStates: (
@@ -457,6 +485,7 @@ interface ReleaseDbRow {
   readonly merged_at: string | null;
   readonly staged_at: string | null;
   readonly shipped_at: string | null;
+  readonly deployed_sha: string | null;
   readonly release_id: string | null;
   readonly deployed_at: string | null;
   readonly updated_at: string;
@@ -471,6 +500,8 @@ const releaseOf = (row: ReleaseDbRow): T4ReleaseRow => ({
   issue: row.issue,
   state: isReleaseState(row.state) ? row.state : "queued",
   commitSha: row.commit_sha,
+  deployedSha: row.deployed_sha,
+  releaseId: row.release_id,
   note: row.note,
   queuedAt: row.queued_at,
   mergedAt: row.merged_at,
@@ -484,6 +515,7 @@ const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const crypto = yield* SecureRandom.SecureRandom;
+  const hashes = yield* Digest.Digest;
   const newId = crypto.uuidV4().pipe(
     Effect.orDie,
     Effect.map((uuid) => uuid.replaceAll("-", "").slice(0, 10)),
@@ -649,22 +681,131 @@ const make = Effect.gen(function* () {
     "T4Store.transferLinearIssues",
   )(function* ({ sourceThreadId, targetThreadId, forkedAt }) {
     if (sourceThreadId === targetThreadId) return;
+    const links = (yield* issueLinks(sourceThreadId)).filter(
+      (link) => link.provider === "linear" && link.linkedAt <= forkedAt,
+    );
+    if (!links.length) return;
+    const sourceId = ThreadId.make(sourceThreadId);
+    const projection = yield* Effect.serviceOption(SqlClient.SqlClient);
+    // Read only T3 here, before entering the t4 transaction. Fork replay uses the original cutoff.
+    const authority =
+      Option.isSome(projection) && projection.value !== sql
+        ? yield* readCompletionIntents([sourceId], {
+            store: { meta },
+            through: forkedAt,
+            links,
+          }).pipe(
+            Effect.provideService(SqlClient.SqlClient, projection.value),
+            Effect.provideService(Digest.Digest, hashes),
+            Effect.map((values) => values.get(sourceId)),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
     yield* sql.withTransaction(
       Effect.gen(function* () {
-        yield* sql`
+        const accepted = yield* sql<{ readonly identifier: string; readonly linked_at: string }>`
           INSERT INTO t4_issue_links (thread_id, provider, identifier, url, title, linked_at)
           SELECT ${targetThreadId}, provider, identifier, url, title, linked_at
           FROM t4_issue_links
           WHERE thread_id = ${sourceThreadId} AND provider = 'linear' AND linked_at <= ${forkedAt}
           ON CONFLICT (thread_id, provider, identifier) DO NOTHING
+          RETURNING identifier, linked_at
         `;
+        if (!accepted.length) return;
         yield* sql`
           DELETE FROM t4_issue_links
           WHERE thread_id = ${sourceThreadId} AND provider = 'linear' AND linked_at <= ${forkedAt}
+            AND ${sql.in(
+              "identifier",
+              accepted.map((row) => row.identifier),
+            )}
         `;
+        // Forked threads do not inherit the source's projection rows. Carry only the
+        // authority for accepted issues, without user text or release verification.
+        const fork = "completion-fork:" + targetThreadId;
+        if (!(yield* meta(fork))) {
+          const work: Record<string, NonNullable<CompletionIntent["work"]>[string]> = {};
+          const dispositions: Record<
+            string,
+            NonNullable<CompletionIntent["dispositions"]>[string]
+          > = {};
+          const first = accepted.map((row) => row.linked_at).toSorted()[0];
+          for (const { identifier, linked_at } of accepted) {
+            const general = linked_at === first ? authority?.work?.["*"] : undefined;
+            const target = authority?.work?.[identifier];
+            const latest = general && general.at > (target?.at ?? "") ? general : target;
+            if (latest) work[identifier] = latest;
+            if (!authority) work[identifier] = { at: forkedAt, assigned: true };
+            const disposition = authority?.dispositions?.[identifier];
+            if (disposition) dispositions[identifier] = disposition;
+          }
+          yield* setMeta(
+            fork,
+            encodeForkIntent({
+              intent: authority?.intent ?? "none",
+              at: authority?.at ?? forkedAt,
+              ...(!authority ? { unavailable: true } : {}),
+              work,
+              dispositions,
+            }),
+          );
+        }
+        if ((yield* issueLinks(sourceThreadId)).some((link) => link.provider === "linear")) return;
+        // Only a real accepted fork carries unresolved scope. A replay or a destination
+        // with its own obligation must never overwrite either owner's evidence.
+        const open = `completion-open:${sourceThreadId}`;
+        const target = `completion-open:${targetThreadId}`;
+        const source = `completion-baseline:${sourceThreadId}`;
+        const baseline = `completion-baseline:${targetThreadId}`;
+        if ((yield* meta(target)) || (yield* meta(baseline))) return;
+        const marker = yield* meta(open);
+        if (marker) {
+          const scope =
+            yield* sql`SELECT 1 WHERE json_valid(${marker}) AND json_extract(${marker}, '$.reason') = 'scope'`;
+          if (!scope.length) return;
+          yield* setMeta(target, marker);
+          yield* sql`DELETE FROM t4_meta WHERE key = ${open}`;
+        }
+        const observed = yield* meta(source);
+        if (observed) {
+          yield* setMeta(baseline, observed);
+          yield* sql`DELETE FROM t4_meta WHERE key = ${source}`;
+        }
       }),
     );
   });
+
+  // A helper may finish after a fork, unlink or newer observation.
+  const writeCompletion: T4StoreShape["writeCompletion"] = ({
+    threadId,
+    links,
+    expected,
+    baseline,
+    expectedMarker,
+    marker,
+  }) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const key = `completion-baseline:${threadId}`;
+        if ((yield* meta(key)) !== expected) return false;
+        if (marker !== undefined && (yield* meta(`completion-open:${threadId}`)) !== expectedMarker)
+          return false;
+        const current = (yield* issueLinks(threadId)).filter((link) => link.provider === "linear");
+        if (
+          current.length !== links.length ||
+          current.some(
+            (link) =>
+              !links.some(
+                (old) => link.identifier === old.identifier && link.linkedAt === old.linkedAt,
+              ),
+          )
+        )
+          return false;
+        if (baseline !== undefined) yield* setMeta(key, baseline);
+        if (marker !== undefined) yield* setMeta(`completion-open:${threadId}`, marker);
+        return true;
+      }),
+    );
 
   const unlinkIssue: T4StoreShape["unlinkIssue"] = (input) =>
     sql<{ readonly identifier: string }>`
@@ -773,16 +914,21 @@ const make = Effect.gen(function* () {
   const releaseQueue: T4StoreShape["releaseQueue"] = (input) => {
     const project =
       input?.projectId === undefined ? sql`` : sql`AND project_id = ${input.projectId}`;
+    const owner =
+      input?.ownerThreadId === undefined
+        ? sql``
+        : sql`AND owner_thread_id = ${input.ownerThreadId}`;
+    const index = input?.ownerThreadId === undefined ? sql`INDEXED BY t4_release_recent` : sql``;
     const recent =
       input?.shippedSince === undefined
         ? sql``
         : sql`
       UNION ALL
-      SELECT * FROM t4_release_queue INDEXED BY t4_release_recent
-      WHERE state = 'shipped' AND shipped_at >= ${input.shippedSince} ${project}
+      SELECT * FROM t4_release_queue ${index}
+      WHERE state = 'shipped' AND shipped_at >= ${input.shippedSince} ${project} ${owner}
     `;
     return sql<ReleaseDbRow>`
-      SELECT * FROM t4_release_queue WHERE state != 'shipped' ${project}
+      SELECT * FROM t4_release_queue WHERE state != 'shipped' ${project} ${owner}
       ${recent}
       ORDER BY queued_at, project_id, pr
     `.pipe(Effect.map((rows) => rows.map(releaseOf)));
@@ -882,11 +1028,11 @@ const make = Effect.gen(function* () {
         yield* sql`
           INSERT OR REPLACE INTO t4_release_queue
             (project_id, pr, title, owner_thread_id, owner_title, issue, state, commit_sha, note,
-             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at)
+             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at, deployed_sha)
           VALUES (${row.projectId}, ${row.pr}, ${row.title}, ${row.ownerThreadId}, ${row.ownerTitle},
                   ${row.issue}, ${row.state}, ${row.commitSha}, ${row.note}, ${row.queuedAt},
                   ${row.mergedAt}, ${row.stagedAt}, ${row.shippedAt}, ${row.updatedAt},
-                  ${shipment?.releaseId ?? null}, ${shipment?.deployedAt ?? null})
+                  ${row.releaseId ?? null}, ${shipment?.deployedAt ?? null}, ${row.deployedSha ?? null})
         `;
         return row;
       }),
@@ -1104,6 +1250,7 @@ const make = Effect.gen(function* () {
     issueLinks,
     issueLinksFor,
     linkIssue,
+    writeCompletion,
     transferLinearIssues,
     unlinkIssue,
     settleRequests,

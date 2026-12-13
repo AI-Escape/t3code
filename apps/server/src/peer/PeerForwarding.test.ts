@@ -40,6 +40,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as T4Settle from "../t4/T4Settle.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -58,6 +59,8 @@ const boxRun = RunId.make("run:box-auto");
 
 /** What B's thread service was asked to do. */
 interface Seen {
+  readonly closureChecks: ReadonlyArray<ThreadId>;
+  readonly held?: boolean;
   readonly sends: ReadonlyArray<ThreadManagement.ThreadManagementSendInput>;
   readonly waits: ReadonlyArray<ThreadManagement.ThreadManagementWaitInput>;
   readonly reads: ReadonlyArray<ProjectionTimelinePageOptions>;
@@ -68,6 +71,7 @@ interface Seen {
   readonly stops: ReadonlyArray<string>;
 }
 const nothingSeen: Seen = {
+  closureChecks: [],
   sends: [],
   waits: [],
   reads: [],
@@ -248,7 +252,23 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
     ).pipe(
       Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
       Layer.provide(NodeCrypto.layer),
-      Layer.provide(boxThreads(seen, linkSession)),
+      Layer.provide(
+        Layer.merge(
+          boxThreads(seen, linkSession),
+          Layer.mock(T4Settle.T4Settle)({
+            authorize: (thread) =>
+              Effect.gen(function* () {
+                const state = yield* Ref.updateAndGet(seen, (value) => ({
+                  ...value,
+                  closureChecks: [...value.closureChecks, thread.id],
+                }));
+                if (state.held)
+                  return yield* new T4Settle.T4SettleRefusal({ refused: "Still held" });
+                return Effect.succeed(true);
+              }),
+          }),
+        ),
+      ),
       Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
       Layer.provide(boxLaunches(seen)),
       Layer.provide(
@@ -713,6 +733,16 @@ it.effect("runs any tool that takes a linked environment there", () =>
         action: "archive",
       });
       expect(archived.isError).toBe(false);
+      expect((yield* Ref.get(seen)).closureChecks).toEqual([boxThread]);
+      expect((yield* Ref.get(seen)).stops).toEqual([`thread.archive ${boxThread}`]);
+      yield* Ref.update(seen, (value) => ({ ...value, held: true }));
+      const refused = yield* a.call("thread:laptop-full", "t3_thread_organize", {
+        environmentId: box.environmentId,
+        threadId: boxThread,
+        action: "archive",
+      });
+      expect(failureOf(refused)).toMatchObject({ code: "invalid_request" });
+      expect((yield* Ref.get(seen)).closureChecks).toEqual([boxThread, boxThread]);
       expect((yield* Ref.get(seen)).stops).toEqual([`thread.archive ${boxThread}`]);
       // A cursorless read from here gets the newest page there, as it does locally.
       const read = yield* a.call("thread:laptop-full", "t3_thread_read", {

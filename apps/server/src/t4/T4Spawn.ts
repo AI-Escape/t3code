@@ -12,6 +12,7 @@ import * as Random from "effect/Random";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { sharedKeywords } from "./T4ThreadContext.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import {
@@ -102,29 +103,7 @@ const make = () => {
 
 export const layer = Layer.sync(T4Spawn, make);
 
-const COMMON_WORDS = new Set(
-  "with from into that this when then than them they have make adds update thread work about after before more less only each does dont should still also fork".split(
-    " ",
-  ),
-);
-/** A title's distinctive words: issue ids and common words left out. */
-const titleKeywords = (title: string): ReadonlySet<string> =>
-  new Set(
-    (
-      title
-        .toLowerCase()
-        .replace(/\b[a-z]+-\d+\b/g, " ")
-        .match(/[a-z][a-z0-9]{3,}/g) ?? []
-    ).filter((word) => !COMMON_WORDS.has(word)),
-  );
-
-/** The words two titles share, when they share enough to look like the same work. */
-export const sharedKeywords = (left: string, right: string): ReadonlyArray<string> => {
-  const a = titleKeywords(left);
-  const b = titleKeywords(right);
-  const shared = [...a].filter((word) => b.has(word));
-  return shared.length >= 2 && shared.length * 2 >= Math.min(a.size, b.size) ? shared : [];
-};
+export { sharedKeywords };
 
 function spawnFooter(parent: Shell, parentIsReleaseManager: boolean): string {
   const ref = shortId(parent.id);
@@ -328,8 +307,9 @@ export const afterLaunch = Effect.fn("t4.afterLaunch")(function* (input: {
 }) {
   const store = yield* T4Store.T4Store;
   const linkedAt = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+  const identifiers: string[] = [];
   for (const identifier of normalizeIssues(input.issues)) {
-    yield* store.linkIssue({
+    const linked = yield* store.linkIssue({
       threadId: input.threadId,
       provider: "linear",
       identifier,
@@ -337,6 +317,7 @@ export const afterLaunch = Effect.fn("t4.afterLaunch")(function* (input: {
       title: null,
       linkedAt,
     });
+    if (linked) identifiers.push(identifier);
   }
   if (input.caller !== undefined) {
     yield* store.recordHandoff({
@@ -348,4 +329,5 @@ export const afterLaunch = Effect.fn("t4.afterLaunch")(function* (input: {
       summary: ((input.message ?? "").split("\n")[0] ?? "").slice(0, 160),
     });
   }
+  return { threadId: input.threadId, identifiers, linkedAt };
 });

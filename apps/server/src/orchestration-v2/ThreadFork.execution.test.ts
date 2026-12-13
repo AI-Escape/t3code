@@ -33,6 +33,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as T4Sql from "../t4/T4Sql.ts";
 import * as T4Store from "../t4/T4Store.ts";
 
@@ -126,6 +127,36 @@ it.effect("a persisted fork takes its parent's Linear links while PR watching st
             contextHandoffId: null,
           },
         },
+        {
+          id: EventId.make("fork-watch-pause"),
+          type: "turn-item.updated",
+          threadId: sourceThreadId,
+          runId: sourceRunId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("fork-watch-pause"),
+            threadId: sourceThreadId,
+            runId: sourceRunId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            messageId: MessageId.make("fork-watch-source-message"),
+            text: "Pause this project.",
+            attachments: [],
+          },
+        },
       ],
     });
     yield* orchestrator.dispatch({
@@ -157,6 +188,7 @@ it.effect("a persisted fork takes its parent's Linear links while PR watching st
     assert.deepEqual(yield* issues.issueLinksFor("linear", issue.identifier), [
       { ...issue, threadId: targetThreadId },
     ]);
+    assert.include(yield* issues.meta("completion-fork:" + targetThreadId), '"intent":"pause"');
     assert.deepEqual(fork.pullRequests, [
       {
         ...key,
@@ -224,6 +256,7 @@ it.effect("a persisted fork takes its parent's Linear links while PR watching st
   }).pipe(
     Effect.provide(
       forkCases[0]!.layer.pipe(
+        Layer.provide(SqlitePersistence.layerMemory),
         Layer.provideMerge(
           T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory), Layer.provide(NodeCrypto.layer)),
         ),

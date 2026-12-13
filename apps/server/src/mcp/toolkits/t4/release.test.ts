@@ -479,6 +479,7 @@ it.effect(
           {
             pr: 2340,
             state: "shipped",
+            commit: "b".repeat(40),
             note: "Live in production through the combined t4 release.",
           },
           {
@@ -510,6 +511,11 @@ it.effect(
       const recent = yield* call(RM, "release_queue", { all: true });
       expect(recent.body.entries.map((e: { pr: number }) => e.pr)).toEqual([2340, 2341, 2399]);
       expect(recent.body.entries[0]).toMatchObject({ commit: "abc1234", state: "shipped" });
+      const batch = yield* store.releaseQueue({ ownerThreadId: OWNER, shippedSince: "" });
+      expect(batch).toMatchObject([
+        { pr: 2340, commitSha: "abc1234", deployedSha: "b".repeat(40) },
+        { pr: 2341, deployedSha: null },
+      ]);
       const history = yield* store.releaseHistory({ limit: 1 });
       expect(history).toMatchObject({
         releases: [{ confirmed: true, items: [{ pr: 2340 }, { pr: 2341 }] }],
