@@ -680,12 +680,20 @@ const make = Effect.gen(function* () {
     "T4Store.transferLinearIssues",
   )(function* ({ sourceThreadId, targetThreadId, forkedAt }) {
     if (sourceThreadId === targetThreadId) return;
+    const links = (yield* issueLinks(sourceThreadId)).filter(
+      (link) => link.provider === "linear" && link.linkedAt <= forkedAt,
+    );
+    if (!links.length) return;
     const sourceId = ThreadId.make(sourceThreadId);
     const projection = yield* Effect.serviceOption(SqlClient.SqlClient);
     // Read only T3 here, before entering the t4 transaction. Fork replay uses the original cutoff.
     const authority =
       Option.isSome(projection) && projection.value !== sql
-        ? yield* readCompletionIntents([sourceId], { store: { meta }, through: forkedAt }).pipe(
+        ? yield* readCompletionIntents([sourceId], {
+            store: { meta },
+            through: forkedAt,
+            links,
+          }).pipe(
             Effect.provideService(SqlClient.SqlClient, projection.value),
             Effect.provideService(Digest.Digest, hashes),
             Effect.map((values) => values.get(sourceId)),

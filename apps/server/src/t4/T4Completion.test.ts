@@ -439,6 +439,61 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect("keeps the same reminder after transfer until the requested outcomes change", () =>
+  Effect.gen(function* () {
+    const { state, store, event, service, shell, link } = yield* fixture();
+    yield* event(11, "Research the current workflow.");
+    yield* link;
+    yield* store.updateRelease(delivery);
+    state.issue.checked = 0;
+    const guard = yield* service();
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    const first = yield* store.meta("completion-open:" + id);
+    const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(14) };
+    yield* store.transferLinearIssues(fork);
+    yield* store.transferLinearIssues(fork);
+    yield* event(15, "Any update on DEMO-1?", "user", peer);
+    const fresh = yield* service();
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expect(yield* store.meta("completion-open:" + peer)).toBe(first);
+    yield* event(16, "Did this ship? Include UTF-16 export as well.", "user", peer);
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    const second = yield* store.meta("completion-open:" + peer);
+    expect(second).not.toBe(first);
+    state.issue.revision = "f".repeat(64);
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expect(yield* store.meta("completion-open:" + peer)).not.toBe(second);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps new work on the current owner when it cites another owner's issue", () =>
+  Effect.gen(function* () {
+    const { state, store, event, service, link } = yield* fixture();
+    yield* link;
+    yield* store.linkIssue({
+      threadId: peer,
+      provider: "linear",
+      identifier: "OTHER-9",
+      linkedAt: at(12),
+      url: null,
+      title: null,
+    });
+    const guard = yield* service();
+    yield* event(13, "Another owner is responsible for OTHER-9.");
+    yield* event(14, "Thanks for the quick update!");
+    expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    yield* event(15, "Implement the new export and verify its signature. Compare with OTHER-9.");
+    yield* TestClock.setTime(Date.parse(at(16)));
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    yield* event(17, "DEMO-1 covers all requested outcomes.");
+    expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    yield* event(18, "For DEMO-1 add support for UTF-16. See https://example.invalid/OTHER-9.");
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expect((yield* store.issueLinks(id)).map((row) => row.identifier)).toEqual(["DEMO-1"]);
+    expect((yield* store.issueLinks(peer)).map((row) => row.identifier)).toEqual(["OTHER-9"]);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "keeps earlier assignments across neutral pages, an unrelated request and a global pause",
   () =>
@@ -642,6 +697,12 @@ it.effect(
       yield* event(16, "Resume the remaining work");
       yield* event(17, "[T3 Code: Stop this project]");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      yield* event(18, "Stop");
+      for (let i = 0; i < 16; i++) yield* event(19 + i, "Any updates?");
+      const restarted = yield* service();
+      expect(yield* restarted.refusal(state.shell)).toBe(recovery.pause);
+      yield* event(35, "Cancel this project.");
+      expect(yield* restarted.refusal(state.shell)).toBeUndefined();
     }).pipe(Effect.provide(layer)),
 );
 
@@ -768,6 +829,7 @@ it.effect(
       yield* store.updateRelease({ ...delivery, state: "merged", commitSha: "b".repeat(40) });
       yield* store.updateRelease(delivery);
       expect(yield* guard.refusal(state.shell)).toBe(recovery.verification);
+      const firstMarker = yield* store.meta("completion-open:" + id);
       for (const wrong of [
         { projectId: "other" },
         { pr: 409 },
@@ -800,6 +862,8 @@ it.effect(
       yield* store.updateRelease({ ...delivery, releaseId: "manual:new", at: at(21) });
       yield* guard.sweep;
       expect(state.dispatched).toBe(0);
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.verification);
+      expect(yield* store.meta("completion-open:" + id)).not.toBe(firstMarker);
       state.evidence = { ...proof, releaseId: "manual:new", shippedAt: at(21), verifiedAt: at(22) };
       yield* guard.request(state.shell);
       yield* event(23, "Check the second outcome");

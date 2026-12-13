@@ -18,7 +18,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { T4StoreShape } from "./T4Store.ts";
+import type { T4IssueLink, T4StoreShape } from "./T4Store.ts";
 
 /** The fields of a turn item this reads; `OrchestrationV2TurnItem` fits it. */
 export interface ContextItem {
@@ -259,10 +259,15 @@ const narrowing =
 // Acknowledgements can be combined. Every clause must be conversational, so a
 // status question followed by a new request still counts as a change.
 function conversational(clause: string) {
-  const words = clause.trim().replace(/^please /, "");
+  const words = clause
+    .trim()
+    .replace(/^please /, "")
+    .replace(/\b[a-z][a-z0-9]*-\d+\b/g, "this")
+    .replace(/\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*/gu, "")
+    .trim();
   if (!words) return true;
   if (
-    /^(?:ok(?:ay)?|yes|thanks?(?: a lot)?|thank you|thanks? for (?:checking|the update)|appreciate it|(?:sounds|looks) good(?: to me)?|(?:good|great)(?: work| to know)?|got it|understood|that(?:'s helpful| makes sense)|approved)$/.test(
+    /^(?:ok(?:ay)?|yes|thanks?(?: a lot)?|thank you|thanks? for (?:checking|the (?:quick )?update)|appreciate it|(?:sounds|looks) good(?: to me)?|(?:good|great)(?: work| to know)?|got it|understood|that(?:'s helpful| makes sense)|approved)$/.test(
       words,
     )
   )
@@ -273,7 +278,7 @@ function conversational(clause: string) {
     )
   )
     return true;
-  return /^(?:(?:can you give me |is there )?(?:a |any )?(?:progress |status )?(?:updates?|news|status|progress)(?: on this| since yesterday)?|what(?:'s| is) the (?:current )?status|how(?:'s| is) (?:this|it) (?:going|coming along)(?: so far)?|where (?:are (?:we|things)(?: at)?(?: with (?:this|it))?|do things stand)|is it done(?: yet)?|how (?:much longer|far along are we)|are we (?:still )?on track)$/.test(
+  return /^(?:(?:can you give me |is there )?(?:a |any )?(?:progress |status )?(?:updates?|news|status|progress)(?: on this| since yesterday)?|what(?:'s| is) the (?:current )?status|how(?:'s| is) (?:this|it) (?:going|coming along)(?: so far)?|where (?:are (?:we|things)(?: at)?(?: with (?:this|it))?|do things stand)|is (?:it|this) done(?: yet)?|did (?:it|this) ship|how (?:much longer|far along are we|are we doing)|are we (?:still )?on track)$/.test(
     words,
   );
 }
@@ -287,7 +292,7 @@ function direction(text: string): CompletionIntent["intent"] {
     .replace(/^please /, "");
   if (
     /^(?:pause|hold)(?: (?:this|the) (?:thread|project|work))?(?: for now)?$/.test(words) ||
-    /^(?:keep (?:this|the) thread open|stop for now)$/.test(words)
+    /^(?:keep (?:this|the) thread open|stop(?: for now)?)$/.test(words)
   )
     return "pause";
   if (
@@ -360,7 +365,11 @@ function intendedOutcomes(text: string) {
 // without a controlling direction is incomplete evidence, not an empty history.
 export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(function* (
   ids: ReadonlyArray<ThreadId>,
-  options: { readonly store?: Pick<T4StoreShape, "meta">; readonly through?: string } = {},
+  options: {
+    readonly store?: Pick<T4StoreShape, "meta">;
+    readonly through?: string;
+    readonly links?: ReadonlyArray<T4IssueLink>;
+  } = {},
 ) {
   const sql = yield* SqlClient.SqlClient;
   const intents = new Map<string, CompletionIntent>(ids.map((id) => [id, noIntent]));
@@ -460,6 +469,19 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         intents.set(id, { ...previous, dispositions });
         continue;
       }
+      // Quoting another owner's list cannot assign it or amend the current scope.
+      const split = text.indexOf("\n");
+      if (
+        /^(?:another|the other) (?:owner|thread) (?:owns|is responsible for) [A-Z][A-Z0-9]*-\d+[.!]?$/i.test(
+          text,
+        ) ||
+        (split > 0 &&
+          /^for reference(?: only)?(?:, (?:this|here) is (?:their|the) (?:list|checklist))?[.:]?$/i.test(
+            text.slice(0, split),
+          ) &&
+          intendedOutcomes(text.slice(split + 1)))
+      )
+        continue;
       const intent = direction(text);
       if (
         intent === "pause" ||
@@ -477,11 +499,30 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         intents.set(id, { ...previous, ...latest });
         continue;
       }
-      const request = text
-        .replace(/\b(?:for example|e\.g\.|such as)[:,]?\s+[A-Z][A-Z0-9]*-\d+/gi, "")
-        .replace(/\b[A-Z][A-Z0-9]*-\d+ as (?:an? )?(?:example|reference)\b/gi, "");
-      const targets = [...new Set(request.match(/\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/g) ?? [])];
+      // A whole checklist assigns each named item. Otherwise a technical term,
+      // example or link cannot divert a request away from the actual owner.
       const outcomes = intendedOutcomes(text);
+      const references = new Set(
+        text
+          .replace(/https?:\/\/\S+/gi, "")
+          .replace(
+            /\b(?:for example|e\.g\.|such as|compare with|similar to|as in)[:,]?\s+[A-Z][A-Z0-9]*-\d+/gi,
+            "",
+          )
+          .replace(/\b[A-Z][A-Z0-9]*-\d+ (?:as (?:an? )?(?:example|reference)|alone)\b/gi, "")
+          .split(/[^A-Za-z0-9-]+/),
+      );
+      const targets = outcomes
+        ? Object.keys(outcomes)
+        : (options.links ?? [])
+            .filter(
+              (link) =>
+                link.threadId === id &&
+                link.provider === "linear" &&
+                link.linkedAt <= at &&
+                references.has(link.identifier),
+            )
+            .map((link) => link.identifier);
       const work = { ...previous.work };
       for (const target of targets.length ? targets : ["*"]) {
         const prior = work[target];

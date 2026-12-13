@@ -141,9 +141,9 @@ const make = Effect.gen(function* () {
   );
   const verifier = Option.getOrUndefined(yield* Effect.serviceOption(ReleaseVerifier));
 
-  const readIntent = (id: ThreadId) =>
+  const readIntent = (id: ThreadId, links: ReadonlyArray<T4Store.T4IssueLink>) =>
     sql
-      ? readCompletionIntents([id], { store }).pipe(
+      ? readCompletionIntents([id], { store, links }).pipe(
           Effect.provideService(Digest.Digest, hashes),
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.map((items) => items.get(id)),
@@ -163,11 +163,12 @@ const make = Effect.gen(function* () {
       (id) => !baseline?.items.some((item) => item.identifier === id),
     );
     if (!newlyLinked.length) return;
-    const intent = yield* readIntent(id);
+    const links = (yield* store.issueLinks(id)).filter((link) => link.provider === "linear");
+    const intent = yield* readIntent(id, links);
     if (!intent || intent.at > linkedAt) return;
     const issues = yield* readIssues(processes, newlyLinked);
-    if (!issues?.length || encode((yield* readIntent(id)) ?? null) !== encode(intent)) return;
-    const links = (yield* store.issueLinks(id)).filter((link) => link.provider === "linear");
+    if (!issues?.length || encode((yield* readIntent(id, links)) ?? null) !== encode(intent))
+      return;
     if (
       !newlyLinked.every((identifier) =>
         links.some((link) => link.identifier === identifier && link.linkedAt === linkedAt),
@@ -193,12 +194,12 @@ const make = Effect.gen(function* () {
   const local = Effect.fn("t4.T4Settle.local")(function* (shell: Shell) {
     const now = yield* Clock.currentTimeMillis;
     const id = shell.id;
-    const intent = yield* readIntent(id);
     const links = (yield* store.issueLinks(id))
       .filter((link) => link.provider === "linear")
       .toSorted(
         (a, b) => a.linkedAt.localeCompare(b.linkedAt) || a.identifier.localeCompare(b.identifier),
       );
+    const intent = yield* readIntent(id, links);
     const releases = yield* store.releaseQueue({ ownerThreadId: id, shippedSince: "" });
     const stored = yield* store.meta(`completion-open:${id}`);
     const marker = stored ? yield* decodeOpen(stored) : undefined;
@@ -412,9 +413,31 @@ const make = Effect.gen(function* () {
         : observed.size
           ? encode({ original, items: [...observed.values()] })
           : expected;
-      const nextMarker = open ? encode({ version: 1, reason: result.reason, revision: token }) : "";
+      // A fork changes the command fence, but a reminder for the same outstanding
+      // outcomes must survive a different worktree, owner and representation.
+      const nextMarker = open
+        ? encode({
+            version: 1,
+            reason: result.reason,
+            revision: yield* digest([
+              result.reason,
+              revision,
+              issues.map(({ identifier }) => observed.get(identifier)?.scopeAt),
+              first.goal && shell.goal?.objective,
+              verification && !scope
+                ? releases.map(({ projectId, pr, releaseId, shippedAt, deployedSha }) => [
+                    projectId,
+                    pr,
+                    releaseId,
+                    shippedAt,
+                    deployedSha,
+                  ])
+                : null,
+            ]),
+          })
+        : "";
       if (next !== expected || nextMarker !== (marker ? encode(marker) : "")) {
-        if (encode((yield* readIntent(id)) ?? null) !== encode(intent ?? null))
+        if (encode((yield* readIntent(id, links)) ?? null) !== encode(intent ?? null))
           return recovery.unavailable;
         const written = yield* store.writeCompletion({
           threadId: id,
