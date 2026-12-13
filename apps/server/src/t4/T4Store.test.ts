@@ -15,6 +15,46 @@ const layer = T4Store.layer.pipe(
 );
 
 describe("T4Store", () => {
+  it.effect("walks complete families past held pages and skips an oversized component", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      for (let i = 0; i < 66; i++) {
+        yield* store.recordHandoff({
+          kind: "spawn",
+          fromThreadId: "a",
+          toThreadId: "branch-" + i,
+          fromTitle: "",
+          projectId: "p",
+          summary: "",
+        });
+      }
+      for (const [from, to] of [
+        ["b", "c"],
+        ["c", "d"],
+        ["d", "b"],
+        ["z", "y"],
+      ] as const) {
+        yield* store.recordHandoff({
+          kind: "handoff",
+          fromThreadId: from,
+          toThreadId: to,
+          fromTitle: "",
+          projectId: "p",
+          summary: "",
+        });
+      }
+      for (const id of ["a", "b", "c", "d", "out", "outcome"]) {
+        yield* store.setMeta("completion-open:" + id, "pending");
+      }
+      yield* store.setMeta("completion-open:out", "");
+      assert.isUndefined(yield* store.meta("completion-open:out"));
+      assert.deepEqual([...(yield* store.recoveryPage())].sort(), ["b", "c", "d"]);
+      assert.deepEqual([...(yield* store.recoveryPage())].sort(), ["outcome", "y", "z"]);
+      yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
+      assert.deepEqual([...(yield* store.recoveryWaits(["b", "c"]))], ["c"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("keeps one open handoff per (from, to) and settles it", () =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;

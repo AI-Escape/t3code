@@ -1,0 +1,542 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2ThreadShell,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as Registry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as Harness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as T4Config from "./T4Config.ts";
+import * as T4Ledger from "./T4Ledger.ts";
+import { selectRecoveries, sweep } from "./T4Recovery.ts";
+import * as T4Sql from "./T4Sql.ts";
+import * as T4Store from "./T4Store.ts";
+
+const instanceId = ProviderInstanceId.make("codex");
+const adapter = {
+  instanceId,
+  driver: ProviderDriverKind.make("codex"),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("Provider must stay offline"),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const database = Sqlite.layerMemory;
+const fixture = Layer.mergeAll(
+  Receipts.layer.pipe(Layer.provideMerge(database)),
+  T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory)),
+  Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer)));
+
+const app = Layer.mergeAll(
+  fixture,
+  Harness.layerWithRegistry({ name: "owner-recovery" }, Registry.layerFromAdapters([adapter]), {
+    databaseLayer: database,
+    runEffectWorker: false,
+    recoverOnStartup: false,
+  }),
+);
+
+const bind = (
+  methods: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "dispatch" | "getShellSnapshot"
+  >,
+) =>
+  T4Ledger.layer.pipe(
+    Layer.provideMerge(Layer.mock(ThreadManagement.ThreadManagementService)(methods)),
+  );
+
+const ask = (fromThreadId: string, toThreadId: string) => ({
+  kind: "handoff" as const,
+  fromThreadId,
+  toThreadId,
+  projectId: "p",
+  fromTitle: "private-title",
+  summary: "private-summary",
+});
+
+const open = (revision: string) => JSON.stringify({ version: 1, reason: "verification", revision });
+
+it.effect("breaks an idle PM cycle once through the scheduler and real command store", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const store = yield* T4Store.T4Store;
+    const pm = ThreadId.make("pm");
+    const child = ThreadId.make("child");
+    const solo = ThreadId.make("solo");
+    const busy = ThreadId.make("busy");
+    for (const threadId of [pm, child, solo, busy]) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-" + threadId),
+        threadId,
+        projectId: ProjectId.make("p"),
+        title: "private-title",
+        modelSelection: { instanceId, model: "gpt-5.1-codex" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    yield* store.setThreadRole(pm, "pm");
+    yield* store.recordHandoff({ ...ask(pm, child), kind: "spawn" });
+    yield* store.recordHandoff(ask(child, pm));
+    yield* TestClock.adjust("595 seconds");
+    const sent = () => orchestrator.getThreadRecords(pm, ["messages", "runs"]);
+    let dispatches = 0;
+    const layer = bind({
+      getShellSnapshot: orchestrator.getShellSnapshot,
+      dispatch: (command) =>
+        Effect.gen(function* () {
+          dispatches++;
+          if (dispatches === 1)
+            yield* store.setKeepOpen(child, { at: "now", by: "user" }).pipe(Effect.orDie);
+          if (command.type === "message.dispatch" && command.threadId === solo)
+            yield* orchestrator.dispatch({
+              type: "thread.settle",
+              commandId: CommandId.make("settle-solo"),
+              threadId: solo,
+            });
+          if (command.type === "message.dispatch" && command.threadId === busy)
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("user-command"),
+              messageId: MessageId.make("user-message"),
+              threadId: busy,
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+              text: "resume",
+              attachments: [],
+            });
+          return yield* orchestrator.dispatch(command);
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const ticks = yield* Queue.unbounded<void>();
+      const scheduler = yield* Scheduler.Scheduler;
+      yield* scheduler.register(
+        "recovery",
+        sweep.pipe(Effect.ensuring(Queue.offer(ticks, undefined))),
+      );
+      yield* Queue.take(ticks);
+      assert.equal(dispatches, 0);
+      yield* TestClock.adjust("5 seconds");
+      yield* Queue.take(ticks);
+      assert.equal(dispatches, 1);
+      assert.lengthOf((yield* sent()).messages, 0);
+      yield* store.setKeepOpen(child, null);
+      yield* TestClock.adjust("5 seconds");
+      yield* Queue.take(ticks);
+    }).pipe(Effect.provide(Layer.merge(layer, Scheduler.layer)));
+    const { messages, runs } = yield* sent();
+    assert.lengthOf(messages, 1);
+    assert.lengthOf(runs, 1);
+    assert.equal(messages[0]!.createdBy, "system");
+    assert.include(messages[0]!.text, "t3_owed");
+    assert.notInclude(messages[0]!.text, "private");
+    assert.lengthOf((yield* orchestrator.getThreadRecords(child, ["messages"])).messages, 0);
+    assert.lengthOf(yield* store.openHandoffs(), 2);
+    yield* sweep.pipe(Effect.provide(layer));
+    assert.equal(dispatches, 2);
+    yield* store.setMeta("completion-open:solo", open("solo"));
+    yield* sweep.pipe(Effect.provide(layer));
+    assert.equal(dispatches, 3);
+    const retired = yield* orchestrator.getThreadRecords(solo, ["messages", "runs"]);
+    assert.equal(retired.thread.settledOverride, "settled");
+    assert.isEmpty(retired.messages);
+    assert.isEmpty(retired.runs);
+    yield* store.setMeta("completion-open:busy", open("busy"));
+    yield* sweep.pipe(Effect.provide(layer));
+    assert.equal(dispatches, 4);
+    const active = yield* orchestrator.getThreadRecords(busy, ["messages", "runs"]);
+    assert.deepEqual(
+      active.messages.map((item) => item.createdBy),
+      ["user"],
+    );
+    assert.deepEqual(
+      active.runs.map((run) => run.status),
+      ["starting"],
+    );
+  }).pipe(Effect.provide(app)),
+);
+
+const idle = (id: string): OrchestrationV2ThreadShell => ({
+  ...liveThreadShell(ThreadId.make(id), { activeRunId: null }),
+  status: "completed",
+  latestRunCompletedAt: DateTime.makeUnsafe(0),
+});
+
+type Methods = ThreadManagement.ThreadManagementService["Service"];
+function shells(threads: ReadonlyArray<OrchestrationV2ThreadShell>): Methods["getShellSnapshot"] {
+  return (options) =>
+    Effect.sync(() => ({
+      schemaVersion: 2,
+      snapshotSequence: 0,
+      archivedThreads: [],
+      threads: threads.filter(
+        (t) =>
+          options?.location === "active" &&
+          options.threadIds?.includes(t.id) &&
+          !t.archivedAt &&
+          !t.deletedAt,
+      ),
+    }));
+}
+
+it.effect(
+  "deduplicates overlapping scans and repeats only a new outcome after service restart",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      yield* store.setMeta("completion-open:solo", open("private-revision"));
+      yield* TestClock.adjust("11 minutes");
+      const commands: string[] = [];
+      const restart = () =>
+        sweep.pipe(
+          Effect.provide(
+            bind({
+              getShellSnapshot: shells([idle("solo")]),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command.commandId);
+                  return { sequence: 1, storedEvents: [] };
+                }),
+            }),
+          ),
+        );
+      yield* Effect.all([restart(), restart()], { concurrency: 2 });
+      yield* TestClock.adjust("2 hours");
+      yield* restart();
+      assert.lengthOf(commands, 1);
+      assert.notInclude(commands[0]!, "private");
+      yield* store.setMeta("completion-open:solo", "");
+      yield* restart();
+      yield* store.setMeta(
+        "completion-open:solo",
+        JSON.stringify({ version: 1, reason: "scope", revision: "next" }),
+      );
+      yield* restart();
+      assert.equal(new Set(commands).size, 2);
+    }).pipe(Effect.provide(fixture)),
+);
+
+it("chooses a debtor inside the cycle, never an upstream PM or an incomplete path", () => {
+  const threads = ["a", "b", "c", "d"].map((id) => ({ id, blocked: false, pm: id === "a" }));
+  const handoffs = [
+    ["a", "b"],
+    ["b", "c"],
+    ["c", "d"],
+    ["d", "c"],
+  ].map(([from, to]) => ({
+    id: from!,
+    fromThreadId: from!,
+    toThreadId: to!,
+  }));
+  const first = selectRecoveries({ threads, handoffs });
+  assert.lengthOf(first, 1);
+  assert.equal(first[0]!.threadId, "c");
+  assert.equal(first[0]!.reason, "cycle");
+  assert.deepEqual(
+    selectRecoveries({ threads: threads.toReversed(), handoffs: handoffs.toReversed() }),
+    first,
+  );
+  assert.equal(
+    selectRecoveries({ threads: threads.slice(2), handoffs: handoffs.slice(2) })[0]?.incident,
+    first[0]!.incident,
+  );
+  assert.isEmpty(selectRecoveries({ threads: threads.slice(1), handoffs }));
+  assert.isEmpty(selectRecoveries({ threads, handoffs: [] }));
+});
+
+it.effect("keeps coordinated work quiet while a separate assignment proceeds", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    const owners = ["pm", "child", "ci", "held", "rm", "requester", "debtor", "observer"].map(idle);
+    yield* store.setReleaseManager("p", "rm");
+    yield* store.setThreadRole("pm", "pm");
+    yield* store.recordHandoff(ask("pm", "child"));
+    yield* store.recordHandoff(ask("pm", "ci"));
+    yield* store.recordHandoff(ask("child", "pm"));
+    yield* store.recordHandoff(ask("held", "rm"));
+    yield* store.setMeta("completion-open:held", open("still-held"));
+    yield* store.recordHandoff(ask("requester", "debtor"));
+    yield* store.setMeta("workflow-run-watches", '[{"threadId":"ci"}]');
+    yield* TestClock.adjust("11 minutes");
+    const sent: string[] = [];
+    const run = sweep.pipe(
+      Effect.provide(
+        bind({
+          getShellSnapshot: shells(owners),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type === "message.dispatch") sent.push(command.threadId);
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+      ),
+    );
+    yield* run;
+    assert.deepEqual(sent, ["debtor"]);
+    yield* store.setMeta("workflow-run-watches", "[]");
+    yield* store.settleHandoffs({ fromThreadId: "pm", toThreadId: "ci" });
+    yield* run;
+    yield* run;
+    assert.deepEqual(sent, ["debtor", "pm"]);
+    yield* store.recordHandoff(ask("observer", "requester"));
+    yield* TestClock.adjust("12 minutes");
+    yield* run;
+    yield* run;
+    assert.deepEqual(sent, ["debtor", "pm"]);
+  }).pipe(Effect.provide(fixture)),
+);
+
+it.effect("leaves stopped, active, held, externally waiting, released and dead peers alone", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    const sql = yield* SqlClient.SqlClient;
+    const owners = [idle("pm"), idle("child")];
+    yield* store.recordHandoff(ask("pm", "child"));
+    yield* TestClock.adjust("15 minutes");
+    let sends = 0;
+    const run = sweep.pipe(
+      Effect.provide(
+        bind({
+          getShellSnapshot: shells(owners),
+          dispatch: () =>
+            Effect.sync(() => {
+              sends++;
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+      ),
+    );
+    const at = yield* DateTime.now;
+    const holds: ReadonlyArray<Partial<OrchestrationV2ThreadShell>> = [
+      { status: "running" },
+      { status: "queued" },
+      { status: "waiting" },
+      { status: "preparing" },
+      { status: "interrupted" },
+      { status: "cancelled" },
+      { status: "failed" },
+      { latestRunStopRequested: true },
+      { latestRunCompletedAt: at },
+      { latestUserMessageAt: at },
+      { snoozedUntil: DateTime.add(at, { minutes: 15 }) },
+      { settledOverride: "settled" },
+      { archivedAt: at },
+      { deletedAt: at },
+      { blockedOnThreadWait: true },
+      { runningSubagentCount: 1 },
+      { pendingRuntimeRequest: { kind: "user_input" } as never },
+      { pendingRuntimeRequest: { kind: "command" } as never },
+      { pullRequests: [{ number: 42, watch: {} } as never] },
+      { pendingBackgroundTasks: [{ kind: "command" } as never] },
+      { goal: { status: "paused", objective: "private" } },
+      { delegatedFrom: {} as never },
+      { worktreePath: "/missing/synthetic/recovery-worktree" },
+    ];
+    for (const hold of holds) {
+      owners[1] = { ...idle("child"), ...hold };
+      yield* run;
+      assert.equal(sends, 0);
+    }
+    owners[1] = idle("child");
+    owners[0] = { ...idle("pm"), settledOverride: "settled" };
+    yield* run;
+    owners[0] = idle("pm");
+    for (const key of ["workflow-commit-watches", "reply-watches"]) {
+      yield* store.setMeta(key, '[{"threadId":"pm"}]');
+      yield* run;
+      yield* store.setMeta(key, "[]");
+    }
+    yield* store.setSettleRequest("pm", "now");
+    yield* run;
+    yield* store.clearSettleRequest("pm");
+    yield* store.addReleaseWaiter({ projectId: "p", pr: 4, threadId: "child" });
+    yield* run;
+    yield* store.removeReleaseWaiter({ projectId: "p", pr: 4, threadId: "child" });
+    for (const state of ["queued", "merged", "staging", "held"] as const) {
+      yield* store.updateRelease({ projectId: "p", pr: 42, state, ownerThreadId: "child" });
+      yield* run;
+    }
+    yield* store.updateRelease({ projectId: "p", pr: 42, state: "shipped" });
+    yield* sql`INSERT INTO scheduled_tasks(task_id,title,prompt,enabled,schedule_json,project_id,
+        thread_id,workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,
+        created_by,creation_source,created_at,updated_at,next_run_at,last_run_status,run_count)
+      VALUES ('s','x','private',1,'{}','p','child','{}','{}','default','default','user','web','now','now','later','idle',0)`;
+    yield* run;
+    yield* sql`DELETE FROM scheduled_tasks WHERE task_id='s'`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+      VALUES ('held','pm',1,'codex','queued','now','{"queueHeld":true}')`;
+    yield* run;
+    yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id='held'`;
+    const user = {
+      id: "pause",
+      threadId: "child",
+      messageId: "test",
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "web",
+      inputIntent: "steer",
+      text: "Pause this project",
+      attachments: [],
+      ordinal: 1,
+      status: "completed",
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      title: null,
+      driver: null,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      completedAt: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+      VALUES ('pause','child',1,'user_message','completed','now',${JSON.stringify(user)})`;
+    yield* run;
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status='pending', payload_json=${JSON.stringify({ ...user, status: "pending", text: "Resume this project" })}
+      WHERE turn_item_id='pause'`;
+    yield* run;
+    assert.equal(sends, 0);
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status='completed', payload_json=${JSON.stringify({ ...user, text: "Resume this project" })}
+      WHERE turn_item_id='pause'`;
+    yield* run;
+    assert.equal(sends, 1);
+  }).pipe(Effect.provide(fixture)),
+);
+
+it.effect("cancels after claim on reassignment, completion or a late watch", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    const id = "completion-open:solo";
+    yield* store.setMeta(id, open("milestone"));
+    yield* store.recordHandoff(ask("pm", "a"));
+    yield* TestClock.adjust("12 minutes");
+    const owners = ["solo", "pm", "a", "b"].map(idle);
+    const snapshot = shells(owners);
+    const sent: string[] = [];
+    let reads = 0;
+    const run = sweep.pipe(
+      Effect.provide(
+        bind({
+          getShellSnapshot: (options) =>
+            Effect.gen(function* () {
+              reads++;
+              if (reads === 2) {
+                yield* store.setMeta(id, "").pipe(Effect.orDie);
+                yield* store
+                  .settleHandoffs({ fromThreadId: "pm", toThreadId: "a" })
+                  .pipe(Effect.orDie);
+                yield* store.recordHandoff(ask("pm", "b")).pipe(Effect.orDie);
+                yield* store.setMeta("reply-watches", '[{"threadId":"pm"}]').pipe(Effect.orDie);
+              }
+              return yield* snapshot(options);
+            }),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type === "message.dispatch") sent.push(command.threadId);
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+      ),
+    );
+    yield* run;
+    yield* TestClock.adjust("12 minutes");
+    yield* run;
+    assert.isEmpty(sent);
+    for (const unavailable of ["not-json", "{}", "[{}]"]) {
+      yield* store.setMeta("reply-watches", unavailable);
+      yield* run;
+      assert.isEmpty(sent);
+    }
+    yield* store.setMeta("reply-watches", "[]");
+    yield* run;
+    assert.deepEqual(sent, ["b"]);
+  }).pipe(Effect.provide(fixture)),
+);
+
+it.effect(
+  "reconciles an accepted command after a lost response and caps failed retries across restarts",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const receipts = yield* Receipts.OrchestrationCommandReceiptRepository;
+      yield* store.setMeta("completion-open:accepted", open("one"));
+      yield* store.setMeta("completion-open:failed", open("two"));
+      yield* TestClock.adjust("11 minutes");
+      const attempts: string[] = [];
+      const restart = () =>
+        sweep.pipe(
+          Effect.provide(
+            bind({
+              getShellSnapshot: shells([idle("accepted"), idle("failed")]),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch")
+                    return yield* Effect.die("unexpected command");
+                  attempts.push(command.threadId);
+                  if (command.threadId === "accepted") {
+                    yield* receipts
+                      .insertIfAbsent({
+                        commandId: command.commandId,
+                        aggregateId: command.threadId,
+                        aggregateKind: "thread",
+                        commandType: command.type,
+                        status: "accepted",
+                        resultSequence: 1,
+                        error: null,
+                        acceptedAt: DateTime.formatIso(yield* DateTime.now),
+                      })
+                      .pipe(Effect.orDie);
+                  }
+                  return yield* new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause: "private failure",
+                  });
+                }),
+            }),
+          ),
+        );
+      yield* restart();
+      yield* restart();
+      assert.lengthOf(attempts, 2);
+      for (const delay of ["2 minutes", "4 minutes", "8 minutes", "1 day"] as const) {
+        yield* TestClock.adjust(delay);
+        yield* restart();
+      }
+      assert.deepEqual(attempts.sort(), ["accepted", "failed", "failed", "failed"]);
+    }).pipe(Effect.provide(fixture)),
+);
