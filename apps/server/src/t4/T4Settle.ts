@@ -18,6 +18,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   T4CompletionCheck,
+  CompletionBaseline,
+  type IssueEvidence,
   decideCompletion,
   readIssues,
   recovery,
@@ -72,25 +74,60 @@ const decodeOpen = Schema.decodeUnknownEffect(
     }),
   ),
 );
-const Observed = Schema.Struct({
-  identifier: Schema.String,
-  total: Schema.Int,
-  revision: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
-  observedAt: Schema.String,
-  scopeAt: Schema.String,
-  confirmed: Schema.Boolean,
-});
-const Baseline = Schema.Struct({
-  original: Schema.Array(Schema.String),
-  items: Schema.Array(Observed),
-});
-const decodeBaseline = Schema.decodeUnknownEffect(Schema.fromJsonString(Baseline));
+const decodeBaseline = Schema.decodeEffect(CompletionBaseline);
 const anchor = (
-  { identifier, total, revision }: Pick<typeof Observed.Type, "identifier" | "total" | "revision">,
+  { identifier, total, revision, outcomes }: IssueEvidence,
   observedAt: string,
   scopeAt = "",
   confirmed = false,
-) => ({ identifier, total, revision, observedAt, scopeAt, confirmed });
+  assigned?: string,
+) => ({
+  identifier,
+  total,
+  revision,
+  observedAt,
+  scopeAt,
+  confirmed,
+  required: outcomes,
+  requiredAt: observedAt,
+  ...(assigned && assigned !== revision ? { pendingList: assigned } : {}),
+});
+
+// A rejected edit can be observed for subsequent confirmation, but must not
+// redefine what a retry has to deliver. Legacy records have only an aggregate.
+function retainOutcomes(
+  prior: (typeof CompletionBaseline.Type)["items"][number] | undefined,
+  current: ReturnType<typeof anchor>,
+  authorizedAt: string,
+) {
+  if (!prior) return { item: current, lost: false };
+  const required = prior.required ?? { revision: prior.revision, total: prior.total };
+  const present = new Set(current.required);
+  const retained =
+    "revision" in required
+      ? required.revision === current.revision && required.total === current.total
+      : required.every((task) => present.has(task));
+  const requiredAt = prior.requiredAt ?? prior.observedAt;
+  // An exact assignment may precede linking a stale, unrelated checklist. It
+  // cannot remove an extra task from a list that already contained the assignment.
+  const fulfills =
+    prior.pendingList === current.revision &&
+    authorizedAt &&
+    !("revision" in required) &&
+    current.required.some((task) => !required.includes(task));
+  const lost = !retained && !fulfills && authorizedAt <= requiredAt;
+  const added = retained && !("revision" in required) && present.size > required.length;
+  if (added || (!lost && !retained)) return { item: current, lost: false };
+  return {
+    item: {
+      ...current,
+      required: lost ? required : current.required,
+      requiredAt,
+      ...(prior.pendingList ? { pendingList: prior.pendingList } : {}),
+    },
+    lost,
+  };
+}
 const decodeArmed = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeWatches = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ threadId: Schema.String }))),
@@ -101,10 +138,13 @@ function unlinkedAssignment(
   links: ReadonlyArray<T4Store.T4IssueLink>,
 ) {
   return (
-    links.length > 0 &&
+    (links.length > 0 || !!intent?.transferred) &&
     Object.entries(intent?.work ?? {}).some(([id, item]) => {
-      if (!item.assigned || links.some((link) => link.identifier === id)) return false;
+      if (links.some((link) => link.identifier === id)) return false;
+      const cutoff = intent?.transferred?.[id];
       const decision = intent?.dispositions?.[id];
+      if (cutoff && decision?.action === "resume" && decision.at > cutoff) return true;
+      if (cutoff ? item.at <= cutoff : !item.assigned) return false;
       return decision?.action !== "defer" || decision.at <= item.at;
     })
   );
@@ -203,9 +243,9 @@ const make = Effect.gen(function* () {
     )
       return;
     const observedAt = DateTime.formatIso(yield* DateTime.now);
-    const original =
-      baseline?.original ??
-      links.filter((link) => link.linkedAt === links[0]?.linkedAt).map((link) => link.identifier);
+    const original = baseline?.original.length
+      ? baseline.original
+      : links.filter((link) => link.linkedAt === links[0]?.linkedAt).map((link) => link.identifier);
     const pending = afterDeferral(
       intent,
       links.filter((link) => original.includes(link.identifier)),
@@ -218,7 +258,15 @@ const make = Effect.gen(function* () {
         original,
         items: [
           ...(baseline?.items ?? []),
-          ...issues.map((issue) => anchor(issue, observedAt, pending?.at)),
+          ...issues.map((issue) =>
+            anchor(
+              issue,
+              observedAt,
+              pending?.at,
+              false,
+              intent.work?.[issue.identifier]?.outcomes,
+            ),
+          ),
         ],
       }),
     });
@@ -395,9 +443,11 @@ const make = Effect.gen(function* () {
       const observedAt = DateTime.formatIso(yield* DateTime.now);
       // A digest establishes identity, not relevance. Only the user's own task set or
       // confirmation after observing these exact outcomes can reconcile a later request.
-      const original =
-        baseline?.original ??
-        links.filter((link) => link.linkedAt === links[0]?.linkedAt).map((link) => link.identifier);
+      const original = baseline?.original.length
+        ? baseline.original
+        : links
+            .filter((link) => link.linkedAt === links[0]?.linkedAt)
+            .map((link) => link.identifier);
       const observed = new Map(baseline?.items.map((item) => [item.identifier, item]));
       const pendingWork = afterDeferral(
         intent,
@@ -435,19 +485,30 @@ const make = Effect.gen(function* () {
         const tasks = instruction?.outcomes;
         const exact = tasks && scopeAt === instruction?.at && tasks === issue.revision;
         const decision = intent?.dispositions?.[identifier];
-        const confirmed =
-          !!exact ||
-          (same &&
-            (prior.confirmed ||
-              (decision?.action === "confirm" &&
-                decision.at > prior.observedAt &&
-                decision.at > scopeAt)));
+        const confirmation =
+          same &&
+          decision?.action === "confirm" &&
+          decision.at > prior.observedAt &&
+          decision.at > scopeAt
+            ? decision.at
+            : "";
+        const confirmed = !!exact || (same && prior.confirmed) || !!confirmation;
         if (replacement && confirmed) unassigned = false;
-        observed.set(
-          identifier,
-          anchor(issue, same ? prior.observedAt : observedAt, scopeAt, confirmed),
+        const { item, lost } = retainOutcomes(
+          prior,
+          anchor(
+            issue,
+            same ? prior.observedAt : observedAt,
+            scopeAt,
+            confirmed,
+            !prior && instruction && instruction.at <= active[index]!.linkedAt ? tasks : undefined,
+          ),
+          confirmation ||
+            (instruction && (exact || (changed && instruction.narrowed)) ? instruction.at : ""),
         );
+        observed.set(identifier, item);
         if (
+          lost ||
           (scopeAt && !confirmed) ||
           !issue.completed ||
           issue.openChildren ||

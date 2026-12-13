@@ -18,7 +18,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { CompletionBaseline } from "./T4Completion.ts";
 import {
+  decodeForkIntent,
+  decodeScope,
   encodeForkIntent,
   readCompletionIntents,
   type CompletionIntent,
@@ -306,7 +309,7 @@ export interface T4StoreShape {
     readonly sourceThreadId: string;
     readonly targetThreadId: string;
     readonly forkedAt: string;
-  }) => Effect.Effect<void, StoreError>;
+  }) => Effect.Effect<void, StoreError | Schema.SchemaError>;
   readonly unlinkIssue: (input: {
     readonly threadId: string;
     readonly provider: string;
@@ -748,6 +751,17 @@ const make = Effect.gen(function* () {
               accepted.map((row) => row.identifier),
             )}
         `;
+        // The original messages stay on the source. Retire only the authority
+        // covered by this accepted transfer, never a later request for the same ID.
+        const original = "completion-fork:" + sourceThreadId;
+        const prior = yield* meta(original);
+        const inherited = prior ? yield* decodeForkIntent(prior) : undefined;
+        const transferred = { ...inherited?.transferred };
+        for (const { identifier } of accepted) transferred[identifier] = forkedAt;
+        yield* setMeta(
+          original,
+          encodeForkIntent({ intent: "none", at: "", ...inherited, transferred }),
+        );
         // Forked threads do not inherit the source's projection rows. Carry only the
         // authority for accepted issues, without user text or release verification.
         const fork = "completion-fork:" + targetThreadId;
@@ -778,27 +792,80 @@ const make = Effect.gen(function* () {
             }),
           );
         }
-        if ((yield* issueLinks(sourceThreadId)).some((link) => link.provider === "linear")) return;
-        // Only a real accepted fork carries unresolved scope. A replay or a destination
-        // with its own obligation must never overwrite either owner's evidence.
-        const open = `completion-open:${sourceThreadId}`;
-        const target = `completion-open:${targetThreadId}`;
+        // Checklist obligations follow individual accepted links, even when a later
+        // link or the release verification stays on the source.
         const source = `completion-baseline:${sourceThreadId}`;
         const baseline = `completion-baseline:${targetThreadId}`;
-        if ((yield* meta(target)) || (yield* meta(baseline))) return;
-        const marker = yield* meta(open);
-        if (marker) {
-          const scope =
-            yield* sql`SELECT 1 WHERE json_valid(${marker}) AND json_extract(${marker}, '$.reason') = 'scope'`;
-          if (!scope.length) return;
-          yield* setMeta(target, marker);
-          yield* sql`DELETE FROM t4_meta WHERE key = ${open}`;
-        }
+        const moved = new Map(accepted.map((row) => [row.identifier, row.linked_at]));
         const observed = yield* meta(source);
+        const existing = yield* meta(baseline);
         if (observed) {
-          yield* setMeta(baseline, observed);
-          yield* sql`DELETE FROM t4_meta WHERE key = ${source}`;
+          const read = Schema.decodeEffect(CompletionBaseline);
+          const write = Schema.encodeEffect(CompletionBaseline);
+          const from = yield* read(observed);
+          const items = from.items.filter((item) => moved.has(item.identifier));
+          if (items.length) {
+            const to = existing ? yield* read(existing) : { original: [], items: [] };
+            yield* setMeta(
+              baseline,
+              yield* write({
+                original: [...to.original, ...from.original.filter((id) => moved.has(id))],
+                items: [...to.items, ...items],
+              }),
+            );
+            const remaining = from.items.filter((item) => !moved.has(item.identifier));
+            if (remaining.length)
+              yield* setMeta(
+                source,
+                yield* write({
+                  original: from.original.filter((id) => !moved.has(id)),
+                  items: remaining,
+                }),
+              );
+            else yield* sql`DELETE FROM t4_meta WHERE key = ${source}`;
+          }
         }
+        // Only a refusal attributable to transferred links moves. The target
+        // may already have a reminder. Goals and verification belong to the source.
+        const open = `completion-open:${sourceThreadId}`;
+        const target = `completion-open:${targetThreadId}`;
+        const marker = yield* meta(open);
+        if (!marker) return;
+        const scope = Option.getOrUndefined(decodeScope(marker));
+        if (!scope) return;
+        const { attribution, goal, ...base } = scope;
+        const follows = (id: string) =>
+          moved.has(id) && attribution.links[id]?.linkedAt === moved.get(id);
+        const issues = attribution.issues.filter(follows);
+        if (!issues.length) return;
+        const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+        const part = (subset: ReadonlyArray<string>, sent: boolean) => ({
+          ...attribution,
+          issues: subset,
+          links: Object.fromEntries(
+            Object.entries(attribution.links).filter(([id]) => follows(id) === sent),
+          ),
+        });
+        if (!(yield* meta(target))) {
+          yield* setMeta(
+            target,
+            !goal && Object.keys(attribution.links).every(follows)
+              ? marker
+              : yield* encode({ ...base, attribution: part(issues, true) }),
+          );
+        }
+        const remaining = attribution.issues.filter((id) => !follows(id));
+        const armed = yield* meta(`completion-armed:${sourceThreadId}`);
+        yield* setMeta(
+          open,
+          remaining.length || goal || armed
+            ? yield* encode({
+                ...base,
+                ...(goal ? { goal: { ...goal, only: !remaining.length && !armed } } : {}),
+                ...(remaining.length ? { attribution: part(remaining, false) } : {}),
+              })
+            : "",
+        );
       }),
     );
   });

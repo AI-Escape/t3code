@@ -225,6 +225,7 @@ const Intent = Schema.Struct({
   intent: Schema.Literals(["pause", "stop", "accept", "work", "none"]),
   at: Schema.String,
   unavailable: Schema.optionalKey(Schema.Boolean),
+  transferred: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   work: Schema.optionalKey(
     Schema.Record(
       Schema.String,
@@ -276,12 +277,19 @@ export function afterDeferral(
     return request;
 }
 
-const decodeScope = Schema.decodeUnknownOption(
+export const decodeScope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       version: Schema.Literal(1),
       reason: Schema.Literal("scope"),
       revision: Schema.NonEmptyString,
+      goal: Schema.optionalKey(
+        Schema.Struct({
+          digest: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+          only: Schema.Boolean,
+          active: Schema.Boolean,
+        }),
+      ),
       attribution: Schema.Struct({
         workAt: Schema.String,
         issues: Schema.NonEmptyArray(Schema.String),
@@ -320,7 +328,7 @@ export function scopeDeferred(
 }
 
 export const encodeForkIntent = Schema.encodeSync(Schema.fromJsonString(Intent));
-const decodeForkIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(Intent));
+export const decodeForkIntent = Schema.decodeEffect(Schema.fromJsonString(Intent));
 const encodeTasks = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 const noIntent: CompletionIntent = { intent: "none", at: "" };
@@ -600,6 +608,10 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
                 references.has(link.identifier),
             )
             .map((link) => link.identifier);
+      if (!outcomes && previous.transferred) {
+        for (const id of references)
+          if (Object.hasOwn(previous.transferred, id) && !targets.includes(id)) targets.push(id);
+      }
       const work = { ...previous.work };
       for (const target of targets.length ? targets : ["*"]) {
         const prior = work[target];
