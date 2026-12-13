@@ -21,7 +21,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
-import { readCompletionIntents } from "./T4ThreadContext.ts";
+import { readCompletionIntents, scopeDeferred } from "./T4ThreadContext.ts";
 import { lastActivityMs, stateOf } from "./T4Threads.ts";
 
 const quietMs = 10 * 60_000;
@@ -281,18 +281,25 @@ const keyOf = (choice: Recovery) => "recovery:" + choice.incident;
 const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, claim: string) {
   const store = yield* T4Store.T4Store;
   const fs = yield* FileSystem.FileSystem;
-  const forkKeys = choice.members.map((id) => "completion-fork:" + id);
-  const inherited = yield* store.metaValues(forkKeys);
+  const keys = choice.members.map((id) => "completion-fork:" + id);
+  const scopeKey = choice.reason === "scope" ? "completion-open:" + choice.threadId : undefined;
+  if (scopeKey) keys.push(scopeKey);
+  const prior = yield* store.metaValues(keys);
+  const links = scopeKey ? yield* store.issueLinks(choice.threadId) : [];
   // Limit how many user directions can be decoded together. Read inherited
   // authority once per component instead of issuing a query for every owner.
   for (let start = 0; start < choice.members.length; start += 16) {
     const ids = choice.members.slice(start, start + 16).map((id) => ThreadId.make(id));
     const intents = yield* readCompletionIntents(ids, {
-      store: { meta: (key) => Effect.succeed(inherited.get(key)) },
+      store: { meta: (key) => Effect.succeed(prior.get(key)) },
+      links,
     });
     for (const { intent } of intents.values()) {
       if (intent === "stop" || intent === "pause" || intent === "accept") return false;
     }
+    // An issue deferral can silence only this owner's fully attributed scope.
+    if (scopeKey && scopeDeferred(prior.get(scopeKey), intents.get(choice.threadId), links))
+      return false;
   }
   const { world, choices } = yield* candidates(choice.members);
   if (
@@ -308,10 +315,9 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, cl
   if (!target || (target.worktreePath !== null && !(yield* fs.exists(target.worktreePath))))
     return false;
   // A fork can transfer a pause without any new turn on the target.
-  const current = yield* store.metaValues([keyOf(choice), ...forkKeys]);
+  const current = yield* store.metaValues([keyOf(choice), ...keys]);
   return (
-    current.get(keyOf(choice)) === claim &&
-    forkKeys.every((key) => current.get(key) === inherited.get(key))
+    current.get(keyOf(choice)) === claim && keys.every((key) => current.get(key) === prior.get(key))
   );
 });
 
