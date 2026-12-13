@@ -18,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -34,6 +35,7 @@ import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { recovery, ReleaseVerifier } from "./T4Completion.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -496,6 +498,94 @@ function recorder(...ids: string[]) {
     );
   return { delivered, restart };
 }
+
+it.effect(
+  "respects a deferral at dispatch while preserving verification added during a release",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("child");
+      yield* orchestrator.dispatch(createThread(threadId));
+      const shell = (yield* orchestrator.getThreadShell(threadId))!;
+      const identifier = "TEST-1";
+      const linkedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier,
+        linkedAt,
+        title: null,
+        url: null,
+      });
+      let attempts = 0;
+      const layer = bind({
+        getShellSnapshot: orchestrator.getShellSnapshot,
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            if (++attempts === 1)
+              yield* post(1, "Defer TEST-1.").pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+                Effect.orDie,
+              );
+            return yield* orchestrator.dispatch(command);
+          }),
+      });
+      const issue = {
+        identifier,
+        completed: true,
+        checked: 0,
+        total: 1,
+        openChildren: 0,
+        revision: "a".repeat(64),
+      };
+      const dependencies = Layer.mergeAll(
+        layer,
+        Layer.mock(T4Delivery.T4Delivery)({}),
+        Layer.succeed(ReleaseVerifier, {
+          supports: () => true,
+          resolve: () => Effect.die("Unexpected verification"),
+        }),
+        Layer.mock(ProcessRunner.ProcessRunner)({
+          run: () =>
+            Effect.succeed({
+              stdout: JSON.stringify({ version: 1, status: "ok", issues: [issue] }),
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrTruncated: false,
+              stderrInvalidUtf8: false,
+            }),
+        }),
+      );
+      const guard = yield* T4Settle.T4Settle.pipe(
+        Effect.provide(T4Settle.layer.pipe(Layer.provide(dependencies))),
+      );
+      assert.equal(yield* guard.refusal(shell), recovery.scope);
+      const scan = () => sweep.pipe(Effect.provide(Layer.fresh(layer)));
+      yield* TestClock.adjust("11 minutes");
+      yield* scan();
+      yield* scan();
+      assert.equal(attempts, 1);
+      const release = { projectId: shell.projectId, pr: 1, ownerThreadId: threadId };
+      yield* store.updateRelease({ ...release, state: "merged" });
+      assert.equal(yield* guard.refusal(shell), recovery.release);
+      yield* scan();
+      assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
+      yield* store.updateRelease({ ...release, state: "shipped" });
+      yield* TestClock.adjust("11 minutes");
+      yield* scan();
+      yield* scan();
+      const result = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+      assert.lengthOf(result.runs, 1);
+      assert.lengthOf(result.messages, 1);
+      assert.include(result.messages[0]!.text, "verification");
+      assert.notInclude(result.messages[0]!.text, identifier);
+    }).pipe(Effect.provide(app)),
+);
 
 it.effect(
   "recovers only the refused idle goal and checks its identity again under the dispatch lock",

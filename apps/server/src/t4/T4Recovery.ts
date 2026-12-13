@@ -26,12 +26,14 @@ import { lastActivityMs, stateOf } from "./T4Threads.ts";
 
 const quietMs = 10 * 60_000;
 const watchWarning = "recovery-invalid-watches";
+const digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+const decodeArmed = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.NonEmptyArray(digest)));
 const outcome = Schema.Struct({
   reason: Schema.Literals(["scope", "verification"]),
   revision: Schema.NonEmptyString,
   goal: Schema.optionalKey(
     Schema.Struct({
-      digest: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+      digest,
       only: Schema.Boolean,
       active: Schema.Boolean,
     }),
@@ -294,7 +296,7 @@ const notice = {
   handoff:
     "An open request still needs your answer. Check t3_owed, then return the result or tell the requester exactly what blocks it.",
   scope:
-    "A requested outcome remains open. Compare the agreed scope with the completed work and identify the next unfinished item.",
+    "A requested outcome remains open. Check the agreed scope, including any required release verification, and identify the next unfinished item.",
   verification:
     "Release verification remains open. Check the current release and report which requested outcome still needs verification.",
 };
@@ -314,7 +316,8 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
   const fs = yield* FileSystem.FileSystem;
   const keys = choice.members.map((id) => "completion-fork:" + id);
   const scopeKey = choice.reason === "scope" ? "completion-open:" + choice.threadId : undefined;
-  if (scopeKey) keys.push(scopeKey);
+  const armedKey = "completion-armed:" + choice.threadId;
+  if (scopeKey) keys.push(scopeKey, armedKey);
   const prior = yield* store.metaValues(keys);
   const links = scopeKey ? yield* store.issueLinks(choice.threadId) : [];
   // Limit how many user directions can be decoded together. Read inherited
@@ -328,11 +331,13 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
     for (const { intent } of intents.values()) {
       if (intent === "stop" || intent === "pause" || intent === "accept") return false;
     }
-    // An issue deferral can silence only this owner's fully attributed scope.
+    // A later release can require verification during a wait, before the
+    // owner's original issue-only refusal has been replaced.
     if (
       scopeKey &&
       !goalId &&
-      scopeDeferred(prior.get(scopeKey), intents.get(choice.threadId), links)
+      scopeDeferred(prior.get(scopeKey), intents.get(choice.threadId), links) &&
+      Option.isNone(decodeArmed(prior.get(armedKey)))
     )
       return false;
   }
