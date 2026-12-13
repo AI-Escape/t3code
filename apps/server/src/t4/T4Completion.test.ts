@@ -566,6 +566,70 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect("uses a later direct deferral for local inspection until the assignment changes", () =>
+  Effect.gen(function* () {
+    const { state, service, store, link, event, ask } = yield* fixture();
+    yield* link;
+    state.issue.checked = 0;
+    const guard = yield* service();
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    const key = "completion-open:" + id;
+    const marker = yield* store.meta(key);
+    yield* event(13, "Defer DEMO-1.", "answer");
+    expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
+    yield* event(14, "Defer DEMO-1.");
+    const restarted = yield* service();
+    expect((yield* restarted.inspect(state.shell)).reason).toBe("none");
+    yield* event(15, "Resume DEMO-1.", "answer");
+    expect((yield* restarted.inspect(state.shell)).reason).toBe("none");
+    yield* ask(peer, id);
+    expect((yield* restarted.inspect(state.shell)).reason).toBe("incoming");
+    yield* store.settleHandoffs({ fromThreadId: peer, toThreadId: id });
+    yield* event(16, "Resume DEMO-1.");
+    expect((yield* restarted.inspect(state.shell)).reason).toBe("scope");
+    yield* event(17, "Defer DEMO-1.");
+    yield* event(
+      18,
+      "Please restart the implementation for DEMO-1 and verify the remaining stages.",
+    );
+    expect((yield* restarted.inspect(state.shell)).reason).toBe("scope");
+    expect(yield* store.meta(key)).toBe(marker);
+    expect(state.calls).toBe(1);
+    expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("preserves work requested after the last deferral until a replacement covers it", () =>
+  Effect.gen(function* () {
+    const { state, service, store, link, event } = yield* fixture();
+    yield* link;
+    yield* event(13, "Defer DEMO-1.");
+    yield* event(14, "Also add support for UTF-8 text files and verify it.");
+    const guard = yield* service();
+    expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expect(state.calls).toBe(0);
+    const identifier = "DEMO-2";
+    yield* store.linkIssue({
+      identifier,
+      threadId: id,
+      provider: "linear",
+      linkedAt: at(15),
+      url: null,
+      title: null,
+    });
+    state.issue.identifier = identifier;
+    yield* guard.capture(id, [identifier], at(15));
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    state.issue.revision = "92d990b5fad9f0c2d732e91be18423d560a18ad5fe1f505b98e8978f62e35183";
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    yield* event(16, "DEMO-2\n- [ ] Add support for UTF-8 text files and verify it.");
+    const restarted = yield* service();
+    expect(yield* restarted.refusal(state.shell)).toBeUndefined();
+    expect(yield* store.issueLinks(id)).toHaveLength(2);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("checks every batch and respects only direct dispositions for the named issues", () =>
   Effect.gen(function* () {
     const { state, service, store, event } = yield* fixture();
@@ -602,13 +666,16 @@ it.effect("checks every batch and respects only direct dispositions for the name
     const defer = "Defer " + ids.slice(12).join(", ") + ".";
     yield* event(13, defer, "agent");
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
-    yield* event(14, defer);
-    yield* event(15, "Where are we at with this?");
+    yield* event(14, "Defer DEMO-113.");
+    expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
+    yield* event(15, defer);
+    yield* event(16, "Where are we at with this?");
+    expect((yield* guard.inspect(state.shell)).state).toBe("unknown");
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
     expect(yield* store.issueLinks(id)).toHaveLength(17);
-    yield* event(16, "Restart the implementation for DEMO-117 and verify the remaining stages.");
+    yield* event(17, "Restart the implementation for DEMO-117 and verify the remaining stages.");
     yield* event(
-      17,
+      18,
       "DEMO-101\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.",
     );
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
@@ -712,23 +779,24 @@ it.effect(
       const guard = yield* service();
       state.issue.completed = false;
       yield* event(13, "Pause this project");
-      yield* event(14, "Resume the project", "answer");
+      yield* event(14, "Did this ship?");
+      yield* event(15, "Resume the project", "answer");
       expect((yield* guard.inspect(state.shell)).state).toBe("held");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
-      yield* event(15, "Only deliver the first milestone.");
+      yield* event(16, "Only deliver the first milestone.");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
       state.issue.completed = true;
       expect(yield* guard.refusal(state.shell)).toBeUndefined();
-      yield* event(16, "Resume the remaining work", "answer");
+      yield* event(17, "Resume the remaining work", "answer");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
-      yield* event(16, "Resume the remaining work");
-      yield* event(17, "[T3 Code: Stop this project]");
+      yield* event(18, "Resume the remaining work");
+      yield* event(19, "[T3 Code: Stop this project]");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
-      yield* event(18, "Stop");
-      for (let i = 0; i < 16; i++) yield* event(19 + i, "Any updates?");
+      yield* event(20, "Stop");
+      for (let i = 0; i < 16; i++) yield* event(21 + i, "Any updates?");
       const restarted = yield* service();
       expect(yield* restarted.refusal(state.shell)).toBe(recovery.pause);
-      yield* event(35, "Cancel this project.");
+      yield* event(37, "Cancel this project.");
       expect(yield* restarted.refusal(state.shell)).toBeUndefined();
     }).pipe(Effect.provide(layer)),
 );

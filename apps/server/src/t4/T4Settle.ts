@@ -27,7 +27,12 @@ import {
   type Completion,
   type CompletionFacts,
 } from "./T4Completion.ts";
-import { readCompletionIntents } from "./T4ThreadContext.ts";
+import {
+  issueDeferred,
+  readCompletionIntents,
+  scopeDeferred,
+  type CompletionIntent,
+} from "./T4ThreadContext.ts";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -82,6 +87,39 @@ const decodeArmed = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Arra
 const decodeWatches = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ threadId: Schema.String }))),
 );
+
+function unlinkedAssignment(
+  intent: CompletionIntent | undefined,
+  links: ReadonlyArray<T4Store.T4IssueLink>,
+) {
+  return (
+    links.length > 0 &&
+    Object.entries(intent?.work ?? {}).some(([id, item]) => {
+      if (!item.assigned || links.some((link) => link.identifier === id)) return false;
+      const decision = intent?.dispositions?.[id];
+      return decision?.action !== "defer" || decision.at <= item.at;
+    })
+  );
+}
+
+// A later request has no remaining original issue to check. Keep the deferral
+// intact and require evidence tying the request to a replacement assignment.
+function afterDeferral(
+  intent: CompletionIntent | undefined,
+  original: ReadonlyArray<T4Store.T4IssueLink>,
+) {
+  const request = intent?.work?.["*"];
+  if (
+    request &&
+    original.length &&
+    original.every(
+      (link) =>
+        issueDeferred(intent, link) &&
+        (intent?.dispositions?.[link.identifier]?.at ?? "") < request.at,
+    )
+  )
+    return request;
+}
 
 /** AI-167: the user said to keep this thread open; only they close it. */
 export const keepOpenRefusal = (kept: T4Store.T4KeepOpen) =>
@@ -176,17 +214,23 @@ const make = Effect.gen(function* () {
     )
       return;
     const observedAt = DateTime.formatIso(yield* DateTime.now);
+    const original =
+      baseline?.original ??
+      links.filter((link) => link.linkedAt === links[0]?.linkedAt).map((link) => link.identifier);
+    const pending = afterDeferral(
+      intent,
+      links.filter((link) => original.includes(link.identifier)),
+    );
     yield* store.writeCompletion({
       threadId: id,
       links,
       expected,
       baseline: encode({
-        original:
-          baseline?.original ??
-          links
-            .filter((link) => link.linkedAt === links[0]?.linkedAt)
-            .map((link) => link.identifier),
-        items: [...(baseline?.items ?? []), ...issues.map((issue) => anchor(issue, observedAt))],
+        original,
+        items: [
+          ...(baseline?.items ?? []),
+          ...issues.map((issue) => anchor(issue, observedAt, pending?.at)),
+        ],
       }),
     });
   }, Effect.ignore());
@@ -285,14 +329,21 @@ const make = Effect.gen(function* () {
   const inspect = Effect.fn("t4.T4Settle.inspect")(
     function* (shell: Shell) {
       const state = yield* local(shell);
-      const reason = state.marker?.reason;
+      const reason = scopeDeferred(state.stored, state.intent, state.links)
+        ? undefined
+        : state.marker?.reason;
+      const active =
+        !state.stopped && state.links.some((link) => !issueDeferred(state.intent, link));
+      const unassigned = !active && afterDeferral(state.intent, state.links);
       const armed = yield* store.meta(`completion-armed:${shell.id}`);
       return decideCompletion({
         ...state.facts,
         scope:
-          state.goal || (reason === "scope" && !state.stopped)
+          state.goal ||
+          (!state.stopped &&
+            (reason === "scope" || unassigned || unlinkedAssignment(state.intent, state.links)))
             ? "open"
-            : state.missing || (state.links.length && !state.stopped && !reason)
+            : state.missing || (active && !reason)
               ? "unknown"
               : "clear",
         verification:
@@ -330,14 +381,7 @@ const make = Effect.gen(function* () {
         return recovery.unavailable;
       const expected = yield* store.meta(`completion-baseline:${id}`);
       const baseline = expected ? yield* decodeBaseline(expected) : undefined;
-      const active = links.filter((link) => {
-        const decision = intent?.dispositions?.[link.identifier];
-        return (
-          decision?.action !== "defer" ||
-          decision.at <= link.linkedAt ||
-          (intent?.work?.[link.identifier]?.at ?? "") > decision.at
-        );
-      });
+      const active = links.filter((link) => !issueDeferred(intent, link));
       const issues = yield* readIssues(
         processes,
         stopped ? [] : active.map((link) => link.identifier),
@@ -355,27 +399,31 @@ const make = Effect.gen(function* () {
         baseline?.original ??
         links.filter((link) => link.linkedAt === links[0]?.linkedAt).map((link) => link.identifier);
       const observed = new Map(baseline?.items.map((item) => [item.identifier, item]));
-      const unlinked =
-        links.length > 0 &&
-        Object.entries(intent?.work ?? {}).some(([id, item]) => {
-          if (!item.assigned || links.some((link) => link.identifier === id)) return false;
-          const decision = intent?.dispositions?.[id];
-          return decision?.action !== "defer" || decision.at <= item.at;
-        });
-      let scope =
+      const pendingWork = afterDeferral(
+        intent,
+        links.filter((link) => original.includes(link.identifier)),
+      );
+      let unassigned = !!pendingWork && !stopped;
+      const independent =
         first.goal ||
         (!stopped &&
-          (unlinked ||
+          (unlinkedAssignment(intent, links) ||
             [...observed.keys()].some((id) => !links.some((link) => link.identifier === id)) ||
             (!links.length && marker?.reason === "scope" && shell.goal?.status !== "complete")));
+      const blocking: string[] = [];
       for (const [index, issue] of issues.entries()) {
         const { identifier } = issue;
         const prior = observed.get(identifier);
-        const general = original.includes(identifier) ? intent?.work?.["*"] : undefined;
         const targeted = intent?.work?.[identifier];
+        const replacement =
+          pendingWork &&
+          (active[index]!.linkedAt > pendingWork.at || (targeted?.at ?? "") > pendingWork.at);
+        const general =
+          original.includes(identifier) || replacement ? intent?.work?.["*"] : undefined;
         const instruction = general && general.at > (targeted?.at ?? "") ? general : targeted;
         const changed =
-          instruction && (instruction.assigned || instruction.at > active[index]!.linkedAt);
+          instruction &&
+          (replacement || instruction.assigned || instruction.at > active[index]!.linkedAt);
         const scopeAt = changed
           ? instruction.narrowed
             ? ""
@@ -392,6 +440,7 @@ const make = Effect.gen(function* () {
               (decision?.action === "confirm" &&
                 decision.at > prior.observedAt &&
                 decision.at > scopeAt)));
+        if (replacement && confirmed) unassigned = false;
         observed.set(
           identifier,
           anchor(issue, same ? prior.observedAt : observedAt, scopeAt, confirmed),
@@ -403,8 +452,9 @@ const make = Effect.gen(function* () {
           !issue.total ||
           issue.checked !== issue.total
         )
-          scope = true;
+          blocking.push(identifier);
       }
+      const scope = independent || unassigned || blocking.length > 0;
       let verification = missingVerifier;
       if (!scope) {
         for (const row of supported) {
@@ -432,6 +482,24 @@ const make = Effect.gen(function* () {
         ? encode({
             version: 1,
             reason: result.reason,
+            ...(blocking.length &&
+            !unassigned &&
+            !independent &&
+            !missingVerifier &&
+            !assignments.length
+              ? {
+                  attribution: {
+                    workAt: at,
+                    issues: blocking,
+                    links: Object.fromEntries(
+                      links.map((link) => [
+                        link.identifier,
+                        { linkedAt: link.linkedAt, deferred: issueDeferred(intent, link) },
+                      ]),
+                    ),
+                  },
+                }
+              : {}),
             revision: yield* digest([
               result.reason,
               revision,

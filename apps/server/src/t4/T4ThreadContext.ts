@@ -247,6 +247,59 @@ const Intent = Schema.Struct({
   ),
 });
 export type CompletionIntent = typeof Intent.Type;
+
+export function issueDeferred(intent: CompletionIntent | undefined, link: T4IssueLink) {
+  const decision = intent?.dispositions?.[link.identifier];
+  return (
+    decision?.action === "defer" &&
+    decision.at > link.linkedAt &&
+    decision.at > (intent?.work?.[link.identifier]?.at ?? "")
+  );
+}
+
+const decodeScope = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      reason: Schema.Literal("scope"),
+      revision: Schema.NonEmptyString,
+      attribution: Schema.Struct({
+        workAt: Schema.String,
+        issues: Schema.NonEmptyArray(Schema.String),
+        links: Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            linkedAt: Schema.String,
+            deferred: Schema.Boolean,
+          }),
+        ),
+      }),
+    }),
+  ),
+);
+
+// A later deferral can silence a stored reminder, never authorize closure. Any
+// change of assignment or reactivation requires a fresh check of the actual work.
+export function scopeDeferred(
+  raw: string | undefined,
+  intent: CompletionIntent | undefined,
+  links: ReadonlyArray<T4IssueLink>,
+) {
+  if (!raw || !intent || intent.unavailable) return false;
+  const prior = Option.getOrUndefined(decodeScope(raw))?.attribution;
+  if (!prior || prior.workAt !== intent.at) return false;
+  const owned = links.filter((link) => link.provider === "linear");
+  if (owned.length !== Object.keys(prior.links).length) return false;
+  const open = new Set(prior.issues);
+  for (const link of owned) {
+    const saved = prior.links[link.identifier];
+    if (!saved || saved.linkedAt !== link.linkedAt) return false;
+    const wasOpen = open.delete(link.identifier);
+    if ((wasOpen || saved.deferred) && !issueDeferred(intent, link)) return false;
+  }
+  return open.size === 0;
+}
+
 export const encodeForkIntent = Schema.encodeSync(Schema.fromJsonString(Intent));
 const decodeForkIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(Intent));
 const encodeTasks = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
@@ -446,7 +499,12 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         const answers = item.questionAnswer?.answers;
         for (const q of item.questions ?? []) {
           const answer = answerText(answers?.[q.id] ?? answers?.[q.question ?? ""]).trim();
-          if (!answer || q.options?.some((option) => option.label === answer)) continue;
+          if (
+            !answer ||
+            disposition(answer) ||
+            q.options?.some((option) => option.label === answer)
+          )
+            continue;
           const intent = direction(answer);
           if (intent === "none") rememberNeutral(answer);
           if ((intent === "pause" || intent === "work") && at > (cards.get(id)?.at ?? ""))

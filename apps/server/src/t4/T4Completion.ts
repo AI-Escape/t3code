@@ -70,7 +70,7 @@ export const recovery = {
   release: "A release is still pending. Wait for the release manager, then verify what shipped.",
   wait: "Work, a question or a watch is pending. Finish it or resolve the wait before closing.",
   scope:
-    "Review the latest user request and the linked issues. Update stale criteria to cover all outcomes, finish open work and children, then check off verified criteria and retry. If the request changed, match the user's complete Markdown task list under each issue ID. Otherwise check the revised checklist first, then use one direct user message confirming which issues cover all requested outcomes. Earlier confirmations cannot cover later edits. Keep deferred issues linked.",
+    "Review the latest user request and the linked issues. Update stale criteria to cover all outcomes, finish open work and children, then check off verified criteria and retry. Keep deferred issues linked and link any new assignment. For expanded scope, match the user's full Markdown task list under each issue ID or check the revised checklist first and then use one direct user message confirming which issues cover all requested outcomes. Earlier confirmations cannot cover later edits.",
   verification:
     "The current release needs independent verification for this owner and scope. Check the deployed revision and verification result with the release owner, then retry.",
   unavailable:
