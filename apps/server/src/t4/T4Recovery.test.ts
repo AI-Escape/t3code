@@ -477,40 +477,50 @@ it.effect("leaves stopped, active, held, externally waiting, released and dead p
       VALUES ('held','pm',1,'codex','queued','now','{"queueHeld":true}')`;
     yield* run;
     yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id='held'`;
-    const user = {
-      id: "pause",
-      threadId: "child",
-      messageId: "test",
-      type: "user_message",
-      createdBy: "user",
-      creationSource: "web",
-      inputIntent: "steer",
-      text: "Pause this project",
-      attachments: [],
-      ordinal: 1,
-      status: "completed",
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      title: null,
-      driver: null,
-      startedAt: "2026-01-01T00:00:00.000Z",
-      completedAt: null,
-      updatedAt: "2026-01-01T00:00:00.000Z",
+    const post = (ordinal: number, text: string, status = "completed") => {
+      const id = "user-" + ordinal;
+      const at = DateTime.formatIso(DateTime.makeUnsafe(ordinal * 1000));
+      const item = {
+        id,
+        threadId: "child",
+        messageId: id,
+        type: "user_message",
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "steer",
+        text,
+        attachments: [],
+        ordinal,
+        status,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        title: null,
+        driver: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+      };
+      return sql`INSERT OR REPLACE INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+        VALUES (${id},'child',${ordinal},'user_message',${status},${at},${JSON.stringify(item)})`;
     };
-    yield* sql`INSERT INTO orchestration_v2_projection_turn_items
-      (turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
-      VALUES ('pause','child',1,'user_message','completed','now',${JSON.stringify(user)})`;
+    yield* post(1, "Pause this project");
     yield* run;
-    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status='pending', payload_json=${JSON.stringify({ ...user, status: "pending", text: "Resume this project" })}
-      WHERE turn_item_id='pause'`;
+    assert.equal(sends, 0, "user pause");
+    yield* post(2, "What is the current status?");
     yield* run;
-    assert.equal(sends, 0);
-    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status='completed', payload_json=${JSON.stringify({ ...user, text: "Resume this project" })}
-      WHERE turn_item_id='pause'`;
+    assert.equal(sends, 0, "progress query after pause");
+    for (let i = 3; i <= 10; i++) yield* post(i, "Status?");
+    yield* run;
+    assert.equal(sends, 0, "eight status questions after pause");
+    yield* post(11, "Resume this project", "pending");
+    yield* run;
+    assert.equal(sends, 0, "unread steer");
+    yield* post(11, "Resume this project");
     yield* run;
     assert.equal(sends, 1);
   }).pipe(Effect.provide(fixture)),
