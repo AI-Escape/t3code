@@ -15,6 +15,90 @@ const layer = T4Store.layer.pipe(
 );
 
 describe("T4Store", () => {
+  it.effect("stops both recovery cursors at an unknown key inside a long chain", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const link = (fromThreadId: string, toThreadId: string) =>
+        store.recordHandoff({
+          kind: "handoff",
+          fromThreadId,
+          toThreadId,
+          projectId: "p",
+          fromTitle: "",
+          summary: "",
+        });
+      const id = (n: number) => "a-" + String(n).padStart(3, "0");
+      for (let i = 0; i < 256; i++) {
+        yield* link(id(i), id(i + 1));
+        yield* store.setMeta("completion-open:" + id(i), "pending");
+      }
+      yield* link("a-010-x", "peer");
+      yield* store.setMeta("completion-open:a-010-y", "pending");
+      const first = yield* store.recoveryPage();
+      assert.isTrue(first.overflow);
+      assert.isEmpty(first.ids);
+      assert.equal(yield* store.meta("recovery-from"), "a-010");
+      assert.equal(yield* store.meta("recovery-open"), "completion-open:a-010");
+      const next = yield* store.recoveryPage();
+      assert.isTrue(next.overflow);
+      assert.deepEqual(next.ids.toSorted(), ["a-010-x", "a-010-y", "peer"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("walks complete families past held pages and skips an oversized component", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      for (let i = 0; i < 258; i++) {
+        yield* store.recordHandoff({
+          kind: "spawn",
+          fromThreadId: "a",
+          toThreadId: "branch-" + i,
+          fromTitle: "",
+          projectId: "p",
+          summary: "",
+        });
+      }
+      for (const [from, to] of [
+        ["b", "c"],
+        ["c", "d"],
+        ["d", "b"],
+        ["z", "y"],
+      ] as const) {
+        yield* store.recordHandoff({
+          kind: "handoff",
+          fromThreadId: from,
+          toThreadId: to,
+          fromTitle: "",
+          projectId: "p",
+          summary: "",
+        });
+      }
+      for (const id of ["a", "b", "c", "d", "out", "outcome"]) {
+        yield* store.setMeta("completion-open:" + id, "pending");
+      }
+      yield* store.setMeta("completion-open:out", "");
+      assert.isUndefined(yield* store.meta("completion-open:out"));
+      yield* store.compareSetMeta("completion-open:already-cleared", undefined, "");
+      const first = yield* store.recoveryPage();
+      assert.isTrue(first.overflow);
+      assert.deepEqual(first.ids.toSorted(), ["b", "c", "d"]);
+      assert.deepEqual((yield* store.recoveryPage()).ids.toSorted(), ["outcome", "y", "z"]);
+      for (let i = 0; i < 3; i++) {
+        yield* store.settleHandoffs({ fromThreadId: "a", toThreadId: "branch-" + i });
+      }
+      const backInRange = yield* store.recoveryPage();
+      assert.isFalse(backInRange.overflow);
+      assert.include(backInRange.ids, "a");
+      assert.lengthOf(backInRange.ids, 256);
+      assert.include((yield* store.recoveryPage()).ids, "c");
+      yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
+      const { waiting, ciWatches, invalidWatchLists } = yield* store.recoveryWaits(["b", "c"]);
+      assert.deepEqual([...ciWatches], ["c"]);
+      assert.equal(waiting.size, 0);
+      assert.isEmpty(invalidWatchLists);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("keeps one open handoff per (from, to) and settles it", () =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;
@@ -151,6 +235,15 @@ describe("T4Store", () => {
       assert.equal((yield* store.releaseQueue({ projectId: "p" })).length, 0);
       const recent = yield* store.releaseQueue({ shippedSince: "2026-11-09T00:00:00Z" });
       assert.equal(recent[0]?.shippedAt, "2026-11-09T11:30:00Z");
+      yield* store.queueRelease({ projectId: "other", pr: 13, ...owner });
+      yield* store.queueRelease({ projectId: "p", pr: 14, ownerThreadId: "sibling" });
+      const mine = { shippedSince: "2026-11-09", ownerThreadId: "owner" };
+      assert.sameMembers(
+        (yield* store.releaseQueue(mine)).map((row) => row.pr),
+        [12, 13],
+      );
+      assert.deepEqual(yield* store.releaseQueue({ ...mine, projectId: "p" }), recent);
+      assert.deepEqual(yield* store.releaseQueue({ ...mine, ownerThreadId: "stranger" }), []);
       // Handed off again after it shipped: a fresh entry.
       const requeued = yield* store.queueRelease({
         projectId: "p",

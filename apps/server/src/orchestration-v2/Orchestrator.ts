@@ -131,9 +131,11 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import { T4CompletionCheck } from "../t4/T4Completion.ts";
 import * as T4Store from "../t4/T4Store.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
@@ -247,6 +249,17 @@ import * as ServerSettings from "../serverSettings.ts";
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
 );
+
+// t4 fork: only the recovery caller supplies this check. Run it under the thread lock
+// after planning, before committing any message, queue entry or implicit reactivation.
+export const T4RecoveryCheck = Context.Reference<
+  | {
+      readonly commandId: CommandId;
+      readonly current: Effect.Effect<boolean>;
+      readonly eligible: (shell: OrchestrationV2ThreadShell) => boolean;
+    }
+  | undefined
+>("t3/t4/RecoveryCheck", { defaultValue: () => undefined });
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
@@ -1843,6 +1856,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const t4Store = Option.getOrUndefined(yield* Effect.serviceOption(T4Store.T4Store));
+  const forkProjection = yield* Effect.serviceOption(SqlClient.SqlClient);
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const nativeImportLocks = yield* KeyedLock.make<ProviderThreadId>();
@@ -4866,6 +4880,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
+    }
+    // t4 fork: an agent may not cancel work that arrived after its last check.
+    // Explicit UI actions retain their normal dismissal and queue semantics.
+    if (
+      (command.type === "thread.settle" || command.type === "thread.archive") &&
+      command.commandId.startsWith(`t4:${command.type.slice(7)}:`)
+    ) {
+      const pending = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs", "runtimeRequests", "subagents"], {
+          runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+          runtimeRequestStatuses: ["pending"],
+          omitSettledSubagents: true,
+        })
+        .pipe(mapDispatchError(command));
+      if (
+        pending.runs.length ||
+        pending.runtimeRequests.length ||
+        hasRunningDelegatedTasks(pending.subagents) ||
+        thread.pullRequests?.some((pr) => pr.watch !== undefined) ||
+        (thread.snoozedUntil != null &&
+          DateTime.isGreaterThan(thread.snoozedUntil, yield* DateTime.now))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This thread has pending or paused work. Resolve it before closing.",
+        });
+      }
     }
     if (command.type === "thread.archive" && thread.archivedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -18130,11 +18172,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    // t4 fork: only a regular send may restart existing work before the final check.
+    const check =
+      command.type === "message.dispatch" &&
+      command.createdBy === "system" &&
+      command.creationSource === "server" &&
+      /^t4:recovery:[0-9a-f]{64}$/.test(command.commandId) &&
+      command.messageId === "message:" + command.commandId
+        ? yield* T4RecoveryCheck
+        : undefined;
+    const recovery = check?.commandId === command.commandId ? check : undefined;
+
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
+      recovery === undefined &&
       command.type === "message.dispatch" &&
       command.restartContinuationOfRunId === undefined &&
       command.steerFollowUpOfRunId === undefined &&
@@ -18235,6 +18289,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+    if (recovery) {
+      const threadId = commandThreadId(command);
+      const shell = (yield* recovery.current)
+        ? yield* projectionStore.getThreadShell(threadId).pipe(mapDispatchError(command))
+        : null;
+      if (
+        !shell ||
+        !recovery.eligible(shell) ||
+        !plan.events.some(
+          (event) => event.type === "run.created" && event.payload.status === "starting",
+        )
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The recovery notice is no longer needed.",
+        });
+      }
+    }
+
     if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
       // A settle that ended nothing still records its receipt: a replayed Stop
       // effect then finds it instead of settling work that appeared since.
@@ -18277,6 +18351,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         sequence: resultSequence,
         storedEvents: [],
       } satisfies OrchestratorV2DispatchResult;
+    }
+    // t4 fork: planning can wait on other reads. Check the caller's local evidence
+    // under the command lock immediately before committing a real closure.
+    if (
+      (command.type === "thread.settle" || command.type === "thread.archive") &&
+      command.commandId.startsWith(`t4:${command.type.slice(7)}:`)
+    ) {
+      const check = yield* T4CompletionCheck;
+      if (check?.commandId !== command.commandId || !(yield* check.current)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Completion changed. Review current work before closing.",
+        });
+      }
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
     const committed = yield* eventSink
@@ -18445,11 +18534,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   const target = yield* findThread(command.targetThreadId);
                   if (target === null || target.deletedAt !== null) return;
                 }
-                yield* t4Store.transferLinearIssues({
+                const transfer = t4Store.transferLinearIssues({
                   sourceThreadId: command.sourceThreadId,
                   targetThreadId: command.targetThreadId,
                   forkedAt: DateTime.formatIso(created.occurredAt),
                 });
+                yield* Option.isSome(forkProjection)
+                  ? transfer.pipe(Effect.provideService(SqlClient.SqlClient, forkProjection.value))
+                  : transfer;
               }).pipe(mapDispatchError(command));
             }),
           )

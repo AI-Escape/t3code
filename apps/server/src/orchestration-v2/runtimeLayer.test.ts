@@ -74,6 +74,7 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import { T4CompletionCheck } from "../t4/T4Completion.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
@@ -3065,7 +3066,42 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       );
       assert.lengthOf(dismissedProjection.messages, 0);
 
+      for (const action of ["settle", "archive"] as const) {
+        const commandId = CommandId.make(`t4:${action}:changed`);
+        const refused = yield* orchestrator
+          .dispatch({ type: `thread.${action}`, commandId, threadId: dismissed.threadId })
+          .pipe(
+            Effect.provideService(T4CompletionCheck, { commandId, current: Effect.succeed(false) }),
+            Effect.flip,
+          );
+        assert.equal(refused._tag, "OrchestratorDispatchError");
+      }
+      const commandId = CommandId.make("t4:settle:confirmed");
+      yield* orchestrator
+        .dispatch({ type: "thread.settle", commandId, threadId: dismissed.threadId })
+        .pipe(
+          Effect.provideService(T4CompletionCheck, { commandId, current: Effect.succeed(true) }),
+        );
+      assert.isNotNull(
+        (yield* orchestrator.getThreadProjection(dismissed.threadId)).thread.settledAt,
+      );
+
       const settled = yield* seedQuestion("runtime-settle-question");
+      // t4 fork: an agent must leave this open, while a person can still close it below.
+      for (const action of ["settle", "archive"] as const) {
+        const commandId = CommandId.make(`t4:${action}:question`);
+        const refused = yield* orchestrator
+          .dispatch({
+            type: `thread.${action}`,
+            commandId,
+            threadId: settled.threadId,
+          })
+          .pipe(
+            Effect.provideService(T4CompletionCheck, { commandId, current: Effect.succeed(true) }),
+            Effect.flip,
+          );
+        assert.equal(refused._tag, "OrchestratorDispatchError");
+      }
       yield* orchestrator.dispatch({
         type: "thread.settle",
         commandId: CommandId.make("runtime-settle-question-command"),
@@ -7634,6 +7670,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         })
         .pipe(Effect.flip);
       assert.equal(staleSettle._tag, "OrchestratorDispatchError");
+      // t4 fork: an agent must leave this open, while a person can still close it below.
+      for (const action of ["settle", "archive"] as const) {
+        const commandId = CommandId.make(`t4:${action}:automatic`);
+        const refused = yield* orchestrator
+          .dispatch({
+            type: `thread.${action}`,
+            commandId,
+            threadId,
+          })
+          .pipe(
+            Effect.provideService(T4CompletionCheck, { commandId, current: Effect.succeed(true) }),
+            Effect.flip,
+          );
+        assert.equal(refused._tag, "OrchestratorDispatchError");
+      }
       assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
 
       yield* orchestrator.dispatch({
