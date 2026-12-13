@@ -499,111 +499,144 @@ function recorder(...ids: string[]) {
   return { delivered, restart };
 }
 
-it.effect.each(["verification", "other work"] as const)(
-  "respects a deferral at dispatch while preserving a later request for %s",
-  (scenario) =>
-    Effect.gen(function* () {
-      const store = yield* T4Store.T4Store;
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sql = yield* SqlClient.SqlClient;
-      const threadId = ThreadId.make("child");
-      yield* orchestrator.dispatch(createThread(threadId));
-      const shell = (yield* orchestrator.getThreadShell(threadId))!;
-      const identifier = "TEST-1";
-      const linkedAt = DateTime.formatIso(yield* DateTime.now);
-      yield* store.linkIssue({
-        threadId,
-        provider: "linear",
-        identifier,
-        linkedAt,
-        title: null,
-        url: null,
-      });
-      let attempts = 0;
-      const layer = bind({
-        getShellSnapshot: orchestrator.getShellSnapshot,
-        dispatch: (command) =>
-          Effect.gen(function* () {
-            if (++attempts === 1)
-              yield* post(1, "Defer TEST-1.").pipe(
-                Effect.provideService(SqlClient.SqlClient, sql),
-                Effect.orDie,
-              );
-            return yield* orchestrator.dispatch(command);
+const deferralCases = [
+  "verification",
+  "other work",
+  "new work after a prior reminder",
+  "new work before a closure retry",
+] as const;
+
+it.effect.each(deferralCases)("preserves %s when the original issue is deferred", (scenario) =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("child");
+    yield* orchestrator.dispatch(createThread(threadId));
+    const shell = (yield* orchestrator.getThreadShell(threadId))!;
+    const identifier = "TEST-1";
+    const linkedAt = DateTime.formatIso(yield* DateTime.now);
+    yield* store.linkIssue({
+      threadId,
+      provider: "linear",
+      identifier,
+      linkedAt,
+      title: null,
+      url: null,
+    });
+    let attempts = 0;
+    let late = post(1, "Defer TEST-1.");
+    const layer = bind({
+      getShellSnapshot: orchestrator.getShellSnapshot,
+      dispatch: (command) =>
+        Effect.gen(function* () {
+          if (++attempts === 1)
+            yield* late.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+          return yield* orchestrator.dispatch(command);
+        }),
+    });
+    const issue = {
+      identifier,
+      completed: true,
+      checked: 0,
+      total: 1,
+      openChildren: 0,
+      revision: "a".repeat(64),
+    };
+    const dependencies = Layer.mergeAll(
+      layer,
+      Layer.mock(T4Delivery.T4Delivery)({}),
+      Layer.succeed(ReleaseVerifier, {
+        supports: () => true,
+        resolve: () => Effect.die("Unexpected verification"),
+      }),
+      Layer.mock(ProcessRunner.ProcessRunner)({
+        run: () =>
+          Effect.succeed({
+            stdout: JSON.stringify({ version: 1, status: "ok", issues: [issue] }),
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrTruncated: false,
+            stderrInvalidUtf8: false,
           }),
-      });
-      const issue = {
-        identifier,
-        completed: true,
-        checked: 0,
-        total: 1,
-        openChildren: 0,
-        revision: "a".repeat(64),
-      };
-      const dependencies = Layer.mergeAll(
-        layer,
-        Layer.mock(T4Delivery.T4Delivery)({}),
-        Layer.succeed(ReleaseVerifier, {
-          supports: () => true,
-          resolve: () => Effect.die("Unexpected verification"),
-        }),
-        Layer.mock(ProcessRunner.ProcessRunner)({
-          run: () =>
-            Effect.succeed({
-              stdout: JSON.stringify({ version: 1, status: "ok", issues: [issue] }),
-              stderr: "",
-              code: ChildProcessSpawner.ExitCode(0),
-              timedOut: false,
-              stdoutTruncated: false,
-              stdoutInvalidUtf8: false,
-              stderrTruncated: false,
-              stderrInvalidUtf8: false,
-            }),
-        }),
-      );
-      const guard = yield* T4Settle.T4Settle.pipe(
-        Effect.provide(T4Settle.layer.pipe(Layer.provide(dependencies))),
-      );
-      assert.equal(yield* guard.refusal(shell), recovery.scope);
-      const scan = () => sweep.pipe(Effect.provide(Layer.fresh(layer)));
+      }),
+    );
+    const guard = yield* T4Settle.T4Settle.pipe(
+      Effect.provide(T4Settle.layer.pipe(Layer.provide(dependencies))),
+    );
+    assert.equal(yield* guard.refusal(shell), recovery.scope);
+    const scan = () => sweep.pipe(Effect.provide(Layer.fresh(layer)));
+    yield* TestClock.adjust("11 minutes");
+    const earlier = scenario === "new work after a prior reminder";
+    if (earlier || scenario === "new work before a closure retry") {
+      const { restart, delivered } = recorder(threadId);
+      late = post(3, earlier ? "Pause this project." : "Stop this project.");
+      if (earlier) yield* restart();
+      yield* post(1, "Defer TEST-1.");
+      yield* restart();
+      const prior = Number(earlier);
+      assert.lengthOf(delivered, prior);
+      yield* post(2, "Also add support for UTF-8 text files and verify it.");
       yield* TestClock.adjust("11 minutes");
-      yield* scan();
       yield* scan();
       assert.equal(attempts, 1);
-      if (scenario === "other work") {
-        const { restart, delivered } = recorder(threadId);
-        yield* post(2, "Thanks for the update!");
-        yield* post(3, "What is the current status?");
-        yield* restart();
-        assert.isEmpty(delivered);
-        const requests = ["Do the other work first.", "Add UTF-8 support and verify it."];
-        for (const [i, text] of requests.entries()) {
-          yield* post(i + 4, text);
-          yield* TestClock.adjust("11 minutes");
-          yield* restart();
-          assert.lengthOf(delivered, i + 1);
-          assert.equal(yield* guard.refusal(shell), recovery.scope);
-          yield* TestClock.adjust("1 day");
-          yield* restart();
-          assert.lengthOf(delivered, i + 1);
-        }
-        return;
-      }
-      const release = { projectId: shell.projectId, pr: 1, ownerThreadId: threadId };
-      yield* store.updateRelease({ ...release, state: "merged" });
-      assert.equal(yield* guard.refusal(shell), recovery.release);
-      yield* scan();
       assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
-      yield* store.updateRelease({ ...release, state: "shipped" });
+      yield* post(4, "Thanks for the update!");
+      yield* post(5, "What is the current status?");
       yield* TestClock.adjust("11 minutes");
-      yield* scan();
-      yield* scan();
-      const result = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
-      assert.lengthOf(result.runs, 1);
-      assert.lengthOf(result.messages, 1);
-      assert.include(result.messages[0]!.text, "verification");
-      assert.notInclude(result.messages[0]!.text, identifier);
-    }).pipe(Effect.provide(app)),
+      yield* restart();
+      assert.lengthOf(delivered, prior);
+      yield* post(6, "Resume this project.");
+      yield* TestClock.adjust("11 minutes");
+      yield* Effect.all([restart(), restart()], { concurrency: 2 });
+      assert.lengthOf(delivered, prior + 1);
+      assert.equal(yield* guard.refusal(shell), recovery.scope);
+      yield* post(7, "Thanks!");
+      yield* TestClock.adjust("1 day");
+      yield* restart();
+      assert.lengthOf(delivered, prior + 1);
+      return;
+    }
+    yield* scan();
+    yield* scan();
+    assert.equal(attempts, 1);
+    if (scenario === "other work") {
+      const { restart, delivered } = recorder(threadId);
+      yield* post(2, "Thanks for the update!");
+      yield* post(3, "What is the current status?");
+      yield* restart();
+      assert.isEmpty(delivered);
+      const requests = ["Do the other work first.", "Add UTF-8 support and verify it."];
+      for (const [i, text] of requests.entries()) {
+        yield* post(i + 4, text);
+        yield* TestClock.adjust("11 minutes");
+        yield* restart();
+        assert.lengthOf(delivered, i + 1);
+        assert.equal(yield* guard.refusal(shell), recovery.scope);
+        yield* TestClock.adjust("1 day");
+        yield* restart();
+        assert.lengthOf(delivered, i + 1);
+      }
+      return;
+    }
+    const release = { projectId: shell.projectId, pr: 1, ownerThreadId: threadId };
+    yield* store.updateRelease({ ...release, state: "merged" });
+    assert.equal(yield* guard.refusal(shell), recovery.release);
+    yield* scan();
+    assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
+    yield* store.updateRelease({ ...release, state: "shipped" });
+    yield* TestClock.adjust("11 minutes");
+    yield* scan();
+    yield* scan();
+    const result = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+    assert.lengthOf(result.runs, 1);
+    assert.lengthOf(result.messages, 1);
+    assert.include(result.messages[0]!.text, "verification");
+    assert.notInclude(result.messages[0]!.text, identifier);
+  }).pipe(Effect.provide(app)),
 );
 
 it.effect(
