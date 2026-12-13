@@ -9,6 +9,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -22,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Registry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -29,9 +32,12 @@ import * as Harness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as T4Config from "./T4Config.ts";
+import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
+import * as T4Settle from "./T4Settle.ts";
 import { selectRecoveries, sweep } from "./T4Recovery.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
@@ -490,6 +496,142 @@ function recorder(...ids: string[]) {
     );
   return { delivered, restart };
 }
+
+it.effect(
+  "recovers only the refused idle goal and checks its identity again under the dispatch lock",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* T4Store.T4Store;
+      const receipts = yield* Receipts.OrchestrationCommandReceiptRepository;
+      const threadId = ThreadId.make("native-goal");
+      yield* orchestrator.dispatch(createThread(threadId));
+      const objective = "private objective";
+      const active = { objective, status: "active" } as const;
+      let sequence = 0;
+      const update = (goal: OrchestrationV2ThreadShell["goal"], id = "provider") =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("native-" + ++sequence),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: ProviderThreadId.make(id),
+                  driver: adapter.driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: null,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: null,
+                  nativeConversationHeadRef: null,
+                  status: "idle",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 1,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                  goal,
+                },
+              },
+            ],
+          });
+        }).pipe(Effect.orDie);
+      let race = Effect.void;
+      const attempts: CommandId[] = [];
+      const layer = bind({
+        getShellSnapshot: orchestrator.getShellSnapshot,
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            attempts.push(command.commandId);
+            yield* race;
+            return yield* orchestrator.dispatch(command);
+          }),
+      });
+      const scan = () => sweep.pipe(Effect.provide(Layer.fresh(layer)));
+      yield* update(active);
+      yield* TestClock.adjust("11 minutes");
+      yield* scan();
+      assert.isEmpty(attempts);
+      const shell = (yield* orchestrator.getThreadShell(threadId))!;
+      assert.deepEqual(shell.goal, active);
+      const dependencies = Layer.mergeAll(
+        layer,
+        Layer.mock(T4Delivery.T4Delivery)({}),
+        Layer.mock(ProcessRunner.ProcessRunner)({}),
+      );
+      const guard = yield* T4Settle.T4Settle.pipe(
+        Effect.provide(T4Settle.layer.pipe(Layer.provide(dependencies))),
+      );
+      assert.isFalse(yield* Effect.isSuccess(guard.request(shell)));
+      const marker = (yield* store.meta("completion-open:" + threadId))!;
+      assert.include(marker, '"only":true');
+      assert.notInclude(marker, objective);
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const changes = [
+        update({ ...active, status: "complete" }),
+        update({ ...active, objective: "replacement" }),
+        update(active, "different-provider"),
+        update({ ...active, status: "paused", resumeOnWake: true }),
+        update({ ...active, status: "blocked" }),
+        update({ ...active, status: "budget_limited" }),
+        update({ ...active, status: "usage_limited" }),
+        update({ ...active, tokenBudget: 10, tokensUsed: 10 }),
+        outbox
+          .enqueue([
+            {
+              id: "effect:restart-continuation:native",
+              commandId: CommandId.make("native-restart"),
+              threadId,
+              request: { type: "provider-runtime.continue", sourceRunId: RunId.make("native") },
+            },
+          ])
+          .pipe(Effect.orDie),
+      ];
+      for (const change of changes) {
+        yield* update(active);
+        yield* TestClock.adjust("11 minutes");
+        race = change;
+        const before = attempts.length;
+        yield* scan();
+        assert.lengthOf(attempts, before + 1);
+        yield* TestClock.adjust("11 minutes");
+        yield* scan();
+        assert.lengthOf(attempts, before + 1);
+      }
+      yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "fixture complete",
+      });
+      assert.equal((yield* receipts.getByCommandId({ commandId: attempts[0]! }))._tag, "None");
+      assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
+      race = Effect.void;
+      yield* update(active);
+      yield* post(1, "Pause this project.", "completed", threadId);
+      yield* TestClock.adjust("11 minutes");
+      yield* scan();
+      yield* post(2, "Stop this project.", "completed", threadId);
+      yield* scan();
+      assert.lengthOf(attempts, changes.length);
+      yield* post(3, "Resume this project.", "completed", threadId);
+      yield* TestClock.adjust("11 minutes");
+      yield* scan();
+      yield* scan();
+      assert.lengthOf(attempts, changes.length + 1);
+      assert.equal(new Set(attempts).size, 1);
+      const result = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+      assert.lengthOf(result.messages, 1);
+      assert.equal(result.messages[0]!.createdBy, "system");
+      assert.notInclude(result.messages[0]!.text, objective);
+      assert.lengthOf(result.runs, 1);
+    }).pipe(Effect.provide(app)),
+);
 
 it.effect.each(["pm", "child", "unavailable", "late"] as const)(
   "honors a forked %s pause until a direct target resume, including after restart",

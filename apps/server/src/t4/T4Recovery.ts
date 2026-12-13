@@ -29,6 +29,13 @@ const watchWarning = "recovery-invalid-watches";
 const outcome = Schema.Struct({
   reason: Schema.Literals(["scope", "verification"]),
   revision: Schema.NonEmptyString,
+  goal: Schema.optionalKey(
+    Schema.Struct({
+      digest: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+      only: Schema.Boolean,
+      active: Schema.Boolean,
+    }),
+  ),
 });
 const decodeOutcome = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ ...outcome.fields, version: Schema.Literal(1) })),
@@ -147,7 +154,14 @@ export function selectRecoveries(facts: RecoveryFacts): ReadonlyArray<Recovery> 
   );
 }
 
-function blocked(shell: OrchestrationV2ThreadShell, now: number) {
+function activeGoalId(shell: OrchestrationV2ThreadShell) {
+  if (shell.goal?.status !== "active") return;
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([shell.id, shell.activeProviderThreadId, shell.goal.objective]))
+    .digest("hex");
+}
+
+function blocked(shell: OrchestrationV2ThreadShell, now: number, sameGoal: boolean) {
   return (
     shell.deletedAt !== null ||
     stateOf(shell, now) !== "idle" ||
@@ -156,7 +170,10 @@ function blocked(shell: OrchestrationV2ThreadShell, now: number) {
     shell.latestRunStopRequested ||
     shell.limitRecovery != null ||
     shell.lastErrorClass === "usage_limit" ||
-    (shell.goal != null && shell.goal.status !== "complete") ||
+    (shell.goal != null && shell.goal.status !== "complete" && !sameGoal) ||
+    (shell.goal?.status === "active" &&
+      shell.goal.tokenBudget != null &&
+      (shell.goal.tokensUsed ?? 0) >= shell.goal.tokenBudget) ||
     shell.lineage.relationshipToParent === "subagent" ||
     shell.delegatedFrom !== undefined ||
     shell.blockedOnThreadWait ||
@@ -175,6 +192,8 @@ const busyThreads = Effect.fn("t4.recovery.busyThreads")(function* (ids: Readonl
       AND (next_run_at IS NOT NULL OR last_run_status = 'running' OR json_extract(schedule_json,'$.type') = 'webhook')
     UNION SELECT thread_id FROM orchestration_v2_projection_runs
       WHERE ${sql.in("thread_id", ids)} AND status IN ('queued','preparing','starting','running','waiting')
+    UNION SELECT thread_id FROM orchestration_v2_effect_outbox
+      WHERE ${sql.in("thread_id", ids)} AND status IN ('pending','running') AND effect_type = 'provider-runtime.continue'
     UNION SELECT thread_id FROM orchestration_v2_projection_subagents
       WHERE ${sql.in("thread_id", ids)} AND status IN ('pending','running','waiting')
     UNION SELECT thread_id FROM orchestration_v2_projection_turn_items
@@ -238,24 +257,32 @@ const candidates = Effect.fn("t4.recovery.candidates")(function* (ids: ReadonlyA
   for (const edge of world.live) {
     const time = Date.parse(edge.updatedAt ?? edge.createdAt);
     if (!Number.isFinite(time) || now - time < quietMs) held.add(edge.toThreadId);
+    // A peer's request cannot establish that a native goal needs to resume.
+    if (
+      world.byId.get(edge.fromThreadId)?.goal?.status === "active" ||
+      world.byId.get(edge.toThreadId)?.goal?.status === "active"
+    )
+      held.add(edge.toThreadId);
   }
   const members = world.threads.map((shell) => {
     const id = shell.id;
     const marker = markers.get("completion-open:" + id);
     const pending = marker ? Option.getOrUndefined(decodeOutcome(marker)) : undefined;
+    const goal = pending?.reason === "scope" ? pending.goal : undefined;
+    const sameGoal = !!goal?.active && goal.digest === activeGoalId(shell);
     return {
       id,
       pm: roles.get(id) === "pm",
       ciWatch: ciWatches.has(id) || !!shell.pullRequests?.some((pr) => pr.watch !== undefined),
       blocked:
-        blocked(shell, now) ||
+        blocked(shell, now, sameGoal) ||
         ledger.isReleaseManager(world, shell) ||
         T4Ledger.standingRoleOf(world, id) !== undefined ||
         held.has(id) ||
         waiting.has(id) ||
         busy.has(id) ||
         (!!marker && !pending),
-      ...(pending ? { outcome: pending } : {}),
+      ...(pending && (!goal?.only || sameGoal) ? { outcome: pending } : {}),
     };
   });
   return { world, choices: selectRecoveries({ threads: members, handoffs: world.live }) };
@@ -278,7 +305,11 @@ const claimSchema = Schema.fromJsonString(
 const claimState = Schema.decodeUnknownOption(claimSchema);
 const encodeClaim = Schema.encodeSync(claimSchema);
 const keyOf = (choice: Recovery) => "recovery:" + choice.incident;
-const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, claim: string) {
+const recheck = Effect.fn("t4.recovery.recheck")(function* (
+  choice: Recovery,
+  claim: string,
+  goalId: string | undefined,
+) {
   const store = yield* T4Store.T4Store;
   const fs = yield* FileSystem.FileSystem;
   const keys = choice.members.map((id) => "completion-fork:" + id);
@@ -298,7 +329,11 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, cl
       if (intent === "stop" || intent === "pause" || intent === "accept") return false;
     }
     // An issue deferral can silence only this owner's fully attributed scope.
-    if (scopeKey && scopeDeferred(prior.get(scopeKey), intents.get(choice.threadId), links))
+    if (
+      scopeKey &&
+      !goalId &&
+      scopeDeferred(prior.get(scopeKey), intents.get(choice.threadId), links)
+    )
       return false;
   }
   const { world, choices } = yield* candidates(choice.members);
@@ -312,7 +347,11 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, cl
   )
     return false;
   const target = world.byId.get(choice.threadId);
-  if (!target || (target.worktreePath !== null && !(yield* fs.exists(target.worktreePath))))
+  if (
+    !target ||
+    activeGoalId(target) !== goalId ||
+    (target.worktreePath !== null && !(yield* fs.exists(target.worktreePath)))
+  )
     return false;
   // A fork can transfer a pause without any new turn on the target.
   const current = yield* store.metaValues([keyOf(choice), ...keys]);
@@ -347,7 +386,8 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
   }
   if (!(yield* store.compareSetMeta(key, previous, claim))) return false;
   let stale = false;
-  const current = recheck(choice, claim).pipe(
+  const goalId = activeGoalId(selected);
+  const current = recheck(choice, claim, goalId).pipe(
     Effect.provideContext(yield* Effect.context<Effect.Services<ReturnType<typeof recheck>>>()),
     Effect.catch(() => Effect.logWarning("t4: recovery check unavailable").pipe(Effect.as(false))),
     Effect.tap((ok) =>
@@ -384,7 +424,8 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
           shell.latestRunId === selected.latestRunId &&
           shell.worktreePath === selected.worktreePath &&
           !shell.pullRequests?.some((pr) => pr.watch !== undefined) &&
-          !blocked(shell, now),
+          activeGoalId(shell) === goalId &&
+          !blocked(shell, now, goalId !== undefined),
       }),
       Effect.timeout("30 seconds"),
       Effect.result,
