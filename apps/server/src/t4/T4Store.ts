@@ -374,7 +374,11 @@ export interface T4StoreShape {
     value: string,
   ) => Effect.Effect<boolean, StoreError>;
   readonly recoveryPage: () => Effect.Effect<
-    { readonly ids: ReadonlyArray<string>; readonly overflow: boolean },
+    {
+      readonly ids: ReadonlyArray<string>;
+      readonly overflow: boolean;
+      readonly example: { readonly handoff: string; readonly project: string } | undefined;
+    },
     StoreError
   >;
   readonly recoveryWaits: (ids: ReadonlyArray<string>) => Effect.Effect<
@@ -1088,32 +1092,35 @@ const make = Effect.gen(function* () {
   const recoveryPage = Effect.fn("t4.T4Store.recoveryPage")(function* () {
     // Advance both cursors even past held, already handled or oversized families.
     const page = 4;
+    const lookahead = recoveryFamilyLimit + 1;
     const cursors = yield* metaValues(["recovery-from", "recovery-open"]);
     const from = cursors.get("recovery-from") ?? "";
     const open = cursors.get("recovery-open") ?? openPrefix;
     const asks = yield* sql<{ id: string }>`
       SELECT DISTINCT from_thread_id AS id FROM t4_handoffs
       WHERE settled_at IS NULL AND from_thread_id > ${from}
-      ORDER BY from_thread_id LIMIT ${page}`;
+      ORDER BY from_thread_id LIMIT ${lookahead}`;
     const markers = yield* sql<{ key: string }>`
       SELECT key FROM t4_meta
       WHERE key > ${open} AND key < 'completion-open;' AND value <> ''
-      ORDER BY key LIMIT ${page}`;
+      ORDER BY key LIMIT ${lookahead}`;
     const seeds = [
-      ...asks.map((row) => row.id),
-      ...markers.map((row) => row.key.slice(openPrefix.length)),
+      ...asks.slice(0, page).map((row) => row.id),
+      ...markers.slice(0, page).map((row) => row.key.slice(openPrefix.length)),
     ];
     // Each cursor can admit one maximum-size family. Move past overflow but never
     // cut off the tail of a family, since a missing peer could have a hold.
     const rows =
       seeds.length === 0
         ? []
-        : yield* sql<{ seedIndex: number; id: string | null }>`
+        : yield* sql<{ seedIndex: number; ordinal: number; id: string | null }>`
       WITH shared(id) AS MATERIALIZED (
         SELECT thread_id FROM t4_release_managers
         UNION SELECT thread_id FROM t4_roles WHERE enabled AND thread_id IS NOT NULL
       )
-      SELECT seed.key AS seedIndex, member.value AS id FROM json_each(${encodeIds(seeds)}) seed,
+      SELECT seed.key AS seedIndex, member.key AS ordinal,
+        CASE WHEN member.value NOT IN shared THEN member.value END AS id
+      FROM json_each(${encodeIds(seeds)}) seed,
         json_each((
           WITH RECURSIVE family(id) AS (
             SELECT seed.value
@@ -1125,32 +1132,35 @@ const make = Effect.gen(function* () {
             WHERE h.settled_at IS NULL AND f.id NOT IN shared
             LIMIT ${recoveryFamilyLimit + 1}
           )
-          SELECT CASE WHEN count(*) <= ${recoveryFamilyLimit} THEN json_group_array(id) ELSE '[null]' END FROM family
-        )) member
-      WHERE member.value IS NULL OR member.value NOT IN shared`;
-    const families = seeds.map(() => new Set<string>());
-    let overflow = false;
+          SELECT json_group_array(id) FROM family
+        )) member`;
+    const families = seeds.map(() => ({ members: new Set<string>(), overflow: false }));
     for (const row of rows) {
-      if (row.id === null) overflow = true;
-      else families[row.seedIndex]!.add(row.id);
+      const family = families[row.seedIndex]!;
+      if (row.ordinal === recoveryFamilyLimit) family.overflow = true;
+      if (row.id !== null) family.members.add(row.id);
     }
     const ids = new Set<string>();
+    let oversized: string | undefined;
     const take = (keys: ReadonlyArray<string>, offset: number, reset: string) => {
-      const selected = new Set<string>();
+      const seen = new Set<string>();
+      let size = 0;
       for (const [index, key] of keys.entries()) {
-        const family = families[offset + index]!;
-        if (
-          selected.size + family.size > recoveryFamilyLimit &&
-          !selected.has(seeds[offset + index]!)
-        )
-          return keys[index - 1]!;
-        for (const member of family) {
-          selected.add(member);
-          ids.add(member);
+        // Past the four seeds, skip only consecutive known members. Even an
+        // incomplete family can advance the cursor, but none of it can be sent.
+        const id = key.slice(reset.length);
+        if (seen.has(id)) continue;
+        if (index >= page) return keys[index - 1]!;
+        const { members, overflow } = families[offset + index]!;
+        if (overflow) oversized ??= id;
+        else if (size + members.size > recoveryFamilyLimit) return keys[index - 1]!;
+        else size += members.size;
+        for (const member of members) {
+          seen.add(member);
+          if (!overflow) ids.add(member);
         }
-        if (index + 1 === page) return key;
       }
-      return reset;
+      return keys.length === lookahead ? keys[lookahead - 1]! : reset;
     };
     const nextFrom = take(
       asks.map((row) => row.id),
@@ -1159,12 +1169,19 @@ const make = Effect.gen(function* () {
     );
     const nextOpen = take(
       markers.map((row) => row.key),
-      asks.length,
+      Math.min(asks.length, page),
       openPrefix,
     );
     if (nextFrom !== from) yield* setMeta("recovery-from", nextFrom);
     if (nextOpen !== open) yield* setMeta("recovery-open", nextOpen);
-    return { ids: [...ids], overflow };
+    const example =
+      oversized === undefined
+        ? undefined
+        : (yield* sql<{ handoff: string; project: string }>`
+      SELECT id AS handoff, project_id AS project FROM t4_handoffs
+      WHERE settled_at IS NULL AND (from_thread_id = ${oversized} OR to_thread_id = ${oversized})
+      LIMIT 1`)[0];
+    return { ids: [...ids], overflow: oversized !== undefined, example };
   });
 
   const recoveryWaits: T4StoreShape["recoveryWaits"] = (ids) =>

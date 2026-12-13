@@ -582,7 +582,12 @@ it.effect("isolates sibling CI only on independent assignments directly from one
 it.effect("reports overflow once per hour while recovering unrelated assignments", () =>
   Effect.gen(function* () {
     const store = yield* T4Store.T4Store;
-    for (let i = 0; i < 256; i++) yield* store.recordHandoff(ask("large", "private-" + i));
+    const projectId = "4f9dedae-6916-41b7-97bc-88330eeffbeb";
+    const handoffs: string[] = [];
+    for (let i = 0; i < 256; i++) {
+      const { id } = yield* store.recordHandoff({ ...ask("large", "private-" + i), projectId });
+      handoffs.push(id);
+    }
     yield* store.recordHandoff(ask("small", "child"));
     yield* TestClock.adjust("11 minutes");
     const { restart, delivered } = recorder("small", "child");
@@ -601,12 +606,40 @@ it.effect("reports overflow once per hour while recovering unrelated assignments
     assert.lengthOf(warnings, 1);
     assert.include(warnings[0]!, "256");
     assert.include(warnings[0]!, "t3_owed");
+    assert.include(warnings[0]!, projectId);
+    assert.isTrue(handoffs.some((id) => warnings[0]!.includes(id)));
     assert.notInclude(warnings[0]!, "private");
     yield* TestClock.adjust("1 hour");
     yield* restart().pipe(Effect.provide(logs));
     assert.lengthOf(warnings, 2);
     assert.deepEqual(delivered, ["child"]);
   }).pipe(Effect.provide(fixture)),
+);
+
+it.effect.each([64, 65, 200, 256, 257])(
+  "passes consecutive senders of a held %i-thread chain in one scan",
+  (size) =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const ids = Array.from({ length: size }, (_, i) => "a-" + String(i).padStart(3, "0"));
+      for (let i = 1; i < size; i++) yield* store.recordHandoff(ask(ids[i - 1]!, ids[i]!));
+      yield* store.recordHandoff(ask("z", "neighbor"));
+      const leaf = ids[Math.min(size, 256) - 1]!;
+      yield* store.setKeepOpen(leaf, { at: "now", by: "user" });
+      const { restart, delivered } = recorder(...ids, "z", "neighbor");
+      yield* TestClock.adjust("11 minutes");
+      yield* restart();
+      assert.isEmpty(delivered);
+      yield* TestClock.adjust("1 minute");
+      yield* restart();
+      assert.deepEqual(delivered, ["neighbor"]);
+      if (size === 257) yield* store.settleHandoffs({ fromThreadId: leaf, toThreadId: ids[256]! });
+      yield* restart();
+      assert.deepEqual(delivered, ["neighbor"]);
+      yield* store.setKeepOpen(leaf, null);
+      for (let i = 0; i < 4; i++) yield* restart();
+      assert.deepEqual(delivered, ["neighbor", leaf]);
+    }).pipe(Effect.provide(fixture)),
 );
 
 it.effect.each([64, 65, 200, 256])(

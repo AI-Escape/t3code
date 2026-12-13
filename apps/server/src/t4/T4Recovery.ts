@@ -402,7 +402,7 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
 
 export const sweep = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
-  const { ids, overflow } = yield* store.recoveryPage();
+  const { ids, overflow, example } = yield* store.recoveryPage();
   if (overflow) {
     const key = "recovery-oversize-warning";
     const last = yield* store.meta(key);
@@ -414,7 +414,15 @@ export const sweep = Effect.gen(function* () {
       yield* Effect.logWarning(
         "t4: owner recovery skipped a family larger than " +
           T4Store.recoveryFamilyLimit +
-          " threads. Review open handoffs with t3_owed and resolve obsolete dependencies to resume automatic recovery.",
+          " threads. Find the handoff with t3_owed(all=true) in the project and resolve obsolete dependencies to resume automatic recovery.",
+        {
+          handoffId:
+            example && /^[0-9a-f]{10}$/i.test(example.handoff) ? example.handoff : undefined,
+          projectId:
+            example && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(example.project)
+              ? example.project
+              : undefined,
+        },
       );
     }
   }
