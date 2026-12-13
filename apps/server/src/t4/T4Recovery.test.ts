@@ -395,6 +395,80 @@ it.effect("keeps coordinated work quiet while a separate assignment proceeds", (
   }).pipe(Effect.provide(fixture)),
 );
 
+const post = Effect.fn("test.post")(function* (
+  ordinal: number,
+  text: string,
+  status = "completed",
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const id = "user-" + ordinal;
+  const at = DateTime.formatIso(DateTime.makeUnsafe(ordinal * 1000));
+  const item = {
+    id,
+    threadId: "child",
+    messageId: id,
+    type: "user_message",
+    createdBy: "user",
+    creationSource: "web",
+    inputIntent: "steer",
+    text,
+    attachments: [],
+    ordinal,
+    status,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    title: null,
+    driver: null,
+    startedAt: at,
+    completedAt: null,
+    updatedAt: at,
+  };
+  yield* sql`INSERT OR REPLACE INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+        VALUES (${id},'child',${ordinal},'user_message',${status},${at},${JSON.stringify(item)})`;
+});
+
+it.effect.each(["Thanks!", "Where are we at with this?", "Any updates?"])(
+  "keeps a paused assignment quiet after %s and restart, then recovers once on resume",
+  (followUp) =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      yield* store.recordHandoff(ask("pm", "child"));
+      yield* post(1, "Pause this project.");
+      yield* TestClock.adjust("11 minutes");
+      const delivered: string[] = [];
+      const restart = () =>
+        sweep.pipe(
+          Effect.provide(
+            bind({
+              getShellSnapshot: shells([idle("pm"), idle("child")]),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  if (command.type === "message.dispatch") delivered.push(command.threadId);
+                  return { sequence: 1, storedEvents: [] };
+                }),
+            }),
+          ),
+        );
+      yield* restart();
+      assert.isEmpty(delivered);
+      yield* post(2, followUp);
+      yield* TestClock.adjust("1 hour");
+      yield* restart();
+      assert.isEmpty(delivered, followUp);
+      yield* post(3, "Resume this project and implement the pending milestones.");
+      yield* TestClock.adjust("11 minutes");
+      yield* restart();
+      yield* TestClock.adjust("1 day");
+      yield* restart();
+      assert.deepEqual(delivered, ["child"]);
+    }).pipe(Effect.provide(fixture)),
+);
+
 it.effect("leaves stopped, active, held, externally waiting, released and dead peers alone", () =>
   Effect.gen(function* () {
     const store = yield* T4Store.T4Store;
@@ -477,37 +551,6 @@ it.effect("leaves stopped, active, held, externally waiting, released and dead p
       VALUES ('held','pm',1,'codex','queued','now','{"queueHeld":true}')`;
     yield* run;
     yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id='held'`;
-    const post = (ordinal: number, text: string, status = "completed") => {
-      const id = "user-" + ordinal;
-      const at = DateTime.formatIso(DateTime.makeUnsafe(ordinal * 1000));
-      const item = {
-        id,
-        threadId: "child",
-        messageId: id,
-        type: "user_message",
-        createdBy: "user",
-        creationSource: "web",
-        inputIntent: "steer",
-        text,
-        attachments: [],
-        ordinal,
-        status,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        title: null,
-        driver: null,
-        startedAt: at,
-        completedAt: null,
-        updatedAt: at,
-      };
-      return sql`INSERT OR REPLACE INTO orchestration_v2_projection_turn_items
-        (turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
-        VALUES (${id},'child',${ordinal},'user_message',${status},${at},${JSON.stringify(item)})`;
-    };
     yield* post(1, "Pause this project");
     yield* run;
     assert.equal(sends, 0, "user pause");
