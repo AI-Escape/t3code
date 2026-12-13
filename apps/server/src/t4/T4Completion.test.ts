@@ -1054,7 +1054,7 @@ it.effect("returns only local completion facts on the thread and Codex wake rout
         },
       });
       expect(yield* get("-/wake-sources?codexTurn=demo-turn")).toEqual(response);
-      expect(yield* store.meta(key)).toBe(marker);
+      expect(yield* store.meta(key)).toBe(marker === "" ? undefined : marker);
       yield* store.settleHandoffs({ fromThreadId: peer, toThreadId: id });
       yield* store.setKeepOpen(id, null);
     }

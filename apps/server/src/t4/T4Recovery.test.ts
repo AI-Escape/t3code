@@ -499,9 +499,9 @@ function recorder(...ids: string[]) {
   return { delivered, restart };
 }
 
-it.effect(
-  "respects a deferral at dispatch while preserving verification added during a release",
-  () =>
+it.effect.each(["verification", "other work"] as const)(
+  "respects a deferral at dispatch while preserving a later request for %s",
+  (scenario) =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -570,6 +570,25 @@ it.effect(
       yield* scan();
       yield* scan();
       assert.equal(attempts, 1);
+      if (scenario === "other work") {
+        const { restart, delivered } = recorder(threadId);
+        yield* post(2, "Thanks for the update!");
+        yield* post(3, "What is the current status?");
+        yield* restart();
+        assert.isEmpty(delivered);
+        const requests = ["Do the other work first.", "Add UTF-8 support and verify it."];
+        for (const [i, text] of requests.entries()) {
+          yield* post(i + 4, text);
+          yield* TestClock.adjust("11 minutes");
+          yield* restart();
+          assert.lengthOf(delivered, i + 1);
+          assert.equal(yield* guard.refusal(shell), recovery.scope);
+          yield* TestClock.adjust("1 day");
+          yield* restart();
+          assert.lengthOf(delivered, i + 1);
+        }
+        return;
+      }
       const release = { projectId: shell.projectId, pr: 1, ownerThreadId: threadId };
       yield* store.updateRelease({ ...release, state: "merged" });
       assert.equal(yield* guard.refusal(shell), recovery.release);

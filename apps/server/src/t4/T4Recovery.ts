@@ -21,7 +21,12 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
-import { readCompletionIntents, scopeDeferred } from "./T4ThreadContext.ts";
+import {
+  afterDeferral,
+  type CompletionIntent,
+  readCompletionIntents,
+  scopeDeferred,
+} from "./T4ThreadContext.ts";
 import { lastActivityMs, stateOf } from "./T4Threads.ts";
 
 const quietMs = 10 * 60_000;
@@ -306,9 +311,83 @@ const claimSchema = Schema.fromJsonString(
 );
 const claimState = Schema.decodeUnknownOption(claimSchema);
 const encodeClaim = Schema.encodeSync(claimSchema);
-const keyOf = (choice: Recovery) => "recovery:" + choice.incident;
+// When every linked issue was deferred, a later instruction is a separate
+// obligation. Its identity must survive the next refusal rewriting the marker.
+function keyOf(choice: Recovery, workAt?: string) {
+  if (!workAt) return "recovery:" + choice.incident;
+  return (
+    "recovery:" +
+    NodeCrypto.createHash("sha256")
+      .update(JSON.stringify([choice.threadId, "after-deferral", workAt]))
+      .digest("hex")
+  );
+}
+
+function scopeClaimKey(
+  choice: Recovery,
+  intent: CompletionIntent | undefined,
+  links: ReadonlyArray<T4Store.T4IssueLink>,
+  prior: ReadonlyMap<string, string>,
+) {
+  if (
+    !intent ||
+    intent.intent === "pause" ||
+    intent.intent === "stop" ||
+    intent.intent === "accept"
+  )
+    return;
+  // A later release can require verification during a wait, before the
+  // owner's original issue-only refusal has been replaced.
+  if (
+    scopeDeferred(prior.get("completion-open:" + choice.threadId), intent, links) &&
+    Option.isNone(decodeArmed(prior.get("completion-armed:" + choice.threadId)))
+  )
+    return;
+  return keyOf(choice, afterDeferral(intent, links)?.at);
+}
+
+// A retired requester can leave many independent owners on a single page.
+// Resolve only those owners' markers, without claiming each deferred issue.
+const scopeClaimKeys = Effect.fn("t4.recovery.scopeClaimKeys")(function* (
+  choices: ReadonlyArray<Recovery>,
+) {
+  const keys = new Map<string, string>();
+  if (!choices.length) return keys;
+  const store = yield* T4Store.T4Store;
+  const ids = choices.map((choice) => choice.threadId);
+  const links = (yield* store.issueLinks(ids)).filter((link) => link.provider === "linear");
+  const byOwner = Map.groupBy(links, (link) => link.threadId);
+  const prior = yield* store.metaValues(
+    ids.flatMap((id) => [
+      "completion-fork:" + id,
+      "completion-open:" + id,
+      "completion-armed:" + id,
+    ]),
+  );
+  const read = (batch: ReadonlyArray<Recovery>) =>
+    readCompletionIntents(
+      batch.map((choice) => ThreadId.make(choice.threadId)),
+      {
+        store: { meta: (key) => Effect.succeed(prior.get(key)) },
+        links: batch.flatMap((choice) => byOwner.get(choice.threadId) ?? []),
+      },
+    ).pipe(Effect.orElseSucceed(() => undefined));
+  for (let start = 0; start < choices.length; start += 16) {
+    const batch = choices.slice(start, start + 16);
+    const intents = yield* read(batch);
+    for (const choice of batch) {
+      // One unreadable history cannot silence the rest of the batch.
+      const intent = (intents ?? (yield* read([choice])))?.get(choice.threadId);
+      const key = scopeClaimKey(choice, intent, byOwner.get(choice.threadId) ?? [], prior);
+      if (key) keys.set(choice.threadId, key);
+    }
+  }
+  return keys;
+});
+
 const recheck = Effect.fn("t4.recovery.recheck")(function* (
   choice: Recovery,
+  key: string,
   claim: string,
   goalId: string | undefined,
 ) {
@@ -319,7 +398,9 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
   const armedKey = "completion-armed:" + choice.threadId;
   if (scopeKey) keys.push(scopeKey, armedKey);
   const prior = yield* store.metaValues(keys);
-  const links = scopeKey ? yield* store.issueLinks(choice.threadId) : [];
+  const links = scopeKey
+    ? (yield* store.issueLinks(choice.threadId)).filter((link) => link.provider === "linear")
+    : [];
   // Limit how many user directions can be decoded together. Read inherited
   // authority once per component instead of issuing a query for every owner.
   for (let start = 0; start < choice.members.length; start += 16) {
@@ -331,13 +412,10 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
     for (const { intent } of intents.values()) {
       if (intent === "stop" || intent === "pause" || intent === "accept") return false;
     }
-    // A later release can require verification during a wait, before the
-    // owner's original issue-only refusal has been replaced.
     if (
       scopeKey &&
       !goalId &&
-      scopeDeferred(prior.get(scopeKey), intents.get(choice.threadId), links) &&
-      Option.isNone(decodeArmed(prior.get(armedKey)))
+      scopeClaimKey(choice, intents.get(choice.threadId), links, prior) !== key
     )
       return false;
   }
@@ -359,15 +437,14 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
   )
     return false;
   // A fork can transfer a pause without any new turn on the target.
-  const current = yield* store.metaValues([keyOf(choice), ...keys]);
-  return (
-    current.get(keyOf(choice)) === claim && keys.every((key) => current.get(key) === prior.get(key))
-  );
+  const current = yield* store.metaValues([key, ...keys]);
+  return current.get(key) === claim && keys.every((key) => current.get(key) === prior.get(key));
 });
 
 const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
   choice: Recovery,
   selected: OrchestrationV2ThreadShell,
+  key: string,
   previous: string | undefined,
 ) {
   const store = yield* T4Store.T4Store;
@@ -376,7 +453,6 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
   const now = yield* Clock.currentTimeMillis;
   const last = previous ? Option.getOrUndefined(claimState(previous)) : { attempt: 0, until: 0 };
   if (!last || last.until > now || last.attempt >= 3) return false;
-  const key = keyOf(choice);
   const commandId = CommandId.make("t4:" + key);
   const claim = encodeClaim({
     attempt: last.attempt + 1,
@@ -392,7 +468,7 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
   if (!(yield* store.compareSetMeta(key, previous, claim))) return false;
   let stale = false;
   const goalId = activeGoalId(selected);
-  const current = recheck(choice, claim, goalId).pipe(
+  const current = recheck(choice, key, claim, goalId).pipe(
     Effect.provideContext(yield* Effect.context<Effect.Services<ReturnType<typeof recheck>>>()),
     Effect.catch(() => Effect.logWarning("t4: recovery check unavailable").pipe(Effect.as(false))),
     Effect.tap((ok) =>
@@ -481,12 +557,26 @@ export const sweep = Effect.gen(function* () {
   if (ids.length === 0) return;
   const { world, choices } = yield* candidates(ids);
   if (choices.length === 0) return;
-  const states = yield* store.metaValues(choices.map(keyOf));
-  let attempts = 0;
+  const scopes = choices.filter(
+    (choice) =>
+      choice.reason === "scope" && world.byId.get(choice.threadId)?.goal?.status !== "active",
+  );
+  const scopeKeys = yield* scopeClaimKeys(scopes);
+  const pending = [];
   for (const choice of choices) {
     const selected = world.byId.get(choice.threadId);
-    if (selected && (yield* attemptRecovery(choice, selected, states.get(keyOf(choice)))))
-      attempts++;
+    if (!selected) continue;
+    const key =
+      choice.reason === "scope" && !activeGoalId(selected)
+        ? scopeKeys.get(choice.threadId)
+        : keyOf(choice);
+    if (key) pending.push({ choice, selected, key });
+  }
+  if (!pending.length) return;
+  const states = yield* store.metaValues(pending.map(({ key }) => key));
+  let attempts = 0;
+  for (const { choice, selected, key } of pending) {
+    if (yield* attemptRecovery(choice, selected, key, states.get(key))) attempts++;
     if (attempts >= 2) break;
   }
 }).pipe(Effect.catchCause(() => Effect.logWarning("t4: owner recovery scan unavailable")));
