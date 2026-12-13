@@ -31,6 +31,7 @@ import {
 } from "./T4Completion.ts";
 import {
   afterDeferral,
+  decodeScope,
   issueDeferred,
   readCompletionIntents,
   scopeDeferred,
@@ -449,6 +450,9 @@ const make = Effect.gen(function* () {
             .filter((link) => link.linkedAt === links[0]?.linkedAt)
             .map((link) => link.identifier);
       const observed = new Map(baseline?.items.map((item) => [item.identifier, item]));
+      const previous = Option.getOrUndefined(decodeScope(first.stored));
+      const priorIssues = new Set(previous?.attribution.issues);
+      let sameObligations = previous?.attribution.workAt === at && !previous.goal;
       const pendingWork = afterDeferral(
         intent,
         links.filter((link) => original.includes(link.identifier)),
@@ -514,8 +518,13 @@ const make = Effect.gen(function* () {
           issue.openChildren ||
           !issue.total ||
           issue.checked !== issue.total
-        )
+        ) {
           blocking.push(identifier);
+          sameObligations &&=
+            same &&
+            priorIssues.has(identifier) &&
+            previous?.attribution.links[identifier]?.linkedAt === active[index]!.linkedAt;
+        }
       }
       const scope = first.goal || independent || unassigned || blocking.length > 0;
       let verification = missingVerifier;
@@ -569,21 +578,24 @@ const make = Effect.gen(function* () {
                   },
                 }
               : {}),
-            revision: yield* digest([
-              result.reason,
-              revision,
-              issues.map(({ identifier }) => observed.get(identifier)?.scopeAt),
-              first.goal && shell.goal?.objective,
-              verification && !scope
-                ? releases.map(({ projectId, pr, releaseId, shippedAt, deployedSha }) => [
-                    projectId,
-                    pr,
-                    releaseId,
-                    shippedAt,
-                    deployedSha,
-                  ])
-                : null,
-            ]),
+            revision:
+              attributable && !first.goal && blocking.length && sameObligations && previous
+                ? previous.revision
+                : yield* digest([
+                    result.reason,
+                    revision,
+                    issues.map(({ identifier }) => observed.get(identifier)?.scopeAt),
+                    first.goal && shell.goal?.objective,
+                    verification && !scope
+                      ? releases.map(({ projectId, pr, releaseId, shippedAt, deployedSha }) => [
+                          projectId,
+                          pr,
+                          releaseId,
+                          shippedAt,
+                          deployedSha,
+                        ])
+                      : null,
+                  ]),
           })
         : "";
       // Re-read after any helper or verifier I/O. A new instruction, link, release, hold or debt

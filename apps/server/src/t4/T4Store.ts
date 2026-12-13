@@ -839,19 +839,50 @@ const make = Effect.gen(function* () {
         const issues = attribution.issues.filter(follows);
         if (!issues.length) return;
         const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-        const part = (subset: ReadonlyArray<string>, sent: boolean) => ({
-          ...attribution,
-          issues: subset,
-          links: Object.fromEntries(
-            Object.entries(attribution.links).filter(([id]) => follows(id) === sent),
-          ),
-        });
-        if (!(yield* meta(target))) {
+        const priorMarker = yield* meta(target);
+        const recipient = Option.getOrUndefined(decodeScope(priorMarker));
+        if (!priorMarker || recipient) {
+          const links = (yield* issueLinks(targetThreadId)).filter(
+            (link) => link.provider === "linear",
+          );
+          const previous = recipient?.attribution;
+          const combined = [...issues, ...(previous?.issues ?? [])];
+          // A combined refusal is new even if the recipient already got a
+          // reminder for its own issues. A replay has no accepted rows.
+          const revision = recipient
+            ? yield* hashes.digestHex(
+                Digest.sha256,
+                new TextEncoder().encode(
+                  encodeIds([recipient.revision, scope.revision, forkedAt, ...issues]),
+                ),
+              )
+            : scope.revision;
           yield* setMeta(
             target,
-            !goal && Object.keys(attribution.links).every(follows)
-              ? marker
-              : yield* encode({ ...base, attribution: part(issues, true) }),
+            yield* encode({
+              version: 1,
+              reason: "scope",
+              ...(recipient?.goal ? { goal: { ...recipient.goal, only: false } } : {}),
+              attribution: {
+                workAt:
+                  previous && previous.workAt > attribution.workAt
+                    ? previous.workAt
+                    : attribution.workAt,
+                issues: combined,
+                links: Object.fromEntries(
+                  links.map(({ identifier, linkedAt }) => {
+                    const saved = follows(identifier)
+                      ? attribution.links[identifier]
+                      : previous?.links[identifier];
+                    return [
+                      identifier,
+                      { linkedAt, deferred: saved?.linkedAt === linkedAt && saved.deferred },
+                    ];
+                  }),
+                ),
+              },
+              revision,
+            }),
           );
         }
         const remaining = attribution.issues.filter((id) => !follows(id));
@@ -862,7 +893,17 @@ const make = Effect.gen(function* () {
             ? yield* encode({
                 ...base,
                 ...(goal ? { goal: { ...goal, only: !remaining.length && !armed } } : {}),
-                ...(remaining.length ? { attribution: part(remaining, false) } : {}),
+                ...(remaining.length
+                  ? {
+                      attribution: {
+                        ...attribution,
+                        issues: remaining,
+                        links: Object.fromEntries(
+                          Object.entries(attribution.links).filter(([id]) => !follows(id)),
+                        ),
+                      },
+                    }
+                  : {}),
               })
             : "",
         );

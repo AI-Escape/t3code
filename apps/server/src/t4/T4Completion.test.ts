@@ -482,10 +482,21 @@ it.effect("moves only the accepted checklist on a partial fork into existing wor
       });
       yield* guard.capture(threadId, [identifier], at(14));
     }
+    tasks.set("DEMO-1", { ...milestones, checked: 2 });
+    tasks.set("DEMO-3", { ...withoutVerification, checked: 1 });
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expect(yield* guard.refusal(shell(peer))).toBe(recovery.scope);
+    const key = "completion-open:" + peer;
+    const previous = yield* store.meta(key);
     const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(13) };
     yield* store.transferLinearIssues(fork);
+    const combined = yield* store.meta(key);
+    expect(combined).not.toBe(previous);
     yield* store.transferLinearIssues(fork);
     const fresh = yield* service();
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expect(yield* store.meta(key)).toBe(combined);
+    tasks.set("DEMO-3", withoutVerification);
     tasks.set("DEMO-1", withoutVerification);
     expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
     expect(yield* fresh.refusal(state.shell)).toBeUndefined();
