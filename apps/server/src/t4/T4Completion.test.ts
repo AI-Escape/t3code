@@ -1041,6 +1041,8 @@ it.effect("returns only local completion facts on the thread and Codex wake rout
       yield* store.setMeta(key, marker);
       if (reason === "incoming") yield* ask(peer, id);
       if (reason === "pause") yield* store.setKeepOpen(id, { at: at(12), by: "user" });
+      const before = yield* store.meta(key);
+      expect(before).toBe(marker === "" ? undefined : marker);
       const response = yield* get(`${id}/wake-sources`);
       expect(response).toEqual({
         threadId: id,
@@ -1053,8 +1055,9 @@ it.effect("returns only local completion facts on the thread and Codex wake rout
           reason,
         },
       });
+      expect(yield* store.meta(key)).toBe(before);
       expect(yield* get("-/wake-sources?codexTurn=demo-turn")).toEqual(response);
-      expect(yield* store.meta(key)).toBe(marker === "" ? undefined : marker);
+      expect(yield* store.meta(key)).toBe(before);
       yield* store.settleHandoffs({ fromThreadId: peer, toThreadId: id });
       yield* store.setKeepOpen(id, null);
     }
