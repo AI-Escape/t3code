@@ -604,9 +604,13 @@ it.effect(
     Effect.gen(function* () {
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
-      const captured = yield* Deferred.make<void>();
+      const enteredCapture = yield* Deferred.make<boolean>();
+      const releaseCapture = yield* Deferred.make<void>();
       const harness = yield* makeLaunchHttpHarness({
-        onCapture: () => Deferred.await(captured),
+        onCapture: () =>
+          Deferred.succeed(enteredCapture, true).pipe(
+            Effect.andThen(Deferred.await(releaseCapture)),
+          ),
         onFirstLaunch: () =>
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
       });
@@ -619,16 +623,21 @@ it.effect(
         modelPreset: "codex",
       };
 
-      const firstFiber = yield* harness.postLaunch(payload).pipe(Effect.forkChild);
+      const firstFiber = yield* harness.postLaunch(payload).pipe(
+        Effect.tap(() => Deferred.succeed(enteredCapture, false)),
+        Effect.forkChild,
+      );
       yield* Deferred.await(entered);
       const secondFiber = yield* harness
         .postLaunch({ ...payload, message: "Second overlapping launch with user notes" })
         .pipe(Effect.forkChild);
 
       yield* Deferred.succeed(release, undefined);
+      expect(yield* Deferred.await(enteredCapture)).toBe(true);
       // The second request can inspect the owner while the first awaits evidence.
       const second = yield* Fiber.join(secondFiber);
-      yield* Deferred.succeed(captured, undefined);
+      expect(second.status).toBe(409);
+      yield* Deferred.succeed(releaseCapture, undefined);
       const first = yield* Fiber.join(firstFiber);
 
       expect(first.status).toBe(200);
@@ -638,7 +647,6 @@ it.effect(
       });
       expect(harness.launchedInputs).toHaveLength(1);
 
-      expect(second.status).toBe(409);
       expect(second.body).toEqual({
         error: expect.stringContaining("USA-4581 is owned by"),
         owner: {
