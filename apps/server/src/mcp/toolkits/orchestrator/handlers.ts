@@ -14,7 +14,6 @@ import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts
 import { AUTO_AWAITED_BACKGROUND_TASK_NOTE } from "../../../t4/autoAwait.ts";
 import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4Delivery from "../../../t4/T4Delivery.ts";
-import * as T4Facts from "../../../t4/T4Facts.ts";
 import { isRunning } from "../../../t4/T4Threads.ts";
 import * as Wakes from "../../../t4/wakes.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
@@ -263,36 +262,14 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const result = yield* service.listThreads(scope, input);
-      // t4 fork: each thread's ledger standing and linked issues.
-      const facts = yield* T4Facts.optionalFactsFor(
-        result.threads.map((thread) => thread.threadId),
-      );
-      return {
-        ...result,
-        threads: result.threads.map((thread) => {
-          const t4 = facts.get(thread.threadId);
-          if (t4 === undefined) return thread;
-          // t4 fork (AI-93): a compact row leaves out a parent it does not have.
-          const { parentThreadId, ...rest } = t4;
-          return {
-            ...thread,
-            t4: input.detail === true || parentThreadId !== null ? t4 : rest,
-          };
-        }),
-      };
+      return yield* service.listThreads(scope, input);
     }),
   ),
   t3_thread_read: McpToolAccess.readsHistory((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const result = yield* service.readThread(scope, input);
-      // t4 fork: the thread's ledger standing and linked issues.
-      const t4 = (yield* T4Facts.optionalFactsFor([result.thread.threadId])).get(
-        result.thread.threadId,
-      );
-      return t4 === undefined ? result : { ...result, thread: { ...result.thread, t4 } };
+      return yield* service.readThread(scope, input);
     }),
   ),
   t3_thread_update: McpToolAccess.writesThreads(

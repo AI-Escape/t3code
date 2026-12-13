@@ -4,6 +4,7 @@
  * whether it is a release manager, its role and the thread that launched it,
  * what it owes and is owed, and the issues it has linked.
  */
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
@@ -46,33 +47,28 @@ export interface T4ThreadFacts {
 }
 
 export const factsFor = Effect.fn("t4.factsFor")(function* (
-  threadIds: ReadonlyArray<string>,
-  // The caller's world, when it already read one (each read is every thread's shell).
-  known?: T4Ledger.T4World,
+  selected?: ReadonlyArray<OrchestrationV2ThreadShell>,
 ) {
+  const facts = new Map<string, T4ThreadFacts>();
+  if (selected?.length === 0) return facts;
   const ledger = yield* T4Ledger.T4Ledger;
   const store = yield* T4Store.T4Store;
   const now = yield* Clock.currentTimeMillis;
-  const world = known ?? (yield* ledger.world());
-  const links = yield* store.issueLinks();
-  const roles = yield* store.threadRoles();
-  const parents = yield* store.spawnParents();
-  const facts = new Map<string, T4ThreadFacts>();
-  for (const id of threadIds) {
-    const thread = world.byId.get(id);
-    if (thread === undefined) continue;
+  const world = yield* ledger.world(selected);
+  const ids = selected?.map((thread) => thread.id);
+  const links = yield* store.issueLinks(ids);
+  const roles = yield* store.threadRoles(ids);
+  const parents = yield* store.spawnParents(ids);
+  for (const thread of world.threads) {
+    const id = thread.id;
     const f = ledger.facts(world, id);
+    const standing = T4Ledger.standingRoleOf(world, id);
     facts.set(id, {
       state: stateOf(thread, now),
       isReleaseManager: f.isReleaseManager,
-      role: roleOf(
-        thread,
-        f.isReleaseManager,
-        roles,
-        T4Ledger.standingRoleOf(world, id) !== undefined,
-      ),
-      roleKind: T4Ledger.standingRoleOf(world, id)?.kind ?? null,
-      roleTitle: T4Ledger.standingRoleOf(world, id)?.title ?? null,
+      role: roleOf(thread, f.isReleaseManager, roles, standing !== undefined),
+      roleKind: standing?.kind ?? null,
+      roleTitle: standing?.title ?? null,
       parentThreadId:
         parents.get(id) ??
         (thread.lineage.relationshipToParent === "fork" ? thread.lineage.parentThreadId : null),
@@ -86,12 +82,12 @@ export const factsFor = Effect.fn("t4.factsFor")(function* (
 
 /** The facts, or an empty map when the t4 services are absent or fail. */
 export const optionalFactsFor = Effect.fn("t4.T4Facts.optionalFactsFor")(function* (
-  threadIds: ReadonlyArray<string>,
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
 ) {
   const ledger = yield* Effect.serviceOption(T4Ledger.T4Ledger);
   const store = yield* Effect.serviceOption(T4Store.T4Store);
   if (ledger._tag === "None" || store._tag === "None") return new Map<string, T4ThreadFacts>();
-  return yield* factsFor(threadIds).pipe(
+  return yield* factsFor(threads).pipe(
     Effect.provideService(T4Ledger.T4Ledger, ledger.value),
     Effect.provideService(T4Store.T4Store, store.value),
     Effect.orElseSucceed(() => new Map<string, T4ThreadFacts>()),

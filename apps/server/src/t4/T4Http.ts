@@ -272,7 +272,6 @@ export const layer = Layer.mergeAll(
 
   route("GET", "/api/t4/state", AuthOrchestrationReadScope, () =>
     Effect.gen(function* () {
-      const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
       // `?threads=0` leaves out each thread's facts, which need every thread's
       // shell (active and archived): the dashboard polls this and never reads
@@ -281,16 +280,7 @@ export const layer = Layer.mergeAll(
       const request = yield* HttpServerRequest.HttpServerRequest;
       const withThreads =
         new URL(request.url, "http://t4.local").searchParams.get("threads") !== "0";
-      const facts = withThreads
-        ? yield* ledger.world().pipe(
-            Effect.flatMap((world) =>
-              factsFor(
-                world.threads.map((thread) => thread.id),
-                world,
-              ),
-            ),
-          )
-        : new Map<string, never>();
+      const facts = withThreads ? yield* factsFor() : new Map<string, never>();
       const open = yield* store.openHandoffs();
       // Wakes: scheduled tasks posted into a thread (V2 lists them only over WebSocket).
       const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
