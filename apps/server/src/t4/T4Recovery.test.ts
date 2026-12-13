@@ -440,6 +440,54 @@ const post = Effect.fn("test.post")(function* (
         VALUES (${id},'child',${ordinal},'user_message',${status},${at},${JSON.stringify(item)})`;
 });
 
+function recorder(...ids: string[]) {
+  const delivered: string[] = [];
+  const restart = () =>
+    sweep.pipe(
+      Effect.provide(
+        bind({
+          getShellSnapshot: shells(ids.map(idle)),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type === "message.dispatch") delivered.push(command.threadId);
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+      ),
+    );
+  return { delivered, restart };
+}
+
+it.effect.each(["unreadable", "truncated"] as const)(
+  "isolates %s history from a second stranded family on the same page",
+  (fault) =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const sql = yield* SqlClient.SqlClient;
+      yield* store.recordHandoff(ask("pm", "child"));
+      yield* store.recordHandoff(ask("requester", "worker"));
+      yield* post(1, "Pause this project.");
+      if (fault === "unreadable") {
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = 'not-json-private'
+        WHERE thread_id = 'child'`;
+      } else {
+        // Eight pages of substantive messages hide the original pause.
+        for (let i = 2; i <= 129; i++) yield* post(i, "Review milestone " + i);
+      }
+      yield* TestClock.adjust("15 minutes");
+      const { restart, delivered } = recorder("pm", "child", "requester", "worker");
+      yield* restart();
+      yield* TestClock.adjust("1 day");
+      yield* restart();
+      assert.deepEqual(delivered, ["worker"]);
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = 'child'`;
+      yield* post(130, "Resume this project.");
+      yield* restart();
+      yield* restart();
+      assert.deepEqual(delivered, ["worker", "child"]);
+    }).pipe(Effect.provide(fixture)),
+);
+
 it.effect.each(["Thanks!", "Where are we at with this?", "Any updates?"])(
   "keeps a paused assignment quiet after %s and restart, then recovers once on resume",
   (followUp) =>
@@ -448,20 +496,7 @@ it.effect.each(["Thanks!", "Where are we at with this?", "Any updates?"])(
       yield* store.recordHandoff(ask("pm", "child"));
       yield* post(1, "Pause this project.");
       yield* TestClock.adjust("11 minutes");
-      const delivered: string[] = [];
-      const restart = () =>
-        sweep.pipe(
-          Effect.provide(
-            bind({
-              getShellSnapshot: shells([idle("pm"), idle("child")]),
-              dispatch: (command) =>
-                Effect.sync(() => {
-                  if (command.type === "message.dispatch") delivered.push(command.threadId);
-                  return { sequence: 1, storedEvents: [] };
-                }),
-            }),
-          ),
-        );
+      const { delivered, restart } = recorder("pm", "child");
       yield* restart();
       assert.isEmpty(delivered);
       yield* post(2, followUp);
