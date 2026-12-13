@@ -1,5 +1,5 @@
 import {
-  type CommandId,
+  CommandId,
   type RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadProjection,
@@ -30,6 +30,7 @@ import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageInt
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import { T4CompletionCheck } from "../../../t4/T4Completion.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
 import * as T4Settle from "../../../t4/T4Settle.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
@@ -456,48 +457,67 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           message: "keep_open needs t4's session tooling, which this server does not run.",
         });
       }
-      if (input.action === "settle") {
-        // t4 fork: an agent settling its own thread - refused for release
-        // managers and while it owes a handoff; carried out by the t4 sweep
-        // once its turn ends (T4Settle).
-        const t4Settle = yield* Effect.serviceOption(T4Settle.T4Settle);
-        if (caller?.id === projection.thread.id && Option.isSome(t4Settle)) {
-          const t4 = t4Settle.value;
-          const shell = yield* threads
-            .getThreadShell(projection.thread.id)
-            .pipe(Effect.mapError(unavailable));
-          if (shell !== null) {
-            const refused = yield* t4.refusal(shell);
-            if (refused !== undefined) {
-              return yield* new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: refused,
-              });
-            }
-            const notes = yield* t4.request(shell);
-            return { settlesWhenTurnEnds: true as const, notes };
-          }
+      // t4 fork: every MCP caller is an agent, including an outside client and an agent
+      // naming a different thread. Dashboard actions use their own explicit commands.
+      if (input.action === "settle" || input.action === "archive") {
+        const guard = yield* Effect.serviceOption(T4Settle.T4Settle);
+        const shell = yield* threads
+          .getThreadShell(common.threadId)
+          .pipe(Effect.mapError(unavailable));
+        if (Option.isNone(guard) || !shell || shell.id !== common.threadId) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Completion checks are unavailable. Retry before closing this thread.",
+          });
         }
-        return yield* threads
-          .settleThread({ ...common, byOwnAgent: caller?.id === projection.thread.id })
-          .pipe(Effect.mapError(dispatchFailure));
+        const rejected = (message: string) =>
+          new OrchestratorMcpFailure({ code: "invalid_request", message });
+        if (input.action === "settle" && caller?.id === shell.id) {
+          const notes = yield* guard.value
+            .request(shell)
+            .pipe(Effect.mapError((error) => rejected(error.refused)));
+          return { settlesWhenTurnEnds: true as const, notes };
+        }
+        const current = yield* guard.value
+          .authorize(shell)
+          .pipe(Effect.mapError((error) => rejected(error.refused)));
+        const commandId = CommandId.make(`t4:${input.action}:${common.commandId}`);
+        const result = yield* threads
+          .dispatch(
+            input.action === "archive"
+              ? { type: "thread.archive", commandId, threadId: shell.id }
+              : {
+                  type: "thread.settle",
+                  commandId,
+                  threadId: shell.id,
+                  ...(shell.latestRunId ? { expectedLatestRunId: shell.latestRunId } : {}),
+                },
+          )
+          .pipe(
+            Effect.provideService(T4CompletionCheck, { commandId, current }),
+            Effect.mapError(dispatchFailure),
+          );
+        return { sequence: result.sequence };
       }
       // t4 fork: a release manager stays visible. shopify-theme-v2's snoozed
       // itself until the Monday the user named for a release, and so vanished
       // from the dashboard and T3's sidebar (2026-10-30).
-      if (input.action === "snooze" || input.action === "archive") {
+      if (input.action === "snooze") {
         const t4Ledger = yield* Effect.serviceOption(T4Ledger.T4Ledger);
         if (Option.isSome(t4Ledger)) {
-          const world = yield* t4Ledger.value.world().pipe(Effect.orElseSucceed(() => null));
-          if (world !== null && t4Ledger.value.isReleaseManager(world, projection.thread)) {
+          const shell = yield* threads
+            .getThreadShell(common.threadId)
+            .pipe(Effect.mapError(unavailable));
+          if (!shell) return yield* unavailable();
+          const world = yield* t4Ledger.value.world([shell]).pipe(Effect.mapError(unavailable));
+          if (t4Ledger.value.isReleaseManager(world, projection.thread)) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
               message: `a release manager is never ${input.action}d - it stays visible to the user. To hold a release until a time, \`schedule_task\` a wake into this thread for then and end your turn.`,
             });
           }
           // AI-140: a standing role stays visible as the release manager does.
-          const role =
-            world === null ? undefined : T4Ledger.standingRoleOf(world, projection.thread.id);
+          const role = T4Ledger.standingRoleOf(world, projection.thread.id);
           if (role !== undefined) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",

@@ -131,9 +131,11 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import { T4CompletionCheck } from "../t4/T4Completion.ts";
 import * as T4Store from "../t4/T4Store.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
@@ -1843,6 +1845,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const t4Store = Option.getOrUndefined(yield* Effect.serviceOption(T4Store.T4Store));
+  const forkProjection = yield* Effect.serviceOption(SqlClient.SqlClient);
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const nativeImportLocks = yield* KeyedLock.make<ProviderThreadId>();
@@ -4866,6 +4869,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
+    }
+    // t4 fork: an agent may not cancel work that arrived after its last check.
+    // Explicit UI actions retain their normal dismissal and queue semantics.
+    if (
+      (command.type === "thread.settle" || command.type === "thread.archive") &&
+      command.commandId.startsWith(`t4:${command.type.slice(7)}:`)
+    ) {
+      const pending = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs", "runtimeRequests", "subagents"], {
+          runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+          runtimeRequestStatuses: ["pending"],
+          omitSettledSubagents: true,
+        })
+        .pipe(mapDispatchError(command));
+      if (
+        pending.runs.length ||
+        pending.runtimeRequests.length ||
+        hasRunningDelegatedTasks(pending.subagents) ||
+        thread.pullRequests?.some((pr) => pr.watch !== undefined) ||
+        (thread.snoozedUntil != null &&
+          DateTime.isGreaterThan(thread.snoozedUntil, yield* DateTime.now))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This thread has pending or paused work. Resolve it before closing.",
+        });
+      }
     }
     if (command.type === "thread.archive" && thread.archivedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -18278,6 +18309,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         storedEvents: [],
       } satisfies OrchestratorV2DispatchResult;
     }
+    // t4 fork: planning can wait on other reads. Check the caller's local evidence
+    // under the command lock immediately before committing a real closure.
+    if (
+      (command.type === "thread.settle" || command.type === "thread.archive") &&
+      command.commandId.startsWith(`t4:${command.type.slice(7)}:`)
+    ) {
+      const check = yield* T4CompletionCheck;
+      if (check?.commandId !== command.commandId || !(yield* check.current)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Completion changed. Review current work before closing.",
+        });
+      }
+    }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
     const committed = yield* eventSink
       .commitCommand({
@@ -18445,11 +18491,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   const target = yield* findThread(command.targetThreadId);
                   if (target === null || target.deletedAt !== null) return;
                 }
-                yield* t4Store.transferLinearIssues({
+                const transfer = t4Store.transferLinearIssues({
                   sourceThreadId: command.sourceThreadId,
                   targetThreadId: command.targetThreadId,
                   forkedAt: DateTime.formatIso(created.occurredAt),
                 });
+                yield* Option.isSome(forkProjection)
+                  ? transfer.pipe(Effect.provideService(SqlClient.SqlClient, forkProjection.value))
+                  : transfer;
               }).pipe(mapDispatchError(command));
             }),
           )

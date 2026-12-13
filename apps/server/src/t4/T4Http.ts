@@ -47,6 +47,7 @@ import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Roles from "./T4Roles.ts";
 import * as T4Schedules from "./T4Schedules.ts";
+import { captureLinked } from "./T4Settle.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Store from "./T4Store.ts";
@@ -530,7 +531,8 @@ export const layer = Layer.mergeAll(
       const crypto = yield* SecureRandom.SecureRandom;
       const spawn = yield* T4Spawn.T4Spawn;
       const issues = input.issues ?? [];
-      return yield* spawn.withLaunchLock(
+      let linked: Effect.Success<ReturnType<typeof T4Spawn.afterLaunch>> | undefined;
+      const response = yield* spawn.withLaunchLock(
         { projectId: input.projectId, issues, branch: input.branch },
         Effect.gen(function* () {
           const before = yield* T4Spawn.beforeLaunch({
@@ -603,7 +605,7 @@ export const layer = Layer.mergeAll(
             creationSource: "web",
           });
           const thread = result.projection.thread;
-          yield* T4Spawn.afterLaunch({
+          linked = yield* T4Spawn.afterLaunch({
             caller: undefined,
             threadId: thread.id,
             projectId: thread.projectId,
@@ -618,6 +620,8 @@ export const layer = Layer.mergeAll(
           });
         }),
       );
+      yield* captureLinked(linked);
+      return response;
     }),
   ),
 

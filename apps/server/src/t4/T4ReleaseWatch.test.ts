@@ -194,6 +194,7 @@ describe("t4 release watch: sweep", () => {
           pr: 4181,
           state: "shipped",
           releaseId: "run:801",
+          deployedSha: LATER,
           deployedAt: "2026-12-01T19:02:36.000Z",
           at: "2026-12-01T19:10:00.000Z",
         },

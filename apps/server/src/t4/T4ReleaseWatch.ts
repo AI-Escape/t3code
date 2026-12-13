@@ -347,6 +347,7 @@ export const sweep = Effect.gen(function* () {
                 shippedBy.databaseId === undefined
                   ? `revision:${deployedSha(shippedBy)}`
                   : `run:${shippedBy.databaseId}`,
+              deployedSha: deployedSha(shippedBy),
               deployedAt: shippedBy.updatedAt,
               at: DateTime.formatIso(DateTime.makeUnsafe(now)),
               note: `live in "${shippedBy.workflowName ?? "production"}" (seen by t4)`,
