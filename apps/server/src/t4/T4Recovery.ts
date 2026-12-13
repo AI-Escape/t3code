@@ -25,6 +25,7 @@ import { readCompletionIntents } from "./T4ThreadContext.ts";
 import { lastActivityMs, stateOf } from "./T4Threads.ts";
 
 const quietMs = 10 * 60_000;
+const watchWarning = "recovery-invalid-watches";
 const outcome = Schema.Struct({
   reason: Schema.Literals(["scope", "verification"]),
   revision: Schema.NonEmptyString,
@@ -173,10 +174,26 @@ const candidates = Effect.fn("t4.recovery.candidates")(function* (ids: ReadonlyA
   });
   const world = yield* ledger.world(snapshot.threads);
   const now = yield* Clock.currentTimeMillis;
+  const markers = yield* store.metaValues([
+    watchWarning,
+    ...ids.map((id) => "completion-open:" + id),
+  ]);
+  const warned = markers.get(watchWarning);
+  const { waiting, invalidWatchLists } = yield* store.recoveryWaits(ids);
+  // A global watch without an owner could protect any family. Warn once across
+  // retries and restarts, and rearm only after all lists are readable again.
+  if (invalidWatchLists.length) {
+    if (!warned && (yield* store.compareSetMeta(watchWarning, warned, "1"))) {
+      yield* Effect.logWarning(
+        "t4: owner recovery paused. Repair the listed watch arrays in t4_meta so every entry has a threadId. Recovery will resume automatically.",
+        { lists: invalidWatchLists },
+      );
+    }
+    return { world, choices: [] };
+  }
+  if (warned) yield* store.compareSetMeta(watchWarning, warned, "");
   const roles = yield* store.threadRoles(ids);
-  const waits = yield* store.recoveryWaits(ids);
   const busy = yield* busyThreads(ids);
-  const markers = yield* store.metaValues(ids.map((id) => "completion-open:" + id));
   const held = new Set<string>();
   for (const edge of world.live) {
     const time = Date.parse(edge.updatedAt ?? edge.createdAt);
@@ -194,7 +211,7 @@ const candidates = Effect.fn("t4.recovery.candidates")(function* (ids: ReadonlyA
         ledger.isReleaseManager(world, shell) ||
         T4Ledger.standingRoleOf(world, id) !== undefined ||
         held.has(id) ||
-        waits.has(id) ||
+        waiting.has(id) ||
         busy.has(id) ||
         (!!marker && !pending),
       ...(pending ? { outcome: pending } : {}),

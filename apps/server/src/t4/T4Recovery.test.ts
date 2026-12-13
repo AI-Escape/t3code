@@ -15,6 +15,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -383,15 +384,22 @@ it.effect("keeps coordinated work quiet while a separate assignment proceeds", (
     yield* run;
     assert.deepEqual(sent, ["debtor"]);
     yield* store.setMeta("workflow-run-watches", "[]");
+    yield* store.setMeta("completion-open:child", "broken-private-marker");
     yield* store.settleHandoffs({ fromThreadId: "pm", toThreadId: "ci" });
+    yield* store.setMeta("completion-open:observer", open("unrelated"));
     yield* run;
     yield* run;
-    assert.deepEqual(sent, ["debtor", "pm"]);
+    assert.deepEqual(sent, ["debtor", "observer"]);
+    assert.equal(yield* store.meta("completion-open:child"), "broken-private-marker");
+    yield* store.setMeta("completion-open:child", "");
+    yield* run;
+    yield* run;
+    assert.deepEqual(sent, ["debtor", "observer", "pm"]);
     yield* store.recordHandoff(ask("observer", "requester"));
     yield* TestClock.adjust("12 minutes");
     yield* run;
     yield* run;
-    assert.deepEqual(sent, ["debtor", "pm"]);
+    assert.deepEqual(sent, ["debtor", "observer", "pm"]);
   }).pipe(Effect.provide(fixture)),
 );
 
@@ -579,9 +587,19 @@ it.effect("cancels after claim on reassignment, completion or a late watch", () 
     const owners = ["solo", "pm", "a", "b"].map(idle);
     const snapshot = shells(owners);
     const sent: string[] = [];
+    const warnings: string[] = [];
+    const logs = Logger.layer(
+      [
+        Logger.make((entry) => {
+          if (entry.logLevel === "Warn") warnings.push(Logger.formatLogFmt.log(entry));
+        }),
+      ],
+      { mergeWithExisting: false },
+    );
     let reads = 0;
     const run = sweep.pipe(
-      Effect.provide(
+      Effect.provide([
+        logs,
         bind({
           getShellSnapshot: (options) =>
             Effect.gen(function* () {
@@ -602,18 +620,37 @@ it.effect("cancels after claim on reassignment, completion or a late watch", () 
               return { sequence: 1, storedEvents: [] };
             }),
         }),
-      ),
+      ]),
     );
     yield* run;
     yield* TestClock.adjust("12 minutes");
     yield* run;
     assert.isEmpty(sent);
-    for (const unavailable of ["not-json", "{}", "[{}]"]) {
+    for (const unavailable of [
+      "not-json-private",
+      "{}",
+      "[{}]",
+      '["private"]',
+      '[{"threadId":" "}]',
+    ]) {
       yield* store.setMeta("reply-watches", unavailable);
-      yield* run;
+      yield* Effect.all([run, run], { concurrency: 2 });
+      assert.equal(yield* store.meta("reply-watches"), unavailable);
       assert.isEmpty(sent);
     }
+    assert.lengthOf(warnings, 1);
+    assert.include(warnings[0]!, "reply-watches");
+    assert.include(warnings[0]!, "Repair");
+    assert.notInclude(warnings[0]!, "private");
     yield* store.setMeta("reply-watches", "[]");
+    yield* run;
+    assert.deepEqual(sent, ["b"]);
+    yield* store.setMeta("workflow-commit-watches", "not-json-private");
+    yield* run;
+    assert.lengthOf(warnings, 2);
+    assert.include(warnings[1]!, "workflow-commit-watches");
+    assert.notInclude(warnings[1]!, "private");
+    yield* store.setMeta("workflow-commit-watches", "[]");
     yield* run;
     assert.deepEqual(sent, ["b"]);
   }).pipe(Effect.provide(fixture)),

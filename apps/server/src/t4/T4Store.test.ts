@@ -58,7 +58,9 @@ describe("T4Store", () => {
       assert.include(backInRange, "a");
       assert.lengthOf(backInRange, 64 + 3);
       yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
-      assert.deepEqual([...(yield* store.recoveryWaits(["b", "c"]))], ["c"]);
+      const { waiting, invalidWatchLists } = yield* store.recoveryWaits(["b", "c"]);
+      assert.deepEqual([...waiting], ["c"]);
+      assert.isEmpty(invalidWatchLists);
     }).pipe(Effect.provide(layer)),
   );
 

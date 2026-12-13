@@ -374,9 +374,13 @@ export interface T4StoreShape {
     value: string,
   ) => Effect.Effect<boolean, StoreError>;
   readonly recoveryPage: () => Effect.Effect<ReadonlyArray<string>, StoreError>;
-  readonly recoveryWaits: (
-    ids: ReadonlyArray<string>,
-  ) => Effect.Effect<ReadonlySet<string>, StoreError>;
+  readonly recoveryWaits: (ids: ReadonlyArray<string>) => Effect.Effect<
+    {
+      readonly waiting: ReadonlySet<string>;
+      readonly invalidWatchLists: ReadonlyArray<string>;
+    },
+    StoreError
+  >;
   readonly setMeta: (key: string, value: string) => Effect.Effect<void, StoreError>;
   readonly deleteMeta: (keyPrefix: string) => Effect.Effect<void, StoreError>;
   readonly roles: (
@@ -1127,31 +1131,34 @@ const make = Effect.gen(function* () {
   });
 
   const recoveryWaits: T4StoreShape["recoveryWaits"] = (ids) =>
-    sql<{ id: string | null }>`
-      SELECT thread_id AS id FROM t4_keep_open WHERE ${sql.in("thread_id", ids)}
-      UNION SELECT thread_id FROM t4_settle_requests WHERE ${sql.in("thread_id", ids)}
-      UNION SELECT thread_id FROM t4_release_waiters WHERE ${sql.in("thread_id", ids)}
-      UNION SELECT thread_id FROM t4_wakes WHERE ${sql.in("thread_id", ids)}
-      UNION SELECT owner_thread_id FROM t4_release_queue
+    sql<{ id: string | null; source: string | null }>`
+      WITH watches AS MATERIALIZED (
+        SELECT key, CASE WHEN json_valid(value) THEN value ELSE 'null' END AS value
+        FROM t4_meta WHERE key IN ('workflow-run-watches', 'workflow-commit-watches', 'reply-watches')
+      ), owners AS (
+        SELECT m.key, CASE WHEN json_type(m.value) = 'array' AND w.type = 'object'
+          AND json_type(w.value, '$.threadId') = 'text'
+          THEN nullif(trim(json_extract(w.value, '$.threadId')), '') END AS id
+        FROM watches m LEFT JOIN json_each(m.value) w
+        WHERE json_type(m.value) != 'array' OR w.key IS NOT NULL
+      )
+      SELECT id, key AS source FROM owners WHERE id IS NULL OR ${sql.in("id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_keep_open WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_settle_requests WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_release_waiters WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT thread_id, NULL FROM t4_wakes WHERE ${sql.in("thread_id", ids)}
+      UNION SELECT owner_thread_id, NULL FROM t4_release_queue
         WHERE state != 'shipped' AND state IN ('queued','merged','staging','held')
           AND ${sql.in("owner_thread_id", ids)}
-      UNION SELECT id FROM (
-        SELECT CASE WHEN json_type(m.value) = 'array' AND w.type = 'object'
-          AND json_type(w.value, '$.threadId') = 'text' THEN json_extract(w.value, '$.threadId') END AS id
-        FROM t4_meta m LEFT JOIN json_each(m.value) w
-        WHERE m.key IN ('workflow-run-watches', 'workflow-commit-watches', 'reply-watches')
-          AND (json_type(m.value) != 'array' OR w.key IS NOT NULL)
-      ) WHERE id IS NULL OR id = '' OR ${sql.in("id", ids)}
     `.pipe(
       Effect.map((rows) => {
-        // These watches are global. Until a malformed list is repaired every page
-        // must wait, since we cannot tell which owner the watch protects.
         const waiting = new Set<string>();
-        for (const { id } of rows) {
-          if (!id) return new Set(ids);
-          waiting.add(id);
+        const invalidWatchLists: string[] = [];
+        for (const { id, source } of rows) {
+          if (id !== null) waiting.add(id);
+          else if (source !== null) invalidWatchLists.push(source);
         }
-        return waiting;
+        return { waiting, invalidWatchLists };
       }),
     );
 
