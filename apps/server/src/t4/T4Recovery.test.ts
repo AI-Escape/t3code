@@ -192,6 +192,36 @@ it.effect("breaks an idle PM cycle once through the scheduler and real command s
   }).pipe(Effect.provide(app)),
 );
 
+it.effect("ignores positively retired peers when recovering a separate live obligation", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const store = yield* T4Store.T4Store;
+    const pm = ThreadId.make("pm");
+    const child = ThreadId.make("child");
+    const archived = ThreadId.make("archived");
+    const settled = ThreadId.make("settled");
+    for (const id of [pm, child, archived, settled]) yield* orchestrator.dispatch(createThread(id));
+    yield* store.recordHandoff(ask(pm, child));
+    yield* store.recordHandoff(ask(pm, archived));
+    yield* store.recordHandoff(ask(settled, pm));
+    yield* orchestrator.dispatch({
+      type: "thread.archive",
+      commandId: CommandId.make("archive"),
+      threadId: archived,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("settle"),
+      threadId: settled,
+    });
+    yield* TestClock.adjust("11 minutes");
+    yield* sweep.pipe(Effect.provide(bind(orchestrator)));
+    const messages = (yield* orchestrator.getThreadRecords(child, ["messages"])).messages;
+    assert.lengthOf(messages, 1);
+    assert.equal(messages[0]!.createdBy, "system");
+  }).pipe(Effect.provide(app)),
+);
+
 it.effect.each(["completed", "cancelled", "snoozed"] as const)(
   "leaves a thread %s between selection and commit unchanged",
   (event) =>
@@ -407,13 +437,16 @@ const post = Effect.fn("test.post")(function* (
   ordinal: number,
   text: string,
   status = "completed",
+  threadId = "child",
+  senderThreadId?: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const id = "user-" + ordinal;
   const at = DateTime.formatIso(DateTime.makeUnsafe(ordinal * 1000));
   const item = {
     id,
-    threadId: "child",
+    threadId,
+    senderThreadId,
     messageId: id,
     type: "user_message",
     createdBy: "user",
@@ -437,7 +470,7 @@ const post = Effect.fn("test.post")(function* (
   };
   yield* sql`INSERT OR REPLACE INTO orchestration_v2_projection_turn_items
         (turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
-        VALUES (${id},'child',${ordinal},'user_message',${status},${at},${JSON.stringify(item)})`;
+        VALUES (${id},${threadId},${ordinal},'user_message',${status},${at},${JSON.stringify(item)})`;
 });
 
 function recorder(...ids: string[]) {
@@ -457,6 +490,188 @@ function recorder(...ids: string[]) {
     );
   return { delivered, restart };
 }
+
+it.effect.each(["pm", "child", "unavailable", "late"] as const)(
+  "honors a forked %s pause until a direct target resume, including after restart",
+  (scenario) =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const sql = yield* SqlClient.SqlClient;
+      const targetThreadId = scenario === "pm" ? "pm" : "child";
+      yield* store.linkIssue({
+        threadId: "source",
+        provider: "linear",
+        identifier: "DEMO-1",
+        title: null,
+        url: null,
+        linkedAt: DateTime.formatIso(DateTime.makeUnsafe(0)),
+      });
+      yield* post(1, "Pause this project.", "completed", "source");
+      if (scenario === "unavailable")
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json='not-json-private' WHERE thread_id='source'`;
+      const transfer = store.transferLinearIssues({
+        sourceThreadId: "source",
+        targetThreadId,
+        forkedAt: DateTime.formatIso(DateTime.makeUnsafe(2000)),
+      });
+      yield* store.recordHandoff(ask("pm", "child"));
+      yield* TestClock.adjust("11 minutes");
+      const { restart, delivered } = recorder("pm", "child");
+      if (scenario === "late") {
+        let reads = 0;
+        const snapshot = shells([idle("pm"), idle("child")]);
+        yield* sweep.pipe(
+          Effect.provide(
+            bind({
+              getShellSnapshot: (options) =>
+                Effect.gen(function* () {
+                  if (++reads === 2) yield* transfer.pipe(Effect.orDie);
+                  return yield* snapshot(options);
+                }),
+              dispatch: () =>
+                Effect.sync(() => {
+                  delivered.push("stale");
+                  return { sequence: 1, storedEvents: [] };
+                }),
+            }),
+          ),
+        );
+      } else yield* transfer;
+      const inherited = yield* store.meta("completion-fork:" + targetThreadId);
+      assert.include(inherited!, scenario === "unavailable" ? "unavailable" : "pause");
+      assert.notInclude(inherited!, "Pause this project");
+      yield* restart();
+      yield* post(3, "Resume this project.", "completed", "source");
+      yield* post(4, "Resume this project.", "completed", targetThreadId, "source");
+      yield* post(5, "Thanks!", "completed", targetThreadId);
+      yield* TestClock.adjust("1 day");
+      yield* restart();
+      assert.isEmpty(delivered);
+      yield* post(6, "Resume this project.", "completed", targetThreadId);
+      yield* restart();
+      yield* restart();
+      assert.deepEqual(delivered, ["child"]);
+    }).pipe(Effect.provide(fixture)),
+);
+
+it.effect("isolates sibling CI only on independent assignments directly from one PM", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    yield* store.recordHandoff(ask("pm", "child"));
+    yield* store.recordHandoff(ask("pm", "ci"));
+    yield* store.setMeta("workflow-run-watches", '[{"threadId":"ci"}]');
+    yield* TestClock.adjust("1 hour");
+    const { restart, delivered } = recorder("pm", "child", "ci");
+    yield* restart();
+    assert.isEmpty(delivered, "unknown coordination");
+    yield* store.setThreadRole("pm", "pm");
+    yield* restart();
+    yield* restart();
+    assert.deepEqual(delivered, ["child"]);
+    yield* store.recordHandoff(ask("child", "pm"));
+    yield* TestClock.adjust("1 hour");
+    yield* restart();
+    assert.deepEqual(delivered, ["child"], "cycle waiting on CI");
+    yield* store.setMeta("workflow-run-watches", "[]");
+    yield* store.settleHandoffs({ fromThreadId: "pm", toThreadId: "ci" });
+    yield* restart();
+    assert.deepEqual(delivered, ["child", "pm"]);
+  }).pipe(Effect.provide(fixture)),
+);
+
+it.effect("reports overflow once per hour while recovering unrelated assignments", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    for (let i = 0; i < 256; i++) yield* store.recordHandoff(ask("large", "private-" + i));
+    yield* store.recordHandoff(ask("small", "child"));
+    yield* TestClock.adjust("11 minutes");
+    const { restart, delivered } = recorder("small", "child");
+    const warnings: string[] = [];
+    const logs = Logger.layer(
+      [
+        Logger.make((entry) => {
+          if (entry.logLevel === "Warn") warnings.push(Logger.formatLogFmt.log(entry));
+        }),
+      ],
+      { mergeWithExisting: false },
+    );
+    yield* restart().pipe(Effect.provide(logs));
+    yield* restart().pipe(Effect.provide(logs));
+    assert.deepEqual(delivered, ["child"]);
+    assert.lengthOf(warnings, 1);
+    assert.include(warnings[0]!, "256");
+    assert.include(warnings[0]!, "t3_owed");
+    assert.notInclude(warnings[0]!, "private");
+    yield* TestClock.adjust("1 hour");
+    yield* restart().pipe(Effect.provide(logs));
+    assert.lengthOf(warnings, 2);
+    assert.deepEqual(delivered, ["child"]);
+  }).pipe(Effect.provide(fixture)),
+);
+
+it.effect.each([64, 65, 200, 256])(
+  "checks every member of a %i-thread chain after selection and at dispatch",
+  (size) =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const ids = Array.from({ length: size }, (_, i) => "member-" + i);
+      const leaf = ids[size - 1]!;
+      for (let i = 1; i < size; i++) yield* store.recordHandoff(ask(ids[i - 1]!, ids[i]!));
+      yield* store.setMeta("completion-open:other", open("independent"));
+      yield* TestClock.adjust("11 minutes");
+      const owners = [...ids, "other"].map(idle);
+      const delivered: string[] = [];
+      const attempts: string[] = [];
+      let partial = true;
+      let race = "none";
+      const restart = () =>
+        sweep.pipe(
+          Effect.provide(
+            bind({
+              getShellSnapshot: (options) =>
+                shells(owners.filter((t) => !partial || t.id !== leaf))(options),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch")
+                    return yield* Effect.die("unexpected command");
+                  attempts.push(command.threadId);
+                  if (race === "partial") partial = true;
+                  if (race === "hold")
+                    yield* store.setKeepOpen(leaf, { at: "now", by: "user" }).pipe(Effect.orDie);
+                  if (race === "watch")
+                    yield* store
+                      .setMeta("workflow-commit-watches", JSON.stringify([{ threadId: leaf }]))
+                      .pipe(Effect.orDie);
+                  const check = yield* Orchestrator.T4RecoveryCheck;
+                  if (!check || !(yield* check.current))
+                    return yield* new Orchestrator.OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause: "stale",
+                    });
+                  delivered.push(command.threadId);
+                  return { sequence: 1, storedEvents: [] };
+                }),
+            }),
+          ),
+        );
+      yield* restart();
+      assert.deepEqual(attempts, ["other"]);
+      for (race of ["partial", "watch", "hold"]) {
+        partial = false;
+        yield* restart();
+        assert.deepEqual(delivered, ["other"]);
+        yield* store.setMeta("workflow-commit-watches", "[]");
+        yield* store.setKeepOpen(leaf, null);
+      }
+      race = "none";
+      yield* restart();
+      yield* TestClock.adjust("1 day");
+      yield* restart();
+      assert.deepEqual(attempts, ["other", leaf, leaf, leaf, leaf]);
+      assert.deepEqual(delivered, ["other", leaf]);
+    }).pipe(Effect.provide(fixture)),
+);
 
 it.effect.each(["unreadable", "truncated"] as const)(
   "isolates %s history from a second stranded family on the same page",

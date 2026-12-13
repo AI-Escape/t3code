@@ -37,6 +37,7 @@ const decodeOutcome = Schema.decodeUnknownOption(
 interface Member {
   readonly id: string;
   readonly blocked: boolean;
+  readonly ciWatch?: boolean;
   readonly pm?: boolean;
   readonly outcome?: typeof outcome.Type;
 }
@@ -57,8 +58,26 @@ function pickOwner(
   outgoing: Map<string, Edge[]>,
   incoming: Map<string, Edge[]>,
 ) {
-  const leaf = members.find((member) => !outgoing.has(member.id));
+  // Only direct, separate PM assignments establish that another leaf's CI
+  // cannot answer this one. A chain, cycle or cross-link may really be waiting.
+  if (members.some((member) => member.ciWatch)) {
+    const pm = members.find((member) => member.pm && !incoming.has(member.id));
+    if (
+      !pm ||
+      pm.ciWatch ||
+      !members.every(
+        (member) =>
+          member === pm ||
+          (!outgoing.has(member.id) &&
+            incoming.get(member.id)?.length === 1 &&
+            incoming.get(member.id)?.[0]?.fromThreadId === pm.id),
+      )
+    )
+      return;
+  }
+  const leaf = members.find((member) => !member.ciWatch && !outgoing.has(member.id));
   if (leaf) return { owner: leaf, debt: incoming.get(leaf.id)?.[0] };
+  if (members.some((member) => !outgoing.has(member.id))) return;
   // Every path now ends in a cycle. Only a member of the cycle can break it.
   const path = new Map<string, number>();
   let id = members[0]!.id;
@@ -78,7 +97,6 @@ function pickOwner(
   return { owner, debt };
 }
 
-/** Any independently progressing member can answer the rest, including owners waiting on a PM. */
 export function selectRecoveries(facts: RecoveryFacts): ReadonlyArray<Recovery> {
   const byId = new Map(facts.threads.map((member) => [member.id, member]));
   const outgoing = new Map<string, Edge[]>();
@@ -105,11 +123,13 @@ export function selectRecoveries(facts: RecoveryFacts): ReadonlyArray<Recovery> 
       for (const edge of outgoing.get(id) ?? []) ids.add(edge.toThreadId);
       for (const edge of incoming.get(id) ?? []) ids.add(edge.fromThreadId);
     }
-    if (blocked) continue;
+    if (blocked || members.length > T4Store.recoveryFamilyLimit) continue;
     members.sort(
       (a, b) => Number(!!b.pm) - Number(!!a.pm) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
-    const { owner, debt } = pickOwner(members, outgoing, incoming);
+    const choice = pickOwner(members, outgoing, incoming);
+    if (!choice) continue;
+    const { owner, debt } = choice;
     if (!debt && !owner.outcome) continue;
     // A notice, a repeated ask, or work elsewhere in the family must not rearm this obligation.
     const incident = NodeCrypto.createHash("sha256")
@@ -143,7 +163,6 @@ function blocked(shell: OrchestrationV2ThreadShell, now: number) {
     shell.hasActionableProposedPlan ||
     (shell.pendingBackgroundTasks?.length ?? 0) > 0 ||
     (shell.runningSubagentCount ?? 0) > 0 ||
-    shell.pullRequests?.some((pr) => pr.watch !== undefined) ||
     now - lastActivityMs(shell) < quietMs
   );
 }
@@ -179,7 +198,7 @@ const candidates = Effect.fn("t4.recovery.candidates")(function* (ids: ReadonlyA
     ...ids.map((id) => "completion-open:" + id),
   ]);
   const warned = markers.get(watchWarning);
-  const { waiting, invalidWatchLists } = yield* store.recoveryWaits(ids);
+  const { waiting, ciWatches, invalidWatchLists } = yield* store.recoveryWaits(ids);
   // A global watch without an owner could protect any family. Warn once across
   // retries and restarts, and rearm only after all lists are readable again.
   if (invalidWatchLists.length) {
@@ -195,6 +214,27 @@ const candidates = Effect.fn("t4.recovery.candidates")(function* (ids: ReadonlyA
   const roles = yield* store.threadRoles(ids);
   const busy = yield* busyThreads(ids);
   const held = new Set<string>();
+  // Only a positive retirement record explains an absent endpoint. A partial
+  // snapshot must not turn the visible prefix of a chain into a stranded leaf.
+  const missing = new Set<string>();
+  for (const edge of world.open) {
+    if (!world.byId.has(edge.fromThreadId)) missing.add(edge.fromThreadId);
+    if (!world.byId.has(edge.toThreadId)) missing.add(edge.toThreadId);
+  }
+  if (missing.size) {
+    const sql = yield* SqlClient.SqlClient;
+    const retired = yield* sql<{
+      thread_id: string;
+    }>`SELECT thread_id FROM orchestration_v2_projection_threads
+      WHERE ${sql.in("thread_id", [...missing])} AND (archived_at IS NOT NULL OR deleted_at IS NOT NULL)`.pipe(
+      NodeSqliteClient.readOnly,
+    );
+    for (const row of retired) missing.delete(row.thread_id);
+    for (const edge of world.open) {
+      if (missing.has(edge.fromThreadId)) held.add(edge.toThreadId);
+      if (missing.has(edge.toThreadId)) held.add(edge.fromThreadId);
+    }
+  }
   for (const edge of world.live) {
     const time = Date.parse(edge.updatedAt ?? edge.createdAt);
     if (!Number.isFinite(time) || now - time < quietMs) held.add(edge.toThreadId);
@@ -206,6 +246,7 @@ const candidates = Effect.fn("t4.recovery.candidates")(function* (ids: ReadonlyA
     return {
       id,
       pm: roles.get(id) === "pm",
+      ciWatch: ciWatches.has(id) || !!shell.pullRequests?.some((pr) => pr.watch !== undefined),
       blocked:
         blocked(shell, now) ||
         ledger.isReleaseManager(world, shell) ||
@@ -240,6 +281,19 @@ const keyOf = (choice: Recovery) => "recovery:" + choice.incident;
 const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, claim: string) {
   const store = yield* T4Store.T4Store;
   const fs = yield* FileSystem.FileSystem;
+  const forkKeys = choice.members.map((id) => "completion-fork:" + id);
+  const inherited = yield* store.metaValues(forkKeys);
+  // Limit how many user directions can be decoded together. Read inherited
+  // authority once per component instead of issuing a query for every owner.
+  for (let start = 0; start < choice.members.length; start += 16) {
+    const ids = choice.members.slice(start, start + 16).map((id) => ThreadId.make(id));
+    const intents = yield* readCompletionIntents(ids, {
+      store: { meta: (key) => Effect.succeed(inherited.get(key)) },
+    });
+    for (const { intent } of intents.values()) {
+      if (intent === "stop" || intent === "pause" || intent === "accept") return false;
+    }
+  }
   const { world, choices } = yield* candidates(choice.members);
   if (
     !choices.some(
@@ -253,11 +307,12 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (choice: Recovery, cl
   const target = world.byId.get(choice.threadId);
   if (!target || (target.worktreePath !== null && !(yield* fs.exists(target.worktreePath))))
     return false;
-  const intents = yield* readCompletionIntents(choice.members.map((id) => ThreadId.make(id)));
-  for (const { intent } of intents.values()) {
-    if (intent === "stop" || intent === "pause" || intent === "accept") return false;
-  }
-  return (yield* store.meta(keyOf(choice))) === claim;
+  // A fork can transfer a pause without any new turn on the target.
+  const current = yield* store.metaValues([keyOf(choice), ...forkKeys]);
+  return (
+    current.get(keyOf(choice)) === claim &&
+    forkKeys.every((key) => current.get(key) === inherited.get(key))
+  );
 });
 
 const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
@@ -322,6 +377,7 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
           shell.id === selected.id &&
           shell.latestRunId === selected.latestRunId &&
           shell.worktreePath === selected.worktreePath &&
+          !shell.pullRequests?.some((pr) => pr.watch !== undefined) &&
           !blocked(shell, now),
       }),
       Effect.timeout("30 seconds"),
@@ -346,7 +402,22 @@ const attemptRecovery = Effect.fn("t4.recovery.attempt")(function* (
 
 export const sweep = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
-  const ids = yield* store.recoveryPage();
+  const { ids, overflow } = yield* store.recoveryPage();
+  if (overflow) {
+    const key = "recovery-oversize-warning";
+    const last = yield* store.meta(key);
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      (!last || now - Number(last) >= 3_600_000) &&
+      (yield* store.compareSetMeta(key, last, String(now)))
+    ) {
+      yield* Effect.logWarning(
+        "t4: owner recovery skipped a family larger than " +
+          T4Store.recoveryFamilyLimit +
+          " threads. Review open handoffs with t3_owed and resolve obsolete dependencies to resume automatic recovery.",
+      );
+    }
+  }
   if (ids.length === 0) return;
   const { world, choices } = yield* candidates(ids);
   if (choices.length === 0) return;

@@ -373,10 +373,14 @@ export interface T4StoreShape {
     expected: string | undefined,
     value: string,
   ) => Effect.Effect<boolean, StoreError>;
-  readonly recoveryPage: () => Effect.Effect<ReadonlyArray<string>, StoreError>;
+  readonly recoveryPage: () => Effect.Effect<
+    { readonly ids: ReadonlyArray<string>; readonly overflow: boolean },
+    StoreError
+  >;
   readonly recoveryWaits: (ids: ReadonlyArray<string>) => Effect.Effect<
     {
       readonly waiting: ReadonlySet<string>;
+      readonly ciWatches: ReadonlySet<string>;
       readonly invalidWatchLists: ReadonlyArray<string>;
     },
     StoreError
@@ -499,6 +503,7 @@ const releaseOf = (row: ReleaseDbRow): T4ReleaseRow => ({
 const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const openPrefix = "completion-open:";
+export const recoveryFamilyLimit = 256;
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -1094,25 +1099,21 @@ const make = Effect.gen(function* () {
       SELECT key FROM t4_meta
       WHERE key > ${open} AND key < 'completion-open;' AND value <> ''
       ORDER BY key LIMIT ${page}`;
-    const nextFrom = asks.length === page ? asks[page - 1]!.id : "";
-    const nextOpen = markers.length === page ? markers[page - 1]!.key : openPrefix;
-    if (nextFrom !== from) yield* setMeta("recovery-from", nextFrom);
-    if (nextOpen !== open) yield* setMeta("recovery-open", nextOpen);
     const seeds = [
       ...asks.map((row) => row.id),
       ...markers.map((row) => row.key.slice(openPrefix.length)),
     ];
-    if (seeds.length === 0) return [];
-
-    // Each cursor passes held families. Above 64 members a family stays quiet until
-    // it shrinks, since a hidden peer could be progressing. Never expand through
-    // a shared release manager or standing role into another family's work.
-    const rows = yield* sql<{ id: string }>`
+    // Each cursor can admit one maximum-size family. Move past overflow but never
+    // cut off the tail of a family, since a missing peer could have a hold.
+    const rows =
+      seeds.length === 0
+        ? []
+        : yield* sql<{ seedIndex: number; id: string | null }>`
       WITH shared(id) AS MATERIALIZED (
         SELECT thread_id FROM t4_release_managers
         UNION SELECT thread_id FROM t4_roles WHERE enabled AND thread_id IS NOT NULL
       )
-      SELECT DISTINCT member.value AS id FROM json_each(${encodeIds(seeds)}) seed,
+      SELECT seed.key AS seedIndex, member.value AS id FROM json_each(${encodeIds(seeds)}) seed,
         json_each((
           WITH RECURSIVE family(id) AS (
             SELECT seed.value
@@ -1122,12 +1123,48 @@ const make = Effect.gen(function* () {
             UNION
             SELECT h.from_thread_id FROM family f JOIN t4_handoffs h ON h.to_thread_id = f.id
             WHERE h.settled_at IS NULL AND f.id NOT IN shared
-            LIMIT 65
+            LIMIT ${recoveryFamilyLimit + 1}
           )
-          SELECT CASE WHEN count(*) <= 64 THEN json_group_array(id) ELSE '[]' END FROM family
+          SELECT CASE WHEN count(*) <= ${recoveryFamilyLimit} THEN json_group_array(id) ELSE '[null]' END FROM family
         )) member
-      WHERE member.value NOT IN shared`;
-    return rows.map((row) => row.id);
+      WHERE member.value IS NULL OR member.value NOT IN shared`;
+    const families = seeds.map(() => new Set<string>());
+    let overflow = false;
+    for (const row of rows) {
+      if (row.id === null) overflow = true;
+      else families[row.seedIndex]!.add(row.id);
+    }
+    const ids = new Set<string>();
+    const take = (keys: ReadonlyArray<string>, offset: number, reset: string) => {
+      const selected = new Set<string>();
+      for (const [index, key] of keys.entries()) {
+        const family = families[offset + index]!;
+        if (
+          selected.size + family.size > recoveryFamilyLimit &&
+          !selected.has(seeds[offset + index]!)
+        )
+          return keys[index - 1]!;
+        for (const member of family) {
+          selected.add(member);
+          ids.add(member);
+        }
+        if (index + 1 === page) return key;
+      }
+      return reset;
+    };
+    const nextFrom = take(
+      asks.map((row) => row.id),
+      0,
+      "",
+    );
+    const nextOpen = take(
+      markers.map((row) => row.key),
+      asks.length,
+      openPrefix,
+    );
+    if (nextFrom !== from) yield* setMeta("recovery-from", nextFrom);
+    if (nextOpen !== open) yield* setMeta("recovery-open", nextOpen);
+    return { ids: [...ids], overflow };
   });
 
   const recoveryWaits: T4StoreShape["recoveryWaits"] = (ids) =>
@@ -1154,11 +1191,17 @@ const make = Effect.gen(function* () {
       Effect.map((rows) => {
         const waiting = new Set<string>();
         const invalidWatchLists: string[] = [];
+        const ciWatches = new Set<string>();
         for (const { id, source } of rows) {
-          if (id !== null) waiting.add(id);
+          if (
+            id !== null &&
+            (source === "workflow-run-watches" || source === "workflow-commit-watches")
+          )
+            ciWatches.add(id);
+          else if (id !== null) waiting.add(id);
           else if (source !== null) invalidWatchLists.push(source);
         }
-        return { waiting, invalidWatchLists };
+        return { waiting, ciWatches, invalidWatchLists };
       }),
     );
 

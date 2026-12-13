@@ -18,7 +18,7 @@ describe("T4Store", () => {
   it.effect("walks complete families past held pages and skips an oversized component", () =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;
-      for (let i = 0; i < 66; i++) {
+      for (let i = 0; i < 258; i++) {
         yield* store.recordHandoff({
           kind: "spawn",
           fromThreadId: "a",
@@ -49,17 +49,22 @@ describe("T4Store", () => {
       yield* store.setMeta("completion-open:out", "");
       assert.isUndefined(yield* store.meta("completion-open:out"));
       yield* store.compareSetMeta("completion-open:already-cleared", undefined, "");
-      assert.deepEqual([...(yield* store.recoveryPage())].sort(), ["b", "c", "d"]);
-      assert.deepEqual([...(yield* store.recoveryPage())].sort(), ["outcome", "y", "z"]);
+      const first = yield* store.recoveryPage();
+      assert.isTrue(first.overflow);
+      assert.deepEqual(first.ids.toSorted(), ["b", "c", "d"]);
+      assert.deepEqual((yield* store.recoveryPage()).ids.toSorted(), ["outcome", "y", "z"]);
       for (let i = 0; i < 3; i++) {
         yield* store.settleHandoffs({ fromThreadId: "a", toThreadId: "branch-" + i });
       }
       const backInRange = yield* store.recoveryPage();
-      assert.include(backInRange, "a");
-      assert.lengthOf(backInRange, 64 + 3);
+      assert.isFalse(backInRange.overflow);
+      assert.include(backInRange.ids, "a");
+      assert.lengthOf(backInRange.ids, 256);
+      assert.include((yield* store.recoveryPage()).ids, "c");
       yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
-      const { waiting, invalidWatchLists } = yield* store.recoveryWaits(["b", "c"]);
-      assert.deepEqual([...waiting], ["c"]);
+      const { waiting, ciWatches, invalidWatchLists } = yield* store.recoveryWaits(["b", "c"]);
+      assert.deepEqual([...ciWatches], ["c"]);
+      assert.equal(waiting.size, 0);
       assert.isEmpty(invalidWatchLists);
     }).pipe(Effect.provide(layer)),
   );
