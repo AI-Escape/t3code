@@ -67,6 +67,7 @@ function fixture() {
     checked: 1,
     openChildren: 0,
     revision: "3836a99c820e58976931925bf40954ae970375a7fb36668db8a5529af8d062c1",
+    outcomes: ["ZJHD0g05Rzta4mYStwlrzg"],
   };
   const issues = [issue];
   const shells = new Map([pm, owner, rm].map((t) => [t.id, t]));
@@ -865,14 +866,33 @@ const confirm = "I confirm TEST-1 covers all requested outcomes.";
 const tasks =
   "- [ ] Research the options.\n- [ ] Implement the remaining milestones.\n- [ ] Verify the deployed outcomes.";
 // Independent fixtures from the t4 evidence helper with each task checked.
+const allMilestones = {
+  total: 5,
+  revision: "73452cad677225ab2628bcc67e997609beb21ca2fe2abcb0febc464422c9d78a",
+  outcomes: [
+    "ZJHD0g05Rzta4mYStwlrzg",
+    "ckgb7Q0HqhPIkzpKwySZ3Q",
+    "o5o6kryCxifbwWh3SS3oPA",
+    "o7CzYMnBXuJvUGrzg3sz2A",
+    "tOrhHzSyV6B_8QNbPUdqWA",
+  ],
+};
+const unrelatedAddition = {
+  total: 2,
+  checked: 2,
+  revision: "a4f61b213283d2be7256493c8bfc7882393b08987ac9bc7bf56ea15a5e42f838",
+  outcomes: ["V7tZ3SEg3ab7tFTbQTcfHg", "ZJHD0g05Rzta4mYStwlrzg"],
+};
 const revised = {
   total: 3,
   checked: 3,
   revision: "ac210ae3c2b9bf7cb3b67b965bf46a9c0d45c37445f41ded4c6d1233a6c99762",
+  outcomes: ["ZJHD0g05Rzta4mYStwlrzg", "o7CzYMnBXuJvUGrzg3sz2A", "tOrhHzSyV6B_8QNbPUdqWA"],
 };
 const example = {
   identifier: "TEST-2",
   revision: "ac9025a214beaf542cf4d4e03897c0a0c3b1b307c17a0e3ddd02916683786186",
+  outcomes: ["CVGvlf3tWvfwLEJNQt3NHQ"],
 };
 
 it.effect(
@@ -1145,7 +1165,7 @@ it.effect(
           yield* linkResearch(history);
           h.faults.evidenceTimeout = false;
           yield* say(2, expanded);
-          Object.assign(h.issue, { total: 5, checked: 5, revision: "b".repeat(64) });
+          Object.assign(h.issue, { ...allMilestones, checked: 5 });
           const fresh = yield* T4Settle.T4Settle.pipe(Effect.provide(Layer.fresh(T4Settle.layer)));
           const trace = history + " → expanded → checked";
           assert.isFalse(yield* request(fresh), trace);
@@ -1308,20 +1328,28 @@ it.effect("binds confirmation to an observed checklist and the current request",
     const settle = yield* T4Settle.T4Settle;
     yield* say(2, "Where are we at with this? Also implement the remaining milestones.");
     assert.isFalse(yield* request(settle), "status with new work");
-    Object.assign(h.issue, {
-      total: 2,
-      checked: 2,
-      revision: "3183a6ddec7d9c796fa83cb25152bee34e83948c86068b8ce5eec706361ef147",
-    });
+    Object.assign(h.issue, unrelatedAddition);
     assert.isFalse(yield* request(settle), "checked but irrelevant addition");
-    h.issue.revision = "8f7e116cf8f30c847c5d835e9da9a3884bd4a8c883031fedc502c1ca103f2202";
+    Object.assign(h.issue, {
+      revision: "f836e93874c5dd04d468379c496f1c16905de650b463e77cc21cd5e4d7404994",
+      outcomes: ["V7tZ3SEg3ab7tFTbQTcfHg", "otLKXfu7GuGAAfFmW_ebZw"],
+    });
     assert.isFalse(yield* request(settle), "two replacements for the original tasks");
     yield* say(3, confirm);
-    Object.assign(h.issue, { total: 5, checked: 5, revision: "e".repeat(64) });
+    Object.assign(h.issue, { ...allMilestones, checked: 5 });
     assert.isFalse(yield* request(settle), "confirmation before observing new tasks");
     yield* say(4, confirm);
     assert.isTrue(yield* request(settle));
-    h.issue.revision = "f".repeat(64);
+    Object.assign(h.issue, {
+      revision: "d22a379408ead68f647a291c32593a3fd24d7c975133bb1032c3abe38936185d",
+      outcomes: [
+        "9rfGZE2e9prtpiEZBx6eog",
+        "ZJHD0g05Rzta4mYStwlrzg",
+        "o5o6kryCxifbwWh3SS3oPA",
+        "o7CzYMnBXuJvUGrzg3sz2A",
+        "tOrhHzSyV6B_8QNbPUdqWA",
+      ],
+    });
     yield* settle.sweep;
     assert.isEmpty(h.closed, "tasks edited after confirmation");
     assert.isFalse(yield* request(settle), "same count, different tasks");
@@ -1402,7 +1430,7 @@ it.effect(
         [pm.id],
       );
       assert.match(h.accepted[0]!.text, /scope|outcome/i);
-      Object.assign(h.issue, { total: 5, revision: "b".repeat(64) });
+      Object.assign(h.issue, allMilestones);
       assert.isFalse(yield* request(fresh), "one of five completed");
       h.issue.checked = 5;
       assert.isFalse(yield* request(fresh), "all five checked without reconciliation");
@@ -1689,6 +1717,7 @@ it.effect("keeps new work open after every previous issue was deferred", () =>
               checked: 2,
               // Checked tasks “Add a CSV export” and “Verify the export”.
               revision: "7736e30e8188886866c3d85fce0b99e9ed5b4945373b6bf9f54a758f9f8d36b3",
+              outcomes: ["7hEw9wAEunnsVw815QPIjA", "TIj17xmJt9ld-iumANjbUw"],
             };
             h.issues.push(replacement);
             yield* (yield* T4Store.T4Store).linkIssue({ ...link, identifier: "TEST-2", linkedAt });
@@ -1700,9 +1729,7 @@ it.effect("keeps new work open after every previous issue was deferred", () =>
             ) {
               assert.equal(yield* refusal(yield* T4Settle.T4Settle), recovery.scope, scenario);
               yield* say(5, scenario === "wrong issue" ? confirm : confirmation);
-              if (scenario === "changed tasks")
-                replacement.revision =
-                  "3183a6ddec7d9c796fa83cb25152bee34e83948c86068b8ce5eec706361ef147";
+              if (scenario === "changed tasks") Object.assign(replacement, unrelatedAddition);
             }
             if (scenario === "checklist")
               yield* say(5, "TEST-2\n- [ ] Add a CSV export.\n- [ ] Verify the export.");
@@ -1866,7 +1893,12 @@ it.effect("rejects changed scope and a new deployment even when the PR stays the
     current = undefined;
     yield* store.updateRelease(first);
     assert.isTrue(yield* request(settle), "duplicate report");
-    h.issue.revision = "e".repeat(64);
+    Object.assign(h.issue, {
+      total: 2,
+      checked: 2,
+      revision: "96287f98cb1cab06d98ea4863b443f885fa94ffdb7033bb8503d91379e9516fd",
+      outcomes: ["2C1OFLlzdMWjA8vQbJIIGg", "ZJHD0g05Rzta4mYStwlrzg"],
+    });
     yield* settle.sweep;
     assert.isEmpty(h.closed, "checked criteria changed after request");
     assert.isFalse(yield* request(settle), "proof for the previous scope");

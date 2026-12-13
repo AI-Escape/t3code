@@ -541,7 +541,8 @@ it.effect.each(deferralCases)("preserves %s when the original issue is deferred"
       checked: 0,
       total: 1,
       openChildren: 0,
-      revision: "a".repeat(64),
+      revision: "3836a99c820e58976931925bf40954ae970375a7fb36668db8a5529af8d062c1",
+      outcomes: ["ZJHD0g05Rzta4mYStwlrzg"],
     };
     const dependencies = Layer.mergeAll(
       layer,

@@ -52,6 +52,26 @@ const delivery = {
   state: "shipped",
 } as const;
 
+// Checked lists from the isolated Linear helper, with each task bound to its own outcome.
+const milestones = {
+  total: 3,
+  checked: 3,
+  revision: "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f",
+  outcomes: ["k00ltAP5P22sOVXn0He-sQ", "o7CzYMnBXuJvUGrzg3sz2A", "qdzCkZ-9YwBHqySow02pTA"],
+};
+const firstTwo = {
+  total: 2,
+  checked: 2,
+  revision: "9a66be3dc50c81bf7f0922c5815c53d852379181d9eea39c2da9b85751a30a0d",
+  outcomes: ["k00ltAP5P22sOVXn0He-sQ", "o7CzYMnBXuJvUGrzg3sz2A"],
+};
+const withoutVerification = {
+  total: 3,
+  checked: 3,
+  revision: "91a2596942d29d700e73109369ac02aa762e4d92104ec4d623efaf9ec4ec7cb8",
+  outcomes: ["V7tZ3SEg3ab7tFTbQTcfHg", "k00ltAP5P22sOVXn0He-sQ", "o7CzYMnBXuJvUGrzg3sz2A"],
+};
+
 const fixture = Effect.fn("completion.fixture")(function* () {
   yield* TestClock.setTime(Date.parse(at(23)));
   const store = yield* T4Store.T4Store;
@@ -128,7 +148,8 @@ const fixture = Effect.fn("completion.fixture")(function* () {
     total: 1,
     checked: 1,
     openChildren: 0,
-    revision: "b".repeat(64),
+    revision: "2129113f6d20b093ab1073c48255c3013e9e0d8c9cdb68c8e36b641a3e150ee4",
+    outcomes: ["k00ltAP5P22sOVXn0He-sQ"],
   };
   const state = {
     retired: 0,
@@ -203,6 +224,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
             args: [],
             cwd: "/",
             timeout: "6 seconds",
+            maxOutputBytes: 65536,
             env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
           });
           const inputIds = readInput(input.stdin).issues;
@@ -296,8 +318,17 @@ it.effect(
       const restarted = yield* service();
       expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
       expect(yield* store.meta(`completion-open:${id}`)).toBe(marker);
-      state.issue.revision = "c".repeat(64);
-      state.issue.total = 5;
+      Object.assign(state.issue, {
+        total: 5,
+        revision: "6780d588898d3276ebbafe1e904676910b5f494013f37b460cdeb8ef5bd1df32",
+        outcomes: [
+          "V7tZ3SEg3ab7tFTbQTcfHg",
+          "k00ltAP5P22sOVXn0He-sQ",
+          "o7CzYMnBXuJvUGrzg3sz2A",
+          "otLKXfu7GuGAAfFmW_ebZw",
+          "qdzCkZ-9YwBHqySow02pTA",
+        ],
+      });
       expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
       state.issue.checked = 5;
       state.issue.openChildren = 1;
@@ -325,24 +356,19 @@ it.effect(
       const tasks =
         "DEMO-1\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.";
       yield* event(13, tasks);
-      const revised = {
-        ...state.issue,
-        total: 3,
-        checked: 3,
-        revision: "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f",
-      };
+      const revised = { ...state.issue, ...milestones };
       state.issue = revised;
       yield* original.capture(id, ["DEMO-1"], at(12));
       expect(state.calls).toBe(1);
       const guard = yield* service();
       expect(yield* guard.refusal(state.shell)).toBeUndefined();
       yield* guard.request(state.shell);
-      state.issue = { ...revised, revision: "d".repeat(64) };
+      state.issue = { ...revised, ...withoutVerification };
       yield* guard.sweep;
       expect(state.dispatched).toBe(0);
       yield* event(14, "Where are we at with this? Also cover the remaining environments.");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
-      state.issue = { ...revised, total: 2, checked: 2, revision: "d".repeat(64) };
+      state.issue = { ...revised, ...firstTwo };
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
       const other = {
         identifier: "DEMO-2",
@@ -358,7 +384,13 @@ it.effect(
         identifier: other.identifier,
         total: 4,
         checked: 4,
-        revision: "e".repeat(64),
+        revision: "c11794e7bf9fdf8e76f48d75eba6c1eb59d6e91c4f09e87f46d7118dadea8fa7",
+        outcomes: [
+          "V7tZ3SEg3ab7tFTbQTcfHg",
+          "k00ltAP5P22sOVXn0He-sQ",
+          "o7CzYMnBXuJvUGrzg3sz2A",
+          "qdzCkZ-9YwBHqySow02pTA",
+        ],
       };
       state.stdout = encode({ version: 1, status: "ok", issues: [revised, unrelated] });
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
@@ -366,6 +398,121 @@ it.effect(
       state.stdout = encode({ version: 1, status: "ok", issues: [unrelated] });
       expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "keeps legacy requirements through retries until the exact checklist can be upgraded",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, link, event } = yield* fixture();
+      yield* event(11, "Research the problem and implement the remaining milestones.");
+      yield* link;
+      const key = "completion-baseline:" + id;
+      const original = {
+        identifier: state.issue.identifier,
+        total: firstTwo.total,
+        revision: firstTwo.revision,
+        observedAt: at(12),
+        scopeAt: "",
+        confirmed: false,
+      };
+      yield* store.setMeta(key, encode({ original: [original.identifier], items: [original] }));
+      const guard = yield* service();
+      state.issue = { ...state.issue, ...milestones };
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      const restarted = yield* service();
+      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      state.issue = { ...state.issue, ...firstTwo };
+      expect(yield* restarted.refusal(state.shell)).toBeUndefined();
+      const upgraded = yield* store.meta(key);
+      state.issue = { ...state.issue, ...milestones, checked: 2 };
+      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expect(
+        yield* store.writeCompletion({
+          threadId: id,
+          links: yield* store.issueLinks(id),
+          expected: upgraded,
+          baseline: "",
+        }),
+      ).toBe(false);
+      state.issue = { ...state.issue, ...firstTwo };
+      expect(yield* (yield* service()).refusal(state.shell)).toBe(recovery.scope);
+      yield* event(
+        24,
+        "DEMO-1\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.",
+      );
+      yield* TestClock.setTime(Date.parse(at(24)));
+      yield* restarted.request(state.shell);
+      yield* restarted.sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("moves only the accepted checklist on a partial fork into existing work", () =>
+  Effect.gen(function* () {
+    const { store, state, service, link, shell, event } = yield* fixture();
+    const guard = yield* service();
+    const assignment =
+      "DEMO-1:\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.";
+    yield* event(11, assignment);
+    yield* link;
+    const tasks = new Map([
+      ["DEMO-1", milestones],
+      ["DEMO-2", firstTwo],
+      ["DEMO-3", withoutVerification],
+    ]);
+    state.batch = (ids) =>
+      encode({
+        version: 1,
+        status: "ok",
+        issues: ids.map((identifier) => ({ ...state.issue, identifier, ...tasks.get(identifier) })),
+      });
+    yield* guard.capture(id, ["DEMO-1"], at(12));
+    for (const [threadId, identifier] of [
+      [id, "DEMO-2"],
+      [peer, "DEMO-3"],
+    ] as const) {
+      yield* store.linkIssue({
+        threadId,
+        identifier,
+        linkedAt: at(14),
+        provider: "linear",
+        title: null,
+        url: null,
+      });
+      yield* guard.capture(threadId, [identifier], at(14));
+    }
+    tasks.set("DEMO-1", { ...milestones, checked: 2 });
+    tasks.set("DEMO-3", { ...withoutVerification, checked: 1 });
+    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expect(yield* guard.refusal(shell(peer))).toBe(recovery.scope);
+    const key = "completion-open:" + peer;
+    const previous = yield* store.meta(key);
+    const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(13) };
+    yield* store.transferLinearIssues(fork);
+    const combined = yield* store.meta(key);
+    expect(combined).not.toBe(previous);
+    yield* store.transferLinearIssues(fork);
+    const fresh = yield* service();
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expect(yield* store.meta(key)).toBe(combined);
+    tasks.set("DEMO-3", withoutVerification);
+    tasks.set("DEMO-1", withoutVerification);
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expect(yield* fresh.refusal(state.shell)).toBeUndefined();
+    tasks.set("DEMO-1", milestones);
+    tasks.set("DEMO-3", firstTwo);
+    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    tasks.set("DEMO-3", withoutVerification);
+    expect(yield* fresh.refusal(shell(peer))).toBeUndefined();
+    yield* event(16, assignment);
+    yield* store.transferLinearIssues(fork);
+    expect(yield* fresh.refusal(state.shell)).toBe(recovery.scope);
+    yield* event(17, "Defer DEMO-1.");
+    expect(yield* fresh.refusal(state.shell)).toBeUndefined();
+    yield* event(18, "Also verify the new export on mobile.");
+    expect(yield* fresh.refusal(state.shell)).toBe(recovery.scope);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("preserves a newer verification marker and a late hold on the same baseline", () =>
@@ -414,8 +561,7 @@ it.effect("does not install a late link observation or resurrect a transferred o
     const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(14) };
     const marker = yield* store.meta(`completion-open:${id}`);
     state.duringRead = store.transferLinearIssues(fork).pipe(Effect.orDie);
-    state.issue.total = state.issue.checked = 2;
-    state.issue.revision = "f".repeat(64);
+    Object.assign(state.issue, firstTwo);
     expect(yield* guard.refusal(state.shell)).toBe(recovery.unavailable);
     state.duringRead = Effect.void;
     yield* store.transferLinearIssues(fork);
@@ -488,7 +634,7 @@ it.effect("keeps the same reminder after transfer until the requested outcomes c
     expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
     const second = yield* store.meta("completion-open:" + peer);
     expect(second).not.toBe(first);
-    state.issue.revision = "f".repeat(64);
+    Object.assign(state.issue, { ...firstTwo, checked: 0 });
     expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
     expect(yield* store.meta("completion-open:" + peer)).not.toBe(second);
   }).pipe(Effect.provide(layer)),
@@ -543,13 +689,7 @@ it.effect(
           issues: ids.map((identifier) => ({
             ...state.issue,
             identifier,
-            ...(identifier === "DEMO-2"
-              ? {
-                  revision: "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f",
-                  total: 3,
-                  checked: 3,
-                }
-              : {}),
+            ...(identifier === "DEMO-2" ? milestones : {}),
           })),
         });
       yield* event(13, "Finish the remaining work for DEMO-1.");
@@ -606,6 +746,7 @@ it.effect("preserves work requested after the last deferral until a replacement 
     yield* link;
     yield* event(13, "Defer DEMO-1.");
     yield* event(14, "Also add support for UTF-8 text files and verify it.");
+    yield* TestClock.setTime(Date.parse(at(15)));
     const guard = yield* service();
     expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
@@ -622,8 +763,12 @@ it.effect("preserves work requested after the last deferral until a replacement 
     state.issue.identifier = identifier;
     yield* guard.capture(id, [identifier], at(15));
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
-    state.issue.revision = "92d990b5fad9f0c2d732e91be18423d560a18ad5fe1f505b98e8978f62e35183";
+    Object.assign(state.issue, {
+      revision: "92d990b5fad9f0c2d732e91be18423d560a18ad5fe1f505b98e8978f62e35183",
+      outcomes: ["Ki0bKGsrflNiYHZSOvF50Q"],
+    });
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    yield* TestClock.setTime(Date.parse(at(16)));
     yield* event(16, "DEMO-2\n- [ ] Add support for UTF-8 text files and verify it.");
     const restarted = yield* service();
     expect(yield* restarted.refusal(state.shell)).toBeUndefined();
@@ -706,7 +851,7 @@ it.effect(
       yield* event(22, "DEMO-1 covers everything I asked for.");
       yield* TestClock.setTime(Date.parse(at(23)));
       yield* guard.request(state.shell);
-      state.issue.revision = "d".repeat(64);
+      Object.assign(state.issue, firstTwo);
       yield* guard.sweep;
       expect(state.dispatched).toBe(0);
     }).pipe(Effect.provide(layer)),
@@ -721,12 +866,7 @@ it.effect("requires the named assignment even when an existing issue has identic
       13,
       "DEMO-2\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.",
     );
-    const revised = {
-      ...state.issue,
-      revision: "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f",
-      total: 3,
-      checked: 3,
-    };
+    const revised = { ...state.issue, ...milestones };
     state.issue = revised;
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
     yield* store.linkIssue({
@@ -741,7 +881,7 @@ it.effect("requires the named assignment even when an existing issue has identic
     state.stdout = encode({
       version: 1,
       status: "ok",
-      issues: [revised, { ...other, revision: "a".repeat(64) }],
+      issues: [revised, { ...other, ...withoutVerification }],
     });
     expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
     state.stdout = encode({ version: 1, status: "ok", issues: [revised, other] });
@@ -929,14 +1069,32 @@ it.effect(
       expect(yield* guard.refusal(state.shell)).toBe(recovery.incoming);
       yield* store.settleHandoffs({ fromThreadId: peer, toThreadId: id });
       yield* event(13, "Status?");
+      const response = (outcomes: string[] | undefined, total = outcomes?.length ?? 1) =>
+        encode({
+          version: 1,
+          status: "ok",
+          issues: [{ ...state.issue, outcomes, total, checked: total }],
+        });
+      const valid = response(state.issue.outcomes);
       for (const stdout of [
         "bad",
         encode({ version: 1, status: "unavailable" }),
         encode({ version: 1, status: "ok", issues: [state.issue, state.issue] }),
+        response(undefined),
+        response([], 1),
+        response(["A".repeat(21) + "R"]),
+        response(["?".repeat(22)]),
+        response([...state.issue.outcomes, ...state.issue.outcomes]),
+        response(firstTwo.outcomes.toReversed()),
+        response(Array.from({ length: 129 }, (_, i) => String(i).padStart(21, "0") + "A")),
+        valid.padEnd(65536) + "\n",
       ]) {
         state.stdout = stdout;
         expect(yield* guard.refusal(state.shell)).toBe(recovery.unavailable);
       }
+      expect(yield* store.meta("completion-baseline:" + id)).toBeUndefined();
+      state.stdout = valid.padEnd(65535) + "\n";
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
       state.stdout = undefined;
       yield* store.updateRelease({ ...delivery, state: "merged" });
       expect(yield* guard.refusal(state.shell)).toBe(recovery.release);

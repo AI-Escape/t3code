@@ -70,7 +70,7 @@ export const recovery = {
   release: "A release is still pending. Wait for the release manager, then verify what shipped.",
   wait: "Work, a question or a watch is pending. Finish it or resolve the wait before closing.",
   scope:
-    "Review the latest user request and the linked issues. Update stale criteria to cover all outcomes, finish open work and children, then check off verified criteria and retry. Keep deferred issues linked and link any new assignment. For expanded scope, match the user's full Markdown task list under each issue ID or check the revised checklist first and then use one direct user message confirming which issues cover all requested outcomes. Earlier confirmations cannot cover later edits.",
+    "Review the latest user request and the linked issues. Restore missing outcomes on the original issue, finish open work and children, then check off verified criteria and retry. Keep deferred issues linked and link any new assignment. For changed scope, match the user's full Markdown task list under each issue ID or check the revised checklist first and then use one direct user message confirming which issues cover all requested outcomes. Earlier confirmations cannot cover later edits.",
   verification:
     "The current release needs independent verification for this owner and scope. Check the deployed revision and verification result with the release owner, then retry.",
   unavailable:
@@ -84,14 +84,49 @@ const encodeRequest = Schema.encodeSync(
 );
 
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
-const Issue = Schema.Struct({
-  identifier: Schema.String,
-  completed: Schema.Boolean,
+const maxEvidenceBytes = 64 * 1024;
+// The final base64url character of a 16-byte value has only two significant bits.
+const OutcomeIds = Schema.Array(
+  Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{21}[AQgw]$/)),
+).check(
+  Schema.isMaxLength(128),
+  Schema.makeFilter((ids) => ids.every((id, i) => i === 0 || id > ids[i - 1]!)),
+);
+
+const Aggregate = Schema.Struct({
   total: count,
-  checked: count,
-  openChildren: count,
   revision: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
 });
+const Issue = Schema.Struct({
+  identifier: Schema.String,
+  ...Aggregate.fields,
+  completed: Schema.Boolean,
+  checked: count,
+  openChildren: count,
+  outcomes: OutcomeIds,
+});
+export type IssueEvidence = typeof Issue.Type;
+const Observed = Schema.Struct({
+  identifier: Schema.String,
+  ...Aggregate.fields,
+  observedAt: Schema.String,
+  scopeAt: Schema.String,
+  confirmed: Schema.Boolean,
+  required: Schema.optionalKey(Schema.Union([OutcomeIds, Aggregate])),
+  requiredAt: Schema.optionalKey(Schema.String),
+  pendingList: Schema.optionalKey(Aggregate.fields.revision),
+});
+export const CompletionBaseline = Schema.fromJsonString(
+  Schema.Struct({
+    original: Schema.Array(Schema.String),
+    items: Schema.Array(Observed).check(
+      Schema.makeFilter(
+        (items) => new Set(items.map((item) => item.identifier)).size === items.length,
+      ),
+    ),
+  }),
+);
+
 const decodeEvidence = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -116,15 +151,26 @@ const readBatch = Effect.fn("t4.completion.readBatch")(function* (
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdin: encodeRequest({ version: 1, issues }),
     timeout: "6 seconds",
-    maxOutputBytes: 8192,
+    maxOutputBytes: maxEvidenceBytes,
   });
-  if (result.timedOut || result.code !== 0 || result.stdoutTruncated || result.stdoutInvalidUtf8)
+  if (
+    result.timedOut ||
+    result.code !== 0 ||
+    result.stdoutTruncated ||
+    result.stdoutInvalidUtf8 ||
+    new TextEncoder().encode(result.stdout).byteLength > maxEvidenceBytes
+  )
     return null;
   const data = Option.getOrUndefined(decodeEvidence(result.stdout));
   if (
     !data ||
     data.issues.length !== issues.length ||
-    data.issues.some((row, i) => row.identifier !== issues[i] || row.checked > row.total)
+    data.issues.some(
+      (row, i) =>
+        row.identifier !== issues[i] ||
+        row.checked > row.total ||
+        row.outcomes.length !== row.total,
+    )
   )
     return null;
   return data.issues;
