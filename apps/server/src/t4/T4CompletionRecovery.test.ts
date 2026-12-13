@@ -9,7 +9,9 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
@@ -1926,3 +1928,572 @@ it.effect("rejects changed scope and a new deployment even when the PR stays the
     Effect.provide(database),
   );
 });
+
+// Inputs are normalized task titles. Only their wire representation goes to the service.
+// The expectation below uses the titles directly, independently of counts and hashes.
+const deployment = ["verify the deployment", "implement the fix", "research the defect"];
+const exactDeployment =
+  "TEST-1:\n- [ ] Research the defect.\n- [ ] Implement the fix.\n- [ ] Verify the deployment.";
+const extras = ["edit the help page", "check the spelling"];
+const checklistEvidence = Effect.fnUntraced(function* (
+  titles: readonly string[],
+  checked = titles.length,
+) {
+  const hashes = yield* Digest.Digest;
+  const utf8 = new TextEncoder();
+  const outcomes: string[] = [];
+  for (const title of titles) {
+    const bytes = yield* hashes.digest(Digest.sha256, utf8.encode(title));
+    outcomes.push(Base64Url.encode(bytes.subarray(0, 16)));
+  }
+  return {
+    completed: true,
+    total: titles.length,
+    checked,
+    revision: yield* hashes.digestHex(
+      Digest.sha256,
+      utf8.encode(JSON.stringify(titles.toSorted())),
+    ),
+    outcomes: outcomes.sort(),
+  };
+});
+
+const observeDeployment = Effect.fnUntraced(function* (
+  h: ReturnType<typeof fixture>,
+  when: "capture" | "request" | "both",
+  beforeLink = false,
+) {
+  const store = yield* T4Store.T4Store;
+  yield* say(
+    0,
+    beforeLink
+      ? exactDeployment
+      : "Research the defect, implement the fix and verify the deployment.",
+  );
+  yield* TestClock.setTime(Date.parse(link.linkedAt));
+  yield* store.linkIssue(link);
+  const initial = beforeLink ? [...deployment, "test the rollback"] : deployment;
+  Object.assign(h.issue, yield* checklistEvidence(initial, 0));
+  if (when !== "request")
+    yield* T4Settle.captureLinked({ ...link, identifiers: [link.identifier] });
+  if (when !== "capture") {
+    yield* TestClock.adjust("1 minute");
+    assert.equal(yield* refusal(yield* T4Settle.T4Settle), recovery.scope);
+  }
+  assert.isOk(yield* store.meta("completion-baseline:" + pm.id), when);
+  yield* TestClock.adjust("1 minute");
+});
+
+const restartSettle = T4Settle.T4Settle.pipe(Effect.provide(Layer.fresh(T4Settle.layer)));
+
+function* edits() {
+  for (const when of ["capture", "request", "both"] as const) {
+    for (const missing of [...deployment, undefined]) {
+      for (const additions of [[], extras.slice(0, 1), extras]) {
+        const remaining = deployment.filter((title) => title !== missing).toReversed();
+        const current = [...additions, ...remaining];
+        const steps = [when, missing ? "remove " + missing : "reorder", ...additions];
+        yield { when, current, additions, steps };
+      }
+    }
+  }
+}
+
+it.effect("retains each observed task across deletion, substitution, refusal and restart", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const failures: string[][] = [];
+    let histories = 0;
+    for (const { when, current, additions, steps } of edits()) {
+      const safe = deployment.every((title) => current.includes(title));
+      for (const interim of [false, true]) {
+        const trace = [
+          ...steps,
+          ...(interim ? ["refused while unchecked"] : []),
+          "request",
+          "sweep",
+        ];
+        const label = trace.join(" → ");
+        histories++;
+        const h = fixture();
+        yield* Effect.gen(function* () {
+          yield* observeDeployment(h, when);
+          if (interim) {
+            Object.assign(h.issue, yield* checklistEvidence(current, current.length - 1));
+            assert.equal(yield* refusal(yield* T4Settle.T4Settle), recovery.scope, label);
+            yield* TestClock.adjust("1 minute");
+          }
+          Object.assign(h.issue, yield* checklistEvidence(current));
+          const result = yield* refusal(yield* restartSettle);
+          const fresh = yield* restartSettle;
+          yield* fresh.sweep;
+          yield* fresh.sweep;
+          if (
+            result !== (safe ? undefined : recovery.scope) ||
+            h.closed.join() !== (safe ? pm.id : "")
+          ) {
+            failures.push([...trace, result ?? "closed " + h.closed.join()]);
+            return;
+          }
+          if (safe) return;
+          assert.equal((yield* fresh.inspect(pm)).reason, "scope", label);
+          assert.equal(yield* refusal(fresh), recovery.scope, label + " → retry");
+          Object.assign(h.issue, yield* checklistEvidence([...deployment, ...additions]));
+          yield* (yield* restartSettle).request(pm);
+          yield* fresh.sweep;
+          yield* fresh.sweep;
+          assert.deepEqual(h.closed, [pm.id], label + " → restore → retry");
+        }).pipe(Effect.provide(h.layer));
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${pm.id}`;
+      }
+    }
+    assert.equal(histories, 72);
+    const shortest = failures.sort((a, b) => a.length - b.length)[0];
+    assert.isUndefined(
+      shortest?.join(" → "),
+      failures.length + " unexpected decisions, shortest trace",
+    );
+  }).pipe(Effect.provide(database), Effect.provideService(References.MinimumLogLevel, "Warning")),
+);
+
+it.effect.each([
+  ["retry", false],
+  ["refusal and fork", false],
+  ["earlier list", false],
+  ["fresh list", true],
+  ["repeated list", true],
+  ["rejected substitution", true],
+] as const)(
+  "checks whether an observed rollback task is still required after %s",
+  ([scenario, safe]) => {
+    const h = fixture();
+    return Effect.gen(function* () {
+      yield* observeDeployment(h, "capture");
+      if (scenario === "earlier list" || scenario === "repeated list")
+        yield* say(2, exactDeployment);
+      yield* TestClock.adjust("1 minute");
+      // Only an intact superset adds a requirement. Reverting a rejected edit restores the original.
+      const retained = scenario === "rejected substitution" ? deployment.slice(1) : deployment;
+      const expandedList = [...retained, "test the rollback"];
+      Object.assign(h.issue, yield* checklistEvidence(expandedList, retained.length));
+      assert.equal(yield* refusal(yield* restartSettle), recovery.scope, "observe open rollback");
+      if (scenario === "fresh list" || scenario === "repeated list") yield* say(3, exactDeployment);
+      yield* TestClock.adjust("1 minute");
+      let target = pm;
+      if (scenario === "refusal and fork") {
+        Object.assign(h.issue, yield* checklistEvidence(deployment, 1));
+        assert.equal(
+          yield* refusal(yield* restartSettle),
+          recovery.scope,
+          "rollback removed, fix open",
+        );
+        target = (yield* acceptFork(h.shells)).target;
+      }
+      Object.assign(h.issue, yield* checklistEvidence(deployment));
+      const guard = yield* restartSettle;
+      const result = yield* refusal(guard, target);
+      yield* guard.sweep;
+      assert.deepEqual(
+        [result, h.closed],
+        safe ? [undefined, [target.id]] : [recovery.scope, []],
+        "add → refuse → remove → " + scenario,
+      );
+      if (safe) return;
+      if (scenario === "earlier list") yield* say(4, exactDeployment);
+      else Object.assign(h.issue, yield* checklistEvidence(expandedList));
+      yield* guard.request(target);
+      yield* guard.sweep;
+      yield* guard.sweep;
+      assert.deepEqual(h.closed, [target.id], "restore on current owner");
+    }).pipe(Effect.provide(h.layer.pipe(Layer.provideMerge(database))));
+  },
+);
+
+it.effect.each([
+  ["exact list", true],
+  ["different list", false],
+  ["card list", false],
+  ["deferral", true],
+  ["defer then resume", false],
+  ["change before sweep", false],
+  ["fork before refusal", false],
+  ["prose and checkboxes", true],
+] as const)("applies the current authority to a changed checklist after %s", ([scenario, safe]) => {
+  const h = fixture();
+  return Effect.gen(function* () {
+    yield* observeDeployment(h, "capture");
+    const guard = yield* T4Settle.T4Settle;
+    const reduced = deployment.slice(1);
+    const exact = "TEST-1:\n- [ ] Research the defect.\n- [ ] Implement the fix.";
+    let target = pm;
+    if (scenario === "change before sweep") {
+      h.issue.checked = h.issue.total;
+      yield* guard.request(pm);
+    } else if (scenario === "fork before refusal") {
+      target = (yield* acceptFork(h.shells)).target;
+    } else if (scenario === "deferral" || scenario === "defer then resume") {
+      yield* say(2, "Defer TEST-1.");
+      assert.isUndefined(yield* guard.refusal(pm));
+      if (scenario === "defer then resume") yield* say(3, "Resume TEST-1.");
+    } else if (scenario === "prose and checkboxes") {
+      yield* say(2, "Thanks for the update.");
+    } else {
+      yield* say(
+        2,
+        scenario === "different list" ? exact + "\n- [ ] Test the rollback." : exact,
+        scenario === "card list",
+      );
+    }
+    // Captured helper output after checking every box, reordering and adding introductory prose.
+    const finished = {
+      total: 3,
+      checked: 3,
+      revision: "7130c9484495d54abdd184b65095852105e694a794a5afbe89503bed004cafcc",
+      outcomes: ["2C1OFLlzdMWjA8vQbJIIGg", "D_tuep5J0WKp-rbZOjLJVg", "gKy37xlgQMpfdbd2ifENPA"],
+    };
+    Object.assign(
+      h.issue,
+      scenario === "prose and checkboxes" ? finished : yield* checklistEvidence(reduced),
+    );
+    const fresh = yield* restartSettle;
+    yield* fresh.sweep;
+    assert.isEmpty(h.closed, scenario);
+    const result = yield* refusal(fresh, target);
+    yield* fresh.sweep;
+    yield* fresh.sweep;
+    assert.deepEqual(
+      [result, h.closed],
+      safe ? [undefined, [target.id]] : [recovery.scope, []],
+      scenario,
+    );
+  }).pipe(Effect.provide(h.layer.pipe(Layer.provideMerge(database))));
+});
+
+it.effect("rejects a partial outcome list without losing the previous observation on retry", () => {
+  const h = fixture();
+  return Effect.gen(function* () {
+    yield* observeDeployment(h, "both");
+    const changed = yield* checklistEvidence(deployment.slice(1));
+    Object.assign(h.issue, changed, { outcomes: changed.outcomes.slice(1) });
+    const guard = yield* restartSettle;
+    assert.equal(yield* refusal(guard), recovery.unavailable, "missing outcome");
+    yield* guard.sweep;
+    assert.isEmpty(h.closed);
+    Object.assign(h.issue, changed);
+    assert.equal(
+      yield* refusal(yield* restartSettle),
+      recovery.scope,
+      "valid read still missing verification",
+    );
+    Object.assign(h.issue, yield* checklistEvidence(deployment));
+    yield* guard.request(pm);
+    yield* guard.sweep;
+    assert.deepEqual(h.closed, [pm.id], "restored outcome");
+  }).pipe(Effect.provide(h.layer.pipe(Layer.provideMerge(database))));
+});
+
+it.effect("requires the old aggregate to match before relying on individual tasks", () => {
+  const h = fixture();
+  return Effect.gen(function* () {
+    yield* linkResearch("legacy");
+    const { total, revision } = yield* checklistEvidence(deployment);
+    const item = {
+      identifier: link.identifier,
+      total,
+      revision,
+      observedAt: link.linkedAt,
+      confirmed: false,
+      scopeAt: "",
+    };
+    const store = yield* T4Store.T4Store;
+    yield* store.setMeta(
+      "completion-baseline:" + pm.id,
+      JSON.stringify({ original: [link.identifier], items: [item] }),
+    );
+    const superset = [...deployment, "test the rollback"];
+    for (const titles of [[...deployment.slice(1), "check the spelling"], superset, superset]) {
+      Object.assign(h.issue, yield* checklistEvidence(titles));
+      const guard = yield* restartSettle;
+      const result = yield* refusal(guard);
+      yield* guard.sweep;
+      assert.deepEqual([result, h.closed], [recovery.scope, []], "legacy → " + titles.join(", "));
+    }
+    Object.assign(h.issue, yield* checklistEvidence(deployment.toReversed(), 2));
+    assert.equal(
+      yield* refusal(yield* restartSettle),
+      recovery.scope,
+      "same aggregate, still open",
+    );
+    Object.assign(h.issue, yield* checklistEvidence(superset));
+    const fresh = yield* restartSettle;
+    yield* fresh.request(pm);
+    yield* fresh.sweep;
+    yield* fresh.sweep;
+    assert.deepEqual(h.closed, [pm.id], "matched aggregate → proven superset");
+  }).pipe(Effect.provide(h.layer.pipe(Layer.provideMerge(database))));
+});
+
+it.effect.each(["capture", "request"] as const)(
+  "requires a fresh direct list to remove a fourth task first observed at %s",
+  (when) => {
+    const h = fixture();
+    return Effect.gen(function* () {
+      yield* observeDeployment(h, when, true);
+      assert.equal(yield* refusal(yield* restartSettle), recovery.scope, "four tasks still open");
+      Object.assign(h.issue, yield* checklistEvidence(deployment));
+      const guard = yield* restartSettle;
+      const result = yield* refusal(guard);
+      yield* guard.sweep;
+      assert.deepEqual(
+        [result, h.closed],
+        [recovery.scope, []],
+        "list → link → observe four → remove rollback",
+      );
+      yield* say(2, exactDeployment, true);
+      assert.equal(yield* refusal(guard), recovery.scope, "card repeats earlier list");
+      yield* say(3, exactDeployment);
+      yield* guard.request(pm);
+      yield* (yield* restartSettle).sweep;
+      assert.deepEqual(h.closed, [pm.id], "user repeats list after observation");
+    }).pipe(Effect.provide(h.layer.pipe(Layer.provideMerge(database))));
+  },
+);
+
+const delayedFork = Effect.fnUntraced(function* (h: ReturnType<typeof fixture>) {
+  const now = yield* DateTime.now;
+  const target: OrchestrationV2ThreadShell = {
+    ...owner,
+    createdAt: now,
+    updatedAt: now,
+    lineage: { parentThreadId: pm.id, rootThreadId: pm.id, relationshipToParent: "fork" },
+    forkedFrom: { type: "run", threadId: pm.id, runId: RunId.make("fork-point") },
+  };
+  h.shells.set(target.id, target);
+  const fork = {
+    sourceThreadId: pm.id,
+    targetThreadId: target.id,
+    forkedAt: DateTime.formatIso(now),
+  };
+  return { target, fork };
+});
+
+it.effect.each([
+  "blank",
+  "linked",
+  "captured",
+  "refused",
+  "source release",
+  "notified",
+  "defer both",
+] as const)(
+  "moves the last issue-only refusal exactly once on a delayed fork transfer with %s",
+  (scenario) => {
+    const h = fixture();
+    return Effect.gen(function* () {
+      yield* observeDeployment(h, "both");
+      const store = yield* T4Store.T4Store;
+      const releasePending = scenario === "source release";
+      if (releasePending) yield* store.updateRelease({ ...release, state: "merged" });
+      const { target, fork } = yield* delayedFork(h);
+      // On replay, the created fork may already have linked or checked other work.
+      yield* TestClock.adjust("1 minute");
+      const alreadyOpen =
+        scenario === "refused" || scenario === "notified" || scenario === "defer both";
+      const second = {
+        ...h.issue,
+        identifier: "TEST-2",
+        ...(yield* checklistEvidence(["verify the export"], alreadyOpen ? 0 : 1)),
+      };
+      if (scenario !== "blank") {
+        h.issues.push(second);
+        const linkedAt = DateTime.formatIso(yield* DateTime.now);
+        yield* store.linkIssue({
+          ...link,
+          threadId: target.id,
+          identifier: second.identifier,
+          linkedAt,
+        });
+        if (scenario !== "linked") {
+          yield* T4Settle.captureLinked({
+            threadId: target.id,
+            identifiers: [second.identifier],
+            linkedAt,
+          });
+          assert.isOk(yield* store.meta("completion-baseline:" + target.id));
+          if (alreadyOpen)
+            assert.equal(yield* refusal(yield* restartSettle, target), recovery.scope);
+        }
+      }
+      const delivered = () => h.accepted.map((command) => command.threadId);
+      if (scenario === "notified") {
+        yield* change(store, "hold", true);
+        yield* TestClock.adjust("11 minutes");
+        yield* sweep;
+        assert.deepEqual(delivered(), [target.id], "the previous reminder covered TEST-2 only");
+        yield* change(store, "hold", false);
+      }
+      yield* store.transferLinearIssues(fork);
+      yield* store.transferLinearIssues(fork);
+      assert.isEmpty(yield* store.issueLinks(pm.id));
+      assert.deepEqual(
+        (yield* store.issueLinks(target.id)).map((row) => row.identifier),
+        h.issues.map((issue) => issue.identifier),
+      );
+      if (scenario === "defer both") {
+        const sql = yield* SqlClient.SqlClient;
+        const row = turnItem(2, "Defer TEST-1 and TEST-2.", false);
+        yield* TestClock.setTime(Date.parse(row.updated_at));
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${row.turn_item_id}, ${target.id}, ${row.ordinal}, ${row.type}, ${row.status},
+            ${row.updated_at}, json_set(${row.payload_json}, '$.threadId', ${target.id}))`;
+      }
+      yield* TestClock.adjust("11 minutes");
+      yield* sweep;
+      yield* sweep.pipe(Effect.provide(Layer.fresh(T4Ledger.layer)));
+      const guard = yield* restartSettle;
+      if (releasePending) {
+        assert.equal(yield* refusal(guard), recovery.release, "the source still owns its release");
+        yield* store.updateRelease({ ...release, state: "shipped", releaseId: "first" });
+      }
+      const source = yield* refusal(guard);
+      if (scenario === "defer both") {
+        assert.isUndefined(source);
+        assert.deepEqual(
+          [yield* guard.inspect(target), delivered()],
+          [{ version: 1, state: "clear", reason: "none" }, []],
+          "user deferred both issues before the scan",
+        );
+        yield* guard.sweep;
+        yield* guard.request(target);
+        yield* guard.sweep;
+        assert.isEmpty(h.attempts, "both issues deferred before the first scan");
+        assert.deepEqual(h.closed, [pm.id, target.id]);
+        return;
+      }
+      const expected = scenario === "notified" ? [target.id, target.id] : [target.id];
+      const receiver = yield* refusal(guard, target);
+      yield* guard.sweep;
+      assert.deepEqual(
+        [source, receiver, h.closed, delivered()],
+        [undefined, recovery.scope, [pm.id], expected],
+        "refuse → fork → " + scenario + " → transfer twice → scan → close",
+      );
+      yield* store.transferLinearIssues(fork);
+      assert.equal(yield* refusal(yield* restartSettle, target), recovery.scope);
+      yield* TestClock.adjust("12 minutes");
+      yield* sweep.pipe(Effect.provide(Layer.fresh(T4Ledger.layer)));
+      yield* TestClock.adjust("1 day");
+      yield* sweep;
+      assert.deepEqual(
+        delivered(),
+        expected,
+        scenario + " → restart → same refusal → scan → replay",
+      );
+      assert.equal(h.attempts.length, expected.length);
+      assert.equal(new Set(h.accepted.map((c) => c.commandId)).size, expected.length);
+      h.issue.checked = h.issue.total;
+      if (alreadyOpen) {
+        assert.equal(yield* refusal(guard, target), recovery.scope, "recipient still owes TEST-2");
+        second.checked = 1;
+      }
+      yield* guard.request(target);
+      yield* guard.sweep;
+      assert.deepEqual(h.closed, [pm.id, target.id], "both issues complete");
+    }).pipe(Effect.provide(h.layer.pipe(Layer.provideMerge(database))));
+  },
+);
+
+it.effect.each(["capture", "request"] as const)(
+  "keeps only the source's own obligations after a partial transfer following %s",
+  (when) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const failures: string[] = [];
+      for (const initial of [exactDeployment, "Deliver the export and verify the deployment."]) {
+        for (const [scenario, expected] of [
+          ["unchanged", undefined],
+          ["at cutoff", undefined],
+          ["after cutoff", recovery.scope],
+          ["new general", recovery.scope],
+          ["new exact", recovery.scope],
+          ["retained exact", undefined],
+          ["release", recovery.release],
+        ] as const) {
+          const h = fixture();
+          const label = [
+            initial === exactDeployment ? "named" : "general",
+            scenario,
+            "replay",
+          ].join(" → ");
+          yield* Effect.gen(function* () {
+            const store = yield* T4Store.T4Store;
+            const add = Effect.fnUntraced(function* (identifier: string) {
+              const linkedAt = DateTime.formatIso(yield* DateTime.now);
+              yield* store.linkIssue({ ...link, identifier, linkedAt });
+              if (when === "capture")
+                yield* T4Settle.captureLinked({ ...link, identifiers: [identifier], linkedAt });
+            });
+            yield* say(0, initial);
+            Object.assign(h.issue, yield* checklistEvidence(deployment, 0));
+            yield* TestClock.adjust("1 minute");
+            yield* add(link.identifier);
+            yield* TestClock.setTime(Date.parse(turnItem(1, exactDeployment, false).updated_at));
+            const { target, fork } = yield* delayedFork(h);
+            if (scenario === "at cutoff") yield* say(1, exactDeployment);
+            if (scenario === "after cutoff") yield* say(2, exactDeployment);
+            yield* TestClock.adjust("1 minute");
+            const second = {
+              ...h.issue,
+              identifier: "TEST-2",
+              ...(yield* checklistEvidence(["verify the export"], 0)),
+            };
+            h.issues.push(second);
+            yield* add(second.identifier);
+            if (when === "request")
+              assert.equal(yield* refusal(yield* restartSettle), recovery.scope, label);
+            yield* store.transferLinearIssues(fork);
+            if (scenario === "new general") yield* say(4, "Please add a CSV export and verify it.");
+            if (scenario === "new exact") yield* say(4, exactDeployment);
+            if (scenario === "retained exact") yield* say(4, "TEST-2:\n- [ ] Verify the export.");
+            if (scenario === "release") yield* store.updateRelease({ ...release, state: "merged" });
+            yield* store.transferLinearIssues(fork);
+            assert.deepEqual(
+              (yield* store.issueLinks(pm.id)).map((row) => row.identifier),
+              ["TEST-2"],
+              label,
+            );
+            assert.deepEqual(
+              (yield* store.issueLinks(target.id)).map((row) => row.identifier),
+              ["TEST-1"],
+              label,
+            );
+            second.checked = second.total;
+            const guard = yield* restartSettle;
+            const source = yield* refusal(guard);
+            yield* guard.sweep;
+            yield* guard.sweep;
+            if (source !== expected || h.closed.join() !== (expected ? "" : pm.id)) {
+              failures.push(
+                label + " → " + (source === recovery.scope ? "scope" : (source ?? h.closed.join())),
+              );
+            }
+            assert.equal(yield* refusal(guard, target), recovery.scope, label);
+            h.issue.checked = h.issue.total;
+            yield* guard.request(target);
+            yield* guard.sweep;
+            assert.equal(h.closed.at(-1), target.id, label);
+            if (scenario === "release") {
+              yield* store.updateRelease({ ...release, state: "shipped", releaseId: "first" });
+              const afterShipment = yield* refusal(guard);
+              yield* guard.sweep;
+              if (afterShipment || h.closed.join() !== [target.id, pm.id].join())
+                failures.push(label + " → shipped → " + h.closed.join());
+            }
+          }).pipe(Effect.provide(h.layer));
+          yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${pm.id}`;
+        }
+      }
+      assert.deepEqual(failures, []);
+    }).pipe(Effect.provide(database), Effect.provideService(References.MinimumLogLevel, "Warning")),
+);
