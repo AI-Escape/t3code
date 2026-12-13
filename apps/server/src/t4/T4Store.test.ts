@@ -48,8 +48,15 @@ describe("T4Store", () => {
       }
       yield* store.setMeta("completion-open:out", "");
       assert.isUndefined(yield* store.meta("completion-open:out"));
+      yield* store.compareSetMeta("completion-open:already-cleared", undefined, "");
       assert.deepEqual([...(yield* store.recoveryPage())].sort(), ["b", "c", "d"]);
       assert.deepEqual([...(yield* store.recoveryPage())].sort(), ["outcome", "y", "z"]);
+      for (let i = 0; i < 3; i++) {
+        yield* store.settleHandoffs({ fromThreadId: "a", toThreadId: "branch-" + i });
+      }
+      const backInRange = yield* store.recoveryPage();
+      assert.include(backInRange, "a");
+      assert.lengthOf(backInRange, 64 + 3);
       yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
       assert.deepEqual([...(yield* store.recoveryWaits(["b", "c"]))], ["c"]);
     }).pipe(Effect.provide(layer)),

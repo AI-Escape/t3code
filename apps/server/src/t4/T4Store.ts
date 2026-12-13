@@ -1088,7 +1088,8 @@ const make = Effect.gen(function* () {
       ORDER BY from_thread_id LIMIT ${page}`;
     const markers = yield* sql<{ key: string }>`
       SELECT key FROM t4_meta
-      WHERE key > ${open} AND key < 'completion-open;' ORDER BY key LIMIT ${page}`;
+      WHERE key > ${open} AND key < 'completion-open;' AND value <> ''
+      ORDER BY key LIMIT ${page}`;
     const nextFrom = asks.length === page ? asks[page - 1]!.id : "";
     const nextOpen = markers.length === page ? markers[page - 1]!.key : openPrefix;
     if (nextFrom !== from) yield* setMeta("recovery-from", nextFrom);
@@ -1099,8 +1100,9 @@ const make = Effect.gen(function* () {
     ];
     if (seeds.length === 0) return [];
 
-    // Expand each seed separately. Never act on a truncated component or follow a shared
-    // release/standing role into other projects. UNION also terminates cycles.
+    // Each cursor passes held families. Above 64 members a family stays quiet until
+    // it shrinks, since a hidden peer could be progressing. Never expand through
+    // a shared release manager or standing role into another family's work.
     const rows = yield* sql<{ id: string }>`
       WITH shared(id) AS MATERIALIZED (
         SELECT thread_id FROM t4_release_managers
@@ -1142,7 +1144,8 @@ const make = Effect.gen(function* () {
       ) WHERE id IS NULL OR id = '' OR ${sql.in("id", ids)}
     `.pipe(
       Effect.map((rows) => {
-        // If a watch can't be attributed, none of these owners is safe to wake.
+        // These watches are global. Until a malformed list is repaired every page
+        // must wait, since we cannot tell which owner the watch protects.
         const waiting = new Set<string>();
         for (const { id } of rows) {
           if (!id) return new Set(ids);
