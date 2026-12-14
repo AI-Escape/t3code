@@ -9,6 +9,8 @@ import {
   type OrchestrationV2ThreadShell,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Digest from "effect/crypto/Digest";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -19,7 +21,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Config from "./T4Config.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
-import { isRunning, isSettled, shortId } from "./T4Threads.ts";
+import { isRetired, isRunning, isSettled, shortId, stateOf } from "./T4Threads.ts";
 
 export class T4DeliveryError extends Schema.TaggedError<T4DeliveryError>()("T4DeliveryError", {
   message: Schema.String,
@@ -29,6 +31,9 @@ export class T4DeliveryError extends Schema.TaggedError<T4DeliveryError>()("T4De
 export interface T4DeliverInput {
   readonly target: OrchestrationV2ThreadShell;
   readonly text: string;
+  /** Retried jobs reuse the orchestrator's command and message IDs across restarts. */
+  readonly deliveryKey?: string;
+  readonly stillCurrent?: Effect.Effect<boolean>;
   readonly senderThreadId?: ThreadId;
   readonly interrupt?: boolean;
   /**
@@ -105,6 +110,7 @@ const make = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
   const ledger = yield* T4Ledger.T4Ledger;
   const config = yield* T4Config.T4ServerConfig;
+  const hashes = yield* Digest.Digest;
   const crypto = yield* SecureRandom.SecureRandom;
   const uuid = crypto.uuidV4().pipe(Effect.orDie);
 
@@ -192,10 +198,20 @@ const make = Effect.gen(function* () {
       });
     }
     // The freshest view of the target decides the notes and the mode.
-    const target =
-      (yield* threadManagement
-        .getThreadShell(input.target.id)
-        .pipe(Effect.orElseSucceed(() => null))) ?? input.target;
+    const current = yield* threadManagement
+      .getThreadShell(input.target.id)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      input.deliveryKey !== undefined &&
+      (!current ||
+        current.deletedAt !== null ||
+        isRetired(current) ||
+        current.pendingRuntimeRequest ||
+        stateOf(current, yield* Clock.currentTimeMillis) === "snoozed")
+    ) {
+      return yield* new T4DeliveryError({ message: "Recipient no longer available" });
+    }
+    const target = current ?? input.target;
     const running = isRunning(target);
     const restart = input.interrupt === true && running;
     const queued = !restart && input.patient === true;
@@ -211,14 +227,24 @@ const make = Effect.gen(function* () {
         ? rmModel
         : undefined;
 
-    const messageId = MessageId.make(yield* uuid);
+    const key =
+      input.deliveryKey === undefined
+        ? undefined
+        : "t4:job:" +
+          (yield* hashes
+            .digestHex(Digest.sha256, new TextEncoder().encode(target.id + ":" + input.deliveryKey))
+            .pipe(Effect.mapError(fail("could not identify delivery"))));
+    const messageId = MessageId.make(key === undefined ? yield* uuid : `message:${key}`);
+    if (input.stillCurrent && !(yield* input.stillCurrent)) {
+      return yield* new T4DeliveryError({ message: "Release changed before delivery" });
+    }
     if (input.notice === true) {
       yield* store.addNotice(messageId).pipe(Effect.mapError(fail("t4 store unavailable")));
     }
     const result = yield* threadManagement
       .sendToThread({
         projectId: target.projectId,
-        commandId: CommandId.make(`t4:deliver:${yield* uuid}`),
+        commandId: CommandId.make(key ?? `t4:deliver:${yield* uuid}`),
         threadId: target.id,
         messageId,
         ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),

@@ -5,6 +5,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../config.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as Project from "../project/ProjectService.ts";
+import * as T4Delivery from "./T4Delivery.ts";
+import * as T4Releases from "./T4Releases.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 import { restartToolCallsNote } from "./toolCallLog.ts";
@@ -15,6 +20,173 @@ const layer = T4Store.layer.pipe(
 );
 
 describe("T4Store", () => {
+  it.effect(
+    "reopens release work, retries only unsent notices and routes a cleared hold to the new manager",
+    () => {
+      const db = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
+      const sent: string[] = [];
+      const attempts: string[] = [];
+      const services = Layer.mergeAll(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) =>
+            Effect.succeed({
+              id,
+              archivedAt: null,
+              deletedAt: null,
+              settledAt: null,
+              settledOverride: null,
+            } as never),
+        }),
+        Layer.mock(Project.ProjectService)({
+          getById: () => Effect.succeedSome({ title: "api" } as never),
+        }),
+        Layer.mock(T4Delivery.T4Delivery)({
+          deliver: (d) =>
+            Effect.gen(function* () {
+              if (d.stillCurrent) assert.isTrue(yield* d.stillCurrent);
+              if (d.target.id === "owner") {
+                attempts.push(d.deliveryKey!);
+                if (attempts.length === 1)
+                  return yield* new T4Delivery.T4DeliveryError({ message: "offline" });
+              }
+              sent.push(d.target.id);
+              return { delivery: "started" } as never;
+            }),
+        }),
+      );
+      const blocker = { projectId: "api", pr: 6201 };
+      const hold = {
+        projectId: "app",
+        pr: 6332,
+        state: "held",
+        dependency: {
+          managerThreadId: "old",
+          nextAction: "Assign migration slot",
+          blockedBy: { project: "api", pr: 6201 },
+        },
+      } as const;
+      return Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          const store = yield* T4Store.T4Store;
+          yield* store.setReleaseManager("app", "old");
+          const first = yield* store.updateRelease(hold);
+          yield* store.updateRelease({ ...blocker, projectId: "app", state: "shipped" });
+          const repeat = yield* store.updateRelease(hold);
+          assert.deepEqual(repeat.dependency, first.dependency);
+          assert.isUndefined(repeat.dependency?.outcome);
+          yield* store.setReleaseManager("api", "api-rm");
+          yield* store.recordHandoff({
+            kind: "handoff",
+            projectId: "api",
+            fromThreadId: "owner",
+            toThreadId: "api-rm",
+            fromTitle: "API",
+            summary: "Ship #6201",
+          });
+          for (const threadId of ["waiter", "cancelled"])
+            yield* store.waitForRelease({ ...blocker, threadId });
+          const shipment = {
+            ...blocker,
+            state: "shipped",
+            ownerThreadId: "owner",
+            notice: { batch: "first" },
+          } as const;
+          yield* store.updateRelease(shipment);
+          yield* store.updateRelease({ ...shipment, notice: { batch: "repeat" } });
+          yield* store.removeReleaseWaiter({ ...blocker, threadId: "cancelled" });
+          yield* T4Releases.deliverReleases();
+          assert.deepEqual(sent, ["waiter"]);
+          assert.lengthOf(yield* store.openHandoffs(), 1);
+          assert.lengthOf(yield* store.pendingReleaseNotices(), 1);
+          assert.isEmpty(yield* store.releaseWaiters({}));
+          yield* store.setReleaseManager("app", "new");
+        }).pipe(Effect.provide(db));
+        yield* Effect.gen(function* () {
+          const store = yield* T4Store.T4Store;
+          assert.isEmpty(yield* store.releaseQueue({ wakeThreadId: "old" }));
+          const rows = yield* store.releaseQueue({ wakeThreadId: "new" });
+          assert.equal(rows[0]?.dependency?.outcome, "shipped");
+          assert.equal(rows[0]?.pr, 6332);
+          for (let pr = 1; pr <= 9; pr++)
+            yield* store.updateRelease({ projectId: "app", pr, state: "held" });
+          const brief = yield* T4Releases.releaseManagerBriefFor({ id: "new", projectId: "app" }, {
+            live: [],
+          } as never);
+          assert.include(brief, "10 open - #6332 held");
+          assert.include(brief, "Assign migration slot");
+          assert.equal(yield* store.waitForRelease({ ...blocker, threadId: "late" }), "shipped");
+          yield* store.reconcileReleaseWaiters;
+          yield* T4Releases.deliverReleases();
+          yield* T4Releases.deliverReleases();
+          assert.deepEqual(sent, ["waiter", "owner"]);
+          assert.deepEqual(attempts, [
+            "release:first:shipped:1:6201",
+            "release:first:shipped:1:6201",
+          ]);
+          assert.isEmpty(yield* store.openHandoffs());
+          const current = yield* store.updateRelease({
+            projectId: "app",
+            pr: 6332,
+            state: "queued",
+          });
+          yield* store.updateRelease({ projectId: "app", pr: 6332, state: "held" });
+          const stale = yield* store.updateRelease({
+            projectId: "app",
+            pr: 6332,
+            state: "shipped",
+            observed: current,
+            notice: { batch: "old" },
+          });
+          assert.equal(stale.state, "held");
+          assert.isEmpty(yield* store.pendingReleaseNotices());
+          assert.isEmpty(yield* store.releaseQueue({ wakeThreadId: "new" }));
+        }).pipe(Effect.provide(db));
+      }).pipe(
+        Effect.provide(
+          Layer.merge(services, ServerConfig.layerTest("/work", { prefix: "t4-release-" })).pipe(
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "resolves explicit subscriptions to silent shipments and dropped unqueued blockers",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const one = { projectId: "app", pr: 1, threadId: "listener" };
+        const two = { ...one, pr: 2 };
+        yield* store.waitForRelease(one);
+        yield* store.waitForRelease(two);
+        yield* store.updateRelease({
+          projectId: "app",
+          pr: 3,
+          state: "held",
+          dependency: {
+            managerThreadId: "manager",
+            nextAction: "Recheck sequencing",
+            blockedBy: { pr: 2, project: "app" },
+          },
+        });
+        yield* store.updateRelease({ ...one, state: "shipped", ownerThreadId: "silent" });
+        yield* store.dropRelease(two);
+        yield* store.reconcileReleaseWaiters;
+        const pending = yield* store.pendingReleaseNotices();
+        assert.deepEqual(
+          pending.map((r) => [r.threadId, r.state]),
+          [
+            ["listener", "shipped"],
+            ["listener", "dropped"],
+          ],
+        );
+        assert.equal((yield* store.releaseQueue())[0]?.dependency?.outcome, "dropped");
+        assert.equal(yield* store.waitForRelease(one), "shipped");
+        assert.lengthOf(yield* store.pendingReleaseNotices(), 1);
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("stops both recovery cursors at an unknown key inside a long chain", () =>
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;

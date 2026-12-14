@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -7,6 +8,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
+import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4Ledger from "./T4Ledger.ts";
+import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
+import * as T4RunWatch from "./T4RunWatch.ts";
 import { pacificWorkHours } from "./T4Comms.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4ReleaseWatch from "./T4ReleaseWatch.ts";
@@ -75,7 +80,8 @@ const harness = (opts: {
 }) => {
   const meta = new Map<string, string>();
   const delivered: Array<{ to: string; text: string }> = [];
-  const updates: Array<object> = [];
+  const updates: Array<T4Store.T4ReleaseUpdate> = [];
+  const pending: T4Store.ReleaseNotice[] = [];
   const settled: Array<object> = [];
   const removed: Array<object> = [];
   const gh: Array<string> = [];
@@ -96,8 +102,31 @@ const harness = (opts: {
     updatedAt: "2026-12-01T10:30:00.000Z",
     ...opts.row,
   };
+  const rm = {
+    id: "t-rm",
+    projectId: "p1",
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    pendingRuntimeRequest: null,
+    updatedAt: DateTime.makeUnsafe(0),
+    createdAt: DateTime.makeUnsafe(0),
+    latestUserMessageAt: null,
+  } as never;
   const layer = Layer.mergeAll(
+    Layer.mock(T4Ledger.T4Ledger)({
+      world: () =>
+        Effect.succeed({ threads: [rm], byId: new Map([["t-rm", rm]]), live: [] } as never),
+      isReleaseManager: () => true,
+      facts: () => ({ isReleaseManager: true, owes: 0, owedBy: 0 }),
+    }),
+    Layer.mock(ScheduledTasks.ScheduledTaskService)({
+      list: () => Effect.succeed({ tasks: [] } as never),
+    }),
+    Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
     Layer.mock(T4Store.T4Store)({
+      metaValues: () => Effect.succeed(meta),
       releaseQueue: () => Effect.succeed([row]),
       releaseWaiters: () => Effect.succeed([{ projectId: "p1", pr: row.pr, threadId: "t-waiter" }]),
       releaseManagers: () => Effect.succeed(new Map([["p1", "t-rm"]])),
@@ -107,7 +136,35 @@ const harness = (opts: {
         Effect.sync(() => {
           for (const key of meta.keys()) if (key.startsWith(prefix)) meta.delete(key);
         }),
-      updateRelease: (update) => Effect.sync(() => (updates.push(update), row)),
+      reconcileReleaseWaiters: Effect.void,
+      releaseOutcome: () => Effect.undefined,
+      pendingReleaseNotices: () => Effect.sync(() => pending.slice()),
+      updateRelease: (update) =>
+        Effect.sync(() => {
+          updates.push(update);
+          if (update.notice) {
+            for (const threadId of ["t-owner", "t-waiter"])
+              pending.push({
+                ...row,
+                threadId,
+                batch: update.notice.batch,
+                owner: threadId === "t-owner" ? 1 : 0,
+                at: update.at!,
+                body: update.notice.body ?? null,
+                sender: null,
+                state: "shipped",
+              });
+          }
+          return row;
+        }),
+      finishReleaseNotices: (rows, manager) =>
+        Effect.sync(() => {
+          for (const n of rows) {
+            pending.splice(pending.indexOf(n), 1);
+            if (n.owner) settled.push({ fromThreadId: n.threadId, toThreadId: manager });
+            else removed.push({ projectId: n.projectId, pr: n.pr, threadId: n.threadId });
+          }
+        }),
       settleHandoffs: (input) => Effect.sync(() => void settled.push(input)) as never,
       removeReleaseWaiter: (w) => Effect.sync(() => (removed.push(w), true)),
     }),
@@ -237,14 +294,17 @@ describe("t4 release watch: sweep", () => {
       yield* TestClock.setTime(Date.parse("2026-12-01T19:10:00Z"));
       const h = harness({ runs, compare: "diverged" });
       yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
+      yield* T4ReleaseGuard.sweep.pipe(Effect.provide(h.layer));
       expect(h.delivered).toEqual([]);
       expect(h.updates).toEqual([]);
       yield* TestClock.setTime(Date.parse("2026-12-02T10:10:00Z"));
       yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
+      yield* T4ReleaseGuard.sweep.pipe(Effect.provide(h.layer));
       expect(h.delivered.map((d) => d.to)).toEqual(["t-rm"]);
       expect(h.delivered[0]!.text).toContain("no production deploy contains it yet");
       // Once.
       yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
+      yield* T4ReleaseGuard.sweep.pipe(Effect.provide(h.layer));
       expect(h.delivered).toHaveLength(1);
     }),
   );
@@ -330,3 +390,46 @@ describe("t4 release watch: sweep", () => {
     }),
   );
 });
+
+it.effect("waits for the backend revision when a frontend ran first on the same train", () =>
+  Effect.gen(function* () {
+    const revision = "4021596a3152f3b7423baec5b6780c4801dade6e";
+    const head = "3d38f751301d0f6806094353463201f175b25596";
+    const runs: object[] = [
+      {
+        databaseId: 27,
+        workflowName: "Deploy Frontend Dashboard Production",
+        headSha: revision,
+        event: "workflow_dispatch",
+        displayTitle: `automatic-dashboard-production:${revision}:2:1`,
+      },
+    ];
+    const h = harness({
+      runs,
+      row: { pr: 6441 },
+      prState: {
+        state: "MERGED",
+        mergedAt: "2026-12-01T10:05:00Z",
+        baseRefName: "main",
+        mergeCommit: { oid: revision },
+        files: [{ path: "backend/app/lookup.py" }],
+      },
+    });
+    yield* TestClock.setTime(Date.parse("2026-12-01T12:00:00Z"));
+    yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
+    expect(h.updates).toEqual([]);
+    expect(h.delivered).toEqual([]);
+    runs.push({
+      databaseId: 49347194410,
+      workflowName: "Build & Deploy backend (ECR → ECS)",
+      headSha: head,
+      event: "workflow_dispatch",
+      displayTitle: `automatic-backend-production:${revision}:49340094082:1`,
+    });
+    yield* T4ReleaseWatch.sweep.pipe(Effect.provide(h.layer));
+    expect(h.updates).toMatchObject([
+      { pr: 6441, releaseId: "run:49347194410", deployedSha: revision },
+    ]);
+    expect(h.delivered.map((d) => d.to)).toEqual(["t-owner", "t-waiter"]);
+  }),
+);

@@ -834,3 +834,59 @@ it.effect(
       threadRecords.clear();
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "keeps each operational hold after another answer, a sibling drop, and a late registration",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const projectId = McpToolAccessTestkit.liveThreadShell(OWNER).projectId;
+      const slot = {
+        state: "held",
+        blockedBy: { pr: 6201 },
+        nextAction: "Assign the migration slot",
+      };
+      yield* call(OWNER, "t3_handoff", { message: "PR #6305 ready" });
+      yield* call(OWNER, "t3_handoff", { message: "PR #6310 ready" });
+      yield* call(RM, "release_queue", { prs: [{ pr: 6305, ...slot }] });
+      yield* call(RM, "release_queue", { prs: [{ pr: 6310, state: "dropped" }] });
+      expect((yield* store.openHandoffs()).map((h) => h.fromThreadId)).toEqual([OWNER]);
+      yield* call(RM, "t3_handoff", {
+        to: OWNER,
+        done: true,
+        fyi: true,
+        message: "The other request is answered",
+      });
+      yield* call(RM, "release_queue", { prs: [{ pr: 6201, state: "shipped" }] });
+      const late = yield* call(WAITER, "release_queue", { waitFor: { pr: 6201 } });
+      expect(late.body.notes[0]).toContain("already live");
+      expect(yield* store.releaseWaiters({ threadId: WAITER })).toEqual([]);
+      yield* call(RM, "release_queue", { prs: [{ pr: 6332, ...slot }] });
+      for (const detail of [false, true]) {
+        const held = yield* call(RM, "release_queue", { detail });
+        expect(held.body.entries).toMatchObject(
+          [6305, 6332].map((pr) => ({
+            pr,
+            ...slot,
+            blockedBy: { pr: 6201, project: projectId },
+            managerThreadId: RM,
+            outcome: "shipped",
+          })),
+        );
+      }
+      expect((yield* call(OWNER, "release_queue", { clearedEvent: "slot 12" })).isError).toBe(true);
+      expect((yield* call(RM, "release_queue", { prs: [{ pr: 6201, ...slot }] })).isError).toBe(
+        true,
+      );
+      yield* call(RM, "release_queue", { clearedEvent: "slot 12" });
+      const event = { pr: 6332, ...slot, blockedBy: { event: "slot 12" } };
+      const ready = yield* call(RM, "release_queue", { prs: [event] });
+      expect(ready.body.entries[0]).toMatchObject({ ...event, outcome: "cleared" });
+      yield* call(RM, "release_queue", {
+        prs: [{ pr: 6332, state: "held", note: "Wait for approval" }],
+      });
+      const rows = yield* store.releaseQueue({ projectId });
+      expect(rows.find((row) => row.pr === 6332)?.dependency).toBeUndefined();
+      expect(rows.find((row) => row.pr === 6305)?.dependency?.outcome).toBe("shipped");
+    }).pipe(Effect.provide(layer)),
+);

@@ -48,7 +48,7 @@ const approving = {
   id: ThreadId.make("t4-approving"),
   pendingRuntimeRequest: { id: "req-approval", kind: "command", createdAt: running.createdAt },
 } as never;
-const sent: Array<{ mode: string; text: string }> = [];
+const sent: Array<{ commandId: string; mode: string; text: string }> = [];
 const deliveryLayer = T4Delivery.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -57,7 +57,7 @@ const deliveryLayer = T4Delivery.layer.pipe(
           Effect.succeed(threadId === ThreadId.make("t4-approving") ? approving : running),
         sendToThread: (input) =>
           Effect.sync(() => {
-            sent.push({ mode: input.mode, text: input.text });
+            sent.push({ commandId: input.commandId, mode: input.mode, text: input.text });
             return { delivery: input.mode === "queue" ? "queued" : "steered" } as never;
           }),
       }),
@@ -74,6 +74,28 @@ const deliveryLayer = T4Delivery.layer.pipe(
 );
 
 describe("deliver", () => {
+  it.effect("retries reuse both IDs and never interrupt a new user pause", () =>
+    Effect.gen(function* () {
+      sent.length = 0;
+      const delivery = yield* T4Delivery.T4Delivery;
+      const job = {
+        target: running,
+        text: "Assign the slot",
+        patient: true,
+        deliveryKey: "hold:6332",
+      };
+      const first = yield* delivery.deliver(job);
+      const retry = yield* delivery.deliver(job);
+      assert.equal(first.messageId, retry.messageId);
+      assert.equal(sent[0]!.commandId, sent[1]!.commandId);
+      assert.isFalse(yield* Effect.isSuccess(delivery.deliver({ ...job, target: approving })));
+      assert.isFalse(
+        yield* Effect.isSuccess(delivery.deliver({ ...job, stillCurrent: Effect.succeed(false) })),
+      );
+      assert.lengthOf(sent, 2);
+    }).pipe(Effect.provide(deliveryLayer)),
+  );
+
   it.effect("queues a patient message behind a running turn, so no tool call is cut", () =>
     Effect.gen(function* () {
       sent.length = 0;

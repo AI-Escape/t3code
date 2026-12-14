@@ -269,7 +269,7 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   html_render: "Render an HTML preview, file, or inline HTML as a visual in this thread.",
   preview_open:
     "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
-  release_queue: "Read the release queue or wait for a PR to ship.",
+  release_queue: "stopWaiting mirrors waitFor.",
   schedule_task: "For a wake, set schedule.type to 'once' with delayMs. Update by id.",
   t3_handoff:
     "Send a handoff. Use check to find the release manager. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager.",
@@ -318,6 +318,9 @@ export function compactAntigravityTool(
       };
     } else if (tool.name === "t3_thread_launch") {
       schema = { ...schema, properties: launchShape(properties) };
+    } else if (tool.name === "release_queue") {
+      // t4 fork: stopWaiting takes the same reference as waitFor.
+      schema = { ...schema, properties: { ...properties, stopWaiting: objectShape } };
     } else if (tool.name === "t3_mcp_server_update" && "server" in properties) {
       schema = { ...schema, properties: { ...properties, server: objectShape } };
     }

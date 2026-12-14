@@ -233,6 +233,18 @@ const Migration0009 = Effect.gen(function* () {
   yield* sql`DELETE FROM t4_meta WHERE key >= 'completion-baseline:' AND key < 'completion-baseline;'`;
 });
 
+// A plain held row, including every pre-upgrade hold, stays a human pause.
+const Migration0010 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`ALTER TABLE t4_release_queue ADD COLUMN dependency TEXT`;
+  yield* sql`CREATE TABLE t4_release_notices (
+    project_id TEXT NOT NULL, pr INTEGER NOT NULL, thread_id TEXT NOT NULL,
+    batch TEXT NOT NULL, state TEXT NOT NULL, owner INTEGER NOT NULL, at TEXT NOT NULL,
+    title TEXT, note TEXT, sender TEXT, body TEXT,
+    PRIMARY KEY (project_id, pr, thread_id)
+  ) WITHOUT ROWID`;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -243,6 +255,7 @@ const t4MigrationEntries = [
   [7, "T4ReleaseHistory", Migration0007],
   [8, "T4DeployedRevision", Migration0008],
   [9, "ResetUnnormalizedCompletionBaselines", Migration0009],
+  [10, "ReleaseDependencies", Migration0010],
 ] as const;
 
 const run = Migrator.make({});

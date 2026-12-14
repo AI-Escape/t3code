@@ -405,7 +405,28 @@ const ResolveWaitTool = Tool.make("resolve_wait", {
 
 const ReleaseState = Schema.Literals(T4Store.RELEASE_STATES);
 
+const PrRef = Schema.Struct({
+  pr: Schema.Number,
+  project: Schema.optional(
+    Schema.String.annotate({ description: "Its project's title or id. Default: yours." }),
+  ),
+});
+
+const ReleaseBlocker = Schema.Struct({
+  pr: Schema.optional(Schema.Number),
+  project: Schema.optional(Schema.String),
+  event: Schema.optional(Schema.String),
+  notBefore: Schema.optional(Schema.String),
+});
+const ReleaseDependency = {
+  blockedBy: Schema.optional(ReleaseBlocker),
+  nextAction: Schema.optional(Schema.String),
+  managerThreadId: Schema.optional(Schema.String),
+  outcome: Schema.optional(Schema.String),
+};
+
 const ReleaseEntry = Schema.Struct({
+  ...ReleaseDependency,
   pr: Schema.Number,
   state: ReleaseState,
   title: Schema.NullOr(Schema.String),
@@ -420,6 +441,7 @@ const ReleaseEntry = Schema.Struct({
 });
 
 const CompactReleaseEntry = Schema.Struct({
+  ...ReleaseDependency,
   pr: Schema.Number,
   state: ReleaseState,
   since: Schema.String.annotate({ description: "How long it has been in this state." }),
@@ -431,20 +453,13 @@ const CompactReleaseEntry = Schema.Struct({
   changed: Schema.Boolean.annotate({ description: "Changed since your last read." }),
 });
 
-const PrRef = Schema.Struct({
-  pr: Schema.Number,
-  project: Schema.optional(
-    Schema.String.annotate({ description: "Its project's title or id. Default: yours." }),
-  ),
-});
-
 const ReleaseQueueTool = Tool.make("release_queue", {
   ...common,
   description: [
-    "The release manager's queue, kept by t4 (the dashboard shows it as what is on staging). Without `prs`: the PRs not yet shipped, oldest first, as compact rows (`changed` marks rows changed since your last read; `detail` for full rows). A release manager sees its whole queue; any other thread sees its own PRs and those it waits on (`all`: the whole project, plus PRs shipped in the last 7 days). Owners hear only `shipped:` (or `dropped:`), without reading it: t4 watches production deploys and sends it when a deploy contains the PR - no wakes to check.",
-    "`waitFor` a PR (any project, merged or not) blocking your work: you hear once, when it is live in production; `stopWaiting` undoes it.",
-    "With `prs` (release manager only): record each PR's state: queued (handed off, not merged), merged (on the release branch), staging, held (waiting on the user, e.g. a promotion they gate), shipped (live), failed, dropped (won't ship from here: withdrawn, cancelled, transferred; removes it). An owner's handoff naming its PR queues it. A write returns only its rows and a count.",
-    "Moving a PR to shipped or dropped notifies its owner (done + fyi) and its waiters - one message per owner per call. staging and failed notify no one: when a failure needs the owner, `t3_handoff` it to them with `ask`; a failed PR stays yours and its owner hears `shipped:` when a later deploy contains it. `merged` into a feature branch tells its owner, the thread on that branch and its waiters; `notify: false` records only.",
+    "Read open PRs oldest first. Managers see the project, others see their own and waits. An owner handoff naming a PR queues it.",
+    "waitFor a PR in any project. Continue if already live, else end your turn. stopWaiting cancels. Owners and waiters hear shipped or dropped once.",
+    "Only the manager writes prs. Plain held pauses for a person. For operational holds use held with blockedBy {pr, project?} or {event, notBefore?} (unique name, optional ISO time) and nextAction. Signal the event with clearedEvent. Recheck on wake. No merge approval is implied.",
+    "Shipped means live in production. Dropped removes a PR. Staging and failed are silent. Ask the owner for fixes via t3_handoff. Feature merges tell the owner, branch thread and waiters. notify false records only.",
   ].join(" "),
   parameters: Schema.Struct({
     prs: Schema.optional(
@@ -452,6 +467,8 @@ const ReleaseQueueTool = Tool.make("release_queue", {
         Schema.Struct({
           pr: Schema.Number,
           state: ReleaseState,
+          blockedBy: Schema.optional(ReleaseBlocker),
+          nextAction: Schema.optional(Schema.String),
           owner: Schema.optional(
             ThreadRef.annotate({ description: "Owning thread, if t4 doesn't know it." }),
           ),
@@ -477,6 +494,7 @@ const ReleaseQueueTool = Tool.make("release_queue", {
     detail: Schema.optional(
       Schema.Boolean.annotate({ description: "Full rows (owner ids, every timestamp)." }),
     ),
+    clearedEvent: Schema.optional(Schema.String),
     waitFor: Schema.optional(PrRef),
     stopWaiting: Schema.optional(PrRef),
   }),

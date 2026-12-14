@@ -1470,6 +1470,8 @@ it.effect(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`CREATE TABLE t4_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`;
+      yield* sql`CREATE TABLE t4_release_queue (pr INTEGER PRIMARY KEY, state TEXT NOT NULL)`;
+      yield* sql`INSERT INTO t4_release_queue VALUES (6332, 'held')`;
       yield* sql`CREATE TABLE t4_sql_migrations (migration_id INTEGER PRIMARY KEY, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, name TEXT NOT NULL)`;
       for (let i = 1; i <= 8; i++) {
         yield* sql`INSERT INTO t4_sql_migrations (migration_id, name) VALUES (${i}, ${"m" + i})`;
@@ -1479,6 +1481,9 @@ it.effect(
       yield* sql`INSERT INTO t4_meta VALUES ('completion-fork:t-1', '{"intent":"none","at":""}')`;
       const { runT4Migrations } = yield* Effect.promise(() => import("./T4Migrations.ts"));
       yield* runT4Migrations();
+      expect(yield* sql`SELECT pr,state,dependency FROM t4_release_queue`).toEqual([
+        { pr: 6332, state: "held", dependency: null },
+      ]);
       const rows = yield* sql<{ readonly key: string }>`SELECT key FROM t4_meta ORDER BY key`;
       expect(rows.map((r) => r.key)).toEqual(["completion-fork:t-1", "completion-open:t-1"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

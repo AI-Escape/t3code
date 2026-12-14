@@ -19,7 +19,7 @@ const harness = () => {
   const runs = new Map<string, Record<string, unknown>>();
   const listed: Array<string> = [];
   const settled = new Set<string>();
-  const state = { listFails: false };
+  const state = { listFails: false, deliveryFailures: 0 };
   const layer = T4RunWatch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -29,7 +29,11 @@ const harness = () => {
         }),
         Layer.mock(T4Delivery.T4Delivery)({
           deliver: (input) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
+              if (state.deliveryFailures > 0) {
+                state.deliveryFailures--;
+                return yield* new T4Delivery.T4DeliveryError({ message: "offline" });
+              }
               delivered.push({ threadId: input.target.id, text: input.text });
               return { delivery: "started", how: "" } as never;
             }),
@@ -57,7 +61,7 @@ const harness = () => {
               } as never);
             }
             if (input.args[1] === "list") {
-              listed.push(String(input.args[3]));
+              if (input.args[2] === "--commit") listed.push(String(input.args[3]));
               if (state.listFails)
                 return Effect.succeed({
                   stdout: "",
@@ -66,7 +70,11 @@ const harness = () => {
                   timedOut: false,
                 } as never);
               const list = [...runs.entries()]
-                .filter(([, r]) => full(String(r.commit)) === input.args[3])
+                .filter(([, r]) =>
+                  input.args[2] === "--event"
+                    ? r.event === input.args[3]
+                    : full(String(r.commit)) === input.args[3],
+                )
                 .map(([id, r]) => ({ databaseId: Number(id), ...r }));
               return Effect.succeed({
                 stdout: JSON.stringify(list),
@@ -447,3 +455,74 @@ describe("t4 watch_workflow_run", () => {
     }),
   );
 });
+
+it.effect(
+  "matches a dispatched backend revision after a quiet frontend, retries a failed wake and reports once",
+  () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const commit = "4021596a3152f3b7423baec5b6780c4801dade6e";
+      const head = "3d38f751301d0f6806094353463201f175b25596";
+      const backend = {
+        commit: head,
+        headSha: head,
+        event: "workflow_dispatch",
+        workflowName: "Build & Deploy backend (ECR → ECS)",
+        displayTitle: `automatic-backend-production:${commit}:49340094082:1`,
+        status: "completed",
+        conclusion: "success",
+      };
+      h.runs.set("1", {
+        commit,
+        headSha: commit,
+        event: "workflow_dispatch",
+        workflowName: "Deploy Frontend Dashboard Production",
+        displayTitle: `automatic-dashboard-production:${commit}:1:1`,
+        status: "completed",
+        conclusion: "success",
+      });
+      yield* h.use((w) =>
+        w.watchCommit({ ...input, threadId: "t-owner", commit, note: "Verify backend" }),
+      );
+      yield* TestClock.adjust("21 minutes");
+      yield* h.use((w) => w.sweep);
+      expect(yield* h.use((w) => w.watchingThreads)).toContain("t-owner");
+      h.runs.set("49347194410", backend);
+      h.runs.set("4", {
+        ...backend,
+        commit,
+        displayTitle: `automatic-backend-production:${head}:1:1`,
+      });
+      h.runs.set("5", { ...backend, event: "push" });
+      h.state.deliveryFailures = 1;
+      yield* h.use((w) => w.sweep);
+      yield* h.use((w) => w.sweep);
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]!.text).toContain("#49347194410: success");
+      expect(h.delivered[0]!.text).not.toMatch(/#4:|#5:/);
+    }),
+);
+
+it.effect(
+  "reports an expired quiet watch even when only older runs were visible on registration",
+  () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set("31", {
+        commit: "a117777",
+        displayTitle: "checks",
+        status: "completed",
+        conclusion: "success",
+      });
+      yield* h.use((w) => w.watchCommit({ ...input, commit: "a117777" }));
+      yield* TestClock.adjust("21 minutes");
+      h.state.deliveryFailures = 1;
+      yield* h.use((w) => w.sweep);
+      expect(yield* h.use((w) => w.watchingThreads)).toContain(input.threadId);
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]!.text).toContain("watch");
+      expect(yield* h.use((w) => w.watchingThreads)).toEqual(new Set());
+    }),
+);

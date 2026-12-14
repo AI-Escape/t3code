@@ -18,9 +18,12 @@ const HOUR = 3600_000;
 const harness = (input: {
   watching?: boolean;
   wakeInMs?: number;
+  prompt?: string;
   running?: boolean;
   awaiting?: boolean;
-  queue?: ReadonlyArray<{ ownerThreadId: string; state: T4Store.T4ReleaseState }>;
+  queue?: ReadonlyArray<Partial<T4Store.T4ReleaseRow>>;
+  answered?: boolean;
+  failures?: number;
 }) => {
   const rm = {
     id: "t4-rm",
@@ -48,24 +51,39 @@ const harness = (input: {
           byId: new Map([["t4-rm", rm]]),
           releaseManagers: new Set(["t4-rm"]),
           open: [],
-          live: [
-            { toThreadId: "t4-rm", fromThreadId: "t4-owner", fromTitle: "APP-1 Fix it" },
-            ...(input.awaiting
-              ? [{ toThreadId: "t4-diag", fromThreadId: "t4-rm", fromTitle: "Release manager" }]
-              : []),
-          ],
+          live: input.answered
+            ? []
+            : [
+                {
+                  id: "ask1",
+                  createdAt: "1970-01-01T00:00:00Z",
+                  summary: "Release",
+                  toThreadId: "t4-rm",
+                  fromThreadId: "t4-owner",
+                  fromTitle: "APP-1 Fix it",
+                },
+                ...(input.awaiting
+                  ? [{ toThreadId: "t4-diag", fromThreadId: "t4-rm", fromTitle: "Release manager" }]
+                  : []),
+              ],
         } as never),
       isReleaseManager: () => true,
       facts: () => ({ isReleaseManager: true, owes: 1, owedBy: 0 }),
     }),
     Layer.mock(T4Store.T4Store)({
+      releaseManagers: () => Effect.succeed(new Map<string, string>()),
       releaseQueue: () => Effect.succeed((input.queue ?? []) as never),
+      metaValues: () => Effect.succeed(meta),
       meta: (key: string) => Effect.succeed(meta.get(key)),
       setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
     }),
     Layer.mock(T4Delivery.T4Delivery)({
       deliver: (d) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
+          if (input.failures && input.failures-- > 0)
+            return yield* new T4Delivery.T4DeliveryError({ message: "offline" });
+          if (d.stillCurrent && !(yield* d.stillCurrent))
+            return yield* new T4Delivery.T4DeliveryError({ message: "changed" });
           delivered.push(d.text);
           return { delivery: "started", how: "" } as never;
         }),
@@ -88,6 +106,7 @@ const harness = (input: {
                     {
                       threadId: "t4-rm",
                       enabled: true,
+                      prompt: input.prompt,
                       nextRunAt: DateTime.formatIso(DateTime.makeUnsafe(now + input.wakeInMs)),
                     },
                   ],
@@ -169,3 +188,114 @@ describe("t4 release guard", () => {
       ),
   );
 });
+
+it.effect(
+  "retries cleared holds without debt, ignores unrelated watches and groups daily reminders",
+  () => {
+    const d = {
+      managerThreadId: "t4-rm",
+      nextAction: "Assign slot",
+      since: "1970-01-01T00:00:00Z",
+    };
+    const queue: Partial<T4Store.T4ReleaseRow>[] = [
+      ...[6305, 6332].map((pr) => ({
+        pr,
+        projectId: "app",
+        ownerThreadId: "t4-owner",
+        state: "held" as const,
+        dependency: {
+          ...d,
+          id: String(pr),
+          blockedBy: { pr: 6201, project: "app" },
+          outcome: "shipped" as const,
+        },
+      })),
+      { pr: 4424, state: "held", ownerThreadId: "t4-owner" },
+      {
+        pr: 5800,
+        state: "held",
+        dependency: { ...d, id: "scheduled", blockedBy: { event: "window" }, outcome: "cleared" },
+      },
+      {
+        pr: 5001,
+        state: "held",
+        dependency: {
+          ...d,
+          id: "later",
+          blockedBy: { event: "window", notBefore: "1971-01-01T00:00:00Z" },
+        },
+      },
+      {
+        pr: 6273,
+        state: "held",
+        dependency: { ...d, id: "uncleared", blockedBy: { event: "slot" } },
+      },
+    ];
+    const h = harness({
+      queue,
+      answered: true,
+      watching: true,
+      wakeInMs: 24 * HOUR,
+      prompt: "Resume #5800 tomorrow",
+      failures: 1,
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toEqual([]);
+        yield* T4ReleaseGuard.sweep;
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]).toContain("#6332: #6201 shipped");
+        expect(h.delivered[0]).not.toContain("#6273");
+        yield* TestClock.adjust("2 hours");
+        yield* T4ReleaseGuard.sweep;
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(2);
+        expect(h.delivered[1]).toContain("#6273");
+        queue[1] = { pr: 6332, state: "held" };
+        yield* TestClock.adjust("22 hours");
+        yield* T4ReleaseGuard.sweep;
+        yield* TestClock.adjust("10 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(3);
+        expect(h.delivered[2]).toContain("#6305");
+        expect(h.delivered[2]).toContain("#6273");
+        expect(h.delivered[2]).not.toContain("#6332");
+        expect(h.delivered.join(" ")).not.toMatch(/4424|5001|5800/);
+      }) as never,
+    );
+  },
+);
+
+it.effect(
+  "checks individual late handoffs during other work and rechecks the unresolved set daily",
+  () => {
+    const queue: Partial<T4Store.T4ReleaseRow>[] = [
+      { pr: 6273, state: "merged", ownerThreadId: "t4-owner", updatedAt: "1970-01-01T00:00:00Z" },
+      { pr: 6285, state: "queued", ownerThreadId: "t4-owner", updatedAt: "1970-01-01T01:00:00Z" },
+      { pr: 6310, state: "held", ownerThreadId: "t4-owner" },
+    ];
+    const h = harness({ queue, running: true, watching: true, wakeInMs: HOUR, awaiting: true });
+    return h.run(
+      Effect.gen(function* () {
+        yield* TestClock.adjust("2 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]).toContain("#6273");
+        expect(h.delivered[0]).not.toContain("#6285");
+        yield* TestClock.adjust("1 hour");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered[1]).toContain("#6285");
+        expect(h.delivered[1]).not.toContain("#6273");
+        yield* TestClock.adjust("23 hours");
+        yield* T4ReleaseGuard.sweep;
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(3);
+        expect(h.delivered[2]).toContain("#6273");
+        expect(h.delivered[2]).toContain("#6285");
+        expect(h.delivered.join(" ")).not.toContain("#6310");
+      }) as never,
+    );
+  },
+);

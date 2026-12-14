@@ -93,7 +93,39 @@ export type T4ReleaseState = (typeof RELEASE_STATES)[number];
 const isReleaseState = (state: unknown): state is T4ReleaseState =>
   RELEASE_STATES.includes(state as T4ReleaseState);
 
+const Blocker = Schema.Union([
+  Schema.Struct({ project: Schema.String, pr: Schema.Number }),
+  Schema.Struct({ event: Schema.String, notBefore: Schema.optional(Schema.String) }),
+]);
+const Dependency = Schema.Struct({
+  id: Schema.String,
+  blockedBy: Blocker,
+  nextAction: Schema.String,
+  managerThreadId: Schema.String,
+  since: Schema.String,
+  resolvedAt: Schema.optional(Schema.String),
+  outcome: Schema.optional(Schema.Literals(["shipped", "dropped", "cleared"])),
+});
+const decodeDependency = Schema.decodeSync(Schema.fromJsonString(Dependency));
+const encodeDependency = Schema.encodeSync(Schema.fromJsonString(Dependency));
+const encodeBlocker = Schema.encodeSync(Schema.fromJsonString(Blocker));
+type Dependency = typeof Dependency.Type;
+type ReleaseKey = { readonly projectId: string; readonly pr: number };
+type Notice = { readonly batch: string; readonly sender?: string; readonly body?: string };
+export interface ReleaseNotice extends ReleaseKey {
+  readonly threadId: string;
+  readonly batch: string;
+  readonly owner: number;
+  readonly state: "shipped" | "dropped";
+  readonly title: string | null;
+  readonly note: string | null;
+  readonly sender: string | null;
+  readonly body: string | null;
+  readonly at: string;
+}
+
 export interface T4ReleaseRow {
+  readonly dependency?: Dependency | undefined;
   readonly projectId: string;
   readonly pr: number;
   readonly title: string | null;
@@ -113,6 +145,12 @@ export interface T4ReleaseRow {
 }
 
 export interface T4ReleaseUpdate {
+  readonly dependency?:
+    | Pick<Dependency, "blockedBy" | "nextAction" | "managerThreadId">
+    | undefined;
+  readonly notice?: Notice | undefined;
+  /** Compare again inside the transaction after the watch's GitHub requests. */
+  readonly observed?: T4ReleaseRow | null;
   readonly projectId: string;
   readonly pr: number;
   readonly state?: T4ReleaseState | undefined;
@@ -178,6 +216,7 @@ export const applyReleaseUpdate = (
       : state === "staging" || state === "shipped";
   return {
     ...base,
+    dependency: update.state === undefined ? base.dependency : undefined,
     state,
     title: update.title ?? base.title,
     ownerThreadId: update.ownerThreadId ?? base.ownerThreadId,
@@ -264,6 +303,7 @@ export interface T4StoreShape {
   readonly settleHandoffs: (input: {
     readonly fromThreadId: string;
     readonly toThreadId: string;
+    readonly exceptReleases?: { readonly projectId: string; readonly prs: ReadonlyArray<number> };
   }) => Effect.Effect<number, StoreError>;
   readonly insertHandoffRow: (row: T4Handoff) => Effect.Effect<void, StoreError>;
 
@@ -343,6 +383,7 @@ export interface T4StoreShape {
 
   /** A release manager's queue: rows not shipped, plus those shipped since `shippedSince`. */
   readonly releaseQueue: (input?: {
+    readonly wakeThreadId?: string;
     readonly projectId?: string | undefined;
     readonly ownerThreadId?: string | undefined;
     readonly shippedSince?: string | undefined;
@@ -362,8 +403,26 @@ export interface T4StoreShape {
    * already has it in flight (then only a missing owner is filled in).
    */
   readonly queueRelease: (update: T4ReleaseUpdate) => Effect.Effect<T4ReleaseRow, StoreError>;
-  /** Removes a PR from the queue, and its waiters; the row it was, if any. */
+  readonly releaseOutcome: (
+    key: ReleaseKey,
+  ) => Effect.Effect<"shipped" | "dropped" | undefined, StoreError>;
+  readonly clearReleaseEvent: (projectId: string, event: string) => Effect.Effect<void, StoreError>;
+  readonly reconcileReleaseWaiters: Effect.Effect<void, StoreError>;
+  readonly pendingReleaseNotices: (
+    batch?: string,
+  ) => Effect.Effect<ReadonlyArray<ReleaseNotice>, StoreError>;
+  readonly finishReleaseNotices: (
+    rows: ReadonlyArray<ReleaseNotice>,
+    manager?: string,
+  ) => Effect.Effect<void, StoreError>;
+  readonly waitForRelease: (
+    waiter: T4ReleaseWaiter,
+  ) => Effect.Effect<"shipped" | "dropped" | undefined, StoreError>;
+  /** Removes a PR from the queue and retains the notices until accepted. */
   readonly dropRelease: (key: {
+    readonly notice?: Notice | undefined;
+    readonly note?: string | undefined;
+    readonly observedAbsent?: boolean;
     readonly projectId: string;
     readonly pr: number;
   }) => Effect.Effect<T4ReleaseRow | undefined, StoreError>;
@@ -513,6 +572,7 @@ interface ReleaseDbRow {
   readonly merged_at: string | null;
   readonly staged_at: string | null;
   readonly shipped_at: string | null;
+  readonly dependency: string | null;
   readonly deployed_sha: string | null;
   readonly release_id: string | null;
   readonly deployed_at: string | null;
@@ -522,6 +582,7 @@ interface ReleaseDbRow {
 const releaseOf = (row: ReleaseDbRow): T4ReleaseRow => ({
   projectId: row.project_id,
   pr: Number(row.pr),
+  ...(row.dependency ? { dependency: decodeDependency(row.dependency) } : {}),
   title: row.title,
   ownerThreadId: row.owner_thread_id,
   ownerTitle: row.owner_title,
@@ -607,6 +668,15 @@ const make = Effect.gen(function* () {
       UPDATE t4_handoffs SET settled_at = ${at}
       WHERE from_thread_id = ${input.fromThreadId} AND to_thread_id = ${input.toThreadId}
         AND settled_at IS NULL
+        ${
+          input.exceptReleases
+            ? sql`AND NOT EXISTS (
+          SELECT 1 FROM t4_release_queue WHERE project_id = ${input.exceptReleases.projectId}
+            AND owner_thread_id = ${input.fromThreadId} AND state != 'shipped'
+            AND pr NOT IN ${sql.in(input.exceptReleases.prs)}
+        )`
+            : sql``
+        }
       RETURNING id
     `;
       return rows.length;
@@ -682,10 +752,17 @@ const make = Effect.gen(function* () {
     );
 
   const setReleaseManager: T4StoreShape["setReleaseManager"] = (projectId, threadId) =>
-    sql`
+    sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`
       INSERT INTO t4_release_managers (project_id, thread_id) VALUES (${projectId}, ${threadId})
       ON CONFLICT (project_id) DO UPDATE SET thread_id = excluded.thread_id
-    `.pipe(Effect.asVoid);
+    `;
+        yield* sql`UPDATE t4_release_queue SET dependency = json_set(dependency, '$.managerThreadId', ${threadId}, '$.id', lower(hex(randomblob(16))))
+        WHERE project_id = ${projectId} AND state = 'held' AND dependency IS NOT NULL
+        AND json_extract(dependency, '$.managerThreadId') != ${threadId}`;
+      }),
+    );
 
   const issueLinks: T4StoreShape["issueLinks"] = (ids) =>
     sql<IssueRow>`
@@ -1061,9 +1138,11 @@ const make = Effect.gen(function* () {
     const project =
       input?.projectId === undefined ? sql`` : sql`AND project_id = ${input.projectId}`;
     const owner =
-      input?.ownerThreadId === undefined
-        ? sql``
-        : sql`AND owner_thread_id = ${input.ownerThreadId}`;
+      input?.wakeThreadId !== undefined
+        ? sql`AND (owner_thread_id = ${input.wakeThreadId} OR json_extract(dependency,'$.managerThreadId') = ${input.wakeThreadId})`
+        : input?.ownerThreadId === undefined
+          ? sql``
+          : sql`AND owner_thread_id = ${input.ownerThreadId}`;
     const index = input?.ownerThreadId === undefined ? sql`INDEXED BY t4_release_recent` : sql``;
     const recent =
       input?.shippedSince === undefined
@@ -1152,6 +1231,106 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const resultKey = ({ projectId, pr }: ReleaseKey) => `release-result:${projectId}:${pr};`;
+  const eventKey = (projectId: string, event: string) =>
+    `release-event:${encodeIds([projectId, event])}`;
+  const releaseOutcome: T4StoreShape["releaseOutcome"] = Effect.fn("T4Store.releaseOutcome")(
+    function* (key) {
+      const state = (yield* releaseStates(key.projectId, [key.pr])).get(key.pr);
+      if (state !== undefined) return state === "shipped" ? state : undefined;
+      const result = yield* meta(resultKey(key));
+      return result === "shipped" || result === "dropped" ? result : undefined;
+    },
+  );
+
+  const clearReleaseEvent: T4StoreShape["clearReleaseEvent"] = (projectId, event) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const at = yield* nowIso;
+        yield* sql`INSERT OR IGNORE INTO t4_meta(key,value) VALUES (${eventKey(projectId, event)},${at})`;
+        yield* sql`UPDATE t4_release_queue SET updated_at = ${at},
+        dependency = json_set(dependency, '$.resolvedAt', ${at}, '$.outcome', 'cleared')
+        WHERE project_id = ${projectId} AND state = 'held'
+        AND json_extract(dependency,'$.blockedBy.event') = ${event}
+        AND json_extract(dependency,'$.outcome') IS NULL`;
+      }),
+    );
+
+  const waitForRelease: T4StoreShape["waitForRelease"] = (waiter) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const result = yield* releaseOutcome(waiter);
+        if (!result) yield* addReleaseWaiter(waiter);
+        else yield* removeReleaseWaiter(waiter);
+        return result;
+      }),
+    );
+
+  const resolveRelease = Effect.fn("T4Store.resolveRelease")(function* (
+    key: ReleaseKey,
+    state: "shipped" | "dropped",
+    at: string,
+    row: T4ReleaseRow | undefined,
+    notice: Notice | undefined,
+  ) {
+    // A watched PR may never have had a queue row. A drop removes its row.
+    if (!row || state === "dropped") yield* setMeta(resultKey(key), state);
+    yield* sql`UPDATE t4_release_queue SET updated_at = ${at},
+      dependency = json_set(dependency, '$.resolvedAt', ${at}, '$.outcome', ${state})
+      WHERE state = 'held' AND state != 'shipped'
+        AND json_extract(dependency,'$.blockedBy.project') = ${key.projectId}
+        AND json_extract(dependency,'$.blockedBy.pr') = ${key.pr}
+        AND json_extract(dependency,'$.outcome') IS NULL`;
+    // A silent manual record skips the owner broadcast. Explicit subscriptions still resolve.
+    const owner = notice ? (row?.ownerThreadId ?? null) : null;
+    yield* sql`INSERT OR REPLACE INTO t4_release_notices
+      (project_id, pr, thread_id, batch, state, owner, at, title, note, sender, body)
+      SELECT ${key.projectId}, ${key.pr}, recipient, ${notice?.batch ?? (yield* newId)}, ${state},
+        recipient IS ${owner}, ${at}, ${row?.title ?? null},
+        ${row?.note ?? null}, ${notice?.sender ?? null}, ${notice?.body ?? null}
+        FROM (SELECT ${owner} AS recipient
+          UNION SELECT thread_id FROM t4_release_waiters
+            WHERE project_id = ${key.projectId} AND pr = ${key.pr})
+        WHERE recipient IS NOT NULL`;
+  });
+
+  // A waiter registered after a prior version recorded the shipment still needs a wake.
+  const reconcileReleaseWaiters = sql`INSERT OR IGNORE INTO t4_release_notices
+    (project_id,pr,thread_id,batch,state,owner,at,title,note)
+    SELECT w.project_id,w.pr,w.thread_id,lower(hex(randomblob(16))),'shipped',0,
+           q.updated_at,q.title,q.note
+      FROM t4_release_waiters w CROSS JOIN t4_release_queue q
+      WHERE q.project_id=w.project_id AND q.pr=w.pr AND q.state='shipped'`.pipe(Effect.asVoid);
+
+  const pendingReleaseNotices: T4StoreShape["pendingReleaseNotices"] = (batch) =>
+    sql<ReleaseNotice>`SELECT project_id AS projectId, pr, thread_id AS threadId, batch,
+      state, owner, at, title, note, sender, body FROM t4_release_notices
+      ${batch === undefined ? sql`` : sql`WHERE batch = ${batch}`}
+      ORDER BY owner DESC, at, project_id, pr`;
+
+  const finishReleaseNotices: T4StoreShape["finishReleaseNotices"] = (rows, manager) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        for (const row of rows) {
+          const done = yield* sql`DELETE FROM t4_release_notices WHERE batch = ${row.batch}
+          AND project_id = ${row.projectId} AND pr = ${row.pr} AND thread_id = ${row.threadId}
+          RETURNING pr`;
+          if (!done.length) continue;
+          yield* sql`DELETE FROM t4_release_waiters WHERE project_id = ${row.projectId}
+          AND pr = ${row.pr} AND thread_id = ${row.threadId}`;
+          if (row.owner && manager) {
+            yield* sql`UPDATE t4_handoffs SET settled_at = ${yield* nowIso}
+            WHERE from_thread_id = ${row.threadId} AND to_thread_id = ${manager}
+              AND settled_at IS NULL AND coalesce(updated_at, created_at) <= ${row.at}
+              AND NOT EXISTS (SELECT 1 FROM t4_release_queue WHERE project_id = ${row.projectId}
+                AND owner_thread_id = ${row.threadId} AND state != 'shipped')
+              AND NOT EXISTS (SELECT 1 FROM t4_release_notices WHERE project_id = ${row.projectId}
+                AND thread_id = ${row.threadId} AND owner = 1)`;
+          }
+        }
+      }),
+    );
+
   const writeRelease = (
     update: T4ReleaseUpdate,
     decide: (existing: T4ReleaseRow | undefined, at: string) => T4ReleaseRow,
@@ -1162,7 +1341,59 @@ const make = Effect.gen(function* () {
         const found = yield* sql<ReleaseDbRow>`
           SELECT * FROM t4_release_queue WHERE project_id = ${update.projectId} AND pr = ${update.pr}
         `;
-        const row = decide(found[0] === undefined ? undefined : releaseOf(found[0]), at);
+        const existing = found[0] === undefined ? undefined : releaseOf(found[0]);
+        let row = decide(existing, at);
+        if (update.observed !== undefined) {
+          if (update.observed === null && !existing) {
+            if (!(yield* releaseOutcome(update)))
+              yield* resolveRelease(update, "shipped", at, undefined, update.notice);
+            return row;
+          }
+          if (
+            !existing ||
+            !update.observed ||
+            existing.state === "held" ||
+            existing.state !== update.observed.state ||
+            existing.updatedAt !== update.observed.updatedAt ||
+            existing.ownerThreadId !== update.observed.ownerThreadId
+          )
+            return existing ?? row;
+        }
+        const request = update.dependency;
+        if (request && row.state === "held") {
+          const prev = existing?.dependency;
+          const blocker = request.blockedBy;
+          if (
+            prev &&
+            prev.managerThreadId === request.managerThreadId &&
+            prev.nextAction === request.nextAction &&
+            existing?.ownerThreadId === row.ownerThreadId &&
+            encodeBlocker(prev.blockedBy) === encodeBlocker(blocker)
+          ) {
+            row = { ...row, dependency: prev };
+          } else {
+            const outcome =
+              "pr" in blocker
+                ? yield* releaseOutcome({ projectId: blocker.project, pr: blocker.pr })
+                : (yield* meta(eventKey(row.projectId, blocker.event)))
+                  ? ("cleared" as const)
+                  : undefined;
+            row = {
+              ...row,
+              dependency: {
+                ...request,
+                id: yield* newId,
+                since: at,
+                ...(outcome ? { outcome, resolvedAt: at } : {}),
+              },
+            };
+          }
+        }
+        if (existing?.state !== row.state || existing.ownerThreadId !== row.ownerThreadId) {
+          yield* sql`DELETE FROM t4_release_notices WHERE project_id = ${row.projectId} AND pr = ${row.pr}
+            ${existing?.state === row.state ? sql`AND owner = 1` : sql``}`;
+          yield* sql`DELETE FROM t4_meta WHERE key = ${resultKey(row)}`;
+        }
         // A repeated release report can correct the issue or owner, but cannot
         // move a shipped PR into another batch or replace a run with a confirmation.
         const shipment =
@@ -1174,12 +1405,19 @@ const make = Effect.gen(function* () {
         yield* sql`
           INSERT OR REPLACE INTO t4_release_queue
             (project_id, pr, title, owner_thread_id, owner_title, issue, state, commit_sha, note,
-             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at, deployed_sha)
+             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at, deployed_sha, dependency)
           VALUES (${row.projectId}, ${row.pr}, ${row.title}, ${row.ownerThreadId}, ${row.ownerTitle},
                   ${row.issue}, ${row.state}, ${row.commitSha}, ${row.note}, ${row.queuedAt},
                   ${row.mergedAt}, ${row.stagedAt}, ${row.shippedAt}, ${row.updatedAt},
-                  ${row.releaseId ?? null}, ${shipment?.deployedAt ?? null}, ${row.deployedSha ?? null})
+                  ${row.releaseId ?? null}, ${shipment?.deployedAt ?? null}, ${row.deployedSha ?? null},
+                  ${row.dependency ? encodeDependency(row.dependency) : null})
         `;
+        if (
+          row.state === "shipped" &&
+          (existing?.state !== "shipped" || existing.ownerThreadId !== row.ownerThreadId)
+        ) {
+          yield* resolveRelease(row, "shipped", at, row, update.notice);
+        }
         return row;
       }),
     );
@@ -1188,20 +1426,47 @@ const make = Effect.gen(function* () {
     writeRelease(update, (existing, at) => applyReleaseUpdate(existing, update, at));
 
   const dropRelease: T4StoreShape["dropRelease"] = (key) =>
-    sql
-      .withTransaction(
-        Effect.gen(function* () {
-          const rows = yield* sql<ReleaseDbRow>`
-            DELETE FROM t4_release_queue WHERE project_id = ${key.projectId} AND pr = ${key.pr}
-            RETURNING *
-          `;
-          yield* sql`
-            DELETE FROM t4_release_waiters WHERE project_id = ${key.projectId} AND pr = ${key.pr}
-          `;
-          return rows[0];
-        }),
-      )
-      .pipe(Effect.map((row) => (row === undefined ? undefined : releaseOf(row))));
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const rows = yield* sql<ReleaseDbRow>`DELETE FROM t4_release_queue
+        WHERE project_id = ${key.projectId} AND pr = ${key.pr} AND ${key.observedAbsent ? 0 : 1}
+        RETURNING *`;
+        if (!rows[0]) {
+          if (
+            (yield* releaseOutcome(key)) ||
+            (yield* releaseStates(key.projectId, [key.pr])).has(key.pr)
+          )
+            return undefined;
+          if (!key.observedAbsent) {
+            const waiting = yield* sql`SELECT 1 FROM t4_release_waiters
+              WHERE project_id = ${key.projectId} AND pr = ${key.pr}
+              UNION ALL SELECT 1 FROM t4_release_queue WHERE state = 'held' AND state != 'shipped'
+              AND json_extract(dependency, '$.blockedBy.project') = ${key.projectId}
+              AND json_extract(dependency, '$.blockedBy.pr') = ${key.pr}
+              AND json_extract(dependency, '$.outcome') IS NULL LIMIT 1`;
+            if (!waiting.length) return undefined;
+          }
+        }
+        const at = yield* nowIso;
+        const removed = rows[0] ? releaseOf(rows[0]) : undefined;
+        yield* sql`DELETE FROM t4_release_notices WHERE project_id = ${key.projectId} AND pr = ${key.pr}`;
+        yield* resolveRelease(
+          key,
+          "dropped",
+          at,
+          removed ? { ...removed, note: key.note ?? removed.note } : undefined,
+          key.notice,
+        );
+        return (
+          removed ??
+          applyReleaseUpdate(
+            undefined,
+            { projectId: key.projectId, pr: key.pr, note: key.note },
+            at,
+          )
+        );
+      }),
+    );
 
   const queueRelease: T4StoreShape["queueRelease"] = (update) =>
     writeRelease(update, (existing, at) =>
@@ -1235,11 +1500,17 @@ const make = Effect.gen(function* () {
   );
 
   const removeReleaseWaiter: T4StoreShape["removeReleaseWaiter"] = (waiter) =>
-    sql<{ readonly pr: number }>`
+    sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`DELETE FROM t4_release_notices WHERE owner = 0
+        AND project_id = ${waiter.projectId} AND pr = ${waiter.pr} AND thread_id = ${waiter.threadId}`;
+        return yield* sql<{ readonly pr: number }>`
       DELETE FROM t4_release_waiters
       WHERE project_id = ${waiter.projectId} AND pr = ${waiter.pr} AND thread_id = ${waiter.threadId}
       RETURNING pr
     `.pipe(Effect.map((rows) => rows.length > 0));
+      }),
+    );
 
   const releaseWaiters: T4StoreShape["releaseWaiters"] = (filter) =>
     sql<{ readonly project_id: string; readonly pr: number; readonly thread_id: string }>`
@@ -1565,6 +1836,12 @@ const make = Effect.gen(function* () {
     releaseQueue,
     releaseStates,
     releaseHistory,
+    releaseOutcome,
+    clearReleaseEvent,
+    waitForRelease,
+    reconcileReleaseWaiters,
+    pendingReleaseNotices,
+    finishReleaseNotices,
     updateRelease,
     dropRelease,
     queueRelease,
