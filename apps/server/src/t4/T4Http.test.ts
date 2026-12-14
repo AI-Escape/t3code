@@ -760,6 +760,7 @@ it.effect(
     }),
 );
 
+// @effect-diagnostics-next-line globalDate:off -- HttpRouter.toWebHandler reads real wall-clock Date.now().
 const wallClockNowMs = () => Date.now();
 
 it.effect(
@@ -853,6 +854,7 @@ it.effect(
                 releaseManagers: new Map(),
               } as never),
             isReleaseManager: () => false,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
           }),
           Layer.mock(ThreadManagementService)({}),
           Layer.mock(T4Delivery.T4Delivery)({}),

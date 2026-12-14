@@ -191,11 +191,7 @@ const body = <S extends Schema.Top>(schema: S) =>
  * still run (e.g. Fable's own weekly limit, AI-78, or Claude blocked while a Codex account freed
  * up): otherwise they would only fail again and stop the resumes behind them.
  */
-const blockedForItsModel = (
-  thread: Shell,
-  nowMs: number,
-  anyProviderFree: boolean,
-) => {
+const blockedForItsModel = (thread: Shell, nowMs: number, anyProviderFree: boolean) => {
   if (thread.providerInstanceId === CLAUDE_INSTANCE_ID) {
     return (
       everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model) &&

@@ -1604,7 +1604,10 @@ it.effect(
         JSON.stringify({ tokens: { access_token: "tok-1" } }),
       );
       const listFile = NodePath.join(dir, "accounts.json");
-      NodeFS.writeFileSync(listFile, JSON.stringify({ accounts: [{ key: "fleet-1", home: home1 }] }));
+      NodeFS.writeFileSync(
+        listFile,
+        JSON.stringify({ accounts: [{ key: "fleet-1", home: home1 }] }),
+      );
       const state = NodePath.join(dir, "state.json");
       const markUsedUp = (until: number, mtimeSec: number) => {
         NodeFS.writeFileSync(state, JSON.stringify({ exhaustedUntil: { "fleet-1": until } }));

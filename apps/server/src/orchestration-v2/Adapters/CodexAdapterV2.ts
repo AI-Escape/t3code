@@ -9261,7 +9261,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             (effect, threadInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  cause instanceof ProviderAdapter.ProviderAdapterResumeThreadError
+                  Schema.is(ProviderAdapter.ProviderAdapterResumeThreadError)(cause)
                     ? cause
                     : isCodexActiveWriterError(cause)
                       ? new ProviderAdapter.ProviderAdapterThreadInUseError({

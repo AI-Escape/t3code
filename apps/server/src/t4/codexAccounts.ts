@@ -14,10 +14,10 @@ import * as NodePath from "node:path";
 
 import { ProviderSessionId } from "@t3tools/contracts";
 
-export const MAIN_CODEX_ACCOUNT = "main";
+const MAIN_CODEX_ACCOUNT = "main";
 /** The Codex provider instance t4 clients run (settings.json `providerInstances.codex`). */
 export const CODEX_INSTANCE_ID = "codex";
-export const CODEX_ACCOUNT_SESSION_PREFIX = "provider-session:codex:t4-acct:";
+const CODEX_ACCOUNT_SESSION_PREFIX = "provider-session:codex:t4-acct:";
 const UNKNOWN_RESET_MS = 60 * 60 * 1000;
 
 export interface CodexAccount {
@@ -117,7 +117,7 @@ const decodeJwtPayload = (token: string | null): Record<string, unknown> | null 
   }
 };
 
-export const sharedCodexHome = (env: NodeJS.ProcessEnv = process.env): string => {
+const sharedCodexHome = (env: NodeJS.ProcessEnv = process.env): string => {
   const explicit = env.T4_CODEX_SHARED_HOME?.trim();
   if (explicit) return NodePath.resolve(explicit);
   const home = env.HOME?.trim() || NodeOS.homedir();
@@ -210,7 +210,11 @@ export const readCodexRolloutOwner = (rolloutPath: string): CodexRolloutOwner | 
       type?: unknown;
       payload?: { creator_account_id?: unknown; creator_user_id?: unknown };
     };
-    if (parsed.type !== "session_meta" || typeof parsed.payload !== "object" || parsed.payload === null)
+    if (
+      parsed.type !== "session_meta" ||
+      typeof parsed.payload !== "object" ||
+      parsed.payload === null
+    )
       return null;
     return {
       accountId: nonEmptyString(parsed.payload.creator_account_id),
@@ -451,7 +455,10 @@ export const resolveCodexReusableSessionId = (
   return codexAccountSessionId(pickCodexAccount(nowMs, env).key);
 };
 
-const shadowMemo = new Map<string, { readonly sharedHome: string; readonly sharedMtimeMs: number }>();
+const shadowMemo = new Map<
+  string,
+  { readonly sharedHome: string; readonly sharedMtimeMs: number }
+>();
 
 /**
  * Materialize a shadow `CODEX_HOME` at `homeDir`: private `auth.json` + locks + model caches,

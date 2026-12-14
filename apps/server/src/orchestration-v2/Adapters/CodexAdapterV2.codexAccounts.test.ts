@@ -339,9 +339,10 @@ it.effect(
       assert.deepEqual(unsubscribed, []);
 
       // 3. Usage limit on acct-1 marks acct-1 exhausted and sets failover message + ~1 min resetAt.
-      const terminalDeferred = yield* Deferred.make<
-        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>
-      >();
+      const terminalDeferred =
+        yield* Deferred.make<
+          Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>
+        >();
       yield* session1.events.pipe(
         Stream.runForEach((event) =>
           event.type === "turn.terminal"
@@ -353,23 +354,19 @@ it.effect(
       yield* session1.startTurn({
         threadId: appThreadId,
         runId: RunId.make("run:1"),
-        runAttemptId: RunAttemptId.make("attempt:1"),
+        runOrdinal: 1,
+        attemptId: RunAttemptId.make("attempt:1"),
         rootNodeId: NodeId.make("node:1"),
         providerThread: resumedSame,
         providerTurnOrdinal: 1,
         modelSelection: MODEL_SELECTION,
         runtimePolicy: RUNTIME_POLICY,
         message: {
-          id: MessageId.make("msg:1"),
-          threadId: appThreadId,
-          runId: RunId.make("run:1"),
-          role: "user",
+          messageId: MessageId.make("msg:1"),
           text: "hello",
           attachments: [],
           createdBy: "user",
           creationSource: "web",
-          createdAt: now,
-          updatedAt: now,
         },
         appThread: {
           id: appThreadId,

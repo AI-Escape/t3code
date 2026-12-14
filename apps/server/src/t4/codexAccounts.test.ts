@@ -266,7 +266,11 @@ describe("t4 codexAccounts", () => {
     );
     // Missing rollout file -> falls through safely (true).
     expect(
-      codexRolloutMatchesAccount(NodePath.join(root, "missing.jsonl"), { key: "acct-2", home: home2 }, env),
+      codexRolloutMatchesAccount(
+        NodePath.join(root, "missing.jsonl"),
+        { key: "acct-2", home: home2 },
+        env,
+      ),
     ).toBe(true);
   });
 
