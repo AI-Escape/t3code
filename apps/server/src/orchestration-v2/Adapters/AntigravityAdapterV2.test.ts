@@ -239,8 +239,11 @@ describe("AntigravityAdapterV2 compaction", () => {
                           (block) =>
                             block.type === "text" && block.text === "Keep the greeting editable.",
                         );
+                        // The ACP v2 mock rejects overlapping prompts. Keep them serialized
+                        // until idle while the adapter still waits for the first reply.
+                        const { released: _, ...serializedOptions } = options ?? {};
                         return runtime
-                          .prompt(params, options)
+                          .prompt(params, serializedOptions)
                           .pipe(
                             Effect.tap(() =>
                               restoring
