@@ -55,6 +55,41 @@ describe("t4 Codex ask guard (AI-172)", () => {
         ],
       },
     });
+    expect(
+      hookPayload("t1", [
+        {
+          ...question,
+          header: "Production",
+          question: "Ship the meal detection fix and recover one missed draft?",
+          options: [
+            {
+              label: "Approve",
+              description: "Deploy the fix and reprocess the one missed dinner.",
+            },
+            { label: "Changes needed", description: "   " },
+          ],
+        },
+      ]),
+    ).toEqual({
+      hook_event_name: "PreToolUse",
+      tool_name: "AskUserQuestion",
+      session_id: "t1",
+      tool_input: {
+        questions: [
+          {
+            question: "Ship the meal detection fix and recover one missed draft?",
+            header: "Production",
+            options: [
+              {
+                label: "Approve",
+                description: "Deploy the fix and reprocess the one missed dinner.",
+              },
+              { label: "Changes needed" },
+            ],
+          },
+        ],
+      },
+    });
   });
 
   it("answers each refused question with the reason", () => {

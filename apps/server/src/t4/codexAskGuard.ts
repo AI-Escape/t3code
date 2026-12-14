@@ -15,7 +15,10 @@ export interface GuardQuestion {
   readonly id: string;
   readonly header?: string | null;
   readonly question?: string | null;
-  readonly options?: ReadonlyArray<{ readonly label: string }> | null;
+  readonly options?: ReadonlyArray<{
+    readonly label: string;
+    readonly description?: string | null;
+  }> | null;
 }
 
 export interface AskGuardOptions {
@@ -59,7 +62,11 @@ export const hookPayload = (
     questions: questions.map((q) => ({
       question: q.question ?? "",
       header: q.header ?? "",
-      options: (q.options ?? []).map((o) => ({ label: o.label })),
+      options: (q.options ?? []).map((o) =>
+        o.description && o.description.trim().length > 0
+          ? { label: o.label, description: o.description }
+          : { label: o.label },
+      ),
     })),
   },
 });
