@@ -61,6 +61,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
+import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "../t4/codexAccounts.ts";
 import { cronRetryAt, onceRetryAt } from "../t4/scheduleRetry.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -339,6 +340,7 @@ const RUN_OUTCOME_WAIT_MS = 24 * 60 * 60 * 1_000;
 const HELD_OCCURRENCE_ERROR =
   "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
 const CLAUDE_LIMIT_HOLD_REASON = "Waiting for a Claude account to become available.";
+const CODEX_LIMIT_HOLD_REASON = "Waiting for a Codex account to become available.";
 const UNSUCCESSFUL_RUN_ERRORS = {
   failed: "The run failed.",
   interrupted: "The run was stopped.",
@@ -1514,40 +1516,56 @@ export const layer = Layer.effect(
 
     // t4 fork: while every Claude account is used up, a run that would start a
     // Claude turn stays due and goes out once one frees, not as a refused turn.
-    const heldTasks = new Map<ScheduledTaskId, string | null>();
+    const heldTasks = new Map<
+      ScheduledTaskId,
+      { readonly nextRunAt: string | null; readonly reason: string }
+    >();
     /** The Claude model a run would start a turn on, or null when it runs on another provider. */
-    const claudeModelOf = (task: ScheduledTask) =>
+    const taskTarget = (task: ScheduledTask) =>
       task.threadId === null
-        ? Effect.succeed(
-            task.modelSelection.instanceId === CLAUDE_INSTANCE_ID
-              ? task.modelSelection.model
-              : null,
-          )
+        ? Effect.succeed({
+            instanceId: task.modelSelection.instanceId,
+            model: task.modelSelection.model,
+          })
         : threadManagement.getThreadShell(ThreadId.make(task.threadId)).pipe(
             Effect.map((shell) =>
-              shell?.providerInstanceId === CLAUDE_INSTANCE_ID ? shell.modelSelection.model : null,
+              shell === null
+                ? null
+                : { instanceId: shell.providerInstanceId, model: shell.modelSelection.model },
             ),
             Effect.orElseSucceed(() => null),
           );
-    // t4 fork: a Claude run waits while every account is used up for its model
+    // t4 fork: a Claude or Codex run waits while every account is used up for it
     // (Fable's own weekly limit counts for Fable runs only).
-    const heldForClaudeLimit = Effect.fn("ScheduledTaskService.heldForClaudeLimit")(function* (
+    const heldForProviderLimit = Effect.fn("ScheduledTaskService.heldForProviderLimit")(function* (
       task: ScheduledTask,
       nowMs: number,
     ) {
-      // Fable is blocked whenever any model is: read the task's model only then.
-      const model = everyClaudeAccountUsedUp(nowMs, process.env, "fable")
-        ? yield* claudeModelOf(task)
-        : null;
-      const held = model !== null && everyClaudeAccountUsedUp(nowMs, process.env, model);
-      const wasHeld = heldTasks.get(task.id) === task.nextRunAt;
+      // Fable is blocked whenever any Claude model is: read the task's target only when a provider is limited.
+      const claudeLimited = everyClaudeAccountUsedUp(nowMs, process.env, "fable");
+      const codexLimited = everyCodexAccountUsedUp(nowMs, process.env);
+      const target = claudeLimited || codexLimited ? yield* taskTarget(task) : null;
+      const heldClaude =
+        target !== null &&
+        target.instanceId === CLAUDE_INSTANCE_ID &&
+        everyClaudeAccountUsedUp(nowMs, process.env, target.model);
+      const heldCodex = target !== null && target.instanceId === CODEX_INSTANCE_ID && codexLimited;
+      const held = heldClaude || heldCodex;
+      const reason = heldCodex ? CODEX_LIMIT_HOLD_REASON : CLAUDE_LIMIT_HOLD_REASON;
+      const prev = heldTasks.get(task.id);
+      const wasHeld = prev?.nextRunAt === task.nextRunAt && prev?.reason === reason;
       if (held && !wasHeld) {
-        yield* Effect.logInfo("t4: holding a scheduled run until a Claude account frees up", {
-          taskId: task.id,
-          model,
-        });
+        yield* Effect.logInfo(
+          heldCodex
+            ? "t4: holding a scheduled run until a Codex account frees up"
+            : "t4: holding a scheduled run until a Claude account frees up",
+          {
+            taskId: task.id,
+            model: target?.model ?? null,
+          },
+        );
       }
-      if (held) heldTasks.set(task.id, task.nextRunAt);
+      if (held) heldTasks.set(task.id, { nextRunAt: task.nextRunAt, reason });
       else heldTasks.delete(task.id);
       if (held !== wasHeld) yield* PubSub.publish(changesPubSub, undefined);
       return held;
@@ -1600,8 +1618,8 @@ export const layer = Layer.effect(
                   "Missed a scheduled run because the server was not running at that time.",
                 );
               }
-              // t4 fork: heldForClaudeLimit.
-              if (yield* heldForClaudeLimit(task, nowMs)) return;
+              // t4 fork: heldForProviderLimit.
+              if (yield* heldForProviderLimit(task, nowMs)) return;
               yield* runTask(task, "scheduled", undefined, slot);
             }).pipe(
               Effect.catch((cause) =>
@@ -1779,11 +1797,12 @@ export const layer = Layer.effect(
     const list: ScheduledTaskService["Service"]["list"] = () =>
       listRows().pipe(
         Effect.map((tasks) => ({
-          tasks: tasks.map((task) =>
-            task.enabled && task.nextRunAt !== null && heldTasks.get(task.id) === task.nextRunAt
-              ? { ...task, heldReason: CLAUDE_LIMIT_HOLD_REASON }
-              : task,
-          ),
+          tasks: tasks.map((task) => {
+            const held = heldTasks.get(task.id);
+            return task.enabled && task.nextRunAt !== null && held?.nextRunAt === task.nextRunAt
+              ? { ...task, heldReason: held.reason }
+              : task;
+          }),
           timeZone: DateTime.zoneToString(DateTime.zoneMakeLocal()),
         })),
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),

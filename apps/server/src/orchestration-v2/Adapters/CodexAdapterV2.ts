@@ -131,6 +131,21 @@ import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import { T4_ALWAYS_LOAD } from "../../t4/alwaysLoad.ts";
+// t4 fork: codexAccounts.
+import {
+  anotherCodexAccountFree,
+  CODEX_INSTANCE_ID,
+  codexAccountByKey,
+  codexAccountEnvironment,
+  codexAccountFromSessionId,
+  codexRolloutMatchesAccount,
+  codexShadowLaunchArgs,
+  ensureCodexShadowHome,
+  hasCodexAccounts,
+  markCodexAccountExhausted,
+  pickCodexAccount,
+  type CodexAccount,
+} from "../../t4/codexAccounts.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -1951,7 +1966,13 @@ function codexUserMcpServers(
 }
 
 const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
-  Schema.Struct({ thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }) }),
+  Schema.Struct({
+    thread: Schema.Struct({
+      id: Schema.String,
+      updatedAt: Schema.Number,
+      path: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
+  }),
 );
 
 const CodexChildSelection = Schema.Struct({
@@ -2383,8 +2404,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
-        const sessionSettings = resolvedRuntime?.config ?? adapterOptions.settings;
-        const sessionEnvironment = resolvedRuntime?.environment ?? adapterOptions.environment;
+        const baseSettings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const baseEnvironment = resolvedRuntime?.environment ?? adapterOptions.environment;
+        // t4 fork: pin this Codex app-server to its account's shadow CODEX_HOME.
+        let t4Account: CodexAccount | null = null;
+        let sessionSettings = baseSettings;
+        let sessionEnvironment = baseEnvironment;
+        if (
+          adapterOptions.instanceId === CODEX_INSTANCE_ID &&
+          adapterOptions.resolveRuntime === undefined &&
+          hasCodexAccounts(process.env)
+        ) {
+          const requestedKey = codexAccountFromSessionId(input.providerSessionId);
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const resolved =
+            (requestedKey !== null ? codexAccountByKey(requestedKey, process.env) : null) ??
+            pickCodexAccount(nowMs, process.env);
+          t4Account = resolved;
+          if (resolved.home !== undefined) {
+            ensureCodexShadowHome(resolved.home, process.env);
+            sessionSettings = {
+              ...baseSettings,
+              homePath: resolved.home,
+              launchArgs: codexShadowLaunchArgs(resolved.home, baseSettings.launchArgs),
+            };
+            sessionEnvironment = codexAccountEnvironment(baseEnvironment, resolved);
+          }
+          yield* Effect.logInfo("t4.codex-account", {
+            providerSessionId: input.providerSessionId,
+            account: resolved.key,
+          });
+        }
         const codexHome =
           sessionSettings.homePath?.trim() || sessionEnvironment.CODEX_HOME?.trim() || undefined;
         const client = yield* clientFactory.open({
@@ -7370,7 +7420,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           context: ActiveCodexTurnContext,
           event: CodexRootTerminalEvent,
         ) {
-          const current =
+          let current =
             event.status === "failed" && event.failure.class === "usage_limit"
               ? {
                   ...event,
@@ -7382,6 +7432,47 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   },
                 }
               : event;
+          if (
+            current.status === "failed" &&
+            current.failure.class === "usage_limit" &&
+            t4Account !== null
+          ) {
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const rawResetAt = current.failure.resetAt ?? null;
+            const parsedReset = rawResetAt === null ? Number.NaN : Date.parse(rawResetAt);
+            const resetAtMs = Number.isFinite(parsedReset) ? parsedReset : null;
+            const resumeAtMs = markCodexAccountExhausted(
+              t4Account.key,
+              resetAtMs,
+              nowMs,
+              process.env,
+            );
+            if (resumeAtMs !== undefined) {
+              const nextResetAt = DateTime.formatIso(
+                DateTime.makeUnsafe(Math.max(resumeAtMs, nowMs + 60_000)),
+              );
+              yield* Effect.logInfo("t4.codex-account-limit", {
+                threadId: context.input.threadId,
+                account: t4Account.key,
+                resetAt: rawResetAt,
+                resumeAt: nextResetAt,
+              });
+              const anotherFree = anotherCodexAccountFree(t4Account.key, nowMs, process.env);
+              current = {
+                ...current,
+                failure: {
+                  ...current.failure,
+                  resetAt: nextResetAt,
+                  ...(anotherFree
+                    ? {
+                        message:
+                          "Codex usage limit reached on this account. The thread continues on another Codex account in about a minute.",
+                      }
+                    : {}),
+                },
+              };
+            }
+          }
           yield* emitProviderEvent(current);
           if (current.status === "failed" && current.failure.class === "usage_limit") {
             const item = makeProviderFailureTurnItem({
@@ -9119,6 +9210,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }),
                 ),
               );
+              // t4 fork: OpenAI binds rollout encrypted_content to the originating account/user;
+              // fail resume cleanly before turn/start so T3 hands off visible history to a fresh native session.
+              if (
+                t4Account !== null &&
+                response.thread.path != null &&
+                !codexRolloutMatchesAccount(response.thread.path, t4Account, process.env)
+              ) {
+                yield* Effect.logInfo("t4.codex-account-handoff", {
+                  threadId: appThreadId,
+                  nativeThreadId,
+                  account: t4Account.key,
+                });
+                const closing = yield* unsubscribeNativeThread(nativeThreadId).pipe(
+                  Effect.catch(() => Effect.undefined),
+                );
+                if (closing !== undefined) {
+                  yield* Deferred.await(closing).pipe(Effect.timeout("5 seconds"), Effect.ignore);
+                }
+                if (previousRoot !== undefined) {
+                  rootProviderThreads.set(nativeThreadId, previousRoot);
+                } else {
+                  rootProviderThreads.delete(nativeThreadId);
+                }
+                yield* releaseGoalUpdates(nativeThreadId);
+                return yield* new ProviderAdapter.ProviderAdapterResumeThreadError({
+                  driver: CODEX_PROVIDER,
+                  providerSessionId: input.providerSessionId,
+                  providerThreadId: threadInput.providerThread.id,
+                  cause: `Codex account changed to ${t4Account.key}; handing off visible conversation history to a fresh native session.`,
+                });
+              }
               const resumed = {
                 ...threadInput.providerThread,
                 providerSessionId: input.providerSessionId,
@@ -9139,19 +9261,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             (effect, threadInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  isCodexActiveWriterError(cause)
-                    ? new ProviderAdapter.ProviderAdapterThreadInUseError({
-                        driver: CODEX_PROVIDER,
-                        providerThreadId: threadInput.providerThread.id,
-                        detail: CODEX_THREAD_IN_USE_MESSAGE,
-                        cause,
-                      })
-                    : new ProviderAdapter.ProviderAdapterResumeThreadError({
-                        driver: CODEX_PROVIDER,
-                        providerSessionId: input.providerSessionId,
-                        providerThreadId: threadInput.providerThread.id,
-                        cause,
-                      }),
+                  cause instanceof ProviderAdapter.ProviderAdapterResumeThreadError
+                    ? cause
+                    : isCodexActiveWriterError(cause)
+                      ? new ProviderAdapter.ProviderAdapterThreadInUseError({
+                          driver: CODEX_PROVIDER,
+                          providerThreadId: threadInput.providerThread.id,
+                          detail: CODEX_THREAD_IN_USE_MESSAGE,
+                          cause,
+                        })
+                      : new ProviderAdapter.ProviderAdapterResumeThreadError({
+                          driver: CODEX_PROVIDER,
+                          providerSessionId: input.providerSessionId,
+                          providerThreadId: threadInput.providerThread.id,
+                          cause,
+                        }),
                 ),
               ),
           ),

@@ -137,6 +137,14 @@ import * as Stream from "effect/Stream";
 import * as ProjectStore from "./ProjectStore.ts";
 import { T4CompletionCheck } from "../t4/T4Completion.ts";
 import * as T4Store from "../t4/T4Store.ts";
+// t4 fork: codexAccounts.
+import {
+  CODEX_INSTANCE_ID,
+  codexAccountSessionId,
+  hasCodexAccounts,
+  pickCodexAccount,
+  resolveCodexReusableSessionId,
+} from "../t4/codexAccounts.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -1938,6 +1946,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const CODEX_ACCOUNT_SWITCH_DETACH_REASON =
+    "Codex account changed; moving this conversation to another account.";
+
   const providerSessionIdFor = (input: {
     readonly adapter: ProviderAdapter.ProviderAdapterV2["Service"];
     readonly providerInstanceId: ProviderInstanceId;
@@ -1946,11 +1957,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     input.adapter.getCapabilities().pipe(
       Effect.flatMap((capabilities) =>
         capabilities.sessions.supportsMultipleProviderThreadsPerSession
-          ? Effect.succeed(
-              idAllocator.derive.providerSession({
-                providerInstanceId: input.providerInstanceId,
-              }),
-            )
+          ? input.providerInstanceId === CODEX_INSTANCE_ID && hasCodexAccounts(process.env)
+            ? DateTime.now.pipe(
+                Effect.map((now) =>
+                  codexAccountSessionId(pickCodexAccount(DateTime.toEpochMillis(now)).key),
+                ),
+              )
+            : Effect.succeed(
+                idAllocator.derive.providerSession({
+                  providerInstanceId: input.providerInstanceId,
+                }),
+              )
           : idAllocator.allocate.providerSession({
               providerInstanceId: input.providerInstanceId,
               threadId: input.threadId,
@@ -3285,12 +3302,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             createdAt: now,
           })
           .pipe(mapQueuedStartError));
-      const providerSessionId =
-        (!canResumeAcrossInstances &&
+      const reusableQueuedSessionId =
+        !canResumeAcrossInstances &&
         queuedProviderThread.providerSessionId !== null &&
         !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
-          ? queuedProviderThread.providerSessionId
-          : null) ??
+          ? queuedRun.providerInstanceId === CODEX_INSTANCE_ID
+            ? resolveCodexReusableSessionId(
+                queuedProviderThread.providerSessionId,
+                DateTime.toEpochMillis(now),
+              )
+            : queuedProviderThread.providerSessionId
+          : null;
+      const providerSessionId =
+        reusableQueuedSessionId ??
         (yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
           Effect.flatMap((adapter) =>
             providerSessionIdFor({
@@ -3308,6 +3332,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }),
           ),
         ));
+      const codexQueuedSwitchedSessionId =
+        queuedRun.providerInstanceId === CODEX_INSTANCE_ID &&
+        !canResumeAcrossInstances &&
+        queuedProviderThread.providerSessionId !== null &&
+        providerSessionId !== queuedProviderThread.providerSessionId
+          ? queuedProviderThread.providerSessionId
+          : null;
+      if (codexQueuedSwitchedSessionId !== null) {
+        const oldCodexSession = projection.providerSessions.find(
+          (session) =>
+            session.id === codexQueuedSwitchedSessionId &&
+            session.status !== "stopped" &&
+            session.status !== "error",
+        );
+        if (
+          oldCodexSession !== undefined &&
+          !sessionsToDetach.some((session) => session.id === oldCodexSession.id)
+        ) {
+          sessionsToDetach.push(oldCodexSession);
+        }
+      }
       const providerThread: OrchestrationV2ProviderThread = {
         ...deliveryProviderThread,
         providerSessionId,
@@ -3595,7 +3640,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             payload: {
               providerSessionId: session.id,
               detachedAt: now,
-              reason: detachReason,
+              reason:
+                session.id === codexQueuedSwitchedSessionId
+                  ? CODEX_ACCOUNT_SWITCH_DETACH_REASON
+                  : detachReason,
             },
           })),
           ...executionIdentityEvents,
@@ -3637,10 +3685,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             request: {
               type: "provider-session.detach" as const,
               providerSessionId: session.id,
-              detail: detachReason,
+              detail:
+                session.id === codexQueuedSwitchedSessionId
+                  ? CODEX_ACCOUNT_SWITCH_DETACH_REASON
+                  : detachReason,
               ...(canResumeAcrossInstances && activeProviderThread.providerSessionId === session.id
                 ? { handoffProviderThread: activeProviderThread, handoffRunId: queuedRun.id }
-                : {}),
+                : session.id === codexQueuedSwitchedSessionId
+                  ? { handoffProviderThread: queuedProviderThread, handoffRunId: queuedRun.id }
+                  : {}),
             },
           })),
           {
@@ -7411,7 +7464,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.modelSelection.instanceId,
       ).find((candidate) => candidate.id !== providerThread.id);
       const targetProviderSessionId =
-        existingTargetProviderThread?.providerSessionId ??
+        (existingTargetProviderThread?.providerSessionId == null
+          ? null
+          : input.modelSelection.instanceId === CODEX_INSTANCE_ID
+            ? resolveCodexReusableSessionId(
+                existingTargetProviderThread.providerSessionId,
+                DateTime.toEpochMillis(now),
+              )
+            : existingTargetProviderThread.providerSessionId) ??
         (yield* mapDispatchError(input.command)(
           providerSessionIdFor({
             adapter: targetAdapter,
@@ -9249,8 +9309,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+      const reusableSameProviderSessionId =
+        reusableProviderThread?.providerSessionId == null
+          ? null
+          : modelSelection.instanceId === CODEX_INSTANCE_ID
+            ? resolveCodexReusableSessionId(
+                reusableProviderThread.providerSessionId,
+                DateTime.toEpochMillis(now),
+              )
+            : reusableProviderThread.providerSessionId;
       const providerSessionId =
-        reusableProviderThread?.providerSessionId ??
+        reusableSameProviderSessionId ??
         (yield* mapDispatchError(command)(
           providerSessionIdFor({
             adapter,
@@ -9258,6 +9327,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId: command.threadId,
           }),
         ));
+      const codexSwitchedSessionId =
+        modelSelection.instanceId === CODEX_INSTANCE_ID &&
+        reusableProviderThread !== undefined &&
+        reusableProviderThread.providerSessionId !== null &&
+        providerSessionId !== reusableProviderThread.providerSessionId
+          ? reusableProviderThread.providerSessionId
+          : null;
+      if (codexSwitchedSessionId !== null) {
+        const oldCodexSession = projection.providerSessions.find(
+          (session) =>
+            session.id === codexSwitchedSessionId &&
+            session.status !== "stopped" &&
+            session.status !== "error",
+        );
+        if (
+          oldCodexSession !== undefined &&
+          !sessionsToDetach.some((session) => session.id === oldCodexSession.id)
+        ) {
+          sessionsToDetach.push(oldCodexSession);
+        }
+      }
       const providerThreadId =
         reusableProviderThread?.id ??
         idAllocator.derive.providerThread({
@@ -9304,6 +9394,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {
               ...reusableProviderThread,
               providerSessionId,
+              ...(codexSwitchedSessionId !== null && reusableProviderThread.status !== "error"
+                ? { status: "not_loaded" as const }
+                : {}),
               lastRunOrdinal: ordinal,
               handoffIds: appendContextHandoffId(
                 reusableProviderThread.handoffIds,
@@ -9587,6 +9680,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       for (const session of sessionsToDetach) {
         if (session.id === providerSessionId) continue;
+        const isCodexAccountSwitch =
+          codexSwitchedSessionId !== null && session.id === codexSwitchedSessionId;
+        const reason = isCodexAccountSwitch
+          ? CODEX_ACCOUNT_SWITCH_DETACH_REASON
+          : FRESH_CONTEXT_DETACH_REASON;
         yield* emitEvent({
           type: "provider-session.detached",
           threadId: command.threadId,
@@ -9596,7 +9694,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: {
             providerSessionId: session.id,
             detachedAt: now,
-            reason: FRESH_CONTEXT_DETACH_REASON,
+            reason,
           },
         });
         yield* Ref.update(effects, (existing) => [
@@ -9608,7 +9706,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             request: {
               type: "provider-session.detach",
               providerSessionId: session.id,
-              detail: FRESH_CONTEXT_DETACH_REASON,
+              detail: reason,
+              ...(isCodexAccountSwitch && reusableProviderThread !== undefined
+                ? { handoffProviderThread: reusableProviderThread, handoffRunId: runId }
+                : {}),
             },
           } satisfies PendingOrchestrationEffectV2,
         ]);
@@ -9698,8 +9799,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       isProviderSwitch && !canResumeAcrossInstances
         ? rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0]
         : activeProviderThread;
+    const reusableTargetSessionId =
+      canResumeAcrossInstances || targetProviderThread?.providerSessionId == null
+        ? null
+        : modelSelection.instanceId === CODEX_INSTANCE_ID
+          ? resolveCodexReusableSessionId(
+              targetProviderThread.providerSessionId,
+              DateTime.toEpochMillis(now),
+            )
+          : targetProviderThread.providerSessionId;
     const providerSessionId =
-      (canResumeAcrossInstances ? undefined : targetProviderThread?.providerSessionId) ??
+      reusableTargetSessionId ??
       (yield* mapDispatchError(command)(
         providerSessionIdFor({
           adapter,
@@ -9707,6 +9817,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: command.threadId,
         }),
       ));
+    const codexTargetSwitchedSessionId =
+      modelSelection.instanceId === CODEX_INSTANCE_ID &&
+      !canResumeAcrossInstances &&
+      targetProviderThread !== undefined &&
+      targetProviderThread.providerSessionId !== null &&
+      providerSessionId !== targetProviderThread.providerSessionId
+        ? targetProviderThread.providerSessionId
+        : null;
+    if (codexTargetSwitchedSessionId !== null) {
+      const oldCodexSession = projection.providerSessions.find(
+        (session) =>
+          session.id === codexTargetSwitchedSessionId &&
+          session.status !== "stopped" &&
+          session.status !== "error",
+      );
+      if (
+        oldCodexSession !== undefined &&
+        !sessionsToDetach.some((session) => session.id === oldCodexSession.id)
+      ) {
+        sessionsToDetach.push(oldCodexSession);
+      }
+    }
     const existingProviderSession = projection.providerSessions.find(
       (candidate) => candidate.id === providerSessionId,
     );
@@ -10668,6 +10800,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ? "Provider account changed; continuing the native thread."
       : "Provider or model selection changed.";
     for (const session of sessionsToDetach) {
+      const isCodexTargetSwitch =
+        codexTargetSwitchedSessionId !== null && session.id === codexTargetSwitchedSessionId;
+      const reason = isCodexTargetSwitch ? CODEX_ACCOUNT_SWITCH_DETACH_REASON : detachDetail;
       yield* emitEvent({
         type: "provider-session.detached",
         threadId: command.threadId,
@@ -10677,7 +10812,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           providerSessionId: session.id,
           detachedAt: now,
-          reason: detachDetail,
+          reason,
         },
       });
       yield* Ref.update(effects, (existing) => [
@@ -10689,10 +10824,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           request: {
             type: "provider-session.detach",
             providerSessionId: session.id,
-            detail: detachDetail,
+            detail: reason,
             ...(canResumeAcrossInstances && activeProviderThread.providerSessionId === session.id
               ? { handoffProviderThread: activeProviderThread, handoffRunId: runId }
-              : {}),
+              : isCodexTargetSwitch && targetProviderThread !== undefined
+                ? { handoffProviderThread: targetProviderThread, handoffRunId: runId }
+                : {}),
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);

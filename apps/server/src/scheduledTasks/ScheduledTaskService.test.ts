@@ -41,6 +41,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resetClaudeAccountState } from "../t4/claudeAccounts.ts";
+import { resetCodexAccountState } from "../t4/codexAccounts.ts";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
@@ -1582,6 +1583,119 @@ it.effect(
           assert.deepEqual(yield* Ref.get(launched), ["codex", "claudeAgent"]);
           assert.isUndefined(
             (yield* service.list()).tasks.find((task) => task.id === "claude-wake")?.heldReason,
+          );
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "holds a scheduled Codex run while every Codex account is used up, then fires when cleared",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-11-09T12:00:00.000Z";
+      const nowMs = Date.parse(now);
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-codex-held-"));
+      const home1 = NodePath.join(dir, "home-1");
+      NodeFS.mkdirSync(home1, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(home1, "auth.json"),
+        JSON.stringify({ tokens: { access_token: "tok-1" } }),
+      );
+      const listFile = NodePath.join(dir, "accounts.json");
+      NodeFS.writeFileSync(listFile, JSON.stringify({ accounts: [{ key: "fleet-1", home: home1 }] }));
+      const state = NodePath.join(dir, "state.json");
+      const markUsedUp = (until: number, mtimeSec: number) => {
+        NodeFS.writeFileSync(state, JSON.stringify({ exhaustedUntil: { "fleet-1": until } }));
+        NodeFS.utimesSync(state, mtimeSec, mtimeSec);
+      };
+      markUsedUp(nowMs + 3_600_000, 1_000);
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          process.env.T4_CODEX_ACCOUNTS_FILE = listFile;
+          resetCodexAccountState();
+        }),
+        () =>
+          Effect.sync(() => {
+            delete process.env.T4_CODEX_ACCOUNTS_FILE;
+            resetCodexAccountState();
+          }),
+      );
+      yield* insertRow(
+        sql,
+        {
+          id: "codex-wake",
+          next: "2026-11-09T11:59:00.000Z",
+          enabled: 1,
+          status: "never",
+          modelJson: '{"instanceId":"codex","model":"gpt-5.4"}',
+        },
+        now,
+      );
+      yield* insertRow(
+        sql,
+        {
+          id: "claude-wake",
+          next: now,
+          enabled: 1,
+          status: "never",
+          modelJson: '{"instanceId":"claudeAgent","model":"claude-opus-5-5"}',
+        },
+        now,
+      );
+
+      yield* TestClock.setTime(nowMs + 1_000);
+      const launched = yield* Ref.make<Array<string>>([]);
+      const claudeLaunched = yield* Deferred.make<void>();
+      const codexLaunched = yield* Deferred.make<void>();
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const services = yield* Layer.build(
+            Layer.provideMerge(
+              ScheduledTaskService.layer,
+              Layer.mergeAll(
+                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                  launch: (input) =>
+                    Effect.gen(function* () {
+                      const instance = input.modelSelection.instanceId;
+                      yield* Ref.update(launched, (all) => [...all, instance]);
+                      yield* Deferred.succeed(
+                        instance === "claudeAgent" ? claudeLaunched : codexLaunched,
+                        undefined,
+                      );
+                      return { threadId: ThreadId.make(`thread:${instance}`) } as never;
+                    }),
+                }),
+                Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                  namedProjectsRoot: "/projects",
+                  isScratchProject: () => Effect.succeed(false),
+                }),
+                Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+                ManagedPolicy.layerTest(),
+                NodeCrypto.layer,
+                Scheduler.layer,
+              ),
+            ),
+          );
+          yield* TestClock.adjust("6 seconds");
+          yield* Deferred.await(claudeLaunched);
+          assert.deepEqual(yield* Ref.get(launched), ["claudeAgent"]);
+          const service = Context.get(services, ScheduledTaskService.ScheduledTaskService);
+          const { tasks } = yield* service.list();
+          assert.equal(
+            tasks.find((task) => task.id === "codex-wake")?.heldReason,
+            "Waiting for a Codex account to become available.",
+          );
+          assert.isUndefined(tasks.find((task) => task.id === "claude-wake")?.heldReason);
+
+          markUsedUp(0, 2_000);
+          yield* TestClock.adjust("5 seconds");
+          yield* Deferred.await(codexLaunched);
+          assert.deepEqual(yield* Ref.get(launched), ["claudeAgent", "codex"]);
+          assert.isUndefined(
+            (yield* service.list()).tasks.find((task) => task.id === "codex-wake")?.heldReason,
           );
         }),
       );

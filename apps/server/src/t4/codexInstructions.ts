@@ -144,9 +144,13 @@ export function loadCleanedCodexBaseInstructions(input: {
   const model = input.model?.trim();
   if (!model) return undefined;
   const env = input.env ?? process.env;
-  const codexHome =
-    input.codexHome?.trim() || env.CODEX_HOME?.trim() || NodePath.join(NodeOS.homedir(), ".codex");
-  const templates = readModelsCacheTemplates(NodePath.join(codexHome, "models_cache.json"));
+  const defaultHome = NodePath.join(env.HOME?.trim() || NodeOS.homedir(), ".codex");
+  const codexHome = input.codexHome?.trim() || env.CODEX_HOME?.trim() || defaultHome;
+  const templates =
+    readModelsCacheTemplates(NodePath.join(codexHome, "models_cache.json")) ??
+    (NodePath.resolve(codexHome) !== NodePath.resolve(defaultHome) && NodeFS.existsSync(codexHome)
+      ? readModelsCacheTemplates(NodePath.join(defaultHome, "models_cache.json"))
+      : undefined);
   const template = templates?.get(model);
   if (!template) return undefined;
   const stripped = stripCodexBaseInstructions(template);

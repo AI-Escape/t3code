@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary account state files.
+// @effect-diagnostics processEnvInEffect:off -- tests configure T4_*_ACCOUNTS env vars.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -43,7 +48,10 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
+import { resetClaudeAccountState } from "./claudeAccounts.ts";
+import { resetCodexAccountState } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
+import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Http from "./T4Http.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import { T4Settle } from "./T4Settle.ts";
@@ -749,5 +757,128 @@ it.effect(
       });
       expect(missingProject.status).toBe(404);
       expect(missingProject.body).toEqual({ error: "project not found" });
+    }),
+);
+
+const wallClockNowMs = () => Date.now();
+
+it.effect(
+  "POST /api/t4/resume-limited filters exhausted providers independently so a blocked Claude account does not block Codex",
+  () =>
+    Effect.gen(function* () {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-resume-limited-"));
+      const claudeTok = NodePath.join(dir, "c1.token");
+      NodeFS.writeFileSync(claudeTok, "tok-claude");
+      const codexHome = NodePath.join(dir, "codex-1");
+      NodeFS.mkdirSync(codexHome, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(codexHome, "auth.json"),
+        JSON.stringify({ tokens: { access_token: "tok-codex" } }),
+      );
+      const codexList = NodePath.join(dir, "codex-accounts.json");
+      NodeFS.writeFileSync(
+        codexList,
+        JSON.stringify({ accounts: [{ key: "fleet-1", home: codexHome }] }),
+      );
+      // HttpRouter.toWebHandler uses the live system clock rather than TestClock.
+      const future = wallClockNowMs() + 3_600_000;
+      const claudeState = NodePath.join(dir, "state.json");
+      const codexState = NodePath.join(dir, "codex-state.json");
+      NodeFS.writeFileSync(claudeState, JSON.stringify({ exhaustedUntil: { c1: future } }));
+      NodeFS.writeFileSync(codexState, JSON.stringify({ exhaustedUntil: {} }));
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          process.env.T4_CLAUDE_ACCOUNTS = claudeTok;
+          process.env.CLAUDE_CONFIG_DIR = dir;
+          process.env.T4_CODEX_ACCOUNTS_FILE = codexList;
+          process.env.T4_CODEX_ACCOUNTS_STATE = codexState;
+          resetClaudeAccountState();
+          resetCodexAccountState();
+        }),
+        () =>
+          Effect.sync(() => {
+            delete process.env.T4_CLAUDE_ACCOUNTS;
+            delete process.env.CLAUDE_CONFIG_DIR;
+            delete process.env.T4_CODEX_ACCOUNTS_FILE;
+            delete process.env.T4_CODEX_ACCOUNTS_STATE;
+            resetClaudeAccountState();
+            resetCodexAccountState();
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+      );
+
+      const claudeThread: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("thread:claude-limited")),
+        title: "Claude limited",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-5-5",
+        },
+        status: "failed",
+        lastErrorClass: "usage_limit",
+      };
+      const codexThread: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("thread:codex-limited")),
+        title: "Codex limited",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        status: "failed",
+        lastErrorClass: "usage_limit",
+      };
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(T4Ledger.T4Ledger)({
+            world: () =>
+              Effect.succeed({
+                threads: [claudeThread, codexThread],
+                projects: [],
+                handoffs: [],
+                releaseManagers: new Map(),
+              } as never),
+            isReleaseManager: () => false,
+          }),
+          Layer.mock(ThreadManagementService)({}),
+          Layer.mock(T4Delivery.T4Delivery)({}),
+        ),
+      );
+      const dryRun = () =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request("http://t4.local/api/t4/resume-limited", {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify({ dryRun: true }),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return res.json() as Promise<{ threads: ReadonlyArray<{ threadId: string }> }>;
+        });
+
+      // Claude exhausted, Codex free -> only Codex thread scheduled to resume.
+      expect((yield* dryRun()).threads.map((t) => t.threadId)).toEqual(["thread:codex-limited"]);
+
+      // Flip: Claude free, Codex exhausted -> only Claude thread scheduled to resume.
+      NodeFS.writeFileSync(claudeState, JSON.stringify({ exhaustedUntil: {} }));
+      NodeFS.writeFileSync(codexState, JSON.stringify({ exhaustedUntil: { "fleet-1": future } }));
+      resetClaudeAccountState();
+      resetCodexAccountState();
+      expect((yield* dryRun()).threads.map((t) => t.threadId)).toEqual(["thread:claude-limited"]);
     }),
 );

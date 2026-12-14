@@ -3,6 +3,7 @@ import { CodexSettings, ProviderDriverKind, type ServerProviderModel } from "@t3
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -50,6 +51,8 @@ import {
   applyT4CodexReasoningDefault,
   codexReasoningDefaultOverride,
 } from "../../t4/codexReasoningDefault.ts";
+// t4 fork: codexAccounts.
+import { CODEX_INSTANCE_ID, codexSideProcessLaunch } from "../../t4/codexAccounts.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
@@ -304,12 +307,31 @@ export const CodexDriver: ProviderDriver<
       ),
     );
 
+    // t4 fork: side processes (status check, usage probe, skills probe) use the active Codex account.
+    const sideLaunchForNow =
+      instanceId === CODEX_INSTANCE_ID
+        ? DateTime.now.pipe(
+            Effect.map((now) =>
+              codexSideProcessLaunch(effectiveConfig, processEnv, DateTime.toEpochMillis(now)),
+            ),
+          )
+        : Effect.succeed({
+            homePath: effectiveConfig.homePath,
+            launchArgs: effectiveConfig.launchArgs,
+            environment: processEnv,
+          });
+
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
     // manifest, so a slow or hung fetch never delays the provider check.
     const checkProvider = modelCatalog.refreshInBackground.pipe(
-      Effect.andThen(
+      Effect.andThen(sideLaunchForNow),
+      Effect.flatMap((side) =>
         Effect.zipWith(
-          checkCodexProviderStatus(effectiveConfig, undefined, processEnv),
+          checkCodexProviderStatus(
+            { ...effectiveConfig, homePath: side.homePath, launchArgs: side.launchArgs },
+            undefined,
+            side.environment,
+          ),
           currentCatalog,
           (draft, catalog) =>
             stampIdentity(withT4ReasoningDefault(applyCodexModelCatalog(draft, catalog))),
@@ -323,11 +345,20 @@ export const CodexDriver: ProviderDriver<
     const codexHelper = yield* makeCodexAppServerHelper().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
-    const checkUsageLimits = probeCodexUsageLimits({
-      helper: codexHelper,
-      codexSettings: effectiveConfig,
-      environment: processEnv,
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const checkUsageLimits = sideLaunchForNow.pipe(
+      Effect.flatMap((side) =>
+        probeCodexUsageLimits({
+          helper: codexHelper,
+          codexSettings: {
+            ...effectiveConfig,
+            homePath: side.homePath,
+            launchArgs: side.launchArgs,
+          },
+          environment: side.environment,
+        }),
+      ),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
@@ -396,13 +427,18 @@ export const CodexDriver: ProviderDriver<
         ? snapshot.getSnapshot
         : Effect.all([
             snapshot.getSnapshot,
-            probeSkills({
-              binaryPath: effectiveConfig.binaryPath,
-              homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-              cwd,
-              environment: processEnv,
-            }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
+            sideLaunchForNow.pipe(
+              Effect.flatMap((side) =>
+                probeSkills({
+                  binaryPath: effectiveConfig.binaryPath,
+                  homePath: side.homePath,
+                  launchArgs: resolveCodexLaunchArgs(side.launchArgs, side.environment),
+                  cwd,
+                  environment: side.environment,
+                }),
+              ),
+              Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv)),
+            ),
           ]).pipe(
             Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
             Effect.mapError(

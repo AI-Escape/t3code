@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -37,6 +38,8 @@ import {
 } from "@t3tools/shared/model";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+// t4 fork: codexAccounts.
+import { codexSideProcessLaunch } from "../t4/codexAccounts.ts";
 
 const CODEX_TIMEOUT_MS = 180_000;
 const CODEX_MCP_LIST_TIMEOUT_MS = 10_000;
@@ -284,8 +287,22 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
             ),
           )
         : undefined;
-      const effectiveConfig = resolved?.config ?? codexConfig;
-      const effectiveEnvironment = resolved?.environment ?? resolvedEnvironment;
+      const baseConfig = resolved?.config ?? codexConfig;
+      const baseEnvironment = resolved?.environment ?? resolvedEnvironment;
+      // t4 fork: run text generation on the active Codex account's shadow CODEX_HOME.
+      const t4Side =
+        resolved === undefined
+          ? codexSideProcessLaunch(
+              baseConfig,
+              baseEnvironment,
+              DateTime.toEpochMillis(yield* DateTime.now),
+            )
+          : undefined;
+      const effectiveConfig =
+        t4Side === undefined
+          ? baseConfig
+          : { ...baseConfig, homePath: t4Side.homePath, launchArgs: t4Side.launchArgs };
+      const effectiveEnvironment = t4Side?.environment ?? baseEnvironment;
       const snapshot = yield* getSnapshot;
       const models = snapshot.models;
       const requestedModel = modelSelection.model;

@@ -39,6 +39,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "./claudeAccounts.ts";
+import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import { factsFor } from "./T4Facts.ts";
@@ -186,25 +187,44 @@ const body = <S extends Schema.Top>(schema: S) =>
 
 /** `limited_threads()`: open threads stopped on a usage limit, release managers first, oldest stop first. */
 /**
- * A Claude thread whose model every account is used up for while other models
- * still run (Fable's own weekly limit, AI-78) would only be refused again - and
- * as the probe it would stop the resumes behind it.
+ * Skip threads whose provider/model has every account used up while another provider or model can
+ * still run (e.g. Fable's own weekly limit, AI-78, or Claude blocked while a Codex account freed
+ * up): otherwise they would only fail again and stop the resumes behind them.
  */
-const blockedForItsModel = (thread: Shell, nowMs: number) =>
-  thread.providerInstanceId === CLAUDE_INSTANCE_ID &&
-  everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model) &&
-  !everyClaudeAccountUsedUp(nowMs, process.env, null);
+const blockedForItsModel = (
+  thread: Shell,
+  nowMs: number,
+  anyProviderFree: boolean,
+) => {
+  if (thread.providerInstanceId === CLAUDE_INSTANCE_ID) {
+    return (
+      everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model) &&
+      (!everyClaudeAccountUsedUp(nowMs, process.env, null) || anyProviderFree)
+    );
+  }
+  if (thread.providerInstanceId === CODEX_INSTANCE_ID) {
+    return everyCodexAccountUsedUp(nowMs, process.env) && anyProviderFree;
+  }
+  return false;
+};
 
-const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape, nowMs: number) =>
-  world.threads
-    .filter(
-      (thread) =>
-        thread.archivedAt === null &&
-        !isSettled(thread) &&
-        thread.status === "failed" &&
-        thread.lastErrorClass === "usage_limit" &&
-        !blockedForItsModel(thread, nowMs),
-    )
+const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape, nowMs: number) => {
+  const candidates = world.threads.filter(
+    (thread) =>
+      thread.archivedAt === null &&
+      !isSettled(thread) &&
+      thread.status === "failed" &&
+      thread.lastErrorClass === "usage_limit",
+  );
+  const anyProviderFree = candidates.some((thread) =>
+    thread.providerInstanceId === CLAUDE_INSTANCE_ID
+      ? !everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model)
+      : thread.providerInstanceId === CODEX_INSTANCE_ID
+        ? !everyCodexAccountUsedUp(nowMs, process.env)
+        : true,
+  );
+  return candidates
+    .filter((thread) => !blockedForItsModel(thread, nowMs, anyProviderFree))
     .toSorted((left, right) => {
       const rm =
         Number(!ledger.isReleaseManager(world, left)) -
@@ -214,6 +234,7 @@ const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape,
         t.latestRunCompletedAt == null ? 0 : DateTime.toEpochMillis(t.latestRunCompletedAt);
       return at(left) - at(right);
     });
+};
 
 const RESUME_NOTE =
   "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset. Re-read " +
@@ -1310,18 +1331,23 @@ export const layer = Layer.mergeAll(
         yield* resume(fresh).pipe(Effect.ignore);
         return true;
       });
-      // `cmd_resume`: probe one; if its turn is refused again within 20 s the
-      // limit has not reset - stop. Otherwise the rest on the shared pace
-      // (limitResumePace.ts), the sweep's resumes at a reset included.
+      // `cmd_resume`: probe one per provider; if a provider's probe is refused again within 20 s
+      // its limit has not reset - skip the rest for that provider while still resuming others.
       const run = Effect.gen(function* () {
-        let probed = false;
+        const probedProviders = new Set<string>();
+        const blockedProviders = new Set<string>();
         for (const thread of todo) {
-          if (!(yield* resumeOnPace(thread)) || probed) continue;
-          probed = true;
+          const provider = thread.providerInstanceId;
+          if (blockedProviders.has(provider)) continue;
+          if (!(yield* resumeOnPace(thread)) || probedProviders.has(provider)) continue;
+          probedProviders.add(provider);
           yield* Effect.sleep(Duration.seconds(20));
           if (yield* stillLimited(thread.id)) {
-            yield* Effect.logInfo("t4 resume: the limit has not reset yet", { probe: thread.id });
-            return;
+            blockedProviders.add(provider);
+            yield* Effect.logInfo("t4 resume: the limit has not reset yet", {
+              probe: thread.id,
+              provider,
+            });
           }
         }
       }).pipe(Effect.ignoreCause({ log: true }), Effect.ensuring(Effect.sync(releaseResumeRun)));

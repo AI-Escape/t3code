@@ -158,6 +158,24 @@ When the user names a skill in their request, use it faithfully. The user's inst
           codexHome: NodePath.join(dir, "missing"),
         }),
       ).toBeUndefined();
+
+      // An existing shadow home without its own models_cache.json falls back to $HOME/.codex.
+      const fakeHome = NodePath.join(dir, "fake-home");
+      const defaultCodex = NodePath.join(fakeHome, ".codex");
+      const shadowHome = NodePath.join(dir, "shadow-home");
+      NodeFS.mkdirSync(defaultCodex, { recursive: true });
+      NodeFS.mkdirSync(shadowHome, { recursive: true });
+      NodeFS.copyFileSync(
+        NodePath.join(dir, "models_cache.json"),
+        NodePath.join(defaultCodex, "models_cache.json"),
+      );
+      const fromFallback = loadCleanedCodexBaseInstructions({
+        model: "gpt-6.2-astra",
+        codexHome: shadowHome,
+        env: { HOME: fakeHome },
+      });
+      expect(fromFallback).toContain("Base header.");
+      expect(fromFallback).not.toContain("Autonomy and persistence");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
