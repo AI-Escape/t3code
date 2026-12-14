@@ -1,9 +1,29 @@
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { stallDecision } from "./T4Stalls.ts";
+import {
+  SUPERSEDED_COMMAND_SILENCE_MINUTES,
+  stallDecision,
+  turnSilentMinutes,
+  type StallTurnItem,
+} from "./T4Stalls.ts";
 
 const MINUTE = 60_000;
 const NOW = 1_000 * MINUTE;
+const utcAt = (minutesAgo: number) => DateTime.makeUnsafe(NOW - minutesAgo * MINUTE);
+const item = (
+  ordinal: number,
+  type: string,
+  status: string,
+  minutesAgo: number,
+  extra?: Partial<Pick<StallTurnItem, "title" | "monitor">>,
+): StallTurnItem => ({
+  ordinal,
+  type,
+  status,
+  updatedAt: utcAt(minutesAgo),
+  ...extra,
+});
 const decide = (
   recordSilentMinutes: number,
   activity?: { readonly receivedMinutesAgo: number; readonly lastFrameType?: string },
@@ -50,5 +70,115 @@ describe("stallDecision (AI-165)", () => {
 
   it("is a stall when the provider's activity is unknown (Codex, or before a restart)", () => {
     expect(decide(16)).toBe("stalled");
+  });
+});
+
+describe("turnSilentMinutes (AI-424)", () => {
+  const silent = (
+    items: ReadonlyArray<StallTurnItem>,
+    runStartedAtMinutesAgo = 60,
+    silenceMinutes = 15,
+  ) =>
+    turnSilentMinutes({
+      items,
+      runStartedAt: utcAt(runStartedAtMinutesAgo),
+      now: NOW,
+      silenceMinutes,
+    });
+
+  it("recovers a PER-130-style run with old running commands superseded by later replies", () => {
+    // PER-130 run 5: three backgrounded commands stayed `running` while the agent moved on,
+    // finished its reply at 2:42 AM PT, and went silent for 5.5 hours.
+    const items = [
+      item(0, "user_message", "completed", 526),
+      item(3, "command_execution", "running", 525),
+      item(14, "command_execution", "running", 524),
+      item(47, "command_execution", "running", 490),
+      item(91, "command_execution", "completed", 330),
+      item(93, "assistant_message", "running", 330),
+    ];
+    expect(silent(items, 526)).toBe(330);
+  });
+
+  it("gives superseded background commands 30 minutes of quiet before recovering", () => {
+    const items = [
+      item(0, "user_message", "completed", 25),
+      item(1, "command_execution", "running", 24),
+      item(2, "assistant_message", "running", 20),
+    ];
+    expect(silent(items, 25)).toBeUndefined();
+    const quietEnough = [
+      item(0, "user_message", "completed", 40),
+      item(1, "command_execution", "running", 35),
+      item(2, "assistant_message", "running", SUPERSEDED_COMMAND_SILENCE_MINUTES),
+    ];
+    expect(silent(quietEnough, 40)).toBe(SUPERSEDED_COMMAND_SILENCE_MINUTES);
+  });
+
+  it("leaves a live foreground command alone even when silent past 30 minutes", () => {
+    const items = [
+      item(0, "user_message", "completed", 50),
+      item(1, "reasoning", "completed", 46),
+      item(2, "command_execution", "running", 45),
+    ];
+    expect(silent(items, 50)).toBeUndefined();
+  });
+
+  it("leaves a parallel tool batch alone when one sibling completed and another still runs", () => {
+    const items = [
+      item(0, "user_message", "completed", 50),
+      item(1, "reasoning", "completed", 46),
+      item(2, "command_execution", "running", 45),
+      item(3, "command_execution", "completed", 44),
+    ];
+    expect(silent(items, 50)).toBeUndefined();
+  });
+
+  it("leaves the run alone if a later foreground command is active after an earlier superseded one", () => {
+    const items = [
+      item(0, "user_message", "completed", 90),
+      item(1, "command_execution", "running", 88),
+      item(2, "reasoning", "completed", 46),
+      item(3, "command_execution", "running", 45),
+    ];
+    expect(silent(items, 90)).toBeUndefined();
+  });
+
+  it("recovers at normal silenceMinutes when a superseded non-command tool stayed running", () => {
+    const items = [
+      item(0, "user_message", "completed", 20),
+      item(1, "dynamic_tool", "running", 19, { title: "Read file" }),
+      item(2, "assistant_message", "running", 16),
+    ];
+    expect(silent(items, 20)).toBe(16);
+  });
+
+  it("protects running subagents, native schedules, and monitors even after later replies", () => {
+    expect(
+      silent([
+        item(0, "user_message", "completed", 50),
+        item(1, "subagent", "running", 45),
+        item(2, "assistant_message", "completed", 40),
+      ]),
+    ).toBeUndefined();
+    expect(
+      silent([
+        item(0, "user_message", "completed", 50),
+        item(1, "dynamic_tool", "running", 45, { title: "Running schedule" }),
+        item(2, "assistant_message", "completed", 40),
+      ]),
+    ).toBeUndefined();
+    expect(
+      silent([
+        item(0, "user_message", "completed", 50),
+        item(1, "command_execution", "running", 45, { monitor: true }),
+        item(2, "assistant_message", "completed", 40),
+      ]),
+    ).toBeUndefined();
+  });
+
+  it("uses runStartedAt when the run has no items yet", () => {
+    expect(silent([], 16)).toBe(16);
+    expect(silent([], 10)).toBeUndefined();
   });
 });
