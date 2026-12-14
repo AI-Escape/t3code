@@ -19,10 +19,12 @@ const harness = (input: {
   watching?: boolean;
   wakeInMs?: number;
   prompt?: string;
+  scheduledFor?: string;
   running?: boolean;
   awaiting?: boolean;
   queue?: ReadonlyArray<Partial<T4Store.T4ReleaseRow>>;
   answered?: boolean;
+  outgoing?: ReadonlyArray<Partial<T4Store.T4Handoff>>;
   failures?: number;
 }) => {
   const rm = {
@@ -52,7 +54,7 @@ const harness = (input: {
           releaseManagers: new Set(["t4-rm"]),
           open: [],
           live: input.answered
-            ? []
+            ? (input.outgoing ?? [])
             : [
                 {
                   id: "ask1",
@@ -62,6 +64,7 @@ const harness = (input: {
                   fromThreadId: "t4-owner",
                   fromTitle: "APP-1 Fix it",
                 },
+                ...(input.outgoing ?? []),
                 ...(input.awaiting
                   ? [{ toThreadId: "t4-diag", fromThreadId: "t4-rm", fromTitle: "Release manager" }]
                   : []),
@@ -104,7 +107,7 @@ const harness = (input: {
                 ? []
                 : [
                     {
-                      threadId: "t4-rm",
+                      threadId: input.scheduledFor ?? "t4-rm",
                       enabled: true,
                       prompt: input.prompt,
                       nextRunAt: DateTime.formatIso(DateTime.makeUnsafe(now + input.wakeInMs)),
@@ -299,3 +302,107 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "checks only the outstanding release assignment for the current project, PR and owner",
+  () => {
+    const row = {
+      projectId: "app",
+      pr: 6273,
+      state: "queued",
+      ownerThreadId: "t4-owner",
+      updatedAt: "1970-01-01T00:00:00Z",
+    } as const;
+    const assignment = {
+      kind: "handoff",
+      id: "out",
+      fromThreadId: "t4-rm",
+      toThreadId: "t4-owner",
+      projectId: "app",
+      summary: "PR #6273 slot assigned",
+      createdAt: "1970-01-01T01:00:00Z",
+    } as const;
+    const queue: Partial<T4Store.T4ReleaseRow>[] = [row, { ...row, pr: 6285 }];
+    const outgoing: Partial<T4Store.T4Handoff>[] = [assignment];
+    const input = {
+      answered: true,
+      queue,
+      outgoing,
+      watching: true,
+      wakeInMs: HOUR,
+      prompt: "Resume #6273",
+      scheduledFor: "t4-owner",
+    };
+    const h = harness(input);
+    return h.run(
+      Effect.gen(function* () {
+        yield* TestClock.adjust("3 hours");
+        yield* T4ReleaseGuard.sweep;
+        input.scheduledFor = "t4-rm";
+        yield* T4ReleaseGuard.sweep;
+        input.prompt = "Check #62730";
+        queue[0] = { ...row, state: "held" };
+        yield* T4ReleaseGuard.sweep;
+        queue[0] = row;
+        for (const change of [
+          { kind: "spawn" as const },
+          { summary: "Check invoice" },
+          { projectId: "other" },
+          { toThreadId: "wrong" },
+          { summary: "PR #100" },
+        ]) {
+          outgoing[0] = { ...assignment, ...change };
+          yield* T4ReleaseGuard.sweep;
+        }
+        expect(h.delivered).toEqual([]);
+        outgoing[0] = assignment;
+        yield* T4ReleaseGuard.sweep;
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]).toContain("#6273");
+        expect(h.delivered[0]).not.toContain("#6285");
+        outgoing.length = 0;
+        yield* TestClock.adjust("24 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+      }) as never,
+    );
+  },
+);
+
+it.effect("counts both handoff directions once from the latest assignment", () => {
+  const h = harness({
+    queue: [
+      {
+        projectId: "app",
+        pr: 6285,
+        state: "queued",
+        ownerThreadId: "t4-owner",
+        updatedAt: "1970-01-01T00:00:00Z",
+      },
+    ],
+    outgoing: [
+      {
+        kind: "handoff",
+        id: "out",
+        fromThreadId: "t4-rm",
+        toThreadId: "t4-owner",
+        projectId: "app",
+        summary: "Refresh https://github.com/example/app/pull/6285",
+        createdAt: "1970-01-01T00:00:00Z",
+        updatedAt: "1970-01-01T01:00:00Z",
+      },
+    ],
+  });
+  return h.run(
+    Effect.gen(function* () {
+      yield* TestClock.adjust("2 hours");
+      yield* T4ReleaseGuard.sweep;
+      expect(h.delivered).toEqual([]);
+      yield* TestClock.adjust("1 hour");
+      yield* T4ReleaseGuard.sweep;
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]?.match(/#6285/g)).toHaveLength(1);
+    }) as never,
+  );
+});

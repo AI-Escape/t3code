@@ -139,12 +139,7 @@ const pendingWakesNote = Effect.fn("t4.pendingWakesNote")(function* (
 const handoffHeader = (me: Shell, labels: ReadonlyArray<string>) =>
   `HANDOFF from "${me.title}" (${shortId(me.id)}, ${whereOf(me)}), ${labels.join(" · ")}:\n\n`;
 
-/** The PR an owner's handoff names: a pull-request URL, else the first `#123`. */
-export const prOfHandoff = (body: string): number | undefined => {
-  const match = /\/pull\/(\d+)/.exec(body) ?? /(?:^|[^\w&])#(\d{1,6})\b/.exec(body);
-  const pr = match === null ? Number.NaN : Number(match[1]);
-  return Number.isInteger(pr) && pr > 0 ? pr : undefined;
-};
+export const prOfHandoff = T4Releases.prOfHandoff;
 
 export const releaseNotice = T4Releases.releaseNotice;
 
@@ -435,7 +430,19 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     ask && !toReleaseManager
       ? `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.`
       : "";
-  const summary = (body.split("\n")[0] ?? "").slice(0, 160);
+  // done + ask replaces the inbound entry. Keep its PR when the reply omits
+  // it, or when the PR is beyond the first line saved in the ledger.
+  const replyTo =
+    meIsRm && done && ask
+      ? world.live.find((entry) => entry.fromThreadId === target?.id && entry.toThreadId === me.id)
+      : undefined;
+  const releasePr =
+    meIsRm && ask ? (prOfHandoff(body) ?? prOfHandoff(replyTo?.summary ?? "")) : queuedPr;
+  const firstLine = (body.split("\n")[0] ?? "").slice(0, 160);
+  const summary =
+    releasePr && prOfHandoff(firstLine) !== releasePr
+      ? `PR #${releasePr} ${firstLine}`.slice(0, 160)
+      : firstLine;
 
   if (target === undefined) {
     // No release manager yet: start one with this handoff as its first turn.

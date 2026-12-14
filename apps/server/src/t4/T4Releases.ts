@@ -19,6 +19,13 @@ import { ago, isRetired, shortId, stateOf } from "./T4Threads.ts";
 
 type Row = T4Store.T4ReleaseRow;
 
+/** The PR an owner's handoff names: a pull-request URL, else the first `#123`. */
+export const prOfHandoff = (body: string): number | undefined => {
+  const match = /\/pull\/(\d+)/.exec(body) ?? /(?:^|[^\w&])#(\d{1,6})\b/.exec(body);
+  const pr = match === null ? Number.NaN : Number(match[1]);
+  return Number.isInteger(pr) && pr > 0 ? pr : undefined;
+};
+
 const LISTED = 8;
 
 export const dueAt = (d: NonNullable<Row["dependency"]>) =>

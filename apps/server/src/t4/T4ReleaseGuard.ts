@@ -7,7 +7,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
-import { describeHold, dueAt } from "./T4Releases.ts";
+import { describeHold, dueAt, prOfHandoff } from "./T4Releases.ts";
 import { releaseMerges } from "./T4ReleaseWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Store from "./T4Store.ts";
@@ -38,7 +38,7 @@ const obligations = (
   manager: string,
   queue: ReadonlyArray<Row>,
   world: T4Ledger.T4World,
-  scheduled: ReadonlyArray<string>,
+  scheduled: ReadonlyArray<{ threadId: string; text: string }>,
   merged: ReadonlyMap<number, number>,
   now: number,
 ) => {
@@ -51,17 +51,46 @@ const obligations = (
       (isRetired(owner) || owner.pendingRuntimeRequest || stateOf(owner, now) === "snoozed")
     );
   };
-  const future = (pr: number) => scheduled.some((text) => new RegExp(`#${pr}\\b`).test(text));
+  const future = (pr: number, owner?: string | null) =>
+    scheduled.some(
+      (task) =>
+        (task.threadId === manager || task.threadId === owner) &&
+        new RegExp(`#${pr}\\b`).test(task.text),
+    );
   for (const row of queue) {
     const d = row.dependency;
     if (!d || d.managerThreadId !== manager || paused(row.ownerThreadId) || dueAt(d) > now)
       continue;
-    if (future(row.pr)) continue;
+    if (future(row.pr, row.ownerThreadId)) continue;
     list.push({
       key: `hold:${d.id}:${d.outcome ?? "pending"}`,
       label: `#${row.pr}: ${describeHold(row)}`,
       since: dueAt(d),
       ready: !!d.outcome,
+    });
+  }
+  // Only release assignments to the recorded owner count. A done + ask
+  // may leave this as the only live direction of the handoff.
+  const assignments = new Set<number>();
+  for (const entry of world.live) {
+    if (entry.kind !== "handoff" || entry.fromThreadId !== manager) continue;
+    const pr = prOfHandoff(entry.summary);
+    if (!pr || assignments.has(pr) || future(pr, entry.toThreadId) || paused(entry.toThreadId))
+      continue;
+    const row = queue.find(
+      (r) => r.projectId === entry.projectId && r.pr === pr && r.ownerThreadId === entry.toThreadId,
+    );
+    if (!row || row.state === "held" || row.state === "shipped") continue;
+    assignments.add(pr);
+    const since = Math.max(
+      Date.parse(entry.updatedAt ?? entry.createdAt),
+      Date.parse(row.updatedAt),
+    );
+    list.push({
+      key: `assignment:${entry.id}:${pr}:${since}`,
+      since,
+      ready: false,
+      label: `#${pr} unanswered release assignment to "${world.byId.get(entry.toThreadId)?.title ?? row.ownerTitle ?? entry.toThreadId}"`,
     });
   }
   for (const entry of owed) {
@@ -70,7 +99,7 @@ const obligations = (
     const at = Date.parse(entry.updatedAt ?? entry.createdAt);
     if (!mine.length) {
       const pr = /#(\d+)\b/.exec(entry.summary)?.[1];
-      if (pr && future(Number(pr))) continue;
+      if (pr && future(Number(pr), entry.fromThreadId)) continue;
       list.push({
         key: `ask:${entry.id}:${at}`,
         since: at,
@@ -79,7 +108,13 @@ const obligations = (
       });
     }
     for (const row of mine) {
-      if (row.state === "held" || row.state === "shipped" || future(row.pr)) continue;
+      if (
+        row.state === "held" ||
+        row.state === "shipped" ||
+        future(row.pr, row.ownerThreadId) ||
+        assignments.has(row.pr)
+      )
+        continue;
       const since = Date.parse(row.updatedAt);
       list.push({
         key: `pr:${row.pr}:${row.ownerThreadId}:${since}`,
@@ -93,9 +128,10 @@ const obligations = (
     const since = merged.get(row.pr);
     if (
       since === undefined ||
+      assignments.has(row.pr) ||
       now - since < DAY ||
       paused(row.ownerThreadId) ||
-      future(row.pr) ||
+      future(row.pr, row.ownerThreadId) ||
       owed.some((entry) => entry.fromThreadId === row.ownerThreadId)
     )
       continue;
@@ -130,18 +166,18 @@ export const sweep = Effect.gen(function* () {
   if (!managers.length) return;
   const watching = yield* runWatch.watchingThreads;
   const { tasks } = yield* scheduled.list();
+  const upcoming = (list: typeof tasks) =>
+    list
+      .filter(
+        (task) =>
+          task.threadId &&
+          task.enabled &&
+          task.nextRunAt !== null &&
+          Date.parse(String(task.nextRunAt)) > now,
+      )
+      .map((task) => ({ threadId: task.threadId!, text: `${task.title} ${task.prompt}` }));
+  const future = upcoming(tasks);
   for (const rm of managers) {
-    const scheduledForManager = (list: typeof tasks) =>
-      list
-        .filter(
-          (task) =>
-            task.threadId === rm.id &&
-            task.enabled &&
-            task.nextRunAt !== null &&
-            Date.parse(String(task.nextRunAt)) > now,
-        )
-        .map((task) => `${task.title} ${task.prompt}`);
-    const future = scheduledForManager(tasks);
     const queue = yield* store.releaseQueue({ projectId: rm.projectId });
     const items = obligations(rm.id, queue, world, future, yield* releaseMerges(queue), now);
     if (!items.length) continue;
@@ -180,7 +216,7 @@ export const sweep = Effect.gen(function* () {
       idle &&
       elapsed(prefix) >= HOUR &&
       !watching.has(rm.id) &&
-      !future.length &&
+      !future.some((task) => task.threadId === rm.id) &&
       !world.live.some((e) => e.fromThreadId === rm.id);
     if (!due.length && !abandoned) continue;
     const selected = abandoned ? early : due;
@@ -212,7 +248,7 @@ export const sweep = Effect.gen(function* () {
         rm.id,
         current,
         latest,
-        scheduledForManager((yield* scheduled.list()).tasks),
+        upcoming((yield* scheduled.list()).tasks),
         yield* releaseMerges(current),
         now,
       );

@@ -6,6 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
 import * as ServerConfig from "../../../config.ts";
 import { McpSchema, McpServer } from "effect/ai";
@@ -17,6 +18,8 @@ import * as Project from "../../../project/ProjectService.ts";
 import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4Delivery from "../../../t4/T4Delivery.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
+import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as T4ReleaseGuard from "../../../t4/T4ReleaseGuard.ts";
 import * as T4Releases from "../../../t4/T4Releases.ts";
 import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
@@ -246,10 +249,10 @@ const ledgerLayer = Layer.effect(
 
 const layer = McpHttpServer.layerT4Toolkit.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provide(ledgerLayer),
+  Layer.provideMerge(ledgerLayer),
   Layer.provideMerge(T4Store.layer),
   Layer.provideMerge(T4Sql.layerMemory),
-  Layer.provide(
+  Layer.provideMerge(
     Layer.mergeAll(
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: (id) => Effect.succeed(shells.get(id as ThreadId) ?? null),
@@ -286,7 +289,10 @@ const layer = McpHttpServer.layerT4Toolkit.pipe(
           ] as never),
       }),
       Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
-      Layer.mock(T4RunWatch.T4RunWatch)({}),
+      Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
+      Layer.mock(ScheduledTasks.ScheduledTaskService)({
+        list: () => Effect.succeed({ tasks: [] } as never),
+      }),
       Layer.mock(T4ReplyWatch.T4ReplyWatch)({}),
       Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
     ),
@@ -888,5 +894,64 @@ it.effect(
       const rows = yield* store.releaseQueue({ projectId });
       expect(rows.find((row) => row.pr === 6332)?.dependency).toBeUndefined();
       expect(rows.find((row) => row.pr === 6305)?.dependency?.outcome).toBe("shipped");
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "follows an assigned slot after done + ask replaces the owner's request and stops when answered",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      yield* call(OWNER, "t3_handoff", { message: "PR #6273 needs a migration slot" });
+      yield* call(RM, "release_queue", {
+        prs: [
+          {
+            pr: 6273,
+            state: "held",
+            blockedBy: { event: "slot available" },
+            nextAction: "Assign slot",
+          },
+        ],
+      });
+      yield* TestClock.adjust("3 hours");
+      yield* call(RM, "release_queue", { clearedEvent: "slot available" });
+      yield* call(RM, "t3_handoff", {
+        to: OWNER,
+        done: true,
+        ask: true,
+        message: "Slot assigned. Refresh checks and report back.",
+      });
+      yield* call(RM, "release_queue", { prs: [{ pr: 6273, state: "queued" }] });
+      expect(yield* store.openHandoffs()).toMatchObject([{ fromThreadId: RM, toThreadId: OWNER }]);
+      delivered.length = 0;
+      yield* TestClock.adjust("119 minutes");
+      yield* T4ReleaseGuard.sweep;
+      expect(delivered).toEqual([]);
+      yield* TestClock.adjust("1 minute");
+      yield* T4ReleaseGuard.sweep;
+      yield* T4ReleaseGuard.sweep;
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]?.to).toBe(RM);
+      expect(delivered[0]?.text).toContain("#6273");
+      expect(delivered[0]?.text).toContain("unanswered");
+      yield* TestClock.adjust("22 hours");
+      yield* T4ReleaseGuard.sweep;
+      yield* T4ReleaseGuard.sweep;
+      expect(delivered).toHaveLength(2);
+      expect(delivered[1]?.text).toContain("Open over 24 hours");
+      yield* call(OWNER, "t3_handoff", {
+        to: RM,
+        done: true,
+        ask: true,
+        message: "PR #6273 refreshed and green",
+      });
+      delivered.length = 0;
+      yield* T4ReleaseGuard.sweep;
+      expect(delivered).toEqual([]);
+      yield* call(RM, "t3_handoff", { to: OWNER, done: true, fyi: true, message: "Acknowledged" });
+      delivered.length = 0;
+      yield* TestClock.adjust("25 hours");
+      yield* T4ReleaseGuard.sweep;
+      expect(delivered).toEqual([]);
     }).pipe(Effect.provide(layer)),
 );
