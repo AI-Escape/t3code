@@ -4,10 +4,8 @@
  * `~/.codex`); used-up marks persist in `state.json`, and an unlisted or auth-less account counts
  * as used up.
  */
-// @effect-diagnostics processEnvInEffect:off -- t4 account settings come from the client container's env.
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- account list, auth claims, shadow symlinks and state file, read synchronously at process start.
 import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- resolve default ~/.codex home path.
 import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- join account home and state paths.
 import * as NodePath from "node:path";

@@ -760,8 +760,7 @@ it.effect(
     }),
 );
 
-// @effect-diagnostics-next-line globalDate:off -- HttpRouter.toWebHandler reads real wall-clock Date.now().
-const wallClockNowMs = () => Date.now();
+const FUTURE_EXHAUSTION_EPOCH_MS = Date.UTC(2099, 0, 1);
 
 it.effect(
   "POST /api/t4/resume-limited filters exhausted providers independently so a blocked Claude account does not block Codex",
@@ -781,8 +780,8 @@ it.effect(
         codexList,
         JSON.stringify({ accounts: [{ key: "fleet-1", home: codexHome }] }),
       );
-      // HttpRouter.toWebHandler uses the live system clock rather than TestClock.
-      const future = wallClockNowMs() + 3_600_000;
+      // HttpRouter.toWebHandler uses the live system clock rather than TestClock, so use a fixed far-future epoch.
+      const future = FUTURE_EXHAUSTION_EPOCH_MS;
       const claudeState = NodePath.join(dir, "state.json");
       const codexState = NodePath.join(dir, "codex-state.json");
       NodeFS.writeFileSync(claudeState, JSON.stringify({ exhaustedUntil: { c1: future } }));

@@ -506,6 +506,9 @@ const CODEX_THREAD_IN_USE_MESSAGE =
   "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again.";
 
 const isCodexAppServerRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
+const isProviderAdapterResumeThreadError = Schema.is(
+  ProviderAdapter.ProviderAdapterResumeThreadError,
+);
 
 // Codex holds a per-thread writer lock for as long as a thread stays loaded in
 // any app-server sharing the same CODEX_HOME, and reports a conflict this way.
@@ -9261,7 +9264,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             (effect, threadInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  Schema.is(ProviderAdapter.ProviderAdapterResumeThreadError)(cause)
+                  isProviderAdapterResumeThreadError(cause)
                     ? cause
                     : isCodexActiveWriterError(cause)
                       ? new ProviderAdapter.ProviderAdapterThreadInUseError({
