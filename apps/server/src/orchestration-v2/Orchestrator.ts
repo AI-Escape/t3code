@@ -8305,6 +8305,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.deliveryIntent === "auto" &&
       command.createdBy === "agent" &&
+      // t4 fork (AI-421): independent scheduled wakes do not serialize behind queued notifications.
+      command.scheduledTaskId === undefined &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       const queuedRuns = projection.runs.filter(
