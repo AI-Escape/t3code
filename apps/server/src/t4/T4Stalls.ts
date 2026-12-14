@@ -31,6 +31,67 @@ const TOOL_ITEM_TYPES = new Set([
   "subagent",
 ]);
 
+/** Model output items proving the model regained control after earlier tool calls. */
+const MODEL_OUTPUT_ITEM_TYPES = new Set(["reasoning", "assistant_message"]);
+
+/** Antigravity keeps native `schedule` calls running until the timer fires. */
+const SCHEDULE_TOOL_TITLES = new Set(["Run schedule", "Running schedule"]);
+
+/**
+ * Matches AntigravityAdapterV2's 30-minute postSettleCommandHold so real background
+ * commands still have room after later model output (PER-130 / AI-424).
+ */
+export const SUPERSEDED_COMMAND_SILENCE_MINUTES = 30;
+
+export interface StallTurnItem {
+  readonly type: string;
+  readonly status: string;
+  readonly ordinal: number;
+  readonly updatedAt: DateTime.Utc;
+  readonly title?: string | null | undefined;
+  readonly monitor?: boolean | undefined;
+}
+
+/**
+ * Silent minutes for a running turn, or undefined while an active tool blocks it.
+ * AI-424: non-subagent/monitor/schedule tools before later model output are superseded.
+ */
+export function turnSilentMinutes(input: {
+  readonly items: ReadonlyArray<StallTurnItem>;
+  readonly runStartedAt: DateTime.Utc | null | undefined;
+  readonly now: number;
+  readonly silenceMinutes: number;
+}): number | undefined {
+  let latestModelOutputOrdinal = -1;
+  for (const item of input.items) {
+    if (MODEL_OUTPUT_ITEM_TYPES.has(item.type) && item.ordinal > latestModelOutputOrdinal) {
+      latestModelOutputOrdinal = item.ordinal;
+    }
+  }
+  let hasSupersededCommand = false;
+  for (const item of input.items) {
+    if (!TOOL_ITEM_TYPES.has(item.type)) continue;
+    if (item.status !== "running" && item.status !== "pending") continue;
+    if (item.type === "subagent") return undefined;
+    if (item.type === "command_execution" && item.monitor === true) return undefined;
+    if (item.title != null && SCHEDULE_TOOL_TITLES.has(item.title)) return undefined;
+    if (item.ordinal >= latestModelOutputOrdinal) return undefined;
+    if (item.type === "command_execution") {
+      hasSupersededCommand = true;
+    }
+  }
+  const stamps = [
+    ...input.items.map((item) => DateTime.toEpochMillis(item.updatedAt)),
+    ...(input.runStartedAt == null ? [] : [DateTime.toEpochMillis(input.runStartedAt)]),
+  ];
+  if (stamps.length === 0) return undefined;
+  const minutes = (input.now - Math.max(...stamps)) / 60_000;
+  const threshold = hasSupersededCommand
+    ? Math.max(input.silenceMinutes, SUPERSEDED_COMMAND_SILENCE_MINUTES)
+    : input.silenceMinutes;
+  return minutes >= threshold ? Math.round(minutes) : undefined;
+}
+
 const stallNote = (minutes: number) =>
   `(Thread tools: your turn stalled - no output for ${minutes} minutes - and was restarted. Any ` +
   "messages that arrived meanwhile are above in the conversation. Pick up where you were. If you " +
@@ -81,21 +142,12 @@ const silentMinutes = Effect.fn("t4.silentMinutes")(function* (
   if (records === null) return undefined;
   const run = records.runs.find((candidate) => candidate.id === thread.activeRunId);
   const items = records.turnItems.filter((item) => item.runId === thread.activeRunId);
-  if (
-    items.some(
-      (item) =>
-        TOOL_ITEM_TYPES.has(item.type) && (item.status === "running" || item.status === "pending"),
-    )
-  ) {
-    return undefined;
-  }
-  const stamps = [
-    ...items.map((item) => DateTime.toEpochMillis(item.updatedAt)),
-    ...(run?.startedAt == null ? [] : [DateTime.toEpochMillis(run.startedAt)]),
-  ];
-  if (stamps.length === 0) return undefined;
-  const minutes = ((yield* Clock.currentTimeMillis) - Math.max(...stamps)) / 60_000;
-  return minutes >= silenceMinutes ? Math.round(minutes) : undefined;
+  return turnSilentMinutes({
+    items,
+    runStartedAt: run?.startedAt,
+    now: yield* Clock.currentTimeMillis,
+    silenceMinutes,
+  });
 });
 
 /**
