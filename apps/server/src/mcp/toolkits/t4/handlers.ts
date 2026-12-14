@@ -139,24 +139,9 @@ const pendingWakesNote = Effect.fn("t4.pendingWakesNote")(function* (
 const handoffHeader = (me: Shell, labels: ReadonlyArray<string>) =>
   `HANDOFF from "${me.title}" (${shortId(me.id)}, ${whereOf(me)}), ${labels.join(" · ")}:\n\n`;
 
-/** The PR an owner's handoff names: a pull-request URL, else the first `#123`. */
-export const prOfHandoff = (body: string): number | undefined => {
-  const match = /\/pull\/(\d+)/.exec(body) ?? /(?:^|[^\w&])#(\d{1,6})\b/.exec(body);
-  const pr = match === null ? Number.NaN : Number(match[1]);
-  return Number.isInteger(pr) && pr > 0 ? pr : undefined;
-};
+export const prOfHandoff = T4Releases.prOfHandoff;
 
 export const releaseNotice = T4Releases.releaseNotice;
-
-type NoticeState = "shipped" | "dropped";
-/**
- * AI-177: an owner and its waiters hear only that their PR is live (or will never ship from
- * here). Staging and a failed train reach no one: the release manager routes a failure to the
- * owner with `t3_handoff` when the owner must fix it, and the next deploy that contains the PR
- * sends `shipped:` (t4/T4ReleaseWatch.ts sees it even if the release manager doesn't say).
- */
-const isNoticeState = (state: T4Store.T4ReleaseState): state is NoticeState =>
-  state === "shipped" || state === "dropped";
 
 /** When each thread last read release_queue, for its rows' `changed` flag. */
 const lastReads = new Map<string, string>();
@@ -189,6 +174,7 @@ const projectOf = Effect.fn("t4.projectOf")(function* (ref: string | undefined, 
 const releaseEntryOf = (row: T4Store.T4ReleaseRow, world: T4Ledger.T4World, now: number) => {
   const owner = row.ownerThreadId === null ? undefined : world.byId.get(row.ownerThreadId);
   return {
+    ...T4Releases.dependencyFields(row),
     pr: row.pr,
     state: row.state,
     title: row.title,
@@ -444,7 +430,19 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     ask && !toReleaseManager
       ? `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.`
       : "";
-  const summary = (body.split("\n")[0] ?? "").slice(0, 160);
+  // done + ask replaces the inbound entry. Keep its PR when the reply omits
+  // it, or when the PR is beyond the first line saved in the ledger.
+  const replyTo =
+    meIsRm && done && ask
+      ? world.live.find((entry) => entry.fromThreadId === target?.id && entry.toThreadId === me.id)
+      : undefined;
+  const releasePr =
+    meIsRm && ask ? (prOfHandoff(body) ?? prOfHandoff(replyTo?.summary ?? "")) : queuedPr;
+  const firstLine = (body.split("\n")[0] ?? "").slice(0, 160);
+  const summary =
+    releasePr && prOfHandoff(firstLine) !== releasePr
+      ? `PR #${releasePr} ${firstLine}`.slice(0, 160)
+      : firstLine;
 
   if (target === undefined) {
     // No release manager yet: start one with this handoff as its first turn.
@@ -1180,6 +1178,86 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const notes: Array<string> = [];
       const notified: Array<string> = [];
 
+      const updates = input.prs ?? [];
+      const cleared = input.clearedEvent?.trim();
+      const dependencies = new Map<number, T4Store.T4ReleaseUpdate["dependency"]>();
+      if (updates.length || input.clearedEvent !== undefined) {
+        if (
+          !meIsRm ||
+          (yield* ledger
+            .findReleaseManager(world, me.projectId, false)
+            .pipe(Effect.mapError(ledgerUnavailable)))?.id !== me.id
+        )
+          return yield* invalid("Only this project's current release manager can record releases.");
+        if (input.clearedEvent !== undefined && (!cleared || cleared.length > 200))
+          return yield* invalid("Use a unique event name of 1–200 characters.");
+        const seen = new Set<number>();
+        for (const update of updates) {
+          const { pr, blockedBy: b, state } = update;
+          if (!Number.isSafeInteger(pr) || pr <= 0 || seen.has(pr))
+            return yield* invalid("Pass each positive PR number once.");
+          seen.add(pr);
+          if (state === "failed" && !update.note?.trim())
+            return yield* invalid(`PR #${pr}: a failed release needs a note`);
+          if (!b && update.nextAction === undefined) continue;
+          const nextAction = update.nextAction?.trim();
+          if (
+            state !== "held" ||
+            !b ||
+            !nextAction ||
+            nextAction.length > 500 ||
+            (b.pr === undefined) === (b.event === undefined)
+          )
+            return yield* invalid(
+              "Use held with one blocking PR or event and a nextAction of 1–500 characters.",
+            );
+          if (b.pr !== undefined) {
+            const project =
+              b.project === undefined
+                ? me.projectId
+                : (yield* projectOf(b.project, me.projectId)).id;
+            if (
+              !Number.isSafeInteger(b.pr) ||
+              b.pr <= 0 ||
+              (project === me.projectId && b.pr === pr) ||
+              b.notBefore !== undefined
+            )
+              return yield* invalid(
+                "Choose a different positive blocking PR. notBefore applies to named events.",
+              );
+            dependencies.set(pr, {
+              managerThreadId: me.id,
+              nextAction,
+              blockedBy: { project, pr: b.pr },
+            });
+          } else {
+            const event = b.event?.trim();
+            if (
+              !event ||
+              event.length > 200 ||
+              b.project !== undefined ||
+              (b.notBefore !== undefined &&
+                (!/T.*(Z|[+-]\d\d:\d\d)$/.test(b.notBefore) ||
+                  !Number.isFinite(Date.parse(b.notBefore))))
+            )
+              return yield* invalid(
+                "Use a unique event in this project and an optional ISO notBefore with time zone.",
+              );
+            dependencies.set(pr, {
+              managerThreadId: me.id,
+              nextAction,
+              blockedBy: { event, ...(b.notBefore ? { notBefore: b.notBefore } : {}) },
+            });
+          }
+        }
+      }
+      if (cleared) {
+        yield* store
+          .clearReleaseEvent(me.projectId, cleared)
+          .pipe(Effect.mapError(ledgerUnavailable));
+        notes.push(`Recorded event "${cleared}"`);
+      }
+
       // Waiting on a PR this thread doesn't own (AI-93): it hears when it is live (AI-177).
       for (const [ref, stop] of [
         [input.waitFor, false],
@@ -1191,26 +1269,27 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         }
         const project = yield* projectOf(ref.project, me.projectId);
         const waiter = { projectId: project.id, pr: ref.pr, threadId: me.id };
-        const changed = yield* (
-          stop ? store.removeReleaseWaiter(waiter) : store.addReleaseWaiter(waiter)
-        ).pipe(Effect.mapError(ledgerUnavailable));
-        notes.push(
-          stop
-            ? changed
-              ? `no longer waiting on PR #${ref.pr} in ${project.title}`
-              : `you weren't waiting on PR #${ref.pr} in ${project.title}`
-            : `waiting on PR #${ref.pr} in ${project.title}: you hear once, when it is live in production (t4 watches the deploys) - end your turn, no wake needed`,
-        );
-      }
-
-      const updates = input.prs ?? [];
-      const written: Array<T4Store.T4ReleaseRow> = [];
-      if (updates.length > 0) {
-        if (!meIsRm) {
-          return yield* invalid(
-            "only this project's release manager records releases - hand your PR over with `t3_handoff` (no `to`)",
+        if (stop) {
+          const changed = yield* store
+            .removeReleaseWaiter(waiter)
+            .pipe(Effect.mapError(ledgerUnavailable));
+          notes.push(
+            `${changed ? "no longer waiting" : "you weren't waiting"} on PR #${ref.pr} in ${project.title}`,
+          );
+        } else {
+          const outcome = yield* store
+            .waitForRelease(waiter)
+            .pipe(Effect.mapError(ledgerUnavailable));
+          notes.push(
+            outcome
+              ? `PR #${ref.pr} in ${project.title} is ${outcome === "shipped" ? "already live in production" : "dropped"}. Continue now, no wait registered.`
+              : `waiting on PR #${ref.pr} in ${project.title}: you hear once, when it is live in production (t4 watches the deploys) - end your turn, no wake needed`,
           );
         }
+      }
+
+      const written: Array<T4Store.T4ReleaseRow> = [];
+      if (updates.length > 0) {
         const before = yield* store
           .releaseStates(
             me.projectId,
@@ -1223,21 +1302,18 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           at: DateTime.formatIso(DateTime.makeUnsafe(now)),
         };
         const changed: Array<T4Store.T4ReleaseRow> = [];
-        // A dropped PR's waiters, read before the drop removes them.
-        const droppedWaiters = new Map<number, ReadonlyArray<T4Store.T4ReleaseWaiter>>();
+        const notice =
+          input.notify === false ? undefined : { batch: batch.releaseId, sender: me.id };
         for (const update of updates) {
-          if (!Number.isInteger(update.pr) || update.pr <= 0) {
-            return yield* invalid(`'${update.pr}' is not a PR number`);
-          }
-          if (update.state === "failed" && !update.note?.trim()) {
-            return yield* invalid(
-              `PR #${update.pr}: a failed release needs \`note\` - the failing job and a one-line cause`,
-            );
-          }
           if (update.state === "dropped") {
-            const key = { projectId: me.projectId, pr: update.pr };
-            const waiters = yield* store.releaseWaiters(key).pipe(Effect.orElseSucceed(() => []));
-            const removed = yield* store.dropRelease(key).pipe(Effect.mapError(ledgerUnavailable));
+            const removed = yield* store
+              .dropRelease({
+                projectId: me.projectId,
+                pr: update.pr,
+                notice,
+                note: update.note?.trim() || undefined,
+              })
+              .pipe(Effect.mapError(ledgerUnavailable));
             if (removed === undefined) {
               notes.push(`PR #${update.pr} was not in the queue - nothing to drop`);
               continue;
@@ -1247,7 +1323,6 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               state: "dropped" as const,
               note: update.note?.trim() || removed.note,
             };
-            droppedWaiters.set(update.pr, waiters);
             written.push(dropped);
             changed.push(dropped);
             continue;
@@ -1259,7 +1334,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               projectId: me.projectId,
               pr: update.pr,
               state: update.state,
-              ...(update.state === "shipped" ? batch : {}),
+              dependency: dependencies.get(update.pr),
+              ...(update.state === "shipped" ? { ...batch, notice } : {}),
               ownerThreadId: owner?.id,
               ownerTitle: owner?.title,
               title: update.title ?? owner?.title,
@@ -1277,49 +1353,16 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           if (before.get(row.pr) !== row.state) changed.push(row);
         }
         if (input.notify !== false) {
-          const groups = new Map<string, Array<T4Store.T4ReleaseRow>>();
+          const sent = yield* T4Releases.deliverReleases({
+            batch: batch.releaseId,
+            header: handoffHeader(me, ["answers your handoff", "no reply needed"]),
+            wakes: (id) => pendingWakesNote(id, now),
+          }).pipe(Effect.mapError(ledgerUnavailable));
+          notes.push(...sent.notes);
+          notified.push(...sent.notified);
           for (const row of changed) {
-            if (!isNoticeState(row.state)) continue;
-            if (row.ownerThreadId === null) {
-              notes.push(
-                `PR #${row.pr} has no owner recorded - pass \`owner\` so it hears \`${row.state}\``,
-              );
-              continue;
-            }
-            const key = `${row.ownerThreadId}\u0000${row.state}`;
-            groups.set(key, [...(groups.get(key) ?? []), row]);
-          }
-          for (const rows of groups.values()) {
-            const first = rows[0]!;
-            const state = first.state as NoticeState;
-            const target = world.byId.get(first.ownerThreadId!);
-            const prs = rows.map((row) => row.pr);
-            if (target === undefined || isRetired(target)) {
-              notes.push(
-                `"${first.ownerTitle ?? first.ownerThreadId}" is archived or gone - no ${state} notice for ${prs.map((pr) => `#${pr}`).join(", ")}`,
-              );
-              continue;
-            }
-            const header = handoffHeader(me, ["answers your handoff", "no reply needed"]);
-            const body = releaseNotice(state, prs, T4Releases.joinReleaseNotes(rows));
-            yield* store
-              .settleHandoffs({ fromThreadId: target.id, toThreadId: me.id })
-              .pipe(Effect.mapError(ledgerUnavailable));
-            const wakesNote = yield* pendingWakesNote(target.id, now);
-            const delivered = yield* delivery
-              .deliver({
-                target,
-                text: header + body + wakesNote,
-                senderThreadId: me.id,
-                patient: true,
-                notice: true,
-              })
-              .pipe(Effect.result);
-            if (Result.isFailure(delivered)) {
-              notes.push(`couldn't reach "${target.title}": ${delivered.failure.message}`);
-              continue;
-            }
-            notified.push(`${state}: "${target.title}" (${prs.map((pr) => `#${pr}`).join(", ")})`);
+            if ((row.state === "shipped" || row.state === "dropped") && !row.ownerThreadId)
+              notes.push(`PR #${row.pr} has no owner recorded - pass \`owner\` to notify one`);
           }
           // A PR merged into a feature branch: its owner, the thread working on that
           // branch (a PM) and its waiters hear it. Only the release manager merges, so nobody
@@ -1393,7 +1436,11 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 }
                 told.add(target.id);
                 yield* store
-                  .settleHandoffs({ fromThreadId: target.id, toThreadId: me.id })
+                  .settleHandoffs({
+                    fromThreadId: target.id,
+                    toThreadId: me.id,
+                    exceptReleases: { projectId: me.projectId, prs: ownerRows.map((r) => r.pr) },
+                  })
                   .pipe(Effect.mapError(ledgerUnavailable));
                 yield* send(
                   target,
@@ -1446,43 +1493,6 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                     `merged (waiting): "${target.title}" (#${row.pr})`,
                   );
                 }
-              }
-            }
-          }
-          // Threads waiting on these PRs hear it too, never twice with their owner's notice.
-          const projectTitle =
-            Option.getOrUndefined(
-              yield* Project.ProjectService.pipe(
-                Effect.flatMap((projects) => projects.getById(me.projectId)),
-                Effect.orElseSucceed(() => Option.none()),
-              ),
-            )?.title ?? "this project";
-          for (const row of changed) {
-            if (!isNoticeState(row.state)) continue;
-            const waiters =
-              row.state === "dropped"
-                ? (droppedWaiters.get(row.pr) ?? [])
-                : yield* store
-                    .releaseWaiters({ projectId: row.projectId, pr: row.pr })
-                    .pipe(Effect.orElseSucceed(() => []));
-            for (const waiter of waiters) {
-              if (row.state === "shipped") {
-                yield* store.removeReleaseWaiter(waiter).pipe(Effect.ignore);
-              }
-              const target = world.byId.get(waiter.threadId);
-              if (target === undefined || isRetired(target) || target.id === row.ownerThreadId)
-                continue;
-              const sent = yield* delivery
-                .deliver({
-                  target,
-                  text: T4Releases.waiterNotice(row.state as NoticeState, row, projectTitle),
-                  senderThreadId: me.id,
-                  patient: true,
-                  notice: true,
-                })
-                .pipe(Effect.result);
-              if (Result.isSuccess(sent)) {
-                notified.push(`${row.state} (waiting): "${target.title}" (#${row.pr})`);
               }
             }
           }

@@ -274,10 +274,14 @@ entry that only a real event can close, and a guard that nudges whoever owes it.
   then the newest successful production deploys on the default branch - a workflow whose name
   (or a dispatched run's title) says production and deploy/release, not rollback, staging or
   candidate; the commit it shipped is the full SHA in a dispatched run's title, else its head.
-  When one contains the PR (GitHub compare), the PR is marked shipped, its owner gets `shipped:`
-  (settling its handoff to the release manager) and its waiters theirs. `release_queue` now
-  notifies only on shipped and dropped: staging and a failed train reach no one, and the release
-  manager routes a failure the owner must fix with `t3_handoff` `ask`. A PR merged 24 h without
-  a deploy containing it is told to the release manager once. Replayed over usa-rs's last 45
-  releases: every one detected, 1-36 minutes before the release manager's own `shipped`.
-  `T4_RELEASE_WATCH=off` turns it off.
+  When one contains the PR (GitHub compare), t4 records the shipment and pending notices
+  together. For USA-RS a frontend deploy cannot confirm backend files. Commit watches also
+  match a dispatched production run by the revision in its title, even with a different head.
+  A late subscriber learns the result immediately. Retried deliveries reuse the same command
+  and only an accepted delivery retires the notice. Other open PRs keep the handoff open.
+  A failed train stays with the release manager, who asks the owner for fixes when needed.
+  A plain hold waits quietly for a person. A hold with a blocker and next action belongs to
+  the current release manager independently of the thread's handoff. A shipment, drop or
+  named event wakes that manager for a fresh decision and never grants approval. Unresolved
+  work gets an individual check after two hours and a combined daily follow-up after a day.
+  `T4_RELEASE_WATCH=off` stops the GitHub deploy checks.

@@ -2,20 +2,51 @@
  * t4 fork: what release managers, owners and waiters are told about the release queue, so none
  * of them polls it: a release manager's handoffs and wakes carry its queue and debts.
  */
-import { type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { ProjectId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Project from "../project/ProjectService.ts";
+import * as T4Delivery from "./T4Delivery.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { userMessageText } from "./T4ThreadContext.ts";
-import { ago, shortId } from "./T4Threads.ts";
+import { ago, isRetired, shortId, stateOf } from "./T4Threads.ts";
 
 type Row = T4Store.T4ReleaseRow;
 
+/** The PR an owner's handoff names: a pull-request URL, else the first `#123`. */
+export const prOfHandoff = (body: string): number | undefined => {
+  const match = /\/pull\/(\d+)/.exec(body) ?? /(?:^|[^\w&])#(\d{1,6})\b/.exec(body);
+  const pr = match === null ? Number.NaN : Number(match[1]);
+  return Number.isInteger(pr) && pr > 0 ? pr : undefined;
+};
+
 const LISTED = 8;
+
+export const dueAt = (d: NonNullable<Row["dependency"]>) =>
+  Math.max(
+    Date.parse(d.resolvedAt ?? d.since),
+    "notBefore" in d.blockedBy && d.blockedBy.notBefore ? Date.parse(d.blockedBy.notBefore) : 0,
+  );
+
+export const describeHold = (row: Row) => {
+  const d = row.dependency;
+  if (!d) return "";
+  const b = d.blockedBy;
+  const blocker =
+    "pr" in b ? `${b.project === row.projectId ? "" : b.project + " "}#${b.pr}` : b.event;
+  return `${blocker} ${d.outcome ?? "pending"} → ${d.nextAction}`;
+};
+
+const priority = (row: Row, now: number) => {
+  if (row.dependency) return dueAt(row.dependency) > now ? 4 : row.dependency.outcome ? 0 : 2;
+  return row.state === "held" ? 5 : row.state === "failed" || row.state === "queued" ? 1 : 3;
+};
 
 /** When the row reached its current state. */
 const stateSinceOf = (row: Row): string => {
@@ -43,12 +74,16 @@ const releaseManagerBrief = (
   owed: ReadonlyArray<{ readonly fromTitle: string }>,
   nowMs: number,
 ): string => {
-  const open = rows.filter((row) => row.state !== "shipped");
+  const open = rows
+    .filter((row) => row.state !== "shipped")
+    .toSorted(
+      (a, b) => priority(a, nowMs) - priority(b, nowMs) || b.updatedAt.localeCompare(a.updatedAt),
+    );
   const listed = open
     .slice(0, LISTED)
     .map(
       (row) =>
-        `#${row.pr} ${row.state} ${ago(Date.parse(stateSinceOf(row)), nowMs)}${row.note ? ` (${row.note.slice(0, 60)})` : ""}`,
+        `#${row.pr} ${row.state} ${ago(Date.parse(stateSinceOf(row)), nowMs)}${row.dependency ? ` (${describeHold(row).slice(0, 160)})` : row.note ? ` (${row.note.slice(0, 60)})` : ""}`,
     );
   const more = open.length > LISTED ? `, +${open.length - LISTED} more` : "";
   const queue =
@@ -90,6 +125,18 @@ export const releaseManagerBriefFor = Effect.fn("t4.releaseManagerBriefFor")(fun
   return releaseManagerBrief(rows, owed, now);
 });
 
+export const dependencyFields = (row: Row) => {
+  const d = row.dependency;
+  return d
+    ? {
+        blockedBy: d.blockedBy,
+        nextAction: d.nextAction,
+        managerThreadId: d.managerThreadId,
+        outcome: d.outcome,
+      }
+    : {};
+};
+
 /** A queue row as release_queue returns it by default: ~200 bytes. */
 export const compactEntry = (
   row: Row,
@@ -99,6 +146,7 @@ export const compactEntry = (
 ) => {
   const owner = row.ownerThreadId === null ? undefined : world.byId.get(row.ownerThreadId);
   return {
+    ...dependencyFields(row),
     pr: row.pr,
     state: row.state,
     since: ago(Date.parse(stateSinceOf(row)), nowMs),
@@ -149,7 +197,7 @@ export const releaseNotice = (
 };
 
 /** What a thread waiting on someone else's PR hears (AI-93). */
-export const waiterNotice = (
+const waiterNotice = (
   state: "staging" | "shipped" | "failed" | "dropped",
   row: Pick<Row, "pr" | "title" | "note">,
   projectTitle: string,
@@ -166,6 +214,96 @@ export const waiterNotice = (
       return `release: ${what}, which you were waiting on, left the release queue and will not ship from it${row.note ? ` (${row.note})` : ""}. You are no longer waiting on it.`;
   }
 };
+
+/** Manual reports and the deploy watch commit the same pending deliveries with the state change. */
+export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual?: {
+  batch: string;
+  header: string;
+  wakes: (id: string) => Effect.Effect<string>;
+}) {
+  const store = yield* T4Store.T4Store;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* Project.ProjectService;
+  const delivery = yield* T4Delivery.T4Delivery;
+  const now = yield* Clock.currentTimeMillis;
+  const pending = yield* store.pendingReleaseNotices(manual?.batch);
+  const notified: string[] = [];
+  const notes: string[] = [];
+  if (!pending.length) return { notified, notes };
+  const managers = yield* store.releaseManagers();
+  const groups = Map.groupBy(pending, (r) =>
+    JSON.stringify([r.batch, r.projectId, r.threadId, r.state, r.owner ? "owner" : r.pr]),
+  );
+  for (const rows of groups.values()) {
+    const first = rows[0]!;
+    const target = yield* threads
+      .getThreadShell(ThreadId.make(first.threadId))
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (target === undefined) continue;
+    if (target === null || target.deletedAt !== null || isRetired(target)) {
+      yield* store.finishReleaseNotices(rows);
+      notes.push(`Closed recipient for #${first.pr}, notice retired`);
+      continue;
+    }
+    if (target.pendingRuntimeRequest || stateOf(target, now) === "snoozed") continue;
+    const prs = rows.map((r) => r.pr);
+    const manager = managers.get(first.projectId) ?? first.sender ?? undefined;
+    let text: string;
+    if (first.owner) {
+      const body = first.body ?? releaseNotice(first.state, prs, joinReleaseNotes(rows));
+      text =
+        (manual?.header ?? "(From t4's release watch, not the user) ") +
+        body +
+        (manual ? yield* manual.wakes(target.id) : "");
+    } else {
+      const project = yield* projects
+        .getById(ProjectId.make(first.projectId))
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      text = waiterNotice(
+        first.state,
+        first,
+        Option.getOrUndefined(project)?.title ?? first.projectId,
+      );
+    }
+    const stillCurrent = store.pendingReleaseNotices(first.batch).pipe(
+      Effect.map((current) =>
+        rows.every((r) =>
+          current.some(
+            (c) =>
+              c.projectId === r.projectId &&
+              c.pr === r.pr &&
+              c.threadId === r.threadId &&
+              c.owner === r.owner,
+          ),
+        ),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+    const sent = yield* delivery
+      .deliver({
+        target,
+        text,
+        patient: true,
+        notice: true,
+        force: true,
+        stillCurrent,
+        deliveryKey: `release:${first.batch}:${first.state}:${first.owner}:${prs.join(",")}`,
+        ...(manual && first.sender
+          ? { senderThreadId: ThreadId.make(first.sender) }
+          : { createdBy: "system", creationSource: "server" }),
+      })
+      .pipe(Effect.result);
+    if (Result.isFailure(sent)) {
+      notes.push(`Will retry #${first.pr} for "${target.title}"`);
+      continue;
+    }
+    yield* store.finishReleaseNotices(rows, manager);
+    notified.push(
+      `${first.state}${first.owner ? "" : " (waiting)"}: "${target.title}" (${prs.map((pr) => "#" + pr).join(", ")})`,
+    );
+  }
+  return { notified, notes };
+});
 
 // AI-177: owners no longer hear "still queued / still on staging" (the stale sweep went); the
 // release watch (T4ReleaseWatch.ts) tells them when their PR is live.

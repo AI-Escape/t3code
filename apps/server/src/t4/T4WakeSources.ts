@@ -45,7 +45,7 @@ export interface WakeSources {
 }
 
 /** Release states still on the way to production: their notices wake the owner. */
-const IN_FLIGHT = new Set(["queued", "merged", "staging", "held"]);
+const IN_FLIGHT = new Set(["queued", "merged", "staging"]);
 
 type Shell = Pick<
   OrchestrationV2ThreadShell,
@@ -80,7 +80,9 @@ export interface WakeInputs {
   readonly handoffs: ReadonlyArray<
     Pick<T4Store.T4Handoff, "fromThreadId" | "toThreadId" | "kind" | "summary">
   >;
-  readonly releases: ReadonlyArray<Pick<T4Store.T4ReleaseRow, "ownerThreadId" | "pr" | "state">>;
+  readonly releases: ReadonlyArray<
+    Pick<T4Store.T4ReleaseRow, "ownerThreadId" | "pr" | "state" | "dependency">
+  >;
   readonly waitingOn: ReadonlyArray<{ readonly pr: number }>;
   readonly settling: boolean;
 }
@@ -134,7 +136,9 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
     }
   }
   for (const row of input.releases) {
-    if (row.ownerThreadId === id && IN_FLIGHT.has(row.state)) {
+    if (row.dependency?.managerThreadId === id) {
+      sources.push({ kind: "release", detail: clip(`#${row.pr} ${row.dependency.nextAction}`) });
+    } else if (row.ownerThreadId === id && (IN_FLIGHT.has(row.state) || row.dependency)) {
       sources.push({ kind: "release", detail: `PR #${row.pr} ${row.state}` });
     }
   }
@@ -182,7 +186,7 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
     replyWatches: replyWatch._tag === "Some" ? yield* replyWatch.value.watches : [],
     handoffs: yield* store.openHandoffs([threadId]).pipe(Effect.orElseSucceed(() => [])),
     releases: yield* store
-      .releaseQueue({ ownerThreadId: threadId })
+      .releaseQueue({ wakeThreadId: threadId })
       .pipe(Effect.orElseSucceed(() => [])),
     waitingOn: yield* store.releaseWaiters({ threadId }).pipe(Effect.orElseSucceed(() => [])),
     settling: (yield* store.settleRequests().pipe(Effect.orElseSucceed(() => new Map()))).has(

@@ -67,6 +67,21 @@ it.effect("reports an open release-manager handoff even without a watched or que
     assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
     yield* store.settleHandoffs({ fromThreadId: "t1", toThreadId: "rm" });
     assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+    const hold = { projectId, ownerThreadId: "t1", pr: 6332, state: "held" } as const;
+    yield* store.updateRelease({
+      ...hold,
+      dependency: {
+        managerThreadId: "rm",
+        blockedBy: { pr: 6201, project: projectId },
+        nextAction: "Assign slot",
+      },
+    });
+    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, [
+      { kind: "release", detail: "#6332 Assign slot" },
+    ]);
+    yield* store.updateRelease(hold);
+    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
+    assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
   }).pipe(Effect.provide(layer));
 });
 
@@ -147,11 +162,33 @@ describe("wakeSourcesOf", () => {
             { ownerThreadId: "t1", pr: 1, state: "staging" },
             { ownerThreadId: "t1", pr: 2, state: "shipped" },
             { ownerThreadId: "t2", pr: 3, state: "queued" },
+            { ownerThreadId: "t1", pr: 5, state: "held" },
           ],
           waitingOn: [{ pr: 4 }],
         }),
       ),
       ["release", "release"],
+    );
+  });
+
+  it("advertises the slot assignment to its manager even after the handoff was answered", () => {
+    const dependency = {
+      id: "hold",
+      managerThreadId: "t1",
+      blockedBy: { pr: 6201, project: "app" },
+      nextAction: "Assign a slot",
+      since: "2026-12-01",
+    };
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          releases: [
+            { ownerThreadId: "t2", pr: 6332, state: "held", dependency },
+            { ownerThreadId: "t2", pr: 4424, state: "held" },
+          ],
+        }),
+      ).sources,
+      [{ kind: "release", detail: "#6332 Assign a slot" }],
     );
   });
 
