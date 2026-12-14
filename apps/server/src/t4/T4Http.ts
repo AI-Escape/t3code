@@ -369,6 +369,8 @@ export const layer = Layer.mergeAll(
               failing: w.failures > 0 ? w.lastError : null,
               // AI-166: following a conversation, not waiting for one answer.
               follow: w.follow === true,
+              // AI-429: parsed email thread id / sender addresses for inbox attribution.
+              email: T4ReplyWatch.parseEmailWatchTarget(w),
             })),
           ),
         ),

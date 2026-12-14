@@ -122,6 +122,107 @@ export const parseDuration = (text: string): number | null => {
 export const defaultEvery = (deadlineMs: number) =>
   deadlineMs <= 3 * 3_600_000 ? MIN_EVERY_MS : 5 * MIN_EVERY_MS;
 
+export interface EmailWatchTarget {
+  readonly thread: string | null;
+  readonly from: ReadonlyArray<string>;
+}
+
+/** Minimal POSIX shell tokenizer for reading `email replies` flags back out of a saved watch. */
+const shellTokens = (command: string): Array<string> => {
+  const tokens: Array<string> = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === "\\" && i + 1 < command.length) {
+        const next = command[i + 1]!;
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          current += next;
+          i++;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      current += command[i + 1]!;
+      inToken = true;
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(current);
+  return tokens;
+};
+
+/**
+ * AI-429: extract the watched email thread message id and/or sender addresses from a reply watch's
+ * `email replies` check command so the dashboard can attribute active watches to inbox rows.
+ */
+export const parseEmailWatchTarget = (w: Pick<Watch, "via" | "check">): EmailWatchTarget | null => {
+  const check = w.check.trim();
+  if (w.via !== "email" && !/\bemail\s+replies\b/.test(check)) return null;
+  const tokens = shellTokens(check);
+  let start = 0;
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    if (tokens[i] === "email" && tokens[i + 1] === "replies") {
+      start = i + 2;
+      break;
+    }
+  }
+  if (start === 0 && w.via !== "email") return null;
+  let thread: string | null = null;
+  const fromSet = new Set<string>();
+  const addFrom = (raw: string) => {
+    for (const part of raw.split(",")) {
+      const addr = part.trim().toLowerCase();
+      if (addr.includes("@")) fromSet.add(addr);
+    }
+  };
+  for (let i = start; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === "--thread" && i + 1 < tokens.length) {
+      const val = tokens[++i]!.trim();
+      if (val) thread = val;
+    } else if (tok.startsWith("--thread=")) {
+      const val = tok.slice("--thread=".length).trim();
+      if (val) thread = val;
+    } else if (tok === "--from" && i + 1 < tokens.length) {
+      addFrom(tokens[++i]!);
+    } else if (tok.startsWith("--from=")) {
+      addFrom(tok.slice("--from=".length));
+    }
+  }
+  const from = [...fromSet];
+  return thread !== null || from.length > 0 ? { thread, from } : null;
+};
+
 const clip = (text: string, cap: number) =>
   text.length > cap ? `${text.slice(0, cap)}\n[cut at ${cap.toLocaleString()} characters]` : text;
 
