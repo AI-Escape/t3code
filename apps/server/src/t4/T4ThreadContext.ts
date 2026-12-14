@@ -409,6 +409,294 @@ function disposition(text: string) {
   return { identifiers, action };
 }
 
+const VERIFICATION_BLOCKER =
+  /\b(?:must|should|shall|will|won't|would|cannot|can't|needs?\s+to|has\s+to|have\s+to|require[ds]?|todo|tbd|pending|remaining|unresolved|still\s+(?:need|open|pending)|not\s+yet|unverified|untested|failed|failing|broken|blocked|including|except|unless|before|until)\b/i;
+
+const IMPERATIVE_START =
+  /^(?:also|and|plus|add|build|check|choose|compare|confirm|create|deliver|demonstrate|deploy|ensure|fix|get|handle|implement|include|keep|lead|make|merge|migrate|move|open|preserve|prevent|prove|record|release|remove|replace|research|restore|retain|run|ship|show|support|test|update|use|verify)\b/i;
+
+const VERIFICATION_START =
+  /^(?:verified|checked|tested|confirmed|proved|proven|approved|shipped|released|merged|deployed|passed|completed|recorded|captured|validated|reproduced|live|done)\b/i;
+
+const VERIFICATION_SUBJECT =
+  /\b(?:checks?|tests?|suites?|builds?|lint|typecheck|ci|pr\s*#\d+|commit\s+[0-9a-f]{7,}|walkthroughs?|screenshots?|proofs?|smoke|probes?|commands?|requests?|reads?|endpoints?|files?|assets?|pages?|screens?|layouts?|controls?|shortcuts?|release|deploy(?:ment)?)\b/i;
+
+const VERIFICATION_VERB =
+  /\b(?:passed|verified|confirmed|succeeded|matched|loaded|showed|ran|shipped|merged|deployed|released|approved|captured|recorded|completed|worked)\b/i;
+
+function isVerificationNote(clause: string): boolean {
+  const text = clause
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .trim();
+  if (!text || VERIFICATION_BLOCKER.test(text) || IMPERATIVE_START.test(text)) return false;
+  if (VERIFICATION_START.test(text)) return true;
+  return VERIFICATION_SUBJECT.test(text) && VERIFICATION_VERB.test(text);
+}
+
+/**
+ * Strip trailing past-tense verification notes from a normalized checklist task so appending,
+ * rewording, or moving verification evidence into prose keeps the requirement identity stable.
+ * Must stay identical to `defaults/lib/t4-completion-evidence.mts`.
+ */
+export function normalizeOutcomeText(raw: string): string {
+  let current = raw
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\p{Cf}/gu, "")
+    .replaceAll("**", "")
+    .replaceAll("`", "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/[.!?]$/, "")
+    .trimEnd();
+  while (current) {
+    let next: string | undefined;
+    const paren = /^(.+\S)\s*\(([^()]+)\)$/.exec(current);
+    if (paren && isVerificationNote(paren[2]!)) {
+      next = paren[1]!.replace(/[.!?]+$/, "").trimEnd();
+    }
+    if (!next) {
+      const sentence = /^(.+\S)[.!?]\s+([^.!?]+)$/.exec(current);
+      if (
+        sentence &&
+        !/(?:^|\s)(?:e\.g|i\.e|etc|vs)$/i.test(sentence[1]!) &&
+        isVerificationNote(sentence[2]!)
+      ) {
+        next = sentence[1]!.replace(/[.!?]+$/, "").trimEnd();
+      }
+    }
+    if (!next) {
+      const matches = [...current.matchAll(/(?:[—–:;]\s+|\s+-\s+)/g)];
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const match = matches[i]!;
+        const prefix = current.slice(0, match.index).trimEnd();
+        const suffix = current.slice(match.index + match[0].length);
+        if (prefix && isVerificationNote(suffix)) {
+          next = prefix.replace(/[.!?]+$/, "").trimEnd();
+          break;
+        }
+      }
+    }
+    if (!next || !/[\p{L}\p{N}]/u.test(next) || next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+const CONTROL_OPTION =
+  /^(?:approve|changes needed|decline|reject|run it|change something|cancel|continue|got it|acknowledged|ok(?:ay)?|yes|no|not yet|it'?s in place|remind me later|wait|skip|dismiss|other|stop|pause|proceed|ship it|looks good|done|keep open|close)$/i;
+
+const CHOICE_QUALIFIER =
+  /^(?:the\s+)?(?:(?:option|choice|design|layout|variant|plan|approach)\s+)?/i;
+const CHOICE_SUFFIX = /\s+(?:one|option|design|layout|variant|plan|approach)$/i;
+const CHOICE_LEAD =
+  /^(?:(?:actually|wait|hmm|well|hey|oh|no|nah|instead|so|ok(?:ay)?|alright|on second thought)\s*,?\s*)+/i;
+const CHOICE_TAIL = /(?:\s*,?\s*(?:please|now|actually|though|then|thanks?))*$/i;
+const CHOICE_ACTION =
+  /^(?:(?:let'?s|we(?:'ll| should| can| could| might)?|i(?:'d| will|'ll| want to| would rather| think we should| think i'll)?|can we|could we|should we|please|just|[a-z][a-z'’-]{0,20}(?:\s+and\s+(?:i|me|[a-z][a-z'’-]{0,20}))?)\s+)*(?:go(?:ing)?\s+with|do(?:ing)?|use|using|pick(?:ing|ed)?|choose|choosing|chose|select(?:ing|ed)?|build(?:ing)?|try(?:ing)?|take|taking|switch(?:ing|ed)?(?:\s+from\s+(.+?))?\s+to|change(?:d|ing)?(?:\s+from\s+(.+?))?\s+to|move(?:\s+from\s+(.+?))?\s+to|prefer(?:s|red)?|like[sd]?|want(?:s|ed)?|think(?:ing)?(?:\s+we\s+should\s+(?:go\s+with|do|use|pick))?)\s+(.+)$/i;
+const CHOICE_RATIONALE =
+  /^(?:(?:actually|well|apparently|turns out)\s*,?\s*)?(?:i|we|she|he|they|[a-z][a-z'’-]{0,20}(?:\s+and\s+(?:i|[a-z][a-z'’-]{0,20}))?)\s+(?:(?:decided|said|thinks?|thought|feels?|felt)\s+(?:(?:that\s+)?(?:i|we|she|he|they)\s+)?)?(?:like[sd]?|prefer(?:s|red)?|want(?:s|ed)?|loved?|picked|chose)\s+(?:the\s+(?:first|second|third|fourth|fifth|sixth|last|other|final|new)\s+(?:one|option|design|layout|variant)|that\s+one|this\s+one|(.+))(?:\s+(?:best|better|more|most|instead))?$/i;
+const ORDINAL_REF =
+  /^the\s+(?:first|second|third|fourth|fifth|sixth|last|other|previous|initial|earlier)\s+(?:one|option|design|layout|variant)$/i;
+
+export interface OfferedAlternatives {
+  readonly codes: ReadonlySet<string>;
+  readonly titles: ReadonlySet<string>;
+  readonly labels: ReadonlySet<string>;
+}
+
+function normalizeChoiceLabel(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replaceAll("’", "'")
+    .replace(/\s*\(recommended\)\s*$/i, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .trim();
+}
+
+/** Extract explicitly offered non-control alternatives from a Plan or Question card. */
+export function offeredAlternatives(
+  questions: NonNullable<ContextItem["questions"]>,
+): OfferedAlternatives | undefined {
+  const codes = new Set<string>();
+  const titles = new Set<string>();
+  const labels = new Set<string>();
+  let distinctOptions = 0;
+
+  for (const q of questions) {
+    const hdr = (q.header ?? "").trim().toLowerCase();
+    if (hdr !== "plan" && hdr !== "question") continue;
+
+    for (const opt of q.options ?? []) {
+      const cleaned = normalizeChoiceLabel(opt.label ?? "");
+      if (!cleaned || CONTROL_OPTION.test(cleaned)) continue;
+      distinctOptions++;
+      labels.add(cleaned);
+      const letter = /^(?:option\s+)?([a-h])(?:\s*[·:\-–—.)]\s*(.+))?$/i.exec(cleaned);
+      if (letter) {
+        codes.add(letter[1]!.toLowerCase());
+        const title = letter[2]?.trim();
+        if (title && title.length >= 3) titles.add(title);
+        continue;
+      }
+      const digit = /^(?:option\s+)?([1-9])(?:\s*[·:\-–—.)]\s*(.+))?$/i.exec(cleaned);
+      if (digit) {
+        codes.add(digit[1]!);
+        const title = digit[2]?.trim();
+        if (title && title.length >= 3) titles.add(title);
+        continue;
+      }
+      if (cleaned.length >= 3) titles.add(cleaned);
+    }
+
+    const rawQuestion = q.question ?? "";
+    for (const match of rawQuestion.matchAll(
+      /\b([A-H])(?:\s*,\s*([A-H]))+(?:\s*,?\s*(?:or|and)\s+([A-H]))?\b/g,
+    )) {
+      for (const letter of match[0].match(/\b[A-H]\b/g) ?? []) codes.add(letter.toLowerCase());
+    }
+    for (const match of rawQuestion.matchAll(/\b([A-H])\s+or\s+([A-H])\b/g)) {
+      codes.add(match[1]!.toLowerCase());
+      codes.add(match[2]!.toLowerCase());
+    }
+    for (const match of rawQuestion.matchAll(/\b([A-H])\s*(?:[-–—]|to|through)\s*([A-H])\b/g)) {
+      const start = match[1]!.charCodeAt(0);
+      const end = match[2]!.charCodeAt(0);
+      if (end > start && end - start <= 7) {
+        for (let c = start; c <= end; c++) codes.add(String.fromCharCode(c).toLowerCase());
+      }
+    }
+    for (const match of rawQuestion.matchAll(
+      /\b(?:option|choice|design|layout|variant|plan|reply(?:\s+with)?)\s+([A-H])\b/g,
+    )) {
+      codes.add(match[1]!.toLowerCase());
+    }
+    if ([...codes].some((c) => /^[1-9]$/.test(c))) {
+      for (const match of rawQuestion.matchAll(
+        /\b([1-9])(?:\s*,\s*([1-9]))+(?:\s*,?\s*(?:or|and)\s+([1-9]))?\b/g,
+      )) {
+        for (const digit of match[0].match(/\b[1-9]\b/g) ?? []) codes.add(digit);
+      }
+      for (const match of rawQuestion.matchAll(/\b([1-9])\s*(?:[-–—]|to|through)\s*([1-9])\b/g)) {
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        if (end > start && end - start <= 8) {
+          for (let n = start; n <= end; n++) codes.add(String(n));
+        }
+      }
+    }
+  }
+
+  if (Math.max(distinctOptions, codes.size, titles.size) < 2) return undefined;
+  return { codes, titles, labels };
+}
+
+function matchAlternativeRef(
+  rawPhrase: string,
+  offered: OfferedAlternatives,
+  allowBareLowerA: boolean,
+): string | undefined {
+  const trimmed = rawPhrase
+    .trim()
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+    .trim();
+  if (!trimmed) return undefined;
+  const normalized = normalizeChoiceLabel(trimmed);
+  if (offered.labels.has(normalized)) return normalized;
+  if (offered.titles.has(normalized)) return normalized;
+
+  const hasQualifier = /^(?:the\s+)?(?:option|choice|design|layout|variant|plan|approach)\s+/i.test(
+    trimmed,
+  );
+  const stripped = normalized.replace(CHOICE_QUALIFIER, "").replace(CHOICE_SUFFIX, "").trim();
+  if (!stripped) return undefined;
+  if (offered.labels.has(stripped)) return stripped;
+  if (offered.titles.has(stripped)) return stripped;
+  if (offered.codes.has(stripped)) {
+    if (stripped === "a" && !hasQualifier && !allowBareLowerA && trimmed === "a") return undefined;
+    return stripped;
+  }
+  return undefined;
+}
+
+/** True only when every clause in `rawText` selects a single offered alternative without adding work. */
+export function isChoiceOfAlternative(rawText: string, offered: OfferedAlternatives): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > 240) return false;
+  if (/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/m.test(trimmed)) return false;
+  if (/\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/.test(trimmed)) return false;
+  if (/\b(?:both|mix|combine|combining|blend|hybrid|merge)\b/i.test(trimmed)) return false;
+
+  const sentences = trimmed
+    .replaceAll("’", "'")
+    .split(/[.!?\n]+/)
+    .flatMap((part) => part.split(/(?:,\s*|\s+)(?:so|then)\s+|;\s+/i))
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!sentences.length) return false;
+
+  let chosen: string | undefined;
+  for (const clause of sentences) {
+    const low = clause.toLowerCase();
+    if (conversational(low)) continue;
+
+    let body = clause.replace(CHOICE_LEAD, "").replace(CHOICE_TAIL, "").trim();
+    const replaceTail = /\s+(?:instead(?:\s+of\s+(.+))?|over\s+(.+)|not\s+(.+))$/i.exec(body);
+    if (replaceTail) {
+      const replaced = (replaceTail[1] ?? replaceTail[2] ?? replaceTail[3])?.trim();
+      if (
+        replaced &&
+        !ORDINAL_REF.test(replaced.toLowerCase()) &&
+        !matchAlternativeRef(replaced, offered, false)
+      )
+        return false;
+      body = body.slice(0, replaceTail.index).trim();
+    }
+
+    const direct = matchAlternativeRef(body, offered, sentences.length === 1);
+    if (direct) {
+      if (chosen && chosen !== direct) return false;
+      chosen = direct;
+      continue;
+    }
+
+    const action = CHOICE_ACTION.exec(body);
+    if (action) {
+      const replaced = (action[1] ?? action[2] ?? action[3])?.trim();
+      const validReplaced =
+        !replaced ||
+        ORDINAL_REF.test(replaced.toLowerCase()) ||
+        Boolean(matchAlternativeRef(replaced, offered, false));
+      const target = validReplaced ? matchAlternativeRef(action[4]!, offered, false) : undefined;
+      if (target) {
+        if (chosen && chosen !== target) return false;
+        chosen = target;
+        continue;
+      }
+    }
+
+    const rationale = CHOICE_RATIONALE.exec(body);
+    if (rationale) {
+      const ref = rationale[1]?.trim();
+      if (ref) {
+        const target = matchAlternativeRef(ref, offered, false);
+        if (!target) return false;
+        if (chosen && chosen !== target) return false;
+        chosen = target;
+      }
+      continue;
+    }
+
+    return false;
+  }
+
+  return chosen !== undefined;
+}
+
 // Require the entire direct message to be a checklist. Excerpts, quoted examples,
 // unmatched prose and agent-provided options cannot designate outcomes.
 function intendedOutcomes(text: string) {
@@ -425,16 +713,7 @@ function intendedOutcomes(text: string) {
     }
     const task = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(\S.*)$/.exec(line);
     if (!id || !task) return;
-    const value = task[2]!
-      .normalize("NFKC")
-      .toLowerCase()
-      .replace(/\p{Cf}/gu, "")
-      .replaceAll("**", "")
-      .replaceAll("`", "")
-      .replace(/\s+/gu, " ")
-      .trim()
-      .replace(/[.!?]$/, "")
-      .trimEnd();
+    const value = normalizeOutcomeText(task[2]!);
     if (!/[\p{L}\p{N}]/u.test(value)) return;
     result[id]!.push(value);
   }
@@ -449,6 +728,7 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     readonly store?: Pick<T4StoreShape, "meta">;
     readonly through?: string;
     readonly links?: ReadonlyArray<T4IssueLink>;
+    readonly earliestDeliveryAt?: ReadonlyMap<string, string>;
   } = {},
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -456,6 +736,19 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
   const before = new Map<string, number>(ids.map((id) => [id, Number.MAX_SAFE_INTEGER]));
   const cards = new Map<string, CompletionIntent>();
   const ignored = new Set<string>();
+  const precedingCard = Effect.fnUntraced(function* (threadId: string, ordinal: number) {
+    const [row] = yield* sql<{ readonly payload: string | null }>`
+      SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
+      FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${threadId} AND ordinal < ${ordinal}
+        AND type = 'user_input_request'
+        AND status IN ('completed', 'pending', 'running', 'waiting')
+      ORDER BY ordinal DESC LIMIT 1
+    `.pipe(NodeSqliteClient.readOnly);
+    if (!row?.payload) return undefined;
+    const decoded = Option.getOrUndefined(decodeItem(row.payload));
+    return decoded ? contextItemOf(decoded) : undefined;
+  });
   const rememberNeutral = (text: string) => {
     const key = text.replace(/[ .!?]+$/, "");
     if (
@@ -523,6 +816,7 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
       if (item.type !== "user_message") {
         const at = iso(item.completedAt ?? item.updatedAt);
         if (options.through && at > options.through) continue;
+        const deliveryCutoff = options.earliestDeliveryAt?.get(id);
         const answers = item.questionAnswer?.answers;
         for (const q of item.questions ?? []) {
           const answer = answerText(answers?.[q.id] ?? answers?.[q.question ?? ""]).trim();
@@ -532,8 +826,13 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
             q.options?.some((option) => option.label === answer)
           )
             continue;
-          const intent = direction(answer);
-          if (intent === "none") rememberNeutral(answer);
+          let intent = direction(answer);
+          if (intent === "work" && (!deliveryCutoff || at <= deliveryCutoff)) {
+            const offered = offeredAlternatives([q]);
+            if (offered && isChoiceOfAlternative(answer, offered)) intent = "none";
+          } else if (intent === "none") {
+            rememberNeutral(answer);
+          }
           if ((intent === "pause" || intent === "work") && at > (cards.get(id)?.at ?? ""))
             cards.set(id, { intent, at });
         }
@@ -567,7 +866,19 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           intendedOutcomes(text.slice(split + 1)))
       )
         continue;
-      const intent = direction(text);
+      let intent = direction(text);
+      const deliveryCutoff = options.earliestDeliveryAt?.get(id);
+      if (
+        intent === "work" &&
+        !narrowing.test(text) &&
+        !intendedOutcomes(text) &&
+        text.trim().length <= 240 &&
+        (!deliveryCutoff || at <= deliveryCutoff)
+      ) {
+        const priorCard = yield* precedingCard(id, item.ordinal);
+        const offered = priorCard?.questions ? offeredAlternatives(priorCard.questions) : undefined;
+        if (offered && isChoiceOfAlternative(text, offered)) intent = "none";
+      }
       if (
         intent === "pause" ||
         intent === "stop" ||
@@ -577,7 +888,8 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         )
       ) {
         if (at > (controls.get(id)?.at ?? "")) controls.set(id, { intent, at });
-      } else if (intent === "none" && text === item.text) rememberNeutral(text);
+      } else if (intent === "none" && text === item.text && direction(text) === "none")
+        rememberNeutral(text);
       if (intent === "none" || intent === "pause") continue;
       const latest = at > previous.at ? { intent, at } : previous;
       if (intent !== "work") {

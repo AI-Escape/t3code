@@ -225,6 +225,14 @@ const Migration0008 = Effect.gen(function* () {
   yield* sql`CREATE INDEX t4_release_owner ON t4_release_queue (owner_thread_id, state, shipped_at)`;
 });
 
+// Checklist outcome IDs now strip trailing verification notes before hashing (AI-419).
+// Reset pre-upgrade baselines once so stale raw-line hashes cannot block already-verified issues;
+// open markers, forks, holds, and live Linear/history rechecks remain intact.
+const Migration0009 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`DELETE FROM t4_meta WHERE key >= 'completion-baseline:' AND key < 'completion-baseline;'`;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -234,6 +242,7 @@ const t4MigrationEntries = [
   [6, "T4KeepOpen", Migration0006],
   [7, "T4ReleaseHistory", Migration0007],
   [8, "T4DeployedRevision", Migration0008],
+  [9, "ResetUnnormalizedCompletionBaselines", Migration0009],
 ] as const;
 
 const run = Migrator.make({});

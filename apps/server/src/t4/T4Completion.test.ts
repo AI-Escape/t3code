@@ -24,7 +24,12 @@ import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { recovery, ReleaseVerifier, type VerificationEvidence } from "./T4Completion.ts";
+import {
+  isScopeRefusal,
+  recovery,
+  ReleaseVerifier,
+  type VerificationEvidence,
+} from "./T4Completion.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Http from "./T4Http.ts";
@@ -34,6 +39,11 @@ import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 
 const id = ThreadId.make("pm:demo");
+const expectScope = (reason: string | undefined, detail?: string | RegExp) => {
+  expect(isScopeRefusal(reason), String(reason)).toBe(true);
+  if (typeof detail === "string") expect(reason).toContain(detail);
+  else if (detail) expect(reason).toMatch(detail);
+};
 const peer = ThreadId.make("child:demo");
 const projectId = ProjectId.make("t4:isolated");
 const at = (hour: number) =>
@@ -136,6 +146,48 @@ const fixture = Effect.fn("completion.fixture")(function* () {
           };
     return sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
       (${target}, ${hour}, ${item.type}, 'completed', ${encode(item)})`;
+  };
+  const card = (
+    hour: number,
+    header: string,
+    question: string,
+    options: ReadonlyArray<string>,
+    answer: string,
+    target = id,
+  ) => {
+    const item = {
+      id: `card-${hour}`,
+      threadId: target,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: hour,
+      status: "completed",
+      title: null,
+      startedAt: at(hour),
+      updatedAt: at(hour),
+      completedAt: at(hour),
+      type: "user_input_request",
+      requestId: `req-${hour}`,
+      questions: [
+        {
+          id: "q",
+          header,
+          question,
+          options: options.map((label) => ({ label, description: label })),
+        },
+      ],
+      questionAnswer: {
+        requestId: `req-${hour}`,
+        answers: { q: answer },
+        attachmentsByQuestionId: {},
+      },
+    };
+    return sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
+      (${target}, ${hour}, 'user_input_request', 'completed', ${encode(item)})`;
   };
   const shell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
     ...liveThreadShell(threadId, { activeRunId: null }),
@@ -286,7 +338,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
       fromTitle: "Demo",
       summary: "private",
     });
-  return { store, sql, state, boot, service, event, link, ask, shell };
+  return { store, sql, state, boot, service, event, card, link, ask, shell };
 });
 
 const layer = Layer.mergeAll(
@@ -310,13 +362,16 @@ it.effect(
       yield* event(19, "Stop this project", "agent");
       yield* event(20, "Approve", "answer");
       const guard = yield* service();
-      expect((yield* guard.request(state.shell).pipe(Effect.flip)).refused).toBe(recovery.scope);
+      expectScope(
+        (yield* guard.request(state.shell).pipe(Effect.flip)).refused,
+        "later user request",
+      );
       const marker = yield* store.meta(`completion-open:${id}`);
       expect(marker).toMatch(/"reason":"scope"/);
       expect(marker).not.toContain("milestones");
       yield* event(21, "Any update?");
       const restarted = yield* service();
-      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* restarted.refusal(state.shell), "later user request");
       expect(yield* store.meta(`completion-open:${id}`)).toBe(marker);
       Object.assign(state.issue, {
         total: 5,
@@ -329,12 +384,12 @@ it.effect(
           "qdzCkZ-9YwBHqySow02pTA",
         ],
       });
-      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* restarted.refusal(state.shell), "4 of 5 criteria unchecked");
       state.issue.checked = 5;
       state.issue.openChildren = 1;
-      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* restarted.refusal(state.shell), "1 open child");
       state.issue.openChildren = 0;
-      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* restarted.refusal(state.shell), "later user request");
       yield* TestClock.setTime(Date.parse(at(22)));
       yield* event(22, "I confirm DEMO-1 covers all requested outcomes.");
       yield* restarted.request(state.shell);
@@ -367,9 +422,9 @@ it.effect(
       yield* guard.sweep;
       expect(state.dispatched).toBe(0);
       yield* event(14, "Where are we at with this? Also cover the remaining environments.");
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell), "later user request");
       state.issue = { ...revised, ...firstTwo };
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell), "1 previously recorded outcome missing");
       const other = {
         identifier: "DEMO-2",
         provider: "linear",
@@ -393,10 +448,10 @@ it.effect(
         ],
       };
       state.stdout = encode({ version: 1, status: "ok", issues: [revised, unrelated] });
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell), "DEMO-1");
       yield* store.unlinkIssue({ ...other, identifier: "DEMO-1" });
       state.stdout = encode({ version: 1, status: "ok", issues: [unrelated] });
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell), "Previously linked issue(s) unlinked");
     }).pipe(Effect.provide(layer)),
 );
 
@@ -419,14 +474,14 @@ it.effect(
       yield* store.setMeta(key, encode({ original: [original.identifier], items: [original] }));
       const guard = yield* service();
       state.issue = { ...state.issue, ...milestones };
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell), "previously recorded outcome missing");
       const restarted = yield* service();
-      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* restarted.refusal(state.shell), "previously recorded outcome missing");
       state.issue = { ...state.issue, ...firstTwo };
       expect(yield* restarted.refusal(state.shell)).toBeUndefined();
       const upgraded = yield* store.meta(key);
       state.issue = { ...state.issue, ...milestones, checked: 2 };
-      expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* restarted.refusal(state.shell), "1 of 3 criteria unchecked");
       expect(
         yield* store.writeCompletion({
           threadId: id,
@@ -436,7 +491,10 @@ it.effect(
         }),
       ).toBe(false);
       state.issue = { ...state.issue, ...firstTwo };
-      expect(yield* (yield* service()).refusal(state.shell)).toBe(recovery.scope);
+      expectScope(
+        yield* (yield* service()).refusal(state.shell),
+        "1 previously recorded outcome missing",
+      );
       yield* event(
         24,
         "DEMO-1\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.",
@@ -484,8 +542,8 @@ it.effect("moves only the accepted checklist on a partial fork into existing wor
     }
     tasks.set("DEMO-1", { ...milestones, checked: 2 });
     tasks.set("DEMO-3", { ...withoutVerification, checked: 1 });
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
-    expect(yield* guard.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
+    expectScope(yield* guard.refusal(shell(peer)));
     const key = "completion-open:" + peer;
     const previous = yield* store.meta(key);
     const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(13) };
@@ -494,24 +552,24 @@ it.effect("moves only the accepted checklist on a partial fork into existing wor
     expect(combined).not.toBe(previous);
     yield* store.transferLinearIssues(fork);
     const fresh = yield* service();
-    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(shell(peer)));
     expect(yield* store.meta(key)).toBe(combined);
     tasks.set("DEMO-3", withoutVerification);
     tasks.set("DEMO-1", withoutVerification);
-    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(shell(peer)));
     expect(yield* fresh.refusal(state.shell)).toBeUndefined();
     tasks.set("DEMO-1", milestones);
     tasks.set("DEMO-3", firstTwo);
-    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(shell(peer)));
     tasks.set("DEMO-3", withoutVerification);
     expect(yield* fresh.refusal(shell(peer))).toBeUndefined();
     yield* event(16, assignment);
     yield* store.transferLinearIssues(fork);
-    expect(yield* fresh.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(state.shell), "Assigned issue(s) not linked");
     yield* event(17, "Defer DEMO-1.");
     expect(yield* fresh.refusal(state.shell)).toBeUndefined();
     yield* event(18, "Also verify the new export on mobile.");
-    expect(yield* fresh.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(state.shell), "later user request");
   }).pipe(Effect.provide(layer)),
 );
 
@@ -521,7 +579,7 @@ it.effect("preserves a newer verification marker and a late hold on the same bas
     const guard = yield* service();
     yield* link;
     state.issue.checked = 0;
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     const key = "completion-open:" + id;
     const prior = yield* store.meta(key);
     state.issue.checked = 1;
@@ -557,7 +615,7 @@ it.effect("does not install a late link observation or resurrect a transferred o
     yield* guard.capture(id, ["DEMO-1"], at(12));
     expect(yield* store.meta(`completion-baseline:${id}`)).toBeUndefined();
     state.duringRead = Effect.void;
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(14) };
     const marker = yield* store.meta(`completion-open:${id}`);
     state.duringRead = store.transferLinearIssues(fork).pipe(Effect.orDie);
@@ -569,7 +627,7 @@ it.effect("does not install a late link observation or resurrect a transferred o
     expect(yield* store.meta(`completion-open:${peer}`)).toBe(marker);
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
     yield* TestClock.setTime(Date.parse(at(20)));
-    expect(yield* guard.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(shell(peer)));
     yield* TestClock.setTime(Date.parse(at(21)));
     yield* event(21, "I confirm DEMO-1 covers all requested outcomes.", "user", peer);
     expect(yield* guard.refusal(shell(peer))).toBeUndefined();
@@ -604,7 +662,7 @@ it.effect(
       expect(yield* fresh.refusal(shell(child))).toBe(recovery.pause);
       yield* event(18, "Resume this project.", "user", child);
       yield* TestClock.setTime(Date.parse(at(19)));
-      expect(yield* fresh.refusal(shell(child))).toBe(recovery.scope);
+      expectScope(yield* fresh.refusal(shell(child)));
       yield* event(20, "DEMO-1 matches the entire scope.", "user", child);
       expect(yield* fresh.refusal(shell(child))).toBeUndefined();
       expect(yield* store.releaseQueue({ ownerThreadId: child, shippedSince: "" })).toHaveLength(0);
@@ -621,21 +679,21 @@ it.effect("keeps the same reminder after transfer until the requested outcomes c
     yield* store.updateRelease(delivery);
     state.issue.checked = 0;
     const guard = yield* service();
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     const first = yield* store.meta("completion-open:" + id);
     const fork = { sourceThreadId: id, targetThreadId: peer, forkedAt: at(14) };
     yield* store.transferLinearIssues(fork);
     yield* store.transferLinearIssues(fork);
     yield* event(15, "Any update on DEMO-1?", "user", peer);
     const fresh = yield* service();
-    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(shell(peer)));
     expect(yield* store.meta("completion-open:" + peer)).toBe(first);
     yield* event(16, "Did this ship? Include UTF-16 export as well.", "user", peer);
-    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(shell(peer)));
     const second = yield* store.meta("completion-open:" + peer);
     expect(second).not.toBe(first);
     Object.assign(state.issue, { ...firstTwo, checked: 0 });
-    expect(yield* fresh.refusal(shell(peer))).toBe(recovery.scope);
+    expectScope(yield* fresh.refusal(shell(peer)));
     expect(yield* store.meta("completion-open:" + peer)).not.toBe(second);
   }).pipe(Effect.provide(layer)),
 );
@@ -658,11 +716,11 @@ it.effect("keeps new work on the current owner when it cites another owner's iss
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
     yield* event(15, "Implement the new export and verify its signature. Compare with OTHER-9.");
     yield* TestClock.setTime(Date.parse(at(16)));
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     yield* event(17, "DEMO-1 covers all requested outcomes.");
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
     yield* event(18, "For DEMO-1 add support for UTF-16. See https://example.invalid/OTHER-9.");
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     expect((yield* store.issueLinks(id)).map((row) => row.identifier)).toEqual(["DEMO-1"]);
     expect((yield* store.issueLinks(peer)).map((row) => row.identifier)).toEqual(["OTHER-9"]);
   }).pipe(Effect.provide(layer)),
@@ -703,7 +761,7 @@ it.effect(
         33,
         "DEMO-2\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.",
       );
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
     }).pipe(Effect.provide(layer)),
 );
 
@@ -713,7 +771,7 @@ it.effect("uses a later direct deferral for local inspection until the assignmen
     yield* link;
     state.issue.checked = 0;
     const guard = yield* service();
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     const key = "completion-open:" + id;
     const marker = yield* store.meta(key);
     yield* event(13, "Defer DEMO-1.", "answer");
@@ -736,7 +794,7 @@ it.effect("uses a later direct deferral for local inspection until the assignmen
     expect((yield* restarted.inspect(state.shell)).reason).toBe("scope");
     expect(yield* store.meta(key)).toBe(marker);
     expect(state.calls).toBe(1);
-    expect(yield* restarted.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* restarted.refusal(state.shell));
   }).pipe(Effect.provide(layer)),
 );
 
@@ -749,7 +807,7 @@ it.effect("preserves work requested after the last deferral until a replacement 
     yield* TestClock.setTime(Date.parse(at(15)));
     const guard = yield* service();
     expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     expect(state.calls).toBe(0);
     const identifier = "DEMO-2";
     yield* store.linkIssue({
@@ -762,12 +820,12 @@ it.effect("preserves work requested after the last deferral until a replacement 
     });
     state.issue.identifier = identifier;
     yield* guard.capture(id, [identifier], at(15));
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     Object.assign(state.issue, {
       revision: "92d990b5fad9f0c2d732e91be18423d560a18ad5fe1f505b98e8978f62e35183",
       outcomes: ["Ki0bKGsrflNiYHZSOvF50Q"],
     });
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     yield* TestClock.setTime(Date.parse(at(16)));
     yield* event(16, "DEMO-2\n- [ ] Add support for UTF-8 text files and verify it.");
     const restarted = yield* service();
@@ -808,10 +866,10 @@ it.effect("checks every batch and respects only direct dispositions for the name
     yield* guard.capture(id, ids, at(12));
     const captured = yield* store.meta(`completion-baseline:${id}`);
     for (const identifier of ids) expect(captured).toContain('"' + identifier + '"');
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     const defer = "Defer " + ids.slice(12).join(", ") + ".";
     yield* event(13, defer, "agent");
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     yield* event(14, "Defer DEMO-113.");
     expect((yield* guard.inspect(state.shell)).reason).toBe("scope");
     yield* event(15, defer);
@@ -824,7 +882,7 @@ it.effect("checks every batch and respects only direct dispositions for the name
       18,
       "DEMO-101\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.",
     );
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
   }).pipe(Effect.provide(layer)),
 );
 
@@ -839,15 +897,15 @@ it.effect(
       const confirmation = "I confirm DEMO-1 covers all requested outcomes.";
       yield* event(14, confirmation);
       yield* TestClock.setTime(Date.parse(at(15)));
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       yield* event(16, confirmation, "answer");
       yield* event(17, "Example: " + confirmation);
       yield* TestClock.setTime(Date.parse(at(18)));
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       yield* event(19, "I do not confirm DEMO-1 covers all requested outcomes.");
       yield* event(20, "If all checks pass, DEMO-1 covers everything I asked for.");
       yield* TestClock.setTime(Date.parse(at(21)));
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       yield* event(22, "DEMO-1 covers everything I asked for.");
       yield* TestClock.setTime(Date.parse(at(23)));
       yield* guard.request(state.shell);
@@ -868,7 +926,7 @@ it.effect("requires the named assignment even when an existing issue has identic
     );
     const revised = { ...state.issue, ...milestones };
     state.issue = revised;
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     yield* store.linkIssue({
       threadId: id,
       identifier: "DEMO-2",
@@ -883,14 +941,14 @@ it.effect("requires the named assignment even when an existing issue has identic
       status: "ok",
       issues: [revised, { ...other, ...withoutVerification }],
     });
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     state.stdout = encode({ version: 1, status: "ok", issues: [revised, other] });
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
     yield* event(15, "Extend the project to every region using DEMO-2 as an example.");
     yield* TestClock.setTime(Date.parse(at(16)));
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     yield* event(17, "DEMO-2 matches the full scope.");
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     yield* event(18, "I confirm that DEMO-1 and DEMO-2 include everything I requested.");
     expect(yield* guard.refusal(state.shell)).toBeUndefined();
   }).pipe(Effect.provide(layer)),
@@ -901,14 +959,14 @@ it.effect("keeps active native goals open and permits finished unlinked work wit
     const { state, service, store } = yield* fixture();
     const guard = yield* service();
     state.shell = { ...state.shell, goal: { objective: "Deliver all changes", status: "active" } };
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     const key = "completion-open:" + id;
     const previous = yield* store.meta(key);
     expect(previous).not.toContain("Deliver all changes");
     expect(previous).toContain("9ce68ce5e52724535291d1492f0b611c0c5dd6132a579e2983c00816e8d52148");
     expect(previous).toContain('"only":true');
     expect(previous).toContain('"active":true');
-    expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+    expectScope(yield* guard.refusal(state.shell));
     expect(yield* store.meta(key)).toBe(previous);
     state.shell = {
       ...state.shell,
@@ -942,7 +1000,7 @@ it.effect("separates issue deferrals from an independently unfinished native goa
     const objective = "Verify delivery";
     for (const status of ["blocked", "usage_limited", "budget_limited", "active"] as const) {
       state.shell = { ...state.shell, goal: { objective, status } };
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       const marker = yield* store.meta("completion-open:" + id);
       expect(marker).toContain('"only":false');
       expect(marker).toContain('"active":' + (status === "active"));
@@ -971,14 +1029,14 @@ it.effect(
       expect((yield* guard.inspect(state.shell)).state).toBe("held");
       expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
       yield* event(16, "Only deliver the first milestone.");
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       state.issue.completed = true;
       expect(yield* guard.refusal(state.shell)).toBeUndefined();
       yield* event(17, "Resume the remaining work", "answer");
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       yield* event(18, "Resume the remaining work");
       yield* event(19, "[T3 Code: Stop this project]");
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       yield* event(20, "Stop");
       for (let i = 0; i < 16; i++) yield* event(21 + i, "Any updates?");
       const restarted = yield* service();
@@ -1100,7 +1158,7 @@ it.effect(
       expect(yield* guard.refusal(state.shell)).toBe(recovery.release);
       yield* store.updateRelease(delivery);
       state.issue.checked = 0;
-      expect(yield* guard.refusal(state.shell)).toBe(recovery.scope);
+      expectScope(yield* guard.refusal(state.shell));
       state.issue.checked = 1;
       yield* guard.request(state.shell);
       yield* guard.sweep;
@@ -1221,4 +1279,207 @@ it.effect("returns only local completion facts on the thread and Codex wake rout
     }
     expect(state.calls).toBe(0);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "allows Home PER-129 flow (switch to offered option F, UI approval, ship, verify) to close without a final question card",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, event, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(20)));
+      yield* event(
+        10,
+        "The home dashboard needs some user-friendly cleanup. Let me see five or six different variations.",
+      );
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "PER-129",
+        linkedAt: at(11),
+        title: "Simplify the Home landing page for everyday use",
+        url: null,
+      });
+      yield* card(
+        12,
+        "Plan",
+        "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
+        ["A · Section tabs (Recommended)", "B · Little house", "C · Today"],
+        "A · Section tabs (Recommended)",
+      );
+      yield* event(13, "Emelia decided she likes the last one, so I think F");
+      yield* card(
+        15,
+        "UI",
+        "Approve shipping F, the new Home screen with six illustrated shortcuts?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* store.updateRelease({ ...delivery, pr: 136, at: at(17) });
+      state.issue = { ...state.issue, identifier: "PER-129", ...milestones };
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+      yield* guard.request(state.shell);
+      yield* guard.sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "allows custom Plan-card choice of an offered alternative and clears stale pre-fix scopeAt",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, event, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(20)));
+      yield* event(10, "Compare six Home designs.");
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "PER-129",
+        linkedAt: at(11),
+        title: null,
+        url: null,
+      });
+      yield* card(
+        12,
+        "Plan",
+        "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
+        ["A · Section tabs (Recommended)", "B · Little house", "C · Today"],
+        "F",
+      );
+      state.issue = { ...state.issue, identifier: "PER-129", ...milestones };
+      // Simulate a pre-fix baseline carrying a stale scopeAt from the Plan choice.
+      yield* store.setMeta(
+        `completion-baseline:${id}`,
+        encode({
+          original: ["PER-129"],
+          items: [
+            {
+              identifier: "PER-129",
+              total: milestones.total,
+              revision: milestones.revision,
+              observedAt: at(14),
+              scopeAt: at(12),
+              confirmed: false,
+              required: milestones.outcomes,
+              requiredAt: at(14),
+            },
+          ],
+        }),
+      );
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+      yield* guard.request(state.shell);
+      yield* guard.sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  "choice plus extra work",
+  "choice with but modification",
+  "choice with second work sentence",
+  "unoffered option",
+  "switch after UI approval",
+  "switch after release shipped",
+] as const)(
+  "still blocks %s even after a Plan choice card, and rejects card-supplied confirmations",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { store, state, service, event, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(22)));
+      yield* event(10, "Compare six Home designs.");
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "PER-129",
+        linkedAt: at(11),
+        title: null,
+        url: null,
+      });
+      yield* card(
+        12,
+        "Plan",
+        "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
+        ["A · Section tabs (Recommended)", "B · Little house", "C · Today"],
+        "A · Section tabs (Recommended)",
+      );
+      if (scenario === "choice plus extra work") {
+        yield* event(13, "Emelia decided she likes F, and also add dark mode.");
+      } else if (scenario === "choice with but modification") {
+        yield* event(13, "Go with F, but keep customization on Home.");
+      } else if (scenario === "choice with second work sentence") {
+        yield* event(13, "I think F. Export to CSV too.");
+      } else if (scenario === "unoffered option") {
+        yield* event(13, "Actually let's go with G.");
+      } else if (scenario === "switch after UI approval") {
+        yield* card(
+          14,
+          "UI",
+          "Approve shipping A, Section tabs?",
+          ["Approve", "Changes needed"],
+          "Approve",
+        );
+        yield* event(15, "Actually let's switch to F");
+      } else if (scenario === "switch after release shipped") {
+        yield* store.updateRelease({ ...delivery, pr: 136, at: at(14) });
+        yield* event(15, "Actually let's switch to F");
+      }
+      state.issue = { ...state.issue, identifier: "PER-129", ...milestones };
+      const guard = yield* service();
+      const refused = yield* guard.refusal(state.shell);
+      expectScope(refused, "later user request");
+      expect(refused, scenario).toContain("Do not post a question card");
+      // A card answer still cannot authorize or override a real scope change.
+      yield* card(
+        16,
+        "Question",
+        "Does PER-129 cover everything you requested?",
+        [],
+        "I confirm PER-129 covers all requested outcomes.",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "reports specific missing-work blockers without suggesting generic confirmation cards",
+  () =>
+    Effect.gen(function* () {
+      const { state, service, link } = yield* fixture();
+      yield* link;
+      const guard = yield* service();
+      state.issue = {
+        ...state.issue,
+        ...milestones,
+        completed: false,
+        checked: 1,
+        openChildren: 2,
+      };
+      const refused = yield* guard.refusal(state.shell);
+      expectScope(refused, "DEMO-1:");
+      expect(refused).toContain("not in a completed state");
+      expect(refused).toContain("2 open children");
+      expect(refused).toContain("2 of 3 criteria unchecked");
+      expect(refused).not.toContain("confirming which issues cover");
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "Migration0009 clears pre-upgrade completion baselines while keeping open markers and links",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE t4_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`;
+      yield* sql`CREATE TABLE t4_sql_migrations (migration_id INTEGER PRIMARY KEY, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, name TEXT NOT NULL)`;
+      for (let i = 1; i <= 8; i++) {
+        yield* sql`INSERT INTO t4_sql_migrations (migration_id, name) VALUES (${i}, ${"m" + i})`;
+      }
+      yield* sql`INSERT INTO t4_meta VALUES ('completion-baseline:t-1', '{"original":["PER-129"],"items":[]}')`;
+      yield* sql`INSERT INTO t4_meta VALUES ('completion-open:t-1', '{"version":1,"reason":"scope","revision":"a"}')`;
+      yield* sql`INSERT INTO t4_meta VALUES ('completion-fork:t-1', '{"intent":"none","at":""}')`;
+      const { runT4Migrations } = yield* Effect.promise(() => import("./T4Migrations.ts"));
+      yield* runT4Migrations();
+      const rows = yield* sql<{ readonly key: string }>`SELECT key FROM t4_meta ORDER BY key`;
+      expect(rows.map((r) => r.key)).toEqual(["completion-fork:t-1", "completion-open:t-1"]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

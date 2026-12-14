@@ -8,6 +8,9 @@ import {
   buildThreadContext,
   compactionContextText,
   type ContextItem,
+  isChoiceOfAlternative,
+  normalizeOutcomeText,
+  offeredAlternatives,
   readThreadContext,
   relatedThreads,
   userWords,
@@ -266,5 +269,132 @@ describe("t4 thread context (AI-172)", () => {
         parents: new Map(),
       }),
     ).toEqual([]);
+  });
+
+  it("extracts offered alternatives from Plan/Question choice cards and ignores binary approvals", () => {
+    const plan = offeredAlternatives([
+      {
+        id: "q1",
+        header: "Plan",
+        question:
+          "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
+        options: [
+          { label: "A · Section tabs (Recommended)" },
+          { label: "B · Little house" },
+          { label: "C · Today" },
+        ],
+      },
+    ]);
+    expect(plan).toBeDefined();
+    expect([...plan!.codes].toSorted()).toEqual(["a", "b", "c", "d", "e", "f"]);
+    expect([...plan!.titles].toSorted()).toEqual(["little house", "section tabs", "today"]);
+
+    expect(
+      offeredAlternatives([
+        {
+          id: "q1",
+          header: "UI",
+          question: "Approve shipping F, the new Home screen?",
+          options: [{ label: "Approve" }, { label: "Changes needed" }],
+        },
+      ]),
+    ).toBeUndefined();
+    expect(
+      offeredAlternatives([
+        {
+          id: "q1",
+          header: "Plan",
+          question: "Approve the plan?",
+          options: [{ label: "Approve (Recommended)" }, { label: "Changes needed" }],
+        },
+      ]),
+    ).toBeUndefined();
+    expect(
+      offeredAlternatives([
+        {
+          id: "q1",
+          header: "Question",
+          question: "Does PER-129 cover everything you requested?",
+          options: [],
+        },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it("distinguishes pure choice-of-alternative messages from added requirements", () => {
+    const offered = offeredAlternatives([
+      {
+        id: "q1",
+        header: "Plan",
+        question:
+          "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
+        options: [
+          { label: "A · Section tabs (Recommended)" },
+          { label: "B · Little house" },
+          { label: "C · Today" },
+        ],
+      },
+    ])!;
+
+    for (const valid of [
+      "Emelia decided she likes the last one, so I think F",
+      "F",
+      "Option F",
+      "Actually let's go with B",
+      "Switch from A to F",
+      "Can we go with Little house instead?",
+      "We prefer C, thanks!",
+      "B · Little house",
+      "Actually F instead of A.",
+    ]) {
+      expect(isChoiceOfAlternative(valid, offered), valid).toBe(true);
+    }
+
+    for (const rejected of [
+      "Emelia likes F, and also add dark mode",
+      "Go with F, but keep customization on Home",
+      "I think F. Export to CSV too.",
+      "Mix A and F",
+      "Combine A and B",
+      "Let's go with G",
+      "I want a bigger font",
+      "Carry the whole project through implementation and verification across all milestones",
+      "Also add support for UTF-8",
+      "PER-129\n- [ ] Do F",
+      "Let's go with F and verify on every browser",
+    ]) {
+      expect(isChoiceOfAlternative(rejected, offered), rejected).toBe(false);
+    }
+  });
+
+  it("strips trailing verification notes while keeping every requirement sentence intact", () => {
+    expect(
+      normalizeOutcomeText(
+        "Verify room switches, missing data, retry, permissions, refresh and Back. Browser checks passed for all six shortcuts, memo search, offline readings, hidden lights and late meal drafts. Switch commands ran on a local copy only.",
+      ),
+    ).toBe("verify room switches, missing data, retry, permissions, refresh and back");
+    expect(
+      normalizeOutcomeText(
+        "Show for approval, release and verify the production dashboard. Approved F and verified the merged release on phone and desktop.",
+      ),
+    ).toBe("show for approval, release and verify the production dashboard");
+    expect(
+      normalizeOutcomeText("Verify the deployment - passed 34 tests and live smoke check."),
+    ).toBe("verify the deployment");
+    expect(
+      normalizeOutcomeText(
+        "Lead with six illustrated shortcuts. Keep the dark green palette. Show current light count. Verified on phone and desktop.",
+      ),
+    ).toBe(
+      "lead with six illustrated shortcuts. keep the dark green palette. show current light count",
+    );
+    expect(
+      normalizeOutcomeText(
+        "Check the layout on phone and desktop. Record phone and desktop walkthroughs.",
+      ),
+    ).toBe("check the layout on phone and desktop. record phone and desktop walkthroughs");
+    expect(normalizeOutcomeText("Verify the deployment. Must pass on mobile.")).toBe(
+      "verify the deployment. must pass on mobile",
+    );
   });
 });

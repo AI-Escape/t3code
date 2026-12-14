@@ -718,6 +718,15 @@ const make = Effect.gen(function* () {
     if (!links.length) return;
     const sourceId = ThreadId.make(sourceThreadId);
     const projection = yield* Effect.serviceOption(SqlClient.SqlClient);
+    const deliveredRows = yield* sql<{ readonly at: string | null }>`
+      SELECT MIN(COALESCE(queued_at, merged_at, staged_at, shipped_at)) AS at
+      FROM t4_release_queue
+      WHERE owner_thread_id = ${sourceThreadId}
+        AND COALESCE(queued_at, merged_at, staged_at, shipped_at) <= ${forkedAt}
+    `;
+    const earliestDelivery = deliveredRows[0]?.at
+      ? new Map([[sourceThreadId, deliveredRows[0].at]])
+      : undefined;
     // Read only T3 here, before entering the t4 transaction. Fork replay uses the original cutoff.
     const authority =
       Option.isSome(projection) && projection.value !== sql
@@ -725,6 +734,7 @@ const make = Effect.gen(function* () {
             store: { meta },
             through: forkedAt,
             links,
+            ...(earliestDelivery ? { earliestDeliveryAt: earliestDelivery } : {}),
           }).pipe(
             Effect.provideService(SqlClient.SqlClient, projection.value),
             Effect.provideService(Digest.Digest, hashes),

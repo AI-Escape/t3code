@@ -60,6 +60,25 @@ export function decideCompletion(facts: CompletionFacts): Completion {
   return { version: 1, state: "clear", reason: "none" };
 }
 
+export interface ScopeIssueDetail {
+  readonly identifier: string;
+  readonly incomplete: boolean;
+  readonly openChildren: number;
+  readonly total: number;
+  readonly checked: number;
+  readonly missingOutcomes: number;
+  readonly unresolvedScopeAt?: string;
+}
+
+export interface ScopeRefusalDetail {
+  readonly goal: boolean;
+  readonly unlinkedAssigned: ReadonlyArray<string>;
+  readonly unlinkedObserved: ReadonlyArray<string>;
+  readonly unlinkedMarker: boolean;
+  readonly unassignedAfterDeferral: boolean;
+  readonly issues: ReadonlyArray<ScopeIssueDetail>;
+}
+
 export const recovery = {
   none: undefined,
   role: "A release manager or standing role stays open. End the turn and leave the role available.",
@@ -70,12 +89,100 @@ export const recovery = {
   release: "A release is still pending. Wait for the release manager, then verify what shipped.",
   wait: "Work, a question or a watch is pending. Finish it or resolve the wait before closing.",
   scope:
-    "Review the latest user request and the linked issues. Restore missing outcomes on the original issue, finish open work and children, then check off verified criteria and retry. Keep deferred issues linked and link any new assignment. For changed scope, match the user's full Markdown task list under each issue ID or check the revised checklist first and then use one direct user message confirming which issues cover all requested outcomes. Earlier confirmations cannot cover later edits.",
+    "Cannot close yet: requested work remains open on the linked issues. Finish open work and children, restore any missing outcomes on the original issue, check off verified criteria and retry. Do not post a question card asking whether the issue covers everything; card answers cannot authorize scope changes.",
   verification:
     "The current release needs independent verification for this owner and scope. Check the deployed revision and verification result with the release owner, then retry.",
   unavailable:
     "Completion could not be checked. Check issue links, thread history and the evidence service, then retry. If the history cannot be checked, report the unresolved items to the project owner for manual review in the dashboard.",
 } satisfies Record<Completion["reason"], string | undefined>;
+
+export function scopeRefusal(detail: ScopeRefusalDetail): string {
+  const blockers: string[] = [];
+  if (detail.goal) blockers.push("Active thread goal is not complete.");
+  if (detail.unlinkedAssigned.length) {
+    blockers.push(
+      `Assigned issue(s) not linked to this thread: ${detail.unlinkedAssigned.join(", ")}.`,
+    );
+  }
+  if (detail.unlinkedObserved.length) {
+    blockers.push(
+      `Previously linked issue(s) unlinked before completion: ${detail.unlinkedObserved.join(", ")}.`,
+    );
+  }
+  if (detail.unlinkedMarker) {
+    blockers.push("Unresolved work from an earlier completion check has no linked issue.");
+  }
+  if (detail.unassignedAfterDeferral) {
+    blockers.push(
+      "A later user request arrived after all original issues were deferred and is not covered by a confirmed replacement issue.",
+    );
+  }
+  let hasOpenWork = false;
+  let hasMissingOutcomes = false;
+  let hasUnresolvedScope = detail.unassignedAfterDeferral;
+  for (const issue of detail.issues) {
+    const parts: string[] = [];
+    if (issue.incomplete) {
+      parts.push("not in a completed state");
+      hasOpenWork = true;
+    }
+    if (issue.openChildren > 0) {
+      parts.push(`${issue.openChildren} open ${issue.openChildren === 1 ? "child" : "children"}`);
+      hasOpenWork = true;
+    }
+    if (issue.total === 0) {
+      parts.push("no checklist criteria");
+      hasOpenWork = true;
+    } else if (issue.checked < issue.total) {
+      parts.push(`${issue.total - issue.checked} of ${issue.total} criteria unchecked`);
+      hasOpenWork = true;
+    }
+    if (issue.missingOutcomes > 0) {
+      parts.push(
+        `${issue.missingOutcomes} previously recorded ${issue.missingOutcomes === 1 ? "outcome" : "outcomes"} missing from the checklist`,
+      );
+      hasMissingOutcomes = true;
+    }
+    if (issue.unresolvedScopeAt) {
+      parts.push(
+        `later user request (${issue.unresolvedScopeAt}) not reconciled against the checklist`,
+      );
+      hasUnresolvedScope = true;
+    }
+    if (parts.length) blockers.push(`${issue.identifier}: ${parts.join("; ")}.`);
+  }
+  if (!blockers.length) return recovery.scope;
+
+  const actions: string[] = [];
+  if (hasMissingOutcomes) {
+    actions.push(
+      "Restore missing requirement wording on the original issue (keep verification notes at the end of the line or in prose) and retry.",
+    );
+  }
+  if (hasOpenWork) {
+    actions.push(
+      "Finish and verify the remaining work and check off all criteria in Linear, then retry.",
+    );
+  }
+  if (detail.unlinkedAssigned.length || detail.unlinkedObserved.length || detail.unlinkedMarker) {
+    actions.push(
+      "Link the missing issue(s), keep deferred issues linked, and verify all criteria before closing.",
+    );
+  }
+  if (hasUnresolvedScope) {
+    actions.push(
+      "Re-read the later user message and complete any unaddressed outcomes. Do not post a question card asking whether the issue covers everything; card answers cannot authorize scope changes. Only a direct user chat message (a full Markdown task list under the issue ID, or a direct deferral, stop, or scope confirmation in chat after this check) can reconcile changed scope.",
+    );
+  }
+  if (detail.goal && !actions.length) {
+    actions.push("Complete the remaining goal outcomes before closing.");
+  }
+  return `Cannot close yet: ${blockers.join(" ")} ${actions.join(" ")}`.trim();
+}
+
+export function isScopeRefusal(message: string | undefined): boolean {
+  return typeof message === "string" && message.startsWith("Cannot close yet:");
+}
 
 const encodeRequest = Schema.encodeSync(
   Schema.fromJsonString(

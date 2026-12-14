@@ -32,6 +32,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   decideCompletion,
+  isScopeRefusal,
   recovery,
   ReleaseVerifier,
   T4CompletionCheck,
@@ -301,11 +302,16 @@ function* schedules() {
   }
 }
 
+const normalizeScope = (reason: string | undefined) =>
+  isScopeRefusal(reason) ? recovery.scope : reason;
 const request = (settle: T4Settle.T4SettleShape) => Effect.isSuccess(settle.request(pm));
 const refusal = (settle: T4Settle.T4SettleShape, thread = pm) =>
-  settle
-    .request(thread)
-    .pipe(Effect.match({ onFailure: (error) => error.refused, onSuccess: () => undefined }));
+  settle.request(thread).pipe(
+    Effect.match({
+      onFailure: (error) => normalizeScope(error.refused),
+      onSuccess: () => undefined,
+    }),
+  );
 const start = TestClock.setTime(Date.parse("2026-01-01T01:00:00Z"));
 
 // Six pairs × 66 orders. Both obligations must start before the first sweep.
@@ -1008,7 +1014,7 @@ it.effect("preserves the assignment when an instruction mentions a format or a c
           if (prior) {
             yield* say(2, "Implement the remaining milestones and verify the deployed outcomes.");
             Object.assign(h.issue, revised);
-            assert.equal(yield* settle.refusal(pm), recovery.scope);
+            assert.equal(normalizeScope(yield* settle.refusal(pm)), recovery.scope);
             yield* say(3, confirm);
             assert.isUndefined(yield* settle.refusal(pm));
           }
@@ -1124,7 +1130,7 @@ it.effect("keeps both requested outcomes across partial lists, deferral and rest
           if (instruction) yield* say(2, instruction);
           if (inspect)
             assert.equal(
-              yield* (yield* T4Settle.T4Settle).refusal(pm),
+              normalizeScope(yield* (yield* T4Settle.T4Settle).refusal(pm)),
               first,
               instruction ?? undefined,
             );
@@ -1223,12 +1229,12 @@ it.effect("preserves scope, pauses, stops and deferrals through neutral messages
               Effect.provide(Layer.fresh(T4Settle.layer)),
             );
             const trace = name + " → neutral " + channel + " → restart";
-            if ((yield* fresh.refusal(pm)) !== expected && !shortest.has(trace))
+            if (normalizeScope(yield* fresh.refusal(pm)) !== expected && !shortest.has(trace))
               shortest.set(trace, count);
             if ((count === 65 || count === 144) && !h.issue.completed) {
               yield* say(count + 3, name === "defer" ? "Resume TEST-1." : "Resume this project.");
               assert.equal(
-                yield* fresh.refusal(pm),
+                normalizeScope(yield* fresh.refusal(pm)),
                 recovery.scope,
                 trace + " → resume unfinished work",
               );
@@ -1249,7 +1255,7 @@ it.effect("isolates an unreadable history and honors a newer direct pause and st
     const store = yield* T4Store.T4Store;
     yield* linkResearch("captured");
     yield* say(2, expanded);
-    assert.equal(yield* (yield* T4Settle.T4Settle).refusal(pm), recovery.scope);
+    assert.equal(normalizeScope(yield* (yield* T4Settle.T4Settle).refusal(pm)), recovery.scope);
     yield* say(3, "Pause this project.");
     // Distinct decisions for other issues exhaust eight pages of sixteen. None lifts the pause.
     yield* say(
@@ -1307,7 +1313,7 @@ it.effect.each(["choice", "text", "chat"] as const)(
       assert.equal(yield* fresh.refusal(pm), recovery.pause);
       yield* say(148, "Resume this project.");
       Object.assign(h.issue, revised);
-      assert.equal(yield* fresh.refusal(pm), recovery.scope);
+      assert.equal(normalizeScope(yield* fresh.refusal(pm)), recovery.scope);
       yield* TestClock.adjust("11 minutes");
       yield* sweep;
       yield* sweep;
@@ -1383,7 +1389,11 @@ it.effect("keeps a pause quiet and honors an explicit stop once the assignment i
     yield* sweep;
     assert.isEmpty(h.attempts, "scope marker → user pause");
     yield* say(5, "Stop after this milestone.");
-    assert.equal(yield* settle.refusal(pm), recovery.scope, "the retained milestone is unfinished");
+    assert.equal(
+      normalizeScope(yield* settle.refusal(pm)),
+      recovery.scope,
+      "the retained milestone is unfinished",
+    );
     h.issue.completed = true;
     assert.isUndefined(yield* settle.refusal(pm), "the retained milestone is done");
     h.issue.completed = false;
@@ -1538,7 +1548,10 @@ it.effect.each(["link only", "direct instruction"] as const)(
       assert.deepEqual(delivered(), [owner.id], "refused → accepted transfer → scan");
       yield* store.transferLinearIssues(fork);
       const fresh = yield* T4Settle.T4Settle.pipe(Effect.provide(Layer.fresh(T4Settle.layer)));
-      assert.equal((yield* Effect.flip(fresh.request(target))).refused, recovery.scope);
+      assert.equal(
+        normalizeScope((yield* Effect.flip(fresh.request(target))).refused),
+        recovery.scope,
+      );
       yield* sweep;
       assert.deepEqual(delivered(), [owner.id], "replay → restart → same refusal → scan");
       h.issue.checked = 1;

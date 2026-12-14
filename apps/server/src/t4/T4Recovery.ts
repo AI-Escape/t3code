@@ -346,6 +346,24 @@ function scopeClaimKey(
   return keyOf(choice, afterDeferral(intent, links)?.at);
 }
 
+const earliestDeliveries = Effect.fn("t4.recovery.earliestDeliveries")(function* (
+  ids: ReadonlyArray<string>,
+) {
+  const store = yield* T4Store.T4Store;
+  const map = new Map<string, string>();
+  const rows = yield* store.releaseQueue({ shippedSince: "" });
+  const wanted = new Set(ids);
+  for (const row of rows) {
+    if (!row.ownerThreadId || !wanted.has(row.ownerThreadId)) continue;
+    for (const candidate of [row.queuedAt, row.mergedAt, row.stagedAt, row.shippedAt]) {
+      if (!candidate) continue;
+      const prior = map.get(row.ownerThreadId);
+      if (!prior || candidate < prior) map.set(row.ownerThreadId, candidate);
+    }
+  }
+  return map;
+});
+
 // A retired requester can leave many independent owners on a single page.
 // Resolve only those owners' markers, without claiming each deferred issue.
 const scopeClaimKeys = Effect.fn("t4.recovery.scopeClaimKeys")(function* (
@@ -364,12 +382,14 @@ const scopeClaimKeys = Effect.fn("t4.recovery.scopeClaimKeys")(function* (
       "completion-armed:" + id,
     ]),
   );
+  const delivered = yield* earliestDeliveries(ids);
   const read = (batch: ReadonlyArray<Recovery>) =>
     readCompletionIntents(
       batch.map((choice) => ThreadId.make(choice.threadId)),
       {
         store: { meta: (key) => Effect.succeed(prior.get(key)) },
         links: batch.flatMap((choice) => byOwner.get(choice.threadId) ?? []),
+        earliestDeliveryAt: delivered,
       },
     ).pipe(Effect.orElseSucceed(() => undefined));
   for (let start = 0; start < choices.length; start += 16) {
@@ -401,6 +421,7 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
   const links = scopeKey
     ? (yield* store.issueLinks(choice.threadId)).filter((link) => link.provider === "linear")
     : [];
+  const delivered = yield* earliestDeliveries(choice.members);
   // Limit how many user directions can be decoded together. Read inherited
   // authority once per component instead of issuing a query for every owner.
   for (let start = 0; start < choice.members.length; start += 16) {
@@ -408,6 +429,7 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
     const intents = yield* readCompletionIntents(ids, {
       store: { meta: (key) => Effect.succeed(prior.get(key)) },
       links,
+      earliestDeliveryAt: delivered,
     });
     for (const { intent } of intents.values()) {
       if (intent === "stop" || intent === "pause" || intent === "accept") return false;

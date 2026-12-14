@@ -20,10 +20,12 @@ import {
   T4CompletionCheck,
   CompletionBaseline,
   type IssueEvidence,
+  type ScopeIssueDetail,
   decideCompletion,
   readIssues,
   recovery,
   ReleaseVerifier,
+  scopeRefusal,
   unavailable,
   verified,
   type Completion,
@@ -101,13 +103,19 @@ function retainOutcomes(
   current: ReturnType<typeof anchor>,
   authorizedAt: string,
 ) {
-  if (!prior) return { item: current, lost: false };
+  if (!prior) return { item: current, lost: false, missing: 0 };
   const required = prior.required ?? { revision: prior.revision, total: prior.total };
   const present = new Set(current.required);
   const retained =
     "revision" in required
       ? required.revision === current.revision && required.total === current.total
       : required.every((task) => present.has(task));
+  const missing =
+    "revision" in required
+      ? retained
+        ? 0
+        : 1
+      : required.filter((task) => !present.has(task)).length;
   const requiredAt = prior.requiredAt ?? prior.observedAt;
   // An exact assignment may precede linking a stale, unrelated checklist. It
   // cannot remove an extra task from a list that already contained the assignment.
@@ -118,7 +126,7 @@ function retainOutcomes(
     current.required.some((task) => !required.includes(task));
   const lost = !retained && !fulfills && authorizedAt <= requiredAt;
   const added = retained && !("revision" in required) && present.size > required.length;
-  if (added || (!lost && !retained)) return { item: current, lost: false };
+  if (added || (!lost && !retained)) return { item: current, lost: false, missing: 0 };
   return {
     item: {
       ...current,
@@ -127,6 +135,7 @@ function retainOutcomes(
       ...(prior.pendingList ? { pendingList: prior.pendingList } : {}),
     },
     lost,
+    missing: lost ? missing : 0,
   };
 }
 const decodeArmed = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
@@ -134,13 +143,13 @@ const decodeWatches = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ threadId: Schema.String }))),
 );
 
-function unlinkedAssignment(
+function unlinkedAssignments(
   intent: CompletionIntent | undefined,
   links: ReadonlyArray<T4Store.T4IssueLink>,
-) {
-  return (
-    (links.length > 0 || !!intent?.transferred) &&
-    Object.entries(intent?.work ?? {}).some(([id, item]) => {
+): ReadonlyArray<string> {
+  if (!(links.length > 0 || !!intent?.transferred)) return [];
+  return Object.entries(intent?.work ?? {})
+    .filter(([id, item]) => {
       if (links.some((link) => link.identifier === id)) return false;
       const cutoff = intent?.transferred?.[id];
       const decision = intent?.dispositions?.[id];
@@ -148,7 +157,25 @@ function unlinkedAssignment(
       if (cutoff ? item.at <= cutoff : !item.assigned) return false;
       return decision?.action !== "defer" || decision.at <= item.at;
     })
-  );
+    .map(([id]) => id)
+    .toSorted();
+}
+
+function unlinkedAssignment(
+  intent: CompletionIntent | undefined,
+  links: ReadonlyArray<T4Store.T4IssueLink>,
+) {
+  return unlinkedAssignments(intent, links).length > 0;
+}
+
+function earliestDeliveryAt(releases: ReadonlyArray<T4Store.T4ReleaseRow>): string | undefined {
+  let earliest: string | undefined;
+  for (const row of releases) {
+    for (const candidate of [row.queuedAt, row.mergedAt, row.stagedAt, row.shippedAt]) {
+      if (candidate && (!earliest || candidate < earliest)) earliest = candidate;
+    }
+  }
+  return earliest;
 }
 
 /** AI-167: the user said to keep this thread open; only they close it. */
@@ -209,14 +236,24 @@ const make = Effect.gen(function* () {
   );
   const verifier = Option.getOrUndefined(yield* Effect.serviceOption(ReleaseVerifier));
 
-  const readIntent = (id: ThreadId, links: ReadonlyArray<T4Store.T4IssueLink>) =>
-    sql
-      ? readCompletionIntents([id], { store, links }).pipe(
+  const readIntent = (
+    id: ThreadId,
+    links: ReadonlyArray<T4Store.T4IssueLink>,
+    releases?: ReadonlyArray<T4Store.T4ReleaseRow>,
+  ) => {
+    const delivered = releases ? earliestDeliveryAt(releases) : undefined;
+    return sql
+      ? readCompletionIntents([id], {
+          store,
+          links,
+          ...(delivered ? { earliestDeliveryAt: new Map([[id, delivered]]) } : {}),
+        }).pipe(
           Effect.provideService(Digest.Digest, hashes),
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.map((items) => items.get(id)),
         )
       : Effect.undefined;
+  };
 
   const capture = Effect.fn("t4.T4Settle.capture")(function* (
     id: ThreadId,
@@ -232,10 +269,14 @@ const make = Effect.gen(function* () {
     );
     if (!newlyLinked.length) return;
     const links = (yield* store.issueLinks(id)).filter((link) => link.provider === "linear");
-    const intent = yield* readIntent(id, links);
+    const releases = yield* store.releaseQueue({ ownerThreadId: id, shippedSince: "" });
+    const intent = yield* readIntent(id, links, releases);
     if (!intent || intent.at > linkedAt) return;
     const issues = yield* readIssues(processes, newlyLinked);
-    if (!issues?.length || encode((yield* readIntent(id, links)) ?? null) !== encode(intent))
+    if (
+      !issues?.length ||
+      encode((yield* readIntent(id, links, releases)) ?? null) !== encode(intent)
+    )
       return;
     if (
       !newlyLinked.every((identifier) =>
@@ -281,8 +322,8 @@ const make = Effect.gen(function* () {
       .toSorted(
         (a, b) => a.linkedAt.localeCompare(b.linkedAt) || a.identifier.localeCompare(b.identifier),
       );
-    const intent = yield* readIntent(id, links);
     const releases = yield* store.releaseQueue({ ownerThreadId: id, shippedSince: "" });
+    const intent = yield* readIntent(id, links, releases);
     const stored = yield* store.meta(`completion-open:${id}`);
     const marker = stored ? yield* decodeOpen(stored) : undefined;
     const watching = yield* Effect.forEach(
@@ -458,15 +499,22 @@ const make = Effect.gen(function* () {
         links.filter((link) => original.includes(link.identifier)),
       );
       let unassigned = !!pendingWork && !stopped;
-      const independent =
+      const unlinkedAssigned = stopped ? [] : unlinkedAssignments(intent, links);
+      const unlinkedObserved = stopped
+        ? []
+        : [...observed.keys()]
+            .filter((id) => !links.some((link) => link.identifier === id))
+            .toSorted();
+      const unlinkedMarker =
         !stopped &&
-        (unlinkedAssignment(intent, links) ||
-          [...observed.keys()].some((id) => !links.some((link) => link.identifier === id)) ||
-          (!links.length &&
-            marker?.reason === "scope" &&
-            shell.goal?.status !== "complete" &&
-            !(first.goal && marker.goal?.only)));
+        !links.length &&
+        marker?.reason === "scope" &&
+        shell.goal?.status !== "complete" &&
+        !(first.goal && marker.goal?.only);
+      const independent =
+        unlinkedAssigned.length > 0 || unlinkedObserved.length > 0 || unlinkedMarker;
       const blocking: string[] = [];
+      const blockingDetails: ScopeIssueDetail[] = [];
       for (const [index, issue] of issues.entries()) {
         const { identifier } = issue;
         const prior = observed.get(identifier);
@@ -480,11 +528,17 @@ const make = Effect.gen(function* () {
         const changed =
           instruction &&
           (replacement || instruction.assigned || instruction.at > active[index]!.linkedAt);
+        const priorScopeActive =
+          !!prior?.scopeAt &&
+          (intent?.work?.[identifier]?.at === prior.scopeAt ||
+            intent?.work?.["*"]?.at === prior.scopeAt);
         const scopeAt = changed
           ? instruction.narrowed
             ? ""
             : instruction.at
-          : (prior?.scopeAt ?? "");
+          : priorScopeActive
+            ? prior.scopeAt
+            : "";
         const same = prior?.revision === issue.revision && prior.scopeAt === scopeAt;
         const tasks = instruction?.outcomes;
         const exact = tasks && scopeAt === instruction?.at && tasks === issue.revision;
@@ -498,7 +552,7 @@ const make = Effect.gen(function* () {
             : "";
         const confirmed = !!exact || (same && prior.confirmed) || !!confirmation;
         if (replacement && confirmed) unassigned = false;
-        const { item, lost } = retainOutcomes(
+        const { item, lost, missing } = retainOutcomes(
           prior,
           anchor(
             issue,
@@ -520,6 +574,15 @@ const make = Effect.gen(function* () {
           issue.checked !== issue.total
         ) {
           blocking.push(identifier);
+          blockingDetails.push({
+            identifier,
+            incomplete: !issue.completed,
+            openChildren: issue.openChildren,
+            total: issue.total,
+            checked: issue.checked,
+            missingOutcomes: missing,
+            ...(scopeAt && !confirmed ? { unresolvedScopeAt: scopeAt } : {}),
+          });
           sameObligations &&=
             same &&
             priorIssues.has(identifier) &&
@@ -659,7 +722,9 @@ const make = Effect.gen(function* () {
         if (!open && first.stored) {
           const refused = yield* recheck(true);
           if (refused) return refused;
-        } else if (encode((yield* readIntent(id, links)) ?? null) !== encode(intent ?? null))
+        } else if (
+          encode((yield* readIntent(id, links, releases)) ?? null) !== encode(intent ?? null)
+        )
           return recovery.unavailable;
         const written = yield* store.writeCompletion({
           threadId: id,
@@ -671,7 +736,18 @@ const make = Effect.gen(function* () {
         });
         if (!written) return recovery.unavailable;
       }
-      if (open) return recovery[result.reason];
+      if (open) {
+        return result.reason === "scope"
+          ? scopeRefusal({
+              goal: first.goal,
+              unlinkedAssigned,
+              unlinkedObserved,
+              unlinkedMarker,
+              unassignedAfterDeferral: unassigned,
+              issues: blockingDetails,
+            })
+          : recovery[result.reason];
+      }
 
       const fresh = recheck(false);
       const refusal = yield* fresh;

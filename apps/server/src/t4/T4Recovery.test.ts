@@ -35,7 +35,7 @@ import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
-import { recovery, ReleaseVerifier } from "./T4Completion.ts";
+import { isScopeRefusal, recovery, ReleaseVerifier } from "./T4Completion.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -568,7 +568,7 @@ it.effect.each(deferralCases)("preserves %s when the original issue is deferred"
     const guard = yield* T4Settle.T4Settle.pipe(
       Effect.provide(T4Settle.layer.pipe(Layer.provide(dependencies))),
     );
-    assert.equal(yield* guard.refusal(shell), recovery.scope);
+    assert.isTrue(isScopeRefusal(yield* guard.refusal(shell)));
     const scan = () => sweep.pipe(Effect.provide(Layer.fresh(layer)));
     yield* TestClock.adjust("11 minutes");
     const earlier = scenario === "new work after a prior reminder";
@@ -594,7 +594,7 @@ it.effect.each(deferralCases)("preserves %s when the original issue is deferred"
       yield* TestClock.adjust("11 minutes");
       yield* Effect.all([restart(), restart()], { concurrency: 2 });
       assert.lengthOf(delivered, prior + 1);
-      assert.equal(yield* guard.refusal(shell), recovery.scope);
+      assert.isTrue(isScopeRefusal(yield* guard.refusal(shell)));
       yield* post(7, "Thanks!");
       yield* TestClock.adjust("1 day");
       yield* restart();
@@ -616,7 +616,7 @@ it.effect.each(deferralCases)("preserves %s when the original issue is deferred"
         yield* TestClock.adjust("11 minutes");
         yield* restart();
         assert.lengthOf(delivered, i + 1);
-        assert.equal(yield* guard.refusal(shell), recovery.scope);
+        assert.isTrue(isScopeRefusal(yield* guard.refusal(shell)));
         yield* TestClock.adjust("1 day");
         yield* restart();
         assert.lengthOf(delivered, i + 1);
