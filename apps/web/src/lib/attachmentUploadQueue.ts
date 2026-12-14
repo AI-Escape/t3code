@@ -153,31 +153,68 @@ function uploadBytes(input: {
 }): Promise<void> {
   const xhr = new XMLHttpRequest();
   return new Promise<void>((resolve, reject) => {
+    // t4 fork: reset the timeout whenever bytes keep moving so multi-GB uploads
+    // on slower links don't abort at 5 minutes total elapsed time.
+    let settled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearStallTimer = () => {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearStallTimer();
+      cb();
+    };
+    const resetStallTimer = () => {
+      clearStallTimer();
+      stallTimer = setTimeout(() => {
+        finish(() => {
+          xhr.abort();
+          input.onTransportFailure();
+          reject(new Error(m(msg("Upload timed out"))));
+        });
+      }, UPLOAD_TIMEOUT_MS);
+    };
+
     xhr.open("POST", input.url, true);
-    xhr.timeout = UPLOAD_TIMEOUT_MS;
+    xhr.timeout = 0;
     xhr.setRequestHeader("Content-Type", input.mimeType);
     xhr.upload.addEventListener("progress", (event) => {
+      resetStallTimer();
       if (event.lengthComputable && event.total > 0) {
         input.onProgress(event.loaded / event.total);
       }
     });
     xhr.addEventListener("load", () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve();
-      } else {
-        reject(new Error(m(msg`Upload rejected (${{ status: xhr.status }})`)));
-      }
+      finish(() => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve();
+        } else {
+          reject(new Error(m(msg`Upload rejected (${{ status: xhr.status }})`)));
+        }
+      });
     });
     xhr.addEventListener("error", () => {
-      input.onTransportFailure();
-      reject(new Error(m(msg("Upload failed"))));
+      finish(() => {
+        input.onTransportFailure();
+        reject(new Error(m(msg("Upload failed"))));
+      });
     });
     xhr.addEventListener("timeout", () => {
-      input.onTransportFailure();
-      reject(new Error(m(msg("Upload timed out"))));
+      finish(() => {
+        input.onTransportFailure();
+        reject(new Error(m(msg("Upload timed out"))));
+      });
     });
-    xhr.addEventListener("abort", () => reject(new Error(m(msg("Upload cancelled")))));
+    xhr.addEventListener("abort", () =>
+      finish(() => reject(new Error(m(msg("Upload cancelled"))))),
+    );
     input.signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    resetStallTimer();
     xhr.send(input.file);
   });
 }

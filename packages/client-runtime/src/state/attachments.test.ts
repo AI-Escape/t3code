@@ -10,7 +10,12 @@ import * as Fiber from "effect/Fiber";
 import { AtomRegistry } from "effect/reactivity";
 
 import type { AtomCommand } from "./runtime.ts";
-import { runAttachmentUploadCycle } from "./attachments.ts";
+import {
+  clampFileAttachmentUploadBytes,
+  fileAttachmentTooLargeMessage,
+  formatAttachmentSize,
+  runAttachmentUploadCycle,
+} from "./attachments.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
 const registry = {} as AtomRegistry.AtomRegistry;
@@ -107,4 +112,19 @@ describe("runAttachmentUploadCycle", () => {
       expect(removeCalls).toEqual([]);
     }),
   );
+});
+
+describe("attachment upload limits and formatting", () => {
+  it("admits multi-GB files up to the 5 GiB upload cap and formats GB cleanly", () => {
+    const oneGiB = 1024 * 1024 * 1024;
+    const fiveGiB = 5 * oneGiB;
+    expect(clampFileAttachmentUploadBytes(oneGiB)).toBe(oneGiB);
+    expect(clampFileAttachmentUploadBytes(fiveGiB)).toBe(fiveGiB);
+    expect(clampFileAttachmentUploadBytes(fiveGiB + 1)).toBe(fiveGiB);
+    expect(formatAttachmentSize(oneGiB, undefined, "en-US")).toBe("1.0 GB");
+    expect(formatAttachmentSize(1.5 * oneGiB, undefined, "en-US")).toBe("1.5 GB");
+    expect(fileAttachmentTooLargeMessage("web-images.zip", fiveGiB)).toBe(
+      "'web-images.zip' exceeds the 5 GB attachment limit.",
+    );
+  });
 });

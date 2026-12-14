@@ -569,4 +569,39 @@ describe("attachmentUploadQueue", () => {
       environmentId: firstEnvironment,
     });
   });
+
+  it("resets the upload stall timeout on progress and fails if progress stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const file = makeFile("large-archive.zip");
+      startAttachmentUpload({ environmentId: firstEnvironment, image: file });
+      await vi.advanceTimersByTimeAsync(0);
+      const req = TestXmlHttpRequest.requests[0]!;
+      expect(req.timeout).toBe(0);
+
+      // Keep advancing past 5 minutes total while bytes keep moving.
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      req.progressListener?.({ lengthComputable: true, loaded: 1, total: 3 });
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      req.progressListener?.({ lengthComputable: true, loaded: 2, total: 3 });
+      expect(readAttachmentUpload(file.id)).toMatchObject({ status: "uploading" });
+
+      // Completing after 8+ minutes succeeds because progress kept resetting the stall timer.
+      const done = awaitAttachmentUploads([file.id]);
+      req.complete();
+      await done;
+      expect(readAttachmentUpload(file.id)).toMatchObject({ status: "ready" });
+
+      // A truly stalled upload times out after 5 minutes without progress.
+      const stalled = makeFile("stalled-archive.zip");
+      startAttachmentUpload({ environmentId: firstEnvironment, image: stalled });
+      await vi.advanceTimersByTimeAsync(0);
+      const stalledSettled = awaitAttachmentUploads([stalled.id]);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await stalledSettled;
+      expect(readAttachmentUpload(stalled.id)).toMatchObject({ status: "failed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
