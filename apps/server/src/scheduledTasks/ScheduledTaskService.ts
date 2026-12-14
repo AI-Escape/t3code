@@ -1,8 +1,11 @@
 import {
   CommandId,
   MessageId,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
+  type RunId,
   ScheduledTask,
   ScheduledTaskError,
   ScheduledTaskId,
@@ -1017,19 +1020,6 @@ export const layer = Layer.effect(
       const shell = yield* threadManagement.getThreadShell(threadId);
       if (shell === null) return yield* finished;
       const thread = { projectId: shell.projectId, threadId };
-      const {
-        runs: [dispatched],
-      } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"], {
-        scheduledRunMessageId: messageId,
-      });
-      if (dispatched === undefined) return yield* finished;
-      const { run } = yield* threadManagement.waitForThread({
-        ...thread,
-        runId: dispatched.id,
-        timeoutMs: RUN_OUTCOME_WAIT_MS,
-      });
-      if (run === null) return yield* finished;
-      if (!ThreadManagementService.isTerminalRunStatus(run.status)) return;
       const clearHeldWarning = () =>
         sql`
           UPDATE scheduled_tasks
@@ -1038,6 +1028,91 @@ export const layer = Layer.effect(
             AND last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}
           RETURNING task_id
         `;
+      // t4 fork (AI-421): steered one-shot wakes join an existing run whose userMessageId is not
+      // `messageId`, so fall back from the fast scheduled-run index to `runForMessageId`.
+      const findRunForMessage = (targetRunId?: RunId) =>
+        targetRunId !== undefined
+          ? threadManagement
+              .getProjectThreadRecords(thread, ["runs"], { runIds: [targetRunId] })
+              .pipe(Effect.map(({ runs }) => runs[0]))
+          : threadManagement
+              .getProjectThreadRecords(thread, ["runs"], {
+                scheduledRunMessageId: messageId,
+              })
+              .pipe(
+                Effect.flatMap(({ runs }) =>
+                  runs[0] !== undefined
+                    ? Effect.succeed(runs[0])
+                    : threadManagement
+                        .getProjectThreadRecords(thread, ["runs"], {
+                          runForMessageId: messageId,
+                        })
+                        .pipe(Effect.map(({ runs: steeredRuns }) => steeredRuns[0])),
+                ),
+              );
+      const initialRun = yield* findRunForMessage();
+      if (initialRun === undefined) return yield* finished;
+      let currentRun: OrchestrationV2Run = initialRun;
+      let finalRun: OrchestrationV2Run | null = null;
+      let cachedTurnItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+      for (let hop = 0; hop < 4; hop += 1) {
+        const waited = yield* threadManagement.waitForThread({
+          ...thread,
+          runId: currentRun.id,
+          timeoutMs: RUN_OUTCOME_WAIT_MS,
+        });
+        const waitedRun = waited.run;
+        cachedTurnItems = undefined;
+        if (waitedRun === null) return yield* finished;
+        if (!ThreadManagementService.isTerminalRunStatus(waitedRun.status)) return;
+        const steered =
+          currentRun.userMessageId !== undefined && currentRun.userMessageId !== messageId;
+        if (steered || waitedRun.status === "cancelled") {
+          let messages: ReadonlyArray<{ readonly id: MessageId; readonly runId: RunId | null }>;
+          if (waitedRun.status === "completed") {
+            const record = yield* threadManagement.getProjectThreadRecords(thread, ["messages"], {
+              messageIds: [messageId],
+            });
+            messages = record.messages;
+          } else {
+            const record = yield* threadManagement.getProjectThreadRecords(
+              thread,
+              ["turnItems", "messages"],
+              {
+                messageIds: [messageId],
+                turnItemRunId: waitedRun.id,
+                turnItemTypes: ["error"],
+                turnItemStatuses: ["failed"],
+              },
+            );
+            cachedTurnItems = record.turnItems;
+            messages = record.messages;
+          }
+          const dispatchedMessage = messages.find((message) => message.id === messageId);
+          // A queued message promoted to steer, or a steered wake requeued after decline,
+          // moves `messageId` onto another run; follow that run before recording outcome.
+          if (dispatchedMessage?.runId != null && dispatchedMessage.runId !== waitedRun.id) {
+            if (waitedRun.status === "cancelled") {
+              const cleared = yield* clearHeldWarning();
+              if (cleared.length > 0) yield* notifyChanged;
+            }
+            const nextRun = yield* findRunForMessage(dispatchedMessage.runId);
+            if (nextRun !== undefined && nextRun.id !== waitedRun.id) {
+              currentRun = nextRun;
+              continue;
+            }
+            return yield* finished;
+          }
+          if (waitedRun.status === "cancelled" && dispatchedMessage?.runId !== waitedRun.id) {
+            return yield* finished;
+          }
+        }
+        finalRun = waitedRun;
+        break;
+      }
+      const run = finalRun;
+      if (run === null) return yield* finished;
+      if (!ThreadManagementService.isTerminalRunStatus(run.status)) return;
       if (run.status === "completed") {
         yield* clearCronRetries(taskId);
         const cleared = yield* clearHeldWarning();
@@ -1054,25 +1129,14 @@ export const layer = Layer.effect(
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
       // thread holds tens of thousands of items.
-      const { turnItems, messages } = yield* threadManagement.getProjectThreadRecords(
-        thread,
-        ["turnItems", "messages"],
-        {
+      const turnItems =
+        cachedTurnItems ??
+        (yield* threadManagement.getProjectThreadRecords(thread, ["turnItems"], {
           messageIds: [messageId],
           turnItemRunId: run.id,
           turnItemTypes: ["error"],
           turnItemStatuses: ["failed"],
-        },
-      );
-      // A queued message promoted to a steer cancels its run and joins the active one.
-      const dispatchedMessage = messages.find((message) => message.id === messageId);
-      if (run.status === "cancelled" && dispatchedMessage?.runId !== run.id) {
-        if (dispatchedMessage?.runId != null) {
-          const cleared = yield* clearHeldWarning();
-          if (cleared.length > 0) yield* notifyChanged;
-        }
-        return yield* finished;
-      }
+        })).turnItems;
       const failure = latestRootProviderFailure(run, turnItems);
       const error = failure?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
       // t4 fork (AI-167, AI-232): a cancelled or rate-limited one-shot or recurring cron task stays
@@ -1282,7 +1346,13 @@ export const layer = Layer.effect(
               scheduledTaskId: active.id,
               text: prompt,
               attachments: [],
-              mode: "queue",
+              // t4 fork (AI-421): one-shot wakes in continue mode steer into an active or
+              // background-held turn instead of waiting queued; recurring schedules and
+              // fresh-session tasks stay queued.
+              mode:
+                active.schedule.type === "once" && threadMode !== "fresh_session"
+                  ? "auto"
+                  : "queue",
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
               createdBy: active.createdBy,
               creationSource: active.creationSource,

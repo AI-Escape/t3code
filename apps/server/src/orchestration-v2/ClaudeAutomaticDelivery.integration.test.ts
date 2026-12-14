@@ -130,7 +130,12 @@ const result = (uuid: string, aborted: boolean) =>
     modelUsage: {},
   });
 
-const deliveries = ["child completion", "scheduled message", "user steering"] as const;
+const deliveries = [
+  "child completion",
+  "scheduled message",
+  "one-shot wake",
+  "user steering",
+] as const;
 
 it.effect.each(deliveries)(
   "delivers %s without Claude cancelling the pending tool calls in its batch",
@@ -310,21 +315,42 @@ it.effect.each(deliveries)(
           yield* orchestrator.dispatch(command);
           yield* orchestrator.dispatch(command);
           yield* orchestrator.recoverDelegatedTasks;
-        } else if (delivery === "scheduled message") {
+        } else if (delivery === "scheduled message" || delivery === "one-shot wake") {
+          if (delivery === "one-shot wake") {
+            // t4 fork (AI-421): an unrelated queued server notification (createdBy: "agent",
+            // senderThreadId: undefined) must not block a one-shot wake from steering.
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("queued-pr-watch"),
+              threadId,
+              messageId: MessageId.make("queued-pr-watch"),
+              text: "PR checks passed.",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+          }
           yield* Effect.gen(function* () {
             const service = yield* ScheduledTaskService.ScheduledTaskService;
             const { task } = yield* service.upsert(
               yield* decodeScheduledTask({
-                title: "Status check",
+                title: delivery === "one-shot wake" ? "Phase 1 check" : "Status check",
                 prompt: "Check the four tasks.",
                 enabled: true,
-                schedule: { type: "interval", everyMs: 60_000 },
+                schedule:
+                  delivery === "one-shot wake"
+                    ? { type: "once", runAt: "2026-11-01T07:01:00.000Z" }
+                    : { type: "interval", everyMs: 60_000 },
                 projectId,
                 threadId,
                 workspaceStrategy: { type: "root" },
                 modelSelection,
                 runtimeMode: "full-access",
                 interactionMode: "default",
+                ...(delivery === "one-shot wake"
+                  ? { createdBy: "agent" as const, creationSource: "mcp" as const }
+                  : {}),
               }),
             );
             const ran = yield* service.runNow({ id: task.id });
@@ -447,6 +473,18 @@ it.effect.each(deliveries)(
           assert.equal(read.status, "completed");
           assert.equal(read.toolNonExecutionKind, undefined);
           assert.equal(read.type === "dynamic_tool" && read.output === refusal, false);
+        }
+        if (delivery === "one-shot wake") {
+          // The steered one-shot wake joined parent.id; after parent completed, the unrelated
+          // queued server notification started as run 2 (offers[2]).
+          assert.equal(offers.filter((offer) => offer.priority === "now").length, 0);
+          assert.equal(offers[1]?.priority, "next");
+          const scheduledMessages = after.messages.filter(
+            (message) => message.scheduledTaskId !== undefined,
+          );
+          assert.lengthOf(scheduledMessages, 1);
+          assert.equal(scheduledMessages[0]?.runId, parent.id);
+          return;
         }
         assert.lengthOf(offers, 2);
         assert.equal(offers.filter((offer) => offer.priority === "now").length, 0);

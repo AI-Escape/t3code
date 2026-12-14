@@ -1704,3 +1704,434 @@ it.effect(
       );
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "one-shot wakes in continue mode send with auto mode, while recurring and fresh-session tasks stay queued (AI-421)",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:test");
+      const threadId = ThreadId.make("thread:wake-mode");
+      const sends = yield* Ref.make<
+        Array<{ readonly taskId: string | undefined; readonly mode: string }>
+      >([]);
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+              sendToThread: (input) =>
+                Ref.update(sends, (all) => [
+                  ...all,
+                  { taskId: input.scheduledTaskId, mode: input.mode },
+                ]).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const base = {
+          prompt: "Check progress",
+          enabled: true,
+          projectId,
+          threadId,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+        const onceContinue = ScheduledTaskId.make("task:once-continue");
+        const onceFresh = ScheduledTaskId.make("task:once-fresh");
+        const cronContinue = ScheduledTaskId.make("task:cron-continue");
+        const intervalContinue = ScheduledTaskId.make("task:interval-continue");
+
+        yield* service.upsert({
+          ...base,
+          id: onceContinue,
+          title: "One-shot wake",
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          threadMode: "continue",
+        });
+        yield* service.upsert({
+          ...base,
+          id: onceFresh,
+          title: "Fresh one-shot",
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          threadMode: "fresh_session",
+        });
+        yield* service.upsert({
+          ...base,
+          id: cronContinue,
+          title: "Recurring cron",
+          schedule: { type: "cron", expression: "0 * * * *" },
+          threadMode: "continue",
+        });
+        yield* service.upsert({
+          ...base,
+          id: intervalContinue,
+          title: "Recurring interval",
+          schedule: { type: "interval", everyMs: 60_000 },
+          threadMode: "continue",
+        });
+
+        yield* service.runNow({ id: onceContinue });
+        yield* service.runNow({ id: onceFresh });
+        yield* service.runNow({ id: cronContinue });
+        yield* service.runNow({ id: intervalContinue });
+
+        assert.deepEqual(yield* Ref.get(sends), [
+          { taskId: onceContinue, mode: "auto" },
+          { taskId: onceFresh, mode: "queue" },
+          { taskId: cronContinue, mode: "queue" },
+          { taskId: intervalContinue, mode: "queue" },
+        ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { status: "completed", failureClass: undefined, error: null, retry: false, removed: true },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Weekly usage limit reached",
+    retry: true,
+    removed: false,
+  },
+] as const)(
+  "recordRunOutcome follows a steered one-shot wake via runForMessageId when active run ends $status (AI-421)",
+  (outcome) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const activeRunId = "run:active-5";
+      const ended = yield* Deferred.make<void>();
+      const sent = yield* Ref.make<ReadonlyArray<string>>([]);
+      const steeredRun = {
+        id: activeRunId,
+        status: outcome.status,
+        rootNodeId: "node:root",
+        userMessageId: "message:earlier-user-turn",
+      };
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: (input) =>
+                Ref.update(sent, (all) => [...all, input.messageId]).pipe(Effect.as({} as never)),
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getProjectThreadRecords: (_thread, _fields, filter) =>
+                Effect.map(Ref.get(sent), (all) => {
+                  const messageId = all.at(-1) ?? "";
+                  // Steered wake is NOT the active run's opening userMessageId, so
+                  // scheduledRunMessageId misses and runForMessageId finds the active run.
+                  if (filter?.scheduledRunMessageId !== undefined) {
+                    return { runs: [] } as never;
+                  }
+                  if (filter?.runForMessageId === messageId) {
+                    return { runs: [steeredRun] } as never;
+                  }
+                  return {
+                    runs: [steeredRun],
+                    messages: [{ id: messageId, runId: activeRunId }],
+                    turnItems:
+                      outcome.failureClass === undefined
+                        ? []
+                        : [
+                            {
+                              type: "error",
+                              status: "failed",
+                              runId: activeRunId,
+                              nodeId: "node:root",
+                              failure: { class: outcome.failureClass, message: outcome.error },
+                            },
+                          ],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Deferred.await(ended).pipe(
+                  Effect.as({
+                    threadId: input.threadId,
+                    run: steeredRun,
+                    timedOut: false,
+                  } as never),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:steered-once"),
+          title: "Phase 1 check",
+          prompt: "Verify backup",
+          enabled: true,
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          projectId,
+          threadId: ThreadId.make("thread:steered"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const settled = yield* Effect.forkChild(
+          service.subscribeList().pipe(
+            Stream.filter(({ tasks }) => {
+              const current = tasks.find((candidate) => candidate.id === task.id);
+              return outcome.removed ? current === undefined : current?.lastRunStatus === "failed";
+            }),
+            Stream.runHead,
+          ),
+        );
+        yield* TestClock.adjust("2 minutes");
+        assert.lengthOf(yield* Ref.get(sent), 1);
+        yield* Deferred.succeed(ended, undefined);
+        yield* Fiber.join(settled);
+        const listed = (yield* service.list()).tasks;
+        if (outcome.removed) {
+          assert.lengthOf(listed, 0);
+        } else {
+          assert.lengthOf(listed, 1);
+          assert.equal(listed[0]?.lastRunError, outcome.error);
+          assert.equal(listed[0]?.nextRunAt, outcome.retry ? "2026-11-01T07:04:00.000Z" : null);
+        }
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "recordRunOutcome follows a steered one-shot wake re-dispatched onto a follow-up run after decline (AI-421)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const firstRunEnded = yield* Deferred.make<void>();
+      const followUpEnded = yield* Deferred.make<void>();
+      const sent = yield* Ref.make("");
+      const watchedRuns = yield* Ref.make<Array<string>>([]);
+      const firstRun = {
+        id: "run:active-declined",
+        status: "completed",
+        rootNodeId: "node:root",
+        userMessageId: "message:earlier-user-turn",
+      };
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getProjectThreadRecords: (_thread, _fields, filter) =>
+                Effect.map(Ref.get(sent), (messageId) => {
+                  const followUpRun = {
+                    id: "run:followup",
+                    status: "completed",
+                    rootNodeId: "node:root",
+                    userMessageId: messageId,
+                  };
+                  if (filter?.scheduledRunMessageId !== undefined) return { runs: [] } as never;
+                  if (filter?.runForMessageId === messageId) return { runs: [firstRun] } as never;
+                  if (filter?.runIds?.includes("run:followup" as never)) {
+                    return { runs: [followUpRun] } as never;
+                  }
+                  return {
+                    runs: [followUpRun],
+                    // After decline, Orchestrator moved `messageId` to `run:followup`.
+                    messages: [{ id: messageId, runId: "run:followup" }],
+                    turnItems: [],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Effect.gen(function* () {
+                  yield* Ref.update(watchedRuns, (all) => [...all, String(input.runId)]);
+                  if (String(input.runId) === firstRun.id) {
+                    yield* Deferred.await(firstRunEnded);
+                    return { threadId: input.threadId, run: firstRun, timedOut: false } as never;
+                  }
+                  yield* Deferred.await(followUpEnded);
+                  const messageId = yield* Ref.get(sent);
+                  return {
+                    threadId: input.threadId,
+                    run: {
+                      id: "run:followup",
+                      status: "completed",
+                      rootNodeId: "node:root",
+                      userMessageId: messageId,
+                    },
+                    timedOut: false,
+                  } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:declined-steer"),
+          title: "Declined steer wake",
+          prompt: "Check backup",
+          enabled: true,
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          projectId,
+          threadId: ThreadId.make("thread:declined-steer"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const removed = yield* Effect.forkChild(
+          service.subscribeList().pipe(
+            Stream.filter(({ tasks }) => tasks.every((candidate) => candidate.id !== task.id)),
+            Stream.runHead,
+          ),
+        );
+        yield* TestClock.adjust("2 minutes");
+        yield* Deferred.succeed(firstRunEnded, undefined);
+        // Task must still exist while follow-up run is executing.
+        yield* TestClock.adjust("1 second");
+        assert.lengthOf((yield* service.list()).tasks, 1);
+        yield* Deferred.succeed(followUpEnded, undefined);
+        yield* Fiber.join(removed);
+        assert.lengthOf((yield* service.list()).tasks, 0);
+        assert.deepEqual(yield* Ref.get(watchedRuns), [firstRun.id, "run:followup"]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "recordRunOutcome follows a queued one-shot wake promoted to steer onto an active run (AI-421)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const queuedCancelled = yield* Deferred.make<void>();
+      const activeCompleted = yield* Deferred.make<void>();
+      const sent = yield* Ref.make("");
+      const watchedRuns = yield* Ref.make<Array<string>>([]);
+      const activeRun = {
+        id: "run:active",
+        status: "completed",
+        rootNodeId: "node:root",
+        userMessageId: "message:earlier-user-turn",
+      };
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getProjectThreadRecords: (_thread, _fields, filter) =>
+                Effect.map(Ref.get(sent), (messageId) => {
+                  const queuedRun = {
+                    id: "run:queued",
+                    status: "cancelled",
+                    rootNodeId: "node:root",
+                    userMessageId: messageId,
+                  };
+                  if (filter?.scheduledRunMessageId === messageId) {
+                    return { runs: [queuedRun] } as never;
+                  }
+                  if (filter?.runIds?.includes("run:active" as never)) {
+                    return { runs: [activeRun] } as never;
+                  }
+                  return {
+                    runs: [activeRun],
+                    messages: [{ id: messageId, runId: "run:active" }],
+                    turnItems: [],
+                  } as never;
+                }),
+              waitForThread: (input) =>
+                Effect.gen(function* () {
+                  yield* Ref.update(watchedRuns, (all) => [...all, String(input.runId)]);
+                  if (String(input.runId) === "run:queued") {
+                    yield* Deferred.await(queuedCancelled);
+                    const messageId = yield* Ref.get(sent);
+                    return {
+                      threadId: input.threadId,
+                      run: {
+                        id: "run:queued",
+                        status: "cancelled",
+                        rootNodeId: "node:root",
+                        userMessageId: messageId,
+                      },
+                      timedOut: false,
+                    } as never;
+                  }
+                  yield* Deferred.await(activeCompleted);
+                  return { threadId: input.threadId, run: activeRun, timedOut: false } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:promoted-once"),
+          title: "Promoted wake",
+          prompt: "Check backup",
+          enabled: true,
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          projectId,
+          threadId: ThreadId.make("thread:promoted"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const removed = yield* Effect.forkChild(
+          service.subscribeList().pipe(
+            Stream.filter(({ tasks }) => tasks.every((candidate) => candidate.id !== task.id)),
+            Stream.runHead,
+          ),
+        );
+        yield* TestClock.adjust("2 minutes");
+        yield* Deferred.succeed(queuedCancelled, undefined);
+        yield* TestClock.adjust("1 second");
+        assert.lengthOf((yield* service.list()).tasks, 1);
+        yield* Deferred.succeed(activeCompleted, undefined);
+        yield* Fiber.join(removed);
+        assert.lengthOf((yield* service.list()).tasks, 0);
+        assert.deepEqual(yield* Ref.get(watchedRuns), ["run:queued", "run:active"]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
