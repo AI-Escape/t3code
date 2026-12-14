@@ -1,5 +1,5 @@
 import {
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_UPLOAD_FILE_BYTES,
   WS_METHODS,
   type AttachmentCreateUploadUrlInput,
   type AttachmentCreateUploadUrlResult,
@@ -203,7 +203,7 @@ export function runAttachmentUploadCycle<E, RE, TE>(input: {
  * files the send would then refuse.
  */
 export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number): number {
-  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
+  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_UPLOAD_FILE_BYTES);
 }
 
 const megabyteFormats = new Map<string | undefined, Intl.NumberFormat>();
@@ -227,6 +227,9 @@ export function formatAttachmentSize(
     });
     megabyteFormats.set(locale, format);
   }
+  if (sizeBytes >= 1024 * 1024 * 1024) {
+    return `${format.format(sizeBytes / (1024 * 1024 * 1024))} GB`;
+  }
   return resolve(msg`${{ size: format.format(sizeBytes / (1024 * 1024)) }} MB`);
 }
 
@@ -236,18 +239,20 @@ export function fileAttachmentTooLargeMessage(
   resolve: M = mFallback,
 ): string {
   const size =
-    maxUploadBytes >= 1024 * 1024 && maxUploadBytes % (1024 * 1024) === 0
-      ? resolve(msg`${{ count: maxUploadBytes / (1024 * 1024) }} MB`)
-      : maxUploadBytes >= 1024 && maxUploadBytes % 1024 === 0
-        ? resolve(msg`${{ count: maxUploadBytes / 1024 }} KB`)
-        : resolve(
-            msg`${plural(
-              { count: maxUploadBytes },
-              {
-                one: part`${{ count: maxUploadBytes }} byte`,
-                other: part`${{ count: maxUploadBytes }} bytes`,
-              },
-            )}`,
-          );
+    maxUploadBytes >= 1024 * 1024 * 1024 && maxUploadBytes % (1024 * 1024 * 1024) === 0
+      ? `${maxUploadBytes / (1024 * 1024 * 1024)} GB`
+      : maxUploadBytes >= 1024 * 1024 && maxUploadBytes % (1024 * 1024) === 0
+        ? resolve(msg`${{ count: maxUploadBytes / (1024 * 1024) }} MB`)
+        : maxUploadBytes >= 1024 && maxUploadBytes % 1024 === 0
+          ? resolve(msg`${{ count: maxUploadBytes / 1024 }} KB`)
+          : resolve(
+              msg`${plural(
+                { count: maxUploadBytes },
+                {
+                  one: part`${{ count: maxUploadBytes }} byte`,
+                  other: part`${{ count: maxUploadBytes }} bytes`,
+                },
+              )}`,
+            );
   return resolve(msg`'${{ name }}' exceeds the ${{ size }} attachment limit.`);
 }

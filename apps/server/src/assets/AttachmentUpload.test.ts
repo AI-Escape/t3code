@@ -7,7 +7,13 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ChatAttachmentId } from "@t3tools/contracts";
+import {
+  AttachmentCreateUploadUrlInput,
+  ChatAttachmentId,
+  ChatFileAttachment,
+  PROVIDER_SEND_TURN_MAX_UPLOAD_FILE_BYTES,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -222,6 +228,48 @@ describe("AttachmentUpload", () => {
 
       expect(NodeFS.existsSync(pendingPath)).toBe(false);
       expect(NodeFS.existsSync(claimedPath)).toBe(true);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("mints signed upload URLs and validates contracts for multi-GB files up to 5 GiB", () =>
+    Effect.gen(function* () {
+      const oneGiB = 1024 * 1024 * 1024;
+      const fiveGiB = PROVIDER_SEND_TURN_MAX_UPLOAD_FILE_BYTES;
+      const decodeUpload = Schema.decodeUnknownEffect(AttachmentCreateUploadUrlInput);
+      const decodeAttachment = Schema.decodeUnknownEffect(ChatFileAttachment);
+
+      const input = yield* decodeUpload({
+        type: "file",
+        name: "korin-web-images.zip",
+        mimeType: "application/zip",
+        sizeBytes: oneGiB,
+      });
+      const issued = yield* issueAttachmentUploadUrl(input);
+      const claims = yield* validateAttachmentUploadToken(
+        issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length),
+      );
+      expect(claims).toMatchObject({
+        type: "file",
+        name: "korin-web-images.zip",
+        sizeBytes: oneGiB,
+      });
+      const attachment = yield* decodeAttachment({
+        type: "file",
+        id: ChatAttachmentId.make(issued.attachmentId),
+        name: "korin-web-images.zip",
+        mimeType: "application/zip",
+        sizeBytes: fiveGiB,
+      });
+      expect(attachment.sizeBytes).toBe(fiveGiB);
+      const tooBig = yield* Effect.exit(
+        decodeUpload({
+          type: "file",
+          name: "too-big.zip",
+          mimeType: "application/zip",
+          sizeBytes: fiveGiB + 1,
+        }),
+      );
+      expect(tooBig._tag).toBe("Failure");
     }).pipe(Effect.provide(layerTest)),
   );
 });
