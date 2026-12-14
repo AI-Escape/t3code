@@ -269,4 +269,43 @@ describe("t4 wait_for_reply", () => {
     expect(T4ReplyWatch.defaultEvery(3_600_000)).toBe(60_000);
     expect(T4ReplyWatch.defaultEvery(2 * 86_400_000)).toBe(300_000);
   });
+
+  it("extracts email watch thread ids and sender addresses from reply-watch commands (AI-429)", () => {
+    expect(
+      T4ReplyWatch.parseEmailWatchTarget({
+        via: "email",
+        check: `email replies --since "$T4_WATCH_SINCE" --thread 'AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AmT8B2m2PtEKNwysNDciG0AADfvQxyAAA'`,
+      }),
+    ).toEqual({
+      thread: "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AmT8B2m2PtEKNwysNDciG0AADfvQxyAAA",
+      from: [],
+    });
+
+    expect(
+      T4ReplyWatch.parseEmailWatchTarget({
+        via: "email",
+        check: `email replies --since "$T4_WATCH_SINCE" --from 'LZvyagintsev@allpointsfps.com, lhenkel@dfsupply.com, lhenkel@dfsupply.com' --thread 'AAMkADgx1234'`,
+      }),
+    ).toEqual({
+      thread: "AAMkADgx1234",
+      from: ["lzvyagintsev@allpointsfps.com", "lhenkel@dfsupply.com"],
+    });
+
+    expect(
+      T4ReplyWatch.parseEmailWatchTarget({
+        via: null,
+        check: `email replies --since "$T4_WATCH_SINCE" --from='O'\\''Connor@example.com'`,
+      }),
+    ).toEqual({
+      thread: null,
+      from: ["o'connor@example.com"],
+    });
+
+    expect(
+      T4ReplyWatch.parseEmailWatchTarget({
+        via: "chat",
+        check: `usars chat replies USA-3097 --since "$T4_WATCH_SINCE" --from Dolma`,
+      }),
+    ).toBeNull();
+  });
 });
