@@ -100,12 +100,40 @@ export const UserInputAttachments = Schema.Record(
 );
 export type UserInputAttachments = typeof UserInputAttachments.Type;
 
+const LinearIssueIdentifier = Schema.String.check(
+  Schema.isPattern(/^[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}$/),
+);
+const ReconciliationSha256Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+const ReconciliationOutcomeId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{21}[AQgw]$/));
+
+const CardFeedbackReconciliationTarget = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  questionId: TrimmedNonEmptyString,
+  at: TrimmedNonEmptyString,
+  answerDigest: ReconciliationSha256Hex,
+});
+
+const CardIssueOutcomeSnapshot = Schema.Struct({
+  identifier: LinearIssueIdentifier,
+  revision: ReconciliationSha256Hex,
+  outcomes: Schema.optional(
+    Schema.NonEmptyArray(ReconciliationOutcomeId).check(Schema.isMaxLength(128)),
+  ),
+});
+
+export const CardReconciliationBinding = Schema.Struct({
+  feedback: Schema.NonEmptyArray(CardFeedbackReconciliationTarget).check(Schema.isMaxLength(32)),
+  issues: Schema.NonEmptyArray(CardIssueOutcomeSnapshot).check(Schema.isMaxLength(32)),
+});
+export type CardReconciliationBinding = typeof CardReconciliationBinding.Type;
+
 export const UserInputAttachmentAnswerPayload = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   questionTextById: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   answers: ProviderUserInputAnswers,
   attachmentsByQuestionId: UserInputAttachments,
-  // t4 fork (AI-436): tag MCP-submitted answers so agent replies cannot reconcile user card feedback.
+  // t4 fork (AI-436): server-stamped author and verified scope reconciliation binding.
   answeredBy: Schema.optional(Schema.Literals(["user", "agent"])),
+  reconciliation: Schema.optional(CardReconciliationBinding),
 });
 export type UserInputAttachmentAnswerPayload = typeof UserInputAttachmentAnswerPayload.Type;

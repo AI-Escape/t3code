@@ -3160,7 +3160,7 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
 );
 
 it.effect(
-  "tags MCP-submitted runtime-request answers as agent-authored and dashboard/user answers as user-authored (AI-436)",
+  "enforces fail-closed runtime-request answer provenance and strips untrusted reconciliation bindings (AI-436)",
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3168,6 +3168,17 @@ it.effect(
       const threadId = ThreadId.make("thread:answer-author");
       const sessionId = ProviderSessionId.make("session:answer-author");
       const now = yield* DateTime.now;
+      const sampleBinding = {
+        feedback: [
+          {
+            requestId: "req-prev",
+            questionId: "q1",
+            at: "2026-12-14T19:00:00.000Z",
+            answerDigest: "a".repeat(64),
+          },
+        ],
+        issues: [{ identifier: "DEMO-1", revision: "b".repeat(64) }],
+      } as const;
       yield* orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make("create-answer-author"),
@@ -3200,14 +3211,53 @@ it.effect(
           lastError: null,
         },
       });
-      for (const [index, commandId, expectedAnsweredBy] of [
-        [1, CommandId.make("mcp:agent-answer-1"), "agent"],
-        [2, CommandId.make("t4:dashboard-answer:req:sub-12345678"), "user"],
-      ] as const) {
-        const requestId = RuntimeRequestId.make(`request:answer-author:${index}`);
-        const nodeId = NodeId.make(`node:answer-author:${index}`);
+      const cases = [
+        {
+          index: 1,
+          commandId: CommandId.make("mcp:agent-answer-1"),
+          answeredBy: "user" as const,
+          reconciliation: sampleBinding,
+          expectedAnsweredBy: "agent" as const,
+          expectedReconciliation: undefined,
+        },
+        {
+          index: 2,
+          commandId: CommandId.make("internal-agent-2"),
+          answeredBy: "agent" as const,
+          reconciliation: sampleBinding,
+          expectedAnsweredBy: "agent" as const,
+          expectedReconciliation: undefined,
+        },
+        {
+          index: 3,
+          commandId: CommandId.make("untagged-caller-3"),
+          answeredBy: undefined,
+          reconciliation: sampleBinding,
+          expectedAnsweredBy: undefined,
+          expectedReconciliation: undefined,
+        },
+        {
+          index: 4,
+          commandId: CommandId.make("t4:dashboard-answer:req:sub-12345678"),
+          answeredBy: "user" as const,
+          reconciliation: undefined,
+          expectedAnsweredBy: "user" as const,
+          expectedReconciliation: undefined,
+        },
+        {
+          index: 5,
+          commandId: CommandId.make("t4:dashboard-answer:req5:sub-87654321"),
+          answeredBy: "user" as const,
+          reconciliation: sampleBinding,
+          expectedAnsweredBy: "user" as const,
+          expectedReconciliation: sampleBinding,
+        },
+      ];
+      for (const testCase of cases) {
+        const requestId = RuntimeRequestId.make(`request:answer-author:${testCase.index}`);
+        const nodeId = NodeId.make(`node:answer-author:${testCase.index}`);
         yield* projections.apply({
-          id: EventId.make(`answer-author:request:${index}`),
+          id: EventId.make(`answer-author:request:${testCase.index}`),
           type: "runtime-request.updated",
           threadId,
           occurredAt: now,
@@ -3224,7 +3274,7 @@ it.effect(
           },
         });
         yield* projections.apply({
-          id: EventId.make(`answer-author:node:${index}`),
+          id: EventId.make(`answer-author:node:${testCase.index}`),
           type: "node.updated",
           threadId,
           occurredAt: now,
@@ -3247,12 +3297,12 @@ it.effect(
           },
         });
         yield* projections.apply({
-          id: EventId.make(`answer-author:item:${index}`),
+          id: EventId.make(`answer-author:item:${testCase.index}`),
           type: "turn-item.updated",
           threadId,
           occurredAt: now,
           payload: {
-            id: TurnItemId.make(`item:answer-author:${index}`),
+            id: TurnItemId.make(`item:answer-author:${testCase.index}`),
             threadId,
             runId: null,
             nodeId,
@@ -3260,7 +3310,7 @@ it.effect(
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: index,
+            ordinal: testCase.index,
             status: "waiting",
             title: null,
             startedAt: now,
@@ -3284,15 +3334,23 @@ it.effect(
         });
         yield* orchestrator.dispatch({
           type: "runtime-request.respond",
-          commandId,
+          commandId: testCase.commandId,
           threadId,
           requestId,
           answers: { q1: "Approve" },
+          ...(testCase.answeredBy === undefined ? {} : { answeredBy: testCase.answeredBy }),
+          ...(testCase.reconciliation === undefined
+            ? {}
+            : { reconciliation: testCase.reconciliation }),
         });
         const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
         assert.equal(response.item?.type, "user_input_request");
         if (response.item?.type === "user_input_request") {
-          assert.equal(response.item.questionAnswer?.answeredBy, expectedAnsweredBy);
+          assert.equal(response.item.questionAnswer?.answeredBy, testCase.expectedAnsweredBy);
+          assert.deepEqual(
+            response.item.questionAnswer?.reconciliation,
+            testCase.expectedReconciliation,
+          );
         }
       }
     }).pipe(Effect.provide(layerTest)),

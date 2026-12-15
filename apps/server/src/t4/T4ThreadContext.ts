@@ -5,11 +5,14 @@
  */
 
 import {
+  CardReconciliationBinding,
   type OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Card feedback digests are computed synchronously across read-only context scans.
+import * as NodeCrypto from "node:crypto";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as DateTime from "effect/DateTime";
@@ -25,6 +28,7 @@ export interface ContextItem {
   readonly type: string;
   readonly status?: string;
   readonly ordinal?: number;
+  readonly requestId?: string;
   readonly startedAt?: unknown;
   readonly completedAt?: unknown;
   readonly updatedAt?: unknown;
@@ -42,6 +46,7 @@ export interface ContextItem {
     readonly requestId?: string | undefined;
     readonly answers?: Readonly<Record<string, unknown>>;
     readonly answeredBy?: "user" | "agent" | undefined;
+    readonly reconciliation?: CardReconciliationBinding | undefined;
   };
 }
 
@@ -131,6 +136,7 @@ const contextItemOf = (item: OrchestrationV2TurnItem): ContextItem | undefined =
     return {
       type: item.type,
       ordinal: item.ordinal,
+      requestId: item.requestId,
       status: item.status,
       completedAt: item.completedAt,
       updatedAt: item.updatedAt,
@@ -247,6 +253,20 @@ const Intent = Schema.Struct({
       Schema.Struct({
         action: Schema.Literals(["defer", "resume", "confirm"]),
         at: Schema.String,
+      }),
+    ),
+  ),
+  cardReconciled: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        at: Schema.String,
+        issues: Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            revision: Schema.String,
+            outcomes: Schema.optionalKey(Schema.Array(Schema.String)),
+          }),
+        ),
       }),
     ),
   ),
@@ -709,102 +729,13 @@ const NEGATIVE_OR_DEFER_OPTION =
 
 const BINARY_APPROVE_OPTION = /^(?:approve|run it)(?:\b|$)/i;
 
-const DIFFERENT_WORK_REF =
-  /\b(?:(?:a|an|the)\s+)?(?:different|another|separate|unrelated|other)\s+(?:issue|ticket|task|pr|feature|milestone|project)\b/i;
+const decodeCardReconciliation = Schema.decodeUnknownOption(CardReconciliationBinding);
 
-const ISSUE_ID_RE = /\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/g;
-
-const FEEDBACK_STOPWORDS = new Set(
-  (
-    "the and for with this that from also please think want need make some small just like very " +
-    "should would could ship build approve revised updated different issue ticket task work " +
-    "other another separate unrelated screen page section block card view check verify implement " +
-    "add remove keep show more less only still into about after before when then than them they " +
-    "have has had are was were been being its our your their her his you can will dont doesnt " +
-    "didnt isnt arent wont not too now out off all one two way use using built option plan " +
-    "design style follow based same kind really maybe little looks look there here what where " +
-    "which while each every both instead rather over under above below thing stuff part step " +
-    "detail details item items done change fix update project feature bug code test review flow " +
-    "actually pretty basically probably specifically reliably consistent simple easy understand " +
-    "immediately sure know yeah lets put putting made give get say says"
-  ).split(" "),
-);
-
-function extractIssueIds(text: string): ReadonlySet<string> {
-  const ids = new Set<string>();
-  for (const match of text.matchAll(ISSUE_ID_RE)) ids.add(match[0]);
-  return ids;
-}
-
-function stemToken(raw: string): string {
-  const word = raw.toLowerCase();
-  if (word.length >= 6 && word.endsWith("ies")) return `${word.slice(0, -3)}y`;
-  if (word.length >= 6 && word.endsWith("ing")) return word.slice(0, -3);
-  if (word.length >= 6 && word.endsWith("ed")) return word.slice(0, -2);
-  if (word.length >= 5 && word.endsWith("es") && !/(?:ches|shes|xes|zes|sses)$/.test(word)) {
-    return word.slice(0, -1);
-  }
-  if (word.length >= 5 && /(?:ches|shes|xes|zes|sses)$/.test(word)) {
-    return word.slice(0, -2);
-  }
-  if (word.length >= 4 && word.endsWith("s") && !word.endsWith("ss") && word !== "ops") {
-    return word.slice(0, -1);
-  }
-  return word;
-}
-
-function extractRawWords(text: string): string[] {
-  return (
-    text
-      .replace(ISSUE_ID_RE, " ")
-      .replaceAll("’", "'")
-      .replaceAll("'", "")
-      .toLowerCase()
-      .match(/[a-z][a-z0-9]{2,}/g) ?? []
-  );
-}
-
-function contentStems(text: string, includeCompounds = false): ReadonlySet<string> {
-  const words = extractRawWords(text);
-  const stems = new Set<string>();
-  for (const word of words) {
-    if (FEEDBACK_STOPWORDS.has(word)) continue;
-    const stemmed = stemToken(word);
-    if (stemmed.length < 3 || FEEDBACK_STOPWORDS.has(stemmed)) continue;
-    stems.add(stemmed);
-  }
-  if (includeCompounds) {
-    for (let i = 0; i + 1 < words.length; i++) {
-      const left = words[i]!;
-      const right = words[i + 1]!;
-      const joined = stemToken(left + right);
-      if (joined.length >= 6 && !FEEDBACK_STOPWORDS.has(joined)) stems.add(joined);
-      const stemmedJoined = stemToken(left) + stemToken(right);
-      if (stemmedJoined.length >= 6 && !FEEDBACK_STOPWORDS.has(stemmedJoined)) {
-        stems.add(stemmedJoined);
-      }
-    }
-  }
-  return stems;
-}
-
-function extractFeedbackBody(
-  question: NonNullable<ContextItem["questions"]>[number],
-  answer: string,
-): string {
-  const trimmed = answer.trim();
-  for (const opt of question.options ?? []) {
-    const label = opt.label.trim();
-    if (!label) continue;
-    if (trimmed.startsWith(label)) {
-      const rest = trimmed
-        .slice(label.length)
-        .replace(/^[\s,.:;—–-]+/, "")
-        .trim();
-      if (rest) return rest;
-    }
-  }
-  return trimmed;
+/** Canonical SHA-256 digest binding a specific typed card feedback answer to its question id. */
+export function cardFeedbackAnswerDigest(questionId: string, answer: string): string {
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([questionId, answer.trim()]))
+    .digest("hex");
 }
 
 function cardHeaderKind(header: string | undefined): CardHeaderKind {
@@ -850,36 +781,31 @@ function isPositiveOptionLabel(
 
 export interface ApprovedCardSummary {
   readonly header: ReconcilingCardHeader;
-  readonly questionTexts: ReadonlyArray<string>;
-  readonly issueIds: ReadonlySet<string>;
-  readonly stems: ReadonlySet<string>;
+  readonly reconciliation: CardReconciliationBinding;
 }
 
 /**
- * Returns approval metadata (`plan` / `ui` / `production` / `spend`) only when every question on a
- * completed card received an unmodified positive pick from a proven human actor (`answeredBy: "user"`,
- * or a historical card whose `requestId` matches an accepted `t4:dashboard-answer:` receipt).
+ * Returns approval metadata (`plan` / `ui` / `production` / `spend`) and its server-verified
+ * reconciliation binding only when every question on a completed card received an unmodified
+ * positive pick from a server-stamped human actor (`answeredBy: "user"`).
  */
-export function approvedCardSummary(
-  item: ContextItem,
-  verifiedDashboardRequests?: ReadonlySet<string>,
-): ApprovedCardSummary | undefined {
+export function approvedCardSummary(item: ContextItem): ApprovedCardSummary | undefined {
   if (item.type !== "user_input_request" || item.status !== "completed") return undefined;
-  const answeredBy = item.questionAnswer?.answeredBy;
-  const requestId = item.questionAnswer?.requestId;
-  const provenHuman =
-    answeredBy === "user" ||
-    (answeredBy === undefined &&
-      typeof requestId === "string" &&
-      verifiedDashboardRequests?.has(requestId) === true);
-  if (!provenHuman) return undefined;
+  if (item.questionAnswer?.answeredBy !== "user") return undefined;
+  const reconciliation = Option.getOrUndefined(
+    decodeCardReconciliation(item.questionAnswer.reconciliation),
+  );
+  if (!reconciliation) return undefined;
+  const seenIssues = new Set<string>();
+  for (const issue of reconciliation.issues) {
+    if (seenIssues.has(issue.identifier)) return undefined;
+    seenIssues.add(issue.identifier);
+  }
   const questions = item.questions ?? [];
   if (!questions.length) return undefined;
-  const answers = item.questionAnswer?.answers;
+  const answers = item.questionAnswer.answers;
   if (!answers) return undefined;
   let kind: ReconcilingCardHeader | undefined;
-  const questionTexts: string[] = [];
-  const labelTexts: string[] = [];
   for (const q of questions) {
     const qKind = cardHeaderKind(q.header);
     if (qKind === "question" || qKind === "other") return undefined;
@@ -889,28 +815,16 @@ export function approvedCardSummary(
     if (!answer) return undefined;
     const matched = q.options?.find((opt) => opt.label === answer);
     if (!matched || !isPositiveOptionLabel(qKind, matched.label, q)) return undefined;
-    const qText = (q.question ?? "").trim();
-    if (qText) questionTexts.push(qText);
-    const cleanedLabel = normalizeChoiceLabel(matched.label);
-    if (cleanedLabel && !BINARY_APPROVE_OPTION.test(cleanedLabel)) {
-      labelTexts.push(matched.label);
-    }
   }
   if (!kind) return undefined;
-  const combinedQuestions = questionTexts.join("\n");
   return {
     header: kind,
-    questionTexts,
-    issueIds: extractIssueIds(combinedQuestions),
-    stems: contentStems(`${combinedQuestions}\n${labelTexts.join("\n")}`, true),
+    reconciliation,
   };
 }
 
-export function approvedCardHeader(
-  item: ContextItem,
-  verifiedDashboardRequests?: ReadonlySet<string>,
-): ReconcilingCardHeader | undefined {
-  return approvedCardSummary(item, verifiedDashboardRequests)?.header;
+export function approvedCardHeader(item: ContextItem): ReconcilingCardHeader | undefined {
+  return approvedCardSummary(item)?.header;
 }
 
 function startsWithPositivePlanOption(
@@ -951,49 +865,56 @@ export function requiredApprovalsForCardFeedback(
 }
 
 export interface CardFeedbackEntry {
+  readonly requestId: string;
+  readonly questionId: string;
   readonly at: string;
   readonly ordinal: number;
   readonly header: CardHeaderKind;
   readonly required: ReadonlySet<ReconcilingCardHeader> | undefined;
-  readonly issueIds: ReadonlySet<string>;
-  readonly feedbackStems: ReadonlySet<string>;
+  readonly answerDigest: string;
+  readonly excerpt: string;
 }
 
+export type ReconciledIssueSnapshots = Readonly<
+  Record<string, { readonly revision: string; readonly outcomes?: ReadonlyArray<string> }>
+>;
+
 /**
- * True only when a strictly later, human-verified approval card matches the feedback's stage,
- * issue scope, and distinctive feedback terms without referencing a different issue.
+ * Returns the approved issue outcome snapshots only when a strictly later, human-stamped approval
+ * card matches the feedback's stage, carries an exact cryptographic target for that feedback item
+ * (`requestId`, `questionId`, `at`, `answerDigest`), and covers every required active issue.
  */
 export function approvalReconcilesCardFeedback(
   entry: CardFeedbackEntry,
   approval: ApprovedCardSummary & { readonly ordinal: number; readonly at: string },
-  activeLinkedIssues: ReadonlySet<string>,
-): boolean {
-  if (approval.ordinal <= entry.ordinal || approval.at <= entry.at) return false;
-  if (!entry.required?.has(approval.header)) return false;
-  if (approval.questionTexts.some((q) => DIFFERENT_WORK_REF.test(q))) return false;
-  if (approval.issueIds.size > 0) {
-    if (entry.issueIds.size > 0) {
-      for (const issueId of approval.issueIds) {
-        if (!entry.issueIds.has(issueId)) return false;
-      }
-    } else if (activeLinkedIssues.size > 0) {
-      for (const issueId of approval.issueIds) {
-        if (!activeLinkedIssues.has(issueId)) return false;
-      }
-      for (const issueId of activeLinkedIssues) {
-        if (!approval.issueIds.has(issueId)) return false;
-      }
-    }
-  } else if (activeLinkedIssues.size > 1 && entry.issueIds.size > 0) {
-    return false;
+  requiredIssues: ReadonlySet<string>,
+): ReconciledIssueSnapshots | undefined {
+  if (approval.ordinal <= entry.ordinal || approval.at <= entry.at) return undefined;
+  if (!entry.required?.has(approval.header)) return undefined;
+  const matchesFeedback = approval.reconciliation.feedback.some(
+    (target) =>
+      target.requestId === entry.requestId &&
+      target.questionId === entry.questionId &&
+      target.at === entry.at &&
+      target.answerDigest === entry.answerDigest,
+  );
+  if (!matchesFeedback) return undefined;
+  if (requiredIssues.size === 0) return undefined;
+  const issues: Record<
+    string,
+    { readonly revision: string; readonly outcomes?: ReadonlyArray<string> }
+  > = {};
+  for (const issue of approval.reconciliation.issues) {
+    if (Object.hasOwn(issues, issue.identifier)) return undefined;
+    issues[issue.identifier] = {
+      revision: issue.revision,
+      ...(issue.outcomes ? { outcomes: issue.outcomes } : {}),
+    };
   }
-  if (entry.feedbackStems.size === 0) return false;
-  let overlap = 0;
-  for (const stem of entry.feedbackStems) {
-    if (approval.stems.has(stem)) overlap++;
+  for (const identifier of requiredIssues) {
+    if (!Object.hasOwn(issues, identifier)) return undefined;
   }
-  const minMatches = entry.header === "question" ? 1 : Math.min(2, entry.feedbackStems.size);
-  return overlap >= minMatches;
+  return issues;
 }
 
 // Require the entire direct message to be a checklist. Excerpts, quoted examples,
@@ -1037,32 +958,6 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
   const cardPauses = new Map<string, string>();
   const cardWorks = new Map<string, Array<CardFeedbackEntry>>();
   const ignored = new Set<string>();
-  const verifiedDashboardRequests = Effect.fnUntraced(function* (threadId: string) {
-    const rows = yield* sql<{ readonly command_id: string }>`
-      SELECT command_id
-      FROM orchestration_command_receipts
-      WHERE aggregate_kind = 'thread'
-        AND aggregate_id = ${threadId}
-        AND command_type = 'runtime-request.respond'
-        AND status = 'accepted'
-        AND command_id LIKE 't4:dashboard-answer:%:%'
-      ORDER BY result_sequence DESC LIMIT 64
-    `.pipe(
-      NodeSqliteClient.readOnly,
-      Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly command_id: string }>),
-    );
-    const ids = new Set<string>();
-    const prefix = "t4:dashboard-answer:";
-    for (const { command_id } of rows) {
-      if (!command_id.startsWith(prefix)) continue;
-      const body = command_id.slice(prefix.length);
-      const sep = body.lastIndexOf(":");
-      if (sep > 0 && /^[A-Za-z0-9_-]{8,80}$/.test(body.slice(sep + 1))) {
-        ids.add(body.slice(0, sep));
-      }
-    }
-    return ids;
-  });
   const precedingCard = Effect.fnUntraced(function* (threadId: string, ordinal: number) {
     const [row] = yield* sql<{ readonly payload: string | null }>`
       SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
@@ -1186,14 +1081,29 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
             cardPauses.set(id, at);
           } else if (intent === "work") {
             const list = cardWorks.get(id) ?? [];
-            const feedbackBody = extractFeedbackBody(q, answer);
+            const requestId = item.questionAnswer?.requestId ?? item.requestId ?? "";
+            const stripped =
+              q.options?.reduce<string | undefined>((found, opt) => {
+                if (found !== undefined) return found;
+                const label = opt.label.trim();
+                if (label && answer.startsWith(label)) {
+                  const rest = answer
+                    .slice(label.length)
+                    .replace(/^[\s,.:;—–-]+/, "")
+                    .trim();
+                  if (rest) return rest;
+                }
+                return undefined;
+              }, undefined) ?? answer;
             list.push({
+              requestId,
+              questionId: q.id,
               at,
               ordinal: item.ordinal,
               header: cardHeaderKind(q.header),
               required: requiredApprovalsForCardFeedback(q, answer),
-              issueIds: extractIssueIds(`${q.question ?? ""}\n${feedbackBody}`),
-              feedbackStems: contentStems(feedbackBody, true),
+              answerDigest: cardFeedbackAnswerDigest(q.id, answer),
+              excerpt: clip(stripped.replace(/\s+/g, " ").trim(), 140),
             });
             cardWorks.set(id, list);
           }
@@ -1342,30 +1252,23 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     const cutoff = control?.at ?? "";
     const pauseAt = cardPauses.get(id);
     const activePause = pauseAt && pauseAt > previous.at && pauseAt > cutoff ? pauseAt : undefined;
+    const generalAt = previous.work?.["*"]?.at ?? "";
     const works = (cardWorks.get(id) ?? []).filter(
-      (entry) => entry.at > previous.at && entry.at > cutoff,
+      (entry) => entry.at > generalAt && entry.at > cutoff,
     );
     let latestUnreconciledWork: string | undefined;
+    const reconciledEntries: Array<{
+      readonly at: string;
+      readonly issues: ReconciledIssueSnapshots;
+    }> = [];
     if (works.length > 0 && (!activePause || works.some((entry) => entry.at > activePause))) {
       const approvalCutoff =
         options.latestDeliveryAt?.get(id) ?? options.earliestDeliveryAt?.get(id);
       const minOrdinal = Math.min(...works.map((entry) => entry.ordinal));
       const later = yield* laterCompletedCards(id, minOrdinal);
-      const needsReceiptLookup = later.some(
-        (candidate) =>
-          candidate.questionAnswer?.answeredBy === undefined &&
-          typeof candidate.questionAnswer?.requestId === "string",
-      );
-      const dashboardReceipts = needsReceiptLookup
-        ? yield* verifiedDashboardRequests(id)
-        : undefined;
-      const activeLinkedIssues = new Set(
-        (options.links ?? [])
-          .filter(
-            (link) =>
-              link.threadId === id && link.provider === "linear" && !issueDeferred(previous, link),
-          )
-          .map((link) => link.identifier),
+      const activeLinks = (options.links ?? []).filter(
+        (link) =>
+          link.threadId === id && link.provider === "linear" && !issueDeferred(previous, link),
       );
       const approvals: Array<
         ApprovedCardSummary & { readonly ordinal: number; readonly at: string }
@@ -1375,9 +1278,9 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         const at = iso(candidate.completedAt ?? candidate.updatedAt);
         if (!at) continue;
         if (options.through && at > options.through) continue;
-        const summary = approvedCardSummary(candidate, dashboardReceipts);
+        const summary = approvedCardSummary(candidate);
         if (!summary) continue;
-        // A UI Show approval always corresponds to a shipped code release; require a release at or after approval.
+        // A UI Show approval corresponds to a shipped code release owned by this thread.
         if (summary.header === "ui") {
           if (!approvalCutoff || at > approvalCutoff) continue;
         } else if (approvalCutoff && at > approvalCutoff) {
@@ -1386,14 +1289,33 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         approvals.push({ ...summary, ordinal: candidate.ordinal, at });
       }
       for (const entry of works) {
-        const reconciled = approvals.some((approval) =>
-          approvalReconcilesCardFeedback(entry, approval, activeLinkedIssues),
-        );
-        if (!reconciled && (!latestUnreconciledWork || entry.at > latestUnreconciledWork)) {
+        let matched: ReconciledIssueSnapshots | undefined;
+        for (const approval of approvals) {
+          const requiredIssues = new Set(
+            activeLinks
+              .filter((link) => link.linkedAt <= approval.at)
+              .map((link) => link.identifier),
+          );
+          const candidateIssues = approvalReconcilesCardFeedback(entry, approval, requiredIssues);
+          if (candidateIssues) {
+            matched = candidateIssues;
+            break;
+          }
+        }
+        if (matched) {
+          reconciledEntries.push({ at: entry.at, issues: matched });
+        } else if (!latestUnreconciledWork || entry.at > latestUnreconciledWork) {
           latestUnreconciledWork = entry.at;
         }
       }
     }
+    const cardReconciled =
+      reconciledEntries.length > 0
+        ? [
+            ...(previous.cardReconciled ?? []),
+            ...reconciledEntries.toSorted((a, b) => a.at.localeCompare(b.at)),
+          ]
+        : previous.cardReconciled;
     const card: CompletionIntent | undefined =
       activePause && (!latestUnreconciledWork || activePause >= latestUnreconciledWork)
         ? { intent: "pause", at: activePause }
@@ -1401,10 +1323,181 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           ? { intent: "work", at: latestUnreconciledWork }
           : undefined;
     if (card) {
-      intents.set(id, { ...previous, ...card, work: { ...previous.work, "*": { at: card.at } } });
+      intents.set(id, {
+        ...previous,
+        ...card,
+        work: { ...previous.work, "*": { at: card.at } },
+        ...(cardReconciled ? { cardReconciled } : {}),
+      });
+    } else if (reconciledEntries.length > 0 && cardReconciled) {
+      intents.set(id, { ...previous, cardReconciled });
     }
   }
   return intents as ReadonlyMap<string, CompletionIntent>;
+});
+
+/**
+ * Unreconciled typed card feedback entries in `threadId` that an open approval card of `header`
+ * (at `beforeOrdinal`) can resolve via a server-authored reconciliation binding.
+ */
+export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(function* (
+  threadId: ThreadId,
+  options: {
+    readonly store?: Pick<T4StoreShape, "meta">;
+    readonly links: ReadonlyArray<T4IssueLink>;
+    readonly cardHeader: ReconcilingCardHeader;
+    readonly beforeOrdinal: number;
+    readonly earliestDeliveryAt?: string;
+  },
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly payload: string | null }>`
+    SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
+    FROM orchestration_v2_projection_turn_items
+    WHERE thread_id = ${threadId}
+      AND type = 'user_input_request'
+      AND status = 'completed'
+      AND ordinal < ${options.beforeOrdinal}
+    ORDER BY ordinal ASC LIMIT 128
+  `.pipe(NodeSqliteClient.readOnly);
+  const completed: ContextItem[] = [];
+  for (const row of rows) {
+    if (!row.payload) continue;
+    const decoded = Option.getOrUndefined(decodeItem(row.payload));
+    const item = decoded ? contextItemOf(decoded) : undefined;
+    if (item && item.ordinal !== undefined) completed.push(item);
+  }
+  if (!completed.length)
+    return {
+      pending: [] as ReadonlyArray<CardFeedbackEntry>,
+      activeLinks: [] as ReadonlyArray<T4IssueLink>,
+    };
+
+  const intents = yield* readCompletionIntents([threadId], {
+    ...(options.store ? { store: options.store } : {}),
+    links: options.links,
+    ...(options.earliestDeliveryAt
+      ? { earliestDeliveryAt: new Map([[threadId, options.earliestDeliveryAt]]) }
+      : {}),
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  const intent = intents?.get(threadId);
+  if (intent?.intent === "stop" || intent?.intent === "pause") {
+    return {
+      pending: [] as ReadonlyArray<CardFeedbackEntry>,
+      activeLinks: [] as ReadonlyArray<T4IssueLink>,
+    };
+  }
+  const activeLinks = options.links.filter(
+    (link) =>
+      link.threadId === threadId && link.provider === "linear" && !issueDeferred(intent, link),
+  );
+  if (!activeLinks.length) return { pending: [] as ReadonlyArray<CardFeedbackEntry>, activeLinks };
+
+  const entries: CardFeedbackEntry[] = [];
+  const approvals: Array<ApprovedCardSummary & { readonly ordinal: number; readonly at: string }> =
+    [];
+  for (const item of completed) {
+    const at = iso(item.completedAt ?? item.updatedAt);
+    if (!at || item.ordinal === undefined) continue;
+    const summary = approvedCardSummary(item);
+    if (summary) approvals.push({ ...summary, ordinal: item.ordinal, at });
+    const answers = item.questionAnswer?.answers;
+    for (const q of item.questions ?? []) {
+      const answer = answerText(answers?.[q.id] ?? answers?.[q.question ?? ""]).trim();
+      if (!answer || disposition(answer) || q.options?.some((option) => option.label === answer)) {
+        continue;
+      }
+      let dir = direction(answer);
+      if (dir === "work" && (!options.earliestDeliveryAt || at <= options.earliestDeliveryAt)) {
+        const offered = offeredAlternatives([q]);
+        if (offered && isChoiceOfAlternative(answer, offered)) dir = "none";
+      }
+      if (dir !== "work") continue;
+      const requestId = item.questionAnswer?.requestId ?? item.requestId ?? "";
+      if (!requestId) continue;
+      const required = requiredApprovalsForCardFeedback(q, answer);
+      if (!required?.has(options.cardHeader)) continue;
+      const stripped =
+        q.options?.reduce<string | undefined>((found, opt) => {
+          if (found !== undefined) return found;
+          const label = opt.label.trim();
+          if (label && answer.startsWith(label)) {
+            const rest = answer
+              .slice(label.length)
+              .replace(/^[\s,.:;—–-]+/, "")
+              .trim();
+            if (rest) return rest;
+          }
+          return undefined;
+        }, undefined) ?? answer;
+      entries.push({
+        requestId,
+        questionId: q.id,
+        at,
+        ordinal: item.ordinal,
+        header: cardHeaderKind(q.header),
+        required,
+        answerDigest: cardFeedbackAnswerDigest(q.id, answer),
+        excerpt: clip(stripped.replace(/\s+/g, " ").trim(), 140),
+      });
+    }
+  }
+  const pending = entries.filter(
+    (entry) =>
+      !approvals.some((approval) => {
+        const requiredIssues = new Set(
+          activeLinks.filter((link) => link.linkedAt <= approval.at).map((link) => link.identifier),
+        );
+        return approvalReconcilesCardFeedback(entry, approval, requiredIssues) !== undefined;
+      }),
+  );
+  return { pending: pending.slice(-32), activeLinks };
+});
+
+/** Re-verify every feedback target in a server-generated offer against live SQLite turn items. */
+export const verifyCardFeedbackTargets = Effect.fn("t4.verifyCardFeedbackTargets")(function* (
+  threadId: ThreadId,
+  targets: ReadonlyArray<{
+    readonly requestId: string;
+    readonly questionId: string;
+    readonly at: string;
+    readonly answerDigest: string;
+  }>,
+) {
+  if (!targets.length) return false;
+  const sql = yield* SqlClient.SqlClient;
+  const requestIds = [...new Set(targets.map((target) => target.requestId))];
+  const rows = yield* sql<{ readonly payload: string | null }>`
+    SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
+    FROM orchestration_v2_projection_turn_items
+    WHERE thread_id = ${threadId}
+      AND type = 'user_input_request'
+      AND status = 'completed'
+      AND json_extract(payload_json, '$.requestId') IN ${sql.in(requestIds)}
+  `.pipe(NodeSqliteClient.readOnly);
+  const byRequestId = new Map<string, ContextItem>();
+  for (const row of rows) {
+    if (!row.payload) continue;
+    const decoded = Option.getOrUndefined(decodeItem(row.payload));
+    const item = decoded ? contextItemOf(decoded) : undefined;
+    const reqId = item?.questionAnswer?.requestId ?? item?.requestId;
+    if (item && reqId) byRequestId.set(reqId, item);
+  }
+  for (const target of targets) {
+    const item = byRequestId.get(target.requestId);
+    if (!item || item.status !== "completed") return false;
+    const at = iso(item.completedAt ?? item.updatedAt);
+    if (at !== target.at) return false;
+    const question = item.questions?.find((q) => q.id === target.questionId);
+    if (!question) return false;
+    const answer = answerText(
+      item.questionAnswer?.answers?.[question.id] ??
+        item.questionAnswer?.answers?.[question.question ?? ""],
+    ).trim();
+    if (!answer) return false;
+    if (cardFeedbackAnswerDigest(question.id, answer) !== target.answerDigest) return false;
+  }
+  return true;
 });
 
 // Older secret cards put instructions in the final reply. Read it only when that card opens.

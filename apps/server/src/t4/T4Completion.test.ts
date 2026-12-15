@@ -4,6 +4,7 @@ import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationReadScope,
   AuthSessionId,
+  type CardReconciliationBinding,
   type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderThreadId,
@@ -37,6 +38,7 @@ import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Settle from "./T4Settle.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import { cardFeedbackAnswerDigest } from "./T4ThreadContext.ts";
 
 const id = ThreadId.make("pm:demo");
 const expectScope = (reason: string | undefined, detail?: string | RegExp) => {
@@ -155,6 +157,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
     answer: string,
     target = id,
     answeredBy?: "user" | "agent",
+    reconciliation?: CardReconciliationBinding,
   ) => {
     const item = {
       id: `card-${hour}`,
@@ -186,6 +189,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
         answers: { q: answer },
         attachmentsByQuestionId: {},
         ...(answeredBy ? { answeredBy } : {}),
+        ...(reconciliation ? { reconciliation } : {}),
       },
     };
     return sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
@@ -1491,85 +1495,111 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+const bindFeedback = (
+  entries: ReadonlyArray<readonly [hour: number, answer: string]>,
+  issues: ReadonlyArray<{
+    readonly identifier: string;
+    readonly revision: string;
+    readonly outcomes?: ReadonlyArray<string>;
+  }>,
+): CardReconciliationBinding => ({
+  feedback: entries.map(([hour, answer]) => ({
+    requestId: `req-${hour}`,
+    questionId: "q",
+    at: at(hour),
+    answerDigest: cardFeedbackAnswerDigest("q", answer),
+  })) as unknown as CardReconciliationBinding["feedback"],
+  issues: issues.map((issue) => ({
+    identifier: issue.identifier,
+    revision: issue.revision,
+    ...(issue.outcomes?.length
+      ? { outcomes: issue.outcomes as unknown as [string, ...string[]] }
+      : {}),
+  })) as unknown as CardReconciliationBinding["issues"],
+});
+
 it.effect(
-  "allows historical USA-4641 revision loop only when dashboard command receipts prove human provenance, and clears stale scopeAt (AI-436)",
+  "allows a multi-stage card revision loop when later human approvals bind exact feedback and checklist outcomes, and keeps unbound cards fail-closed until directly confirmed (AI-436)",
   () =>
     Effect.gen(function* () {
-      const { sql, store, state, service, event, card } = yield* fixture();
+      const { store, state, service, event, card } = yield* fixture();
       yield* TestClock.setTime(Date.parse(at(22)));
-      yield* sql`CREATE TABLE orchestration_command_receipts (
-        command_id TEXT PRIMARY KEY,
-        aggregate_kind TEXT NOT NULL,
-        aggregate_id TEXT NOT NULL,
-        accepted_at TEXT NOT NULL,
-        result_sequence INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        error TEXT,
-        command_type TEXT NOT NULL DEFAULT 'legacy'
-      )`;
-      yield* event(1, "I think other session working on this");
+      yield* event(1, "Checking whether another thread already started this.");
       yield* store.linkIssue({
         threadId: id,
         provider: "linear",
-        identifier: "USA-4641",
+        identifier: "DEMO-1",
         linkedAt: at(2),
-        title: "Show each change order as its own block beside the project's original order",
+        title: "Show revision summaries alongside the primary block",
         url: null,
       });
-      // Exact pre-fix USA-4641 card sequence (untagged historical questionAnswer payloads).
+      const questionNote = "Plan without vendor\n\nCheck the automated import path and rebase.";
+      const planNote = "Add a summary block above the details section and link each revision.";
+      const uiNote =
+        "Changes needed\n\nRemove nested detail lines, make rows single-line, and show status date.";
       yield* card(
         4,
         "Question",
-        "USA-4641 is waiting on PR #6140 and on the change-order process with Kinslee. Should I ask Kinslee now?",
-        ["Ask Kinslee now (Recommended)", "Plan without her", "Park it"],
-        "Plan without her\n\nBut like why were you lazy and not look at current automated store process for changeorders? Also rebase, been a while",
+        "DEMO-1 is waiting on a vendor reply. Ask them now?",
+        ["Ask now (Recommended)", "Plan without vendor", "Park it"],
+        questionNote,
+        id,
+        "user",
       );
       yield* card(
         6,
         "Plan",
-        "USA-4641: where should a project's as-sold order and its change blocks go?",
-        ["Top of the page (Recommended)", "Order card under teams", "Its own Order page"],
-        "I think we add a sales block above ops in same style with sales orders below it, each of those can be linked to quote / invoice / wherever we got them and sales orders and we can show change orders or original etc and can show sales role there too and remove sales person from right side",
+        "DEMO-1: where should revision blocks live?",
+        ["Top of page (Recommended)", "Under details", "Separate tab"],
+        planNote,
+        id,
+        "user",
       );
       yield* card(
         8,
         "Plan",
-        "USA-4641: build the Sales section above Ops (original sale + each change order, salesperson moved off the customer card)?",
+        "DEMO-1: build the summary block above details?",
         ["Approve", "Changes needed"],
         "Approve",
+        id,
+        "user",
+        bindFeedback(
+          [
+            [4, questionNote],
+            [6, planNote],
+          ],
+          [{ identifier: "DEMO-1", ...firstTwo }],
+        ),
       );
       yield* card(
         10,
         "UI",
-        "USA-4641: ship the project page's new Sales section (original order + each change order, salesperson moved off the customer card)?",
+        "DEMO-1: ship the new summary block?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nI think it's a little too much text. Remove the line items, make rows one line like Ops, and show Paid date when paid or Ordered date when not paid.",
+        uiNote,
+        id,
+        "user",
       );
       yield* card(
         12,
         "Plan",
-        "USA-4641: which style for the Sales rows (one line each, Original / Rev 1, a date instead of the items)?",
-        ["A: Badge when unpaid (Recommended)", "B: Badge on every row", "C: Words only"],
-        "A: Badge when unpaid (Recommended)",
+        "DEMO-1: which style for the single-line summary rows?",
+        ["A: Badge when pending (Recommended)", "B: Badge on every row", "C: Words only"],
+        "A: Badge when pending (Recommended)",
+        id,
+        "user",
       );
-      yield* card(
-        14,
-        "UI",
-        "USA-4641: ship the Sales rows as built (option A: one line, Original / Rev N, Paid or Ordered date, a badge only when unpaid)?",
-        ["Approve", "Changes needed"],
-        "Approve",
-      );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(18) });
-      state.issue = { ...state.issue, identifier: "USA-4641", ...milestones };
-      // Simulate the pre-fix baseline and open marker left by the earlier settle refusal.
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(18) });
+      state.issue = { ...state.issue, identifier: "DEMO-1", ...milestones };
+      // Simulate a stale pre-approval baseline and open marker from an earlier refusal.
       yield* store.setMeta(
         `completion-baseline:${id}`,
         encode({
-          original: ["USA-4641"],
+          original: ["DEMO-1"],
           items: [
             {
-              identifier: "USA-4641",
+              identifier: "DEMO-1",
               total: milestones.total,
               revision: milestones.revision,
               observedAt: at(19),
@@ -1588,27 +1618,36 @@ it.effect(
           reason: "scope",
           attribution: {
             workAt: at(10),
-            issues: ["USA-4641"],
-            links: { "USA-4641": { linkedAt: at(2), deferred: false } },
+            issues: ["DEMO-1"],
+            links: { "DEMO-1": { linkedAt: at(2), deferred: false } },
           },
           revision: "f".repeat(64),
         }),
       );
+      // An unbound UI approval fails closed even when it repeats words from the feedback.
+      yield* card(
+        13,
+        "UI",
+        "DEMO-1: ship the single-line summary rows with status date and no nested lines?",
+        ["Approve", "Changes needed"],
+        "Approve",
+        id,
+        "user",
+      );
       const guard = yield* service();
-      // Without accepted dashboard command receipts, untagged historical cards fail closed.
       expectScope(yield* guard.refusal(state.shell), "later user request");
 
-      // Record accepted t4 dashboard receipts matching the historical approvals (exact production format).
-      for (const [seq, reqId, ts] of [
-        [8, "req-8", at(8)],
-        [12, "req-12", at(12)],
-        [14, "req-14", at(14)],
-      ] as const) {
-        yield* sql`INSERT INTO orchestration_command_receipts VALUES (
-          ${`t4:dashboard-answer:${reqId}:sub-12345678`},
-          'thread', ${id}, ${ts}, ${seq}, 'accepted', NULL, 'runtime-request.respond'
-        )`;
-      }
+      // A server-bound human UI approval targeting the exact feedback and expanded checklist settles cleanly.
+      yield* card(
+        14,
+        "UI",
+        "DEMO-1: ship the single-line summary rows as built?",
+        ["Approve", "Changes needed"],
+        "Approve",
+        id,
+        "user",
+        bindFeedback([[10, uiNote]], [{ identifier: "DEMO-1", ...milestones }]),
+      );
       expect(yield* guard.refusal(state.shell)).toBeUndefined();
       expect(yield* store.meta(`completion-open:${id}`)).toBeFalsy();
       yield* guard.request(state.shell);
@@ -1624,12 +1663,13 @@ it.effect(
       const { store, state, service, link, card } = yield* fixture();
       yield* TestClock.setTime(Date.parse(at(24)));
       yield* link; // linkedAt = at(12)
+      const planFeedback = "Changes needed\n\nAdd a GIN index too.";
       yield* card(
         13,
         "Plan",
         "Build the JSONB storage migration?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nAdd a GIN index too.",
+        planFeedback,
         id,
         "user",
       );
@@ -1641,6 +1681,7 @@ it.effect(
         "Approve",
         id,
         "user",
+        bindFeedback([[13, planFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
       );
       yield* store.queueRelease({ ...delivery, pr: 408, at: at(15) });
       yield* store.updateRelease({ ...delivery, pr: 408, at: at(16) });
@@ -1649,12 +1690,13 @@ it.effect(
       expect(yield* guard.refusal(state.shell)).toBeUndefined();
 
       // A second UI revision cycle after the first delivery stays blocked until a new release starts after its approval.
+      const uiFeedback = "Changes needed\n\nTighten row height.";
       yield* card(
         17,
         "UI",
         "Ship the follow-up screen?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nTighten row height.",
+        uiFeedback,
         id,
         "user",
       );
@@ -1666,6 +1708,7 @@ it.effect(
         "Approve",
         id,
         "user",
+        bindFeedback([[17, uiFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
       );
       expectScope(yield* guard.refusal(state.shell), "later user request");
       yield* store.queueRelease({ ...delivery, pr: 409, at: at(19) });
@@ -1680,9 +1723,10 @@ it.effect.each([
   "agent-answered UI approval via MCP",
   "Question card Approve after UI feedback",
   "Plan Approve+note with only UI approval",
-  "direct user chat expansion followed by Plan and UI approvals",
-  "card pause followed by Plan approval",
-  "Update card note followed by Plan approval",
+  "direct user chat expansion followed by bound Plan and UI approvals",
+  "direct user chat expansion followed by later bound card feedback",
+  "card pause followed by bound Plan approval",
+  "Update card note followed by bound Plan approval",
   "UI Approve+note with no follow-up UI approval",
 ] as const)("keeps %s blocked (AI-436)", (scenario) =>
   Effect.gen(function* () {
@@ -1690,98 +1734,104 @@ it.effect.each([
     yield* TestClock.setTime(Date.parse(at(24)));
     yield* link; // linkedAt = at(12)
     state.issue = { ...state.issue, ...milestones };
+    const uiFeedback = "Changes needed\n\nRemove detail lines and show status date.";
+    const planPlusNote = "Full zero-shift pass (Recommended)\n\nand also upgrade React compiler.";
 
     if (scenario === "UI feedback with only Plan approval (skipped UI Show)") {
       yield* card(
         13,
         "UI",
-        "Ship the Sales section?",
+        "Ship the summary block?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nRemove line items and show Paid date.",
+        uiFeedback,
         id,
         "user",
       );
       yield* card(
         14,
         "Plan",
-        "Which style for the Sales rows with Paid date and no line items?",
-        ["A: Badge when unpaid (Recommended)", "B: Badge on every row"],
-        "A: Badge when unpaid (Recommended)",
+        "Which style for the summary rows?",
+        ["A: Badge when pending (Recommended)", "B: Badge on every row"],
+        "A: Badge when pending (Recommended)",
         id,
         "user",
+        bindFeedback([[13, uiFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
     } else if (scenario === "UI approval after release queued") {
       yield* card(
         13,
         "UI",
-        "Ship the Sales section?",
+        "Ship the summary block?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nRemove line items and show Paid date.",
+        uiFeedback,
         id,
         "user",
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(14) });
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(14) });
       yield* card(
         15,
         "UI",
-        "Ship the revised Sales rows with Paid date and no line items?",
+        "Ship the revised summary rows?",
         ["Approve", "Changes needed"],
         "Approve",
         id,
         "user",
+        bindFeedback([[13, uiFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
       );
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(16) });
     } else if (scenario === "agent-answered UI approval via MCP") {
       yield* card(
         13,
         "UI",
-        "Ship the Sales section?",
+        "Ship the summary block?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nRemove line items and show Paid date.",
+        uiFeedback,
         id,
         "user",
       );
       yield* card(
         14,
         "UI",
-        "Ship the revised Sales rows with Paid date and no line items?",
+        "Ship the revised summary rows?",
         ["Approve", "Changes needed"],
         "Approve",
         id,
         "agent",
+        bindFeedback([[13, uiFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
     } else if (scenario === "Question card Approve after UI feedback") {
       yield* card(
         13,
         "UI",
-        "Ship the Sales section?",
+        "Ship the summary block?",
         ["Approve", "Changes needed"],
-        "Changes needed\n\nRemove line items and show Paid date.",
+        uiFeedback,
         id,
         "user",
       );
       yield* card(
         14,
         "Question",
-        "Does DEMO-1 cover Paid date and no line items?",
+        "Does DEMO-1 cover everything?",
         ["Approve", "Changes needed"],
         "Approve",
         id,
         "user",
+        bindFeedback([[13, uiFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
     } else if (scenario === "Plan Approve+note with only UI approval") {
       yield* card(
         13,
         "Plan",
         "Which polish scope?",
         ["Full zero-shift pass (Recommended)", "Minimal polish"],
-        "Full zero-shift pass (Recommended)\n\nand also upgrade React compiler.",
+        planPlusNote,
         id,
         "user",
       );
@@ -1793,11 +1843,16 @@ it.effect.each([
         "Approve",
         id,
         "user",
+        bindFeedback([[13, planPlusNote]], [{ identifier: "DEMO-1", ...milestones }]),
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
-    } else if (scenario === "direct user chat expansion followed by Plan and UI approvals") {
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
+    } else if (scenario === "direct user chat expansion followed by bound Plan and UI approvals") {
       yield* event(13, "Carry the whole project through all five milestones.");
+      const dummyBinding = bindFeedback(
+        [[13, "Carry the whole project through all five milestones."]],
+        [{ identifier: "DEMO-1", ...milestones }],
+      );
       yield* card(
         14,
         "Plan",
@@ -1806,6 +1861,7 @@ it.effect.each([
         "Approve",
         id,
         "user",
+        dummyBinding,
       );
       yield* card(
         15,
@@ -1815,10 +1871,34 @@ it.effect.each([
         "Approve",
         id,
         "user",
+        dummyBinding,
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
-    } else if (scenario === "card pause followed by Plan approval") {
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
+    } else if (scenario === "direct user chat expansion followed by later bound card feedback") {
+      yield* event(13, "Carry the whole project through all five milestones.");
+      yield* card(
+        14,
+        "UI",
+        "Ship milestone 1?",
+        ["Approve", "Changes needed"],
+        uiFeedback,
+        id,
+        "user",
+      );
+      yield* card(
+        15,
+        "UI",
+        "Ship revised milestone 1?",
+        ["Approve", "Changes needed"],
+        "Approve",
+        id,
+        "user",
+        bindFeedback([[14, uiFeedback]], [{ identifier: "DEMO-1", ...milestones }]),
+      );
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
+    } else if (scenario === "card pause followed by bound Plan approval") {
       yield* card(
         13,
         "Plan",
@@ -1836,17 +1916,11 @@ it.effect.each([
         "Approve",
         id,
         "user",
+        bindFeedback([[13, "Pause this project"]], [{ identifier: "DEMO-1", ...milestones }]),
       );
-    } else if (scenario === "Update card note followed by Plan approval") {
-      yield* card(
-        13,
-        "Update",
-        "First part is live.",
-        ["Got it"],
-        "Also add CSV export.",
-        id,
-        "user",
-      );
+    } else if (scenario === "Update card note followed by bound Plan approval") {
+      const updateNote = "Also add CSV export.";
+      yield* card(13, "Update", "First part is live.", ["Got it"], updateNote, id, "user");
       yield* card(
         14,
         "Plan",
@@ -1855,6 +1929,7 @@ it.effect.each([
         "Approve",
         id,
         "user",
+        bindFeedback([[13, updateNote]], [{ identifier: "DEMO-1", ...milestones }]),
       );
     } else if (scenario === "UI Approve+note with no follow-up UI approval") {
       yield* card(
@@ -1866,19 +1941,19 @@ it.effect.each([
         id,
         "user",
       );
-      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
-      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+      yield* store.queueRelease({ ...delivery, pr: 410, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 410, at: at(17) });
     }
 
     const guard = yield* service();
     const refused = yield* guard.refusal(state.shell);
-    if (scenario === "card pause followed by Plan approval") {
+    if (scenario === "card pause followed by bound Plan approval") {
       expect(refused).toBe(recovery.pause);
     } else {
       expectScope(refused, "later user request");
     }
 
-    // Confirm that Plan Approve+note IS reconciled once a revised Plan approval lands before delivery.
+    // Confirm Plan Approve+note IS reconciled once a bound revised Plan approval lands before delivery.
     if (scenario === "Plan Approve+note with only UI approval") {
       yield* card(
         15,
@@ -1888,33 +1963,47 @@ it.effect.each([
         "Approve",
         id,
         "user",
+        bindFeedback([[13, planPlusNote]], [{ identifier: "DEMO-1", ...milestones }]),
       );
       expect(yield* guard.refusal(state.shell)).toBeUndefined();
     }
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect.each([
-  "retained",
-  "direct",
-  "agent",
-  "known-user",
-  "legacy-mcp-shape",
-  "unrelated",
-  "unrelated-no-release",
-  "untagged-other",
-  "after-cutoff",
-  "missing-task",
+const cardAuthorityCases = [
+  "other-linked-issue",
   "same-issue-unrelated",
-  "same-thread-different-issue",
-  "genuine-ui-no-release",
-  "stale-replaced-feedback",
-] as const)("enforces card reconciliation boundary for %s (AI-436)", (which) =>
-  Effect.gen(function* () {
-    const { store, state, service, link, event, card } = yield* fixture();
-    yield* TestClock.setTime(Date.parse(at(24)));
-    yield* link; // DEMO-1 at(12)
-    if (which === "same-thread-different-issue") {
+  "same-issue-generic",
+  "same-issue-shared-words",
+  "same-issue-no-release",
+  "matching-no-release",
+  "untrusted-old",
+  "explicit-agent",
+  "stale-before-feedback",
+  "other-thread",
+  "newer-feedback",
+  "newer-feedback-replayed-old-approval",
+  "replaced-original",
+  "late-after-queue",
+  "other-owner-release",
+  "direct-addition",
+  "missing-required",
+  "ordinary",
+  "confirmed",
+  "known-actor-matching",
+] as const;
+
+it.effect.each(
+  cardAuthorityCases.flatMap((which) => [false, true].map((observe) => ({ which, observe }))),
+)(
+  "enforces card authority boundary for $which (observed=$observe) (AI-436)",
+  ({ which, observe }) =>
+    Effect.gen(function* () {
+      const { state, store, link, service, sql, event, card } = yield* fixture();
+      const issues = ["DEMO-1", "DEMO-2"];
+      const setTime = (h: number) => TestClock.setTime(Date.parse(at(h)));
+      yield* setTime(12);
+      yield* link;
       yield* store.linkIssue({
         threadId: id,
         provider: "linear",
@@ -1923,80 +2012,264 @@ it.effect.each([
         title: null,
         url: null,
       });
+      let primary = milestones;
       state.batch = (ids) =>
         encode({
           version: 1,
           status: "ok",
-          issues: ids.map((identifier) => ({ ...state.issue, identifier, ...milestones })),
+          issues: ids.map((identifier) => ({
+            ...state.issue,
+            identifier,
+            ...(identifier === "DEMO-1" ? primary : firstTwo),
+          })),
         });
-    }
-    state.issue = { ...state.issue, ...milestones };
-    const posted = yield* service();
-    yield* posted.capture(
-      id,
-      which === "same-thread-different-issue" ? ["DEMO-1", "DEMO-2"] : ["DEMO-1"],
-      at(12),
-    );
-    const choices = ["Approve", "Changes needed"];
-    const text = "Also implement and verify the remaining project milestones.";
-    if (which === "direct") {
-      yield* event(13, text);
-    } else {
-      const prompt =
-        which === "same-issue-unrelated" || which === "same-thread-different-issue"
-          ? "DEMO-1: Ship the research screen?"
-          : "Ship the research screen?";
-      yield* card(13, "UI", prompt, choices, `Changes needed\n\n${text}`, id, "user");
-    }
-    const before = yield* posted.refusal(state.shell);
-    expect(isScopeRefusal(before)).toBe(true);
-    if (which !== "retained") {
-      const question =
-        which === "unrelated" || which === "unrelated-no-release" || which === "untagged-other"
-          ? "Ship the footer spacing change for a different issue?"
-          : which === "same-issue-unrelated"
-            ? "DEMO-1: Ship the footer spacing change?"
-            : which === "same-thread-different-issue"
-              ? "DEMO-2: Ship the revised project with all remaining milestones?"
-              : "Ship the revised project with all remaining milestones?";
-      const author =
-        which === "agent"
-          ? "agent"
-          : which === "legacy-mcp-shape" || which === "untagged-other"
-            ? undefined
-            : "user";
-      yield* card(
-        which === "after-cutoff" ? 18 : 14,
-        "UI",
-        question,
-        choices,
-        "Approve",
-        id,
-        author,
+      const first = yield* service();
+      yield* first.capture(id, issues, at(12));
+      const opts = ["Approve", "Changes needed"];
+      const approval = "DEMO-1: Ship the revised screen with CSV export and its download check?";
+      const feedback =
+        "Changes needed\n\nImplement CSV export for DEMO-1 and verify that the download works.";
+      const fullBinding = bindFeedback(
+        [[13, feedback]],
+        [
+          { identifier: "DEMO-1", ...milestones },
+          { identifier: "DEMO-2", ...firstTwo },
+        ],
       );
-    }
-    if (which === "stale-replaced-feedback") {
+      const approve = (
+        h: number,
+        q: string,
+        target = id,
+        actor: "user" | "agent" | undefined = "user",
+        binding?: CardReconciliationBinding,
+      ) => card(h, "UI", q, opts, "Approve", target, actor, binding);
+
+      if (which === "stale-before-feedback") yield* approve(11, approval, id, "user", fullBinding);
+      if (which !== "ordinary") {
+        yield* card(13, "UI", "DEMO-1: Ship the report screen?", opts, feedback, id, "user");
+      }
+      yield* setTime(13.5);
+      if (observe) {
+        const early = yield* first.refusal(state.shell);
+        expect(which === "ordinary" ? early === undefined : isScopeRefusal(early)).toBe(true);
+      }
+
+      if (which === "other-linked-issue") {
+        yield* approve(
+          14,
+          "DEMO-2: Ship the adjusted footer?",
+          id,
+          "user",
+          bindFeedback([[13, feedback]], [{ identifier: "DEMO-2", ...firstTwo }]),
+        );
+      } else if (which === "same-issue-unrelated" || which === "same-issue-no-release") {
+        yield* approve(14, "DEMO-1: Ship the adjusted footer spacing?");
+      } else if (which === "same-issue-shared-words") {
+        // Unbound approval sharing keywords ("CSV export", "DEMO-1") never reconciles.
+        yield* approve(
+          14,
+          "DEMO-1: Ship only the CSV export label spelling change in the report screen footer?",
+        );
+      } else if (which === "same-issue-generic") {
+        yield* approve(14, "DEMO-1: Approve this change?");
+      } else if (which === "untrusted-old") {
+        yield* card(14, "UI", approval, opts, "Approve", id, undefined, fullBinding);
+      } else if (which === "explicit-agent") {
+        yield* approve(14, approval, id, "agent", fullBinding);
+      } else if (which === "other-thread") {
+        yield* approve(14, approval, peer, "user", fullBinding);
+      } else if (which === "late-after-queue") {
+        yield* approve(18, approval, id, "user", fullBinding);
+      } else if (!["ordinary", "stale-before-feedback", "confirmed"].includes(which)) {
+        yield* approve(14, approval, id, "user", fullBinding);
+      }
+
+      if (which.startsWith("newer-feedback")) {
+        yield* card(
+          15,
+          "UI",
+          approval,
+          opts,
+          "Changes needed\n\nAlso implement JSON export for DEMO-1.",
+          id,
+          "user",
+        );
+        if (which === "newer-feedback-replayed-old-approval") {
+          // Replaying the old CSV binding does not cover the newer JSON feedback (req-15).
+          yield* approve(16, approval, id, "user", fullBinding);
+        }
+      }
+      if (which === "replaced-original") {
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,
+        '$.questionAnswer.answers.q','Also implement JSON export for DEMO-1.',
+        '$.updatedAt',${at(15)},'$.completedAt',${at(15)}) WHERE thread_id=${id} AND ordinal=13`;
+      }
+      if (which === "direct-addition") yield* event(15, "Also implement JSON export for DEMO-1.");
+      if (which === "missing-required") primary = withoutVerification;
+      if (!which.endsWith("no-release")) {
+        const release = { ...delivery, ownerThreadId: which === "other-owner-release" ? peer : id };
+        yield* store.queueRelease({ ...release, at: at(17) });
+        yield* store.updateRelease({ ...release, at: at(19) });
+      }
+      if (which === "confirmed") {
+        yield* setTime(20);
+        expect(isScopeRefusal(yield* (yield* service()).refusal(state.shell))).toBe(true);
+        yield* event(21, "I confirm DEMO-1 and DEMO-2 cover all requested outcomes.");
+      }
+      yield* setTime(22);
+      const accepted = yield* Effect.isSuccess((yield* service()).request(state.shell));
+      yield* (yield* service()).sweep;
+      yield* (yield* service()).sweep;
+      const expected = ["ordinary", "confirmed", "known-actor-matching"].includes(which);
+      expect({ accepted, dispatched: state.dispatched }, `${which}/${observe}`).toEqual({
+        accepted: expected,
+        dispatched: Number(expected),
+      });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  {
+    name: "full",
+    issues: ["DEMO-1"],
+    feedback: "Also implement and verify the remaining project milestones.",
+    proposed: "Ship the revised project with all remaining milestones for DEMO-1?",
+    boundIssues: ["DEMO-1"],
+    expected: true,
+  },
+  {
+    name: "footer",
+    issues: ["DEMO-1"],
+    feedback: "Also implement and verify the remaining project milestones.",
+    proposed: "Ship footer spacing for DEMO-1?",
+    boundIssues: null,
+    expected: false,
+  },
+  {
+    name: "narrow",
+    issues: ["DEMO-1"],
+    feedback: "Also implement and verify the remaining project milestones.",
+    proposed: "Ship only the label for remaining milestones in DEMO-1?",
+    boundIssues: null,
+    expected: false,
+  },
+  {
+    name: "partial",
+    issues: ["DEMO-1"],
+    feedback: "Also add account export and permanent account deletion.",
+    proposed: "Approve account export only for DEMO-1?",
+    boundIssues: null,
+    expected: false,
+  },
+  {
+    name: "opposite",
+    issues: ["DEMO-1"],
+    feedback: "Also add account export and permanent account deletion.",
+    proposed: "Ship account export without permanent account deletion for DEMO-1?",
+    boundIssues: null,
+    expected: false,
+  },
+  {
+    name: "format",
+    issues: ["DEMO-1"],
+    feedback: "Also restore offline voice drafts and preserve the last recorded words.",
+    proposed: "Ship the offline voice drafts icon alignment for DEMO-1?",
+    boundIssues: null,
+    expected: false,
+  },
+  {
+    name: "both",
+    issues: ["DEMO-1", "DEMO-2"],
+    feedback: "Also add account export and permanent account deletion.",
+    proposed: "Ship account export and permanent account deletion for DEMO-1 and DEMO-2?",
+    boundIssues: ["DEMO-1", "DEMO-2"],
+    expected: true,
+  },
+  {
+    name: "subset",
+    issues: ["DEMO-1", "DEMO-2"],
+    feedback: "Also add account export and permanent account deletion.",
+    proposed: "Ship account export and permanent account deletion for DEMO-1?",
+    boundIssues: ["DEMO-1"],
+    expected: false,
+  },
+  {
+    name: "other",
+    issues: ["DEMO-1"],
+    feedback: "Also add account export and permanent account deletion.",
+    proposed: "Ship account export and permanent account deletion for DEMO-2?",
+    boundIssues: ["DEMO-2"],
+    expected: false,
+  },
+  {
+    name: "lowercase",
+    issues: ["DEMO-1"],
+    feedback: "Also add account export and permanent account deletion.",
+    proposed: "Ship account export and permanent account deletion for demo-2?",
+    boundIssues: null,
+    expected: false,
+  },
+] as const)(
+  "never authorizes partial or overlapping-vocabulary approval at real T4Settle: $name (AI-436)",
+  ({ name, issues, feedback, proposed, boundIssues, expected }) =>
+    Effect.gen(function* () {
+      const { store, state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(22)));
+      yield* link;
+      if ((issues as ReadonlyArray<string>).includes("DEMO-2")) {
+        yield* store.linkIssue({
+          threadId: id,
+          provider: "linear",
+          identifier: "DEMO-2",
+          linkedAt: at(12),
+          title: null,
+          url: null,
+        });
+      }
+      state.batch = (ids) =>
+        encode({
+          version: 1,
+          status: "ok",
+          issues: ids.map((identifier) => ({
+            ...state.issue,
+            identifier,
+            ...(identifier === "DEMO-1" ? milestones : firstTwo),
+          })),
+        });
+      const first = yield* service();
+      yield* first.capture(id, issues, at(12));
+      const opts = ["Approve", "Changes needed"];
+      const answer = `Changes needed\n\n${feedback}`;
       yield* card(
-        15,
+        13,
         "UI",
-        "Ship the revised project with all remaining milestones?",
-        choices,
-        "Changes needed\n\nAlso add keyboard navigation for every milestone.",
+        `Ship the first screen for ${issues.join(" and ")}?`,
+        opts,
+        answer,
         id,
         "user",
       );
-    }
-    if (which !== "unrelated-no-release" && which !== "genuine-ui-no-release") {
+      expect(isScopeRefusal(yield* first.refusal(state.shell))).toBe(true);
+      const binding =
+        boundIssues === null
+          ? undefined
+          : bindFeedback(
+              [[13, answer]],
+              boundIssues.map((identifier) => ({
+                identifier,
+                ...(identifier === "DEMO-1" ? milestones : firstTwo),
+              })),
+            );
+      yield* card(14, "UI", proposed, opts, "Approve", id, "user", binding);
       yield* store.queueRelease({ ...delivery, at: at(16) });
-      yield* store.updateRelease({ ...delivery, at: at(17) });
-    }
-    if (which === "missing-task") state.issue = { ...state.issue, ...withoutVerification };
-    const guard = yield* service();
-    const accepted = yield* Effect.isSuccess(guard.request(state.shell));
-    yield* (yield* service()).sweep;
-    yield* (yield* service()).sweep;
-    const expected = which === "known-user";
-    expect(accepted, which).toBe(expected);
-    expect(state.dispatched, which).toBe(Number(expected));
-  }).pipe(Effect.provide(layer)),
+      yield* store.updateRelease({ ...delivery, at: at(18) });
+      const guard = yield* service();
+      const accepted = yield* Effect.isSuccess(guard.request(state.shell));
+      yield* (yield* service()).sweep;
+      yield* (yield* service()).sweep;
+      expect({ accepted, dispatched: state.dispatched }, name).toEqual({
+        accepted: expected,
+        dispatched: Number(expected),
+      });
+    }).pipe(Effect.provide(layer)),
 );

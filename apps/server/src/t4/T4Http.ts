@@ -7,6 +7,7 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  CardReconciliationBinding,
   CommandId,
   MessageId,
   ModelSelection,
@@ -26,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -33,6 +35,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -40,6 +43,7 @@ import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "./claudeAccounts.ts";
 import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "./codexAccounts.ts";
+import { readIssues } from "./T4Completion.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import { factsFor } from "./T4Facts.ts";
@@ -68,7 +72,16 @@ import {
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
 import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
-import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
+import {
+  issueDeferred,
+  readCompletionIntents,
+  readPendingCardFeedback,
+  readSecretBrief,
+  readThreadContext,
+  relatedThreads,
+  verifyCardFeedbackTargets,
+  type ReconcilingCardHeader,
+} from "./T4ThreadContext.ts";
 import { isRetired, isSettled, shortId } from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
 
@@ -178,6 +191,44 @@ const KeepOpenBody = Schema.Struct({ keepOpen: Schema.Boolean });
 const ResumeBody = Schema.Struct({
   dryRun: Schema.optional(Schema.Boolean),
 });
+
+const StoredReconciliationOffer = Schema.fromJsonString(
+  Schema.Struct({
+    version: Schema.Literal(1),
+    requestId: Schema.String,
+    questionId: Schema.String,
+    resolveLabel: Schema.String,
+    originalApproveLabel: Schema.String,
+    binding: CardReconciliationBinding,
+  }),
+);
+const encodeReconciliationOffer = Schema.encodeSync(StoredReconciliationOffer);
+const decodeReconciliationOffer = Schema.decodeUnknownOption(StoredReconciliationOffer);
+const reconciliationOfferKey = (threadId: string, requestId: string) =>
+  `card-reconcile-offer:${threadId}:${requestId}`;
+
+const reconcilingHeaderOf = (header: string | undefined): ReconcilingCardHeader | undefined => {
+  const normalized = (header ?? "").trim().toLowerCase();
+  if (
+    normalized === "plan" ||
+    normalized === "ui" ||
+    normalized === "production" ||
+    normalized === "spend"
+  ) {
+    return normalized;
+  }
+  return undefined;
+};
+
+const earliestReleaseStart = (rows: ReadonlyArray<T4Store.T4ReleaseRow>): string | undefined => {
+  let earliest: string | undefined;
+  for (const row of rows) {
+    for (const candidate of [row.queuedAt, row.mergedAt, row.stagedAt, row.shippedAt]) {
+      if (candidate && (!earliest || candidate < earliest)) earliest = candidate;
+    }
+  }
+  return earliest;
+};
 
 const body = <S extends Schema.Top>(schema: S) =>
   HttpServerRequest.HttpServerRequest.pipe(
@@ -1047,6 +1098,129 @@ export const layer = Layer.mergeAll(
         createdAt: DateTime.formatIso(DateTime.makeUnsafe(m.createdAt)),
         runId: m.runId,
       });
+      const renderedQuestions = item.questions.map((q) => ({
+        id: q.id,
+        header: q.header,
+        question: q.question,
+        multiSelect: q.multiSelect === true,
+        options: q.options.map(({ label, description, preview }) => ({
+          label,
+          description,
+          preview,
+        })),
+      }));
+      // AI-436: when unresolved earlier card feedback exists, attach a server-authored option
+      // quoting the user's feedback verbatim and binding the exact active Linear checklist revisions.
+      const single = renderedQuestions.length === 1 ? renderedQuestions[0] : undefined;
+      const cardHeader =
+        single && !single.multiSelect ? reconcilingHeaderOf(single.header) : undefined;
+      const approveIdx =
+        single && cardHeader
+          ? single.options.findIndex((opt) =>
+              /^(?:approve|run it)(?:\s*\(recommended\))?$/i.test(opt.label.trim()),
+            )
+          : -1;
+      if (single && cardHeader && approveIdx >= 0) {
+        const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+        const storeOpt = yield* Effect.serviceOption(T4Store.T4Store);
+        const procOpt = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
+        if (Option.isSome(sqlOpt) && Option.isSome(storeOpt) && Option.isSome(procOpt)) {
+          const store = storeOpt.value;
+          const links = (yield* store
+            .issueLinks(threadId)
+            .pipe(Effect.orElseSucceed(() => []))).filter((link) => link.provider === "linear");
+          if (links.length > 0) {
+            const releases = yield* store
+              .releaseQueue({ ownerThreadId: threadId, shippedSince: "" })
+              .pipe(Effect.orElseSucceed(() => []));
+            const earliest = earliestReleaseStart(releases);
+            const { pending, activeLinks } = yield* readPendingCardFeedback(threadId, {
+              store,
+              links,
+              cardHeader,
+              beforeOrdinal: item.ordinal,
+              ...(earliest ? { earliestDeliveryAt: earliest } : {}),
+            }).pipe(
+              Effect.provideService(SqlClient.SqlClient, sqlOpt.value),
+              Effect.orElseSucceed(() => ({ pending: [], activeLinks: [] })),
+            );
+            if (pending.length > 0 && activeLinks.length > 0) {
+              const issues = yield* readIssues(
+                procOpt.value,
+                activeLinks.map((link) => link.identifier),
+              ).pipe(Effect.orElseSucceed(() => null));
+              if (
+                issues &&
+                issues.length === activeLinks.length &&
+                issues.every((i) => i.total > 0)
+              ) {
+                const existingLabels = new Set(single.options.map((opt) => opt.label.trim()));
+                const candidates =
+                  cardHeader === "spend"
+                    ? [
+                        "Run it & resolve earlier feedback",
+                        "Run it & confirm earlier feedback resolved",
+                      ]
+                    : [
+                        "Approve & resolve earlier feedback",
+                        "Approve & confirm earlier feedback resolved",
+                      ];
+                const resolveLabel = candidates.find((label) => !existingLabels.has(label));
+                if (resolveLabel) {
+                  const issueSummary = issues
+                    .map((i) => `${i.identifier} (${i.checked}/${i.total} checked)`)
+                    .join(", ");
+                  const latest = pending[pending.length - 1]!;
+                  const moreCount = pending.length - 1;
+                  const moreText =
+                    moreCount > 0
+                      ? ` (+${moreCount} earlier ${moreCount === 1 ? "note" : "notes"})`
+                      : "";
+                  const description = `Marks earlier feedback resolved for ${issueSummary}: "${latest.excerpt}"${moreText}`;
+                  const binding: CardReconciliationBinding = {
+                    feedback: pending.map((entry) => ({
+                      requestId: entry.requestId,
+                      questionId: entry.questionId,
+                      at: entry.at,
+                      answerDigest: entry.answerDigest,
+                    })) as unknown as CardReconciliationBinding["feedback"],
+                    issues: issues.map((issue) => ({
+                      identifier: issue.identifier,
+                      revision: issue.revision,
+                      ...(issue.outcomes.length > 0
+                        ? { outcomes: issue.outcomes as unknown as [string, ...string[]] }
+                        : {}),
+                    })) as unknown as CardReconciliationBinding["issues"],
+                  };
+                  const stored = yield* store
+                    .setMeta(
+                      reconciliationOfferKey(threadId, open.id),
+                      encodeReconciliationOffer({
+                        version: 1,
+                        requestId: open.id,
+                        questionId: single.id,
+                        resolveLabel,
+                        originalApproveLabel: single.options[approveIdx]!.label,
+                        binding,
+                      }),
+                    )
+                    .pipe(
+                      Effect.as(true),
+                      Effect.orElseSucceed(() => false),
+                    );
+                  if (stored) {
+                    single.options.splice(approveIdx + 1, 0, {
+                      label: resolveLabel,
+                      description,
+                      preview: undefined,
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       return json({
         requestId: open.id,
         threadId,
@@ -1054,17 +1228,7 @@ export const layer = Layer.mergeAll(
         responseMode: open.responseCapability.type,
         askedAt: DateTime.formatIso(open.createdAt),
         askedRunId: item.runId,
-        questions: item.questions.map((q) => ({
-          id: q.id,
-          header: q.header,
-          question: q.question,
-          multiSelect: q.multiSelect === true,
-          options: q.options.map(({ label, description, preview }) => ({
-            label,
-            description,
-            preview,
-          })),
-        })),
+        questions: renderedQuestions,
         brief:
           brief === undefined
             ? null
@@ -1119,6 +1283,9 @@ export const layer = Layer.mergeAll(
           );
         answers[question.id] = answer;
       }
+      const storeOpt = yield* Effect.serviceOption(T4Store.T4Store);
+      const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+      const offerKey = reconciliationOfferKey(threadId, request.id);
       const commandId = dashboardAnswerCommandId(
         request.id,
         input.submissionId,
@@ -1128,6 +1295,129 @@ export const layer = Layer.mergeAll(
         pendingByThread.clear();
         return json({ ok: true, ...extra });
       };
+      // A retry of a submission that already landed replays its first result before offer checks.
+      if (request.status !== "pending" && input.submissionId !== undefined) {
+        const replay = yield* threads
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId,
+            threadId,
+            requestId: request.id,
+            answers,
+            answeredBy: "user",
+          })
+          .pipe(Effect.result);
+        if (replay._tag === "Success" && replay.success.replayed === true) {
+          return accepted({ replayed: true });
+        }
+      }
+      let reconciliation: CardReconciliationBinding | undefined;
+      if (Option.isSome(storeOpt)) {
+        const rawOffer = yield* storeOpt.value
+          .meta(offerKey)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        const offer = rawOffer
+          ? Option.getOrUndefined(decodeReconciliationOffer(rawOffer))
+          : undefined;
+        if (offer && offer.requestId === request.id) {
+          const pickedRaw = answers[offer.questionId];
+          const picked =
+            typeof pickedRaw === "string"
+              ? pickedRaw
+              : Array.isArray(pickedRaw) && pickedRaw.length === 1
+                ? pickedRaw[0]
+                : undefined;
+          if (picked === offer.resolveLabel) {
+            if (request.status !== "pending") {
+              answers[offer.questionId] = offer.originalApproveLabel;
+            } else {
+              if (Option.isNone(sqlOpt)) {
+                return json(
+                  { error: "Earlier feedback could not be verified. Reopen this card and retry." },
+                  409,
+                );
+              }
+              const verifiedTargets = yield* verifyCardFeedbackTargets(
+                threadId,
+                offer.binding.feedback,
+              ).pipe(
+                Effect.provideService(SqlClient.SqlClient, sqlOpt.value),
+                Effect.orElseSucceed(() => false),
+              );
+              const links = (yield* storeOpt.value
+                .issueLinks(threadId)
+                .pipe(Effect.orElseSucceed(() => []))).filter((link) => link.provider === "linear");
+              const intents = yield* readCompletionIntents([threadId], {
+                store: storeOpt.value,
+                links,
+              }).pipe(
+                Effect.provideService(SqlClient.SqlClient, sqlOpt.value),
+                Effect.orElseSucceed(() => undefined),
+              );
+              const currentIntent = intents?.get(threadId);
+              const activeIds = links
+                .filter((link) => !issueDeferred(currentIntent, link))
+                .map((link) => link.identifier);
+              const boundIds = new Set(offer.binding.issues.map((issue) => issue.identifier));
+              const issuesCovered =
+                activeIds.length > 0 && activeIds.every((identifier) => boundIds.has(identifier));
+              const q = questions.find((candidate) => candidate.id === offer.questionId);
+              const cardHeader = reconcilingHeaderOf(q?.header);
+              let noNewerFeedback = false;
+              if (
+                verifiedTargets &&
+                issuesCovered &&
+                cardHeader &&
+                item?.type === "user_input_request"
+              ) {
+                const releases = yield* storeOpt.value
+                  .releaseQueue({ ownerThreadId: threadId, shippedSince: "" })
+                  .pipe(Effect.orElseSucceed(() => []));
+                const earliest = earliestReleaseStart(releases);
+                const { pending } = yield* readPendingCardFeedback(threadId, {
+                  store: storeOpt.value,
+                  links,
+                  cardHeader,
+                  beforeOrdinal: item.ordinal,
+                  ...(earliest ? { earliestDeliveryAt: earliest } : {}),
+                }).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sqlOpt.value),
+                  Effect.orElseSucceed(() => ({ pending: [], activeLinks: [] })),
+                );
+                const boundKeys = new Set(
+                  offer.binding.feedback.map(
+                    (target) =>
+                      `${target.requestId}:${target.questionId}:${target.at}:${target.answerDigest}`,
+                  ),
+                );
+                noNewerFeedback = pending.every((entry) =>
+                  boundKeys.has(
+                    `${entry.requestId}:${entry.questionId}:${entry.at}:${entry.answerDigest}`,
+                  ),
+                );
+              }
+              if (!verifiedTargets || !issuesCovered || !noNewerFeedback) {
+                return json(
+                  {
+                    error:
+                      "Earlier feedback or linked issues changed. Reopen this card to review before resolving.",
+                  },
+                  409,
+                );
+              }
+              answers[offer.questionId] = offer.originalApproveLabel;
+              reconciliation = offer.binding;
+            }
+          } else if (
+            typeof picked === "string" &&
+            (picked.startsWith(`${offer.resolveLabel}\n`) ||
+              picked.startsWith(`${offer.resolveLabel} `))
+          ) {
+            answers[offer.questionId] =
+              offer.originalApproveLabel + picked.slice(offer.resolveLabel.length);
+          }
+        }
+      }
       // AI-167: an answer that reaches a closed card is never lost. A card the
       // agent replaced gets it as a message (the user may have typed at length);
       // one already answered gets it only when it holds words beyond its options.
@@ -1182,16 +1472,11 @@ export const layer = Layer.mergeAll(
             threadId,
             requestId: request.id,
             answers,
+            answeredBy: "user",
+            ...(reconciliation === undefined ? {} : { reconciliation }),
           })
           .pipe(Effect.result);
-      // A retry of a submission that already landed replays its first result.
       if (request.status !== "pending") {
-        if (input.submissionId !== undefined) {
-          const replay = yield* respond(commandId);
-          if (replay._tag === "Success" && replay.success.replayed === true) {
-            return accepted({ replayed: true });
-          }
-        }
         return (yield* closed()) ?? json({ error: "that question is no longer open" }, 409);
       }
       let result = yield* respond(commandId);
@@ -1205,6 +1490,9 @@ export const layer = Layer.mergeAll(
         result = yield* respond(CommandId.make(`${commandId}:${yield* crypto.uuidV4()}`));
       }
       if (result._tag === "Success") {
+        if (Option.isSome(storeOpt)) {
+          yield* storeOpt.value.deleteMeta(offerKey).pipe(Effect.ignore);
+        }
         return accepted(result.success.replayed === true ? { replayed: true } : {});
       }
       const handled = yield* closed();

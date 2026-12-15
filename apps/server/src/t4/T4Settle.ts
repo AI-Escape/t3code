@@ -550,13 +550,27 @@ const make = Effect.gen(function* () {
           !!prior?.scopeAt &&
           (intent?.work?.[identifier]?.at === prior.scopeAt ||
             intent?.work?.["*"]?.at === prior.scopeAt);
-        const scopeAt = changed
+        const presentOutcomes = new Set(issue.outcomes);
+        let unverifiedCardAt = "";
+        for (const rec of intent?.cardReconciled ?? []) {
+          if (rec.at <= active[index]!.linkedAt && !original.includes(identifier)) continue;
+          const snap = rec.issues[identifier];
+          const matches =
+            snap !== undefined &&
+            issue.total > 0 &&
+            (snap.outcomes !== undefined
+              ? snap.outcomes.length > 0 && snap.outcomes.every((task) => presentOutcomes.has(task))
+              : snap.revision === issue.revision);
+          if (!matches && rec.at > unverifiedCardAt) unverifiedCardAt = rec.at;
+        }
+        const baseScopeAt = changed
           ? instruction.narrowed
             ? ""
             : instruction.at
           : priorScopeActive
             ? prior.scopeAt
             : "";
+        const scopeAt = unverifiedCardAt > baseScopeAt ? unverifiedCardAt : baseScopeAt;
         const same = prior?.revision === issue.revision && prior.scopeAt === scopeAt;
         const tasks = instruction?.outcomes;
         const exact = tasks && scopeAt === instruction?.at && tasks === issue.revision;

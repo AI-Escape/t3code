@@ -99,6 +99,31 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("delegatedFrom");
   expect(stamped).not.toHaveProperty("initialMessage");
   expect(stamped).not.toHaveProperty("workflowRun");
+
+  const responded = ThreadManagementService.withCreationProvenance(
+    {
+      type: "runtime-request.respond",
+      commandId: CommandId.make("cmd:ws-respond"),
+      threadId: ThreadId.make("thread:provenance"),
+      requestId: "req-1" as never,
+      answers: { q1: "Approve" },
+      answeredBy: "agent",
+      reconciliation: {
+        feedback: [
+          {
+            requestId: "req-0",
+            questionId: "q1",
+            at: "2026-12-14T19:00:00.000Z",
+            answerDigest: "a".repeat(64),
+          },
+        ],
+        issues: [{ identifier: "DEMO-1", revision: "b".repeat(64) }],
+      },
+    },
+    { createdBy: "user", creationSource: "web" },
+  );
+  expect(responded).toMatchObject({ answeredBy: "user" });
+  expect(responded).not.toHaveProperty("reconciliation");
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

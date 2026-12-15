@@ -77,6 +77,7 @@ import {
   PullRequestWatchUntil,
 } from "./threadPullRequest.ts";
 import {
+  CardReconciliationBinding,
   ProviderApprovalDecision,
   ProviderApprovalFullAccessOverride,
   ProviderApprovalPushHooks,
@@ -4101,6 +4102,9 @@ export const OrchestrationV2Command = Schema.Union([
     feedback: Schema.optional(Schema.String),
     answers: Schema.optional(ProviderUserInputAnswers),
     attachmentsByQuestionId: Schema.optional(UserInputAttachments),
+    // t4 fork (AI-436): server-stamped answer actor and verified reconciliation binding.
+    answeredBy: Schema.optional(Schema.Literals(["user", "agent"])),
+    reconciliation: Schema.optional(CardReconciliationBinding),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.user-input.dismiss"),

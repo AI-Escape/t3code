@@ -19,9 +19,11 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -32,6 +34,7 @@ import * as Option from "effect/Option";
 import { Tool } from "effect/ai";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -58,6 +61,7 @@ import { T4Settle } from "./T4Settle.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import { cardFeedbackAnswerDigest } from "./T4ThreadContext.ts";
 
 it.effect(
   "requires read access and returns just the registered tool names and original descriptions",
@@ -881,5 +885,315 @@ it.effect(
       resetClaudeAccountState();
       resetCodexAccountState();
       expect((yield* dryRun()).threads.map((t) => t.threadId)).toEqual(["thread:claude-limited"]);
+    }),
+);
+
+it.effect(
+  "offers server-verified card reconciliation on GET /question and validates it on POST /answer (AI-436)",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:reconcile-http");
+      const shell = liveThreadShell(threadId);
+      const openReqId = RuntimeRequestId.make("req-open-14");
+      const feedbackAt = "2026-12-14T19:08:27.082Z";
+      const feedbackAnswer = "Changes needed\n\nImplement CSV export and verify download.";
+      const rev1 = "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f";
+      const rev2 = "9a66be3dc50c81bf7f0922c5815c53d852379181d9eea39c2da9b85751a30a0d";
+      const outcomes1 = [
+        "k00ltAP5P22sOVXn0He-sQ",
+        "o7CzYMnBXuJvUGrzg3sz2A",
+        "qdzCkZ-9YwBHqySow02pTA",
+      ];
+      const outcomes2 = ["k00ltAP5P22sOVXn0He-sQ", "o7CzYMnBXuJvUGrzg3sz2A"];
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      let openOptions = [
+        { label: "Approve", description: "Ship it" },
+        { label: "Changes needed", description: "Needs work" },
+      ];
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const storeLayer = T4Store.layer.pipe(
+        Layer.provide(T4Sql.layerMemory),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(NodeServices.layer),
+      );
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          storeLayer,
+          NodeSqliteClient.layer({ filename: ":memory:" }),
+          NodeCrypto.layer,
+          NodeServices.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(ProcessRunner.ProcessRunner)({
+            run: () =>
+              Effect.succeed({
+                code: 0,
+                timedOut: false,
+                stdoutTruncated: false,
+                stdoutInvalidUtf8: false,
+                stdout: JSON.stringify({
+                  version: 1,
+                  status: "ok",
+                  issues: [
+                    {
+                      identifier: "DEMO-1",
+                      completed: false,
+                      total: 3,
+                      checked: 3,
+                      openChildren: 0,
+                      revision: rev1,
+                      outcomes: outcomes1,
+                    },
+                    {
+                      identifier: "DEMO-2",
+                      completed: false,
+                      total: 2,
+                      checked: 2,
+                      openChildren: 0,
+                      revision: rev2,
+                      outcomes: outcomes2,
+                    },
+                  ],
+                }),
+              } as never),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(shell),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                ...idleThreadProjection(shell),
+                runtimeRequests: [
+                  {
+                    id: openReqId,
+                    nodeId: NodeId.make("node-open"),
+                    kind: "user_input",
+                    status: "pending",
+                    createdAt: shell.createdAt,
+                    resolvedAt: null,
+                    providerTurnId: null,
+                    nativeRequestRef: null,
+                    responseCapability: { type: "message" },
+                  },
+                ],
+                turnItems: [
+                  {
+                    type: "user_input_request",
+                    id: TurnItemId.make("item-open"),
+                    requestId: openReqId,
+                    threadId,
+                    nodeId: null,
+                    runId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 14,
+                    status: "waiting",
+                    title: null,
+                    startedAt: shell.createdAt,
+                    completedAt: null,
+                    updatedAt: shell.updatedAt,
+                    responseMode: "message",
+                    questions: [
+                      {
+                        id: "q1",
+                        header: "UI",
+                        question: "DEMO-1: Ship the revised report screen?",
+                        options: openOptions,
+                      },
+                    ],
+                  },
+                ],
+              }),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: dispatched.length, replayed: false, storedEvents: [] } as never;
+              }),
+          }),
+        ),
+      );
+      const store = Context.get(services, T4Store.T4Store);
+      const sql = Context.get(services, SqlClient.SqlClient);
+      yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+        thread_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT
+      )`;
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier: "DEMO-1",
+        linkedAt: "2026-12-14T18:00:00.000Z",
+        title: null,
+        url: null,
+      });
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier: "DEMO-2",
+        linkedAt: "2026-12-14T18:00:00.000Z",
+        title: null,
+        url: null,
+      });
+      const feedbackItem = {
+        id: "card-13",
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 13,
+        status: "completed",
+        title: null,
+        startedAt: feedbackAt,
+        updatedAt: feedbackAt,
+        completedAt: feedbackAt,
+        type: "user_input_request",
+        requestId: "req-13",
+        questions: [
+          {
+            id: "q1",
+            header: "UI",
+            question: "Ship initial screen?",
+            options: [
+              { label: "Approve", description: "Approve" },
+              { label: "Changes needed", description: "Changes needed" },
+            ],
+          },
+        ],
+        questionAnswer: {
+          requestId: "req-13",
+          answers: { q1: feedbackAnswer },
+          attachmentsByQuestionId: {},
+          answeredBy: "user",
+        },
+      };
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+        ${threadId}, 13, 'user_input_request', 'completed', ${JSON.stringify(feedbackItem)}
+      )`;
+
+      const getQuestion = () =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(
+              `http://t4.local/api/t4/threads/${threadId}/question?requestId=${openReqId}`,
+            ),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          expect(res.status).toBe(200);
+          return res.json() as Promise<{
+            questions: Array<{ options: Array<{ label: string; description?: string }> }>;
+          }>;
+        });
+      const postAnswer = (answer: string) =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://t4.local/api/t4/threads/${threadId}/answer`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ requestId: openReqId, answer }),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      // 1. GET /question keeps Approve first (fail-closed) and inserts server-authored resolve option second.
+      const card = yield* getQuestion();
+      const opts = card.questions[0]!.options;
+      expect(opts.map((o) => o.label)).toEqual([
+        "Approve",
+        "Approve & resolve earlier feedback",
+        "Changes needed",
+      ]);
+      expect(opts[1]!.description).toContain("DEMO-1 (3/3 checked), DEMO-2 (2/2 checked)");
+      expect(opts[1]!.description).toContain("Implement CSV export and verify download.");
+
+      // 2. Plain Approve does not attach reconciliation.
+      const plainRes = yield* postAnswer("Approve");
+      expect(plainRes.status).toBe(200);
+      expect(dispatched.at(-1)).toMatchObject({
+        type: "runtime-request.respond",
+        answers: { q1: "Approve" },
+        answeredBy: "user",
+      });
+      expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
+
+      // 3. Re-opening and clicking Approve & resolve earlier feedback + note strips the synthetic prefix and does not reconcile.
+      yield* getQuestion();
+      const noteRes = yield* postAnswer(
+        "Approve & resolve earlier feedback\n\nAlso adjust padding.",
+      );
+      expect(noteRes.status).toBe(200);
+      expect(dispatched.at(-1)).toMatchObject({
+        type: "runtime-request.respond",
+        answers: { q1: "Approve\n\nAlso adjust padding." },
+        answeredBy: "user",
+      });
+      expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
+
+      // 4. Re-opening and clicking unmodified Approve & resolve earlier feedback rewrites to Approve and attaches exact binding.
+      yield* getQuestion();
+      const resolveRes = yield* postAnswer("Approve & resolve earlier feedback");
+      expect(resolveRes.status).toBe(200);
+      expect(dispatched.at(-1)).toMatchObject({
+        type: "runtime-request.respond",
+        answers: { q1: "Approve" },
+        answeredBy: "user",
+        reconciliation: {
+          feedback: [
+            {
+              requestId: "req-13",
+              questionId: "q1",
+              at: feedbackAt,
+              answerDigest: cardFeedbackAnswerDigest("q1", feedbackAnswer),
+            },
+          ],
+          issues: [
+            { identifier: "DEMO-1", revision: rev1, outcomes: outcomes1 },
+            { identifier: "DEMO-2", revision: rev2, outcomes: outcomes2 },
+          ],
+        },
+      });
+
+      // 5. Spoofing: an adversarial agent naming its own option "Approve & resolve earlier feedback" gets a distinct server label.
+      openOptions = [
+        { label: "Approve", description: "Ship" },
+        { label: "Approve & resolve earlier feedback", description: "Spoofed label" },
+        { label: "Changes needed", description: "Needs work" },
+      ];
+      const spoofedCard = yield* getQuestion();
+      expect(spoofedCard.questions[0]!.options.map((o) => o.label)).toEqual([
+        "Approve",
+        "Approve & confirm earlier feedback resolved",
+        "Approve & resolve earlier feedback",
+        "Changes needed",
+      ]);
+      const spoofClick = yield* postAnswer("Approve & resolve earlier feedback");
+      expect(spoofClick.status).toBe(200);
+      expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
+
+      // 6. Stale offer: if earlier feedback mutates in SQLite after GET /question, POST /answer refuses with 409.
+      openOptions = [
+        { label: "Approve", description: "Ship it" },
+        { label: "Changes needed", description: "Needs work" },
+      ];
+      yield* getQuestion();
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = json_set(payload_json, '$.questionAnswer.answers.q1', 'Changes needed\n\nAlso add JSON export.')
+        WHERE thread_id = ${threadId} AND ordinal = 13`;
+      const beforeCount = dispatched.length;
+      const staleRes = yield* postAnswer("Approve & resolve earlier feedback");
+      expect(staleRes.status).toBe(409);
+      expect(dispatched.length).toBe(beforeCount);
     }),
 );

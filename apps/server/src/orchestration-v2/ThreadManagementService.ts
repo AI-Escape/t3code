@@ -108,6 +108,14 @@ export function withCreationProvenance(
     case "thread.merge_back":
     case "delegated_task.request":
       return { ...command, ...provenance };
+    case "runtime-request.respond": {
+      // Only server routes stamp answeredBy and server-verified reconciliation bindings.
+      const { answeredBy: _answeredBy, reconciliation: _reconciliation, ...rest } = command;
+      return {
+        ...rest,
+        answeredBy: provenance.createdBy === "user" ? ("user" as const) : ("agent" as const),
+      };
+    }
     default:
       return command;
   }

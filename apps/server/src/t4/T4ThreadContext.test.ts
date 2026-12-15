@@ -9,6 +9,7 @@ import {
   approvedCardHeader,
   approvedCardSummary,
   buildThreadContext,
+  cardFeedbackAnswerDigest,
   compactionContextText,
   type ContextItem,
   isChoiceOfAlternative,
@@ -410,6 +411,22 @@ describe("t4 thread context (AI-172)", () => {
     ];
     const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
     const spendOptions = [{ label: "Run it (Recommended)" }, { label: "Change something" }];
+    const validBinding = {
+      feedback: [
+        {
+          requestId: "req-9",
+          questionId: "q1",
+          at: "2026-12-14T19:08:27.082Z",
+          answerDigest: cardFeedbackAnswerDigest("q1", "Changes needed\n\nTighten layout."),
+        },
+      ],
+      issues: [
+        {
+          identifier: "DEMO-1",
+          revision: "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f",
+        },
+      ],
+    } as const;
     const makeCard = (
       header: string,
       options: ReadonlyArray<{ readonly label: string }>,
@@ -418,10 +435,16 @@ describe("t4 thread context (AI-172)", () => {
     ): ContextItem => ({
       type: "user_input_request",
       ordinal: 10,
+      requestId: "req-10",
       status: "completed",
       completedAt: "2026-12-14T20:52:44.955Z",
       questions: [{ id: "q1", header, question: "Ship it?", options }],
-      questionAnswer: { requestId: "req-10", answers: { q1: answer }, answeredBy: "user" },
+      questionAnswer: {
+        requestId: "req-10",
+        answers: { q1: answer },
+        answeredBy: "user",
+        reconciliation: validBinding,
+      },
       ...extra,
     });
 
@@ -436,21 +459,54 @@ describe("t4 thread context (AI-172)", () => {
       "spend",
     );
 
-    // Historical untagged cards fail closed unless their requestId is proven by an accepted dashboard receipt.
-    const historicalUntagged = makeCard("UI", binaryOptions, "Approve", {
-      questionAnswer: { requestId: "req-hist", answers: { q1: "Approve" } },
-    });
-    expect(approvedCardHeader(historicalUntagged)).toBeUndefined();
-    expect(approvedCardHeader(historicalUntagged, new Set(["other-req"]))).toBeUndefined();
-    expect(approvedCardHeader(historicalUntagged, new Set(["req-hist"]))).toBe("ui");
-
-    // Agent-answered (`t3_pending_request`), non-approval headers, rejections, and typed notes stay ineligible.
+    // Cards without server-verified reconciliation binding or without human provenance fail closed.
     expect(
       approvedCardHeader(
         makeCard("UI", binaryOptions, "Approve", {
-          questionAnswer: { requestId: "req-10", answers: { q1: "Approve" }, answeredBy: "agent" },
+          questionAnswer: {
+            requestId: "req-plain",
+            answers: { q1: "Approve" },
+            answeredBy: "user",
+          },
         }),
-        new Set(["req-10"]),
+      ),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader(
+        makeCard("UI", binaryOptions, "Approve", {
+          questionAnswer: {
+            requestId: "req-hist",
+            answers: { q1: "Approve" },
+            reconciliation: validBinding,
+          },
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader(
+        makeCard("UI", binaryOptions, "Approve", {
+          questionAnswer: {
+            requestId: "req-10",
+            answers: { q1: "Approve" },
+            answeredBy: "agent",
+            reconciliation: validBinding,
+          },
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader(
+        makeCard("UI", binaryOptions, "Approve", {
+          questionAnswer: {
+            requestId: "req-dup",
+            answers: { q1: "Approve" },
+            answeredBy: "user",
+            reconciliation: {
+              feedback: validBinding.feedback,
+              issues: [validBinding.issues[0], validBinding.issues[0]],
+            },
+          },
+        }),
       ),
     ).toBeUndefined();
     expect(approvedCardHeader(makeCard("Question", binaryOptions, "Approve"))).toBeUndefined();
@@ -479,6 +535,7 @@ describe("t4 thread context (AI-172)", () => {
       approvedCardHeader({
         type: "user_input_request",
         ordinal: 11,
+        requestId: "req-11",
         status: "completed",
         questions: [
           { id: "q1", header: "UI", question: "First?", options: binaryOptions },
@@ -488,17 +545,45 @@ describe("t4 thread context (AI-172)", () => {
           requestId: "req-11",
           answers: { q1: "Approve", q2: "Changes needed" },
           answeredBy: "user",
+          reconciliation: validBinding,
         },
       }),
     ).toBeUndefined();
   });
 
-  it("matches approval cards against feedback content and issue scope and rejects unrelated approvals (AI-436)", () => {
+  it("reconciles card feedback strictly by cryptographic feedback target and full active issue set (AI-436)", () => {
     const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
-    const approve = (ordinal: number, at: string, header: string, question: string) => ({
-      ...approvedCardSummary({
+    const rev1 = "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f";
+    const rev2 = "9a66be3dc50c81bf7f0922c5815c53d852379181d9eea39c2da9b85751a30a0d";
+    const feedbackAt = "2026-12-14T19:08:27.082Z";
+    const feedbackAnswer =
+      "Changes needed\n\nAlso add account export and permanent account deletion.";
+    const digest = cardFeedbackAnswerDigest("q", feedbackAnswer);
+    const entry = {
+      requestId: "req-10",
+      questionId: "q",
+      at: feedbackAt,
+      ordinal: 10,
+      header: "ui" as const,
+      required: new Set(["ui" as const]),
+      answerDigest: digest,
+      excerpt: "Also add account export and permanent account deletion.",
+    };
+    const makeApproval = (
+      ordinal: number,
+      at: string,
+      header: string,
+      question: string,
+      reconciliation?: ContextItem["questionAnswer"] extends infer T
+        ? T extends { readonly reconciliation?: infer R }
+          ? R
+          : never
+        : never,
+    ) => {
+      const summary = approvedCardSummary({
         type: "user_input_request",
         ordinal,
+        requestId: `req-${ordinal}`,
         status: "completed",
         completedAt: at,
         questions: [{ id: "q", header, question, options: binaryOptions }],
@@ -506,64 +591,66 @@ describe("t4 thread context (AI-172)", () => {
           requestId: `req-${ordinal}`,
           answers: { q: "Approve" },
           answeredBy: "user",
+          ...(reconciliation ? { reconciliation } : {}),
         },
-      })!,
-      ordinal,
-      at,
-    });
-    const entry = {
-      at: "2026-12-14T19:08:27.082Z",
-      ordinal: 10,
-      header: "ui" as const,
-      required: new Set(["ui" as const]),
-      issueIds: new Set(["DEMO-1"]),
-      feedbackStems: new Set(["remain", "milestone"]),
+      });
+      return summary ? { ...summary, ordinal, at } : undefined;
     };
-    const linked = new Set(["DEMO-1"]);
 
+    // Unbound approvals never reconcile regardless of shared wording.
+    expect(
+      makeApproval(
+        12,
+        "2026-12-14T20:00:00.000Z",
+        "UI",
+        "Ship account export and permanent account deletion for DEMO-1?",
+      ),
+    ).toBeUndefined();
+
+    const singleBound = makeApproval(12, "2026-12-14T20:00:00.000Z", "UI", "Ship revised screen?", {
+      feedback: [{ requestId: "req-10", questionId: "q", at: feedbackAt, answerDigest: digest }],
+      issues: [{ identifier: "DEMO-1", revision: rev1 }],
+    })!;
+    const bothBound = makeApproval(12, "2026-12-14T20:00:00.000Z", "UI", "Ship revised screen?", {
+      feedback: [{ requestId: "req-10", questionId: "q", at: feedbackAt, answerDigest: digest }],
+      issues: [
+        { identifier: "DEMO-1", revision: rev1 },
+        { identifier: "DEMO-2", revision: rev2 },
+      ],
+    })!;
+
+    expect(approvalReconcilesCardFeedback(entry, singleBound, new Set(["DEMO-1"]))).toEqual({
+      "DEMO-1": { revision: rev1 },
+    });
+    expect(approvalReconcilesCardFeedback(entry, bothBound, new Set(["DEMO-1", "DEMO-2"]))).toEqual(
+      {
+        "DEMO-1": { revision: rev1 },
+        "DEMO-2": { revision: rev2 },
+      },
+    );
+    // Missing one of two active issues (subset), wrong issue, empty required set, stale ordinal, or mutated digest all fail closed.
+    expect(
+      approvalReconcilesCardFeedback(entry, singleBound, new Set(["DEMO-1", "DEMO-2"])),
+    ).toBeUndefined();
+    expect(approvalReconcilesCardFeedback(entry, singleBound, new Set(["DEMO-2"]))).toBeUndefined();
+    expect(approvalReconcilesCardFeedback(entry, singleBound, new Set())).toBeUndefined();
+    expect(
+      approvalReconcilesCardFeedback(entry, { ...singleBound, ordinal: 10 }, new Set(["DEMO-1"])),
+    ).toBeUndefined();
     expect(
       approvalReconcilesCardFeedback(
-        entry,
-        approve(
-          12,
-          "2026-12-14T20:00:00.000Z",
-          "UI",
-          "DEMO-1: Ship the revised project with all remaining milestones?",
-        ),
-        linked,
+        { ...entry, answerDigest: cardFeedbackAnswerDigest("q", "Mutated feedback text") },
+        singleBound,
+        new Set(["DEMO-1"]),
       ),
-    ).toBe(true);
+    ).toBeUndefined();
     expect(
       approvalReconcilesCardFeedback(
-        entry,
-        approve(12, "2026-12-14T20:00:00.000Z", "UI", "DEMO-1: Ship the footer spacing change?"),
-        linked,
+        { ...entry, requestId: "req-15" },
+        singleBound,
+        new Set(["DEMO-1"]),
       ),
-    ).toBe(false);
-    expect(
-      approvalReconcilesCardFeedback(
-        entry,
-        approve(
-          12,
-          "2026-12-14T20:00:00.000Z",
-          "UI",
-          "DEMO-2: Ship the revised project with all remaining milestones?",
-        ),
-        new Set(["DEMO-1", "DEMO-2"]),
-      ),
-    ).toBe(false);
-    expect(
-      approvalReconcilesCardFeedback(
-        entry,
-        approve(
-          12,
-          "2026-12-14T20:00:00.000Z",
-          "UI",
-          "Ship remaining milestones for a different issue?",
-        ),
-        linked,
-      ),
-    ).toBe(false);
+    ).toBeUndefined();
   });
 
   it("maps card feedback to the later approval headers allowed to reconcile it (AI-436)", () => {
@@ -602,7 +689,7 @@ describe("t4 thread context (AI-172)", () => {
       asSorted(
         requiredApprovalsForCardFeedback(
           { id: "q", header: "Plan", question: "Where should it go?", options: planOptions },
-          "I think we add a sales block above ops.",
+          "Add a summary block above the details section.",
         ),
       ),
     ).toEqual(["plan", "production", "spend", "ui"]);
@@ -636,10 +723,10 @@ describe("t4 thread context (AI-172)", () => {
           {
             id: "q",
             header: "Question",
-            question: "Ask Kinslee?",
-            options: [{ label: "Plan without her" }],
+            question: "Contact vendor now?",
+            options: [{ label: "Plan without vendor" }],
           },
-          "Plan without her\n\nAlso rebase.",
+          "Plan without vendor\n\nAlso rebase.",
         ),
       ),
     ).toEqual(["plan", "production", "spend", "ui"]);

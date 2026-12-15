@@ -13221,6 +13221,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       if (approvalTurnItem !== undefined) {
+        const answeredBy =
+          command.commandId.startsWith("mcp:") || command.answeredBy === "agent"
+            ? ("agent" as const)
+            : command.answeredBy === "user"
+              ? ("user" as const)
+              : undefined;
+        const reconciliation = answeredBy === "user" ? command.reconciliation : undefined;
         yield* emitEvent({
           type: "turn-item.updated",
           threadId: command.threadId,
@@ -13247,10 +13254,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         question.question,
                       ]),
                     ),
-                    // t4 fork (AI-436): tag answer author so only human-submitted approvals can reconcile user card feedback.
-                    answeredBy: command.commandId.startsWith("mcp:")
-                      ? ("agent" as const)
-                      : ("user" as const),
+                    // t4 fork (AI-436): fail-closed actor and verified reconciliation binding.
+                    ...(answeredBy === undefined ? {} : { answeredBy }),
+                    ...(reconciliation === undefined ? {} : { reconciliation }),
                   },
                 }
               : {}),
