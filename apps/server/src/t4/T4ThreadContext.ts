@@ -826,7 +826,7 @@ type PromptScopeResolution =
   | {
       readonly kind: "targets";
       readonly issueIds: ReadonlyArray<string>;
-      readonly action: "affirmative" | "neutral";
+      readonly action: "affirmative" | "neutral" | "open_action";
     }
   | { readonly kind: "alternatives"; readonly issueIds: ReadonlyArray<string> }
   | {
@@ -876,6 +876,16 @@ const AFFIRMATIVE_COPULA =
 const AFFIRMATIVE_IMPERATIVE =
   /^(?:(?:please|go\s+ahead\s+and|ready\s+to|ok(?:ay)?\s+to|confirm(?:\s+that)?)\s+|(?:[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\s*:\s*))?(?:close|settle|finish|finalize|complete|resolve|wrap\s+up|done\s+with|done)\b/i;
 
+const CLOSE_OBJECT_TAIL = new RegExp(
+  `^(?:\\s+(?:only\\s+)?(?:it|this(?:\\s+(?:one|issue|ticket|task|item|work|thread))?|that(?:\\s+(?:one|issue|ticket|task|item|work|thread))?|both(?:\\s+of\\s+them)?|all(?:\\s+of\\s+them)?|the\\s+(?:current\\s+)?(?:issue|ticket|task|item|work|thread|one)|${CONJUNCTION_ID_TOKEN.source}(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source})*(?:\\s*,?\\s*(?:and|&|\\+|or)\\s+${CONJUNCTION_ID_TOKEN.source})*))?(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source}(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source})*(?:\\s*,?\\s*(?:and|&|\\+|or)\\s+${CONJUNCTION_ID_TOKEN.source})*)?(?:\\s+(?:now|please|out|up|both|together|only))?[.:?!]?$`,
+  "i",
+);
+
+const SINGLE_ID_PREFIX_CONFIRM = new RegExp(
+  `^${CONJUNCTION_ID_TOKEN.source}\\s*:\\s*(?:proceed|continue|confirm|approve|go\\s+ahead|ready|ship|merge)\\b`,
+  "i",
+);
+
 const LATER_FINITE_AUX = /\b(?:should|can|could|must|will|would|shall|may|do|does|did|is|are)\b/i;
 
 const ACTION_FREE_SELECTOR =
@@ -892,16 +902,25 @@ const OPEN_ACTION_PROMPT =
 const ISSUE_SELECTOR_QUESTION = /^\s*(?:which|what)\b/i;
 
 const NEUTRAL_OPTION_DESC =
-  /^(?:continue|proceed|yes|ok(?:ay)?|go\s+ahead|apply(?:\s+this)?|choose\s+this(?:\s+(?:issue|one|option|item|ticket))?|select\s+this(?:\s+(?:issue|one|option|item|ticket))?|confirm(?:\s+(?:this(?:\s+(?:action|choice|selection|issue|one|work))?|it|the\s+(?:work|action|choice|close|closure|completion|settlement)))?)[.!]?$/i;
+  /^(?:continue|proceed|yes|ok(?:ay)?|go\s+ahead|(?:choose|select|use|apply)(?:\s+this(?:\s+(?:issue|one|option|choice|action|item|ticket))?)?|confirm(?:\s+(?:this(?:\s+(?:action|choice|selection|issue|one|work))?|it|the\s+(?:work|action|choice|close|closure|completion|settlement)))?)(?:\s*\(recommended\))?[.!]?$/i;
 
-function hasAffirmativePredicate(prose: string): boolean {
-  const trimmed = prose.trim();
-  if (!trimmed || EXPLICIT_HOLD_CLAUSE.test(trimmed)) return false;
-  if (AFFIRMATIVE_IMPERATIVE.test(trimmed)) return true;
-  for (const pattern of [AFFIRMATIVE_MODAL, AFFIRMATIVE_COPULA]) {
-    const match = pattern.exec(trimmed);
-    if (!match) continue;
-    const tail = trimmed.slice(match.index + match[0].length);
+function hasAffirmativePredicate(text: string): boolean {
+  const trimmed = text.trim();
+  const prose = trimmed.replace(URL_LIKE_GLOBAL, "").trim();
+  if (!trimmed || EXPLICIT_HOLD_CLAUSE.test(prose)) return false;
+  if (SINGLE_ID_PREFIX_CONFIRM.test(trimmed)) return true;
+  const impMatch = AFFIRMATIVE_IMPERATIVE.exec(trimmed);
+  if (impMatch && CLOSE_OBJECT_TAIL.test(trimmed.slice(impMatch.index + impMatch[0].length))) {
+    return true;
+  }
+  const modalMatch = AFFIRMATIVE_MODAL.exec(trimmed);
+  if (modalMatch) {
+    const tail = trimmed.slice(modalMatch.index + modalMatch[0].length);
+    if (!LATER_FINITE_AUX.test(tail) && CLOSE_OBJECT_TAIL.test(tail)) return true;
+  }
+  const copulaMatch = AFFIRMATIVE_COPULA.exec(prose);
+  if (copulaMatch) {
+    const tail = prose.slice(copulaMatch.index + copulaMatch[0].length);
     if (!LATER_FINITE_AUX.test(tail)) return true;
   }
   return false;
@@ -918,16 +937,16 @@ function classifyClauseAction(
   if (role === "description") {
     if (!trimmed || (labelForDesc !== undefined && trimmed === labelForDesc)) return "neutral";
     if (NEUTRAL_OPTION_DESC.test(prose)) return "neutral";
-    if (hasAffirmativePredicate(prose)) return "affirmative";
+    if (hasAffirmativePredicate(trimmed)) return "affirmative";
     return "other";
   }
   if (role === "label") {
-    if (BARE_TARGET_LABEL.test(trimmed)) return "neutral";
-    if (hasAffirmativePredicate(prose)) return "affirmative";
+    if (BARE_TARGET_LABEL.test(trimmed) || NEUTRAL_OPTION_DESC.test(prose)) return "neutral";
+    if (hasAffirmativePredicate(trimmed)) return "affirmative";
     return "other";
   }
   if (ACTION_FREE_SELECTOR.test(prose) || ACTION_FREE_SINGLE_ID.test(trimmed)) return "neutral";
-  if (hasAffirmativePredicate(prose)) return "affirmative";
+  if (hasAffirmativePredicate(trimmed)) return "affirmative";
   return "other";
 }
 
@@ -1019,6 +1038,9 @@ function resolvePromptCloseScope(
   }
   if (ids.length === 1) {
     if (!singleSentence) return { kind: "ambiguous" };
+    if (OPEN_ACTION_PROMPT.test(prose)) {
+      return { kind: "targets", issueIds: ids, action: "open_action" };
+    }
     const action = classifyClauseAction(trimmed, "prompt");
     if (action === "hold") return { kind: "hold" };
     if (action === "affirmative" || action === "neutral") {
@@ -1029,7 +1051,7 @@ function resolvePromptCloseScope(
   if (EXCLUSION_CUE.test(prose)) return { kind: "hold" };
   if (ALTERNATIVE_CUE.test(prose)) {
     // Only a single-sentence affirmative choice prompt offers selectable alternatives.
-    return singleSentence && hasAffirmativePredicate(prose)
+    return singleSentence && hasAffirmativePredicate(trimmed)
       ? { kind: "alternatives", issueIds: ids }
       : { kind: "ambiguous" };
   }
@@ -1077,7 +1099,7 @@ function inspectDescriptionForTargets(
       continue;
     }
     if (clauseIds.some((id) => targetIds.includes(id))) {
-      if (hasAffirmativePredicate(clauseProse)) sawAffirmative = true;
+      if (hasAffirmativePredicate(clause)) sawAffirmative = true;
     }
   }
   return { heldOtherIds, status: sawAffirmative ? "affirmative" : "neutral" };
@@ -1151,14 +1173,20 @@ function resolveQuestionCloseScope(
       : ({ kind: "unscoped", action: "neutral" } as const);
     if (descScope.kind === "hold" || descScope.kind === "ambiguous") return descScope;
     if (descScope.kind === "targets") {
-      if (descScope.action === "affirmative") optionHasAffirmative = true;
+      if (labelScope.action === "affirmative" || descScope.action === "affirmative") {
+        optionHasAffirmative = true;
+      }
       scopedOptionCount++;
       for (const issueId of descScope.issueIds) selectedTargets.add(issueId);
       continue;
     }
-    if (descScope.action === "hold") return { kind: "hold" };
-    if (descScope.action === "affirmative") optionHasAffirmative = true;
-    if (descScope.action === "other") unscopedOptionAction = "other";
+    if (labelScope.action === "hold" || descScope.action === "hold") return { kind: "hold" };
+    if (labelScope.action === "affirmative" || descScope.action === "affirmative") {
+      optionHasAffirmative = true;
+    }
+    if (labelScope.action === "other" || descScope.action === "other") {
+      unscopedOptionAction = "other";
+    }
   }
   if (scopedOptionCount > 1 && hasOnlyOption) return { kind: "ambiguous" };
   if (selectedOptions.length > 1) {
@@ -1191,6 +1219,11 @@ function resolveQuestionCloseScope(
       if (!resolved.every((id) => promptScope.issueIds.includes(id))) {
         return { kind: "ambiguous" };
       }
+      if (promptScope.kind === "targets" && promptScope.action === "open_action") {
+        return optionHasAffirmative
+          ? { kind: "targets", issueIds: resolved }
+          : { kind: "ambiguous" };
+      }
       return { kind: "targets", issueIds: resolved };
     }
     // Prompt has zero IDs while option selected specific target(s):
@@ -1202,6 +1235,11 @@ function resolveQuestionCloseScope(
   }
   if (promptScope.kind === "alternatives") return { kind: "ambiguous" };
   if (promptScope.kind === "targets") {
+    if (promptScope.action === "open_action") {
+      return optionHasAffirmative && unscopedOptionAction !== "other"
+        ? { kind: "targets", issueIds: promptScope.issueIds }
+        : { kind: "ambiguous" };
+    }
     if (unscopedOptionAction === "other") return { kind: "ambiguous" };
     return { kind: "targets", issueIds: promptScope.issueIds };
   }

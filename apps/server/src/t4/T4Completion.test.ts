@@ -4675,6 +4675,115 @@ it.effect.each([
       },
     ],
   },
+  // Paired direct-object, open-action local-pronoun, and <ID>: Proceed controls (paired.json + explicit.test.ts)
+  {
+    name: "paired-action-incidental-report-about-id-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Can I close the report about DEMO-1?",
+        options: [{ label: "Yes", description: "Close the report." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-direct-close-id-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Can I close DEMO-1?",
+        options: [{ label: "Yes", description: "Close this issue." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-label-close-use-this-option-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do next?",
+        options: [{ label: "Close DEMO-1", description: "Use this option." }],
+        answer: "Close DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-local-close-it-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do with DEMO-1?",
+        options: [{ label: "Close it", description: "Apply this choice." }],
+        answer: "Close it\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-local-investigate-it-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do with DEMO-1?",
+        options: [{ label: "Investigate it", description: "Apply this choice." }],
+        answer: "Investigate it\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-local-hold-it-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do with DEMO-1?",
+        options: [{ label: "Put it on hold", description: "Apply this choice." }],
+        answer: "Put it on hold\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-close-topic-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which completed issue about the Close button can I close?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-action-negated-topic-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue about the Close button should I leave open?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "paired-explicit-prefix-proceed-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1: Proceed with the updated plan?",
+        options: [{ label: "Proceed (Recommended)", description: "Proceed (Recommended)" }],
+        answer: "Proceed (Recommended)\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
