@@ -11,8 +11,7 @@ const EMPTY_MAP: ReadonlyMap<string, ReadonlySet<string>> = new Map();
 
 let cache: {
   readonly file: string;
-  readonly mtimeMs: number;
-  readonly size: number;
+  readonly raw: string;
   readonly byThread: ReadonlyMap<string, ReadonlySet<string>>;
 } | null = null;
 
@@ -67,9 +66,6 @@ function loadSystemMessages(): ReadonlyMap<string, ReadonlySet<string>> {
     if (cache?.file === file) cache = null;
     return EMPTY_MAP;
   }
-  if (cache?.file === file && cache.mtimeMs === stat.mtimeMs && cache.size === stat.size) {
-    return cache.byThread;
-  }
   let raw: string;
   try {
     raw = NodeFS.readFileSync(file, "utf8");
@@ -77,13 +73,12 @@ function loadSystemMessages(): ReadonlyMap<string, ReadonlySet<string>> {
     cache = null;
     return EMPTY_MAP;
   }
-  const byThread = parseSystemMessages(raw);
-  if (byThread === null) {
-    // Fail closed on corrupt or wrong-version files so user messages are never dropped.
-    cache = { file, mtimeMs: stat.mtimeMs, size: stat.size, byThread: EMPTY_MAP };
-    return EMPTY_MAP;
+  if (cache?.file === file && cache.raw === raw) {
+    return cache.byThread;
   }
-  cache = { file, mtimeMs: stat.mtimeMs, size: stat.size, byThread };
+  // Fail closed on corrupt or wrong-version files so user messages are never dropped.
+  const byThread = parseSystemMessages(raw) ?? EMPTY_MAP;
+  cache = { file, raw, byThread };
   return byThread;
 }
 
