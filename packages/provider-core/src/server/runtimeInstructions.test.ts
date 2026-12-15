@@ -86,4 +86,12 @@ describe("buildRuntimeInstructions", () => {
     assert.include(block, `\n- Not listed: ${128 - shown} more\n</workspace_folders>`);
     assert.isBelow(new TextEncoder().encode(block).length, 4000);
   });
+
+  it("limits link_issue guidance to owned issues so unapproved proposals and follow-ups are not linked", () => {
+    assert.include(
+      PULL_REQUEST_LINKING_INSTRUCTIONS,
+      "call link_issue only for issues you own, even via CLI; skip proposals, follow-ups, or reads.",
+    );
+    assert.notInclude(PULL_REQUEST_LINKING_INSTRUCTIONS, "each issue you take on or file");
+  });
 });

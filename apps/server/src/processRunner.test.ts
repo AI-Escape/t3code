@@ -28,6 +28,7 @@ type ChildProcessCommand = {
   readonly args: ReadonlyArray<string>;
   readonly options: {
     readonly shell?: boolean | string;
+    readonly stdin?: unknown;
   };
 };
 
@@ -201,6 +202,30 @@ describe("runProcess", () => {
 
       expect(result.stdout).toBe("stdin payload");
       expect(result.code).toBe(0);
+    }),
+  );
+
+  it.effect("ignores stdin unless stdin input is provided", () =>
+    Effect.gen(function* () {
+      const seen: Array<unknown> = [];
+      const spawner = makeSpawner((command) =>
+        Effect.sync(() => {
+          seen.push(command.options.stdin);
+          return makeHandle({ stdout: "ok" });
+        }),
+      );
+
+      yield* runWith(spawner)({
+        command: "fake",
+        args: ["no-stdin"],
+      });
+      yield* runWith(spawner)({
+        command: "fake",
+        args: ["with-stdin"],
+        stdin: "hello",
+      });
+
+      expect(seen).toEqual(["ignore", undefined]);
     }),
   );
 });
@@ -397,6 +422,73 @@ describe("ProcessRunner.layer", () => {
         const result = yield* runner.run({ command: "echo", args: ["still launching"] });
 
         expect(result.stdout.trim()).toBe("still launching");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // Backpressured proxy stdio sockets must close on early stream teardown or scope release.
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "does not leak proxy stdio sockets on truncated errors or unread output",
+    () =>
+      Effect.gen(function* () {
+        const countOpenSockets = () => {
+          let count = 0;
+          for (const entry of NodeFS.readdirSync(`/proc/${process.pid}/fd`)) {
+            try {
+              if (NodeFS.readlinkSync(`/proc/${process.pid}/fd/${entry}`).startsWith("socket:[")) {
+                count += 1;
+              }
+            } catch {
+              // fd closed between readdir and readlink
+            }
+          }
+          return count;
+        };
+
+        const context = yield* Layer.build(
+          ProcessRunner.layer.pipe(Layer.provideMerge(ProcessLauncher.layerServer)),
+        );
+        const runner = Context.get(context, ProcessRunner.ProcessRunner);
+        const spawner = Context.get(context, ChildProcessSpawner.ChildProcessSpawner);
+
+        // Warm up the helper process before snapshotting socket count.
+        yield* runner.run({ command: "true", args: [] });
+        const before = countOpenSockets();
+
+        // 1. Early teardown via maxOutputBytes error while child writes >16 KiB (PassThrough HWM).
+        for (let i = 0; i < 8; i += 1) {
+          const error = yield* runner
+            .run({
+              command: process.execPath,
+              args: ["-e", "process.stdout.write('x'.repeat(65536))"],
+              maxOutputBytes: 1024,
+            })
+            .pipe(Effect.flip);
+          expect(error._tag).toBe("ProcessOutputLimitError");
+        }
+
+        // 2. Unread stdout/stderr exceeding PassThrough HWM when the spawn scope closes.
+        for (let i = 0; i < 8; i += 1) {
+          yield* spawner
+            .spawn(
+              ChildProcess.make(
+                process.execPath,
+                [
+                  "-e",
+                  "process.stderr.write('e'.repeat(65536));process.stdout.write('o'.repeat(65536))",
+                ],
+                { stdin: "ignore" },
+              ),
+            )
+            .pipe(
+              Effect.flatMap((handle) => handle.exitCode),
+              Effect.scoped,
+            );
+        }
+
+        // Complete one round-trip so queued socket close callbacks run before counting.
+        yield* runner.run({ command: "true", args: [] });
+        const after = countOpenSockets();
+        expect(after - before).toBeLessThanOrEqual(2);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

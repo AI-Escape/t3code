@@ -1653,3 +1653,81 @@ it.effect(
       expect(hugeCard.reconciliationOffer).toBeUndefined();
     }),
 );
+
+it.effect(
+  "POST /api/t4/threads/:threadId/message stamps system provenance only when requested (AI-442)",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:msg-provenance");
+      const shell = liveThreadShell(threadId);
+      const delivered: Array<T4Delivery.T4DeliverInput> = [];
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === threadId ? shell : null),
+          }),
+          Layer.mock(T4Delivery.T4Delivery)({
+            deliver: (input) =>
+              Effect.sync(() => {
+                delivered.push(input);
+                return {
+                  messageId: MessageId.make(`msg-${delivered.length}`),
+                  delivery: "started" as const,
+                  how: "delivered",
+                };
+              }),
+          }),
+        ),
+      );
+
+      const post = (payload: Record<string, unknown>) =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://t4.local/api/t4/threads/${threadId}/message`, {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify(payload),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      expect((yield* post({ text: "Real user reply" })).status).toBe(200);
+      expect((yield* post({ text: "Explicit user reply", createdBy: "user" })).status).toBe(200);
+      expect(
+        (yield* post({
+          text: "Note from t4, not the user: Escalation resolved.",
+          createdBy: "system",
+        })).status,
+      ).toBe(200);
+      expect((yield* post({ text: "Invalid actor", createdBy: "agent" })).status).not.toBe(200);
+
+      expect(
+        delivered.map((d) => ({
+          text: d.text,
+          createdBy: d.createdBy,
+          creationSource: d.creationSource,
+        })),
+      ).toEqual([
+        { text: "Real user reply", createdBy: "user", creationSource: "web" },
+        { text: "Explicit user reply", createdBy: "user", creationSource: "web" },
+        {
+          text: "Note from t4, not the user: Escalation resolved.",
+          createdBy: "system",
+          creationSource: "server",
+        },
+      ]);
+    }),
+);

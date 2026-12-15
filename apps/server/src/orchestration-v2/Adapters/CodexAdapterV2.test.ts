@@ -631,19 +631,23 @@ function makeCodexTestTurnInput(input: {
   readonly now: DateTime.Utc;
   readonly attemptId: RunAttemptId;
   readonly text: string;
+  readonly runOrdinal?: number;
+  readonly providerTurnOrdinal?: number;
+  readonly messageCreatedBy?: ProviderAdapter.ProviderAdapterV2TurnInput["message"]["createdBy"];
+  readonly messageCreationSource?: ProviderAdapter.ProviderAdapterV2TurnInput["message"]["creationSource"];
 }): ProviderAdapter.ProviderAdapterV2TurnInput {
   return {
     appThread: makeCodexTestAppThread(input),
     threadId: input.threadId,
     runId: RunId.make(`run-${input.attemptId}`),
-    runOrdinal: 1,
-    providerTurnOrdinal: 1,
+    runOrdinal: input.runOrdinal ?? 1,
+    providerTurnOrdinal: input.providerTurnOrdinal ?? 1,
     attemptId: input.attemptId,
     rootNodeId: NodeId.make(`node-${input.attemptId}`),
     providerThread: input.providerThread,
     message: {
-      createdBy: "user",
-      creationSource: "web",
+      createdBy: input.messageCreatedBy ?? "user",
+      creationSource: input.messageCreationSource ?? "web",
       messageId: MessageId.make(`message-${input.attemptId}`),
       text: input.text,
       attachments: [],
@@ -13074,6 +13078,170 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+    );
+  });
+
+  describe("CodexAdapterV2 system/server notices", () => {
+    it.effect(
+      "delivers mid-conversation system/server notices to Codex via standard turn/steer and turn/start user input (AI-442)",
+      () =>
+        Effect.gen(function* () {
+          const nativeThreadId = "native-thread-system-notice";
+          const firstTurnId = "native-turn-system-notice-1";
+          const secondTurnId = "native-turn-system-notice-2";
+          const steerText =
+            "Note from t4, not the user: Escalation esc-f4a4165a resolved while busy.";
+          const noticeText =
+            "Note from t4, not the user: Escalation esc-f4a4165a resolved. Retry settle now.";
+          const transcript = makeCodexReplayTranscript({
+            scenario: "codex-mid-conversation-system-notice",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: firstTurnId,
+                prompt: "Ship the Home update.",
+              }),
+              {
+                type: "expect_outbound",
+                label: "turn/steer",
+                frame: {
+                  id: 4,
+                  method: "turn/steer",
+                  params: {
+                    threadId: nativeThreadId,
+                    clientUserMessageId: "message-codex-sys-steer",
+                    expectedTurnId: firstTurnId,
+                    input: [{ type: "text", text: steerText }],
+                  },
+                },
+              },
+              { type: "emit_inbound", frame: { id: 4, result: { turnId: firstTurnId } } },
+              {
+                type: "emit_inbound",
+                label: "turn/completed:1",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: firstTurnId, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start:system-notice",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: noticeText }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4",
+                    approvalPolicy: "never",
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/start:system-notice",
+                frame: {
+                  id: 5,
+                  result: { turn: makeCodexReplayTurn({ id: secondTurnId, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/started:2",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: secondTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/completed:2",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: secondTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(transcript);
+          const now = yield* DateTime.now;
+          const firstInput = makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("codex-sys-1"),
+            text: "Ship the Home update.",
+          });
+          yield* harness.runtime.startTurn(firstInput);
+          yield* harness.until(() =>
+            harness.events.some(
+              (event) =>
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.nativeTurnRef?.nativeId === firstTurnId,
+            ),
+          );
+          const providerTurnId = harness.events.flatMap((event) =>
+            event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+          )[0];
+          assert.isDefined(providerTurnId);
+          if (providerTurnId === undefined) return;
+          yield* harness.runtime.steerTurn({
+            ...firstInput,
+            providerTurnId,
+            message: {
+              ...firstInput.message,
+              createdBy: "system",
+              creationSource: "server",
+              messageId: MessageId.make("message-codex-sys-steer"),
+              text: steerText,
+            },
+          });
+          yield* harness.awaitTerminal(1);
+
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("codex-sys-2"),
+              runOrdinal: 2,
+              providerTurnOrdinal: 2,
+              text: noticeText,
+              messageCreatedBy: "system",
+              messageCreationSource: "server",
+            }),
+          );
+          yield* harness.awaitTerminal(2);
+          assert.deepEqual(
+            harness.terminalEvents().map((event) => event.status),
+            ["completed", "completed"],
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
     );
   });
 });

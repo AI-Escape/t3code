@@ -5214,6 +5214,92 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect(
+    "delivers mid-conversation system/server notices to Claude as standard user-role turns and steers (AI-442)",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const firstInput = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-system-msg-1"),
+          text: "Ship the Home update.",
+          attachments: [],
+        });
+        yield* harness.runtime.startTurn(firstInput);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            duration_ms: 10,
+            duration_api_ms: 10,
+            num_turns: 1,
+            result: "Shipped.",
+            stop_reason: "end_turn",
+            session_id: WAKE_NATIVE_SESSION,
+            total_cost_usd: 0,
+            usage: { input_tokens: 1, output_tokens: 1 },
+            modelUsage: {},
+            permission_denials: [],
+            uuid: "00000000-0000-4000-8000-000000044201",
+          }),
+        );
+        yield* harness.until(() => harness.events.some((event) => event.type === "turn.terminal"));
+
+        const noticeText =
+          "Note from t4, not the user: Escalation esc-f4a4165a resolved. Retry settle now.";
+        const secondInput = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-system-msg-2"),
+          providerTurnOrdinal: 2,
+          nativeThreadHasTurns: true,
+          text: noticeText,
+          attachments: [],
+          messageCreatedBy: "system",
+          messageCreationSource: "server",
+        });
+        yield* harness.runtime.startTurn(secondInput);
+        assert.equal(harness.offeredMessages[1]?.type, "user");
+        assert.equal(harness.offeredMessages[1]?.message.role, "user");
+        assert.include(JSON.stringify(harness.offeredMessages[1]?.message.content), noticeText);
+
+        yield* harness.runtime.steerTurn({
+          threadId: harness.threadId,
+          runId: secondInput.runId,
+          providerThread: harness.providerThread,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: `turn:${secondInput.attemptId}`,
+          }),
+          message: {
+            createdBy: "system",
+            creationSource: "server",
+            messageId: MessageId.make("message-system-steer"),
+            text: "Note from t4, not the user: detached job finished.",
+            attachments: [],
+          },
+        });
+        assert.equal(harness.offeredMessages[2]?.type, "user");
+        assert.equal(harness.offeredMessages[2]?.message.role, "user");
+        assert.equal(harness.offeredMessages[2]?.priority, "next");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // regression: #15708 Stop must not silently drop a steer Claude queued behind a foreground task
   it.effect.each([
     {
