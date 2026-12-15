@@ -829,6 +829,7 @@ type PromptScopeResolution =
       readonly action: "affirmative" | "neutral" | "open_action";
     }
   | { readonly kind: "alternatives"; readonly issueIds: ReadonlyArray<string> }
+  | { readonly kind: "selector" }
   | {
       readonly kind: "unscoped";
       readonly action: "affirmative" | "neutral" | "open_action" | "unscoped_plain";
@@ -941,8 +942,10 @@ const OPEN_ACTION_PROMPT = new RegExp(
 
 const ISSUE_SELECTOR_QUESTION = /^\s*(?:which|what)\b/i;
 
+const CURRENT_ISSUE_REF = /\b(?:this|that|the\s+current|the)\s+(?:issue|ticket|thread|task)\b/i;
+
 const NEUTRAL_OPTION_DESC =
-  /^(?:continue|proceed|yes|ok(?:ay)?|go\s+ahead|(?:choose|select|use|apply)(?:\s+this(?:\s+(?:issue|one|option|choice|action|item|ticket))?)?|confirm(?:\s+(?:this(?:\s+(?:action|choice|selection|issue|one|work))?|it|the\s+(?:work|action|choice|close|closure|completion|settlement)))?)(?:\s*\(recommended\))?[.!]?$/i;
+  /^(?:continue|proceed|yes|ok(?:ay)?|go\s+ahead|(?:choose|select|use|apply)(?:\s+this(?:\s+(?:issue|one|option|choice|action|item|ticket|task))?)?|confirm(?:\s+(?:this(?:\s+(?:action|choice|selection|issue|one|work|task))?|it|the\s+(?:work|action|choice|close|closure|completion|settlement)))?)(?:\s*\(recommended\))?[.!]?$/i;
 
 function hasAffirmativePredicate(text: string): boolean {
   const trimmed = text.trim();
@@ -1028,9 +1031,12 @@ function resolveOptionTextScope(
   if (EXPLICIT_HOLD_CLAUSE.test(prose)) return { kind: "hold" };
   const ids = extractIssueIds(trimmed, linkedIds, linkedPrefixes);
   if (ids.length === 0) {
+    const action = classifyClauseAction(trimmed, role, labelForDesc);
+    if (action === "hold") return { kind: "hold" };
+    if (CURRENT_ISSUE_REF.test(prose) && action === "other") return { kind: "ambiguous" };
     return {
       kind: "unscoped",
-      action: classifyClauseAction(trimmed, role, labelForDesc),
+      action,
     };
   }
   if (ids.length === 1) {
@@ -1067,10 +1073,19 @@ function resolvePromptCloseScope(
     if (OPEN_ACTION_PROMPT.test(prose)) return { kind: "unscoped", action: "open_action" };
     const action = classifyClauseAction(trimmed, "prompt");
     if (action === "hold") return { kind: "hold" };
+    if (ISSUE_SELECTOR_QUESTION.test(prose)) {
+      return action === "affirmative" || action === "neutral"
+        ? { kind: "selector" }
+        : { kind: "ambiguous" };
+    }
+    if (CURRENT_ISSUE_REF.test(prose)) {
+      return action === "affirmative" || action === "neutral"
+        ? { kind: "unscoped", action }
+        : { kind: "ambiguous" };
+    }
     if (action === "affirmative" || action === "neutral") {
       return { kind: "unscoped", action };
     }
-    if (ISSUE_SELECTOR_QUESTION.test(prose)) return { kind: "ambiguous" };
     return { kind: "unscoped", action: "unscoped_plain" };
   }
   if (ids.length === 1) {
@@ -1078,6 +1093,9 @@ function resolvePromptCloseScope(
     if (OPEN_ACTION_PROMPT.test(prose)) {
       return { kind: "targets", issueIds: ids, action: "open_action" };
     }
+    // A wh-selector mentioning a single issue only references it as a topic modifier
+    // ("Which tasks about DEMO-1 are complete?") and cannot authorize closing that issue.
+    if (ISSUE_SELECTOR_QUESTION.test(prose)) return { kind: "ambiguous" };
     const action = classifyClauseAction(trimmed, "prompt");
     if (action === "hold") return { kind: "hold" };
     if (action === "affirmative" || action === "neutral") {
@@ -1252,6 +1270,9 @@ function resolveQuestionCloseScope(
   }
   if (selectedTargets.size > 0) {
     const resolved = [...selectedTargets];
+    if (promptScope.kind === "selector") {
+      return { kind: "targets", issueIds: resolved };
+    }
     if (promptScope.kind === "targets" || promptScope.kind === "alternatives") {
       if (!resolved.every((id) => promptScope.issueIds.includes(id))) {
         return { kind: "ambiguous" };
@@ -1270,7 +1291,9 @@ function resolveQuestionCloseScope(
     }
     return { kind: "targets", issueIds: resolved };
   }
-  if (promptScope.kind === "alternatives") return { kind: "ambiguous" };
+  if (promptScope.kind === "alternatives" || promptScope.kind === "selector") {
+    return { kind: "ambiguous" };
+  }
   if (promptScope.kind === "targets") {
     if (promptScope.action === "open_action") {
       return optionHasAffirmative && unscopedOptionAction !== "other"

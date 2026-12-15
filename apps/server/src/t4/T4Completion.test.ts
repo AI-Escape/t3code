@@ -5028,6 +5028,211 @@ it.effect.each([
       },
     ],
   },
+  // Current-issue reference symmetry & topic-only selector controls (card-70be1344/scope.json)
+  {
+    name: "current-ref-close-prompt-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I close this issue?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-close-choice-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Close this issue", description: "Choose this option." }],
+        answer: "Close this issue\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-close-desc-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Proceed", description: "Close this issue." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-postpone-prompt-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I postpone this issue?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-postpone-choice-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Postpone this issue", description: "Choose this option." }],
+        answer: "Postpone this issue\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-postpone-desc-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Proceed", description: "Postpone this issue." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-reopen-prompt-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I reopen this issue?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-reopen-choice-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Reopen this issue", description: "Choose this option." }],
+        answer: "Reopen this issue\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-reopen-desc-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Proceed", description: "Reopen this issue." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-investigate-prompt-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I investigate this issue?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-investigate-choice-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Investigate this issue", description: "Choose this option." }],
+        answer: "Investigate this issue\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "current-ref-investigate-desc-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Proceed", description: "Investigate this issue." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "topic-only-tasks-about-id-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which tasks about DEMO-1 are complete?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "topic-only-tasks-for-id-modal-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which tasks for DEMO-1 can I close?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "task-selector-choose-this-task-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which tasks are complete?",
+        options: [{ label: "DEMO-1", description: "Choose this task." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "task-modal-choose-this-task-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which tasks can I close?",
+        options: [{ label: "DEMO-1", description: "Choose this task." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "plain-neutral-anything-else-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Anything else?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
