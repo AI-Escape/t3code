@@ -3837,6 +3837,386 @@ it.effect.each([
       },
     ],
   },
+  // Paired conflict & precedence controls (4 positive + 6 already-safe + 6 hold-precedence)
+  {
+    name: "conflict-positive-single",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Close DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-positive-alternative",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which of DEMO-1 or DEMO-78 can close?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-positive-joint",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Close DEMO-1 and DEMO-78?",
+        options: [{ label: "DEMO-1 and DEMO-78", description: "Continue." }],
+        answer: "DEMO-1 and DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-positive-separate",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Close DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+      {
+        question: "Close DEMO-78?",
+        options: [{ label: "DEMO-78", description: "Continue." }],
+        answer: "DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-prompt-only-hold",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Keep DEMO-1 open?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-prompt-hold-same-label",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Keep DEMO-1 open?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-prompt-hold-same-description",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Keep DEMO-1 open?",
+        options: [{ label: "Proceed", description: "DEMO-1." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-label-hold",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1?",
+        options: [{ label: "Keep DEMO-1 open", description: "Continue." }],
+        answer: "Keep DEMO-1 open\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-desc-hold-id",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Keep DEMO-1 open." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-desc-hold-pronoun",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Keep this issue open." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-unscoped-label-desc-hold-pronoun",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1?",
+        options: [{ label: "Proceed", description: "Keep this issue open." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-selected-hold",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue must stay open?",
+        options: [{ label: "DEMO-1", description: "Keep this issue open." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-excluded",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Leave DEMO-1 open and close DEMO-78?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-joint-excluded",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Leave DEMO-1 open and close DEMO-78?",
+        options: [{ label: "DEMO-1 and DEMO-78", description: "Continue." }],
+        answer: "DEMO-1 and DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-sibling-hold",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What about DEMO-1?",
+        options: [{ label: "Keep DEMO-1 open", description: "Keep DEMO-1 open." }],
+        answer: "Keep DEMO-1 open",
+      },
+      {
+        question: "Close DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-sibling-hold-positive-yes",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Keep DEMO-1 open?",
+        options: [{ label: "Yes", description: "Keep this issue open." }],
+        answer: "Yes",
+      },
+      {
+        question: "Close DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-sibling-hold-typed",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What about DEMO-1?",
+        options: [{ label: "Other", description: "Continue." }],
+        answer: "Other\n\nKeep DEMO-1 open.",
+      },
+      {
+        question: "Close DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "conflict-joint-sibling-hold",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "What about DEMO-1?",
+        options: [{ label: "Keep DEMO-1 open", description: "Keep DEMO-1 open." }],
+        answer: "Keep DEMO-1 open",
+      },
+      {
+        question: "Close DEMO-1 and DEMO-78?",
+        options: [{ label: "DEMO-1 and DEMO-78", description: "Continue." }],
+        answer: "DEMO-1 and DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  // Positive joint binding vs incidental mentions (policy.test.ts + matched variants)
+  {
+    name: "policy-generic-first-with-sibling-under-review",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Can I close the separate request?",
+        options: [{ label: "Proceed", description: "Apply to the separate request." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+      {
+        question: "Should DEMO-1 remain under review?",
+        options: [{ label: "Yes", description: "For information." }],
+        answer: "Yes",
+      },
+    ],
+  },
+  {
+    name: "policy-incidental-together-prompt",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "The report mentions DEMO-1 and DEMO-78. Is the report ready?",
+        options: [{ label: "Proceed", description: "Confirm the report." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-incidental-together-single-sentence",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Is the report covering DEMO-1 and DEMO-78 ready?",
+        options: [{ label: "Proceed", description: "Confirm the report." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-incidental-together-option-desc",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Is the report ready?",
+        options: [{ label: "Proceed", description: "Mentions DEMO-1 and DEMO-78." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-incidental-list",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Review notes for DEMO-1, DEMO-78. Is the summary complete?",
+        options: [{ label: "Proceed", description: "Confirm the summary." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-incidental-alternative-two-sentences",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "The report mentions DEMO-1 or DEMO-78. Is the report ready?",
+        options: [{ label: "DEMO-1", description: "Continue." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "policy-alternative-prompt-unscoped-option",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Close DEMO-1 or DEMO-78?",
+        options: [{ label: "Proceed", description: "Close the selected issue." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-alternative-choice-label",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "What can close?",
+        options: [{ label: "DEMO-1 or DEMO-78", description: "Finish one." }],
+        answer: "DEMO-1 or DEMO-78\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-explicit-exclusion",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Can we close DEMO-1 but leave DEMO-78 open?",
+        options: [{ label: "Proceed", description: "Apply exactly that change." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "policy-joint-untyped",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Can both DEMO-1 and DEMO-78 close?",
+        options: [{ label: "Both DEMO-1 and DEMO-78", description: "Close both." }],
+        answer: "Both DEMO-1 and DEMO-78",
+      },
+    ],
+  },
+  {
+    name: "policy-generic-single",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Is the work finished?",
+        options: [{ label: "Proceed", description: "Confirm the work." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
