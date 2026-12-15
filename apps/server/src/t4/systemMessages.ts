@@ -16,7 +16,6 @@ let cache: {
 } | null = null;
 
 function systemMessagesPath(): string {
-  // @effect-diagnostics-next-line processEnvInEffect:off -- T4_SYSTEM_MESSAGES_FILE configures the read-only host provenance path.
   const configured = process.env.T4_SYSTEM_MESSAGES_FILE;
   if (configured !== undefined) return configured.trim();
   return DEFAULT_SYSTEM_MESSAGES_FILE;
