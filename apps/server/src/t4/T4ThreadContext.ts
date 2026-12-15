@@ -825,7 +825,7 @@ type PromptScopeResolution =
   | { readonly kind: "alternatives"; readonly issueIds: ReadonlyArray<string> };
 
 const HOLD_CLAUSE =
-  /\b(?:leave|keep)\b[^.\n]{0,40}\bopen\b|\b(?:stay(?:s|ing)?|remain(?:s|ing)?)\s+(?:still\s+)?(?:open|under\s+review|blocked|pending)\b|\b(?:do\s+not|don'?t)\s+(?:close|settle|finish|finalize|resolve|merge|ship)\b|\b(?:not|except|without|instead\s+of|skip|exclude|defer|hold|pause)\s+(?:this(?:\s+(?:one|issue|thread|task))?|it|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9})\b|\b(?:is|are)\s+(?:still\s+)?(?:open|blocked|pending|under\s+review|not\s+(?:done|ready|finished|complete)|deferred|held|paused|excluded|skipped|a?\s*separate\b|unrelated\b)/i;
+  /\b(?:leave|keep)\b[^.\n]{0,40}\bopen\b|\b(?:stay(?:s|ing)?|remain(?:s|ing)?)\s+(?:still\s+)?(?:open|under\s+review|blocked|pending)\b|\b(?:not|don'?t)\s+(?:to\s+)?(?:close|settle|finish|finalize|resolve|merge|ship)\b|\b(?:defer(?:red|ring)?|pause[ds]?|pausing|hold(?:ing)?|held|skip(?:ped|ping)?|exclud(?:e[ds]?|ing)|park(?:ed|ing)?)\b|\b(?:not|except|without|instead\s+of)\s+(?:this(?:\s+(?:one|issue|thread|task))?|it|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9})\b|\b(?:is|are)\s+(?:still\s+)?(?:open|blocked|pending|under\s+review|not\s+(?:done|ready|finished|complete)|a?\s*separate\b|unrelated\b)/i;
 
 const ALTERNATIVE_CUE = /\b(?:or|between|which|either|versus|vs)\b/i;
 

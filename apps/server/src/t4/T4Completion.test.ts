@@ -4217,6 +4217,139 @@ it.effect.each([
       },
     ],
   },
+  // Matched incidental & keep-open/defer wh-question pairs (pairs.json)
+  {
+    name: "pair-joint-mention-can-report-close",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "The report mentions DEMO-1 and DEMO-78. Can the report close?",
+        options: [{ label: "Proceed", description: "Confirm the report." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-joint-subject-summary-of-ids",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Can the summary of DEMO-1 and DEMO-78 close?",
+        options: [{ label: "Proceed", description: "Confirm this summary." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-incidental-label-report-about-ids",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "What document can close?",
+        options: [{ label: "Report about DEMO-1 and DEMO-78", description: "Close the report." }],
+        answer: "Report about DEMO-1 and DEMO-78\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-incidental-desc-report-cites-ids",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Is the report ready?",
+        options: [{ label: "Proceed", description: "The report cites DEMO-1 and DEMO-78." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-select-done-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue is complete?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-select-open-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue must stay open?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-select-defer-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue should I defer?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-select-not-close-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue should we not close?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-explicit-keep-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I keep DEMO-1 open?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-explicit-close-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I close DEMO-1?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "pair-unscoped-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Can this work close?",
+        options: [{ label: "Proceed", description: "Confirm this action." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
