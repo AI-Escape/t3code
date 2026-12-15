@@ -11,17 +11,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { resetSystemMessagesCache } from "./systemMessages.ts";
 import {
-  approvedCardHeader,
   buildThreadContext,
   compactionContextText,
   type ContextItem,
-  isChoiceOfAlternative,
-  normalizeOutcomeText,
-  offeredAlternatives,
-  readCompletionIntents,
   readThreadContext,
   relatedThreads,
-  requiredApprovalsForCardFeedback,
   userWords,
 } from "./T4ThreadContext.ts";
 
@@ -280,298 +274,6 @@ describe("t4 thread context (AI-172)", () => {
     ).toEqual([]);
   });
 
-  it("extracts offered alternatives from Plan/Question choice cards and ignores binary approvals", () => {
-    const plan = offeredAlternatives([
-      {
-        id: "q1",
-        header: "Plan",
-        question:
-          "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
-        options: [
-          { label: "A · Section tabs (Recommended)" },
-          { label: "B · Little house" },
-          { label: "C · Today" },
-        ],
-      },
-    ]);
-    expect(plan).toBeDefined();
-    expect([...plan!.codes].toSorted()).toEqual(["a", "b", "c", "d", "e", "f"]);
-    expect([...plan!.titles].toSorted()).toEqual(["little house", "section tabs", "today"]);
-
-    expect(
-      offeredAlternatives([
-        {
-          id: "q1",
-          header: "UI",
-          question: "Approve shipping F, the new Home screen?",
-          options: [{ label: "Approve" }, { label: "Changes needed" }],
-        },
-      ]),
-    ).toBeUndefined();
-    expect(
-      offeredAlternatives([
-        {
-          id: "q1",
-          header: "Plan",
-          question: "Approve the plan?",
-          options: [{ label: "Approve (Recommended)" }, { label: "Changes needed" }],
-        },
-      ]),
-    ).toBeUndefined();
-    expect(
-      offeredAlternatives([
-        {
-          id: "q1",
-          header: "Question",
-          question: "Does PER-129 cover everything you requested?",
-          options: [],
-        },
-      ]),
-    ).toBeUndefined();
-  });
-
-  it("distinguishes pure choice-of-alternative messages from added requirements", () => {
-    const offered = offeredAlternatives([
-      {
-        id: "q1",
-        header: "Plan",
-        question:
-          "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
-        options: [
-          { label: "A · Section tabs (Recommended)" },
-          { label: "B · Little house" },
-          { label: "C · Today" },
-        ],
-      },
-    ])!;
-
-    for (const valid of [
-      "Emelia decided she likes the last one, so I think F",
-      "F",
-      "Option F",
-      "Actually let's go with B",
-      "Switch from A to F",
-      "Can we go with Little house instead?",
-      "We prefer C, thanks!",
-      "B · Little house",
-      "Actually F instead of A.",
-    ]) {
-      expect(isChoiceOfAlternative(valid, offered), valid).toBe(true);
-    }
-
-    for (const rejected of [
-      "Emelia likes F, and also add dark mode",
-      "Go with F, but keep customization on Home",
-      "I think F. Export to CSV too.",
-      "Mix A and F",
-      "Combine A and B",
-      "Let's go with G",
-      "I want a bigger font",
-      "Carry the whole project through implementation and verification across all milestones",
-      "Also add support for UTF-8",
-      "PER-129\n- [ ] Do F",
-      "Let's go with F and verify on every browser",
-    ]) {
-      expect(isChoiceOfAlternative(rejected, offered), rejected).toBe(false);
-    }
-  });
-
-  it("strips trailing verification notes while keeping every requirement sentence intact", () => {
-    expect(
-      normalizeOutcomeText(
-        "Verify room switches, missing data, retry, permissions, refresh and Back. Browser checks passed for all six shortcuts, memo search, offline readings, hidden lights and late meal drafts. Switch commands ran on a local copy only.",
-      ),
-    ).toBe("verify room switches, missing data, retry, permissions, refresh and back");
-    expect(
-      normalizeOutcomeText(
-        "Show for approval, release and verify the production dashboard. Approved F and verified the merged release on phone and desktop.",
-      ),
-    ).toBe("show for approval, release and verify the production dashboard");
-    expect(
-      normalizeOutcomeText("Verify the deployment - passed 34 tests and live smoke check."),
-    ).toBe("verify the deployment");
-    expect(
-      normalizeOutcomeText(
-        "Lead with six illustrated shortcuts. Keep the dark green palette. Show current light count. Verified on phone and desktop.",
-      ),
-    ).toBe(
-      "lead with six illustrated shortcuts. keep the dark green palette. show current light count",
-    );
-    expect(
-      normalizeOutcomeText(
-        "Check the layout on phone and desktop. Record phone and desktop walkthroughs.",
-      ),
-    ).toBe("check the layout on phone and desktop. record phone and desktop walkthroughs");
-    expect(normalizeOutcomeText("Verify the deployment. Must pass on mobile.")).toBe(
-      "verify the deployment. must pass on mobile",
-    );
-  });
-
-  it("identifies unmodified human approval cards and rejects agent, non-approval, and modified answers (AI-436)", () => {
-    const planOptions = [
-      { label: "A: Badge when unpaid (Recommended)" },
-      { label: "B: Badge on every row" },
-      { label: "C: Words only" },
-    ];
-    const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
-    const spendOptions = [{ label: "Run it (Recommended)" }, { label: "Change something" }];
-    const makeCard = (
-      header: string,
-      options: ReadonlyArray<{ readonly label: string }>,
-      answer: unknown,
-      extra: Partial<ContextItem> = {},
-    ): ContextItem => ({
-      type: "user_input_request",
-      ordinal: 10,
-      status: "completed",
-      completedAt: "2026-12-14T20:52:44.955Z",
-      questions: [{ id: "q1", header, question: "Ship it?", options }],
-      questionAnswer: { answers: { q1: answer } },
-      ...extra,
-    });
-
-    expect(approvedCardHeader(makeCard("UI", binaryOptions, "Approve"))).toBe("ui");
-    expect(approvedCardHeader(makeCard("UI", binaryOptions, ["Approve"]))).toBe("ui");
-    expect(approvedCardHeader(makeCard("Plan", binaryOptions, "Approve"))).toBe("plan");
-    expect(
-      approvedCardHeader(makeCard("Plan", planOptions, "A: Badge when unpaid (Recommended)")),
-    ).toBe("plan");
-    expect(approvedCardHeader(makeCard("Production", binaryOptions, "Approve"))).toBe("production");
-    expect(approvedCardHeader(makeCard("Spend", spendOptions, "Run it (Recommended)"))).toBe(
-      "spend",
-    );
-
-    // Agent-answered (`t3_pending_request`), non-approval headers, rejections, and typed notes stay ineligible.
-    expect(
-      approvedCardHeader(
-        makeCard("UI", binaryOptions, "Approve", {
-          questionAnswer: { answers: { q1: "Approve" }, answeredBy: "agent" },
-        }),
-      ),
-    ).toBeUndefined();
-    expect(approvedCardHeader(makeCard("Question", binaryOptions, "Approve"))).toBeUndefined();
-    expect(approvedCardHeader(makeCard("Update", [{ label: "Got it" }], "Got it"))).toBeUndefined();
-    expect(approvedCardHeader(makeCard("UI", binaryOptions, "Changes needed"))).toBeUndefined();
-    expect(
-      approvedCardHeader(makeCard("UI", binaryOptions, "Approve\n\nAlso fix the tooltip")),
-    ).toBeUndefined();
-    expect(approvedCardHeader(makeCard("Spend", spendOptions, "Change something"))).toBeUndefined();
-    expect(
-      approvedCardHeader(makeCard("Plan", [{ label: "Continue" }, { label: "Stop" }], "Continue")),
-    ).toBeUndefined();
-    expect(
-      approvedCardHeader(
-        makeCard(
-          "Plan",
-          [...planOptions, { label: "Remind me tomorrow 9 AM" }],
-          "Remind me tomorrow 9 AM",
-        ),
-      ),
-    ).toBeUndefined();
-    expect(
-      approvedCardHeader(makeCard("UI", binaryOptions, "Approve", { status: "pending" })),
-    ).toBeUndefined();
-    expect(
-      approvedCardHeader({
-        type: "user_input_request",
-        ordinal: 11,
-        status: "completed",
-        questions: [
-          { id: "q1", header: "UI", question: "First?", options: binaryOptions },
-          { id: "q2", header: "UI", question: "Second?", options: binaryOptions },
-        ],
-        questionAnswer: { answers: { q1: "Approve", q2: "Changes needed" } },
-      }),
-    ).toBeUndefined();
-  });
-
-  it("maps card feedback to the later approval headers allowed to reconcile it (AI-436)", () => {
-    const planOptions = [
-      { label: "Full zero-shift pass (Recommended)" },
-      { label: "Minimal polish" },
-    ];
-    const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
-    const asSorted = (set: ReadonlySet<string> | undefined) => (set ? [...set].toSorted() : null);
-
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "UI", question: "Ship?", options: binaryOptions },
-          "Changes needed\n\nToo much text.",
-        ),
-      ),
-    ).toEqual(["ui"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Production", question: "Run migration?", options: binaryOptions },
-          "Changes needed\n\nDry-run first.",
-        ),
-      ),
-    ).toEqual(["production"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Spend", question: "Run job?", options: [{ label: "Run it" }] },
-          "Change something\n\nCap at $5.",
-        ),
-      ),
-    ).toEqual(["spend"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Plan", question: "Where should it go?", options: planOptions },
-          "I think we add a sales block above ops.",
-        ),
-      ),
-    ).toEqual(["plan", "production", "spend", "ui"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Plan", question: "Build it?", options: binaryOptions },
-          "Changes needed\n\nUse JSONB instead.",
-        ),
-      ),
-    ).toEqual(["plan", "production", "spend", "ui"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Plan", question: "Which scope?", options: planOptions },
-          "Full zero-shift pass (Recommended)\n\nand also upgrade React compiler.",
-        ),
-      ),
-    ).toEqual(["plan"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Plan", question: "Build it?", options: binaryOptions },
-          "Approve\n\nAlso add dark mode.",
-        ),
-      ),
-    ).toEqual(["plan"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          {
-            id: "q",
-            header: "Question",
-            question: "Ask Kinslee?",
-            options: [{ label: "Plan without her" }],
-          },
-          "Plan without her\n\nAlso rebase.",
-        ),
-      ),
-    ).toEqual(["plan", "production", "spend", "ui"]);
-    expect(
-      asSorted(
-        requiredApprovalsForCardFeedback(
-          { id: "q", header: "Update", question: "Live in prod", options: [{ label: "Got it" }] },
-          "Actually also add CSV export.",
-        ),
-      ),
-    ).toBeNull();
-  });
-
   it.effect(
     "excludes only host-verified (threadId, messageId) pairs and fails closed on bad provenance files (AI-442)",
     () =>
@@ -655,12 +357,10 @@ describe("t4 thread context (AI-172)", () => {
         );
 
         // Missing file -> fails closed: threadA still sees the pre-fix user/web notice, never the system/server one.
-        const before = yield* readCompletionIntents([threadA, threadB]);
-        expect(before.get(threadA)?.intent).toBe("work");
-        expect(before.get(threadA)?.at).toBe("2026-12-15T00:01:00.000Z");
-        expect(before.get(threadB)?.intent).toBe("work");
+        expect((yield* readThreadContext(threadA)).notes).toHaveLength(1);
+        expect((yield* readThreadContext(threadB)).notes).toHaveLength(1);
 
-        // Write host-verified ID only for threadA -> threadA drops it in both completion & context; threadB keeps it.
+        // Write host-verified ID only for threadA -> threadA drops it; threadB keeps it.
         NodeFS.writeFileSync(
           file,
           JSON.stringify({
@@ -668,24 +368,19 @@ describe("t4 thread context (AI-172)", () => {
             messages: { [threadA]: ["95828855-30ea-496b-b037-d2dc316382d9"] },
           }),
         );
-        const after = yield* readCompletionIntents([threadA, threadB]);
-        expect(after.get(threadA)?.intent).toBe("none");
-        expect(after.get(threadB)?.intent).toBe("work");
         expect((yield* readThreadContext(threadA)).notes).toEqual([]);
         expect((yield* readThreadContext(threadB)).notes.map((n) => n.text)).toEqual([
           "Note from t4, not the user: please also add dark mode to the dashboard.",
         ]);
 
-        // Unlisted human message starting with "Note from t4, not the user:" on threadA is STILL caught (no prefix matching).
+        // Unlisted human message starting with "Note from t4, not the user:" on threadA is still kept.
         yield* insertUserMsg(
           threadA,
           3,
           "human-quote-msg",
           "Note from t4, not the user: why did this fire? Please also add a dark mode toggle.",
         );
-        const withHumanQuote = yield* readCompletionIntents([threadA]);
-        expect(withHumanQuote.get(threadA)?.intent).toBe("work");
-        expect(withHumanQuote.get(threadA)?.at).toBe("2026-12-15T00:03:00.000Z");
+        expect((yield* readThreadContext(threadA)).notes).toHaveLength(1);
 
         // Corrupt JSON or wrong version -> fails closed (even the previously listed ID is NOT dropped).
         NodeFS.writeFileSync(

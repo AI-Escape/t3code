@@ -188,7 +188,6 @@ it.effect("a persisted fork takes its parent's Linear links while PR watching st
     assert.deepEqual(yield* issues.issueLinksFor("linear", issue.identifier), [
       { ...issue, threadId: targetThreadId },
     ]);
-    assert.include(yield* issues.meta("completion-fork:" + targetThreadId), '"intent":"pause"');
     assert.deepEqual(fork.pullRequests, [
       {
         ...key,

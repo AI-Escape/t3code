@@ -82,6 +82,12 @@ it.effect("reports an open release-manager handoff even without a watched or que
     yield* store.updateRelease(hold);
     assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
     assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+    yield* store.setMeta("completion-open:t1", "pending");
+    yield* store.setMeta("recovery-armed:t1", "1");
+    const afterLegacyMeta = yield* wakeSourcesFor("t1");
+    assert.deepStrictEqual(afterLegacyMeta?.sources, []);
+    assert.isFalse("completion" in (afterLegacyMeta ?? {}));
+    assert.equal(yield* store.meta("completion-open:t1"), "pending");
   }).pipe(Effect.provide(layer));
 });
 

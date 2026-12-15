@@ -85,60 +85,6 @@ const makeTestLayer = (
   );
 const layerTest = makeTestLayer();
 
-it.effect("applies the t4 recovery check only to a matching system message from the server", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const outbox = yield* EffectOutbox.EffectOutboxV2;
-    const threadId = ThreadId.make("thread:recovery");
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create-recovery"),
-      threadId,
-      projectId: ProjectId.make("p"),
-      title: "Recovery",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const commandId = CommandId.make("t4:recovery:" + "a".repeat(64));
-    const command = {
-      type: "message.dispatch",
-      commandId,
-      threadId,
-      messageId: MessageId.make("message:" + commandId),
-      text: "check",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "system",
-      creationSource: "server",
-    } as const;
-    const reject = Effect.provideService(Orchestrator.T4RecoveryCheck, {
-      commandId,
-      current: Effect.succeed(true),
-      eligible: (shell) => shell.id !== threadId,
-    });
-    assert.isTrue(
-      Result.isFailure(yield* orchestrator.dispatch(command).pipe(reject, Effect.result)),
-    );
-    assert.isEmpty(yield* outbox.listByCommandId(commandId));
-    assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
-    // A caller choosing the same id still gets ordinary send semantics.
-    yield* orchestrator
-      .dispatch({ ...command, createdBy: "user", creationSource: "web" })
-      .pipe(reject);
-    assert.deepEqual(
-      (yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages.map(
-        (m) => m.createdBy,
-      ),
-      ["user"],
-    );
-  }).pipe(Effect.provide(layerTest)),
-);
-
 it.effect.each(
   (["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>
     [

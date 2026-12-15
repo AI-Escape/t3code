@@ -19,7 +19,6 @@ import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4DefaultModel from "../../../t4/T4DefaultModel.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
 import * as T4ModelPolicy from "../../../t4/T4ModelPolicy.ts";
-import { captureLinked } from "../../../t4/T4Settle.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
 import * as FileSystem from "effect/FileSystem";
@@ -448,7 +447,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               launches.checkWorktreeBase({ projectId, workspaceStrategy }),
             ),
           );
-        let linked: Effect.Success<ReturnType<typeof T4Spawn.afterLaunch>> | undefined;
         const runLaunch = Effect.gen(function* () {
           const lockedLaunched =
             !replaying && input.clientRequestId !== undefined
@@ -682,7 +680,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           );
           const thread = result.projection.thread;
           if (!isReplaying && Option.isSome(t4Ledger) && Option.isSome(t4Store)) {
-            linked = yield* T4Spawn.afterLaunch({
+            yield* T4Spawn.afterLaunch({
               caller,
               threadId: thread.id,
               projectId: thread.projectId,
@@ -690,9 +688,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               message: input.message,
             }).pipe(
               Effect.provideService(T4Store.T4Store, t4Store.value),
-              Effect.catchCause((cause) =>
-                Effect.logWarning("t4 issue linking failed", cause).pipe(Effect.as(undefined)),
-              ),
+              Effect.ignoreCause({ log: true }),
             );
           }
           const run = result.projection.runs.find((run) => run.userMessageId === messageId);
@@ -705,7 +701,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             status: run?.status ?? null,
           };
         });
-        const response = Option.isSome(t4Spawn)
+        return Option.isSome(t4Spawn)
           ? yield* t4Spawn.value.withLaunchLock(
               {
                 projectId,
@@ -715,8 +711,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               runLaunch,
             )
           : yield* runLaunch;
-        yield* captureLinked(linked);
-        return response;
       }),
     // The launched thread carries the caller's link, if it has one.
     "stamped",
