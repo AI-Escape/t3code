@@ -11,10 +11,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -33,9 +35,11 @@ import {
   inQuietHours,
   mergeItems,
   saveRole,
+  sweep,
   triggerMessage,
 } from "./T4Roles.ts";
 import { T4Store, type T4RoleRow } from "./T4Store.ts";
+import { isTransientNetworkError } from "./transientNetwork.ts";
 import {
   claudeAutoCompactWindowFor,
   compactAtTokensFor,
@@ -348,6 +352,300 @@ describe("t4 roles", () => {
           });
           assert.isFalse("error" in created);
           assert.equal(delivered.length, 1);
+        }),
+        layer,
+      );
+    }),
+  );
+
+  it("classifies transient network errors vs real config/auth failures (AI-465)", () => {
+    for (const err of [
+      "exit 1: t4-probe: gh api repos/AI-Escape/t4/actions/runs: error connecting to api.github.com check your internet connection",
+      "exit 1: t4-probe: cannot reach Sentry: [Errno -3] Temporary failure in name resolution",
+      "exit 1: t4-probe: the command timed out",
+      "timed out after 60 s",
+      "the check ran past 90 seconds",
+    ]) {
+      assert.isTrue(isTransientNetworkError(err), `expected transient: ${err}`);
+    }
+    for (const err of [
+      "exit 1: t4-probe: Sentry 401 Unauthorized",
+      "exit 1: t4-probe: gh: HTTP 403 Forbidden",
+      "exit 1: t4-probe: missing SENTRY_AUTH_TOKEN key",
+      "exit 2: usars: unknown command 'chat'",
+      "not the trigger JSON: error connecting to something",
+      "",
+    ]) {
+      assert.isFalse(isTransientNetworkError(err), `expected non-transient: ${err}`);
+    }
+  });
+
+  it.effect(
+    "backs off quietly on transient network/DNS trigger failures during a WAN outage and recovers without waking idle roles (AI-465)",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("proj-rm");
+        const threadId = ThreadId.make("t4-rm-proj");
+        const shell = {
+          ...liveThreadShell(threadId, { activeRunId: null }),
+          status: "idle" as const,
+        };
+        const meta = new Map<string, string>();
+        const delivered: Array<T4DeliverInput> = [];
+        let runs = 0;
+        const probeResult = {
+          code: 1,
+          stdout: "",
+          stderr:
+            "t4-probe: gh api repos/AI-Escape/t4/actions/runs: error connecting to api.github.com check your internet connection",
+          timedOut: false,
+        };
+
+        const roleRow: T4RoleRow = {
+          id: "role-rm-proj-rm",
+          kind: "release-manager",
+          title: "Release manager — t4",
+          projectId,
+          threadId,
+          enabled: true,
+          configJson: JSON.stringify({
+            brief: "",
+            model: null,
+            compactAtTokens: 200_000,
+            checkIns: [],
+            triggers: [
+              {
+                id: "deploy-failed",
+                label: "Production deploy failed",
+                command: "t4-probe gh-main-red --name-match deploy",
+                everyMinutes: 5,
+                batchMinutes: 0,
+                enabled: true,
+              },
+            ],
+            quietHours: null,
+            maxTriggerTurnsPerDay: 24,
+          }),
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        };
+
+        const layer = Layer.mergeAll(
+          Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
+          Layer.mock(T4Store)({
+            roles: () => Effect.succeed([roleRow]),
+            upsertRole: () => Effect.void,
+            meta: (key) => Effect.sync(() => meta.get(key)),
+            setMeta: (key, value) => Effect.sync(() => void meta.set(key, value)),
+            deleteMeta: () => Effect.void,
+            releaseManagers: () => Effect.succeed(new Map([[projectId, threadId]])),
+            threadRoles: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProjectService)({
+            getById: (id) =>
+              Effect.succeed(
+                id === projectId
+                  ? Option.some({ id: projectId, workspaceRoot: "/srv/Code/t4" } as never)
+                  : Option.none(),
+              ),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === threadId ? shell : null),
+            getShellSnapshot: () => Effect.succeed({ threads: [shell] } as never),
+          }),
+          Layer.mock(T4Delivery)({
+            deliver: (input) =>
+              Effect.sync(() => {
+                delivered.push(input);
+                return {
+                  messageId: MessageId.make("msg-1"),
+                  delivery: "started",
+                  how: "started",
+                };
+              }),
+          }),
+          Layer.mock(ProcessRunner.ProcessRunner)({
+            run: () =>
+              Effect.sync(() => {
+                runs += 1;
+                return { ...probeResult } as never;
+              }),
+          }),
+        );
+
+        yield* TestClock.setTime(Date.parse("2026-12-15T16:40:00.000Z"));
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            // Establish baseline first so trigger is live.
+            Object.assign(probeResult, { code: 0, stdout: '{"items":[]}', stderr: "" });
+            yield* sweep;
+            assert.equal(runs, 1);
+
+            // Simulate a 60-minute WAN outage: 3 failures at 5m intervals, then 15m backoff.
+            Object.assign(probeResult, {
+              code: 1,
+              stdout: "",
+              stderr:
+                "t4-probe: gh api repos/AI-Escape/t4/actions/runs: error connecting to api.github.com check your internet connection",
+            });
+            for (let i = 0; i < 3; i++) {
+              yield* TestClock.adjust("5 minutes");
+              yield* sweep;
+            }
+            assert.equal(runs, 4);
+            assert.equal(delivered.length, 0);
+
+            // Backed off to 15 minutes: 5 minutes later should NOT re-run.
+            yield* TestClock.adjust("5 minutes");
+            yield* sweep;
+            assert.equal(runs, 4);
+            assert.equal(delivered.length, 0);
+
+            // 10 more minutes (15m total): runs once more, still silent (< 3h).
+            yield* TestClock.adjust("10 minutes");
+            yield* sweep;
+            assert.equal(runs, 5);
+            assert.equal(delivered.length, 0);
+
+            // Internet recovers after 15m: probe succeeds and delivers a real failed deploy.
+            Object.assign(probeResult, {
+              code: 0,
+              stdout: JSON.stringify({
+                items: [{ id: "run:42:1", title: "Deploy failed" }],
+              }),
+              stderr: "",
+            });
+            yield* TestClock.adjust("15 minutes");
+            yield* sweep;
+            assert.equal(runs, 6);
+            assert.equal(delivered.length, 1);
+            assert.include(delivered[0]!.text, "Deploy failed");
+
+            // Negative control: a real 401 auth failure still wakes the role after 3 failures.
+            Object.assign(probeResult, {
+              code: 1,
+              stdout: "",
+              stderr: "t4-probe: gh: HTTP 401 Unauthorized",
+            });
+            for (let i = 0; i < 3; i++) {
+              yield* TestClock.adjust("5 minutes");
+              yield* sweep;
+            }
+            assert.equal(delivered.length, 2);
+            assert.include(delivered[1]!.text, "failed 3 times in a row");
+            assert.include(delivered[1]!.text, "401 Unauthorized");
+          }),
+          layer,
+        );
+      }),
+  );
+
+  it.effect("notifies once if a transient network failure persists past 3 hours (AI-465)", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("proj-long");
+      const threadId = ThreadId.make("t4-rm-long");
+      const shell = {
+        ...liveThreadShell(threadId, { activeRunId: null }),
+        status: "idle" as const,
+      };
+      const meta = new Map<string, string>();
+      const delivered: Array<T4DeliverInput> = [];
+
+      const roleRow: T4RoleRow = {
+        id: "role-rm-proj-long",
+        kind: "release-manager",
+        title: "Release manager — long",
+        projectId,
+        threadId,
+        enabled: true,
+        configJson: JSON.stringify({
+          brief: "",
+          model: null,
+          compactAtTokens: 200_000,
+          checkIns: [],
+          triggers: [
+            {
+              id: "deploy-failed",
+              label: "Production deploy failed",
+              command: "t4-probe gh-main-red --name-match deploy",
+              everyMinutes: 5,
+              batchMinutes: 0,
+              enabled: true,
+            },
+          ],
+          quietHours: null,
+          maxTriggerTurnsPerDay: 24,
+        }),
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      };
+
+      const layer = Layer.mergeAll(
+        Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
+        Layer.mock(T4Store)({
+          roles: () => Effect.succeed([roleRow]),
+          upsertRole: () => Effect.void,
+          meta: (key) => Effect.sync(() => meta.get(key)),
+          setMeta: (key, value) => Effect.sync(() => void meta.set(key, value)),
+          deleteMeta: () => Effect.void,
+          releaseManagers: () => Effect.succeed(new Map([[projectId, threadId]])),
+          threadRoles: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProjectService)({
+          getById: (id) =>
+            Effect.succeed(
+              id === projectId
+                ? Option.some({ id: projectId, workspaceRoot: "/srv/Code/t4" } as never)
+                : Option.none(),
+            ),
+        }),
+        Layer.mock(ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(id === threadId ? shell : null),
+          getShellSnapshot: () => Effect.succeed({ threads: [shell] } as never),
+        }),
+        Layer.mock(T4Delivery)({
+          deliver: (input) =>
+            Effect.sync(() => {
+              delivered.push(input);
+              return {
+                messageId: MessageId.make("msg-1"),
+                delivery: "started",
+                how: "started",
+              };
+            }),
+        }),
+        Layer.mock(ProcessRunner.ProcessRunner)({
+          run: () =>
+            Effect.succeed({
+              code: 1,
+              stdout: "",
+              stderr: "t4-probe: cannot reach host: Could not resolve host: typo.invalid",
+              timedOut: false,
+            } as never),
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-12-15T16:40:00.000Z"));
+      yield* Effect.provide(
+        Effect.gen(function* () {
+          // 3 failures over 10 minutes -> silent.
+          yield* sweep;
+          yield* TestClock.adjust("5 minutes");
+          yield* sweep;
+          yield* TestClock.adjust("5 minutes");
+          yield* sweep;
+          assert.equal(delivered.length, 0);
+
+          // 2h40m later (still under 3h): still silent.
+          yield* TestClock.adjust("160 minutes");
+          yield* sweep;
+          assert.equal(delivered.length, 0);
+
+          // Past 3 hours total: notifies once.
+          yield* TestClock.adjust("20 minutes");
+          yield* sweep;
+          assert.equal(delivered.length, 1);
+          assert.include(delivered[0]!.text, "Could not resolve host");
         }),
         layer,
       );
