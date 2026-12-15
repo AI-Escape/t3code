@@ -94,7 +94,7 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..abb906a4c9081db39542ba7e3239a0b6
 +        if (destroyOnClose && !discarded) {
 +          passThrough.once("close", () => {
 +            nodeStream.unpipe(passThrough);
-+            if (!nodeStream.destroyed) nodeStream.destroy();
++            if (!nodeStream.destroyed) nodeStream.resume();
 +          });
 +        }
          nodeStream.pipe(passThrough);
@@ -139,7 +139,7 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..abb906a4c9081db39542ba7e3239a0b6
 +      if (destroyOnClose) {
 +        passThrough.once("close", () => {
 +          nodeStream.unpipe(passThrough);
-+          if (!nodeStream.destroyed) nodeStream.destroy();
++          if (!nodeStream.destroyed) nodeStream.resume();
 +        });
 +      }
 +      nodeStream.pipe(passThrough);
