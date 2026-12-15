@@ -739,6 +739,24 @@ export function cardFeedbackAnswerDigest(questionId: string, answer: string): st
   return sha256Hex(JSON.stringify([questionId, answer.trim()]));
 }
 
+export const issueOwnerMetaKey = (identifier: string) => `completion-issue-owner:${identifier}`;
+export const releaseOwnerMetaKey = (release: { readonly projectId: string; readonly pr: number }) =>
+  `completion-release-owner:${release.projectId}:${release.pr}`;
+
+const StoredOwnerAssignment = Schema.Struct({
+  at: Schema.String,
+  id: Schema.NonEmptyString,
+});
+
+const StoredOwnerEvidence = Schema.fromJsonString(
+  Schema.Struct({
+    owner: Schema.NullOr(Schema.String),
+    binding: Schema.NonEmptyString,
+    assignment: Schema.NullOr(StoredOwnerAssignment),
+  }),
+);
+export const decodeStoredOwnerEvidence = Schema.decodeUnknownOption(StoredOwnerEvidence);
+
 function cardHeaderKind(header: string | undefined): CardHeaderKind {
   const normalized = (header ?? "").trim().toLowerCase();
   if (normalized === "plan") return "plan";
@@ -969,7 +987,8 @@ function intendedOutcomes(text: string) {
 export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(function* (
   ids: ReadonlyArray<ThreadId>,
   options: {
-    readonly store?: Pick<T4StoreShape, "meta">;
+    readonly store?: Pick<T4StoreShape, "meta"> &
+      Partial<Pick<T4StoreShape, "metaValues" | "issueLinksFor">>;
     readonly through?: string;
     readonly links?: ReadonlyArray<T4IssueLink>;
     readonly earliestDeliveryAt?: ReadonlyMap<string, string>;
@@ -1288,6 +1307,36 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     }
   }
   const laterByOwner = yield* laterReconcilingCards(reconcileTargets);
+  const boundOwnerIssues = new Set<string>();
+  for (const items of laterByOwner.values()) {
+    for (const candidate of items) {
+      const summary = approvedCardSummary(candidate);
+      if (!summary) continue;
+      if (summary.reconciliation.issues.some((issue) => issue.assignmentId !== undefined)) {
+        for (const issue of summary.reconciliation.issues) {
+          boundOwnerIssues.add(issue.identifier);
+        }
+      }
+    }
+  }
+  let ownerMetaMap: ReadonlyMap<string, string> | undefined;
+  let ownerHoldersByIssue: Map<string, ReadonlyArray<T4IssueLink>> | undefined;
+  if (boundOwnerIssues.size > 0 && options.store?.metaValues) {
+    const keys = [...boundOwnerIssues].toSorted().map(issueOwnerMetaKey);
+    const metaResult = yield* options.store.metaValues(keys).pipe(Effect.result);
+    if (metaResult._tag === "Failure") return yield* new CompletionHistoryUnavailable();
+    ownerMetaMap = metaResult.success;
+    if (options.store.issueLinksFor) {
+      ownerHoldersByIssue = new Map();
+      for (const identifier of [...boundOwnerIssues].toSorted()) {
+        const holdersResult = yield* options.store
+          .issueLinksFor("linear", identifier)
+          .pipe(Effect.result);
+        if (holdersResult._tag === "Failure") return yield* new CompletionHistoryUnavailable();
+        ownerHoldersByIssue.set(identifier, holdersResult.success);
+      }
+    }
+  }
   for (const [id, previous] of intents) {
     const control = controls.get(id);
     if (control?.intent === "pause") {
@@ -1333,6 +1382,27 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         if (options.through && at > options.through) continue;
         const summary = approvedCardSummary(candidate);
         if (!summary) continue;
+        // If this binding captured AI-403 ownership evidence, fail closed on any genuine
+        // owner change, missing metadata, or ambiguous shared link.
+        if (
+          ownerMetaMap !== undefined &&
+          summary.reconciliation.issues.some((issue) => issue.assignmentId !== undefined)
+        ) {
+          const ownershipValid = summary.reconciliation.issues.every((issue) => {
+            if (issue.assignmentId === undefined) return false;
+            const raw = ownerMetaMap.get(issueOwnerMetaKey(issue.identifier));
+            if (!raw) return false;
+            const parsed = Option.getOrUndefined(decodeStoredOwnerEvidence(raw));
+            if (!parsed || parsed.owner !== id) return false;
+            if ((parsed.assignment?.id ?? null) !== issue.assignmentId) return false;
+            if (ownerHoldersByIssue !== undefined) {
+              const holders = ownerHoldersByIssue.get(issue.identifier) ?? [];
+              if (holders.length !== 1 || holders[0]!.threadId !== id) return false;
+            }
+            return true;
+          });
+          if (!ownershipValid) continue;
+        }
         // A UI Show approval corresponds to a shipped code release owned by this thread.
         // A post-ship Update card resolves earlier Plan/Question feedback after delivery.
         if (summary.header === "update") {

@@ -73,13 +73,16 @@ import {
 } from "./answerReceipts.ts";
 import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
 import {
+  decodeStoredOwnerEvidence,
   isPositiveOptionLabel,
   issueDeferred,
+  issueOwnerMetaKey,
   readCompletionIntents,
   readPendingCardFeedback,
   readSecretBrief,
   readThreadContext,
   relatedThreads,
+  releaseOwnerMetaKey,
   sha256Hex,
   verifyCardFeedbackTargets,
   type ReconcilingCardHeader,
@@ -219,6 +222,15 @@ const DisplayedIssueSnapshot = Schema.Struct({
   total: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 
+const ReleaseOwnerSnapshot = Schema.Struct({
+  projectId: Schema.String,
+  pr: Schema.Number,
+  state: Schema.String,
+  deployedSha: Schema.NullOr(Schema.String),
+  assignmentId: Schema.NullOr(Schema.NonEmptyString),
+});
+type ReleaseOwnerSnapshot = typeof ReleaseOwnerSnapshot.Type;
+
 const OfferFingerprint = Schema.fromJsonString(
   Schema.Struct({
     threadId: Schema.String,
@@ -226,6 +238,7 @@ const OfferFingerprint = Schema.fromJsonString(
     questionId: Schema.String,
     targetOptionLabels: Schema.NonEmptyArray(Schema.String),
     displayedIssues: Schema.NonEmptyArray(DisplayedIssueSnapshot),
+    releaseOwners: Schema.Array(ReleaseOwnerSnapshot),
     binding: CardReconciliationBinding,
     issuedBucket: Schema.Number,
   }),
@@ -234,7 +247,7 @@ const encodeOfferFingerprint = Schema.encodeOption(OfferFingerprint);
 
 const StoredReconciliationOffer = Schema.fromJsonString(
   Schema.Struct({
-    version: Schema.Literal(3),
+    version: Schema.Literal(4),
     offerId: Schema.String.check(Schema.isPattern(OFFER_ID_PATTERN)),
     requestId: Schema.String,
     questionId: Schema.String,
@@ -242,6 +255,7 @@ const StoredReconciliationOffer = Schema.fromJsonString(
     createdAtMs: Schema.Number,
     expiresAtMs: Schema.Number,
     displayedIssues: Schema.NonEmptyArray(DisplayedIssueSnapshot),
+    releaseOwners: Schema.Array(ReleaseOwnerSnapshot),
     binding: CardReconciliationBinding,
   }),
 );
@@ -260,6 +274,74 @@ const nonEmpty = <T>(items: ReadonlyArray<T>): readonly [T, ...T[]] | undefined 
 
 const sameStringList = (left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean =>
   left.length === right.length && left.every((value, idx) => value === right[idx]);
+
+const sameReleaseSnapshots = (
+  left: ReadonlyArray<ReleaseOwnerSnapshot>,
+  right: ReadonlyArray<ReleaseOwnerSnapshot>,
+): boolean =>
+  left.length === right.length &&
+  left.every(
+    (item, idx) =>
+      item.projectId === right[idx]!.projectId &&
+      item.pr === right[idx]!.pr &&
+      item.state === right[idx]!.state &&
+      item.deployedSha === right[idx]!.deployedSha &&
+      item.assignmentId === right[idx]!.assignmentId,
+  );
+
+const readExclusiveIssueOwnership = Effect.fnUntraced(function* (
+  store: T4Store.T4StoreShape,
+  threadId: string,
+  identifiers: ReadonlyArray<string>,
+) {
+  const sorted = [...new Set(identifiers)].toSorted();
+  if (!sorted.length || sorted.length > MAX_RECONCILIATION_ITEMS) return undefined;
+  for (const identifier of sorted) {
+    const holders = yield* store.issueLinksFor("linear", identifier);
+    if (holders.length !== 1 || holders[0]!.threadId !== threadId) return undefined;
+  }
+  const metaMap = yield* store.metaValues(sorted.map(issueOwnerMetaKey));
+  const assignments = new Map<string, string | null>();
+  for (const identifier of sorted) {
+    const raw = metaMap.get(issueOwnerMetaKey(identifier));
+    if (!raw) return undefined;
+    const parsed = Option.getOrUndefined(decodeStoredOwnerEvidence(raw));
+    if (!parsed || parsed.owner !== threadId) return undefined;
+    assignments.set(identifier, parsed.assignment?.id ?? null);
+  }
+  return assignments as ReadonlyMap<string, string | null>;
+});
+
+const readReleaseOwnership = Effect.fnUntraced(function* (
+  store: T4Store.T4StoreShape,
+  threadId: string,
+  releases: ReadonlyArray<T4Store.T4ReleaseRow>,
+) {
+  const sorted = releases.toSorted(
+    (left, right) => left.projectId.localeCompare(right.projectId) || left.pr - right.pr,
+  );
+  if (!sorted.length) return [] as ReadonlyArray<ReleaseOwnerSnapshot>;
+  const metaMap = yield* store.metaValues(sorted.map(releaseOwnerMetaKey));
+  const snapshots: Array<ReleaseOwnerSnapshot> = [];
+  for (const row of sorted) {
+    if (row.ownerThreadId !== threadId) return undefined;
+    const raw = metaMap.get(releaseOwnerMetaKey(row));
+    let assignmentId: string | null = null;
+    if (raw !== undefined) {
+      const parsed = Option.getOrUndefined(decodeStoredOwnerEvidence(raw));
+      if (!parsed || parsed.owner !== threadId) return undefined;
+      assignmentId = parsed.assignment?.id ?? null;
+    }
+    snapshots.push({
+      projectId: row.projectId,
+      pr: row.pr,
+      state: row.state,
+      deployedSha: row.deployedSha ?? null,
+      assignmentId,
+    });
+  }
+  return snapshots as ReadonlyArray<ReleaseOwnerSnapshot>;
+});
 
 const reconcilingHeaderOf = (header: string | undefined): ReconcilingCardHeader | undefined => {
   const normalized = (header ?? "").trim().toLowerCase();
@@ -1226,13 +1308,18 @@ export const layer = Layer.mergeAll(
                 totalChars += entry.text.length;
                 if (totalChars > MAX_OFFER_TOTAL_CHARS) return undefined;
               }
-              const issues = yield* readIssues(
-                procOpt.value,
-                activeLinks.map((link) => link.identifier),
+              const activeIds = activeLinks.map((link) => link.identifier).toSorted();
+              const issueOwnersBefore = yield* readExclusiveIssueOwnership(
+                store,
+                threadId,
+                activeIds,
               );
+              const releaseOwnersBefore = yield* readReleaseOwnership(store, threadId, releases);
+              if (!issueOwnersBefore || !releaseOwnersBefore) return undefined;
+              const issues = yield* readIssues(procOpt.value, activeIds);
               if (
                 !issues ||
-                issues.length !== activeLinks.length ||
+                issues.length !== activeIds.length ||
                 !issues.every(
                   (issue) =>
                     issue.total > 0 &&
@@ -1241,6 +1328,64 @@ export const layer = Layer.mergeAll(
                       (issue.completed &&
                         issue.openChildren === 0 &&
                         issue.checked === issue.total)),
+                )
+              ) {
+                return undefined;
+              }
+              // Re-check ownership and delivery after external readIssues I/O so GET never
+              // mints an offer from a torn snapshot.
+              const linksAfter = (yield* store.issueLinks(threadId)).filter(
+                (link) => link.provider === "linear",
+              );
+              const releasesAfter = yield* store.releaseQueue({
+                ownerThreadId: threadId,
+                shippedSince: "",
+              });
+              if (cardHeader === "update" && !hasShippedReleaseOnly(releasesAfter)) {
+                return undefined;
+              }
+              const earliestAfter = earliestReleaseStart(releasesAfter);
+              const pendingAfter = yield* readPendingCardFeedback(threadId, {
+                store,
+                links: linksAfter,
+                cardHeader,
+                beforeOrdinal: item.ordinal,
+                ...(earliestAfter ? { earliestDeliveryAt: earliestAfter } : {}),
+              }).pipe(Effect.provideService(SqlClient.SqlClient, sqlOpt.value));
+              const activeIdsAfter = pendingAfter.activeLinks
+                .map((link) => link.identifier)
+                .toSorted();
+              if (
+                pendingAfter.truncated ||
+                !sameStringList(activeIdsAfter, activeIds) ||
+                pendingAfter.pending.length !== pending.length ||
+                !pendingAfter.pending.every(
+                  (entry, idx) =>
+                    entry.requestId === pending[idx]!.requestId &&
+                    entry.questionId === pending[idx]!.questionId &&
+                    entry.at === pending[idx]!.at &&
+                    entry.answerDigest === pending[idx]!.answerDigest,
+                )
+              ) {
+                return undefined;
+              }
+              const issueOwnersAfter = yield* readExclusiveIssueOwnership(
+                store,
+                threadId,
+                activeIdsAfter,
+              );
+              const releaseOwnersAfter = yield* readReleaseOwnership(
+                store,
+                threadId,
+                releasesAfter,
+              );
+              if (
+                !issueOwnersAfter ||
+                !releaseOwnersAfter ||
+                !sameReleaseSnapshots(releaseOwnersAfter, releaseOwnersBefore) ||
+                !activeIdsAfter.every(
+                  (identifier) =>
+                    issueOwnersAfter.get(identifier) === issueOwnersBefore.get(identifier),
                 )
               ) {
                 return undefined;
@@ -1267,6 +1412,7 @@ export const layer = Layer.mergeAll(
                   identifier: issue.identifier,
                   revision: issue.revision,
                   ...(issue.outcomes.length > 0 ? { outcomes: issue.outcomes } : {}),
+                  assignmentId: issueOwnersAfter.get(issue.identifier) ?? null,
                 })),
               });
               if (Option.isNone(decodedBinding)) return undefined;
@@ -1279,6 +1425,7 @@ export const layer = Layer.mergeAll(
                 questionId: single.id,
                 targetOptionLabels,
                 displayedIssues,
+                releaseOwners: releaseOwnersAfter,
                 binding,
                 issuedBucket,
               });
@@ -1297,7 +1444,7 @@ export const layer = Layer.mergeAll(
               } else {
                 expiresAtMs = nowMs + RECONCILIATION_OFFER_TTL_MS;
                 const encoded = encodeReconciliationOffer({
-                  version: 3,
+                  version: 4,
                   offerId,
                   requestId: open.id,
                   questionId: single.id,
@@ -1305,6 +1452,7 @@ export const layer = Layer.mergeAll(
                   createdAtMs: nowMs,
                   expiresAtMs,
                   displayedIssues,
+                  releaseOwners: releaseOwnersAfter,
                   binding,
                 });
                 if (Option.isNone(encoded)) return undefined;
@@ -1437,6 +1585,7 @@ export const layer = Layer.mergeAll(
         }
       }
       let reconciliation: CardReconciliationBinding | undefined;
+      let recheckOfferBeforeDispatch: (() => Effect.Effect<string | undefined>) | undefined;
       if (requestedOfferId !== undefined) {
         if (request.status !== "pending") {
           return json({ error: CLOSED_RECONCILIATION_MESSAGE }, 409);
@@ -1452,9 +1601,8 @@ export const layer = Layer.mergeAll(
         const store = storeOpt.value;
         const sql = sqlOpt.value;
         const proc = procOpt.value;
-        const rawOfferResult = yield* store
-          .meta(reconciliationOfferKey(threadId, request.id, requestedOfferId))
-          .pipe(Effect.result);
+        const offerKey = reconciliationOfferKey(threadId, request.id, requestedOfferId);
+        const rawOfferResult = yield* store.meta(offerKey).pipe(Effect.result);
         if (rawOfferResult._tag === "Failure" || !rawOfferResult.success) {
           return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
         }
@@ -1468,10 +1616,6 @@ export const layer = Layer.mergeAll(
           item?.type !== "user_input_request"
         ) {
           return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const nowMs = yield* Clock.currentTimeMillis;
-        if (nowMs > offer.expiresAtMs) {
-          return json({ error: EXPIRED_RECONCILIATION_OFFER_MESSAGE }, 409);
         }
         const pickedRaw = answers[offer.questionId];
         const picked =
@@ -1487,82 +1631,143 @@ export const layer = Layer.mergeAll(
         if (!cardHeader) {
           return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
         }
-        // Live SQLite + Linear verification: every read fails closed with HTTP 409.
-        const verifiedResult = yield* verifyCardFeedbackTargets(
-          threadId,
-          offer.binding.feedback,
-        ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
-        if (verifiedResult._tag === "Failure" || !verifiedResult.success) {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const linksResult = yield* store.issueLinks(threadId).pipe(Effect.result);
-        if (linksResult._tag === "Failure") {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const links = linksResult.success.filter((link) => link.provider === "linear");
-        const releasesResult = yield* store
-          .releaseQueue({ ownerThreadId: threadId, shippedSince: "" })
-          .pipe(Effect.result);
-        if (releasesResult._tag === "Failure") {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        if (cardHeader === "update" && !hasShippedReleaseOnly(releasesResult.success)) {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const earliest = earliestReleaseStart(releasesResult.success);
-        const intentsResult = yield* readCompletionIntents([threadId], {
-          store,
-          links,
-          ...(earliest ? { earliestDeliveryAt: new Map([[threadId, earliest]]) } : {}),
-        }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
-        if (intentsResult._tag === "Failure") {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const currentIntent = intentsResult.success.get(threadId);
-        if (
-          currentIntent?.intent === "pause" ||
-          currentIntent?.intent === "stop" ||
-          currentIntent?.unavailable
-        ) {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const activeIds = links
-          .filter((link) => !issueDeferred(currentIntent, link))
-          .map((link) => link.identifier)
-          .toSorted();
         const boundIds = offer.binding.issues.map((issue) => issue.identifier).toSorted();
-        if (!activeIds.length || !sameStringList(activeIds, boundIds)) {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
-        const pendingResult = yield* readPendingCardFeedback(threadId, {
-          store,
-          links,
-          cardHeader,
-          beforeOrdinal: item.ordinal,
-          ...(earliest ? { earliestDeliveryAt: earliest } : {}),
-          ...(currentIntent ? { intent: currentIntent } : {}),
-        }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
-        if (pendingResult._tag === "Failure" || pendingResult.success.truncated) {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
-        }
         const boundFeedbackKeys = new Set(
           offer.binding.feedback.map(
             (target) =>
               `${target.requestId}:${target.questionId}:${target.at}:${target.answerDigest}`,
           ),
         );
-        const liveFeedbackKeys = new Set(
-          pendingResult.success.pending.map(
-            (entry) => `${entry.requestId}:${entry.questionId}:${entry.at}:${entry.answerDigest}`,
-          ),
+        // Pure local SQLite + T4Store verification gate (zero subprocess I/O): runs before
+        // readIssues and right before dispatch so mid-flight changes fail closed with HTTP 409.
+        const verifyLocalOfferState = Effect.fn("t4.T4Http.verifyReconciliationOffer")(
+          function* () {
+            const nowMs = yield* Clock.currentTimeMillis;
+            if (nowMs > offer.expiresAtMs) {
+              return EXPIRED_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const storedRawResult = yield* store.meta(offerKey).pipe(Effect.result);
+            if (storedRawResult._tag === "Failure" || !storedRawResult.success) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const storedNow = Option.getOrUndefined(
+              decodeReconciliationOffer(storedRawResult.success),
+            );
+            if (!storedNow || storedNow.offerId !== offer.offerId) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const reqNowResult = yield* readRequests.pipe(Effect.result);
+            if (
+              reqNowResult._tag === "Failure" ||
+              reqNowResult.success.runtimeRequests.find((r) => r.id === request.id)?.status !==
+                "pending"
+            ) {
+              return CLOSED_RECONCILIATION_MESSAGE;
+            }
+            const verifiedResult = yield* verifyCardFeedbackTargets(
+              threadId,
+              offer.binding.feedback,
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
+            if (verifiedResult._tag === "Failure" || !verifiedResult.success) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const linksResult = yield* store.issueLinks(threadId).pipe(Effect.result);
+            if (linksResult._tag === "Failure") {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const links = linksResult.success.filter((link) => link.provider === "linear");
+            const releasesResult = yield* store
+              .releaseQueue({ ownerThreadId: threadId, shippedSince: "" })
+              .pipe(Effect.result);
+            if (releasesResult._tag === "Failure") {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            if (cardHeader === "update" && !hasShippedReleaseOnly(releasesResult.success)) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const liveReleasesResult = yield* readReleaseOwnership(
+              store,
+              threadId,
+              releasesResult.success,
+            ).pipe(Effect.result);
+            if (
+              liveReleasesResult._tag === "Failure" ||
+              !liveReleasesResult.success ||
+              !sameReleaseSnapshots(liveReleasesResult.success, offer.releaseOwners)
+            ) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const earliest = earliestReleaseStart(releasesResult.success);
+            const intentsResult = yield* readCompletionIntents([threadId], {
+              store,
+              links,
+              ...(earliest ? { earliestDeliveryAt: new Map([[threadId, earliest]]) } : {}),
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
+            if (intentsResult._tag === "Failure") {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const currentIntent = intentsResult.success.get(threadId);
+            if (
+              currentIntent?.intent === "pause" ||
+              currentIntent?.intent === "stop" ||
+              currentIntent?.unavailable
+            ) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const activeIds = links
+              .filter((link) => !issueDeferred(currentIntent, link))
+              .map((link) => link.identifier)
+              .toSorted();
+            if (!activeIds.length || !sameStringList(activeIds, boundIds)) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const liveOwnersResult = yield* readExclusiveIssueOwnership(
+              store,
+              threadId,
+              activeIds,
+            ).pipe(Effect.result);
+            if (liveOwnersResult._tag === "Failure" || !liveOwnersResult.success) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            for (const boundIssue of offer.binding.issues) {
+              if (
+                boundIssue.assignmentId === undefined ||
+                liveOwnersResult.success.get(boundIssue.identifier) !== boundIssue.assignmentId
+              ) {
+                return STALE_RECONCILIATION_OFFER_MESSAGE;
+              }
+            }
+            const pendingResult = yield* readPendingCardFeedback(threadId, {
+              store,
+              links,
+              cardHeader,
+              beforeOrdinal: item.ordinal,
+              ...(earliest ? { earliestDeliveryAt: earliest } : {}),
+              ...(currentIntent ? { intent: currentIntent } : {}),
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
+            if (pendingResult._tag === "Failure" || pendingResult.success.truncated) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            const liveFeedbackKeys = new Set(
+              pendingResult.success.pending.map(
+                (entry) =>
+                  `${entry.requestId}:${entry.questionId}:${entry.at}:${entry.answerDigest}`,
+              ),
+            );
+            if (
+              liveFeedbackKeys.size !== boundFeedbackKeys.size ||
+              ![...liveFeedbackKeys].every((key) => boundFeedbackKeys.has(key))
+            ) {
+              return STALE_RECONCILIATION_OFFER_MESSAGE;
+            }
+            return undefined;
+          },
         );
-        if (
-          liveFeedbackKeys.size !== boundFeedbackKeys.size ||
-          ![...liveFeedbackKeys].every((key) => boundFeedbackKeys.has(key))
-        ) {
-          return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
+        const preError = yield* verifyLocalOfferState();
+        if (preError !== undefined) {
+          return json({ error: preError }, 409);
         }
-        const liveIssuesResult = yield* readIssues(proc, activeIds).pipe(Effect.result);
+        const liveIssuesResult = yield* readIssues(proc, boundIds).pipe(Effect.result);
         if (
           liveIssuesResult._tag === "Failure" ||
           !liveIssuesResult.success ||
@@ -1596,6 +1801,7 @@ export const layer = Layer.mergeAll(
             return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
           }
         }
+        recheckOfferBeforeDispatch = verifyLocalOfferState;
         reconciliation = offer.binding;
       }
       // AI-167: an answer that reaches a closed card is never lost. A card the
@@ -1659,6 +1865,12 @@ export const layer = Layer.mergeAll(
       if (request.status !== "pending") {
         return (yield* closed()) ?? json({ error: "that question is no longer open" }, 409);
       }
+      if (recheckOfferBeforeDispatch !== undefined) {
+        const postError = yield* recheckOfferBeforeDispatch();
+        if (postError !== undefined) {
+          return json({ error: postError }, 409);
+        }
+      }
       let result = yield* respond(commandId);
       // A failure recorded under this submission (a lock timeout, say) while the
       // card is still open would replay forever: send it once more under a new id.
@@ -1667,6 +1879,12 @@ export const layer = Layer.mergeAll(
         result.failure._tag === "OrchestratorCommandPreviouslyRejectedError" &&
         (yield* readRequests).runtimeRequests.find((r) => r.id === request.id)?.status === "pending"
       ) {
+        if (recheckOfferBeforeDispatch !== undefined) {
+          const retryError = yield* recheckOfferBeforeDispatch();
+          if (retryError !== undefined) {
+            return json({ error: retryError }, 409);
+          }
+        }
         result = yield* respond(CommandId.make(`${commandId}:${yield* crypto.uuidV4()}`));
       }
       if (result._tag === "Success") {

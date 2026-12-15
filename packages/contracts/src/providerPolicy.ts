@@ -119,6 +119,9 @@ const CardIssueOutcomeSnapshot = Schema.Struct({
   outcomes: Schema.optional(
     Schema.NonEmptyArray(ReconciliationOutcomeId).check(Schema.isMaxLength(128)),
   ),
+  // t4 fork (AI-436): AI-403 ownership assignment id bound when the offer was issued
+  // (`null` = initial un-reassigned link, UUID = post-reassignment ownership).
+  assignmentId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
 });
 
 export const CardReconciliationBinding = Schema.Struct({

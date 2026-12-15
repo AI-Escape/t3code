@@ -937,6 +937,35 @@ it.effect(
       let checkedOne = 4;
       let issuesCompleted = false;
       let sqlFailSubstring = "";
+      let onReadIssues: (() => Effect.Effect<void>) | undefined;
+      let ownerCounter = 0;
+      const setIssueOwnerMeta = (
+        identifier: string,
+        owner: string | null,
+        assignment: { readonly at: string; readonly id: string } | null,
+      ) =>
+        store.setMeta(
+          `completion-issue-owner:${identifier}`,
+          JSON.stringify({
+            owner,
+            binding: `bind-${++ownerCounter}`,
+            assignment,
+          }),
+        );
+      const setReleaseOwnerMeta = (
+        projectId: string,
+        pr: number,
+        owner: string | null,
+        assignment: { readonly at: string; readonly id: string } | null,
+      ) =>
+        store.setMeta(
+          `completion-release-owner:${projectId}:${pr}`,
+          JSON.stringify({
+            owner,
+            binding: `rel-bind-${++ownerCounter}`,
+            assignment,
+          }),
+        );
       let nowMs = Date.parse("2026-12-14T20:00:00.000Z");
       yield* TestClock.setTime(nowMs);
       const testClock = yield* Clock.Clock;
@@ -984,9 +1013,14 @@ it.effect(
           }),
           Layer.mock(ProcessRunner.ProcessRunner)({
             run: (input) =>
-              Effect.suspend(() => {
+              Effect.gen(function* () {
+                if (onReadIssues) {
+                  const hook = onReadIssues;
+                  onReadIssues = undefined;
+                  yield* hook();
+                }
                 if (evidenceMode === "fail") {
-                  return Effect.fail(new Error("injected evidence read failure") as never);
+                  return yield* Effect.fail(new Error("injected evidence read failure") as never);
                 }
                 const requested =
                   (JSON.parse(input.stdin ?? "{}") as { issues?: string[] }).issues ?? [];
@@ -1034,13 +1068,13 @@ it.effect(
                     outcomes: outcomes2,
                   };
                 });
-                return Effect.succeed({
+                return {
                   code: 0,
                   timedOut: false,
                   stdoutTruncated: false,
                   stdoutInvalidUtf8: false,
                   stdout: JSON.stringify({ version: 1, status: "ok", issues }),
-                } as never);
+                } as never;
               }),
           }),
           Layer.mock(ThreadManagementService)({
@@ -1110,6 +1144,7 @@ it.effect(
         title: null,
         url: null,
       });
+      yield* setIssueOwnerMeta("DEMO-1", threadId, null);
       yield* store.linkIssue({
         threadId,
         provider: "linear",
@@ -1118,6 +1153,7 @@ it.effect(
         title: null,
         url: null,
       });
+      yield* setIssueOwnerMeta("DEMO-2", threadId, null);
       const insertFeedback = (ordinal: number, requestId: string, at: string, answer: string) => {
         const feedbackItem = {
           id: `card-${ordinal}`,
@@ -1318,11 +1354,114 @@ it.effect(
         title: null,
         url: null,
       });
+      yield* setIssueOwnerMeta("DEMO-3", threadId, null);
       const offerWith3 = (yield* getQuestion()).reconciliationOffer!;
       expect((yield* postAnswer("Approve", offerBeforeAdd.offerId)).status).toBe(409);
       yield* store.unlinkIssue({ threadId, provider: "linear", identifier: "DEMO-3" });
       yield* getQuestion();
       expect((yield* postAnswer("Approve", offerWith3.offerId)).status).toBe(409);
+
+      // 7b. Ownership-change invalidation (AI-403 evidence): same-owner relink succeeds, while
+      // genuine reassignment/transfer, missing/shared ownership, and mid-validation races fail 409.
+      const offerBeforeSameRelink = (yield* getQuestion()).reconciliationOffer!;
+      yield* store.unlinkIssue({ threadId, provider: "linear", identifier: "DEMO-1" });
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier: "DEMO-1",
+        linkedAt: "2026-12-14T19:40:00.000Z",
+        title: null,
+        url: null,
+      });
+      yield* setIssueOwnerMeta("DEMO-1", threadId, null);
+      expect((yield* postAnswer("Approve", offerBeforeSameRelink.offerId)).status).toBe(200);
+
+      // Same-instant reassignment (owner -> peer -> owner): old offer fails 409, fresh GET mints
+      // a distinct offerId at the same instant, and survives a fresh HTTP handler ("restart").
+      const offerBeforeTransfer = (yield* getQuestion()).reconciliationOffer!;
+      const beforeTransferDispatches = dispatched.length;
+      const reassignedId = "assign-transfer-1";
+      yield* setIssueOwnerMeta("DEMO-1", threadId, {
+        at: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        id: reassignedId,
+      });
+      const restarted = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(restarted.dispose));
+      const postRestarted = (answer: string, reconciliationOfferId?: string) =>
+        Effect.promise(() =>
+          restarted.handler(
+            new Request(`http://t4.local/api/t4/threads/${threadId}/answer`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                requestId: openReqId,
+                answer,
+                ...(reconciliationOfferId === undefined ? {} : { reconciliationOfferId }),
+              }),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+      expect((yield* postRestarted("Approve", offerBeforeTransfer.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeTransferDispatches);
+      const freshAfterTransfer = (yield* getQuestion()).reconciliationOffer!;
+      expect(freshAfterTransfer.offerId).not.toBe(offerBeforeTransfer.offerId);
+      expect((yield* postRestarted("Approve", freshAfterTransfer.offerId)).status).toBe(200);
+      expect(dispatched.at(-1)).toMatchObject({
+        reconciliation: {
+          issues: [
+            { identifier: "DEMO-1", assignmentId: reassignedId },
+            { identifier: "DEMO-2", assignmentId: null },
+          ],
+        },
+      });
+
+      // Missing ownership evidence -> GET omits offer and old POST returns 409 with zero dispatch.
+      const offerBeforeMissing = (yield* getQuestion()).reconciliationOffer!;
+      const beforeMissingDispatches = dispatched.length;
+      yield* store.deleteMeta("completion-issue-owner:DEMO-1");
+      expect((yield* getQuestion()).reconciliationOffer).toBeUndefined();
+      expect((yield* postAnswer("Approve", offerBeforeMissing.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeMissingDispatches);
+      yield* setIssueOwnerMeta("DEMO-1", threadId, {
+        at: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        id: reassignedId,
+      });
+
+      // Ambiguous shared link (peer also holds DEMO-1) -> GET omits offer and old POST returns 409.
+      const offerBeforeShared = (yield* getQuestion()).reconciliationOffer!;
+      const beforeSharedDispatches = dispatched.length;
+      const peerThreadId = ThreadId.make("peer:shared");
+      yield* store.linkIssue({
+        threadId: peerThreadId,
+        provider: "linear",
+        identifier: "DEMO-1",
+        linkedAt: "2026-12-14T19:41:00.000Z",
+        title: null,
+        url: null,
+      });
+      expect((yield* getQuestion()).reconciliationOffer).toBeUndefined();
+      expect((yield* postAnswer("Approve", offerBeforeShared.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeSharedDispatches);
+      yield* store.unlinkIssue({
+        threadId: peerThreadId,
+        provider: "linear",
+        identifier: "DEMO-1",
+      });
+
+      // Change after answer validation (during readIssues I/O) before dispatch -> 409, zero dispatch!
+      const offerBeforeRace = (yield* getQuestion()).reconciliationOffer!;
+      const beforeRaceDispatches = dispatched.length;
+      onReadIssues = () =>
+        setIssueOwnerMeta("DEMO-1", threadId, {
+          at: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+          id: "assign-mid-validation-race",
+        }).pipe(Effect.orDie);
+      expect((yield* postAnswer("Approve", offerBeforeRace.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeRaceDispatches);
+      const offerAfterRace = (yield* getQuestion()).reconciliationOffer!;
+      expect((yield* postAnswer("Approve", offerAfterRace.offerId)).status).toBe(200);
+      yield* setIssueOwnerMeta("DEMO-1", threadId, null);
 
       // 8. Two-view new feedback + edited feedback: GET A -> new/edited feedback -> GET B -> POST A fails 409!
       const offerBeforeNewFb = (yield* getQuestion()).reconciliationOffer!;
@@ -1470,7 +1609,21 @@ it.effect(
       expect(
         (yield* postAnswer("Something's off", updateCard2.reconciliationOffer!.offerId)).status,
       ).toBe(409);
+      // Release reassignment invalidates the existing Update resolve offer with zero dispatch.
+      const beforeRelReassign = dispatched.length;
+      yield* setReleaseOwnerMeta("project:demo", 6413, threadId, {
+        at: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        id: "rel-assign-1",
+      });
       expect((yield* postAnswer("Got it", updateCard2.reconciliationOffer!.offerId)).status).toBe(
+        409,
+      );
+      expect(dispatched.length).toBe(beforeRelReassign);
+      const updateCard3 = yield* getQuestion();
+      expect(updateCard3.reconciliationOffer!.offerId).not.toBe(
+        updateCard2.reconciliationOffer!.offerId,
+      );
+      expect((yield* postAnswer("Got it", updateCard3.reconciliationOffer!.offerId)).status).toBe(
         200,
       );
       expect(dispatched.at(-1)).toHaveProperty("reconciliation");
