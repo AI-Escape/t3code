@@ -172,6 +172,7 @@ const decodeSecretBody = Schema.decodeUnknownOption(
 const MessageBody = Schema.Struct({
   text: Schema.String,
   interrupt: Schema.optional(Schema.Boolean),
+  createdBy: Schema.optional(Schema.Literals(["user", "system"])),
 });
 const RoleBody = Schema.Struct({ role: Schema.Literals(["owner", "pm"]) });
 const KeepOpenBody = Schema.Struct({ keepOpen: Schema.Boolean });
@@ -766,12 +767,13 @@ export const layer = Layer.mergeAll(
       const delivery = yield* T4Delivery.T4Delivery;
       const thread = yield* threads.getThreadShell(ThreadId.make(params.threadId ?? ""));
       if (thread === null) return json({ error: "thread not found" }, 404);
+      const isSystem = input.createdBy === "system";
       const result = yield* delivery.deliver({
         target: thread,
         text: input.text,
         interrupt: input.interrupt === true,
-        createdBy: "user",
-        creationSource: "web",
+        createdBy: isSystem ? "system" : "user",
+        creationSource: isSystem ? "server" : "web",
       });
       return json({ threadId: thread.id, messageId: result.messageId, delivery: result.delivery });
     }),
