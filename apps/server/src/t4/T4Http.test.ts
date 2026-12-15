@@ -1080,7 +1080,7 @@ it.effect(
                   };
                 });
                 return {
-                  code: 0,
+                  code: ChildProcessSpawner.ExitCode(0),
                   timedOut: false,
                   stdoutTruncated: false,
                   stdoutInvalidUtf8: false,
@@ -1818,7 +1818,7 @@ it.effect(
                 const requested = (JSON.parse(input.stdin ?? "{}") as { issues?: string[] })
                   .issues ?? ["DEMO-1"];
                 return {
-                  code: 0,
+                  code: ChildProcessSpawner.ExitCode(0),
                   timedOut: false,
                   stdoutTruncated: false,
                   stdoutInvalidUtf8: false,
