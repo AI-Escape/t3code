@@ -3249,8 +3249,25 @@ it.effect(
           commandId: CommandId.make("t4:dashboard-answer:req5:sub-87654321"),
           answeredBy: "user" as const,
           reconciliation: sampleBinding,
+          check: "allow" as const,
           expectedAnsweredBy: "user" as const,
           expectedReconciliation: sampleBinding,
+        },
+        {
+          index: 6,
+          commandId: CommandId.make("t4:dashboard-answer:req6:sub-unchecked"),
+          answeredBy: "user" as const,
+          reconciliation: sampleBinding,
+          check: "missing" as const,
+          expectRejected: true,
+        },
+        {
+          index: 7,
+          commandId: CommandId.make("t4:dashboard-answer:req7:sub-stale"),
+          answeredBy: "user" as const,
+          reconciliation: sampleBinding,
+          check: "reject" as const,
+          expectRejected: true,
         },
       ];
       for (const testCase of cases) {
@@ -3332,7 +3349,7 @@ it.effect(
             ],
           },
         });
-        yield* orchestrator.dispatch({
+        const dispatchEffect = orchestrator.dispatch({
           type: "runtime-request.respond",
           commandId: testCase.commandId,
           threadId,
@@ -3343,6 +3360,35 @@ it.effect(
             ? {}
             : { reconciliation: testCase.reconciliation }),
         });
+        const withCheck =
+          "check" in testCase && testCase.check === "allow"
+            ? dispatchEffect.pipe(
+                Effect.provideService(Orchestrator.T4CardReconciliationCheck, {
+                  commandId: testCase.commandId,
+                  current: Effect.succeed(undefined),
+                }),
+              )
+            : "check" in testCase && testCase.check === "reject"
+              ? dispatchEffect.pipe(
+                  Effect.provideService(Orchestrator.T4CardReconciliationCheck, {
+                    commandId: testCase.commandId,
+                    current: Effect.succeed("stale reconciliation offer"),
+                  }),
+                )
+              : dispatchEffect;
+        if ("expectRejected" in testCase && testCase.expectRejected) {
+          const outcome = yield* Effect.result(withCheck);
+          assert.equal(outcome._tag, "Failure");
+          const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
+          assert.equal(response.request?.status, "pending");
+          assert.equal(response.item?.type, "user_input_request");
+          if (response.item?.type === "user_input_request") {
+            assert.equal(response.item.status, "waiting");
+            assert.equal(response.item.questionAnswer, undefined);
+          }
+          continue;
+        }
+        yield* withCheck;
         const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
         assert.equal(response.item?.type, "user_input_request");
         if (response.item?.type === "user_input_request") {

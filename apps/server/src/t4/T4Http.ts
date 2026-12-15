@@ -34,6 +34,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import { T4CardReconciliationCheck } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
@@ -1582,12 +1583,19 @@ export const layer = Layer.mergeAll(
             answeredBy: "user",
           })
           .pipe(Effect.result);
-        if (replay._tag === "Success" && replay.success.replayed === true) {
+        if (
+          replay._tag === "Success" &&
+          replay.success.replayed === true &&
+          (requestedOfferId === undefined ||
+            (item?.type === "user_input_request" &&
+              item.questionAnswer?.reconciliation !== undefined))
+        ) {
           return accepted({ replayed: true });
         }
       }
       let reconciliation: CardReconciliationBinding | undefined;
       let recheckOfferBeforeDispatch: (() => Effect.Effect<string | undefined>) | undefined;
+      let recheckOfferUnderLock: Effect.Effect<string | undefined> | undefined;
       if (requestedOfferId !== undefined) {
         if (request.status !== "pending") {
           return json({ error: CLOSED_RECONCILIATION_MESSAGE }, 409);
@@ -1641,23 +1649,26 @@ export const layer = Layer.mergeAll(
           ),
         );
         // Pure local SQLite + T4Store verification gate (zero subprocess I/O): runs before
-        // readIssues and right before dispatch so mid-flight changes fail closed with HTTP 409.
-        const verifyLocalOfferState = Effect.fn("t4.T4Http.verifyReconciliationOffer")(
-          function* () {
-            const nowMs = yield* Clock.currentTimeMillis;
-            if (nowMs > offer.expiresAtMs) {
-              return EXPIRED_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const storedRawResult = yield* store.meta(offerKey).pipe(Effect.result);
-            if (storedRawResult._tag === "Failure" || !storedRawResult.success) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const storedNow = Option.getOrUndefined(
-              decodeReconciliationOffer(storedRawResult.success),
-            );
-            if (!storedNow || storedNow.offerId !== offer.offerId) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
+        // readIssues, before dispatch, and again under the Orchestrator thread lock right
+        // before commit so late or mid-flight changes fail closed with HTTP 409.
+        const verifyLocalOfferState = Effect.fn("t4.T4Http.verifyReconciliationOffer")(function* (
+          skipRequestStatusCheck = false,
+        ) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          if (nowMs > offer.expiresAtMs) {
+            return EXPIRED_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const storedRawResult = yield* store.meta(offerKey).pipe(Effect.result);
+          if (storedRawResult._tag === "Failure" || !storedRawResult.success) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const storedNow = Option.getOrUndefined(
+            decodeReconciliationOffer(storedRawResult.success),
+          );
+          if (!storedNow || storedNow.offerId !== offer.offerId) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          if (!skipRequestStatusCheck) {
             const reqNowResult = yield* readRequests.pipe(Effect.result);
             if (
               reqNowResult._tag === "Failure" ||
@@ -1666,105 +1677,104 @@ export const layer = Layer.mergeAll(
             ) {
               return CLOSED_RECONCILIATION_MESSAGE;
             }
-            const verifiedResult = yield* verifyCardFeedbackTargets(
-              threadId,
-              offer.binding.feedback,
-            ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
-            if (verifiedResult._tag === "Failure" || !verifiedResult.success) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const linksResult = yield* store.issueLinks(threadId).pipe(Effect.result);
-            if (linksResult._tag === "Failure") {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const links = linksResult.success.filter((link) => link.provider === "linear");
-            const releasesResult = yield* store
-              .releaseQueue({ ownerThreadId: threadId, shippedSince: "" })
-              .pipe(Effect.result);
-            if (releasesResult._tag === "Failure") {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            if (cardHeader === "update" && !hasShippedReleaseOnly(releasesResult.success)) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const liveReleasesResult = yield* readReleaseOwnership(
-              store,
-              threadId,
-              releasesResult.success,
-            ).pipe(Effect.result);
+          }
+          const verifiedResult = yield* verifyCardFeedbackTargets(
+            threadId,
+            offer.binding.feedback,
+          ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
+          if (verifiedResult._tag === "Failure" || !verifiedResult.success) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const linksResult = yield* store.issueLinks(threadId).pipe(Effect.result);
+          if (linksResult._tag === "Failure") {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const links = linksResult.success.filter((link) => link.provider === "linear");
+          const releasesResult = yield* store
+            .releaseQueue({ ownerThreadId: threadId, shippedSince: "" })
+            .pipe(Effect.result);
+          if (releasesResult._tag === "Failure") {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          if (cardHeader === "update" && !hasShippedReleaseOnly(releasesResult.success)) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const liveReleasesResult = yield* readReleaseOwnership(
+            store,
+            threadId,
+            releasesResult.success,
+          ).pipe(Effect.result);
+          if (
+            liveReleasesResult._tag === "Failure" ||
+            !liveReleasesResult.success ||
+            !sameReleaseSnapshots(liveReleasesResult.success, offer.releaseOwners)
+          ) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const earliest = earliestReleaseStart(releasesResult.success);
+          const intentsResult = yield* readCompletionIntents([threadId], {
+            store,
+            links,
+            ...(earliest ? { earliestDeliveryAt: new Map([[threadId, earliest]]) } : {}),
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
+          if (intentsResult._tag === "Failure") {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const currentIntent = intentsResult.success.get(threadId);
+          if (
+            currentIntent?.intent === "pause" ||
+            currentIntent?.intent === "stop" ||
+            currentIntent?.unavailable
+          ) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const activeIds = links
+            .filter((link) => !issueDeferred(currentIntent, link))
+            .map((link) => link.identifier)
+            .toSorted();
+          if (!activeIds.length || !sameStringList(activeIds, boundIds)) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const liveOwnersResult = yield* readExclusiveIssueOwnership(
+            store,
+            threadId,
+            activeIds,
+          ).pipe(Effect.result);
+          if (liveOwnersResult._tag === "Failure" || !liveOwnersResult.success) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          for (const boundIssue of offer.binding.issues) {
             if (
-              liveReleasesResult._tag === "Failure" ||
-              !liveReleasesResult.success ||
-              !sameReleaseSnapshots(liveReleasesResult.success, offer.releaseOwners)
+              boundIssue.assignmentId === undefined ||
+              liveOwnersResult.success.get(boundIssue.identifier) !== boundIssue.assignmentId
             ) {
               return STALE_RECONCILIATION_OFFER_MESSAGE;
             }
-            const earliest = earliestReleaseStart(releasesResult.success);
-            const intentsResult = yield* readCompletionIntents([threadId], {
-              store,
-              links,
-              ...(earliest ? { earliestDeliveryAt: new Map([[threadId, earliest]]) } : {}),
-            }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
-            if (intentsResult._tag === "Failure") {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const currentIntent = intentsResult.success.get(threadId);
-            if (
-              currentIntent?.intent === "pause" ||
-              currentIntent?.intent === "stop" ||
-              currentIntent?.unavailable
-            ) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const activeIds = links
-              .filter((link) => !issueDeferred(currentIntent, link))
-              .map((link) => link.identifier)
-              .toSorted();
-            if (!activeIds.length || !sameStringList(activeIds, boundIds)) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const liveOwnersResult = yield* readExclusiveIssueOwnership(
-              store,
-              threadId,
-              activeIds,
-            ).pipe(Effect.result);
-            if (liveOwnersResult._tag === "Failure" || !liveOwnersResult.success) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            for (const boundIssue of offer.binding.issues) {
-              if (
-                boundIssue.assignmentId === undefined ||
-                liveOwnersResult.success.get(boundIssue.identifier) !== boundIssue.assignmentId
-              ) {
-                return STALE_RECONCILIATION_OFFER_MESSAGE;
-              }
-            }
-            const pendingResult = yield* readPendingCardFeedback(threadId, {
-              store,
-              links,
-              cardHeader,
-              beforeOrdinal: item.ordinal,
-              ...(earliest ? { earliestDeliveryAt: earliest } : {}),
-              ...(currentIntent ? { intent: currentIntent } : {}),
-            }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
-            if (pendingResult._tag === "Failure" || pendingResult.success.truncated) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            const liveFeedbackKeys = new Set(
-              pendingResult.success.pending.map(
-                (entry) =>
-                  `${entry.requestId}:${entry.questionId}:${entry.at}:${entry.answerDigest}`,
-              ),
-            );
-            if (
-              liveFeedbackKeys.size !== boundFeedbackKeys.size ||
-              ![...liveFeedbackKeys].every((key) => boundFeedbackKeys.has(key))
-            ) {
-              return STALE_RECONCILIATION_OFFER_MESSAGE;
-            }
-            return undefined;
-          },
-        );
+          }
+          const pendingResult = yield* readPendingCardFeedback(threadId, {
+            store,
+            links,
+            cardHeader,
+            beforeOrdinal: item.ordinal,
+            ...(earliest ? { earliestDeliveryAt: earliest } : {}),
+            ...(currentIntent ? { intent: currentIntent } : {}),
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.result);
+          if (pendingResult._tag === "Failure" || pendingResult.success.truncated) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          const liveFeedbackKeys = new Set(
+            pendingResult.success.pending.map(
+              (entry) => `${entry.requestId}:${entry.questionId}:${entry.at}:${entry.answerDigest}`,
+            ),
+          );
+          if (
+            liveFeedbackKeys.size !== boundFeedbackKeys.size ||
+            ![...liveFeedbackKeys].every((key) => boundFeedbackKeys.has(key))
+          ) {
+            return STALE_RECONCILIATION_OFFER_MESSAGE;
+          }
+          return undefined;
+        });
         const preError = yield* verifyLocalOfferState();
         if (preError !== undefined) {
           return json({ error: preError }, 409);
@@ -1803,7 +1813,10 @@ export const layer = Layer.mergeAll(
             return json({ error: STALE_RECONCILIATION_OFFER_MESSAGE }, 409);
           }
         }
-        recheckOfferBeforeDispatch = verifyLocalOfferState;
+        recheckOfferBeforeDispatch = () => verifyLocalOfferState(false);
+        recheckOfferUnderLock = verifyLocalOfferState(true).pipe(
+          Effect.catchCause(() => Effect.succeed(STALE_RECONCILIATION_OFFER_MESSAGE)),
+        );
         reconciliation = offer.binding;
       }
       // AI-167: an answer that reaches a closed card is never lost. A card the
@@ -1852,18 +1865,27 @@ export const layer = Layer.mergeAll(
         }
         return accepted({ deliveredAsMessage: true, ...openRequestId });
       });
-      const respond = (id: CommandId) =>
-        threads
-          .dispatch({
-            type: "runtime-request.respond",
-            commandId: id,
-            threadId,
-            requestId: request.id,
-            answers,
-            answeredBy: "user",
-            ...(reconciliation === undefined ? {} : { reconciliation }),
-          })
-          .pipe(Effect.result);
+      const respond = (id: CommandId) => {
+        const dispatchEffect = threads.dispatch({
+          type: "runtime-request.respond",
+          commandId: id,
+          threadId,
+          requestId: request.id,
+          answers,
+          answeredBy: "user",
+          ...(reconciliation === undefined ? {} : { reconciliation }),
+        });
+        return (
+          recheckOfferUnderLock === undefined
+            ? dispatchEffect
+            : dispatchEffect.pipe(
+                Effect.provideService(T4CardReconciliationCheck, {
+                  commandId: id,
+                  current: recheckOfferUnderLock,
+                }),
+              )
+        ).pipe(Effect.result);
+      };
       if (request.status !== "pending") {
         return (yield* closed()) ?? json({ error: "that question is no longer open" }, 409);
       }
@@ -1890,13 +1912,37 @@ export const layer = Layer.mergeAll(
         result = yield* respond(CommandId.make(`${commandId}:${yield* crypto.uuidV4()}`));
       }
       if (result._tag === "Success") {
+        if (result.success.replayed === true && requestedOfferId !== undefined) {
+          const currentRecords = yield* readRequests.pipe(Effect.result);
+          const currentItem =
+            currentRecords._tag === "Success"
+              ? currentRecords.success.turnItems.find(
+                  (candidate) =>
+                    candidate.type === "user_input_request" && candidate.requestId === request.id,
+                )
+              : undefined;
+          if (
+            currentItem?.type !== "user_input_request" ||
+            currentItem.questionAnswer?.reconciliation === undefined
+          ) {
+            return json({ error: CLOSED_RECONCILIATION_MESSAGE }, 409);
+          }
+        }
         if (Option.isSome(storeOpt)) {
           yield* storeOpt.value.deleteMeta(offerPrefix).pipe(Effect.ignore);
         }
         return accepted(result.success.replayed === true ? { replayed: true } : {});
       }
       if (requestedOfferId !== undefined) {
-        return json({ error: CLOSED_RECONCILIATION_MESSAGE }, 409);
+        const cause =
+          result.failure._tag === "OrchestratorDispatchError" &&
+          typeof result.failure.cause === "string" &&
+          (result.failure.cause === STALE_RECONCILIATION_OFFER_MESSAGE ||
+            result.failure.cause === EXPIRED_RECONCILIATION_OFFER_MESSAGE ||
+            result.failure.cause === CLOSED_RECONCILIATION_MESSAGE)
+            ? result.failure.cause
+            : CLOSED_RECONCILIATION_MESSAGE;
+        return json({ error: cause }, 409);
       }
       const handled = yield* closed();
       if (handled !== undefined) return handled;

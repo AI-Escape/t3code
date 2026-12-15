@@ -10,9 +10,12 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  CommandId,
+  EventId,
   MessageId,
   NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   RunId,
@@ -23,6 +26,7 @@ import {
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -47,8 +51,15 @@ import {
   liveThreadsLayer,
 } from "../mcp/McpToolAccess.testkit.ts";
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as Registry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as Harness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import * as Receipts from "../persistence/OrchestrationCommandReceipts.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1730,4 +1741,453 @@ it.effect(
         },
       ]);
     }),
+);
+
+it.effect(
+  "guards serialized OrchestratorV2 runtime-request.respond acceptance against late ownership mutations, retries, and plain-submission replays (AI-436)",
+  () => {
+    const database = Sqlite.layerMemory;
+    const codexId = ProviderInstanceId.make("codex");
+    const offlineAdapter = {
+      instanceId: codexId,
+      driver: ProviderDriverKind.make("codex"),
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("Provider must stay offline"),
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const appLayer = Layer.mergeAll(
+      Receipts.layer.pipe(Layer.provideMerge(database)),
+      T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory)),
+      Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+      Harness.layerWithRegistry(
+        { name: "ai-436-dispatch-boundary" },
+        Registry.layerFromAdapters([offlineAdapter]),
+        { databaseLayer: database, runEffectWorker: false, recoverOnStartup: false },
+      ),
+    ).pipe(Layer.provideMerge(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer)));
+
+    return Effect.gen(function* () {
+      const core = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* T4Store.T4Store;
+      const sink = yield* EventSink.EventSinkV2;
+      const ctx = yield* Effect.context();
+      const testClock = yield* Clock.Clock;
+      const nowMs = Date.parse("2026-12-14T20:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const now = DateTime.makeUnsafe(nowMs);
+      const rev = "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f";
+      const outcomes = ["k00ltAP5P22sOVXn0He-sQ", "o7CzYMnBXuJvUGrzg3sz2A"];
+      const questions = [
+        {
+          id: "q0",
+          header: "UI",
+          question: "Ship the updated export screen?",
+          options: [
+            { label: "Approve", description: "Approve" },
+            { label: "Changes needed", description: "Changes needed" },
+          ],
+        },
+      ];
+      let seq = 0;
+      let dispatchHook: ((cmd: OrchestrationV2ServerCommand) => Effect.Effect<void>) | undefined;
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.succeed(Clock.Clock, testClock),
+          Layer.succeed(T4Store.T4Store, store),
+          Layer.succeed(SqlClient.SqlClient, sql),
+          NodeCrypto.layer,
+          NodeServices.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("boundary"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(ProcessRunner.ProcessRunner)({
+            run: (input) =>
+              Effect.sync(() => {
+                const requested = (JSON.parse(input.stdin ?? "{}") as { issues?: string[] })
+                  .issues ?? ["DEMO-1"];
+                return {
+                  code: 0,
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stdout: JSON.stringify({
+                    version: 1,
+                    status: "ok",
+                    issues: requested.map((identifier) => ({
+                      identifier,
+                      completed: true,
+                      openChildren: 0,
+                      total: 2,
+                      checked: 2,
+                      revision: rev,
+                      outcomes,
+                    })),
+                  }),
+                };
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: core.getThreadShell,
+            getProjectThreadRecords: (input, fields, filter) =>
+              core.getThreadRecords(input.threadId, fields, filter) as never,
+            dispatch: (cmd) =>
+              Effect.gen(function* () {
+                if (dispatchHook && cmd.type === "runtime-request.respond") {
+                  yield* dispatchHook(cmd);
+                }
+                return yield* core.dispatch(cmd).pipe(Effect.provide(ctx));
+              }),
+          }),
+        ),
+      );
+
+      const setupScenario = (tag: string, issueId: string) =>
+        Effect.gen(function* () {
+          const owner = ThreadId.make(`thread:bound-${tag}`);
+          const peer = ThreadId.make(`thread:peer-${tag}`);
+          const reqId = RuntimeRequestId.make(`req-open-${tag}`);
+          const nodeId = NodeId.make(`node-open-${tag}`);
+          for (const threadId of [owner, peer]) {
+            yield* core.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create-${threadId}`),
+              threadId,
+              projectId: ProjectId.make("p"),
+              title: `Scenario ${tag}`,
+              modelSelection: { instanceId: codexId, model: "gpt-5.1-codex" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+            });
+          }
+          yield* store.linkIssue({
+            threadId: owner,
+            provider: "linear",
+            identifier: issueId,
+            linkedAt: "2026-12-14T18:00:00.000Z",
+            title: null,
+            url: null,
+          });
+          yield* store.setMeta(
+            `completion-issue-owner:${issueId}`,
+            JSON.stringify({
+              owner,
+              binding: `bind-${++seq}`,
+              assignment: { at: "2026-12-14T18:00:00.000Z", id: `assign-orig-${tag}` },
+            }),
+          );
+          const fbAt = DateTime.makeUnsafe("2026-12-14T19:00:00.000Z");
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`evt-fb-${tag}`),
+                type: "turn-item.updated",
+                threadId: owner,
+                occurredAt: fbAt,
+                payload: {
+                  id: TurnItemId.make(`item-fb-${tag}`),
+                  threadId: owner,
+                  runId: null,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 10,
+                  status: "completed",
+                  title: null,
+                  startedAt: fbAt,
+                  updatedAt: fbAt,
+                  completedAt: fbAt,
+                  type: "user_input_request",
+                  requestId: RuntimeRequestId.make(`req-fb-${tag}`),
+                  questions,
+                  questionAnswer: {
+                    requestId: RuntimeRequestId.make(`req-fb-${tag}`),
+                    answers: { q0: "Changes needed\n\nFinish the CSV export." },
+                    attachmentsByQuestionId: {},
+                    answeredBy: "user",
+                  },
+                },
+              },
+              {
+                id: EventId.make(`evt-req-${tag}`),
+                type: "runtime-request.updated",
+                threadId: owner,
+                occurredAt: now,
+                payload: {
+                  id: reqId,
+                  nodeId,
+                  kind: "user_input",
+                  status: "pending",
+                  createdAt: now,
+                  resolvedAt: null,
+                  providerTurnId: null,
+                  nativeRequestRef: null,
+                  responseCapability: { type: "message" },
+                },
+              },
+              {
+                id: EventId.make(`evt-node-${tag}`),
+                type: "node.updated",
+                threadId: owner,
+                occurredAt: now,
+                payload: {
+                  id: nodeId,
+                  threadId: owner,
+                  runId: null,
+                  parentNodeId: null,
+                  rootNodeId: nodeId,
+                  kind: "user_input_request",
+                  status: "waiting",
+                  countsForRun: false,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: reqId,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make(`evt-open-${tag}`),
+                type: "turn-item.updated",
+                threadId: owner,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`item-open-${tag}`),
+                  threadId: owner,
+                  runId: null,
+                  nodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 14,
+                  status: "waiting",
+                  title: null,
+                  startedAt: now,
+                  updatedAt: now,
+                  completedAt: null,
+                  type: "user_input_request",
+                  requestId: reqId,
+                  responseMode: "message",
+                  questions,
+                },
+              },
+            ],
+          });
+          const getOffer = () =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://t4.local/api/t4/threads/${owner}/question?requestId=${reqId}`),
+                Context.makeUnsafe(services.mapUnsafe),
+              );
+              expect(res.status).toBe(200);
+              const parsed = (await res.json()) as {
+                reconciliationOffer?: { offerId: string };
+              };
+              return parsed.reconciliationOffer?.offerId;
+            });
+          const post = (submissionId: string, reconciliationOfferId?: string) =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://t4.local/api/t4/threads/${owner}/answer`, {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    requestId: reqId,
+                    submissionId,
+                    answers: { q0: "Approve" },
+                    ...(reconciliationOfferId === undefined ? {} : { reconciliationOfferId }),
+                  }),
+                }),
+                Context.makeUnsafe(services.mapUnsafe),
+              );
+              return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+            });
+          const countAccepted = () =>
+            sql<{ readonly n: number }>`
+              SELECT COUNT(*) AS n FROM orchestration_command_receipts
+              WHERE aggregate_id = ${owner} AND command_type = 'runtime-request.respond' AND status = 'accepted'
+            `.pipe(Effect.map((rows) => Number(rows[0]?.n ?? 0)));
+          return { owner, peer, reqId, getOffer, post, countAccepted };
+        });
+
+      const lateCases = [
+        "return",
+        "oneway",
+        "ambiguous",
+        "missing",
+        "relink",
+        "retry-return",
+      ] as const;
+      for (const mode of lateCases) {
+        const issueId = `BOUND-${++seq}`;
+        const s = yield* setupScenario(mode, issueId);
+        const offerA = yield* s.getOffer();
+        expect(offerA).toBeTruthy();
+
+        if (mode === "retry-return") {
+          // Pre-seed a prior rejected receipt for this submissionId so T4Http enters its retry branch.
+          yield* sql`
+            INSERT INTO orchestration_command_receipts
+              (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, command_type)
+            VALUES (
+              ${`t4:dashboard-answer:${s.reqId}:sub-retry`},
+              'thread',
+              ${s.owner},
+              '2026-12-14T19:59:00.000Z',
+              1,
+              'rejected',
+              'lock timeout',
+              'runtime-request.respond'
+            )
+          `;
+        }
+
+        let mutated = false;
+        dispatchHook = (cmd) =>
+          Effect.gen(function* () {
+            if (mutated) return;
+            // On retry-return, inject the owner change ONLY on the retry command after the rejected replay.
+            if (
+              mode === "retry-return" &&
+              cmd.commandId === `t4:dashboard-answer:${s.reqId}:sub-retry`
+            ) {
+              return;
+            }
+            mutated = true;
+            if (mode === "return" || mode === "retry-return") {
+              yield* store.setMeta(
+                `completion-issue-owner:${issueId}`,
+                JSON.stringify({
+                  owner: s.owner,
+                  binding: `bind-${++seq}`,
+                  assignment: { at: "2026-12-14T19:59:30.000Z", id: `assign-returned-${mode}` },
+                }),
+              );
+            } else if (mode === "oneway") {
+              yield* store.unlinkIssue({
+                threadId: s.owner,
+                provider: "linear",
+                identifier: issueId,
+              });
+              yield* store.linkIssue({
+                threadId: s.peer,
+                provider: "linear",
+                identifier: issueId,
+                linkedAt: "2026-12-14T19:59:30.000Z",
+                title: null,
+                url: null,
+              });
+              yield* store.setMeta(
+                `completion-issue-owner:${issueId}`,
+                JSON.stringify({
+                  owner: s.peer,
+                  binding: `bind-${++seq}`,
+                  assignment: { at: "2026-12-14T19:59:30.000Z", id: `assign-peer-${mode}` },
+                }),
+              );
+            } else if (mode === "ambiguous") {
+              yield* store.linkIssue({
+                threadId: s.peer,
+                provider: "linear",
+                identifier: issueId,
+                linkedAt: "2026-12-14T19:59:30.000Z",
+                title: null,
+                url: null,
+              });
+            } else if (mode === "missing") {
+              yield* store.deleteMeta(`completion-issue-owner:${issueId}`);
+            } else if (mode === "relink") {
+              yield* store.unlinkIssue({
+                threadId: s.owner,
+                provider: "linear",
+                identifier: issueId,
+              });
+              yield* store.linkIssue({
+                threadId: s.owner,
+                provider: "linear",
+                identifier: issueId,
+                linkedAt: "2026-12-14T19:59:30.000Z",
+                title: null,
+                url: null,
+              });
+              // Same-owner relink refreshes binding while preserving assignment.id.
+              yield* store.setMeta(
+                `completion-issue-owner:${issueId}`,
+                JSON.stringify({
+                  owner: s.owner,
+                  binding: `bind-${++seq}`,
+                  assignment: { at: "2026-12-14T18:00:00.000Z", id: `assign-orig-${mode}` },
+                }),
+              );
+            }
+          });
+
+        const res = yield* s.post(mode === "retry-return" ? "sub-retry" : `sub-${mode}`, offerA);
+        dispatchHook = undefined;
+        expect(mutated).toBe(true);
+        const records = yield* core.getThreadRecords(s.owner, [
+          "runtimeRequests",
+          "turnItems",
+          "runs",
+        ]);
+        const reqRow = records.runtimeRequests.find((r) => r.id === s.reqId);
+        const itemRow = records.turnItems.find(
+          (i) => i.type === "user_input_request" && i.requestId === s.reqId,
+        );
+        if (mode === "relink") {
+          expect(res.status).toBe(200);
+          expect(yield* s.countAccepted()).toBe(1);
+          expect(reqRow?.status).toBe("resolved");
+          expect(records.runs).toHaveLength(1);
+          expect(
+            itemRow?.type === "user_input_request" &&
+              itemRow.questionAnswer?.reconciliation !== undefined,
+          ).toBe(true);
+        } else {
+          expect(res.status).toBe(409);
+          expect(yield* s.countAccepted()).toBe(0);
+          expect(reqRow?.status).toBe("pending");
+          expect(records.runs).toHaveLength(0);
+          expect(itemRow?.type === "user_input_request" && itemRow.questionAnswer).toBeUndefined();
+          if (mode === "return") {
+            // Fresh offer after owner return succeeds once, and same-submissionId replay is idempotent.
+            const offerB = yield* s.getOffer();
+            expect(offerB).toBeTruthy();
+            expect(offerB).not.toBe(offerA);
+            const ok = yield* s.post("sub-fresh-return", offerB);
+            expect(ok.status).toBe(200);
+            expect(yield* s.countAccepted()).toBe(1);
+            const replayed = yield* s.post("sub-fresh-return", offerB);
+            expect(replayed.status).toBe(200);
+            expect(replayed.body.replayed).toBe(true);
+            expect(yield* s.countAccepted()).toBe(1);
+          }
+        }
+      }
+
+      // Reusing a plain-approval submissionId with a reconciliationOfferId never reports replayed success.
+      const plainScenario = yield* setupScenario("plain-replay", `BOUND-${++seq}`);
+      const plainOffer = yield* plainScenario.getOffer();
+      expect(plainOffer).toBeTruthy();
+      expect((yield* plainScenario.post("sub-plain-only")).status).toBe(200);
+      expect((yield* plainScenario.post("sub-plain-only", plainOffer)).status).toBe(409);
+    }).pipe(Effect.provide(appLayer));
+  },
 );

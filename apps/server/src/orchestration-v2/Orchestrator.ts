@@ -269,6 +269,16 @@ export const T4RecoveryCheck = Context.Reference<
   | undefined
 >("t3/t4/RecoveryCheck", { defaultValue: () => undefined });
 
+// t4 fork (AI-436): only the dashboard answer route supplies this check. Run it under the
+// thread lock after planning, before committing any reconciling answer, receipt or run.
+export const T4CardReconciliationCheck = Context.Reference<
+  | {
+      readonly commandId: CommandId;
+      readonly current: Effect.Effect<string | undefined>;
+    }
+  | undefined
+>("t3/t4/CardReconciliationCheck", { defaultValue: () => undefined });
+
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
   {
@@ -18513,6 +18523,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: "Completion changed. Review current work before closing.",
+        });
+      }
+    }
+    // t4 fork (AI-436): ownership, feedback or offer state can change while waiting for
+    // the thread lock. Recheck the caller's local evidence under the command lock
+    // immediately before committing any reconciling answer, receipt or run.
+    if (
+      command.type === "runtime-request.respond" &&
+      command.reconciliation !== undefined &&
+      !command.commandId.startsWith("mcp:") &&
+      command.answeredBy === "user"
+    ) {
+      const check = yield* T4CardReconciliationCheck;
+      const error =
+        check?.commandId === command.commandId
+          ? yield* check.current
+          : "Reconciliation binding was not verified for this command.";
+      if (error !== undefined) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: error,
         });
       }
     }
