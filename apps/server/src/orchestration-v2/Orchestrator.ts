@@ -988,8 +988,12 @@ function syncedPullRequestWatch(
   },
 ): ThreadPullRequestWatch | undefined {
   if (command.watch === null) return undefined;
-  // Only the agent sets `until`, so a read in flight keeps what the watch has now.
-  const watch = withUntil(command.watch, existing?.until ?? "checks");
+  // Only the agent sets `until`, and a cleared failed-start obligation never re-arms on sync.
+  const incoming =
+    existing?.notifyBaselineChecks === true
+      ? command.watch
+      : withoutBaselineChecksWake(command.watch);
+  const watch = withUntil(incoming, existing?.until ?? "checks");
   // A push cleared the answer while this read was in flight, so its answer is the old head's.
   if (command.checksPendingBefore === undefined || existing?.checksPending !== undefined) {
     return watch;
@@ -1003,14 +1007,20 @@ function withUntil(
 ): ThreadPullRequestWatch {
   if (until === undefined) return watch;
   if (until === "merged") {
-    if (watch.until === "merged" && watch.notifyBaselineChecks === undefined) return watch;
-    const { notifyBaselineChecks: _baseline, ...rest } = watch;
-    return { ...rest, until };
+    const stripped = withoutBaselineChecksWake(watch);
+    if (stripped.until === "merged") return stripped;
+    return { ...stripped, until };
   }
   if (watch.until === undefined) return watch;
   const { until: _checks, ...rest } = watch;
   return rest;
 }
+
+const withoutBaselineChecksWake = (watch: ThreadPullRequestWatch): ThreadPullRequestWatch => {
+  if (watch.notifyBaselineChecks === undefined) return watch;
+  const { notifyBaselineChecks: _baseline, ...rest } = watch;
+  return rest;
+};
 
 const withoutChecksAnswer = ({
   checksPending: _answer,
@@ -4634,7 +4644,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         entries.some(
           ({ entry, link }) =>
             link?.watch?.startedAt !== entry.startedAt ||
-            (entry.baselineChecksWake === true && link?.watch?.notifyBaselineChecks !== true),
+            (entry.baselineChecksWake === true && link?.watch?.notifyBaselineChecks !== true) ||
+            (entry.watch !== null &&
+              link?.watch?.notifyBaselineChecks === true &&
+              entry.checksPendingBefore !== undefined &&
+              link.watch.checksPending === undefined),
         ) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
@@ -5970,7 +5984,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         command.notifyBaselineChecks === true &&
                         command.until !== "merged" &&
                         (existing.endedWatch === undefined ||
-                          existing.endedWatch.awaitingBaseline !== undefined) && {
+                          existing.endedWatch.awaitingBaseline !== undefined ||
+                          existing.endedWatch.notifyBaselineChecks === true) && {
                           notifyBaselineChecks: true,
                         }),
                       ...(existing.endedWatch?.owedChecks !== undefined && {

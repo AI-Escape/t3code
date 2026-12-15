@@ -99,6 +99,7 @@ interface LastRead {
   readonly at: number;
   readonly fingerprint: string;
   readonly inFlight: boolean;
+  readonly checksIncomplete: boolean;
   readonly remarksComplete: boolean;
   readonly watches: ReadonlySet<string>;
   readonly status: string | null;
@@ -185,7 +186,8 @@ function planRead(
   const checksDue = group.targets.some(
     ({ watch }) =>
       watch.checksPending === undefined ||
-      watch.notifyBaselineChecks === true ||
+      (watch.notifyBaselineChecks === true &&
+        (watch.awaitingBaseline !== undefined || last.checksIncomplete)) ||
       (watch.checksAwaitedSince != null &&
         now - Date.parse(watch.checksAwaitedSince) >= PULL_REQUEST_WATCH_NO_CHECKS_MS),
   );
@@ -771,6 +773,8 @@ export const make = Effect.gen(function* () {
       inFlight:
         detail.mergeability === "unknown" ||
         detail.checks.some((check) => check.status === "pending"),
+      checksIncomplete:
+        detail.headSha === undefined || detail.checks.some((check) => check.placeholder === true),
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
       watches: new Set(group.targets.map(watchKey)),
       status: fingerprint?.status ?? null,
