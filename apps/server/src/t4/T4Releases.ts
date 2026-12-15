@@ -15,7 +15,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { userMessageText } from "./T4ThreadContext.ts";
-import { ago, isRetired, shortId, stateOf } from "./T4Threads.ts";
+import { ago, hasBlockingRuntimeRequest, isRetired, shortId, stateOf } from "./T4Threads.ts";
 
 type Row = T4Store.T4ReleaseRow;
 
@@ -245,7 +245,7 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
       notes.push(`Closed recipient for #${first.pr}, notice retired`);
       continue;
     }
-    if (target.pendingRuntimeRequest || stateOf(target, now) === "snoozed") continue;
+    if (hasBlockingRuntimeRequest(target) || stateOf(target, now) === "snoozed") continue;
     const prs = rows.map((r) => r.pr);
     const manager = managers.get(first.projectId) ?? first.sender ?? undefined;
     let text: string;

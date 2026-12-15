@@ -48,13 +48,43 @@ const approving = {
   id: ThreadId.make("t4-approving"),
   pendingRuntimeRequest: { id: "req-approval", kind: "command", createdAt: running.createdAt },
 } as never;
+// Non-blocking cards (secret_request / message-mode user_input) stay open while background wakes land (AI-470).
+const withSecretCard = {
+  ...running,
+  id: ThreadId.make("t4-secret"),
+  pendingRuntimeRequest: {
+    id: "turn-item:secret-request:1",
+    kind: "user_input",
+    createdAt: running.createdAt,
+    blocking: true,
+    userOnly: true,
+  },
+} as never;
+const withAsyncCard = {
+  ...running,
+  id: ThreadId.make("t4-async-card"),
+  pendingRuntimeRequest: {
+    id: "req-async",
+    kind: "user_input",
+    createdAt: running.createdAt,
+    blocking: false,
+  },
+} as never;
 const sent: Array<{ commandId: string; mode: string; text: string }> = [];
 const deliveryLayer = T4Delivery.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: (threadId) =>
-          Effect.succeed(threadId === ThreadId.make("t4-approving") ? approving : running),
+          Effect.succeed(
+            threadId === ThreadId.make("t4-approving")
+              ? approving
+              : threadId === ThreadId.make("t4-secret")
+                ? withSecretCard
+                : threadId === ThreadId.make("t4-async-card")
+                  ? withAsyncCard
+                  : running,
+          ),
         sendToThread: (input) =>
           Effect.sync(() => {
             sent.push({ commandId: input.commandId, mode: input.mode, text: input.text });
@@ -92,7 +122,18 @@ describe("deliver", () => {
       assert.isFalse(
         yield* Effect.isSuccess(delivery.deliver({ ...job, stillCurrent: Effect.succeed(false) })),
       );
-      assert.lengthOf(sent, 2);
+      // Secret cards and message-mode cards stay open and do not block keyed wakes (AI-470).
+      assert.isTrue(
+        yield* Effect.isSuccess(
+          delivery.deliver({ ...job, target: withSecretCard, deliveryKey: "workflow:secret" }),
+        ),
+      );
+      assert.isTrue(
+        yield* Effect.isSuccess(
+          delivery.deliver({ ...job, target: withAsyncCard, deliveryKey: "workflow:async" }),
+        ),
+      );
+      assert.lengthOf(sent, 4);
     }).pipe(Effect.provide(deliveryLayer)),
   );
 

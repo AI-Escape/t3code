@@ -116,6 +116,11 @@ export const ThreadPullRequestWatch = Schema.Struct({
    */
   awaitingBaseline: Schema.optional(Schema.Literals(["all", "checks"])),
   /**
+   * Set when a checks-only start failed its summary lookup and gave no terminal checks answer,
+   * so the first trustworthy settled check read notifies once unless switched to `merged`.
+   */
+  notifyBaselineChecks: Schema.optional(Schema.Boolean),
+  /**
    * When the head was first read without any check, until a check shows up or the agent is told
    * none did. Null once either happened; absent on watches saved before it existed.
    */

@@ -3893,6 +3893,11 @@ export const OrchestrationV2Command = Schema.Union([
     /** Whether CI was pending with no failure yet when the watch started, so any failure is news. */
     checksPending: Schema.optional(Schema.Boolean),
     /**
+     * With `watching`, true when a checks-only start failed its summary lookup without returning
+     * a terminal answer, so the first trustworthy settled check read notifies once.
+     */
+    notifyBaselineChecks: Schema.optional(Schema.Boolean),
+    /**
      * With `watching`, the start time of the link's last ended watch (null: none) when the caller
      * looked. A stopped link whose last ended watch differs was stopped since, and stays stopped.
      */
@@ -4264,6 +4269,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
      * makes the read's answer describe the old head, so the cleared answer stays.
      */
     checksPendingBefore: Schema.optional(Schema.Boolean),
+    /** True when this sync's wake depends on consuming `notifyBaselineChecks`. */
+    baselineChecksWake: Schema.optional(Schema.Boolean),
     /** With `watch: null`, the state the ended watch keeps instead of its last saved one. */
     endedWatch: Schema.optional(ThreadPullRequestWatch),
     /** More watches of this thread recorded together, which `wake` also reports on. */
@@ -4274,6 +4281,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
           startedAt: IsoDateTime,
           watch: Schema.NullOr(ThreadPullRequestWatch),
           checksPendingBefore: Schema.optional(Schema.Boolean),
+          baselineChecksWake: Schema.optional(Schema.Boolean),
           endedWatch: Schema.optional(ThreadPullRequestWatch),
           includesRemarks: Schema.optional(Schema.Boolean),
         }),

@@ -94,6 +94,7 @@ import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
@@ -13233,3 +13234,1421 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
+it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
+  const HEAD_A = "a".repeat(40);
+  const HEAD_B = "b".repeat(40);
+  const greenChecks = [
+    { name: "alpha", status: "success" as const, description: null, url: null },
+    { name: "beta", status: "success" as const, description: null, url: null },
+  ];
+  const summaryFailure = () =>
+    Effect.fail(
+      new PullRequestOperationError({ operation: "summary", detail: "transient summary fault" }),
+    );
+
+  it.effect(
+    "wakes once on the first trustworthy settled result for an already-linked PR across retries and restarts",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const maintenance = yield* ProjectionReplay.ProjectionReplay;
+        const projectId = ProjectId.make("pr-watch-failed-summary-project");
+        const threadId = ThreadId.make("pr-watch-failed-summary-linked");
+        yield* seedProject({
+          projectId,
+          title: "Failed summary watch",
+          workspaceRoot: "/workspace/failed-summary",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-create`),
+          threadId,
+          projectId,
+          title: "Failed summary watch",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 90 };
+        const target = { url: "https://github.com/pingdotgg/t3code/pull/90" };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.link",
+          commandId: CommandId.make(`${threadId}-link`),
+          threadId,
+          ...key,
+          url: target.url,
+          source: "manual",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: CommandId.make(`${threadId}-snap`),
+          threadId,
+          ...key,
+          snapshot: {
+            state: "open",
+            title: "PR 90",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: null,
+            syncedAt: "2026-10-01T12:00:00.000Z",
+            checksState: "passing",
+          },
+          stack: null,
+        });
+
+        let detailStep:
+          | "fail"
+          | "placeholder"
+          | "missing-head"
+          | "green-a"
+          | "pending-a"
+          | "green-b" = "fail";
+        const host = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            addressedProject: () => Effect.undefined,
+            summary: summaryFailure,
+            invalidate: () => Effect.void,
+            watchFingerprint: () =>
+              Effect.succeed({ status: "steady", remarks: "none", coversDetail: true }),
+            detail: () =>
+              detailStep === "fail"
+                ? Effect.fail(
+                    new PullRequestOperationError({ operation: "detail", detail: "retry me" }),
+                  )
+                : Effect.sync(() => {
+                    const base = watchedPullRequestDetail({
+                      projectId,
+                      number: 90,
+                      at: "2026-10-02T12:00:00.000Z",
+                    });
+                    if (detailStep === "missing-head") {
+                      const { headSha: _missing, ...withoutHead } = base;
+                      return { ...withoutHead, checks: greenChecks };
+                    }
+                    return {
+                      ...base,
+                      headSha: detailStep === "green-b" ? HEAD_B : HEAD_A,
+                      checks:
+                        detailStep === "placeholder"
+                          ? [
+                              greenChecks[0]!,
+                              {
+                                name: "Workflow approval status",
+                                status: "pending" as const,
+                                description: null,
+                                url: null,
+                                placeholder: true,
+                              },
+                            ]
+                          : detailStep === "pending-a"
+                            ? [
+                                greenChecks[0]!,
+                                {
+                                  name: "beta",
+                                  status: "pending" as const,
+                                  description: null,
+                                  url: null,
+                                },
+                              ]
+                            : greenChecks,
+                    };
+                  }),
+            activity: () =>
+              Effect.succeed({
+                comments: [],
+                commentCount: 0,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              }),
+          }),
+        );
+        const watches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+          Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
+        );
+        const started = yield* watches.setWatching({
+          threadId,
+          target,
+          watching: true,
+          until: "checks",
+        });
+        assert.isTrue(started.watching);
+        assert.isUndefined(started.checksState);
+        assert.isTrue((yield* maintenance.rebuild).valid);
+
+        const makeReactor = () => PullRequestWatchReactor.make.pipe(Effect.provide(host));
+        const summaries = Effect.map(
+          orchestrator.getThreadRecords(threadId, ["messages"]),
+          ({ messages }) => messages.flatMap((message) => message.notification?.summary ?? []),
+        );
+        let reactor = yield* makeReactor();
+
+        // Transient detail error, placeholder read, and head-less read keep the wait open.
+        for (const step of ["fail", "placeholder", "missing-head"] as const) {
+          detailStep = step;
+          yield* reactor.sweep;
+          yield* worker.drain();
+          assert.deepEqual(yield* summaries, []);
+          const current = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
+          assert.isTrue(current?.notifyBaselineChecks);
+          assert.notEqual(current?.checksPending, false);
+        }
+
+        // Fresh reactor after restart delivers exactly one wake once a trustworthy read lands.
+        reactor = yield* makeReactor();
+        detailStep = "green-a";
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(yield* summaries, ["#90: checks passed"]);
+        assert.isTrue((yield* maintenance.rebuild).valid);
+
+        // Another restart and same-head rerun stay quiet; a new head wakes once.
+        reactor = yield* makeReactor();
+        yield* reactor.sweep;
+        yield* worker.drain();
+        detailStep = "pending-a";
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        detailStep = "green-a";
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(yield* summaries, ["#90: checks passed"]);
+
+        detailStep = "green-b";
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(yield* summaries, ["#90: checks passed", "#90: checks passed"]);
+
+        yield* watches.setWatching({ threadId, target, watching: false });
+        yield* worker.drain();
+      }),
+  );
+
+  it.effect(
+    "protects rewatch, late merge-wait switches, multi-PR fallback, and checks-reopen",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-failed-summary-late-project");
+        yield* seedProject({
+          projectId,
+          title: "Late watch changes",
+          workspaceRoot: "/workspace/failed-summary-late",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        const create = (id: string) => {
+          const threadId = ThreadId.make(id);
+          return orchestrator
+            .dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${id}-create`),
+              threadId,
+              projectId,
+              title: id,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            })
+            .pipe(Effect.as(threadId));
+        };
+
+        // 1. Late `until: "merged"` switch while a multi-PR pass is in flight drops the stale
+        // baseline checks wake on #90 while preserving #91's comment wake.
+        const raceThread = yield* create("pr-watch-failed-summary-race");
+        const target90 = { url: "https://github.com/pingdotgg/t3code/pull/90" };
+        const target91 = { url: "https://github.com/pingdotgg/t3code/pull/91" };
+        const detailEntered = yield* Deferred.make<void>();
+        const releaseDetail = yield* Deferred.make<void>();
+        let heldOnce = false;
+        const remark: PullRequestComment = {
+          id: "late-91-comment",
+          kind: "review-comment",
+          author: { login: "reviewer", name: null, avatarUrl: null },
+          body: "Please check this.",
+          createdAt: "2999-01-01T00:00:01.000Z",
+          url: null,
+          path: "src/index.ts",
+          reviewState: null,
+        };
+        let summaryMode: "fail" | "passing" = "fail";
+        let headSha = HEAD_A;
+        const host = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            addressedProject: () => Effect.undefined,
+            summary: (input) =>
+              input.number === 90 && summaryMode === "fail"
+                ? summaryFailure()
+                : Effect.succeed({
+                    projectId: input.projectId,
+                    repository: input.repository,
+                    number: input.number,
+                    provider: SourceControlProviderKind.make("github"),
+                    title: `PR ${input.number}`,
+                    url: `https://github.com/${input.repository}/pull/${input.number}`,
+                    state: "open" as const,
+                    isDraft: false,
+                    checksState: "passing" as const,
+                    headBranch: "feature",
+                    baseBranch: "main",
+                    updatedAt: "2026-10-02T12:00:00.000Z",
+                  }),
+            invalidate: () => Effect.void,
+            watchFingerprint: () => Effect.succeed(null),
+            detail: (input) =>
+              Effect.gen(function* () {
+                if (input.number === 90 && !heldOnce) {
+                  heldOnce = true;
+                  yield* Deferred.succeed(detailEntered, undefined);
+                  yield* Deferred.await(releaseDetail);
+                }
+                return {
+                  ...watchedPullRequestDetail({
+                    projectId,
+                    number: input.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  headSha,
+                  checks: greenChecks,
+                };
+              }),
+            activity: (input) =>
+              Effect.succeed({
+                comments: input.number === 91 ? [remark] : [],
+                commentCount: input.number === 91 ? 1 : 0,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              }),
+          }),
+        );
+        const watches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+          Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
+        );
+        const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+        yield* watches.setWatching({
+          threadId: raceThread,
+          target: target90,
+          watching: true,
+          until: "checks",
+        });
+        yield* watches.setWatching({
+          threadId: raceThread,
+          target: target91,
+          watching: true,
+          until: "checks",
+        });
+        const sweepFiber = yield* Effect.forkChild(reactor.sweep);
+        yield* Deferred.await(detailEntered);
+        yield* watches.setWatching({
+          threadId: raceThread,
+          target: target90,
+          watching: true,
+          until: "merged",
+        });
+        yield* Deferred.succeed(releaseDetail, undefined);
+        yield* Fiber.join(sweepFiber);
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(raceThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#91: new comments"],
+        );
+        yield* watches.setWatching({ threadId: raceThread, target: target90, watching: false });
+        yield* watches.setWatching({ threadId: raceThread, target: target91, watching: false });
+
+        // 2. Rewatch after baselining keeps known prior head quiet; unbaselined stop + passing
+        // summary does not inherit the failed-start wake; late checks-reopen keeps it intact.
+        const rewatchThread = yield* create("pr-watch-failed-summary-rewatch");
+        yield* watches.setWatching({
+          threadId: rewatchThread,
+          target: target90,
+          watching: true,
+          until: "checks",
+        });
+        yield* watches.setWatching({
+          threadId: rewatchThread,
+          target: target90,
+          watching: false,
+        });
+        summaryMode = "passing";
+        yield* TestClock.adjust("1 minute");
+        yield* watches.setWatching({
+          threadId: rewatchThread,
+          target: target90,
+          watching: true,
+          until: "checks",
+        });
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(rewatchThread, ["messages"])).messages,
+          [],
+        );
+
+        yield* watches.setWatching({
+          threadId: rewatchThread,
+          target: target90,
+          watching: false,
+        });
+        summaryMode = "fail";
+        yield* TestClock.adjust("1 minute");
+        yield* watches.setWatching({
+          threadId: rewatchThread,
+          target: target90,
+          watching: true,
+          until: "checks",
+        });
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(rewatchThread, ["messages"])).messages,
+          [],
+        );
+        headSha = HEAD_B;
+        yield* TestClock.adjust("10 minutes");
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(rewatchThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#90: checks passed"],
+        );
+        yield* watches.setWatching({
+          threadId: rewatchThread,
+          target: target90,
+          watching: false,
+        });
+
+        // 3. checks-reopen before the first detail read does not erase notifyBaselineChecks.
+        const reopenThread = yield* create("pr-watch-failed-summary-reopen");
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.link",
+          commandId: CommandId.make(`${reopenThread}-link`),
+          threadId: reopenThread,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 90,
+          url: target90.url,
+          source: "manual",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: CommandId.make(`${reopenThread}-snap`),
+          threadId: reopenThread,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 90,
+          snapshot: {
+            state: "open",
+            title: "PR 90",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: null,
+            syncedAt: "2026-10-01T12:00:00.000Z",
+            checksState: "pending",
+          },
+          stack: null,
+        });
+        yield* watches.setWatching({
+          threadId: reopenThread,
+          target: target90,
+          watching: true,
+          until: "checks",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${reopenThread}-reopen`),
+          threadId: reopenThread,
+        });
+        yield* reactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(reopenThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#90: checks passed"],
+        );
+        yield* watches.setWatching({
+          threadId: reopenThread,
+          target: target90,
+          watching: false,
+        });
+        yield* worker.drain();
+      }),
+  );
+
+  it.effect(
+    "revalidates queued failed-start wakes and rejects duplicate baseline sync dispatches",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectId = ProjectId.make("pr-watch-failed-summary-queue-project");
+        yield* seedProject({
+          projectId,
+          title: "Queued failed-start wake",
+          workspaceRoot: "/workspace/failed-summary-queue",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 90 };
+        const target = { url: "https://github.com/pingdotgg/t3code/pull/90" };
+
+        for (const mode of ["deliver", "unwatch", "newer-head", "replace"] as const) {
+          const threadId = ThreadId.make(`pr-watch-failed-summary-queue-${mode}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-create`),
+            threadId,
+            projectId,
+            title: threadId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          let head = HEAD_A;
+          const host = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              addressedProject: () => Effect.undefined,
+              summary: summaryFailure,
+              invalidate: () => Effect.void,
+              watchFingerprint: () => Effect.succeed(null),
+              detail: () =>
+                Effect.sync(() => ({
+                  ...watchedPullRequestDetail({
+                    projectId,
+                    number: 90,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  headSha: head,
+                  checks: greenChecks,
+                })),
+              activity: () =>
+                Effect.succeed({
+                  comments: [],
+                  commentCount: 0,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                }),
+            }),
+          );
+          const watches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+            Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
+          );
+          const reactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(host));
+          yield* watches.setWatching({ threadId, target, watching: true, until: "checks" });
+          const startedWatch = (yield* orchestrator.getThreadShell(threadId))!.pullRequests![0]!
+            .watch!;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}-active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}-active`),
+            text: "Active work",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* reactor.sweep;
+          yield* TestClock.adjust("10 minutes");
+          yield* reactor.sweep;
+
+          // A late duplicate sync trying to consume notifyBaselineChecks again is rejected.
+          const duplicate = yield* orchestrator
+            .dispatch({
+              type: "thread.pull-request-watch.sync",
+              commandId: CommandId.make(`${threadId}-dup-baseline`),
+              threadId,
+              ...key,
+              startedAt: startedWatch.startedAt,
+              watch: {
+                ...startedWatch,
+                headSha: HEAD_A,
+                passed: true,
+                passedChecks: ["alpha", "beta"],
+                checksPending: false,
+                awaitingBaseline: undefined,
+                notifyBaselineChecks: undefined,
+              },
+              baselineChecksWake: true,
+              wake: {
+                messageId: MessageId.make(`${threadId}-dup-wake`),
+                text: "Duplicate wake",
+                notification: {
+                  source: { kind: "monitor" },
+                  outcome: "completed",
+                  summary: "#90: checks passed",
+                },
+              },
+            })
+            .pipe(Effect.flip);
+          assert.equal(duplicate._tag, "OrchestratorDispatchError");
+
+          const mid = yield* orchestrator.getThreadProjection(threadId);
+          const monitorMessages = mid.messages.filter(
+            (message) => message.notification?.source.kind === "monitor",
+          );
+          assert.lengthOf(monitorMessages, 1);
+          const activeRun = mid.runs.find((run) => run.status === "starting")!;
+          const wakeRun = mid.runs.find((run) => run.userMessageId === monitorMessages[0]!.id)!;
+          assert.equal(wakeRun.status, "queued");
+
+          if (mode === "unwatch") {
+            yield* watches.setWatching({ threadId, target, watching: false });
+          } else if (mode === "replace") {
+            yield* watches.setWatching({ threadId, target, watching: false });
+            yield* TestClock.adjust("1 minute");
+            yield* watches.setWatching({ threadId, target, watching: true, until: "checks" });
+          } else if (mode === "newer-head") {
+            head = HEAD_B;
+            yield* TestClock.adjust("10 minutes");
+            yield* reactor.sweep;
+          }
+
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            commandId: CommandId.make(`${threadId}-complete-active`),
+            events: [
+              {
+                id: EventId.make(`${threadId}-complete-active`),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...activeRun, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const end = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            end.runs.find((run) => run.id === wakeRun.id)?.status,
+            mode === "deliver" ? "starting" : "cancelled",
+          );
+          yield* watches.setWatching({ threadId, target, watching: false });
+        }
+      }),
+  );
+
+  it.effect(
+    "carries failed-start obligation across mixed settlement, headless retries, mid-pending rewatch, and stale sync",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("pr-watch-failed-summary-mixed-project");
+        yield* seedProject({
+          projectId,
+          title: "Failed start mixed settlement",
+          workspaceRoot: "/workspace/failed-summary-mixed",
+          defaultModelSelection: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+        });
+        const key = { host: "github.com", repository: "pingdotgg/t3code", number: 90 };
+        const target = { url: "https://github.com/pingdotgg/t3code/pull/90" };
+        const create = (id: string) => {
+          const threadId = ThreadId.make(id);
+          return orchestrator
+            .dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${id}-create`),
+              threadId,
+              projectId,
+              title: id,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            })
+            .pipe(Effect.as(threadId));
+        };
+        const reqCheck = {
+          name: "req",
+          status: "success" as const,
+          required: true,
+          description: null,
+          url: null,
+        };
+        const optFail = {
+          name: "opt",
+          status: "failure" as const,
+          description: null,
+          url: null,
+        };
+        const placeholder = {
+          name: "Workflow approval status",
+          status: "pending" as const,
+          description: null,
+          url: null,
+          placeholder: true,
+        };
+
+        // 1. Mixed required-green + optional-failure + pending wakes once on settlement for both
+        // unlinked and passing-snapshot links, stays quiet on restart, and preserves pending-snap
+        // immediate failure wakes on trustworthy reads.
+        for (const mode of ["none", "passing", "pending"] as const) {
+          const threadId = yield* create(`pr-watch-mixed-${mode}`);
+          if (mode !== "none") {
+            yield* orchestrator.dispatch({
+              type: "thread.pull-request.link",
+              commandId: CommandId.make(`${threadId}-link`),
+              threadId,
+              ...key,
+              url: target.url,
+              source: "manual",
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.pull-request-link.sync",
+              commandId: CommandId.make(`${threadId}-snap`),
+              threadId,
+              ...key,
+              snapshot: {
+                state: "open",
+                title: "PR 90",
+                headBranch: "feature",
+                baseBranch: "main",
+                isDraft: false,
+                updatedAt: null,
+                syncedAt: "2026-10-01T12:00:00.000Z",
+                checksState: mode,
+              },
+              stack: null,
+            });
+          }
+          let step: "pending" | "settled" = "pending";
+          const host = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              addressedProject: () => Effect.undefined,
+              summary: summaryFailure,
+              invalidate: () => Effect.void,
+              watchFingerprint: () => Effect.succeed(null),
+              detail: () =>
+                Effect.sync(() => ({
+                  ...watchedPullRequestDetail({
+                    projectId,
+                    number: 90,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  headSha: HEAD_A,
+                  checks: [
+                    reqCheck,
+                    optFail,
+                    {
+                      name: "other",
+                      status: step === "pending" ? ("pending" as const) : ("success" as const),
+                      description: null,
+                      url: null,
+                    },
+                  ],
+                })),
+              activity: () =>
+                Effect.succeed({
+                  comments: [],
+                  commentCount: 0,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                }),
+            }),
+          );
+          const watches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+            Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(host))),
+          );
+          const makeReactor = () => PullRequestWatchReactor.make.pipe(Effect.provide(host));
+          let reactor = yield* makeReactor();
+          yield* watches.setWatching({ threadId, target, watching: true, until: "checks" });
+
+          yield* reactor.sweep;
+          yield* worker.drain();
+          const summariesOf = () =>
+            Effect.map(orchestrator.getThreadRecords(threadId, ["messages"]), ({ messages }) =>
+              messages.flatMap((message) => message.notification?.summary ?? []),
+            );
+          if (mode === "pending") {
+            assert.deepEqual(yield* summariesOf(), ["#90: checks failed"]);
+            assert.isUndefined(
+              (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch
+                ?.notifyBaselineChecks,
+            );
+          } else {
+            assert.deepEqual(yield* summariesOf(), []);
+            assert.isTrue(
+              (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch
+                ?.notifyBaselineChecks,
+            );
+          }
+
+          step = "settled";
+          yield* TestClock.adjust("10 minutes");
+          yield* reactor.sweep;
+          yield* worker.drain();
+          const expected = mode === "pending" ? ["#90: checks failed"] : ["#90: checks finished"];
+          assert.deepEqual(yield* summariesOf(), expected);
+          assert.isUndefined(
+            (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch
+              ?.notifyBaselineChecks,
+          );
+
+          // Fresh reactor replay stays quiet and a stale sync cannot re-arm notifyBaselineChecks.
+          reactor = yield* makeReactor();
+          yield* TestClock.adjust("10 minutes");
+          yield* reactor.sweep;
+          yield* worker.drain();
+          assert.deepEqual(yield* summariesOf(), expected);
+          const settledWatch = (yield* orchestrator.getThreadShell(threadId))!.pullRequests![0]!
+            .watch!;
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-stale-rearm`),
+            threadId,
+            ...key,
+            startedAt: settledWatch.startedAt,
+            watch: { ...settledWatch, notifyBaselineChecks: true },
+          });
+          assert.isUndefined(
+            (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch
+              ?.notifyBaselineChecks,
+          );
+          yield* watches.setWatching({ threadId, target, watching: false });
+          yield* worker.drain();
+        }
+
+        // 2. Mid-watch headless read under unchanged coversDetail fingerprint retries once and
+        // stops polling after the trusted head notifies.
+        const fpThread = yield* create("pr-watch-headless-fp");
+        let fpStep: "pending" | "headless" | "green" = "pending";
+        let fpStatus = "s1";
+        let detailReads = 0;
+        const fpHost = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            addressedProject: () => Effect.undefined,
+            summary: summaryFailure,
+            invalidate: () => Effect.void,
+            watchFingerprint: () =>
+              Effect.sync(() => ({ status: fpStatus, remarks: "r1", coversDetail: true })),
+            detail: () =>
+              Effect.sync(() => {
+                detailReads += 1;
+                const base = watchedPullRequestDetail({
+                  projectId,
+                  number: 90,
+                  at: "2026-10-02T12:00:00.000Z",
+                });
+                if (fpStep === "headless") {
+                  const { headSha: _missing, ...withoutHead } = base;
+                  return { ...withoutHead, checks: greenChecks };
+                }
+                return {
+                  ...base,
+                  headSha: HEAD_A,
+                  checks:
+                    fpStep === "pending"
+                      ? [
+                          greenChecks[0]!,
+                          {
+                            name: "beta",
+                            status: "pending" as const,
+                            description: null,
+                            url: null,
+                          },
+                        ]
+                      : greenChecks,
+                };
+              }),
+            activity: () =>
+              Effect.succeed({
+                comments: [],
+                commentCount: 0,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              }),
+          }),
+        );
+        const fpWatches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+          Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(fpHost))),
+        );
+        const fpReactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(fpHost));
+        yield* fpWatches.setWatching({
+          threadId: fpThread,
+          target,
+          watching: true,
+          until: "checks",
+        });
+        yield* fpReactor.sweep;
+        yield* fpReactor.sweep;
+        assert.equal(detailReads, 1);
+
+        fpStatus = "s2";
+        fpStep = "headless";
+        yield* fpReactor.sweep;
+        yield* worker.drain();
+        assert.equal(detailReads, 2);
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(fpThread, ["messages"])).messages,
+          [],
+        );
+
+        // Same fingerprint retries because the last read lacked headSha.
+        fpStep = "green";
+        yield* fpReactor.sweep;
+        yield* worker.drain();
+        assert.equal(detailReads, 3);
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(fpThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#90: checks passed"],
+        );
+        yield* fpReactor.sweep;
+        assert.equal(detailReads, 3);
+        yield* fpWatches.setWatching({ threadId: fpThread, target, watching: false });
+        yield* worker.drain();
+
+        // 3. Rewatch mid-pending preserves failed-start obligation only on another failed summary,
+        // and late `until: "merged"` during mixed settlement rejects the stale baseline wake.
+        for (const rewatchMode of ["fault", "passing", "late-merged"] as const) {
+          const threadId = yield* create(`pr-watch-mid-rewatch-${rewatchMode}`);
+          let phase: "pending" | "settled" = "pending";
+          let summaryMode: "fault" | "passing" = "fault";
+          const detailEntered = yield* Deferred.make<void>();
+          const releaseDetail = yield* Deferred.make<void>();
+          let held = false;
+          const rwHost = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              addressedProject: () => Effect.undefined,
+              summary: (input) =>
+                summaryMode === "fault"
+                  ? summaryFailure()
+                  : Effect.succeed({
+                      projectId: input.projectId,
+                      repository: input.repository,
+                      number: input.number,
+                      provider: SourceControlProviderKind.make("github"),
+                      title: "PR 90",
+                      url: target.url,
+                      state: "open" as const,
+                      isDraft: false,
+                      checksState: "passing" as const,
+                      headBranch: "feature",
+                      baseBranch: "main",
+                      updatedAt: "2026-10-02T12:00:00.000Z",
+                    }),
+              invalidate: () => Effect.void,
+              watchFingerprint: () => Effect.succeed(null),
+              detail: () =>
+                Effect.gen(function* () {
+                  if (rewatchMode === "late-merged" && phase === "settled" && !held) {
+                    held = true;
+                    yield* Deferred.succeed(detailEntered, undefined);
+                    yield* Deferred.await(releaseDetail);
+                  }
+                  return {
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 90,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    headSha: HEAD_A,
+                    checks: [
+                      reqCheck,
+                      optFail,
+                      {
+                        name: "other",
+                        status: phase === "pending" ? ("pending" as const) : ("success" as const),
+                        description: null,
+                        url: null,
+                      },
+                    ],
+                  };
+                }),
+              activity: () =>
+                Effect.succeed({
+                  comments: [],
+                  commentCount: 0,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                }),
+            }),
+          );
+          const rwWatches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+            Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(rwHost))),
+          );
+          const rwReactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(rwHost));
+          yield* rwWatches.setWatching({ threadId, target, watching: true, until: "checks" });
+          yield* rwReactor.sweep;
+
+          if (rewatchMode !== "late-merged") {
+            yield* rwWatches.setWatching({ threadId, target, watching: false });
+            summaryMode = rewatchMode;
+            yield* TestClock.adjust("1 minute");
+            yield* rwWatches.setWatching({ threadId, target, watching: true, until: "checks" });
+          }
+
+          phase = "settled";
+          yield* TestClock.adjust("10 minutes");
+          if (rewatchMode === "late-merged") {
+            const sweepFiber = yield* Effect.forkChild(rwReactor.sweep);
+            yield* Deferred.await(detailEntered);
+            yield* rwWatches.setWatching({ threadId, target, watching: true, until: "merged" });
+            yield* Deferred.succeed(releaseDetail, undefined);
+            yield* Fiber.join(sweepFiber);
+            yield* TestClock.adjust("10 minutes");
+            yield* rwReactor.sweep;
+          } else {
+            yield* rwReactor.sweep;
+          }
+          yield* worker.drain();
+          assert.deepEqual(
+            (yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages.flatMap(
+              (message) => message.notification?.summary ?? [],
+            ),
+            rewatchMode === "fault" ? ["#90: checks finished"] : [],
+          );
+          yield* rwWatches.setWatching({ threadId, target, watching: false });
+          yield* worker.drain();
+        }
+
+        // 4. Placeholder on A then partial failure on B stays quiet until complete B settles.
+        const partialThread = yield* create("pr-watch-partial-head-change");
+        let partialPhase: "part-a" | "part-b" | "settled-b" = "part-a";
+        const partialHost = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            addressedProject: () => Effect.undefined,
+            summary: summaryFailure,
+            invalidate: () => Effect.void,
+            watchFingerprint: () => Effect.succeed(null),
+            detail: () =>
+              Effect.sync(() => ({
+                ...watchedPullRequestDetail({
+                  projectId,
+                  number: 90,
+                  at: "2026-10-02T12:00:00.000Z",
+                }),
+                headSha: partialPhase === "part-a" ? HEAD_A : HEAD_B,
+                checks:
+                  partialPhase === "part-a"
+                    ? [greenChecks[0]!, placeholder]
+                    : partialPhase === "part-b"
+                      ? [
+                          {
+                            name: "alpha",
+                            status: "failure" as const,
+                            description: null,
+                            url: null,
+                          },
+                          placeholder,
+                        ]
+                      : [
+                          greenChecks[0]!,
+                          {
+                            name: "beta",
+                            status: "failure" as const,
+                            description: null,
+                            url: null,
+                          },
+                        ],
+              })),
+            activity: () =>
+              Effect.succeed({
+                comments: [],
+                commentCount: 0,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              }),
+          }),
+        );
+        const partialWatches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+          Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(partialHost))),
+        );
+        const partialReactor = yield* PullRequestWatchReactor.make.pipe(
+          Effect.provide(partialHost),
+        );
+        yield* partialWatches.setWatching({
+          threadId: partialThread,
+          target,
+          watching: true,
+          until: "checks",
+        });
+        for (const phase of ["part-a", "part-b"] as const) {
+          partialPhase = phase;
+          yield* TestClock.adjust("10 minutes");
+          yield* partialReactor.sweep;
+          yield* worker.drain();
+          assert.deepEqual(
+            (yield* orchestrator.getThreadRecords(partialThread, ["messages"])).messages,
+            [],
+          );
+        }
+        partialPhase = "settled-b";
+        yield* TestClock.adjust("10 minutes");
+        yield* partialReactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(partialThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#90: checks failed, checks finished"],
+        );
+        yield* partialWatches.setWatching({
+          threadId: partialThread,
+          target,
+          watching: false,
+        });
+        yield* worker.drain();
+
+        // 5. Positively observable checks-reopen while a failed-start detail read is held drops
+        // the stale head A wake, preserves the cleared checksPending answer, delivers fresh B or
+        // unchanged A once (including across restart), preserves remarks and sibling PRs, and
+        // stays a no-op when no checksPending answer cleared.
+        for (const variant of [
+          "linked-green-b",
+          "linked-fail-b",
+          "linked-green-stay-a",
+          "new-noop-b",
+        ] as const) {
+          const pushThread = yield* create(`pr-watch-push-${variant}`);
+          if (variant !== "new-noop-b") {
+            yield* orchestrator.dispatch({
+              type: "thread.pull-request.link",
+              commandId: CommandId.make(`${pushThread}-link`),
+              threadId: pushThread,
+              ...key,
+              url: target.url,
+              source: "manual",
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.pull-request-link.sync",
+              commandId: CommandId.make(`${pushThread}-snap`),
+              threadId: pushThread,
+              ...key,
+              snapshot: {
+                state: "open",
+                title: "PR 90",
+                headBranch: "feature",
+                baseBranch: "main",
+                isDraft: false,
+                updatedAt: null,
+                syncedAt: "2026-10-01T12:00:00.000Z",
+                checksState: "pending",
+              },
+              stack: null,
+            });
+          }
+          const entered = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          let readCount = 0;
+          const pushHost = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              addressedProject: () => Effect.undefined,
+              summary: summaryFailure,
+              invalidate: () => Effect.void,
+              watchFingerprint: () => Effect.succeed(null),
+              detail: () =>
+                Effect.gen(function* () {
+                  const first = readCount++ === 0;
+                  if (first) {
+                    yield* Deferred.succeed(entered, undefined);
+                    yield* Deferred.await(release);
+                  }
+                  const nextHead = variant === "linked-green-stay-a" ? HEAD_A : HEAD_B;
+                  return {
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 90,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    headSha: first ? HEAD_A : nextHead,
+                    checks:
+                      variant === "linked-fail-b"
+                        ? [
+                            greenChecks[0]!,
+                            {
+                              name: "beta",
+                              status: "failure" as const,
+                              description: null,
+                              url: null,
+                            },
+                          ]
+                        : greenChecks,
+                  };
+                }),
+              activity: () =>
+                Effect.succeed({
+                  comments: [],
+                  commentCount: 0,
+                  commentsTruncated: false,
+                  reviewThreads: [],
+                  commits: [],
+                }),
+            }),
+          );
+          const pushWatches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+            Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(pushHost))),
+          );
+          const makePushReactor = () => PullRequestWatchReactor.make.pipe(Effect.provide(pushHost));
+          let pushReactor = yield* makePushReactor();
+          yield* pushWatches.setWatching({
+            threadId: pushThread,
+            target,
+            watching: true,
+            until: "checks",
+          });
+          const sweepFiber = yield* Effect.forkChild(pushReactor.sweep);
+          yield* Deferred.await(entered);
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-watch.checks-reopen",
+            commandId: CommandId.make(`${pushThread}-reopen`),
+            threadId: pushThread,
+          });
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(sweepFiber);
+          yield* worker.drain();
+          const msgEntries = () =>
+            Effect.map(orchestrator.getThreadRecords(pushThread, ["messages"]), ({ messages }) =>
+              messages.map((message) => [
+                message.notification?.summary ?? null,
+                message.notification?.source.kind === "monitor"
+                  ? (message.notification.source.pullRequest?.headSha ?? null)
+                  : null,
+              ]),
+            );
+          if (variant === "new-noop-b") {
+            assert.deepEqual(yield* msgEntries(), [["#90: checks passed", HEAD_A]]);
+          } else {
+            assert.deepEqual(yield* msgEntries(), []);
+            const reopened = (yield* orchestrator.getThreadShell(pushThread))?.pullRequests?.[0]
+              ?.watch;
+            assert.isUndefined(reopened?.checksPending);
+            assert.isTrue(reopened?.notifyBaselineChecks);
+          }
+
+          yield* TestClock.adjust("10 minutes");
+          yield* pushReactor.sweep;
+          yield* worker.drain();
+          const expectedSummary =
+            variant === "linked-fail-b"
+              ? "#90: checks failed, checks finished"
+              : "#90: checks passed";
+          const expectedFinal =
+            variant === "new-noop-b"
+              ? [
+                  ["#90: checks passed", HEAD_A],
+                  ["#90: checks passed", HEAD_B],
+                ]
+              : [[expectedSummary, variant === "linked-green-stay-a" ? HEAD_A : HEAD_B]];
+          assert.deepEqual(yield* msgEntries(), expectedFinal);
+
+          pushReactor = yield* makePushReactor();
+          yield* TestClock.adjust("10 minutes");
+          yield* pushReactor.sweep;
+          yield* worker.drain();
+          assert.deepEqual(yield* msgEntries(), expectedFinal);
+          yield* pushWatches.setWatching({ threadId: pushThread, target, watching: false });
+          yield* worker.drain();
+        }
+
+        // 6. Observable checks-reopen during a multi-PR pass preserves sibling PR #91 news now
+        // and preserves PR #90's independent comment for the next fresh read on B.
+        const multiPushThread = yield* create("pr-watch-multi-push");
+        const target91 = { url: "https://github.com/pingdotgg/t3code/pull/91" };
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.link",
+          commandId: CommandId.make(`${multiPushThread}-link-90`),
+          threadId: multiPushThread,
+          ...key,
+          url: target.url,
+          source: "manual",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: CommandId.make(`${multiPushThread}-snap-90`),
+          threadId: multiPushThread,
+          ...key,
+          snapshot: {
+            state: "open",
+            title: "PR 90",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: null,
+            syncedAt: "2026-10-01T12:00:00.000Z",
+            checksState: "pending",
+          },
+          stack: null,
+        });
+        const remark90: PullRequestComment = {
+          id: "multi-push-90-comment",
+          kind: "review-comment",
+          author: { login: "reviewer", name: null, avatarUrl: null },
+          body: "Check PR 90 comment.",
+          createdAt: "2999-01-01T00:00:01.000Z",
+          url: null,
+          path: "src/a.ts",
+          reviewState: null,
+        };
+        const remark91: PullRequestComment = {
+          id: "multi-push-91-comment",
+          kind: "review-comment",
+          author: { login: "reviewer", name: null, avatarUrl: null },
+          body: "Check PR 91 comment.",
+          createdAt: "2999-01-01T00:00:01.000Z",
+          url: null,
+          path: "src/b.ts",
+          reviewState: null,
+        };
+        const enteredMulti = yield* Deferred.make<void>();
+        const releaseMulti = yield* Deferred.make<void>();
+        let reads90 = 0;
+        const multiHost = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PullRequestService.PullRequestService)({
+            addressedProject: () => Effect.undefined,
+            summary: (input) =>
+              input.number === 90
+                ? summaryFailure()
+                : Effect.succeed({
+                    projectId: input.projectId,
+                    repository: input.repository,
+                    number: input.number,
+                    provider: SourceControlProviderKind.make("github"),
+                    title: `PR ${input.number}`,
+                    url: target91.url,
+                    state: "open" as const,
+                    isDraft: false,
+                    checksState: "passing" as const,
+                    headBranch: "feature-91",
+                    baseBranch: "main",
+                    updatedAt: "2026-10-02T12:00:00.000Z",
+                  }),
+            invalidate: () => Effect.void,
+            watchFingerprint: () => Effect.succeed(null),
+            detail: (input) =>
+              Effect.gen(function* () {
+                const first90 = input.number === 90 && reads90++ === 0;
+                if (first90) {
+                  yield* Deferred.succeed(enteredMulti, undefined);
+                  yield* Deferred.await(releaseMulti);
+                }
+                return {
+                  ...watchedPullRequestDetail({
+                    projectId,
+                    number: input.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  headSha: input.number === 90 ? (first90 ? HEAD_A : HEAD_B) : HEAD_A,
+                  checks: greenChecks,
+                };
+              }),
+            activity: (input) =>
+              Effect.succeed({
+                comments: input.number === 90 ? [remark90] : [remark91],
+                commentCount: 1,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              }),
+          }),
+        );
+        const multiWatches = yield* PullRequestWatchService.PullRequestWatchService.pipe(
+          Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(multiHost))),
+        );
+        const multiReactor = yield* PullRequestWatchReactor.make.pipe(Effect.provide(multiHost));
+        yield* multiWatches.setWatching({
+          threadId: multiPushThread,
+          target,
+          watching: true,
+          until: "checks",
+        });
+        yield* multiWatches.setWatching({
+          threadId: multiPushThread,
+          target: target91,
+          watching: true,
+          until: "checks",
+        });
+        const multiFiber = yield* Effect.forkChild(multiReactor.sweep);
+        yield* Deferred.await(enteredMulti);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${multiPushThread}-reopen`),
+          threadId: multiPushThread,
+        });
+        yield* Deferred.succeed(releaseMulti, undefined);
+        yield* Fiber.join(multiFiber);
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(multiPushThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#91: new comments"],
+        );
+        yield* TestClock.adjust("10 minutes");
+        yield* multiReactor.sweep;
+        yield* worker.drain();
+        assert.deepEqual(
+          (yield* orchestrator.getThreadRecords(multiPushThread, ["messages"])).messages.flatMap(
+            (message) => message.notification?.summary ?? [],
+          ),
+          ["#91: new comments", "#90: checks passed, new comments"],
+        );
+        yield* multiWatches.setWatching({ threadId: multiPushThread, target, watching: false });
+        yield* multiWatches.setWatching({
+          threadId: multiPushThread,
+          target: target91,
+          watching: false,
+        });
+        yield* worker.drain();
+      }),
+  );
+});

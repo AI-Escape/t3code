@@ -11,6 +11,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -19,13 +20,18 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import { deployedSha, isProductionRun } from "./T4ReleaseWatch.ts";
-import { isRetired, stateOf } from "./T4Threads.ts";
+import { hasBlockingRuntimeRequest, isRetired, stateOf } from "./T4Threads.ts";
 import * as T4Releases from "./T4Releases.ts";
 import * as T4Store from "./T4Store.ts";
 
 const META_KEY = "workflow-run-watches";
 const MAX_AGE_MS = 6 * 3600_000;
+/** Hard ceiling past MAX_AGE_MS so an undeliverable watch never polls GitHub forever (AI-470). */
+const HARD_MAX_AGE_MS = 8 * 3600_000;
+const RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
 const MAX_PER_THREAD = 10;
+
+const isRateLimitText = (text: string) => /rate limit|secondary rate limit/i.test(text);
 
 const Watch = Schema.Struct({
   threadId: Schema.String,
@@ -236,6 +242,14 @@ const make = Effect.gen(function* () {
   const processes = yield* ProcessRunner.ProcessRunner;
   // The tool adds while the job removes; one writer at a time.
   const lock = yield* Semaphore.make(1);
+  // Pause sweeps briefly when GitHub reports REST rate-limit exhaustion (AI-470).
+  const rateLimitedUntil = yield* Ref.make(0);
+  const noteRateLimit = (text: string) =>
+    isRateLimitText(text)
+      ? Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) => Ref.set(rateLimitedUntil, now + RATE_LIMIT_BACKOFF_MS)),
+        )
+      : Effect.void;
 
   const load = store.meta(META_KEY).pipe(
     Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeWatches(text))),
@@ -269,9 +283,9 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError((cause) => new T4RunWatchError({ message: String(cause) })));
     if (result.timedOut || result.code !== 0) {
-      return yield* new T4RunWatchError({
-        message: (result.stderr || result.stdout).trim().slice(0, 400) || "gh run view failed",
-      });
+      const message = (result.stderr || result.stdout).trim().slice(0, 400) || "gh run view failed";
+      yield* noteRateLimit(message);
+      return yield* new T4RunWatchError({ message });
     }
     const run = yield* decodeRunView(result.stdout).pipe(
       Effect.mapError(() => new T4RunWatchError({ message: "gh run view returned no run" })),
@@ -328,9 +342,9 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError((cause) => new T4RunWatchError({ message: String(cause) })));
     if (result.timedOut || result.code !== 0) {
-      return yield* new T4RunWatchError({
-        message: (result.stderr || result.stdout).trim().slice(0, 400) || "gh run list failed",
-      });
+      const message = (result.stderr || result.stdout).trim().slice(0, 400) || "gh run list failed";
+      yield* noteRateLimit(message);
+      return yield* new T4RunWatchError({ message });
     }
     return yield* decodeRunList(result.stdout).pipe(
       Effect.mapError(() => new T4RunWatchError({ message: "gh run list returned no runs" })),
@@ -419,6 +433,30 @@ const make = Effect.gen(function* () {
     const next: Array<CommitWatch> = [];
     const dispatches = new Map<string, ReadonlyArray<RunItem> | null>();
     for (const w of list) {
+      const expired = now - w.since > MAX_AGE_MS;
+      const hardExpired = now - w.since > HARD_MAX_AGE_MS;
+      // Already expired with finished runs held: retry delivery without re-polling GitHub (AI-470).
+      if (expired && (w.held?.length ?? 0) > 0) {
+        const accepted = yield* post(
+          w,
+          [
+            `WORKFLOW RUNS finished for commit ${w.commit.slice(0, 10)}:`,
+            ...(w.held ?? []),
+            (w.quietRuns ?? 0) > 0 ? `(${w.quietRuns} more skipped or cancelled.)` : null,
+            "The watch ended after six hours. Check unfinished runs before continuing.",
+            w.note ? `Your note: ${w.note}` : null,
+          ]
+            .filter((line) => line !== null)
+            .join("\n"),
+          w.reported.join(","),
+        );
+        if (!accepted && !hardExpired) next.push(w);
+        continue;
+      }
+      if (now < (yield* Ref.get(rateLimitedUntil))) {
+        if (!hardExpired) next.push(w);
+        continue;
+      }
       const repo = w.repository ?? w.cwd ?? "";
       const head = yield* headRuns(w.commit, w.repository, w.cwd).pipe(
         Effect.orElseSucceed(() => null),
@@ -430,17 +468,17 @@ const make = Effect.gen(function* () {
         dispatches.set(repo, recent?.filter(isProductionRun) ?? null);
       }
       const dispatched = dispatches.get(repo);
-      const expired = now - w.since > MAX_AGE_MS;
       if (!head) {
-        if (
-          !expired ||
-          !(yield* post(
+        if (!expired) {
+          next.push(w);
+        } else {
+          const accepted = yield* post(
             w,
             `The watch on every run for commit ${w.commit.slice(0, 10)} ended after six hours: GitHub's run list for it could not be read. Check it with \`ci runs\` and watch again if it should still be followed.`,
             "unreadable",
-          ))
-        )
-          next.push(w);
+          );
+          if (!accepted && !hardExpired) next.push(w);
+        }
         continue;
       }
       const matching = dispatched?.filter((run) => deployedSha(run) === w.commit) ?? [];
@@ -524,14 +562,16 @@ const make = Effect.gen(function* () {
           reported.join(","),
         );
         if (!accepted) {
-          next.push({
-            ...w,
-            reported,
-            held,
-            quietRuns,
-            lastActivity,
-            backendPending: !!backendPending,
-          });
+          if (!hardExpired) {
+            next.push({
+              ...w,
+              reported,
+              held,
+              quietRuns,
+              lastActivity,
+              backendPending: !!backendPending,
+            });
+          }
           continue;
         }
         posted = true;
@@ -554,7 +594,7 @@ const make = Effect.gen(function* () {
           "skipped:" + reported.join(","),
         );
         if (!accepted) {
-          next.push({ ...w, reported, quietRuns, lastActivity });
+          if (!hardExpired) next.push({ ...w, reported, quietRuns, lastActivity });
           continue;
         }
         posted = true;
@@ -585,7 +625,7 @@ const make = Effect.gen(function* () {
               .join("\n"),
             "timeout",
           );
-          if (!accepted) next.push(w);
+          if (!accepted && !hardExpired) next.push(w);
         }
         continue;
       }
@@ -672,7 +712,7 @@ const make = Effect.gen(function* () {
       const target = yield* threads.getThreadShell(ThreadId.make(w.threadId));
       if (!target || target.deletedAt !== null || isRetired(target)) return true;
       if (
-        target.pendingRuntimeRequest ||
+        hasBlockingRuntimeRequest(target) ||
         stateOf(target, yield* Clock.currentTimeMillis) === "snoozed"
       )
         return false;
@@ -698,20 +738,27 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const done = new Set<Watch>();
     for (const w of watches) {
+      const hardExpired = now - w.since > HARD_MAX_AGE_MS;
+      if (now < (yield* Ref.get(rateLimitedUntil))) {
+        if (hardExpired) done.add(w);
+        continue;
+      }
       const run = yield* view(w.runId, w.repository, w.cwd).pipe(Effect.orElseSucceed(() => null));
       if (!run || run.status !== "completed") {
-        if (
-          now - w.since > MAX_AGE_MS &&
-          (yield* post(
+        if (now - w.since > MAX_AGE_MS) {
+          const accepted = yield* post(
             w,
             `WORKFLOW RUN #${w.runId} did not finish within six hours. Check it with \`ci run ${w.runId}\` and watch again if needed.`,
             "timeout",
-          ))
-        )
-          done.add(w);
+          );
+          if (accepted || hardExpired) done.add(w);
+        }
         continue;
       }
-      if (!(yield* post(w, finishedMessage(w, run), "complete"))) continue;
+      if (!(yield* post(w, finishedMessage(w, run), "complete"))) {
+        if (hardExpired) done.add(w);
+        continue;
+      }
       done.add(w);
       yield* Effect.logInfo("t4.workflow-run-finished", {
         threadId: w.threadId,

@@ -155,6 +155,7 @@ const make = Effect.gen(function* () {
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
+    let notifyBaselineChecksAtStart = false;
     if (watching && !wasWatching) {
       const read = yield* pullRequests
         .summary(
@@ -182,6 +183,7 @@ const make = Effect.gen(function* () {
           ? undefined
           : read.checksState !== "passing" && read.checksState !== "failing";
       checksStateAtStart = read?.checksState ?? undefined;
+      notifyBaselineChecksAtStart = read === undefined && input.until !== "merged";
     }
     if (watching && (stoppedBy.get(callKey) ?? 0) > call) {
       const current = yield* requireThread(thread.id);
@@ -217,6 +219,7 @@ const make = Effect.gen(function* () {
         ...(watching && checksPendingAtStart !== undefined
           ? { checksPending: checksPendingAtStart }
           : {}),
+        ...(watching && notifyBaselineChecksAtStart ? { notifyBaselineChecks: true } : {}),
       })
       .pipe(
         Effect.catchCause((cause) =>

@@ -19,12 +19,17 @@ const harness = () => {
   const runs = new Map<string, Record<string, unknown>>();
   const listed: Array<string> = [];
   const settled = new Set<string>();
-  const state = { listFails: false, deliveryFailures: 0 };
+  const pendingByThread = new Map<string, Record<string, unknown>>();
+  const state = {
+    listFails: false,
+    listError: "failed to determine base repo",
+    deliveryFailures: 0,
+  };
   const layer = T4RunWatch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(T4Store.T4Store)({
-          meta: (key: string) => Effect.succeed(meta.get(key)),
+          meta: (key: string) => Effect.sync(() => meta.get(key)),
           setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
         }),
         Layer.mock(T4Delivery.T4Delivery)({
@@ -46,6 +51,7 @@ const harness = () => {
               archivedAt: null,
               settledOverride: null,
               settledAt: settled.has(id) ? "2026-11-10T00:00:00.000Z" : null,
+              pendingRuntimeRequest: pendingByThread.get(id) ?? null,
             } as never),
         }),
         Layer.mock(ProcessRunner.ProcessRunner)({
@@ -65,7 +71,7 @@ const harness = () => {
               if (state.listFails)
                 return Effect.succeed({
                   stdout: "",
-                  stderr: "failed to determine base repo",
+                  stderr: state.listError,
                   code: 1,
                   timedOut: false,
                 } as never);
@@ -97,7 +103,7 @@ const harness = () => {
   );
   const use = <A, E>(f: (watch: T4RunWatch.T4RunWatchShape) => Effect.Effect<A, E>) =>
     T4RunWatch.T4RunWatch.pipe(Effect.flatMap(f), Effect.provide(layer));
-  return { meta, delivered, runs, listed, settled, state, use };
+  return { meta, delivered, runs, listed, settled, pendingByThread, state, use };
 };
 
 const input = { threadId: "t4-rm", repository: null, cwd: "/srv/Code/usa-rs", note: null };
@@ -525,4 +531,80 @@ it.effect(
       expect(h.delivered[0]!.text).toContain("watch");
       expect(yield* h.use((w) => w.watchingThreads)).toEqual(new Set());
     }),
+);
+
+it.effect(
+  "delivers wakes while a secret card is open, holds on blocking approvals, and drops past hard expiry (AI-470)",
+  () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set("81", { commit: "1b796c1", displayTitle: "PR #54 CI", status: "in_progress" });
+      h.pendingByThread.set("t-secret", {
+        id: "turn-item:secret-request:td43",
+        kind: "user_input",
+        blocking: true,
+        userOnly: true,
+      });
+      yield* h.use((w) => w.watchCommit({ ...input, threadId: "t-secret", commit: "1b796c1" }));
+      h.runs.set("81", { ...h.runs.get("81"), status: "completed", conclusion: "success" });
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]!.threadId).toBe("t-secret");
+      expect(h.delivered[0]!.text).toContain("PR #54 CI #81: success");
+
+      // Truly blocking approval holds delivery, stops polling GitHub once expired with held results,
+      // and drops unconditionally past the 8-hour hard ceiling.
+      h.runs.set("82", { commit: "2c8a7d2", displayTitle: "PR #55 CI", status: "in_progress" });
+      h.pendingByThread.set("t-blocked", {
+        id: "req-cmd",
+        kind: "command",
+        blocking: true,
+      });
+      yield* h.use((w) => w.watchCommit({ ...input, threadId: "t-blocked", commit: "2c8a7d2" }));
+      h.runs.set("82", { ...h.runs.get("82"), status: "completed", conclusion: "success" });
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered).toHaveLength(1);
+      const blockedCommit = full("2c8a7d2");
+      const listedBeforeExpiry = h.listed.filter((c) => c === blockedCommit).length;
+
+      yield* TestClock.adjust("370 minutes");
+      yield* h.use((w) => w.sweep);
+      // Retried delivery directly from held results without re-polling GitHub for t-blocked.
+      expect(h.listed.filter((c) => c === blockedCommit).length).toBe(listedBeforeExpiry);
+      expect(yield* h.use((w) => w.watchingThreads)).toContain("t-blocked");
+
+      yield* TestClock.adjust("120 minutes");
+      yield* h.use((w) => w.sweep);
+      expect(yield* h.use((w) => w.watchingThreads)).not.toContain("t-blocked");
+    }),
+);
+
+it.effect("backs off sweeps for 5 minutes when GitHub reports rate limit exceeded (AI-470)", () =>
+  Effect.gen(function* () {
+    const h = harness();
+    h.runs.set("90", { commit: "3d9b8e3", displayTitle: "CI", status: "in_progress" });
+    yield* h.use((w) =>
+      Effect.gen(function* () {
+        yield* w.watchCommit({ ...input, commit: "3d9b8e3" });
+        h.state.listFails = true;
+        h.state.listError = "gh: API rate limit exceeded for user ID 1005359 (HTTP 403)";
+        const before = h.listed.length;
+        yield* w.sweep;
+        expect(h.listed.length).toBe(before + 1);
+
+        // Within 5 minutes, sweep skips gh calls completely.
+        yield* TestClock.adjust("2 minutes");
+        yield* w.sweep;
+        expect(h.listed.length).toBe(before + 1);
+
+        // After 5 minutes, sweeps resume normally.
+        h.state.listFails = false;
+        h.runs.set("90", { ...h.runs.get("90"), status: "completed", conclusion: "success" });
+        yield* TestClock.adjust("4 minutes");
+        yield* w.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]!.text).toContain("CI #90: success");
+      }),
+    );
+  }),
 );

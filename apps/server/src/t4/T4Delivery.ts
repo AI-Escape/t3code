@@ -21,7 +21,14 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Config from "./T4Config.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
-import { isRetired, isRunning, isSettled, shortId, stateOf } from "./T4Threads.ts";
+import {
+  hasBlockingRuntimeRequest,
+  isRetired,
+  isRunning,
+  isSettled,
+  shortId,
+  stateOf,
+} from "./T4Threads.ts";
 
 export class T4DeliveryError extends Schema.TaggedError<T4DeliveryError>()("T4DeliveryError", {
   message: Schema.String,
@@ -122,7 +129,7 @@ const make = Effect.gen(function* () {
    */
   const noQuestions: ReadonlyArray<string> = [];
   const pendingQuestions = (target: OrchestrationV2ThreadShell) =>
-    target.pendingRuntimeRequest?.kind !== "user_input"
+    !hasBlockingRuntimeRequest(target) || target.pendingRuntimeRequest?.kind !== "user_input"
       ? Effect.succeed(noQuestions)
       : threadManagement
           .getProjectThreadRecords(
@@ -206,7 +213,7 @@ const make = Effect.gen(function* () {
       (!current ||
         current.deletedAt !== null ||
         isRetired(current) ||
-        current.pendingRuntimeRequest ||
+        hasBlockingRuntimeRequest(current) ||
         stateOf(current, yield* Clock.currentTimeMillis) === "snoozed")
     ) {
       return yield* new T4DeliveryError({ message: "Recipient no longer available" });
