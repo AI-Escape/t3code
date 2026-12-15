@@ -2824,6 +2824,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
             sizes: "Which sizes?",
             note: "Anything else?",
           },
+          answeredBy: "user",
         });
       }
       assert.equal(answered.messages.length, 1);

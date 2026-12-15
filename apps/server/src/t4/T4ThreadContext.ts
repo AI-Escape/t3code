@@ -39,6 +39,7 @@ export interface ContextItem {
     readonly options?: ReadonlyArray<{ readonly label: string }>;
   }>;
   readonly questionAnswer?: {
+    readonly requestId?: string | undefined;
     readonly answers?: Readonly<Record<string, unknown>>;
     readonly answeredBy?: "user" | "agent" | undefined;
   };
@@ -708,6 +709,104 @@ const NEGATIVE_OR_DEFER_OPTION =
 
 const BINARY_APPROVE_OPTION = /^(?:approve|run it)(?:\b|$)/i;
 
+const DIFFERENT_WORK_REF =
+  /\b(?:(?:a|an|the)\s+)?(?:different|another|separate|unrelated|other)\s+(?:issue|ticket|task|pr|feature|milestone|project)\b/i;
+
+const ISSUE_ID_RE = /\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/g;
+
+const FEEDBACK_STOPWORDS = new Set(
+  (
+    "the and for with this that from also please think want need make some small just like very " +
+    "should would could ship build approve revised updated different issue ticket task work " +
+    "other another separate unrelated screen page section block card view check verify implement " +
+    "add remove keep show more less only still into about after before when then than them they " +
+    "have has had are was were been being its our your their her his you can will dont doesnt " +
+    "didnt isnt arent wont not too now out off all one two way use using built option plan " +
+    "design style follow based same kind really maybe little looks look there here what where " +
+    "which while each every both instead rather over under above below thing stuff part step " +
+    "detail details item items done change fix update project feature bug code test review flow " +
+    "actually pretty basically probably specifically reliably consistent simple easy understand " +
+    "immediately sure know yeah lets put putting made give get say says"
+  ).split(" "),
+);
+
+function extractIssueIds(text: string): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const match of text.matchAll(ISSUE_ID_RE)) ids.add(match[0]);
+  return ids;
+}
+
+function stemToken(raw: string): string {
+  const word = raw.toLowerCase();
+  if (word.length >= 6 && word.endsWith("ies")) return `${word.slice(0, -3)}y`;
+  if (word.length >= 6 && word.endsWith("ing")) return word.slice(0, -3);
+  if (word.length >= 6 && word.endsWith("ed")) return word.slice(0, -2);
+  if (word.length >= 5 && word.endsWith("es") && !/(?:ches|shes|xes|zes|sses)$/.test(word)) {
+    return word.slice(0, -1);
+  }
+  if (word.length >= 5 && /(?:ches|shes|xes|zes|sses)$/.test(word)) {
+    return word.slice(0, -2);
+  }
+  if (word.length >= 4 && word.endsWith("s") && !word.endsWith("ss") && word !== "ops") {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
+function extractRawWords(text: string): string[] {
+  return (
+    text
+      .replace(ISSUE_ID_RE, " ")
+      .replaceAll("’", "'")
+      .replaceAll("'", "")
+      .toLowerCase()
+      .match(/[a-z][a-z0-9]{2,}/g) ?? []
+  );
+}
+
+function contentStems(text: string, includeCompounds = false): ReadonlySet<string> {
+  const words = extractRawWords(text);
+  const stems = new Set<string>();
+  for (const word of words) {
+    if (FEEDBACK_STOPWORDS.has(word)) continue;
+    const stemmed = stemToken(word);
+    if (stemmed.length < 3 || FEEDBACK_STOPWORDS.has(stemmed)) continue;
+    stems.add(stemmed);
+  }
+  if (includeCompounds) {
+    for (let i = 0; i + 1 < words.length; i++) {
+      const left = words[i]!;
+      const right = words[i + 1]!;
+      const joined = stemToken(left + right);
+      if (joined.length >= 6 && !FEEDBACK_STOPWORDS.has(joined)) stems.add(joined);
+      const stemmedJoined = stemToken(left) + stemToken(right);
+      if (stemmedJoined.length >= 6 && !FEEDBACK_STOPWORDS.has(stemmedJoined)) {
+        stems.add(stemmedJoined);
+      }
+    }
+  }
+  return stems;
+}
+
+function extractFeedbackBody(
+  question: NonNullable<ContextItem["questions"]>[number],
+  answer: string,
+): string {
+  const trimmed = answer.trim();
+  for (const opt of question.options ?? []) {
+    const label = opt.label.trim();
+    if (!label) continue;
+    if (trimmed.startsWith(label)) {
+      const rest = trimmed
+        .slice(label.length)
+        .replace(/^[\s,.:;—–-]+/, "")
+        .trim();
+      if (rest) return rest;
+    }
+  }
+  return trimmed;
+}
+
 function cardHeaderKind(header: string | undefined): CardHeaderKind {
   const normalized = (header ?? "").trim().toLowerCase();
   if (normalized === "plan") return "plan";
@@ -749,18 +848,38 @@ function isPositiveOptionLabel(
   );
 }
 
+export interface ApprovedCardSummary {
+  readonly header: ReconcilingCardHeader;
+  readonly questionTexts: ReadonlyArray<string>;
+  readonly issueIds: ReadonlySet<string>;
+  readonly stems: ReadonlySet<string>;
+}
+
 /**
- * Returns the approval stage (`plan` / `ui` / `production` / `spend`) when every question on a
- * completed, human-answered card received an unmodified positive option pick.
+ * Returns approval metadata (`plan` / `ui` / `production` / `spend`) only when every question on a
+ * completed card received an unmodified positive pick from a proven human actor (`answeredBy: "user"`,
+ * or a historical card whose `requestId` matches an accepted `t4:dashboard-answer:` receipt).
  */
-export function approvedCardHeader(item: ContextItem): ReconcilingCardHeader | undefined {
+export function approvedCardSummary(
+  item: ContextItem,
+  verifiedDashboardRequests?: ReadonlySet<string>,
+): ApprovedCardSummary | undefined {
   if (item.type !== "user_input_request" || item.status !== "completed") return undefined;
-  if (item.questionAnswer?.answeredBy === "agent") return undefined;
+  const answeredBy = item.questionAnswer?.answeredBy;
+  const requestId = item.questionAnswer?.requestId;
+  const provenHuman =
+    answeredBy === "user" ||
+    (answeredBy === undefined &&
+      typeof requestId === "string" &&
+      verifiedDashboardRequests?.has(requestId) === true);
+  if (!provenHuman) return undefined;
   const questions = item.questions ?? [];
   if (!questions.length) return undefined;
   const answers = item.questionAnswer?.answers;
   if (!answers) return undefined;
   let kind: ReconcilingCardHeader | undefined;
+  const questionTexts: string[] = [];
+  const labelTexts: string[] = [];
   for (const q of questions) {
     const qKind = cardHeaderKind(q.header);
     if (qKind === "question" || qKind === "other") return undefined;
@@ -770,8 +889,28 @@ export function approvedCardHeader(item: ContextItem): ReconcilingCardHeader | u
     if (!answer) return undefined;
     const matched = q.options?.find((opt) => opt.label === answer);
     if (!matched || !isPositiveOptionLabel(qKind, matched.label, q)) return undefined;
+    const qText = (q.question ?? "").trim();
+    if (qText) questionTexts.push(qText);
+    const cleanedLabel = normalizeChoiceLabel(matched.label);
+    if (cleanedLabel && !BINARY_APPROVE_OPTION.test(cleanedLabel)) {
+      labelTexts.push(matched.label);
+    }
   }
-  return kind;
+  if (!kind) return undefined;
+  const combinedQuestions = questionTexts.join("\n");
+  return {
+    header: kind,
+    questionTexts,
+    issueIds: extractIssueIds(combinedQuestions),
+    stems: contentStems(`${combinedQuestions}\n${labelTexts.join("\n")}`, true),
+  };
+}
+
+export function approvedCardHeader(
+  item: ContextItem,
+  verifiedDashboardRequests?: ReadonlySet<string>,
+): ReconcilingCardHeader | undefined {
+  return approvedCardSummary(item, verifiedDashboardRequests)?.header;
 }
 
 function startsWithPositivePlanOption(
@@ -809,6 +948,52 @@ export function requiredApprovalsForCardFeedback(
       : new Set(["plan", "ui", "production", "spend"]);
   }
   return undefined;
+}
+
+export interface CardFeedbackEntry {
+  readonly at: string;
+  readonly ordinal: number;
+  readonly header: CardHeaderKind;
+  readonly required: ReadonlySet<ReconcilingCardHeader> | undefined;
+  readonly issueIds: ReadonlySet<string>;
+  readonly feedbackStems: ReadonlySet<string>;
+}
+
+/**
+ * True only when a strictly later, human-verified approval card matches the feedback's stage,
+ * issue scope, and distinctive feedback terms without referencing a different issue.
+ */
+export function approvalReconcilesCardFeedback(
+  entry: CardFeedbackEntry,
+  approval: ApprovedCardSummary & { readonly ordinal: number; readonly at: string },
+  activeLinkedIssues: ReadonlySet<string>,
+): boolean {
+  if (approval.ordinal <= entry.ordinal || approval.at <= entry.at) return false;
+  if (!entry.required?.has(approval.header)) return false;
+  if (approval.questionTexts.some((q) => DIFFERENT_WORK_REF.test(q))) return false;
+  if (approval.issueIds.size > 0) {
+    if (entry.issueIds.size > 0) {
+      for (const issueId of approval.issueIds) {
+        if (!entry.issueIds.has(issueId)) return false;
+      }
+    } else if (activeLinkedIssues.size > 0) {
+      for (const issueId of approval.issueIds) {
+        if (!activeLinkedIssues.has(issueId)) return false;
+      }
+      for (const issueId of activeLinkedIssues) {
+        if (!approval.issueIds.has(issueId)) return false;
+      }
+    }
+  } else if (activeLinkedIssues.size > 1 && entry.issueIds.size > 0) {
+    return false;
+  }
+  if (entry.feedbackStems.size === 0) return false;
+  let overlap = 0;
+  for (const stem of entry.feedbackStems) {
+    if (approval.stems.has(stem)) overlap++;
+  }
+  const minMatches = entry.header === "question" ? 1 : Math.min(2, entry.feedbackStems.size);
+  return overlap >= minMatches;
 }
 
 // Require the entire direct message to be a checklist. Excerpts, quoted examples,
@@ -850,15 +1035,34 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
   const intents = new Map<string, CompletionIntent>(ids.map((id) => [id, noIntent]));
   const before = new Map<string, number>(ids.map((id) => [id, Number.MAX_SAFE_INTEGER]));
   const cardPauses = new Map<string, string>();
-  const cardWorks = new Map<
-    string,
-    Array<{
-      readonly at: string;
-      readonly ordinal: number;
-      readonly required: ReadonlySet<ReconcilingCardHeader> | undefined;
-    }>
-  >();
+  const cardWorks = new Map<string, Array<CardFeedbackEntry>>();
   const ignored = new Set<string>();
+  const verifiedDashboardRequests = Effect.fnUntraced(function* (threadId: string) {
+    const rows = yield* sql<{ readonly command_id: string }>`
+      SELECT command_id
+      FROM orchestration_command_receipts
+      WHERE aggregate_kind = 'thread'
+        AND aggregate_id = ${threadId}
+        AND command_type = 'runtime-request.respond'
+        AND status = 'accepted'
+        AND command_id LIKE 't4:dashboard-answer:%:%'
+      ORDER BY result_sequence DESC LIMIT 64
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly command_id: string }>),
+    );
+    const ids = new Set<string>();
+    const prefix = "t4:dashboard-answer:";
+    for (const { command_id } of rows) {
+      if (!command_id.startsWith(prefix)) continue;
+      const body = command_id.slice(prefix.length);
+      const sep = body.lastIndexOf(":");
+      if (sep > 0 && /^[A-Za-z0-9_-]{8,80}$/.test(body.slice(sep + 1))) {
+        ids.add(body.slice(0, sep));
+      }
+    }
+    return ids;
+  });
   const precedingCard = Effect.fnUntraced(function* (threadId: string, ordinal: number) {
     const [row] = yield* sql<{ readonly payload: string | null }>`
       SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
@@ -982,10 +1186,14 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
             cardPauses.set(id, at);
           } else if (intent === "work") {
             const list = cardWorks.get(id) ?? [];
+            const feedbackBody = extractFeedbackBody(q, answer);
             list.push({
               at,
               ordinal: item.ordinal,
+              header: cardHeaderKind(q.header),
               required: requiredApprovalsForCardFeedback(q, answer),
+              issueIds: extractIssueIds(`${q.question ?? ""}\n${feedbackBody}`),
+              feedbackStems: contentStems(feedbackBody, true),
             });
             cardWorks.set(id, list);
           }
@@ -1143,29 +1351,44 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         options.latestDeliveryAt?.get(id) ?? options.earliestDeliveryAt?.get(id);
       const minOrdinal = Math.min(...works.map((entry) => entry.ordinal));
       const later = yield* laterCompletedCards(id, minOrdinal);
-      const approvals: Array<{
-        readonly ordinal: number;
-        readonly at: string;
-        readonly header: ReconcilingCardHeader;
-      }> = [];
+      const needsReceiptLookup = later.some(
+        (candidate) =>
+          candidate.questionAnswer?.answeredBy === undefined &&
+          typeof candidate.questionAnswer?.requestId === "string",
+      );
+      const dashboardReceipts = needsReceiptLookup
+        ? yield* verifiedDashboardRequests(id)
+        : undefined;
+      const activeLinkedIssues = new Set(
+        (options.links ?? [])
+          .filter(
+            (link) =>
+              link.threadId === id && link.provider === "linear" && !issueDeferred(previous, link),
+          )
+          .map((link) => link.identifier),
+      );
+      const approvals: Array<
+        ApprovedCardSummary & { readonly ordinal: number; readonly at: string }
+      > = [];
       for (const candidate of later) {
         if (candidate.ordinal === undefined) continue;
         const at = iso(candidate.completedAt ?? candidate.updatedAt);
         if (!at) continue;
         if (options.through && at > options.through) continue;
-        if (approvalCutoff && at > approvalCutoff) continue;
-        const header = approvedCardHeader(candidate);
-        if (header) approvals.push({ ordinal: candidate.ordinal, at, header });
+        const summary = approvedCardSummary(candidate, dashboardReceipts);
+        if (!summary) continue;
+        // A UI Show approval always corresponds to a shipped code release; require a release at or after approval.
+        if (summary.header === "ui") {
+          if (!approvalCutoff || at > approvalCutoff) continue;
+        } else if (approvalCutoff && at > approvalCutoff) {
+          continue;
+        }
+        approvals.push({ ...summary, ordinal: candidate.ordinal, at });
       }
       for (const entry of works) {
-        const reconciled =
-          entry.required !== undefined &&
-          approvals.some(
-            (approval) =>
-              approval.ordinal > entry.ordinal &&
-              approval.at > entry.at &&
-              entry.required!.has(approval.header),
-          );
+        const reconciled = approvals.some((approval) =>
+          approvalReconcilesCardFeedback(entry, approval, activeLinkedIssues),
+        );
         if (!reconciled && (!latestUnreconciledWork || entry.at > latestUnreconciledWork)) {
           latestUnreconciledWork = entry.at;
         }

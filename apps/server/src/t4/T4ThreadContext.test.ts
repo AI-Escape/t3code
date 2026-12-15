@@ -5,7 +5,9 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  approvalReconcilesCardFeedback,
   approvedCardHeader,
+  approvedCardSummary,
   buildThreadContext,
   compactionContextText,
   type ContextItem,
@@ -400,7 +402,7 @@ describe("t4 thread context (AI-172)", () => {
     );
   });
 
-  it("identifies unmodified human approval cards and rejects agent, non-approval, and modified answers (AI-436)", () => {
+  it("identifies unmodified proven-human approval cards and rejects unknown, agent, non-approval, and modified answers (AI-436)", () => {
     const planOptions = [
       { label: "A: Badge when unpaid (Recommended)" },
       { label: "B: Badge on every row" },
@@ -419,7 +421,7 @@ describe("t4 thread context (AI-172)", () => {
       status: "completed",
       completedAt: "2026-12-14T20:52:44.955Z",
       questions: [{ id: "q1", header, question: "Ship it?", options }],
-      questionAnswer: { answers: { q1: answer } },
+      questionAnswer: { requestId: "req-10", answers: { q1: answer }, answeredBy: "user" },
       ...extra,
     });
 
@@ -434,12 +436,21 @@ describe("t4 thread context (AI-172)", () => {
       "spend",
     );
 
+    // Historical untagged cards fail closed unless their requestId is proven by an accepted dashboard receipt.
+    const historicalUntagged = makeCard("UI", binaryOptions, "Approve", {
+      questionAnswer: { requestId: "req-hist", answers: { q1: "Approve" } },
+    });
+    expect(approvedCardHeader(historicalUntagged)).toBeUndefined();
+    expect(approvedCardHeader(historicalUntagged, new Set(["other-req"]))).toBeUndefined();
+    expect(approvedCardHeader(historicalUntagged, new Set(["req-hist"]))).toBe("ui");
+
     // Agent-answered (`t3_pending_request`), non-approval headers, rejections, and typed notes stay ineligible.
     expect(
       approvedCardHeader(
         makeCard("UI", binaryOptions, "Approve", {
-          questionAnswer: { answers: { q1: "Approve" }, answeredBy: "agent" },
+          questionAnswer: { requestId: "req-10", answers: { q1: "Approve" }, answeredBy: "agent" },
         }),
+        new Set(["req-10"]),
       ),
     ).toBeUndefined();
     expect(approvedCardHeader(makeCard("Question", binaryOptions, "Approve"))).toBeUndefined();
@@ -473,9 +484,86 @@ describe("t4 thread context (AI-172)", () => {
           { id: "q1", header: "UI", question: "First?", options: binaryOptions },
           { id: "q2", header: "UI", question: "Second?", options: binaryOptions },
         ],
-        questionAnswer: { answers: { q1: "Approve", q2: "Changes needed" } },
+        questionAnswer: {
+          requestId: "req-11",
+          answers: { q1: "Approve", q2: "Changes needed" },
+          answeredBy: "user",
+        },
       }),
     ).toBeUndefined();
+  });
+
+  it("matches approval cards against feedback content and issue scope and rejects unrelated approvals (AI-436)", () => {
+    const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
+    const approve = (ordinal: number, at: string, header: string, question: string) => ({
+      ...approvedCardSummary({
+        type: "user_input_request",
+        ordinal,
+        status: "completed",
+        completedAt: at,
+        questions: [{ id: "q", header, question, options: binaryOptions }],
+        questionAnswer: {
+          requestId: `req-${ordinal}`,
+          answers: { q: "Approve" },
+          answeredBy: "user",
+        },
+      })!,
+      ordinal,
+      at,
+    });
+    const entry = {
+      at: "2026-12-14T19:08:27.082Z",
+      ordinal: 10,
+      header: "ui" as const,
+      required: new Set(["ui" as const]),
+      issueIds: new Set(["DEMO-1"]),
+      feedbackStems: new Set(["remain", "milestone"]),
+    };
+    const linked = new Set(["DEMO-1"]);
+
+    expect(
+      approvalReconcilesCardFeedback(
+        entry,
+        approve(
+          12,
+          "2026-12-14T20:00:00.000Z",
+          "UI",
+          "DEMO-1: Ship the revised project with all remaining milestones?",
+        ),
+        linked,
+      ),
+    ).toBe(true);
+    expect(
+      approvalReconcilesCardFeedback(
+        entry,
+        approve(12, "2026-12-14T20:00:00.000Z", "UI", "DEMO-1: Ship the footer spacing change?"),
+        linked,
+      ),
+    ).toBe(false);
+    expect(
+      approvalReconcilesCardFeedback(
+        entry,
+        approve(
+          12,
+          "2026-12-14T20:00:00.000Z",
+          "UI",
+          "DEMO-2: Ship the revised project with all remaining milestones?",
+        ),
+        new Set(["DEMO-1", "DEMO-2"]),
+      ),
+    ).toBe(false);
+    expect(
+      approvalReconcilesCardFeedback(
+        entry,
+        approve(
+          12,
+          "2026-12-14T20:00:00.000Z",
+          "UI",
+          "Ship remaining milestones for a different issue?",
+        ),
+        linked,
+      ),
+    ).toBe(false);
   });
 
   it("maps card feedback to the later approval headers allowed to reconcile it (AI-436)", () => {

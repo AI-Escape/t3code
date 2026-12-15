@@ -3160,7 +3160,7 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
 );
 
 it.effect(
-  "tags MCP-submitted runtime-request answers as agent-authored while keeping dashboard/user answers untagged (AI-436)",
+  "tags MCP-submitted runtime-request answers as agent-authored and dashboard/user answers as user-authored (AI-436)",
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3202,7 +3202,7 @@ it.effect(
       });
       for (const [index, commandId, expectedAnsweredBy] of [
         [1, CommandId.make("mcp:agent-answer-1"), "agent"],
-        [2, CommandId.make("t4:dashboard-answer:req:sub-12345678"), undefined],
+        [2, CommandId.make("t4:dashboard-answer:req:sub-12345678"), "user"],
       ] as const) {
         const requestId = RuntimeRequestId.make(`request:answer-author:${index}`);
         const nodeId = NodeId.make(`node:answer-author:${index}`);
