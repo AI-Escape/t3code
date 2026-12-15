@@ -29,6 +29,7 @@ import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Store from "./T4Store.ts";
+import { isTransientNetworkError } from "./transientNetwork.ts";
 import { roleOf } from "./T4Facts.ts";
 import { isRunning, stateOf } from "./T4Threads.ts";
 import { setThreadCompaction } from "./threadCompaction.ts";
@@ -100,6 +101,8 @@ const TriggerState = Schema.Struct({
   lastOk: Schema.NullOr(Schema.Boolean),
   lastError: Schema.NullOr(Schema.String),
   failures: Schema.Number,
+  transientFailures: Schema.optional(Schema.Number),
+  transientSince: Schema.optional(Schema.NullOr(Schema.String)),
   lastFailNoteAt: Schema.NullOr(Schema.String),
   lastFiredAt: Schema.NullOr(Schema.String),
   seen: Schema.Array(Schema.String),
@@ -120,6 +123,9 @@ const PENDING_MAX = 200;
 const ITEMS_PER_MESSAGE = 30;
 const FAIL_NOTE_AFTER = 3;
 const FAIL_NOTE_EVERY_MS = 6 * 3600_000;
+const TRANSIENT_BACKOFF_AFTER = 3;
+const TRANSIENT_BACKOFF_MINUTES = 15;
+const TRANSIENT_NOTE_AFTER_MS = 3 * 3600_000;
 const PROBE_TIMEOUT = "60 seconds";
 const RM_COMPACT_KEY = "rm-compact-at";
 /** A project's release manager is a standing role of this kind (made by `ensureReleaseManagerRoles`). */
@@ -688,13 +694,28 @@ const runProbe = Effect.fn("t4.T4Roles.runProbe")(function* (
       outputMode: "truncate",
     })
     .pipe(Effect.result);
-  const failed = (error: string): TriggerState => ({
-    ...previous,
-    lastRunAt: iso(nowMs),
-    lastOk: false,
-    lastError: error.slice(-400),
-    failures: previous.failures + 1,
-  });
+  const failed = (error: string): TriggerState => {
+    const clipped = error.slice(-400);
+    if (isTransientNetworkError(clipped)) {
+      return {
+        ...previous,
+        lastRunAt: iso(nowMs),
+        lastOk: false,
+        lastError: clipped,
+        transientFailures: (previous.transientFailures ?? 0) + 1,
+        transientSince: previous.transientSince ?? iso(nowMs),
+      };
+    }
+    return {
+      ...previous,
+      lastRunAt: iso(nowMs),
+      lastOk: false,
+      lastError: clipped,
+      failures: previous.failures + 1,
+      transientFailures: 0,
+      transientSince: null,
+    };
+  };
   if (Result.isFailure(result)) return { next: failed(String(result.failure)), added: 0 };
   const out = result.success;
   if (out.timedOut) return { next: failed("timed out after 60 s"), added: 0 };
@@ -717,6 +738,8 @@ const runProbe = Effect.fn("t4.T4Roles.runProbe")(function* (
       lastOk: true,
       lastError: null,
       failures: 0,
+      transientFailures: 0,
+      transientSince: null,
     },
     added: merged.added,
   };
@@ -742,9 +765,13 @@ const tickRole = Effect.fn("t4.T4Roles.tickRole")(function* (
   for (const trigger of config.triggers) {
     const previous = yield* readTriggerState(store, row.id, trigger.id);
     const forced = options.forceTriggerId === trigger.id;
+    const everyMinutes =
+      (previous.transientFailures ?? 0) >= TRANSIENT_BACKOFF_AFTER
+        ? Math.max(trigger.everyMinutes, TRANSIENT_BACKOFF_MINUTES)
+        : trigger.everyMinutes;
     const due =
       forced ||
-      (trigger.enabled && now - msOf(previous.lastRunAt) >= trigger.everyMinutes * 60_000 - 5_000);
+      (trigger.enabled && now - msOf(previous.lastRunAt) >= everyMinutes * 60_000 - 5_000);
     if (!due) {
       states.set(trigger.id, previous);
       continue;
@@ -760,14 +787,25 @@ const tickRole = Effect.fn("t4.T4Roles.tickRole")(function* (
   if (shell === null || shell.deletedAt !== null) return 0;
 
   // Failing triggers: one note after a few failures in a row, at most every 6 h.
+  // Transient network/DNS/timeout errors back off silently for up to 3 h so a WAN outage
+  // does not wake every idle role and release manager into a dead network (AI-465).
   for (const trigger of config.triggers) {
     const state = states.get(trigger.id)!;
-    if (state.failures < FAIL_NOTE_AFTER || now - msOf(state.lastFailNoteAt) < FAIL_NOTE_EVERY_MS)
+    const persistentFailure = state.failures >= FAIL_NOTE_AFTER;
+    const prolongedTransient =
+      (state.transientFailures ?? 0) >= TRANSIENT_BACKOFF_AFTER &&
+      state.transientSince != null &&
+      now - msOf(state.transientSince) >= TRANSIENT_NOTE_AFTER_MS;
+    if (
+      (!persistentFailure && !prolongedTransient) ||
+      now - msOf(state.lastFailNoteAt) < FAIL_NOTE_EVERY_MS
+    )
       continue;
+    const count = persistentFailure ? state.failures : (state.transientFailures ?? 0);
     yield* delivery
       .deliver({
         target: shell,
-        text: `t4: your trigger **${trigger.label}** (\`${trigger.command}\`) failed ${state.failures} times in a row: ${state.lastError ?? "no output"}. If it needs a key or a fix only the user can make, say so in one Update card with the exact change (dashboard: Settings -> Roles); otherwise end your turn in one line.`,
+        text: `t4: your trigger **${trigger.label}** (\`${trigger.command}\`) failed ${count} times in a row: ${state.lastError ?? "no output"}. If it needs a key or a fix only the user can make, say so in one Update card with the exact change (dashboard: Settings -> Roles); otherwise end your turn in one line.`,
         force: true,
         patient: true,
         createdBy: "system",

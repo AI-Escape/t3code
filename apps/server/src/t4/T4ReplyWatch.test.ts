@@ -308,4 +308,104 @@ describe("t4 wait_for_reply", () => {
       }),
     ).toBeNull();
   });
+
+  it.effect(
+    "backs off quietly on transient DNS/network errors during a WAN outage and still delivers the reply after recovery (AI-465)",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* TestClock.setTime(Date.parse("2026-12-15T16:40:00Z"));
+        yield* h.use((w) =>
+          w.watch({
+            ...dolma,
+            check: `email replies --since "$T4_WATCH_SINCE" --thread 'AAkALg-test'`,
+            via: "email",
+            deadlineMs: 7 * 86_400_000,
+            everyMs: 5 * 60_000,
+          }),
+        );
+
+        Object.assign(h.answer, {
+          code: 1,
+          stderr:
+            "email: GET https://graph.microsoft.com/v1.0/users/max@aiescape.io/messages/AAkALg-test failed: [Errno -3] Temporary failure in name resolution",
+        });
+
+        // 3 consecutive DNS failures at 5m intervals -> backs off to 15m, zero wakes.
+        for (let i = 0; i < 3; i++) {
+          yield* h.use((w) => w.sweep);
+          yield* TestClock.adjust("5 minutes");
+        }
+        expect(h.ran).toHaveLength(3);
+        expect(h.delivered).toEqual([]);
+
+        // 5 minutes after the 3rd failure: backed off to 15m, so no run yet.
+        yield* h.use((w) => w.sweep);
+        expect(h.ran).toHaveLength(3);
+
+        // 10 more minutes (15m total): runs once more, still silent (< 3h).
+        yield* TestClock.adjust("10 minutes");
+        yield* h.use((w) => w.sweep);
+        expect(h.ran).toHaveLength(4);
+        expect(h.delivered).toEqual([]);
+
+        // Internet returns 15m later with the reply -> delivers reply and closes wait.
+        Object.assign(h.answer, {
+          code: 0,
+          stderr: "",
+          stdout: "Kelsey: Dashboard updates look good!",
+        });
+        yield* TestClock.adjust("15 minutes");
+        yield* h.use((w) => w.sweep);
+        expect(h.ran).toHaveLength(5);
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]!.text).toContain("Dashboard updates look good!");
+        expect(yield* h.use((w) => w.watches)).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "notifies a reply watch once if transient DNS/network errors persist past 3 hours (AI-465)",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* TestClock.setTime(Date.parse("2026-12-15T16:40:00Z"));
+        yield* h.use((w) =>
+          w.watch({
+            ...dolma,
+            deadlineMs: 7 * 86_400_000,
+            everyMs: 5 * 60_000,
+          }),
+        );
+
+        Object.assign(h.answer, {
+          code: 1,
+          stderr: "curl: (6) Could not resolve host: broken.invalid",
+        });
+
+        // First 3 failures -> 0 notifications.
+        yield* h.use((w) => w.sweep);
+        yield* TestClock.adjust("5 minutes");
+        yield* h.use((w) => w.sweep);
+        yield* TestClock.adjust("5 minutes");
+        yield* h.use((w) => w.sweep);
+        expect(h.delivered).toEqual([]);
+
+        // 2h40m later (< 3h total): still silent.
+        yield* TestClock.adjust("160 minutes");
+        yield* h.use((w) => w.sweep);
+        expect(h.delivered).toEqual([]);
+
+        // Past 3h total: notifies once.
+        yield* TestClock.adjust("20 minutes");
+        yield* h.use((w) => w.sweep);
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]!.text).toContain("Could not resolve host");
+
+        // Next sweep does not spam duplicate notification.
+        yield* TestClock.adjust("15 minutes");
+        yield* h.use((w) => w.sweep);
+        expect(h.delivered).toHaveLength(1);
+      }),
+  );
 });

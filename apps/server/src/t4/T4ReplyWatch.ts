@@ -17,6 +17,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProcessRunner from "../processRunner.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Store from "./T4Store.ts";
+import { isTransientNetworkError } from "./transientNetwork.ts";
 
 const META_KEY = "reply-watches";
 const MAX_PER_THREAD = 5;
@@ -29,6 +30,10 @@ export const MAX_DEADLINE_MS = 14 * 86_400_000;
 /** Past its deadline (or failing), a wait is checked this often - it stays open until answered. */
 const OVERDUE_EVERY_MS = 5 * 60_000;
 const FAILING_EVERY_MS = 30 * 60_000;
+/** AI-465: transient network/DNS errors back off quietly so WAN outages do not wake idle waits. */
+const TRANSIENT_BACKOFF_AFTER = 3;
+const TRANSIENT_EVERY_MS = 15 * 60_000;
+const TRANSIENT_NOTIFY_AFTER_MS = 3 * 3600_000;
 /** A bump makes the wait due again a day later. */
 const BUMP_DUE_MS = 86_400_000;
 
@@ -46,9 +51,11 @@ export const isOverdue = (w: Watch, nowMs: number) => w.follow !== true && nowMs
 const checkEvery = (w: Watch, nowMs: number) =>
   w.failures >= MAX_FAILURES
     ? Math.max(w.everyMs, FAILING_EVERY_MS)
-    : isOverdue(w, nowMs)
-      ? Math.max(w.everyMs, OVERDUE_EVERY_MS)
-      : w.everyMs;
+    : (w.transientFailures ?? 0) >= TRANSIENT_BACKOFF_AFTER
+      ? Math.max(w.everyMs, TRANSIENT_EVERY_MS)
+      : isOverdue(w, nowMs)
+        ? Math.max(w.everyMs, OVERDUE_EVERY_MS)
+        : w.everyMs;
 
 export type WaitAction = "bump" | "go_ahead" | "info" | "drop";
 
@@ -79,6 +86,9 @@ const Watch = Schema.Struct({
   lastBumpAt: Schema.optional(Schema.Number),
   /** The thread has been told its check keeps failing (once per failing streak). */
   failNotified: Schema.optional(Schema.Boolean),
+  /** AI-465: consecutive transient network/DNS failures and when the streak started. */
+  transientFailures: Schema.optional(Schema.Number),
+  transientSince: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 export type Watch = typeof Watch.Type;
 const Watches = Schema.fromJsonString(Schema.Array(Watch));
@@ -471,7 +481,10 @@ const make = Effect.gen(function* () {
           ...w,
           lastCheck: now,
           failures: 0,
+          transientFailures: 0,
+          transientSince: null,
           lastError: null,
+          failNotified: false,
           cursor: startedAt,
           posted: (w.posted ?? 0) + 1,
         };
@@ -503,23 +516,45 @@ const make = Effect.gen(function* () {
         yield* Effect.logInfo("t4.reply-watch-follow-ended", { threadId: w.threadId, who: w.who });
         continue;
       }
-      const failures = result.kind === "failed" ? w.failures + 1 : 0;
-      let failNotified = failures === 0 ? false : (w.failNotified ?? false);
-      if (result.kind === "failed" && failures >= MAX_FAILURES && !failNotified) {
-        failNotified = true;
-        yield* post(w.threadId, failingMessage({ ...w, lastError: result.error }));
-        yield* Effect.logWarning("t4.reply-watch-failing", {
-          threadId: w.threadId,
-          who: w.who,
-          error: result.error,
+      if (result.kind === "failed") {
+        const transient = isTransientNetworkError(result.error);
+        const failures = transient ? w.failures : w.failures + 1;
+        const transientFailures = transient ? (w.transientFailures ?? 0) + 1 : 0;
+        const transientSince = transient ? (w.transientSince ?? now) : null;
+        let failNotified = w.failNotified ?? false;
+        const prolongedTransient =
+          transient &&
+          transientFailures >= TRANSIENT_BACKOFF_AFTER &&
+          transientSince !== null &&
+          now - transientSince >= TRANSIENT_NOTIFY_AFTER_MS;
+        if ((failures >= MAX_FAILURES || prolongedTransient) && !failNotified) {
+          failNotified = true;
+          yield* post(w.threadId, failingMessage({ ...w, lastError: result.error }));
+          yield* Effect.logWarning("t4.reply-watch-failing", {
+            threadId: w.threadId,
+            who: w.who,
+            error: result.error,
+          });
+        }
+        updated.set(w, {
+          ...w,
+          lastCheck: now,
+          failures,
+          transientFailures,
+          transientSince,
+          lastError: result.error,
+          failNotified,
         });
+        continue;
       }
       updated.set(w, {
         ...w,
         lastCheck: now,
-        failures,
-        lastError: result.kind === "failed" ? result.error : null,
-        failNotified,
+        failures: 0,
+        transientFailures: 0,
+        transientSince: null,
+        lastError: null,
+        failNotified: false,
       });
     }
     if (ended.size === 0 && updated.size === 0) return;
