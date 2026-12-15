@@ -3242,3 +3242,679 @@ it.effect.each([
       });
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect.each([
+  // 16 paired option-description / multi-issue controls + prompt & multi-option boundaries
+  {
+    name: "selected-current-only",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Finish DEMO-1 or DEMO-78?",
+        options: [{ label: "DEMO-1 only", description: "Finalize DEMO-1." }],
+        answer: "DEMO-1 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-other-only",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Finish DEMO-1 or DEMO-78?",
+        options: [{ label: "DEMO-78 only", description: "Finalize DEMO-78." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-other-minus-current",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Finish DEMO-1 or DEMO-78?",
+        options: [{ label: "DEMO-78 only", description: "Finalize DEMO-78. Leave DEMO-1 open." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-other-no-dup",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Finish DEMO-1 or DEMO-78?",
+        options: [{ label: "DEMO-78 only", description: "Leave DEMO-1 open." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-mixed-case",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Finish DEMO-1 or DEMO-78?",
+        options: [{ label: "Demo-78 only", description: "Leave demo-1 open." }],
+        answer: "Demo-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-two-other-only",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issue is finished?",
+        options: [{ label: "DEMO-78 only", description: "Finalize DEMO-78." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-two-other-minus-current",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issue is finished?",
+        options: [{ label: "DEMO-78 only", description: "Finalize DEMO-78. Leave DEMO-1 open." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-two-current-minus-other",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issue is finished?",
+        options: [{ label: "DEMO-1 only", description: "Finalize DEMO-1. Leave DEMO-78 open." }],
+        answer: "DEMO-1 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "selected-two-both",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issue is finished?",
+        options: [{ label: "Both DEMO-1 and DEMO-78", description: "Finish both." }],
+        answer: "Both DEMO-1 and DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "description-current",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which invoice is finished?",
+        options: [{ label: "The second one", description: "Finalize DEMO-1." }],
+        answer: "The second one\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "description-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which invoice is finished?",
+        options: [{ label: "The second one", description: "Finalize DEMO-78." }],
+        answer: "The second one\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "two-questions-no-description",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Done with DEMO-1?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed",
+      },
+      {
+        question: "Done with DEMO-78?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "two-questions-description",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Done with DEMO-1?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed",
+      },
+      {
+        question: "Done with DEMO-78?",
+        options: [{ label: "DEMO-78 only", description: "Leave DEMO-1 open." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "two-questions-directed",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Done with DEMO-1?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+      {
+        question: "Done with DEMO-78?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "sibling-typed-work",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Done with DEMO-1?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nPlease add an export to DEMO-1.",
+      },
+      {
+        question: "Done with DEMO-78?",
+        options: [{ label: "DEMO-78 only", description: "Leave DEMO-1 open." }],
+        answer: "DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "plain-pick-with-description",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issue is finished?",
+        options: [{ label: "DEMO-78 only", description: "Finalize DEMO-78. Leave DEMO-1 open." }],
+        answer: "DEMO-78 only",
+      },
+    ],
+  },
+  {
+    name: "ambiguous-or-prompt-with-generic-pick",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Finish DEMO-1 or DEMO-78?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "contrasting-prompt-with-generic-pick",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Close DEMO-78 and leave DEMO-1 open?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "explicit-both-prompt-with-generic-pick",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Done with both DEMO-1 and DEMO-78?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "description-only-hold",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which invoice is finished?",
+        options: [{ label: "The second one", description: "Leave DEMO-1 open." }],
+        answer: "The second one\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "description-only-multi-contrast",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which invoice is finished?",
+        options: [{ label: "The second one", description: "Finalize DEMO-78. Leave DEMO-1 open." }],
+        answer: "The second one\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "contradictory-label-vs-description",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issue is finished?",
+        options: [{ label: "Both DEMO-1 and DEMO-78", description: "Leave DEMO-78 open." }],
+        answer: "Both DEMO-1 and DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "contradictory-prompt-vs-label",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Done with DEMO-78?",
+        options: [{ label: "DEMO-1 only", description: "Finalize DEMO-1." }],
+        answer: "DEMO-1 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "multiselect-both-explicit",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issues are finished?",
+        options: [
+          { label: "DEMO-1", description: "Finalize DEMO-1." },
+          { label: "DEMO-78", description: "Finalize DEMO-78." },
+        ],
+        answer: "- DEMO-1\n- DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "multiselect-contradictory-only-picks",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issues are finished?",
+        options: [
+          { label: "DEMO-1 only", description: "Finalize DEMO-1." },
+          { label: "DEMO-78 only", description: "Finalize DEMO-78." },
+        ],
+        answer: "- DEMO-1 only\n- DEMO-78 only\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "multiselect-contradictory-desc-across-picks",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Which issues are finished?",
+        options: [
+          { label: "DEMO-1", description: "Leave DEMO-78 open." },
+          { label: "DEMO-78", description: "Finalize DEMO-78." },
+        ],
+        answer: "- DEMO-1\n- DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "multiselect-scoped-plus-generic-with-hold-desc",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Select actions",
+        options: [
+          { label: "DEMO-78 only", description: "Finalize DEMO-78." },
+          { label: "Notify", description: "Leave DEMO-1 open." },
+        ],
+        answer: "- DEMO-78 only\n- Notify\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "url-slug-incidental-id-in-question",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Close https://linear.app/example/issue/demo-78/demo-1-notification-format?",
+        options: [{ label: "Proceed", description: "Confirm this action." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "url-query-incidental-id-in-question",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Close https://linear.app/example/issue/demo-78/update?ref=DEMO-1",
+        options: [{ label: "Proceed", description: "Confirm this action." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "url-slug-incidental-id-in-choice",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue is done?",
+        options: [
+          {
+            label: "https://linear.app/example/issue/dEmO-78/demo-1-email-reminder",
+            description: "Finish that issue.",
+          },
+        ],
+        answer:
+          "https://linear.app/example/issue/dEmO-78/demo-1-email-reminder\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "url-query-incidental-id-in-choice",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue is done?",
+        options: [
+          {
+            label: "https://linear.app/example/issue/dEmO-78/review?related=DEMO-1",
+            description: "Finish that issue.",
+          },
+        ],
+        answer:
+          "https://linear.app/example/issue/dEmO-78/review?related=DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "url-current-issue-in-choice",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which one can close?",
+        options: [
+          {
+            label: "https://linear.app/example/issue/dEMO-1/renovation",
+            description: "Finish that issue.",
+          },
+        ],
+        answer: "https://linear.app/example/issue/dEMO-1/renovation\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "unscoped-question-with-multiple-scoped-siblings",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Can I settle the separate request?",
+        options: [{ label: "Proceed", description: "Finish the separate request." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+      {
+        question: "Is DEMO-1 still blocked?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed",
+      },
+      {
+        question: "Is DEMO-78 still blocked?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed",
+      },
+    ],
+  },
+  {
+    name: "choice-other-with-reverse-separate-job-desc",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which one can close?",
+        options: [
+          { label: "deMO-78", description: "Finish only this one. DEMO-1 is a separate job." },
+        ],
+        answer: "deMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "question-other-with-stays-open-desc",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Is deMO-78 finished?",
+        options: [{ label: "Proceed", description: "DEMO-1 stays open." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "choice-label-with-keep-open-contrast",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which one is finished?",
+        options: [
+          {
+            label: "DEMO-78 only, keep DEMO-1 open.",
+            description: "Close only the selected issue.",
+          },
+        ],
+        answer: "DEMO-78 only, keep DEMO-1 open.\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "relative-issue-path-slug-foreign",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Close /issue/demo-78/demo-1-notification-format?",
+        options: [{ label: "Proceed", description: "Confirm this action." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "schemeless-linear-url-query-foreign",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Close linear.app/example/issue/demo-78/update?ref=DEMO-1?",
+        options: [{ label: "Proceed", description: "Confirm this action." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "choice-prompt-between-and-unscoped-option-holds",
+    expected: false,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Between DEMO-1 and DEMO-78, which one is done?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "choice-prompt-between-and-explicit-both-closes",
+    expected: true,
+    twoLinked: true,
+    prompts: [
+      {
+        question: "Between DEMO-1 and DEMO-78, which one is done?",
+        options: [{ label: "Both DEMO-1 and DEMO-78", description: "Finish both." }],
+        answer: "Both DEMO-1 and DEMO-78\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "unscoped-label-with-separate-job-desc-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which one can close?",
+        options: [
+          { label: "Proceed", description: "Finish only this one. DEMO-1 is a separate job." },
+        ],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "label-contradicted-by-multiclause-desc-hold",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which one can close?",
+        options: [{ label: "DEMO-1", description: "Finalize DEMO-78. Leave DEMO-1 open." }],
+        answer: "DEMO-1\n\nSettle this thread.",
+      },
+    ],
+  },
+  {
+    name: "unscoped-question-with-unanswered-sibling-option-ids-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Can I settle the separate request?",
+        options: [{ label: "Proceed", description: "Continue." }],
+        answer: "Proceed\n\nSettle this thread.",
+      },
+      {
+        question: "Which issue next?",
+        options: [
+          { label: "DEMO-1", description: "Handle DEMO-1." },
+          { label: "DEMO-78", description: "Handle DEMO-78." },
+        ],
+        answer: "",
+      },
+    ],
+  },
+] as const)(
+  "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
+  ({ name, expected, twoLinked, prompts }) =>
+    Effect.gen(function* () {
+      const { sql, store, state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(22)));
+      yield* link;
+      const issues = twoLinked ? ["DEMO-1", "DEMO-78"] : ["DEMO-1"];
+      if (twoLinked) {
+        yield* store.linkIssue({
+          threadId: id,
+          provider: "linear",
+          identifier: "DEMO-78",
+          linkedAt: at(12),
+          title: null,
+          url: null,
+        });
+      }
+      state.batch = (ids) =>
+        encode({
+          version: 1,
+          status: "ok",
+          issues: ids.map((identifier) => ({ ...state.issue, identifier, ...milestones })),
+        });
+      const first = yield* service();
+      yield* first.capture(id, issues, at(12));
+      yield* card(
+        13,
+        "UI",
+        `Ship the first screen for ${issues.join(" and ")}?`,
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nPlease reconcile all archived invoices and flag duplicate payments.",
+        id,
+        "user",
+      );
+      expectScope(yield* first.refusal(state.shell), "later user request");
+
+      const item = {
+        id: `card-scope-${name}`,
+        threadId: id,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 14,
+        status: "completed",
+        title: null,
+        startedAt: at(14),
+        updatedAt: at(14),
+        completedAt: at(14),
+        type: "user_input_request",
+        requestId: `req-scope-${name}`,
+        questions: prompts.map((p, i) => ({
+          id: `q${i}`,
+          header: "Question",
+          question: p.question,
+          options: [...p.options, { label: "Not yet", description: "Wait." }],
+        })),
+        questionAnswer: {
+          requestId: `req-scope-${name}`,
+          answers: Object.fromEntries(prompts.map((p, i) => [`q${i}`, p.answer])),
+          attachmentsByQuestionId: {},
+          answeredBy: "user",
+        },
+      };
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
+          (${id}, 14, 'user_input_request', 'completed', ${encode(item)})`;
+
+      yield* store.queueRelease({ ...delivery, at: at(16) });
+      yield* store.updateRelease({ ...delivery, at: at(18) });
+      const guard = yield* service();
+      const accepted = yield* Effect.isSuccess(guard.request(state.shell));
+      yield* (yield* service()).sweep;
+      expect({ accepted, dispatched: state.dispatched }).toEqual({
+        accepted: expected,
+        dispatched: Number(expected),
+      });
+    }).pipe(Effect.provide(layer)),
+);

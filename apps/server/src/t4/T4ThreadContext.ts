@@ -738,7 +738,7 @@ const NEGATIVE_OR_DEFER_OPTION =
   /^(?:changes needed|change something|decline|reject|cancel|no|not yet|remind me\b|park\b|pause\b|stop\b|skip\b|dismiss\b|wait\b|other\b|something'?s (?:wrong|off)|keep open|keep watching|defer\b|hold\b)/i;
 
 const NEGATIVE_NOTE_OPTION =
-  /^(?:still stuck|stuck|not done|not ready|needs? (?:work|fixes?|changes?)|try again|redo|don'?t|do not|leave (?:it |this )?open|keep (?:it |this )?open|abort|block)\b/i;
+  /^(?:still stuck|stuck|not done|not ready|needs? (?:work|fixes?|changes?)|try again|redo|don'?t|do not|leave\b.*\bopen|keep\b.*\bopen|abort|block)\b/i;
 
 const CLOSE_BLOCKER =
   /\b(?:don'?t|do\s+not|dont|not|never|no|wait|hold|pause|keep|still|yet|unless|except|but|however|although|though|if|when|once|after|before|until|then|also|plus|too|next|first|later|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|remind|check|verify|fix|add|build|update|change|ship|deploy|merge|push|run|test|export|implement|create|make|send|email|ask|revert|rollback|remove|delete|rename|open|investigate|debug|look\s+into|follow\s+up|instead|rather|otherwise|only)\b/i;
@@ -755,7 +755,9 @@ const CLOSE_VERB_CLAUSE =
 const LINEAR_ID_GLOBAL =
   /(?<![A-Za-z0-9-])([A-Za-z][A-Za-z0-9]{0,19})[-\u2010\u2011\u2012\u2013\u2212]([1-9][0-9]{0,9})(?![A-Za-z0-9])/g;
 const LINEAR_URL_ISSUE_GLOBAL =
-  /linear\.app\/[^/\s]+\/issue\/([A-Za-z][A-Za-z0-9]{0,19})-([1-9][0-9]{0,9})(?![A-Za-z0-9])/gi;
+  /(?:linear\.app\/[^/\s)\]]+\/issue\/|(?:^|(?<=[\s([]))\/issue\/)([A-Za-z][A-Za-z0-9]{0,19})-([1-9][0-9]{0,9})(?![A-Za-z0-9])/gi;
+const URL_LIKE_GLOBAL =
+  /(?:https?:\/\/|(?:www\.)?linear\.app\/|(?:^|(?<=[\s([]))\/issue\/)[^\s)\]]+/gi;
 const NON_ISSUE_PREFIXES = new Set([
   "UTF",
   "SHA",
@@ -800,7 +802,9 @@ function extractIssueIds(
   for (const match of text.matchAll(LINEAR_URL_ISSUE_GLOBAL)) {
     found.add(`${match[1]!.toUpperCase()}-${match[2]!}`);
   }
-  for (const match of text.matchAll(LINEAR_ID_GLOBAL)) {
+  // Never scan URL slugs, query strings, or fragments for incidental issue IDs.
+  const withoutUrls = text.replace(URL_LIKE_GLOBAL, " ");
+  for (const match of withoutUrls.matchAll(LINEAR_ID_GLOBAL)) {
     const prefix = match[1]!.toUpperCase();
     const id = `${prefix}-${match[2]!}`;
     if (linkedIds.has(id) || linkedPrefixes.has(prefix) || !NON_ISSUE_PREFIXES.has(prefix)) {
@@ -808,6 +812,164 @@ function extractIssueIds(
     }
   }
   return [...found];
+}
+
+type CloseScopeResolution =
+  | { readonly kind: "targets"; readonly issueIds: ReadonlyArray<string> }
+  | { readonly kind: "unscoped" }
+  | { readonly kind: "ambiguous" };
+
+const SINGLE_ISSUE_HOLD =
+  /\b(?:leave|keep)\b[^.\n]{0,40}\bopen\b|\b(?:stay(?:s|ing)?|remain(?:s|ing)?)\s+open\b|\b(?:do\s+not|don'?t)\s+(?:close|settle|finish|finalize|resolve|merge|ship)\b|\b(?:not|except|without|instead\s+of|skip|exclude|defer|hold|pause)\s+\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\b|\b(?:separate|unrelated)\b|\b(?:is|are|remains?|stays?)\s+(?:still\s+)?(?:open|blocked|pending|under\s+review|not\s+(?:done|ready|finished|complete)|deferred|held|paused|excluded|skipped)\b/i;
+
+const MULTI_ISSUE_EXCLUSION =
+  /\b(?:or|only|not|no|don'?t|leave|keep|open|except|without|instead|skip|exclude|defer|hold|pause|remaining|versus|vs|between|which|either|neither)\b/i;
+
+const CONJUNCTION_ID_TOKEN =
+  /(?:\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\]?|(?:(?:https?:\/\/)?(?:www\.)?linear\.app\/[^/\s)\]]+\/issue\/|\/issue\/)[A-Za-z][A-Za-z0-9]{0,19}-[1-9][0-9]{0,9}[^\s)\]]*)/i;
+
+const MULTI_ISSUE_CONJUNCTION = new RegExp(
+  `(?:both\\s+)?${CONJUNCTION_ID_TOKEN.source}(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source})*(?:\\s*,?\\s*(?:and|&|\\+)\\s*${CONJUNCTION_ID_TOKEN.source})`,
+  "i",
+);
+
+function resolveTextIssueScope(
+  text: string,
+  linkedIds: ReadonlySet<string>,
+  linkedPrefixes: ReadonlySet<string>,
+): CloseScopeResolution {
+  const ids = extractIssueIds(text, linkedIds, linkedPrefixes);
+  if (ids.length === 0) return { kind: "unscoped" };
+  const prose = text.replace(URL_LIKE_GLOBAL, "");
+  if (ids.length === 1) {
+    return SINGLE_ISSUE_HOLD.test(prose)
+      ? { kind: "ambiguous" }
+      : { kind: "targets", issueIds: ids };
+  }
+  if (MULTI_ISSUE_EXCLUSION.test(prose)) return { kind: "ambiguous" };
+  const match = MULTI_ISSUE_CONJUNCTION.exec(text);
+  if (!match) return { kind: "ambiguous" };
+  const matchedIds = extractIssueIds(match[0]!, linkedIds, linkedPrefixes);
+  if (matchedIds.length !== ids.length || !ids.every((id) => matchedIds.includes(id))) {
+    return { kind: "ambiguous" };
+  }
+  return { kind: "targets", issueIds: ids };
+}
+
+function heldDescriptionIssueIds(
+  desc: string,
+  linkedIds: ReadonlySet<string>,
+  linkedPrefixes: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const held = new Set<string>();
+  const clauses = desc
+    .split(/[.\n;]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const clause of clauses) {
+    const clauseIds = extractIssueIds(clause, linkedIds, linkedPrefixes);
+    if (clauseIds.length === 0) continue;
+    const clauseProse = clause.replace(URL_LIKE_GLOBAL, "");
+    if (
+      SINGLE_ISSUE_HOLD.test(clauseProse) ||
+      (clauseIds.length > 1 && MULTI_ISSUE_EXCLUSION.test(clauseProse))
+    ) {
+      for (const id of clauseIds) held.add(id);
+    }
+  }
+  return held;
+}
+
+function questionOptionsMentionIssueIds(
+  question: NonNullable<ContextItem["questions"]>[number],
+  linkedIds: ReadonlySet<string>,
+  linkedPrefixes: ReadonlySet<string>,
+): boolean {
+  for (const opt of question.options ?? []) {
+    if (
+      extractIssueIds(opt.label, linkedIds, linkedPrefixes).length > 0 ||
+      (opt.description && extractIssueIds(opt.description, linkedIds, linkedPrefixes).length > 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveQuestionCloseScope(
+  question: NonNullable<ContextItem["questions"]>[number],
+  questionTextById: string | undefined,
+  selectedOptions: ReadonlyArray<string>,
+  linkedIds: ReadonlySet<string>,
+  linkedPrefixes: ReadonlySet<string>,
+): CloseScopeResolution {
+  const optionDescByLabel = new Map(
+    (question.options ?? []).map((opt) => [
+      opt.label.replaceAll("\r\n", "\n").trim(),
+      opt.description ?? "",
+    ]),
+  );
+
+  const selectedTargets = new Set<string>();
+  const ambiguousDescIds = new Set<string>();
+  let scopedOptionCount = 0;
+  let hasOnlyOption = false;
+  for (const label of selectedOptions) {
+    const labelScope = resolveTextIssueScope(label, linkedIds, linkedPrefixes);
+    const desc = optionDescByLabel.get(label) ?? "";
+    const descScope = desc
+      ? resolveTextIssueScope(desc, linkedIds, linkedPrefixes)
+      : ({ kind: "unscoped" } as const);
+
+    let optionScope: CloseScopeResolution;
+    if (labelScope.kind === "ambiguous") {
+      optionScope = labelScope;
+    } else if (labelScope.kind === "targets") {
+      // Never let a description broaden a specific label; only block if a hold/exclusion
+      // clause in the description explicitly holds an issue inside the selected label's set.
+      const heldIds = desc
+        ? heldDescriptionIssueIds(desc, linkedIds, linkedPrefixes)
+        : new Set<string>();
+      const contradictsLabel = labelScope.issueIds.some((id) => heldIds.has(id));
+      for (const id of heldIds) {
+        if (!labelScope.issueIds.includes(id)) ambiguousDescIds.add(id);
+      }
+      optionScope = contradictsLabel ? { kind: "ambiguous" } : labelScope;
+    } else {
+      optionScope = descScope;
+    }
+
+    if (optionScope.kind === "ambiguous") return { kind: "ambiguous" };
+    if (optionScope.kind === "targets") {
+      scopedOptionCount++;
+      if (/\bonly\b/i.test(label)) hasOnlyOption = true;
+      for (const issueId of optionScope.issueIds) selectedTargets.add(issueId);
+    }
+  }
+  if (scopedOptionCount > 1 && hasOnlyOption) return { kind: "ambiguous" };
+  if (selectedOptions.length > 1) {
+    for (const id of ambiguousDescIds) {
+      if (selectedTargets.has(id)) return { kind: "ambiguous" };
+    }
+  }
+
+  const promptParts = new Set<string>();
+  for (const part of [question.header ?? "", question.question ?? "", questionTextById ?? ""]) {
+    const trimmed = part.trim();
+    if (trimmed) promptParts.add(trimmed);
+  }
+  const promptText = [...promptParts].join("\n");
+  const promptRawIds = extractIssueIds(promptText, linkedIds, linkedPrefixes);
+  const promptScope = resolveTextIssueScope(promptText, linkedIds, linkedPrefixes);
+
+  if (selectedTargets.size > 0) {
+    const resolved = [...selectedTargets];
+    if (promptRawIds.length > 0 && !resolved.every((id) => promptRawIds.includes(id))) {
+      return { kind: "ambiguous" };
+    }
+    return { kind: "targets", issueIds: resolved };
+  }
+  return promptScope;
 }
 
 function mergeCloseTargets(
@@ -1479,9 +1641,9 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         );
         const cardCloseEntries: Array<{
           readonly questionIndex: number;
-          readonly issueIds: ReadonlyArray<string>;
+          readonly scope: CloseScopeResolution;
         }> = [];
-        const issueIdsByQuestion: Array<ReadonlyArray<string>> = [];
+        const scopeByQuestion: Array<CloseScopeResolution> = [];
         let cardHasWorkOrPause = false;
         let cardHasNegativeOption = false;
         const questions = item.questions ?? [];
@@ -1495,41 +1657,14 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
                 typedNote: "",
                 hasNegativeOption: false,
               };
-          const optionDescByLabel = new Map(
-            (q.options ?? []).map((opt) => [
-              opt.label.replaceAll("\r\n", "\n").trim(),
-              opt.description ?? "",
-            ]),
+          const questionScope = resolveQuestionCloseScope(
+            q,
+            item.questionAnswer?.questionTextById?.[q.id],
+            extracted.selectedOptions,
+            linkedIds,
+            linkedPrefixes,
           );
-          const questionTextIssueIds = new Set<string>();
-          for (const source of [
-            q.header ?? "",
-            q.question ?? "",
-            item.questionAnswer?.questionTextById?.[q.id] ?? "",
-          ]) {
-            for (const issueId of extractIssueIds(source, linkedIds, linkedPrefixes)) {
-              questionTextIssueIds.add(issueId);
-            }
-          }
-          const selectedOptionIssueIds = new Set<string>();
-          for (const label of extracted.selectedOptions) {
-            for (const issueId of extractIssueIds(label, linkedIds, linkedPrefixes)) {
-              selectedOptionIssueIds.add(issueId);
-            }
-            const desc = optionDescByLabel.get(label);
-            if (desc) {
-              for (const issueId of extractIssueIds(desc, linkedIds, linkedPrefixes)) {
-                selectedOptionIssueIds.add(issueId);
-              }
-            }
-          }
-          // Prefer issue IDs named on the user's selected option over the question prompt so
-          // picking "demo-2" under a "DEMO-1 or DEMO-2?" prompt scopes strictly to DEMO-2.
-          const effectiveQuestionIssueIds =
-            selectedOptionIssueIds.size > 0
-              ? [...selectedOptionIssueIds]
-              : [...questionTextIssueIds];
-          issueIdsByQuestion[questionIndex] = effectiveQuestionIssueIds;
+          scopeByQuestion[questionIndex] = questionScope;
           if (!answer) continue;
           if (extracted.hasNegativeOption) cardHasNegativeOption = true;
           const typedNote = extracted.typedNote;
@@ -1547,7 +1682,7 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           ) {
             cardCloseEntries.push({
               questionIndex,
-              issueIds: effectiveQuestionIssueIds,
+              scope: questionScope,
             });
             continue;
           }
@@ -1596,16 +1731,21 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           !cardHasNegativeOption
         ) {
           for (const entry of cardCloseEntries) {
-            if (entry.issueIds.length > 0) {
-              recordClose(id, entry.issueIds, at);
+            if (entry.scope.kind === "ambiguous") continue;
+            if (entry.scope.kind === "targets") {
+              recordClose(id, entry.scope.issueIds, at);
               continue;
             }
-            const otherIssueIds = new Set<string>();
-            for (const [idx, idsForQ] of issueIdsByQuestion.entries()) {
-              if (idx === entry.questionIndex) continue;
-              for (const issueId of idsForQ) otherIssueIds.add(issueId);
-            }
-            recordClose(id, otherIssueIds.size > 0 ? [...otherIssueIds] : ["*"], at);
+            // Never inherit issue targets from unannotated sibling questions; an unscoped
+            // question on a card whose sibling questions reference issues stays held.
+            const siblingScoped = scopeByQuestion.some(
+              (otherScope, idx) =>
+                idx !== entry.questionIndex &&
+                (otherScope.kind !== "unscoped" ||
+                  questionOptionsMentionIssueIds(questions[idx]!, linkedIds, linkedPrefixes)),
+            );
+            if (siblingScoped) continue;
+            recordClose(id, ["*"], at);
           }
         }
         continue;
