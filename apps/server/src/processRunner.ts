@@ -302,6 +302,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
               extendEnv,
             }
           : {}),
+        ...(input.stdin === undefined ? { stdin: "ignore" as const } : {}),
         shell: spawnCommand.shell,
         forceKillAfter: FORCE_KILL_AFTER,
       }),
