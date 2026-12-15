@@ -814,6 +814,8 @@ function extractIssueIds(
   return [...found];
 }
 
+type ActionKind = "affirmative" | "hold" | "neutral" | "other";
+
 type CloseScopeResolution =
   | { readonly kind: "targets"; readonly issueIds: ReadonlyArray<string> }
   | { readonly kind: "unscoped" }
@@ -821,16 +823,26 @@ type CloseScopeResolution =
   | { readonly kind: "ambiguous" };
 
 type PromptScopeResolution =
-  | CloseScopeResolution
-  | { readonly kind: "alternatives"; readonly issueIds: ReadonlyArray<string> };
+  | {
+      readonly kind: "targets";
+      readonly issueIds: ReadonlyArray<string>;
+      readonly action: "affirmative" | "neutral";
+    }
+  | { readonly kind: "alternatives"; readonly issueIds: ReadonlyArray<string> }
+  | {
+      readonly kind: "unscoped";
+      readonly action: "affirmative" | "neutral" | "open_action" | "unscoped_plain";
+    }
+  | { readonly kind: "hold" }
+  | { readonly kind: "ambiguous" };
 
-const HOLD_CLAUSE =
-  /\b(?:leave|keep)\b[^.\n]{0,40}\bopen\b|\b(?:stay(?:s|ing)?|remain(?:s|ing)?)\s+(?:still\s+)?(?:open|under\s+review|blocked|pending)\b|\b(?:not|don'?t)\s+(?:to\s+)?(?:close|settle|finish|finalize|resolve|merge|ship)\b|\b(?:defer(?:red|ring)?|pause[ds]?|pausing|hold(?:ing)?|held|skip(?:ped|ping)?|exclud(?:e[ds]?|ing)|park(?:ed|ing)?)\b|\b(?:not|except|without|instead\s+of)\s+(?:this(?:\s+(?:one|issue|thread|task))?|it|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9})\b|\b(?:is|are)\s+(?:still\s+)?(?:open|blocked|pending|under\s+review|not\s+(?:done|ready|finished|complete)|a?\s*separate\b|unrelated\b)/i;
+const EXPLICIT_HOLD_CLAUSE =
+  /\b(?:leave|keep)\b[^.\n]{0,40}\b(?:open|unfinished|incomplete)\b|\b(?:stay(?:s|ing)?|remain(?:s|ing)?)\s+(?:still\s+)?(?:open|under\s+review|blocked|pending)\b|\b(?:not|don'?t|never|avoid(?:ing)?|stop(?:ping)?|prevent(?:ing)?|without|instead\s+of|refuse(?:\s+to)?)\s+(?:to\s+)?(?:be\s+)?(?:close(?:d)?|closing|settle(?:d)?|settling|finish(?:ed)?|finishing|finalize(?:d)?|finalizing|complete(?:d)?|completing|done|resolve(?:d)?|resolving)\b|\b(?:not|except|without|instead\s+of)\s+(?:this(?:\s+(?:one|issue|thread|task))?|it|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9})\b|\b(?:is|are)\s+(?:still\s+)?(?:open|blocked|pending|under\s+review|unfinished|incomplete|not\s+(?:done|ready|finished|complete)|a?\s*separate\b|unrelated\b)/i;
 
 const ALTERNATIVE_CUE = /\b(?:or|between|which|either|versus|vs)\b/i;
 
 const EXCLUSION_CUE =
-  /\b(?:only|not|no|don'?t|leave|keep|open|except|without|instead|skip|exclude|defer|hold|pause|remaining|neither)\b/i;
+  /\b(?:only|not|no|don'?t|leave|keep|open|except|without|instead|remaining|neither)\b/i;
 
 const CONJUNCTION_ID_TOKEN =
   /(?:\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\]?|(?:(?:https?:\/\/)?(?:www\.)?linear\.app\/[^/\s)\]]+\/issue\/|\/issue\/)[A-Za-z][A-Za-z0-9]{0,19}-[1-9][0-9]{0,9}(?:[^\s)\]]*[^\s)\]?!.,])?)/i;
@@ -840,7 +852,10 @@ const JOINT_LIST = new RegExp(
   "i",
 );
 
-const JOINT_BARE_TARGET = new RegExp(`^${JOINT_LIST.source}(?:\\s*\\(recommended\\))?[.:!]?$`, "i");
+const BARE_TARGET_LABEL = new RegExp(
+  `^(?:${CONJUNCTION_ID_TOKEN.source}(?:\\s+only)?|${JOINT_LIST.source})(?:\\s*\\(recommended\\))?[.:!]?$`,
+  "i",
+);
 
 const JOINT_PREFIX_CLOSE = new RegExp(
   `^(?:(?:can|should|may)\\s+(?:we|i)\\s+|(?:(?:are|is)\\s+(?:we|you|it)\\s+)?(?:ready|ok(?:ay)?|good)\\s+to\\s+|(?:please|go\\s+ahead\\s+and)\\s+)?(?:close|settle|finish|finalize|complete|resolve|done\\s+with|wrap\\s+up)\\s+${JOINT_LIST.source}(?:\\s+(?:now|together|both|out|up|please))?[.:?!]?$`,
@@ -852,6 +867,70 @@ const JOINT_SUBJECT_CLOSE = new RegExp(
   "i",
 );
 
+const AFFIRMATIVE_MODAL =
+  /\b(?:can|could|should|shall|may|will|would|do|does|have|has)\s+(?:(?:we|i|you|they|it|this(?:\s+(?:work|issue|thread|task|ticket|item|one))?|both(?:\s+of\s+them)?|all(?:\s+of\s+them)?|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\]?)\s+)?(?:(?:be|now)\s+)?(?:close(?:d)?|settle(?:d)?|finish(?:ed)?|finalize(?:d)?|complete(?:d)?|resolve(?:d)?|wrap\s+up|done)(?![A-Za-z])/i;
+
+const AFFIRMATIVE_COPULA =
+  /\b(?:is|are)\s+(?:(?:it|this(?:\s+(?:work|issue|thread|task|ticket|item|one))?|they|the\s+(?:work|issue|ticket|invoice|task)|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\]?)\s+)?(?:(?:all|now|already)\s+)?(?:done|finished|complete(?:d)?|closed|settled|finalized|resolved|ready\s+to\s+(?:close|settle|finish|finalize))\b/i;
+
+const AFFIRMATIVE_IMPERATIVE =
+  /^(?:(?:please|go\s+ahead\s+and|ready\s+to|ok(?:ay)?\s+to|confirm(?:\s+that)?)\s+|(?:[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\s*:\s*))?(?:close|settle|finish|finalize|complete|resolve|wrap\s+up|done\s+with|done)\b/i;
+
+const LATER_FINITE_AUX = /\b(?:should|can|could|must|will|would|shall|may|do|does|did|is|are)\b/i;
+
+const ACTION_FREE_SELECTOR =
+  /^(?:which|what)\s+(?:one|issue|ticket|item|task|invoice|pr|pull\s+request)[?]?$/i;
+
+const ACTION_FREE_SINGLE_ID = new RegExp(
+  `^${CONJUNCTION_ID_TOKEN.source}(?:\\s+updates?)?[.:?!]?$`,
+  "i",
+);
+
+const OPEN_ACTION_PROMPT =
+  /^(?:what|how)\s+(?:should|can|shall|do)\s+(?:we|i)\s+(?:do|proceed)(?:\s+(?:next|now|here|with\s+.*))?[?]?$/i;
+
+const ISSUE_SELECTOR_QUESTION = /^\s*(?:which|what)\b/i;
+
+const NEUTRAL_OPTION_DESC =
+  /^(?:continue|proceed|yes|ok(?:ay)?|go\s+ahead|apply(?:\s+this)?|choose\s+this(?:\s+(?:issue|one|option|item|ticket))?|select\s+this(?:\s+(?:issue|one|option|item|ticket))?|confirm(?:\s+(?:this(?:\s+(?:action|choice|selection|issue|one|work))?|it|the\s+(?:work|action|choice|close|closure|completion|settlement)))?)[.!]?$/i;
+
+function hasAffirmativePredicate(prose: string): boolean {
+  const trimmed = prose.trim();
+  if (!trimmed || EXPLICIT_HOLD_CLAUSE.test(trimmed)) return false;
+  if (AFFIRMATIVE_IMPERATIVE.test(trimmed)) return true;
+  for (const pattern of [AFFIRMATIVE_MODAL, AFFIRMATIVE_COPULA]) {
+    const match = pattern.exec(trimmed);
+    if (!match) continue;
+    const tail = trimmed.slice(match.index + match[0].length);
+    if (!LATER_FINITE_AUX.test(tail)) return true;
+  }
+  return false;
+}
+
+function classifyClauseAction(
+  text: string,
+  role: "prompt" | "label" | "description",
+  labelForDesc?: string,
+): ActionKind {
+  const trimmed = text.trim();
+  const prose = trimmed.replace(URL_LIKE_GLOBAL, "").trim();
+  if (EXPLICIT_HOLD_CLAUSE.test(prose)) return "hold";
+  if (role === "description") {
+    if (!trimmed || (labelForDesc !== undefined && trimmed === labelForDesc)) return "neutral";
+    if (NEUTRAL_OPTION_DESC.test(prose)) return "neutral";
+    if (hasAffirmativePredicate(prose)) return "affirmative";
+    return "other";
+  }
+  if (role === "label") {
+    if (BARE_TARGET_LABEL.test(trimmed)) return "neutral";
+    if (hasAffirmativePredicate(prose)) return "affirmative";
+    return "other";
+  }
+  if (ACTION_FREE_SELECTOR.test(prose) || ACTION_FREE_SINGLE_ID.test(trimmed)) return "neutral";
+  if (hasAffirmativePredicate(prose)) return "affirmative";
+  return "other";
+}
+
 function matchesPositiveJointScope(
   text: string,
   ids: ReadonlyArray<string>,
@@ -861,7 +940,7 @@ function matchesPositiveJointScope(
 ): boolean {
   const trimmed = text.trim();
   const matched =
-    (allowBareList && JOINT_BARE_TARGET.test(trimmed)) ||
+    (allowBareList && BARE_TARGET_LABEL.test(trimmed)) ||
     JOINT_PREFIX_CLOSE.test(trimmed) ||
     JOINT_SUBJECT_CLOSE.test(trimmed);
   if (!matched) return false;
@@ -871,21 +950,51 @@ function matchesPositiveJointScope(
   return matchedIds.length === ids.length && ids.every((id) => matchedIds.includes(id));
 }
 
+type OptionTextResolution =
+  | {
+      readonly kind: "targets";
+      readonly issueIds: ReadonlyArray<string>;
+      readonly action: "affirmative" | "neutral";
+    }
+  | { readonly kind: "unscoped"; readonly action: ActionKind }
+  | { readonly kind: "hold" }
+  | { readonly kind: "ambiguous" };
+
 function resolveOptionTextScope(
   text: string,
+  role: "label" | "description",
   linkedIds: ReadonlySet<string>,
   linkedPrefixes: ReadonlySet<string>,
-): CloseScopeResolution {
-  const prose = text.replace(URL_LIKE_GLOBAL, "");
-  if (HOLD_CLAUSE.test(prose)) return { kind: "hold" };
-  const ids = extractIssueIds(text, linkedIds, linkedPrefixes);
-  if (ids.length === 0) return { kind: "unscoped" };
-  if (ids.length === 1) return { kind: "targets", issueIds: ids };
+  labelForDesc?: string,
+): OptionTextResolution {
+  const trimmed = text.trim();
+  const prose = trimmed.replace(URL_LIKE_GLOBAL, "").trim();
+  if (EXPLICIT_HOLD_CLAUSE.test(prose)) return { kind: "hold" };
+  const ids = extractIssueIds(trimmed, linkedIds, linkedPrefixes);
+  if (ids.length === 0) {
+    return {
+      kind: "unscoped",
+      action: classifyClauseAction(trimmed, role, labelForDesc),
+    };
+  }
+  if (ids.length === 1) {
+    if (role === "description" && BARE_TARGET_LABEL.test(trimmed)) {
+      return { kind: "targets", issueIds: ids, action: "neutral" };
+    }
+    const action = classifyClauseAction(trimmed, role, labelForDesc);
+    if (action === "hold") return { kind: "hold" };
+    if (action === "affirmative" || action === "neutral") {
+      return { kind: "targets", issueIds: ids, action };
+    }
+    return { kind: "ambiguous" };
+  }
   if (EXCLUSION_CUE.test(prose)) return { kind: "hold" };
   if (ALTERNATIVE_CUE.test(prose)) return { kind: "ambiguous" };
-  return matchesPositiveJointScope(text, ids, true, linkedIds, linkedPrefixes)
-    ? { kind: "targets", issueIds: ids }
-    : { kind: "ambiguous" };
+  if (!matchesPositiveJointScope(trimmed, ids, true, linkedIds, linkedPrefixes)) {
+    return { kind: "ambiguous" };
+  }
+  const action = BARE_TARGET_LABEL.test(trimmed) ? "neutral" : "affirmative";
+  return { kind: "targets", issueIds: ids, action };
 }
 
 function resolvePromptCloseScope(
@@ -893,49 +1002,85 @@ function resolvePromptCloseScope(
   linkedIds: ReadonlySet<string>,
   linkedPrefixes: ReadonlySet<string>,
 ): PromptScopeResolution {
-  const prose = text.replace(URL_LIKE_GLOBAL, "");
-  if (HOLD_CLAUSE.test(prose)) return { kind: "hold" };
-  const ids = extractIssueIds(text, linkedIds, linkedPrefixes);
-  if (ids.length === 0) return { kind: "unscoped" };
-  if (ids.length === 1) return { kind: "targets", issueIds: ids };
+  const trimmed = text.trim();
+  const prose = trimmed.replace(URL_LIKE_GLOBAL, "").trim();
+  if (EXPLICIT_HOLD_CLAUSE.test(prose)) return { kind: "hold" };
+  const ids = extractIssueIds(trimmed, linkedIds, linkedPrefixes);
+  const singleSentence = !/[.\n;]+\s*\S/.test(prose);
+  if (ids.length === 0) {
+    if (OPEN_ACTION_PROMPT.test(prose)) return { kind: "unscoped", action: "open_action" };
+    const action = classifyClauseAction(trimmed, "prompt");
+    if (action === "hold") return { kind: "hold" };
+    if (action === "affirmative" || action === "neutral") {
+      return { kind: "unscoped", action };
+    }
+    if (ISSUE_SELECTOR_QUESTION.test(prose)) return { kind: "ambiguous" };
+    return { kind: "unscoped", action: "unscoped_plain" };
+  }
+  if (ids.length === 1) {
+    if (!singleSentence) return { kind: "ambiguous" };
+    const action = classifyClauseAction(trimmed, "prompt");
+    if (action === "hold") return { kind: "hold" };
+    if (action === "affirmative" || action === "neutral") {
+      return { kind: "targets", issueIds: ids, action };
+    }
+    return { kind: "ambiguous" };
+  }
   if (EXCLUSION_CUE.test(prose)) return { kind: "hold" };
   if (ALTERNATIVE_CUE.test(prose)) {
-    // Only a single-sentence choice prompt offers selectable alternatives.
-    return /[.\n;]+\s*\S/.test(prose.trim())
-      ? { kind: "ambiguous" }
-      : { kind: "alternatives", issueIds: ids };
+    // Only a single-sentence affirmative choice prompt offers selectable alternatives.
+    return singleSentence && hasAffirmativePredicate(prose)
+      ? { kind: "alternatives", issueIds: ids }
+      : { kind: "ambiguous" };
   }
-  return matchesPositiveJointScope(text, ids, false, linkedIds, linkedPrefixes)
-    ? { kind: "targets", issueIds: ids }
+  return matchesPositiveJointScope(trimmed, ids, false, linkedIds, linkedPrefixes)
+    ? { kind: "targets", issueIds: ids, action: "affirmative" }
     : { kind: "ambiguous" };
 }
 
-function inspectDescriptionHolds(
+function inspectDescriptionForTargets(
   desc: string,
+  label: string,
+  targetIds: ReadonlyArray<string>,
   linkedIds: ReadonlySet<string>,
   linkedPrefixes: ReadonlySet<string>,
-): { readonly heldIds: ReadonlySet<string>; readonly hasUnscopedHold: boolean } {
-  const heldIds = new Set<string>();
-  let hasUnscopedHold = false;
-  const clauses = desc
+): {
+  readonly heldOtherIds: ReadonlySet<string>;
+  readonly status: "affirmative" | "neutral" | "hold" | "other";
+} {
+  const heldOtherIds = new Set<string>();
+  const trimmedDesc = desc.trim();
+  if (!trimmedDesc || trimmedDesc === label) return { heldOtherIds, status: "neutral" };
+  const clauses = trimmedDesc
     .split(/[.\n;]+/)
     .map((part) => part.trim())
     .filter(Boolean);
+  let sawAffirmative = false;
   for (const clause of clauses) {
     const clauseIds = extractIssueIds(clause, linkedIds, linkedPrefixes);
-    const clauseProse = clause.replace(URL_LIKE_GLOBAL, "");
+    const clauseProse = clause.replace(URL_LIKE_GLOBAL, "").trim();
     if (clauseIds.length === 0) {
-      if (HOLD_CLAUSE.test(clauseProse)) hasUnscopedHold = true;
+      const action = classifyClauseAction(clause, "description", label);
+      if (action === "hold") return { heldOtherIds, status: "hold" };
+      if (action === "other") return { heldOtherIds, status: "other" };
+      if (action === "affirmative") sawAffirmative = true;
       continue;
     }
-    if (
-      HOLD_CLAUSE.test(clauseProse) ||
-      (clauseIds.length > 1 && EXCLUSION_CUE.test(clauseProse))
-    ) {
-      for (const id of clauseIds) heldIds.add(id);
+    const isHold =
+      EXPLICIT_HOLD_CLAUSE.test(clauseProse) ||
+      (clauseIds.length > 1 && EXCLUSION_CUE.test(clauseProse));
+    if (isHold) {
+      if (clauseIds.some((id) => targetIds.includes(id))) {
+        return { heldOtherIds, status: "hold" };
+      }
+      for (const id of clauseIds) heldOtherIds.add(id);
+      continue;
+    }
+    if (clauseIds.some((id) => targetIds.includes(id))) {
+      if (hasAffirmativePredicate(clauseProse)) sawAffirmative = true;
     }
   }
-  return { heldIds, hasUnscopedHold };
+  return { heldOtherIds, status: sawAffirmative ? "affirmative" : "neutral" };
 }
 
 function questionOptionsMentionIssueIds(
@@ -972,36 +1117,48 @@ function resolveQuestionCloseScope(
   const heldOtherIds = new Set<string>();
   let scopedOptionCount = 0;
   let hasOnlyOption = false;
+  let optionHasAffirmative = false;
+  let unscopedOptionAction: "neutral" | "other" = "neutral";
   for (const label of selectedOptions) {
-    const labelScope = resolveOptionTextScope(label, linkedIds, linkedPrefixes);
+    const labelScope = resolveOptionTextScope(label, "label", linkedIds, linkedPrefixes);
     const desc = optionDescByLabel.get(label) ?? "";
 
-    let optionScope: CloseScopeResolution;
-    if (labelScope.kind === "hold" || labelScope.kind === "ambiguous") {
-      optionScope = labelScope;
-    } else if (labelScope.kind === "targets") {
-      // Never let a description broaden a specific label; interpret an unscoped hold in the
-      // description against the selected label's own scope, and block if any selected target is held.
-      const { hasUnscopedHold, heldIds } = desc
-        ? inspectDescriptionHolds(desc, linkedIds, linkedPrefixes)
-        : { heldIds: new Set<string>(), hasUnscopedHold: false };
-      const contradictsLabel = hasUnscopedHold || labelScope.issueIds.some((id) => heldIds.has(id));
-      for (const id of heldIds) {
-        if (!labelScope.issueIds.includes(id)) heldOtherIds.add(id);
+    if (labelScope.kind === "hold" || labelScope.kind === "ambiguous") return labelScope;
+    if (labelScope.kind === "targets") {
+      // Never let a description broaden a specific label; interpret ID-less description clauses
+      // against the selected label's own scope and block if any selected target is held.
+      const inspected = inspectDescriptionForTargets(
+        desc,
+        label,
+        labelScope.issueIds,
+        linkedIds,
+        linkedPrefixes,
+      );
+      if (inspected.status === "hold") return { kind: "hold" };
+      if (inspected.status === "other") return { kind: "ambiguous" };
+      for (const id of inspected.heldOtherIds) heldOtherIds.add(id);
+      if (labelScope.action === "affirmative" || inspected.status === "affirmative") {
+        optionHasAffirmative = true;
       }
-      optionScope = contradictsLabel ? { kind: "hold" } : labelScope;
-    } else {
-      optionScope = desc
-        ? resolveOptionTextScope(desc, linkedIds, linkedPrefixes)
-        : { kind: "unscoped" };
-    }
-
-    if (optionScope.kind === "hold" || optionScope.kind === "ambiguous") return optionScope;
-    if (optionScope.kind === "targets") {
       scopedOptionCount++;
       if (/\bonly\b/i.test(label)) hasOnlyOption = true;
-      for (const issueId of optionScope.issueIds) selectedTargets.add(issueId);
+      for (const issueId of labelScope.issueIds) selectedTargets.add(issueId);
+      continue;
     }
+
+    const descScope = desc
+      ? resolveOptionTextScope(desc, "description", linkedIds, linkedPrefixes, label)
+      : ({ kind: "unscoped", action: "neutral" } as const);
+    if (descScope.kind === "hold" || descScope.kind === "ambiguous") return descScope;
+    if (descScope.kind === "targets") {
+      if (descScope.action === "affirmative") optionHasAffirmative = true;
+      scopedOptionCount++;
+      for (const issueId of descScope.issueIds) selectedTargets.add(issueId);
+      continue;
+    }
+    if (descScope.action === "hold") return { kind: "hold" };
+    if (descScope.action === "affirmative") optionHasAffirmative = true;
+    if (descScope.action === "other") unscopedOptionAction = "other";
   }
   if (scopedOptionCount > 1 && hasOnlyOption) return { kind: "ambiguous" };
   if (selectedOptions.length > 1) {
@@ -1015,7 +1172,7 @@ function resolveQuestionCloseScope(
   if (
     header &&
     (extractIssueIds(header, linkedIds, linkedPrefixes).length > 0 ||
-      HOLD_CLAUSE.test(header.replace(URL_LIKE_GLOBAL, "")))
+      EXPLICIT_HOLD_CLAUSE.test(header.replace(URL_LIKE_GLOBAL, "")))
   ) {
     promptSources.push(header);
   }
@@ -1030,15 +1187,30 @@ function resolveQuestionCloseScope(
   }
   if (selectedTargets.size > 0) {
     const resolved = [...selectedTargets];
-    if (
-      (promptScope.kind === "targets" || promptScope.kind === "alternatives") &&
-      !resolved.every((id) => promptScope.issueIds.includes(id))
-    ) {
-      return { kind: "ambiguous" };
+    if (promptScope.kind === "targets" || promptScope.kind === "alternatives") {
+      if (!resolved.every((id) => promptScope.issueIds.includes(id))) {
+        return { kind: "ambiguous" };
+      }
+      return { kind: "targets", issueIds: resolved };
+    }
+    // Prompt has zero IDs while option selected specific target(s):
+    // open-action ("What should I do?") or non-affirmative prompts require an affirmative option.
+    if (promptScope.action === "open_action" || promptScope.action === "unscoped_plain") {
+      return optionHasAffirmative ? { kind: "targets", issueIds: resolved } : { kind: "ambiguous" };
     }
     return { kind: "targets", issueIds: resolved };
   }
-  return promptScope.kind === "alternatives" ? { kind: "ambiguous" } : promptScope;
+  if (promptScope.kind === "alternatives") return { kind: "ambiguous" };
+  if (promptScope.kind === "targets") {
+    if (unscopedOptionAction === "other") return { kind: "ambiguous" };
+    return { kind: "targets", issueIds: promptScope.issueIds };
+  }
+  // Genuinely unscoped (0 IDs in prompt and 0 IDs in options):
+  if (promptScope.action === "open_action" && !optionHasAffirmative) return { kind: "ambiguous" };
+  if (promptScope.action === "affirmative" && unscopedOptionAction === "other") {
+    return { kind: "ambiguous" };
+  }
+  return { kind: "unscoped" };
 }
 
 function mergeCloseTargets(

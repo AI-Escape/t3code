@@ -4350,6 +4350,331 @@ it.effect.each([
       },
     ],
   },
+  // Positive-action predicate vs subject/modifier & open-question pairs (variants.json + role.json + identical-noun pairs)
+  {
+    name: "variant-postpone-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue should I postpone?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-unfinished-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue is still unfinished?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-reopen-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue should I reopen?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-avoid-closing-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue should I avoid closing?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-completed-can-close-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which completed issue can I close?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-pause-button-topic-can-close-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which completed issue about the Pause button can I close?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-pause-button-topic-postpone-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which completed issue about the Pause button should I postpone?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "variant-relative-clause-complete-postpone-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue that is complete should I postpone?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-subject-done",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which completed issue should I close?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-subject-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which completed issue should I postpone?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-topic-done",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue about the Pause button can I close?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-topic-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue about the Pause button should I reopen?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-description-done",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Close this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-description-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Postpone this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-description-confirm-done",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Confirm this issue is complete." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-description-confirm-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Confirm this issue is unfinished." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-description-confirm-postponement-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Confirm postponement." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-open-action-neutral-choice-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-selected-done",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "Close DEMO-1", description: "Continue." }],
+        answer: "Close DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-selected-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "Reopen DEMO-1", description: "Continue." }],
+        answer: "Reopen DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-neutral-done",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which ticket?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "role-neutral-other",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which ticket should I leave unfinished?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "bindings-pause-choose-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which issue should I pause?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "bindings-pause-subject-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Should I pause DEMO-1?",
+        options: [{ label: "Proceed", description: "Confirm this choice." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "bindings-pause-alternatives-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which should I pause, DEMO-1 or DEMO-78?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "bindings-pause-description-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do?",
+        options: [{ label: "DEMO-1", description: "Pause this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "bindings-close-alternatives-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Which should I close, DEMO-1 or DEMO-78?",
+        options: [{ label: "DEMO-1", description: "Choose this issue." }],
+        answer: "DEMO-1\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
