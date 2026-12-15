@@ -154,6 +154,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
     options: ReadonlyArray<string>,
     answer: string,
     target = id,
+    answeredBy?: "user" | "agent",
   ) => {
     const item = {
       id: `card-${hour}`,
@@ -184,6 +185,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
         requestId: `req-${hour}`,
         answers: { q: answer },
         attachmentsByQuestionId: {},
+        ...(answeredBy ? { answeredBy } : {}),
       },
     };
     return sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
@@ -1487,4 +1489,298 @@ it.effect(
       const rows = yield* sql<{ readonly key: string }>`SELECT key FROM t4_meta ORDER BY key`;
       expect(rows.map((r) => r.key)).toEqual(["completion-fork:t-1", "completion-open:t-1"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "allows USA-4641 revision loop (Question note, custom Plan direction, UI Changes needed -> Plan choice -> UI Approve -> ship) to close and clears stale scopeAt (AI-436)",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, event, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(22)));
+      yield* event(1, "I think other session working on this");
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "USA-4641",
+        linkedAt: at(2),
+        title: "Show each change order as its own block beside the project's original order",
+        url: null,
+      });
+      yield* card(
+        4,
+        "Question",
+        "USA-4641 is waiting on PR #6140. Should I ask Kinslee now?",
+        ["Ask Kinslee now (Recommended)", "Plan without her", "Park it"],
+        "Plan without her\n\nAlso rebase, been a while",
+      );
+      yield* card(
+        6,
+        "Plan",
+        "USA-4641: where should a project's as-sold order and its change blocks go?",
+        ["Top of the page (Recommended)", "Order card under teams", "Its own Order page"],
+        "I think we add a sales block above ops in same style with sales orders below it",
+      );
+      yield* card(
+        8,
+        "Plan",
+        "USA-4641: build the Sales section above Ops?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* card(
+        10,
+        "UI",
+        "USA-4641: ship the project page's new Sales section?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nI think it's a little too much text. Remove line items and make rows one line with Paid or Ordered date.",
+      );
+      yield* card(
+        12,
+        "Plan",
+        "USA-4641: which style for the Sales rows?",
+        ["A: Badge when unpaid (Recommended)", "B: Badge on every row", "C: Words only"],
+        "A: Badge when unpaid (Recommended)",
+      );
+      yield* card(
+        14,
+        "UI",
+        "USA-4641: ship the Sales rows as built (option A)?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(18) });
+      state.issue = { ...state.issue, identifier: "USA-4641", ...milestones };
+      // Simulate the pre-fix baseline and open marker left by the earlier settle refusal.
+      yield* store.setMeta(
+        `completion-baseline:${id}`,
+        encode({
+          original: ["USA-4641"],
+          items: [
+            {
+              identifier: "USA-4641",
+              total: milestones.total,
+              revision: milestones.revision,
+              observedAt: at(19),
+              scopeAt: at(10),
+              confirmed: false,
+              required: milestones.outcomes,
+              requiredAt: at(19),
+            },
+          ],
+        }),
+      );
+      yield* store.setMeta(
+        `completion-open:${id}`,
+        encode({
+          version: 1,
+          reason: "scope",
+          attribution: {
+            workAt: at(10),
+            issues: ["USA-4641"],
+            links: { "USA-4641": { linkedAt: at(2), deferred: false } },
+          },
+          revision: "f".repeat(64),
+        }),
+      );
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+      expect(yield* store.meta(`completion-open:${id}`)).toBeFalsy();
+      yield* guard.request(state.shell);
+      yield* guard.sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "reconciles backend Plan revision loop and multi-PR follow-up UI revision only after the new release ships (AI-436)",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(24)));
+      yield* link; // linkedAt = at(12)
+      yield* card(
+        13,
+        "Plan",
+        "Build the JSONB storage migration?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nAdd a GIN index too.",
+      );
+      yield* card(
+        14,
+        "Plan",
+        "Build the JSONB storage migration with GIN index?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 408, at: at(15) });
+      yield* store.updateRelease({ ...delivery, pr: 408, at: at(16) });
+      state.issue = { ...state.issue, ...milestones };
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+
+      // A second UI revision cycle after the first delivery stays blocked until a new release starts after its approval.
+      yield* card(
+        17,
+        "UI",
+        "Ship the follow-up screen?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nTighten row height.",
+      );
+      yield* card(
+        18,
+        "UI",
+        "Ship the tightened follow-up screen?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      yield* store.queueRelease({ ...delivery, pr: 409, at: at(19) });
+      yield* store.updateRelease({ ...delivery, pr: 409, at: at(20) });
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  "UI feedback with only Plan approval (skipped UI Show)",
+  "UI approval after release queued",
+  "agent-answered UI approval via MCP",
+  "Question card Approve after UI feedback",
+  "Plan Approve+note with only UI approval",
+  "direct user chat expansion followed by Plan and UI approvals",
+  "card pause followed by Plan approval",
+  "Update card note followed by Plan approval",
+  "UI Approve+note with no follow-up UI approval",
+] as const)("keeps %s blocked (AI-436)", (scenario) =>
+  Effect.gen(function* () {
+    const { store, state, service, link, event, card } = yield* fixture();
+    yield* TestClock.setTime(Date.parse(at(24)));
+    yield* link; // linkedAt = at(12)
+    state.issue = { ...state.issue, ...milestones };
+
+    if (scenario === "UI feedback with only Plan approval (skipped UI Show)") {
+      yield* card(
+        13,
+        "UI",
+        "Ship the Sales section?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nToo much text.",
+      );
+      yield* card(
+        14,
+        "Plan",
+        "Which style for the Sales rows?",
+        ["A: Badge when unpaid (Recommended)", "B: Badge on every row"],
+        "A: Badge when unpaid (Recommended)",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+    } else if (scenario === "UI approval after release queued") {
+      yield* card(
+        13,
+        "UI",
+        "Ship the Sales section?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nToo much text.",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(14) });
+      yield* card(
+        15,
+        "UI",
+        "Ship the revised Sales section?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(16) });
+    } else if (scenario === "agent-answered UI approval via MCP") {
+      yield* card(
+        13,
+        "UI",
+        "Ship the Sales section?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nToo much text.",
+      );
+      yield* card(
+        14,
+        "UI",
+        "Ship the revised Sales section?",
+        ["Approve", "Changes needed"],
+        "Approve",
+        id,
+        "agent",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+    } else if (scenario === "Question card Approve after UI feedback") {
+      yield* card(
+        13,
+        "UI",
+        "Ship the Sales section?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nToo much text.",
+      );
+      yield* card(
+        14,
+        "Question",
+        "Does DEMO-1 cover everything?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+    } else if (scenario === "Plan Approve+note with only UI approval") {
+      yield* card(
+        13,
+        "Plan",
+        "Which polish scope?",
+        ["Full zero-shift pass (Recommended)", "Minimal polish"],
+        "Full zero-shift pass (Recommended)\n\nand also upgrade React compiler.",
+      );
+      yield* card(14, "UI", "Ship the motion polish?", ["Approve", "Changes needed"], "Approve");
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+    } else if (scenario === "direct user chat expansion followed by Plan and UI approvals") {
+      yield* event(13, "Carry the whole project through all five milestones.");
+      yield* card(14, "Plan", "Build milestone 1?", ["Approve", "Changes needed"], "Approve");
+      yield* card(15, "UI", "Ship milestone 1?", ["Approve", "Changes needed"], "Approve");
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+    } else if (scenario === "card pause followed by Plan approval") {
+      yield* card(13, "Plan", "Build it now?", ["Approve", "Changes needed"], "Pause this project");
+      yield* card(14, "Plan", "Build it now?", ["Approve", "Changes needed"], "Approve");
+    } else if (scenario === "Update card note followed by Plan approval") {
+      yield* card(13, "Update", "First part is live.", ["Got it"], "Also add CSV export.");
+      yield* card(14, "Plan", "Build CSV export?", ["Approve", "Changes needed"], "Approve");
+    } else if (scenario === "UI Approve+note with no follow-up UI approval") {
+      yield* card(
+        13,
+        "UI",
+        "Ship the screen?",
+        ["Approve", "Changes needed"],
+        "Approve\n\nOne more tweak: rename the button to Save.",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 6502, at: at(16) });
+      yield* store.updateRelease({ ...delivery, pr: 6502, at: at(17) });
+    }
+
+    const guard = yield* service();
+    const refused = yield* guard.refusal(state.shell);
+    if (scenario === "card pause followed by Plan approval") {
+      expect(refused).toBe(recovery.pause);
+    } else {
+      expectScope(refused, "later user request");
+    }
+
+    // Confirm that Plan Approve+note IS reconciled once a revised Plan approval lands before delivery.
+    if (scenario === "Plan Approve+note with only UI approval") {
+      yield* card(
+        15,
+        "Plan",
+        "Revised plan including React compiler upgrade?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    }
+  }).pipe(Effect.provide(layer)),
 );

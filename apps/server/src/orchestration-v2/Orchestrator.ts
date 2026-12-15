@@ -13247,6 +13247,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         question.question,
                       ]),
                     ),
+                    // t4 fork (AI-436): tag MCP-submitted answers (`t3_pending_request`) so they cannot reconcile user card feedback.
+                    ...(command.commandId.startsWith("mcp:")
+                      ? { answeredBy: "agent" as const }
+                      : {}),
                   },
                 }
               : {}),

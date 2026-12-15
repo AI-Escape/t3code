@@ -168,14 +168,30 @@ function unlinkedAssignment(
   return unlinkedAssignments(intent, links).length > 0;
 }
 
+function releaseStartAt(row: T4Store.T4ReleaseRow): string | undefined {
+  let earliest: string | undefined;
+  for (const candidate of [row.queuedAt, row.mergedAt, row.stagedAt, row.shippedAt]) {
+    if (candidate && (!earliest || candidate < earliest)) earliest = candidate;
+  }
+  return earliest;
+}
+
 function earliestDeliveryAt(releases: ReadonlyArray<T4Store.T4ReleaseRow>): string | undefined {
   let earliest: string | undefined;
   for (const row of releases) {
-    for (const candidate of [row.queuedAt, row.mergedAt, row.stagedAt, row.shippedAt]) {
-      if (candidate && (!earliest || candidate < earliest)) earliest = candidate;
-    }
+    const start = releaseStartAt(row);
+    if (start && (!earliest || start < earliest)) earliest = start;
   }
   return earliest;
+}
+
+function latestDeliveryAt(releases: ReadonlyArray<T4Store.T4ReleaseRow>): string | undefined {
+  let latest: string | undefined;
+  for (const row of releases) {
+    const start = releaseStartAt(row);
+    if (start && (!latest || start > latest)) latest = start;
+  }
+  return latest;
 }
 
 /** AI-167: the user said to keep this thread open; only they close it. */
@@ -241,12 +257,14 @@ const make = Effect.gen(function* () {
     links: ReadonlyArray<T4Store.T4IssueLink>,
     releases?: ReadonlyArray<T4Store.T4ReleaseRow>,
   ) => {
-    const delivered = releases ? earliestDeliveryAt(releases) : undefined;
+    const earliest = releases ? earliestDeliveryAt(releases) : undefined;
+    const latest = releases ? latestDeliveryAt(releases) : undefined;
     return sql
       ? readCompletionIntents([id], {
           store,
           links,
-          ...(delivered ? { earliestDeliveryAt: new Map([[id, delivered]]) } : {}),
+          ...(earliest ? { earliestDeliveryAt: new Map([[id, earliest]]) } : {}),
+          ...(latest ? { latestDeliveryAt: new Map([[id, latest]]) } : {}),
         }).pipe(
           Effect.provideService(Digest.Digest, hashes),
           Effect.provideService(SqlClient.SqlClient, sql),

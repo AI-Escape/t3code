@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  approvedCardHeader,
   buildThreadContext,
   compactionContextText,
   type ContextItem,
@@ -13,6 +14,7 @@ import {
   offeredAlternatives,
   readThreadContext,
   relatedThreads,
+  requiredApprovalsForCardFeedback,
   userWords,
 } from "./T4ThreadContext.ts";
 
@@ -396,5 +398,170 @@ describe("t4 thread context (AI-172)", () => {
     expect(normalizeOutcomeText("Verify the deployment. Must pass on mobile.")).toBe(
       "verify the deployment. must pass on mobile",
     );
+  });
+
+  it("identifies unmodified human approval cards and rejects agent, non-approval, and modified answers (AI-436)", () => {
+    const planOptions = [
+      { label: "A: Badge when unpaid (Recommended)" },
+      { label: "B: Badge on every row" },
+      { label: "C: Words only" },
+    ];
+    const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
+    const spendOptions = [{ label: "Run it (Recommended)" }, { label: "Change something" }];
+    const makeCard = (
+      header: string,
+      options: ReadonlyArray<{ readonly label: string }>,
+      answer: unknown,
+      extra: Partial<ContextItem> = {},
+    ): ContextItem => ({
+      type: "user_input_request",
+      ordinal: 10,
+      status: "completed",
+      completedAt: "2026-12-14T20:52:44.955Z",
+      questions: [{ id: "q1", header, question: "Ship it?", options }],
+      questionAnswer: { answers: { q1: answer } },
+      ...extra,
+    });
+
+    expect(approvedCardHeader(makeCard("UI", binaryOptions, "Approve"))).toBe("ui");
+    expect(approvedCardHeader(makeCard("UI", binaryOptions, ["Approve"]))).toBe("ui");
+    expect(approvedCardHeader(makeCard("Plan", binaryOptions, "Approve"))).toBe("plan");
+    expect(
+      approvedCardHeader(makeCard("Plan", planOptions, "A: Badge when unpaid (Recommended)")),
+    ).toBe("plan");
+    expect(approvedCardHeader(makeCard("Production", binaryOptions, "Approve"))).toBe("production");
+    expect(approvedCardHeader(makeCard("Spend", spendOptions, "Run it (Recommended)"))).toBe(
+      "spend",
+    );
+
+    // Agent-answered (`t3_pending_request`), non-approval headers, rejections, and typed notes stay ineligible.
+    expect(
+      approvedCardHeader(
+        makeCard("UI", binaryOptions, "Approve", {
+          questionAnswer: { answers: { q1: "Approve" }, answeredBy: "agent" },
+        }),
+      ),
+    ).toBeUndefined();
+    expect(approvedCardHeader(makeCard("Question", binaryOptions, "Approve"))).toBeUndefined();
+    expect(approvedCardHeader(makeCard("Update", [{ label: "Got it" }], "Got it"))).toBeUndefined();
+    expect(approvedCardHeader(makeCard("UI", binaryOptions, "Changes needed"))).toBeUndefined();
+    expect(
+      approvedCardHeader(makeCard("UI", binaryOptions, "Approve\n\nAlso fix the tooltip")),
+    ).toBeUndefined();
+    expect(approvedCardHeader(makeCard("Spend", spendOptions, "Change something"))).toBeUndefined();
+    expect(
+      approvedCardHeader(makeCard("Plan", [{ label: "Continue" }, { label: "Stop" }], "Continue")),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader(
+        makeCard(
+          "Plan",
+          [...planOptions, { label: "Remind me tomorrow 9 AM" }],
+          "Remind me tomorrow 9 AM",
+        ),
+      ),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader(makeCard("UI", binaryOptions, "Approve", { status: "pending" })),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader({
+        type: "user_input_request",
+        ordinal: 11,
+        status: "completed",
+        questions: [
+          { id: "q1", header: "UI", question: "First?", options: binaryOptions },
+          { id: "q2", header: "UI", question: "Second?", options: binaryOptions },
+        ],
+        questionAnswer: { answers: { q1: "Approve", q2: "Changes needed" } },
+      }),
+    ).toBeUndefined();
+  });
+
+  it("maps card feedback to the later approval headers allowed to reconcile it (AI-436)", () => {
+    const planOptions = [
+      { label: "Full zero-shift pass (Recommended)" },
+      { label: "Minimal polish" },
+    ];
+    const binaryOptions = [{ label: "Approve" }, { label: "Changes needed" }];
+    const asSorted = (set: ReadonlySet<string> | undefined) => (set ? [...set].toSorted() : null);
+
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "UI", question: "Ship?", options: binaryOptions },
+          "Changes needed\n\nToo much text.",
+        ),
+      ),
+    ).toEqual(["ui"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Production", question: "Run migration?", options: binaryOptions },
+          "Changes needed\n\nDry-run first.",
+        ),
+      ),
+    ).toEqual(["production"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Spend", question: "Run job?", options: [{ label: "Run it" }] },
+          "Change something\n\nCap at $5.",
+        ),
+      ),
+    ).toEqual(["spend"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Plan", question: "Where should it go?", options: planOptions },
+          "I think we add a sales block above ops.",
+        ),
+      ),
+    ).toEqual(["plan", "production", "spend", "ui"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Plan", question: "Build it?", options: binaryOptions },
+          "Changes needed\n\nUse JSONB instead.",
+        ),
+      ),
+    ).toEqual(["plan", "production", "spend", "ui"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Plan", question: "Which scope?", options: planOptions },
+          "Full zero-shift pass (Recommended)\n\nand also upgrade React compiler.",
+        ),
+      ),
+    ).toEqual(["plan"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Plan", question: "Build it?", options: binaryOptions },
+          "Approve\n\nAlso add dark mode.",
+        ),
+      ),
+    ).toEqual(["plan"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          {
+            id: "q",
+            header: "Question",
+            question: "Ask Kinslee?",
+            options: [{ label: "Plan without her" }],
+          },
+          "Plan without her\n\nAlso rebase.",
+        ),
+      ),
+    ).toEqual(["plan", "production", "spend", "ui"]);
+    expect(
+      asSorted(
+        requiredApprovalsForCardFeedback(
+          { id: "q", header: "Update", question: "Live in prod", options: [{ label: "Got it" }] },
+          "Actually also add CSV export.",
+        ),
+      ),
+    ).toBeNull();
   });
 });

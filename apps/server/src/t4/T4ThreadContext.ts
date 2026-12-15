@@ -38,7 +38,10 @@ export interface ContextItem {
     readonly question?: string;
     readonly options?: ReadonlyArray<{ readonly label: string }>;
   }>;
-  readonly questionAnswer?: { readonly answers?: Readonly<Record<string, unknown>> };
+  readonly questionAnswer?: {
+    readonly answers?: Readonly<Record<string, unknown>>;
+    readonly answeredBy?: "user" | "agent" | undefined;
+  };
 }
 
 export interface ThreadContext {
@@ -697,6 +700,117 @@ export function isChoiceOfAlternative(rawText: string, offered: OfferedAlternati
   return chosen !== undefined;
 }
 
+type CardHeaderKind = "plan" | "ui" | "production" | "spend" | "question" | "other";
+export type ReconcilingCardHeader = Exclude<CardHeaderKind, "question" | "other">;
+
+const NEGATIVE_OR_DEFER_OPTION =
+  /^(?:changes needed|change something|decline|reject|cancel|no|not yet|remind me\b|park\b|pause\b|stop\b|skip\b|dismiss\b|wait\b|other\b|something'?s wrong|keep open|keep watching|defer\b|hold\b)/i;
+
+const BINARY_APPROVE_OPTION = /^(?:approve|run it)(?:\b|$)/i;
+
+function cardHeaderKind(header: string | undefined): CardHeaderKind {
+  const normalized = (header ?? "").trim().toLowerCase();
+  if (normalized === "plan") return "plan";
+  if (normalized === "ui") return "ui";
+  if (normalized === "production") return "production";
+  if (normalized === "spend") return "spend";
+  if (normalized === "question") return "question";
+  return "other";
+}
+
+function singleAnswerValue(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() || undefined;
+  if (Array.isArray(value)) {
+    return value.length === 1 && typeof value[0] === "string"
+      ? value[0].trim() || undefined
+      : undefined;
+  }
+  if (value && typeof value === "object" && "answers" in value) {
+    return singleAnswerValue((value as { readonly answers?: unknown }).answers);
+  }
+  return undefined;
+}
+
+function isPositiveOptionLabel(
+  header: ReconcilingCardHeader,
+  label: string,
+  question: NonNullable<ContextItem["questions"]>[number],
+): boolean {
+  const cleaned = normalizeChoiceLabel(label);
+  if (!cleaned || NEGATIVE_OR_DEFER_OPTION.test(cleaned)) return false;
+  if (header === "ui") return /^approve(?:\b|$)/i.test(cleaned);
+  if (header === "production") return BINARY_APPROVE_OPTION.test(cleaned);
+  if (header === "spend") return BINARY_APPROVE_OPTION.test(cleaned);
+  if (BINARY_APPROVE_OPTION.test(cleaned)) return true;
+  return (
+    !CONTROL_OPTION.test(cleaned) &&
+    cleaned.length >= 3 &&
+    offeredAlternatives([question]) !== undefined
+  );
+}
+
+/**
+ * Returns the approval stage (`plan` / `ui` / `production` / `spend`) when every question on a
+ * completed, human-answered card received an unmodified positive option pick.
+ */
+export function approvedCardHeader(item: ContextItem): ReconcilingCardHeader | undefined {
+  if (item.type !== "user_input_request" || item.status !== "completed") return undefined;
+  if (item.questionAnswer?.answeredBy === "agent") return undefined;
+  const questions = item.questions ?? [];
+  if (!questions.length) return undefined;
+  const answers = item.questionAnswer?.answers;
+  if (!answers) return undefined;
+  let kind: ReconcilingCardHeader | undefined;
+  for (const q of questions) {
+    const qKind = cardHeaderKind(q.header);
+    if (qKind === "question" || qKind === "other") return undefined;
+    if (kind && kind !== qKind) return undefined;
+    kind = qKind;
+    const answer = singleAnswerValue(answers[q.id] ?? answers[q.question ?? ""]);
+    if (!answer) return undefined;
+    const matched = q.options?.find((opt) => opt.label === answer);
+    if (!matched || !isPositiveOptionLabel(qKind, matched.label, q)) return undefined;
+  }
+  return kind;
+}
+
+function startsWithPositivePlanOption(
+  question: NonNullable<ContextItem["questions"]>[number],
+  answer: string,
+): boolean {
+  const firstLine = answer.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (!firstLine) return false;
+  if (/^(?:approve|run it)(?:\s*\(recommended\))?(?:$|[\s,.:;—–-])/i.test(firstLine)) return true;
+  return (question.options ?? []).some((opt) => {
+    if (!isPositiveOptionLabel("plan", opt.label, question)) return false;
+    return (
+      firstLine === opt.label ||
+      firstLine.startsWith(`${opt.label} `) ||
+      firstLine.startsWith(`${opt.label},`) ||
+      firstLine.startsWith(`${opt.label}.`) ||
+      firstLine.startsWith(`${opt.label}:`)
+    );
+  });
+}
+
+/** Which later human approval card headers can reconcile a typed `work` reply on `question`. */
+export function requiredApprovalsForCardFeedback(
+  question: NonNullable<ContextItem["questions"]>[number],
+  answer: string,
+): ReadonlySet<ReconcilingCardHeader> | undefined {
+  const kind = cardHeaderKind(question.header);
+  if (kind === "ui") return new Set(["ui"]);
+  if (kind === "production") return new Set(["production"]);
+  if (kind === "spend") return new Set(["spend"]);
+  if (kind === "question") return new Set(["plan", "ui", "production", "spend"]);
+  if (kind === "plan") {
+    return startsWithPositivePlanOption(question, answer)
+      ? new Set(["plan"])
+      : new Set(["plan", "ui", "production", "spend"]);
+  }
+  return undefined;
+}
+
 // Require the entire direct message to be a checklist. Excerpts, quoted examples,
 // unmatched prose and agent-provided options cannot designate outcomes.
 function intendedOutcomes(text: string) {
@@ -729,12 +843,21 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     readonly through?: string;
     readonly links?: ReadonlyArray<T4IssueLink>;
     readonly earliestDeliveryAt?: ReadonlyMap<string, string>;
+    readonly latestDeliveryAt?: ReadonlyMap<string, string>;
   } = {},
 ) {
   const sql = yield* SqlClient.SqlClient;
   const intents = new Map<string, CompletionIntent>(ids.map((id) => [id, noIntent]));
   const before = new Map<string, number>(ids.map((id) => [id, Number.MAX_SAFE_INTEGER]));
-  const cards = new Map<string, CompletionIntent>();
+  const cardPauses = new Map<string, string>();
+  const cardWorks = new Map<
+    string,
+    Array<{
+      readonly at: string;
+      readonly ordinal: number;
+      readonly required: ReadonlySet<ReconcilingCardHeader> | undefined;
+    }>
+  >();
   const ignored = new Set<string>();
   const precedingCard = Effect.fnUntraced(function* (threadId: string, ordinal: number) {
     const [row] = yield* sql<{ readonly payload: string | null }>`
@@ -748,6 +871,28 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     if (!row?.payload) return undefined;
     const decoded = Option.getOrUndefined(decodeItem(row.payload));
     return decoded ? contextItemOf(decoded) : undefined;
+  });
+  const laterCompletedCards = Effect.fnUntraced(function* (threadId: string, afterOrdinal: number) {
+    const throughClause = options.through
+      ? sql`AND COALESCE(json_extract(payload_json, '$.completedAt'), json_extract(payload_json, '$.updatedAt')) <= ${options.through}`
+      : sql``;
+    const rows = yield* sql<{ readonly payload: string | null }>`
+      SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
+      FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${threadId}
+        AND type = 'user_input_request'
+        AND status = 'completed'
+        AND ordinal > ${afterOrdinal} ${throughClause}
+      ORDER BY ordinal DESC LIMIT 64
+    `.pipe(NodeSqliteClient.readOnly);
+    const items: ContextItem[] = [];
+    for (const row of rows) {
+      if (!row.payload) continue;
+      const decoded = Option.getOrUndefined(decodeItem(row.payload));
+      const item = decoded ? contextItemOf(decoded) : undefined;
+      if (item) items.push(item);
+    }
+    return items;
   });
   const rememberNeutral = (text: string) => {
     const key = text.replace(/[ .!?]+$/, "");
@@ -833,8 +978,17 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           } else if (intent === "none") {
             rememberNeutral(answer);
           }
-          if ((intent === "pause" || intent === "work") && at > (cards.get(id)?.at ?? ""))
-            cards.set(id, { intent, at });
+          if (intent === "pause" && at > (cardPauses.get(id) ?? "")) {
+            cardPauses.set(id, at);
+          } else if (intent === "work") {
+            const list = cardWorks.get(id) ?? [];
+            list.push({
+              at,
+              ordinal: item.ordinal,
+              required: requiredApprovalsForCardFeedback(q, answer),
+            });
+            cardWorks.set(id, list);
+          }
         }
         continue;
       }
@@ -961,24 +1115,69 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
   if (before.size) return yield* new CompletionHistoryUnavailable();
   for (const [id, previous] of intents) {
     const control = controls.get(id);
-    const card = cards.get(id);
     const unavailableAt = unavailable.get(id);
     if (unavailableAt && (!control || control.at <= unavailableAt))
       return yield* new CompletionHistoryUnavailable();
-    if (control?.intent === "pause")
+    if (control?.intent === "pause") {
       intents.set(id, { ...previous, intent: "pause", at: control.at });
-    else if (
+      continue;
+    }
+    if (
       control?.intent === "none" &&
       control.at > previous.at &&
       (previous.intent === "stop" || previous.intent === "pause")
     ) {
       intents.set(id, { ...previous, intent: "work", at: control.at });
-    } else if (
-      card &&
-      card.at > previous.at &&
-      previous.intent !== "stop" &&
-      card.at > (control?.at ?? "")
-    ) {
+      continue;
+    }
+    if (previous.intent === "stop") continue;
+    const cutoff = control?.at ?? "";
+    const pauseAt = cardPauses.get(id);
+    const activePause = pauseAt && pauseAt > previous.at && pauseAt > cutoff ? pauseAt : undefined;
+    const works = (cardWorks.get(id) ?? []).filter(
+      (entry) => entry.at > previous.at && entry.at > cutoff,
+    );
+    let latestUnreconciledWork: string | undefined;
+    if (works.length > 0 && (!activePause || works.some((entry) => entry.at > activePause))) {
+      const approvalCutoff =
+        options.latestDeliveryAt?.get(id) ?? options.earliestDeliveryAt?.get(id);
+      const minOrdinal = Math.min(...works.map((entry) => entry.ordinal));
+      const later = yield* laterCompletedCards(id, minOrdinal);
+      const approvals: Array<{
+        readonly ordinal: number;
+        readonly at: string;
+        readonly header: ReconcilingCardHeader;
+      }> = [];
+      for (const candidate of later) {
+        if (candidate.ordinal === undefined) continue;
+        const at = iso(candidate.completedAt ?? candidate.updatedAt);
+        if (!at) continue;
+        if (options.through && at > options.through) continue;
+        if (approvalCutoff && at > approvalCutoff) continue;
+        const header = approvedCardHeader(candidate);
+        if (header) approvals.push({ ordinal: candidate.ordinal, at, header });
+      }
+      for (const entry of works) {
+        const reconciled =
+          entry.required !== undefined &&
+          approvals.some(
+            (approval) =>
+              approval.ordinal > entry.ordinal &&
+              approval.at > entry.at &&
+              entry.required!.has(approval.header),
+          );
+        if (!reconciled && (!latestUnreconciledWork || entry.at > latestUnreconciledWork)) {
+          latestUnreconciledWork = entry.at;
+        }
+      }
+    }
+    const card: CompletionIntent | undefined =
+      activePause && (!latestUnreconciledWork || activePause >= latestUnreconciledWork)
+        ? { intent: "pause", at: activePause }
+        : latestUnreconciledWork
+          ? { intent: "work", at: latestUnreconciledWork }
+          : undefined;
+    if (card) {
       intents.set(id, { ...previous, ...card, work: { ...previous.work, "*": { at: card.at } } });
     }
   }

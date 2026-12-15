@@ -795,14 +795,22 @@ const make = Effect.gen(function* () {
     if (!links.length) return;
     const sourceId = ThreadId.make(sourceThreadId);
     const projection = yield* Effect.serviceOption(SqlClient.SqlClient);
-    const deliveredRows = yield* sql<{ readonly at: string | null }>`
-      SELECT MIN(COALESCE(queued_at, merged_at, staged_at, shipped_at)) AS at
+    const deliveredRows = yield* sql<{
+      readonly earliest: string | null;
+      readonly latest: string | null;
+    }>`
+      SELECT
+        MIN(COALESCE(queued_at, merged_at, staged_at, shipped_at)) AS earliest,
+        MAX(COALESCE(queued_at, merged_at, staged_at, shipped_at)) AS latest
       FROM t4_release_queue
       WHERE owner_thread_id = ${sourceThreadId}
         AND COALESCE(queued_at, merged_at, staged_at, shipped_at) <= ${forkedAt}
     `;
-    const earliestDelivery = deliveredRows[0]?.at
-      ? new Map([[sourceThreadId, deliveredRows[0].at]])
+    const earliestDelivery = deliveredRows[0]?.earliest
+      ? new Map([[sourceThreadId, deliveredRows[0].earliest]])
+      : undefined;
+    const latestDelivery = deliveredRows[0]?.latest
+      ? new Map([[sourceThreadId, deliveredRows[0].latest]])
       : undefined;
     // Read only T3 here, before entering the t4 transaction. Fork replay uses the original cutoff.
     const authority =
@@ -812,6 +820,7 @@ const make = Effect.gen(function* () {
             through: forkedAt,
             links,
             ...(earliestDelivery ? { earliestDeliveryAt: earliestDelivery } : {}),
+            ...(latestDelivery ? { latestDeliveryAt: latestDelivery } : {}),
           }).pipe(
             Effect.provideService(SqlClient.SqlClient, projection.value),
             Effect.provideService(Digest.Digest, hashes),
