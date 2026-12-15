@@ -180,6 +180,130 @@ describe("evaluatePullRequestWatch", () => {
     }
   });
 
+  it("reports the first trustworthy settled result once after a failed checks-only start", () => {
+    const start = watch({ awaitingBaseline: "all", notifyBaselineChecks: true });
+    const green = detail({ checks: [check("alpha", "success"), check("beta", "success")] });
+    const passed = evaluatePullRequestWatch(start, green, noRemarks);
+    assert.deepEqual(passed.changes, [{ kind: "checks-passed", count: 2, required: false }]);
+    assert.isTrue(passed.baselineChecksWake);
+    assert.isUndefined(passed.next.awaitingBaseline);
+    assert.isUndefined(passed.next.notifyBaselineChecks);
+    assert.isFalse(passed.next.checksPending);
+    assert.deepEqual(evaluatePullRequestWatch(passed.next, green, noRemarks).changes, []);
+
+    const rerun = evaluatePullRequestWatch(
+      passed.next,
+      detail({ checks: [check("alpha", "success"), check("beta", "pending")] }),
+      noRemarks,
+    );
+    assert.deepEqual(rerun.changes, []);
+    assert.deepEqual(evaluatePullRequestWatch(rerun.next, green, noRemarks).changes, []);
+    assert.deepEqual(
+      evaluatePullRequestWatch(passed.next, { ...green, headSha: "bbbbbbbbbb" }, noRemarks).changes,
+      [{ kind: "checks-passed", count: 2, required: false }],
+    );
+
+    const settledFailures: ReadonlyArray<
+      readonly [ReadonlyArray<PullRequestCheck>, ReadonlyArray<string>]
+    > = [
+      [
+        [check("alpha", "success"), check("beta", "failure")],
+        ["checks-failed", "checks-finished"],
+      ],
+      [[check("alpha", "failure"), check("beta", "failure")], ["checks-failed"]],
+      [
+        [{ ...check("req", "success"), required: true }, check("opt", "failure")],
+        ["checks-failed"],
+      ],
+    ];
+    for (const [checks, expectedKinds] of settledFailures) {
+      const first = evaluatePullRequestWatch(start, detail({ checks }), noRemarks);
+      assert.deepEqual(
+        first.changes.map((change) => change.kind),
+        expectedKinds,
+      );
+      assert.isTrue(first.baselineChecksWake);
+      assert.isUndefined(first.next.notifyBaselineChecks);
+      assert.isFalse(first.next.checksPending);
+      assert.deepEqual(
+        evaluatePullRequestWatch(first.next, detail({ checks }), noRemarks).changes,
+        [],
+      );
+    }
+  });
+
+  it("defers failed-start checks notifications for merge waits, active waits, and untrustworthy reads", () => {
+    const green = detail({ checks: [check("alpha", "success"), check("beta", "success")] });
+    const mergedWait = evaluatePullRequestWatch(
+      watch({ awaitingBaseline: "all", notifyBaselineChecks: true, until: "merged" }),
+      green,
+      noRemarks,
+    );
+    assert.deepEqual(mergedWait.changes, []);
+    assert.isUndefined(mergedWait.baselineChecksWake);
+    assert.isUndefined(mergedWait.next.notifyBaselineChecks);
+
+    const start = watch({ awaitingBaseline: "all", notifyBaselineChecks: true });
+    // Partial failure with a pending check waits until the pending check settles.
+    const failPending = evaluatePullRequestWatch(
+      start,
+      detail({ checks: [check("alpha", "failure"), check("beta", "pending")] }),
+      noRemarks,
+    );
+    assert.deepEqual(failPending.changes, []);
+    assert.isTrue(failPending.next.checksPending);
+    assert.isUndefined(failPending.next.notifyBaselineChecks);
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        failPending.next,
+        detail({ checks: [check("alpha", "failure"), check("beta", "success")] }),
+        noRemarks,
+      ).changes,
+      [{ kind: "checks-finished", passed: 1, failing: [check("alpha", "failure")] }],
+    );
+
+    // Awaiting approval holds without waking until the gated run finishes.
+    const approval = { ...check("CI", "action-required"), url: run(1) };
+    const gated = evaluatePullRequestWatch(
+      start,
+      detail({ checks: [check("alpha", "success"), approval] }),
+      noRemarks,
+    );
+    assert.deepEqual(gated.changes, []);
+    assert.deepEqual(gated.next.awaitingApproval, [run(1)]);
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        gated.next,
+        detail({
+          checks: [
+            check("alpha", "success"),
+            { ...check("job", "success"), url: `${run(1)}/job/1` },
+          ],
+        }),
+        noRemarks,
+      ).changes,
+      [{ kind: "checks-passed", count: 2, required: false }],
+    );
+
+    // Untrustworthy reads (placeholder or missing head) keep baseline & flag open until complete.
+    const placeholder = { ...check("Workflow approval status", "pending"), placeholder: true };
+    const { headSha: _missingHead, ...headLess } = green;
+    for (const unreadable of [
+      detail({ checks: [check("alpha", "success"), placeholder] }),
+      headLess,
+    ]) {
+      const held = evaluatePullRequestWatch(start, unreadable, noRemarks);
+      assert.deepEqual(held.changes, []);
+      assert.equal(held.next.awaitingBaseline, "checks");
+      assert.isTrue(held.next.notifyBaselineChecks);
+      assert.notEqual(held.next.checksPending, false);
+      const settled = evaluatePullRequestWatch(held.next, green, noRemarks);
+      assert.deepEqual(settled.changes, [{ kind: "checks-passed", count: 2, required: false }]);
+      assert.isTrue(settled.baselineChecksWake);
+      assert.isUndefined(settled.next.notifyBaselineChecks);
+    }
+  });
+
   it("baselines existing failures and conflicts, then reports new ones", () => {
     const broken = detail({
       checks: [check("lint", "failure"), check("test", "pending")],

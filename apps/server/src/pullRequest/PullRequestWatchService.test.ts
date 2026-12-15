@@ -5,6 +5,7 @@ import {
   PullRequestOperationError,
   PullRequestUnavailableError,
   type PullRequestSummary,
+  type PullRequestWatchUntil,
   type OrchestrationV2ServerCommand as OrchestrationCommand,
   type OrchestrationProjectShell,
   type ThreadPullRequestLink,
@@ -185,36 +186,71 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   );
   return {
     commands,
-    setWatching: (watching: boolean, target: PullRequestTarget) =>
-      service.setWatching({ threadId: THREAD_ID, target, watching }),
+    setWatching: (watching: boolean, target: PullRequestTarget, until?: PullRequestWatchUntil) =>
+      service.setWatching({
+        threadId: THREAD_ID,
+        target,
+        watching,
+        ...(until !== undefined && { until }),
+      }),
   };
 });
 
 describe("PullRequestWatchService", () => {
   it.effect("links an unlinked watch even while the host has a transient read failure", () =>
     Effect.gen(function* () {
-      const cases: ReadonlyArray<readonly [HarnessOptions, boolean | undefined]> = [
-        [{ readChecksState: "pending" }, true],
-        [{ readChecksState: "failing" }, false],
-        [{ readChecksState: "passing" }, false],
+      const readFailure = new PullRequestOperationError({
+        operation: "summary",
+        detail: "The host is temporarily unavailable.",
+      });
+      const linkedPassing = makeLink(9, { headBranch: "feature" });
+      const cases: ReadonlyArray<
+        readonly [
+          HarnessOptions,
+          PullRequestWatchUntil | undefined,
+          boolean | undefined,
+          boolean | undefined,
+        ]
+      > = [
+        [{ readChecksState: "pending" }, undefined, true, undefined],
+        [{ readChecksState: "failing" }, undefined, false, undefined],
+        [{ readChecksState: "passing" }, undefined, false, undefined],
         // t4 (AI-158): no checks reported yet - CI may still register and finish before the first read.
-        [{}, true],
+        [{}, undefined, true, undefined],
+        [{ readFailure }, undefined, undefined, true],
+        [{ readFailure }, "checks", undefined, true],
+        [{ readFailure }, "merged", undefined, undefined],
         [
           {
-            readFailure: new PullRequestOperationError({
-              operation: "summary",
-              detail: "The host is temporarily unavailable.",
-            }),
+            readFailure,
+            thread: makeThread([
+              {
+                ...linkedPassing,
+                snapshot: linkedPassing.snapshot && {
+                  ...linkedPassing.snapshot,
+                  checksState: "passing",
+                },
+              },
+            ]),
           },
+          "checks",
           undefined,
+          true,
         ],
       ];
-      for (const [options, checksPending] of cases) {
+      for (const [options, until, checksPending, notifyBaselineChecks] of cases) {
         const harness = yield* makeHarness(options);
-        const result = yield* harness.setWatching(true, {
-          url: "https://github.com/t3tools/t3code/pull/9",
-        });
+        const result = yield* harness.setWatching(
+          true,
+          {
+            url: "https://github.com/t3tools/t3code/pull/9",
+          },
+          until,
+        );
         expect(result).toMatchObject({ number: 9, wasWatching: false });
+        if (options.readFailure !== undefined) {
+          expect(result.checksState).toBeUndefined();
+        }
         const commands = yield* Ref.get(harness.commands);
         expect(commands).toMatchObject([
           {
@@ -228,6 +264,9 @@ describe("PullRequestWatchService", () => {
         expect(command?.type === "thread.pull-request.watch" ? command.checksPending : null).toBe(
           checksPending,
         );
+        expect(
+          command?.type === "thread.pull-request.watch" ? command.notifyBaselineChecks : null,
+        ).toBe(notifyBaselineChecks);
       }
     }),
   );

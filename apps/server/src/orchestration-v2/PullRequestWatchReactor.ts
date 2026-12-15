@@ -124,6 +124,7 @@ interface HeldWake {
   readonly endedWatch?: ThreadPullRequestWatch;
   readonly wake: Wake;
   readonly reason?: WatchEndReason;
+  readonly baselineChecksWake?: boolean;
 }
 
 const watchKey = ({ thread, watch }: WatchTarget) => `${thread.id} ${watch.startedAt}`;
@@ -184,6 +185,7 @@ function planRead(
   const checksDue = group.targets.some(
     ({ watch }) =>
       watch.checksPending === undefined ||
+      watch.notifyBaselineChecks === true ||
       (watch.checksAwaitedSince != null &&
         now - Date.parse(watch.checksAwaitedSince) >= PULL_REQUEST_WATCH_NO_CHECKS_MS),
   );
@@ -230,6 +232,7 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.mergeQueueRemovalId === right.mergeQueueRemovalId &&
     left.wakes === right.wakes &&
     left.awaitingBaseline === right.awaitingBaseline &&
+    (left.notifyBaselineChecks ?? false) === (right.notifyBaselineChecks ?? false) &&
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
     left.until === right.until
@@ -343,6 +346,7 @@ export const make = Effect.gen(function* () {
     next: ThreadPullRequestWatch | null,
     wake?: Wake,
     endedWatch?: ThreadPullRequestWatch,
+    baselineChecksWake?: boolean,
   ) {
     const uuid = yield* random.uuidV4();
     yield* engine.dispatch({
@@ -353,6 +357,7 @@ export const make = Effect.gen(function* () {
       startedAt: target.watch.startedAt,
       watch: next,
       ...checksPendingBeforeOf(target),
+      ...(baselineChecksWake === true ? { baselineChecksWake: true } : {}),
       ...(endedWatch === undefined ? {} : { endedWatch }),
       ...(wake === undefined
         ? {}
@@ -497,7 +502,7 @@ export const make = Effect.gen(function* () {
   const hold = (wake: HeldWake) => Effect.sync(() => void held.push(wake));
 
   const sendOne = (item: HeldWake) =>
-    record(item.target, item.next, item.wake, item.endedWatch).pipe(
+    record(item.target, item.next, item.wake, item.endedWatch, item.baselineChecksWake).pipe(
       Effect.tap(() => woke(item.target)),
       Effect.tap(() => (item.reason === undefined ? Effect.void : ended(item.target, item.reason))),
       Effect.catchCause((cause) => {
@@ -522,12 +527,14 @@ export const make = Effect.gen(function* () {
       startedAt: first.target.watch.startedAt,
       watch: first.next,
       ...checksPendingBeforeOf(first.target),
+      ...(first.baselineChecksWake === true ? { baselineChecksWake: true } : {}),
       ...(first.endedWatch === undefined ? {} : { endedWatch: first.endedWatch }),
       others: rest.map((item) => ({
         ...identityOf(item.target.link),
         startedAt: item.target.watch.startedAt,
         watch: item.next,
         ...checksPendingBeforeOf(item.target),
+        ...(item.baselineChecksWake === true ? { baselineChecksWake: true } : {}),
         ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),
         ...(item.wake.includesRemarks === true ? { includesRemarks: true } : {}),
       })),
@@ -792,8 +799,15 @@ export const make = Effect.gen(function* () {
                 endedWatch: report.next,
                 wake,
                 reason: "comment-limit",
+                ...(report.baselineChecksWake === true ? { baselineChecksWake: true } : {}),
               }
-            : { groupKey: group.key, target, next: report.next, wake },
+            : {
+                groupKey: group.key,
+                target,
+                next: report.next,
+                wake,
+                ...(report.baselineChecksWake === true ? { baselineChecksWake: true } : {}),
+              },
         );
       }
       return watchesEqual(report.next, target.watch) ? Effect.void : record(target, report.next);

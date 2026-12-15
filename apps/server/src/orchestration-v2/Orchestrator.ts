@@ -1001,8 +1001,13 @@ function withUntil(
   watch: ThreadPullRequestWatch,
   until: PullRequestWatchUntil | undefined,
 ): ThreadPullRequestWatch {
-  if (until === undefined || until === (watch.until ?? "checks")) return watch;
-  if (until === "merged") return { ...watch, until };
+  if (until === undefined) return watch;
+  if (until === "merged") {
+    if (watch.until === "merged" && watch.notifyBaselineChecks === undefined) return watch;
+    const { notifyBaselineChecks: _baseline, ...rest } = watch;
+    return { ...rest, until };
+  }
+  if (watch.until === undefined) return watch;
   const { until: _checks, ...rest } = watch;
   return rest;
 }
@@ -4626,7 +4631,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pullRequestSnapshotEndsWatch(link?.snapshot ?? null, entry.startedAt),
       );
       if (
-        entries.some(({ entry, link }) => link?.watch?.startedAt !== entry.startedAt) ||
+        entries.some(
+          ({ entry, link }) =>
+            link?.watch?.startedAt !== entry.startedAt ||
+            (entry.baselineChecksWake === true && link?.watch?.notifyBaselineChecks !== true),
+        ) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
         (entries.length > 1 && outdated.some(Boolean))
@@ -5957,6 +5966,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       awaitingBaseline: existing.endedWatch
                         ? existing.endedWatch.awaitingBaseline
                         : "all",
+                      ...(command.type === "thread.pull-request.watch" &&
+                        command.notifyBaselineChecks === true &&
+                        command.until !== "merged" &&
+                        (existing.endedWatch === undefined ||
+                          existing.endedWatch.awaitingBaseline !== undefined) && {
+                          notifyBaselineChecks: true,
+                        }),
                       ...(existing.endedWatch?.owedChecks !== undefined && {
                         owedChecks: existing.endedWatch.owedChecks,
                       }),
