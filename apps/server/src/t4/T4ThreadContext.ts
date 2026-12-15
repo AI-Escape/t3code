@@ -867,11 +867,16 @@ const JOINT_SUBJECT_CLOSE = new RegExp(
   "i",
 );
 
-const AFFIRMATIVE_MODAL =
-  /\b(?:can|could|should|shall|may|will|would|do|does|have|has)\s+(?:(?:we|i|you|they|it|this(?:\s+(?:work|issue|thread|task|ticket|item|one))?|both(?:\s+of\s+them)?|all(?:\s+of\s+them)?|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\]?)\s+)?(?:(?:be|now)\s+)?(?:close(?:d)?|settle(?:d)?|finish(?:ed)?|finalize(?:d)?|complete(?:d)?|resolve(?:d)?|wrap\s+up|done)(?![A-Za-z])/i;
+const COPULA_SUBJECT = new RegExp(
+  `(?:it|this(?:\\s+(?:work|issue|thread|task|ticket|item|one))?|that(?:\\s+(?:work|issue|thread|task|ticket|item|one))?|they|the\\s+(?:current\\s+)?(?:work|issue|ticket|invoice|task|thread)|${CONJUNCTION_ID_TOKEN.source})`,
+  "i",
+);
 
-const AFFIRMATIVE_COPULA =
-  /\b(?:is|are)\s+(?:(?:it|this(?:\s+(?:work|issue|thread|task|ticket|item|one))?|they|the\s+(?:work|issue|ticket|invoice|task)|\[?[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\]?)\s+)?(?:(?:all|now|already)\s+)?(?:done|finished|complete(?:d)?|closed|settled|finalized|resolved|ready\s+to\s+(?:close|settle|finish|finalize))\b/i;
+const COPULA_STATE =
+  /(?:done|finished|complete(?:d)?|closed|settled|finalized|resolved|ready\s+to\s+(?:close|settle|finish|finalize))/i;
+
+const MODAL_CLOSE_VERB =
+  /(?:close(?:d)?|settle(?:d)?|finish(?:ed)?|finalize(?:d)?|complete(?:d)?|resolve(?:d)?|wrap\s+up|done)/i;
 
 const AFFIRMATIVE_IMPERATIVE =
   /^(?:(?:please|go\s+ahead\s+and|ready\s+to|ok(?:ay)?\s+to|confirm(?:\s+that)?)\s+|(?:[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}\s*:\s*))?(?:close|settle|finish|finalize|complete|resolve|wrap\s+up|done\s+with|done)\b/i;
@@ -881,15 +886,48 @@ const CLOSE_OBJECT_TAIL = new RegExp(
   "i",
 );
 
+const CLOSE_OBJECT_INLINE = new RegExp(
+  `(?:\\s+(?:only\\s+)?(?:it|this(?:\\s+(?:one|issue|ticket|task|item|work|thread))?|that(?:\\s+(?:one|issue|ticket|task|item|work|thread))?|both(?:\\s+of\\s+them)?|all(?:\\s+of\\s+them)?|the\\s+(?:current\\s+)?(?:issue|ticket|task|item|work|thread|one)|${CONJUNCTION_ID_TOKEN.source}(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source})*(?:\\s*,?\\s*(?:and|&|\\+|or)\\s+${CONJUNCTION_ID_TOKEN.source})*))?(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source}(?:\\s*,\\s*${CONJUNCTION_ID_TOKEN.source})*(?:\\s*,?\\s*(?:and|&|\\+|or)\\s+${CONJUNCTION_ID_TOKEN.source})*)?(?:\\s+(?:now|please|out|up|both|together|only))?[.:?!]?$`,
+  "i",
+);
+
+const AFFIRMATIVE_MODAL_INVERTED = new RegExp(
+  `^(?:can|could|should|shall|may|will|would)\\s+(?:we|i|you|they|${COPULA_SUBJECT.source})\\s+(?:(?:be|now)\\s+)?${MODAL_CLOSE_VERB.source}${CLOSE_OBJECT_INLINE.source}`,
+  "i",
+);
+
+const AFFIRMATIVE_MODAL_DECLARATIVE = new RegExp(
+  `^${COPULA_SUBJECT.source}\\s+(?:can|could|should|shall|may|will)\\s+(?:(?:be|now)\\s+)?${MODAL_CLOSE_VERB.source}(?:\\s+now)?[.:?!]?$`,
+  "i",
+);
+
+const AFFIRMATIVE_MODAL_SELECTOR = new RegExp(
+  `^(?:which(?:\\s+(?:of\\s+${CONJUNCTION_ID_TOKEN.source}(?:\\s+or\\s+${CONJUNCTION_ID_TOKEN.source})+|(?:(?:completed|finished|resolved)\\s+)?(?:ones?|issues?|tickets?|invoices?|tasks?|items?)(?:\\s+(?:about|for|on)\\s+[^?!.,;]+)?))?|what(?:\\s+(?:ones?|issues?|tickets?|invoices?|tasks?|items?))?)\\s+(?:can|could|should|shall|may|will|would)\\s+(?:(?:we|i|you)\\s+)?(?:(?:be|now)\\s+)?${MODAL_CLOSE_VERB.source}${CLOSE_OBJECT_INLINE.source}`,
+  "i",
+);
+
+const AFFIRMATIVE_COPULA_INVERTED = new RegExp(
+  `^(?:is|are)\\s+${COPULA_SUBJECT.source}\\s+(?:(?:all|now|already)\\s+)?${COPULA_STATE.source}(?:\\s+now)?[.:?!]?$`,
+  "i",
+);
+
+const AFFIRMATIVE_COPULA_DECLARATIVE = new RegExp(
+  `^(?:confirm(?:\\s+that)?\\s+)?${COPULA_SUBJECT.source}\\s+(?:is|are)\\s+(?:(?:all|now|already)\\s+)?${COPULA_STATE.source}(?:\\s+now)?[.:?!]?$`,
+  "i",
+);
+
+const AFFIRMATIVE_COPULA_SELECTOR = new RegExp(
+  `^(?:between\\s+${JOINT_LIST.source}\\s*,\\s*)?(?:which(?:\\s+(?:(?:completed|finished|resolved)\\s+)?(?:ones?|issues?|tickets?|invoices?|tasks?|items?)(?:\\s+(?:about|for|on)\\s+[^?!.,;]+)?)|what(?:\\s+(?:ones?|issues?|tickets?|invoices?|tasks?|items?))?)\\s+(?:is|are)\\s+(?:(?:all|now|already)\\s+)?${COPULA_STATE.source}(?:\\s+now)?[.:?!]?$`,
+  "i",
+);
+
 const SINGLE_ID_PREFIX_CONFIRM = new RegExp(
   `^${CONJUNCTION_ID_TOKEN.source}\\s*:\\s*(?:(?:proceed|continue|go\\s+ahead)(?:\\s+with\\s+(?:the\\s+)?(?:updated\\s+|current\\s+|approved\\s+)?(?:plan|changes?|work|fix|update|release|deploy|delivery|closure|settlement|completion))?|(?:confirm|approve)(?:\\s+(?:the\\s+)?(?:updated\\s+|current\\s+|approved\\s+)?(?:plan|work|completion|closure|settlement|release|delivery|fix|this(?:\\s+(?:plan|work|issue|action))?|it))?|(?:ready|ship|merge)(?:\\s+(?:the\\s+)?(?:updated\\s+|current\\s+)?(?:plan|changes?|work|fix|release|delivery|this|it))?)[.:?!]?$`,
   "i",
 );
 
-const LATER_FINITE_AUX = /\b(?:should|can|could|must|will|would|shall|may|do|does|did|is|are)\b/i;
-
 const ACTION_FREE_SELECTOR =
-  /^(?:which|what)\s+(?:one|issue|ticket|item|task|invoice|pr|pull\s+request)[?]?$/i;
+  /^(?:which|what)\s+(?:ones?|issues?|tickets?|items?|tasks?|invoices?|prs?|pull\s+requests?)[?]?$/i;
 
 const ACTION_FREE_SINGLE_ID = new RegExp(
   `^${CONJUNCTION_ID_TOKEN.source}(?:\\s+updates?)?[.:?!]?$`,
@@ -915,17 +953,14 @@ function hasAffirmativePredicate(text: string): boolean {
   if (impMatch && CLOSE_OBJECT_TAIL.test(trimmed.slice(impMatch.index + impMatch[0].length))) {
     return true;
   }
-  const modalMatch = AFFIRMATIVE_MODAL.exec(trimmed);
-  if (modalMatch) {
-    const tail = trimmed.slice(modalMatch.index + modalMatch[0].length);
-    if (!LATER_FINITE_AUX.test(tail) && CLOSE_OBJECT_TAIL.test(tail)) return true;
-  }
-  const copulaMatch = AFFIRMATIVE_COPULA.exec(prose);
-  if (copulaMatch) {
-    const tail = prose.slice(copulaMatch.index + copulaMatch[0].length);
-    if (!LATER_FINITE_AUX.test(tail)) return true;
-  }
-  return false;
+  return (
+    AFFIRMATIVE_MODAL_INVERTED.test(trimmed) ||
+    AFFIRMATIVE_MODAL_DECLARATIVE.test(trimmed) ||
+    AFFIRMATIVE_MODAL_SELECTOR.test(trimmed) ||
+    AFFIRMATIVE_COPULA_INVERTED.test(trimmed) ||
+    AFFIRMATIVE_COPULA_DECLARATIVE.test(trimmed) ||
+    AFFIRMATIVE_COPULA_SELECTOR.test(trimmed)
+  );
 }
 
 function classifyClauseAction(

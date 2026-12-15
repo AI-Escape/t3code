@@ -4881,6 +4881,153 @@ it.effect.each([
       },
     ],
   },
+  // Anchored subject + full-decision copula & modal controls (subjects.json + modal equivalents)
+  {
+    name: "subject-direct-copula-question-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1 is complete?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-direct-copula-label-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do next?",
+        options: [{ label: "DEMO-1 is complete", description: "Choose this option." }],
+        answer: "DEMO-1 is complete\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-direct-copula-detail-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do next?",
+        options: [{ label: "Proceed", description: "DEMO-1 is complete." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-inverted-copula-question-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Is DEMO-1 complete?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-report-about-id-copula-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "The report about DEMO-1 is complete?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-report-about-id-copula-label-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do next?",
+        options: [
+          { label: "The report about DEMO-1 is complete", description: "Choose this option." },
+        ],
+        answer: "The report about DEMO-1 is complete\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-export-for-id-copula-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "The export for DEMO-1 is finished?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-conditional-reopen-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "If DEMO-1 is complete, reopen it?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-once-investigate-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "Once DEMO-1 is finished, investigate the refund?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-summary-complete-for-id-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "The summary is complete for DEMO-1?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-report-about-id-modal-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "The report about DEMO-1 can close?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "subject-conditional-modal-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "If DEMO-1 can close, reopen it?",
+        options: [{ label: "Yes", description: "Yes." }],
+        answer: "Yes\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
