@@ -24,6 +24,7 @@ import {
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -35,6 +36,7 @@ import { Tool } from "effect/ai";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -61,7 +63,6 @@ import { T4Settle } from "./T4Settle.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
-import { cardFeedbackAnswerDigest } from "./T4ThreadContext.ts";
 
 it.effect(
   "requires read access and returns just the registered tool names and original descriptions",
@@ -889,27 +890,56 @@ it.effect(
 );
 
 it.effect(
-  "offers server-verified card reconciliation on GET /question and validates it on POST /answer (AI-436)",
+  "returns immutable per-snapshot reconciliationOffer on GET /question and validates every staleness/fault/33-link edge case on POST /answer (AI-436)",
   () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread:reconcile-http");
       const shell = liveThreadShell(threadId);
       const openReqId = RuntimeRequestId.make("req-open-14");
-      const feedbackAt = "2026-12-14T19:08:27.082Z";
-      const feedbackAnswer = "Changes needed\n\nImplement CSV export and verify download.";
+      const feedbackAt1 = "2026-12-14T18:10:00.000Z";
+      const feedbackAt2 = "2026-12-14T19:08:27.082Z";
+      const feedbackAnswer1 =
+        "Changes needed\n\nAlso finish the deletion request and the audit log.";
+      const feedbackAnswer2 =
+        "Changes needed\n\nImplement CSV export and verify download." +
+        " Include every invoice reversal and ledger row.".repeat(5) +
+        " Do not drop partial refunds.";
       const rev1 = "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f";
+      const rev1Swap = "1111111111111111111111111111111111111111111111111111111111111111";
+      const rev1Loss = "2222222222222222222222222222222222222222222222222222222222222222";
       const rev2 = "9a66be3dc50c81bf7f0922c5815c53d852379181d9eea39c2da9b85751a30a0d";
       const outcomes1 = [
+        "k00ltAP5P22sOVXn0He-sQ",
+        "o7CzYMnBXuJvUGrzg3sz2A",
+        "qdzCkZ-9YwBHqySow02pTA",
+        "r11111111111111111111Q",
+      ];
+      const outcomes1Swap = [
+        "k00ltAP5P22sOVXn0He-sQ",
+        "o7CzYMnBXuJvUGrzg3sz2A",
+        "qdzCkZ-9YwBHqySow02pTA",
+        "s22222222222222222222Q",
+      ];
+      const outcomes1Loss = [
         "k00ltAP5P22sOVXn0He-sQ",
         "o7CzYMnBXuJvUGrzg3sz2A",
         "qdzCkZ-9YwBHqySow02pTA",
       ];
       const outcomes2 = ["k00ltAP5P22sOVXn0He-sQ", "o7CzYMnBXuJvUGrzg3sz2A"];
       const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      let openStatus: "pending" | "resolved" = "pending";
+      let openHeader = "UI";
       let openOptions = [
         { label: "Approve", description: "Ship it" },
         { label: "Changes needed", description: "Needs work" },
       ];
+      let evidenceMode: "initial" | "swap-4-to-4" | "loss-4-to-3" | "fail" = "initial";
+      let checkedOne = 4;
+      let issuesCompleted = false;
+      let sqlFailSubstring = "";
+      let nowMs = Date.parse("2026-12-14T20:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const testClock = yield* Clock.Clock;
 
       const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
       yield* Effect.addFinalizer(() => Effect.promise(dispose));
@@ -918,10 +948,29 @@ it.effect(
         Layer.provide(NodeCrypto.layer),
         Layer.provide(NodeServices.layer),
       );
+      const rawSqlLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+      const baseServices = yield* Layer.build(
+        Layer.mergeAll(storeLayer, rawSqlLayer, NodeCrypto.layer, NodeServices.layer),
+      );
+      const store = Context.get(baseServices, T4Store.T4Store);
+      const rawSql = Context.get(baseServices, SqlClient.SqlClient);
+      const instrumentedSql = new Proxy(rawSql, {
+        apply(target, thisArg, argArray) {
+          if (
+            sqlFailSubstring &&
+            Array.isArray(argArray[0]) &&
+            argArray[0].join(" ").includes(sqlFailSubstring)
+          ) {
+            return Effect.fail(`injected sql fault: ${sqlFailSubstring}`);
+          }
+          return Reflect.apply(target, thisArg, argArray);
+        },
+      });
       const services = yield* Layer.build(
         Layer.mergeAll(
-          storeLayer,
-          NodeSqliteClient.layer({ filename: ":memory:" }),
+          Layer.succeed(T4Store.T4Store, store),
+          Layer.succeed(SqlClient.SqlClient, instrumentedSql),
+          Layer.succeed(Clock.Clock, testClock),
           NodeCrypto.layer,
           NodeServices.layer,
           Layer.mock(EnvironmentAuth)({
@@ -934,37 +983,65 @@ it.effect(
               }),
           }),
           Layer.mock(ProcessRunner.ProcessRunner)({
-            run: () =>
-              Effect.succeed({
-                code: 0,
-                timedOut: false,
-                stdoutTruncated: false,
-                stdoutInvalidUtf8: false,
-                stdout: JSON.stringify({
-                  version: 1,
-                  status: "ok",
-                  issues: [
-                    {
-                      identifier: "DEMO-1",
-                      completed: false,
-                      total: 3,
-                      checked: 3,
+            run: (input) =>
+              Effect.suspend(() => {
+                if (evidenceMode === "fail") {
+                  return Effect.fail(new Error("injected evidence read failure") as never);
+                }
+                const requested =
+                  (JSON.parse(input.stdin ?? "{}") as { issues?: string[] }).issues ?? [];
+                const issues = requested.map((identifier) => {
+                  if (identifier === "DEMO-1") {
+                    if (evidenceMode === "swap-4-to-4") {
+                      return {
+                        identifier,
+                        completed: false,
+                        total: 4,
+                        checked: 4,
+                        openChildren: 0,
+                        revision: rev1Swap,
+                        outcomes: outcomes1Swap,
+                      };
+                    }
+                    if (evidenceMode === "loss-4-to-3") {
+                      return {
+                        identifier,
+                        completed: false,
+                        total: 3,
+                        checked: 3,
+                        openChildren: 0,
+                        revision: rev1Loss,
+                        outcomes: outcomes1Loss,
+                      };
+                    }
+                    return {
+                      identifier,
+                      completed: issuesCompleted,
+                      total: 4,
+                      checked: checkedOne,
                       openChildren: 0,
                       revision: rev1,
                       outcomes: outcomes1,
-                    },
-                    {
-                      identifier: "DEMO-2",
-                      completed: false,
-                      total: 2,
-                      checked: 2,
-                      openChildren: 0,
-                      revision: rev2,
-                      outcomes: outcomes2,
-                    },
-                  ],
-                }),
-              } as never),
+                    };
+                  }
+                  return {
+                    identifier,
+                    completed: issuesCompleted,
+                    total: 2,
+                    checked: 2,
+                    openChildren: 0,
+                    revision: rev2,
+                    outcomes: outcomes2,
+                  };
+                });
+                return Effect.succeed({
+                  code: 0,
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stdout: JSON.stringify({ version: 1, status: "ok", issues }),
+                } as never);
+              }),
           }),
           Layer.mock(ThreadManagementService)({
             getThreadShell: () => Effect.succeed(shell),
@@ -976,7 +1053,7 @@ it.effect(
                     id: openReqId,
                     nodeId: NodeId.make("node-open"),
                     kind: "user_input",
-                    status: "pending",
+                    status: openStatus,
                     createdAt: shell.createdAt,
                     resolvedAt: null,
                     providerTurnId: null,
@@ -997,7 +1074,7 @@ it.effect(
                     nativeItemRef: null,
                     parentItemId: null,
                     ordinal: 14,
-                    status: "waiting",
+                    status: openStatus === "pending" ? "waiting" : "completed",
                     title: null,
                     startedAt: shell.createdAt,
                     completedAt: null,
@@ -1006,7 +1083,7 @@ it.effect(
                     questions: [
                       {
                         id: "q1",
-                        header: "UI",
+                        header: openHeader,
                         question: "DEMO-1: Ship the revised report screen?",
                         options: openOptions,
                       },
@@ -1022,9 +1099,7 @@ it.effect(
           }),
         ),
       );
-      const store = Context.get(services, T4Store.T4Store);
-      const sql = Context.get(services, SqlClient.SqlClient);
-      yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+      yield* rawSql`CREATE TABLE orchestration_v2_projection_turn_items (
         thread_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT
       )`;
       yield* store.linkIssue({
@@ -1043,45 +1118,65 @@ it.effect(
         title: null,
         url: null,
       });
-      const feedbackItem = {
-        id: "card-13",
-        threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 13,
-        status: "completed",
-        title: null,
-        startedAt: feedbackAt,
-        updatedAt: feedbackAt,
-        completedAt: feedbackAt,
-        type: "user_input_request",
-        requestId: "req-13",
-        questions: [
-          {
-            id: "q1",
-            header: "UI",
-            question: "Ship initial screen?",
-            options: [
-              { label: "Approve", description: "Approve" },
-              { label: "Changes needed", description: "Changes needed" },
-            ],
+      const insertFeedback = (ordinal: number, requestId: string, at: string, answer: string) => {
+        const feedbackItem = {
+          id: `card-${ordinal}`,
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "completed",
+          title: null,
+          startedAt: at,
+          updatedAt: at,
+          completedAt: at,
+          type: "user_input_request",
+          requestId,
+          questions: [
+            {
+              id: "q1",
+              header: "UI",
+              question: `Ship draft ${ordinal}?`,
+              options: [
+                { label: "Approve", description: "Approve" },
+                { label: "Changes needed", description: "Changes needed" },
+              ],
+            },
+          ],
+          questionAnswer: {
+            requestId,
+            answers: { q1: answer },
+            attachmentsByQuestionId: {},
+            answeredBy: "user",
           },
-        ],
-        questionAnswer: {
-          requestId: "req-13",
-          answers: { q1: feedbackAnswer },
-          attachmentsByQuestionId: {},
-          answeredBy: "user",
-        },
+        };
+        return rawSql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+          ${threadId}, ${ordinal}, 'user_input_request', 'completed', ${JSON.stringify(feedbackItem)}
+        )`;
       };
-      yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
-        ${threadId}, 13, 'user_input_request', 'completed', ${JSON.stringify(feedbackItem)}
-      )`;
+      yield* insertFeedback(11, "req-11", feedbackAt1, feedbackAnswer1);
+      yield* insertFeedback(13, "req-13", feedbackAt2, feedbackAnswer2);
 
+      type OfferPayload = {
+        offerId: string;
+        expiresAt: string;
+        questionId: string;
+        targetOptionLabels: string[];
+        feedback: Array<{
+          requestId: string;
+          questionId: string;
+          at: string;
+          header: string;
+          question: string;
+          option?: string;
+          text: string;
+        }>;
+        issues: Array<{ identifier: string; checked: number; total: number }>;
+      };
       const getQuestion = () =>
         Effect.promise(async () => {
           const res = await handler(
@@ -1093,32 +1188,49 @@ it.effect(
           expect(res.status).toBe(200);
           return res.json() as Promise<{
             questions: Array<{ options: Array<{ label: string; description?: string }> }>;
+            reconciliationOffer?: OfferPayload;
           }>;
         });
-      const postAnswer = (answer: string) =>
+      const postAnswer = (answer: string, reconciliationOfferId?: string) =>
         Effect.promise(() =>
           handler(
             new Request(`http://t4.local/api/t4/threads/${threadId}/answer`, {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ requestId: openReqId, answer }),
+              body: JSON.stringify({
+                requestId: openReqId,
+                answer,
+                ...(reconciliationOfferId === undefined ? {} : { reconciliationOfferId }),
+              }),
             }),
             Context.makeUnsafe(services.mapUnsafe),
           ),
         );
 
-      // 1. GET /question keeps Approve first (fail-closed) and inserts server-authored resolve option second.
-      const card = yield* getQuestion();
-      const opts = card.questions[0]!.options;
-      expect(opts.map((o) => o.label)).toEqual([
+      // 1. GET /question leaves options 100% untouched and returns BOTH full untruncated feedback notes + sorted issues.
+      const cardA = yield* getQuestion();
+      expect(cardA.questions[0]!.options.map((o) => o.label)).toEqual([
         "Approve",
-        "Approve & resolve earlier feedback",
         "Changes needed",
       ]);
-      expect(opts[1]!.description).toContain("DEMO-1 (3/3 checked), DEMO-2 (2/2 checked)");
-      expect(opts[1]!.description).toContain("Implement CSV export and verify download.");
+      const offerA = cardA.reconciliationOffer!;
+      expect(offerA).toBeDefined();
+      expect(offerA.offerId).toMatch(/^[0-9a-f]{64}$/);
+      expect(offerA.targetOptionLabels).toEqual(["Approve"]);
+      expect(offerA.issues).toEqual([
+        { identifier: "DEMO-1", checked: 4, total: 4 },
+        { identifier: "DEMO-2", checked: 2, total: 2 },
+      ]);
+      expect(offerA.feedback).toHaveLength(2);
+      expect(offerA.feedback[0]!.text).toBe("Also finish the deletion request and the audit log.");
+      expect(offerA.feedback[1]!.text).toContain("Do not drop partial refunds.");
+      expect(offerA.feedback[1]!.option).toBe("Changes needed");
 
-      // 2. Plain Approve does not attach reconciliation.
+      // 2. Unchanged refresh keeps the same immutable offerId and accepts POST A.
+      const cardA2 = yield* getQuestion();
+      expect(cardA2.reconciliationOffer?.offerId).toBe(offerA.offerId);
+
+      // 3. Plain Approve (no reconciliationOfferId) stays fail-closed (no reconciliation attached).
       const plainRes = yield* postAnswer("Approve");
       expect(plainRes.status).toBe(200);
       expect(dispatched.at(-1)).toMatchObject({
@@ -1128,72 +1240,263 @@ it.effect(
       });
       expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
 
-      // 3. Re-opening and clicking Approve & resolve earlier feedback + note strips the synthetic prefix and does not reconcile.
-      yield* getQuestion();
-      const noteRes = yield* postAnswer(
-        "Approve & resolve earlier feedback\n\nAlso adjust padding.",
-      );
-      expect(noteRes.status).toBe(200);
-      expect(dispatched.at(-1)).toMatchObject({
-        type: "runtime-request.respond",
-        answers: { q1: "Approve\n\nAlso adjust padding." },
-        answeredBy: "user",
-      });
-      expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
+      // 4. Resolve with added note, negative pick, or empty offerId is rejected 409 without dispatching.
+      const freshCard = yield* getQuestion();
+      const freshOffer = freshCard.reconciliationOffer!;
+      const beforeRejects = dispatched.length;
+      expect(
+        (yield* postAnswer("Approve\n\nAlso adjust padding.", freshOffer.offerId)).status,
+      ).toBe(409);
+      expect((yield* postAnswer("Changes needed", freshOffer.offerId)).status).toBe(409);
+      expect((yield* postAnswer("Approve", "")).status).toBe(409);
+      expect(dispatched.length).toBe(beforeRejects);
 
-      // 4. Re-opening and clicking unmodified Approve & resolve earlier feedback rewrites to Approve and attaches exact binding.
-      yield* getQuestion();
-      const resolveRes = yield* postAnswer("Approve & resolve earlier feedback");
-      expect(resolveRes.status).toBe(200);
+      // 5. Two-view 4->4 replacement-refresh: GET A -> swap task 4 -> GET B -> POST A MUST fail 409; POST B succeeds!
+      evidenceMode = "swap-4-to-4";
+      const cardSwapB = yield* getQuestion();
+      expect(cardSwapB.reconciliationOffer?.offerId).not.toBe(freshOffer.offerId);
+      const beforeSwap = dispatched.length;
+      expect((yield* postAnswer("Approve", freshOffer.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeSwap);
+      expect((yield* postAnswer("Approve", cardSwapB.reconciliationOffer!.offerId)).status).toBe(
+        200,
+      );
       expect(dispatched.at(-1)).toMatchObject({
-        type: "runtime-request.respond",
-        answers: { q1: "Approve" },
-        answeredBy: "user",
         reconciliation: {
-          feedback: [
-            {
-              requestId: "req-13",
-              questionId: "q1",
-              at: feedbackAt,
-              answerDigest: cardFeedbackAnswerDigest("q1", feedbackAnswer),
-            },
-          ],
           issues: [
-            { identifier: "DEMO-1", revision: rev1, outcomes: outcomes1 },
+            { identifier: "DEMO-1", revision: rev1Swap, outcomes: outcomes1Swap },
             { identifier: "DEMO-2", revision: rev2, outcomes: outcomes2 },
           ],
         },
       });
+      evidenceMode = "initial";
 
-      // 5. Spoofing: an adversarial agent naming its own option "Approve & resolve earlier feedback" gets a distinct server label.
+      // 6. Two-view 4->3 loss-refresh: GET A -> lose task 4 -> GET B -> POST A MUST fail 409!
+      const offerBeforeLoss = (yield* getQuestion()).reconciliationOffer!;
+      evidenceMode = "loss-4-to-3";
+      yield* getQuestion();
+      expect((yield* postAnswer("Approve", offerBeforeLoss.offerId)).status).toBe(409);
+      evidenceMode = "initial";
+
+      // 6b. Checked-count downgrade (4/4 -> 3/4 with identical revision/outcomes):
+      // BOTH unrefreshed and refreshed old offers fail 409, while the fresh 3/4 offer succeeds 200!
+      const offer4of4 = (yield* getQuestion()).reconciliationOffer!;
+      checkedOne = 3;
+      expect((yield* postAnswer("Approve", offer4of4.offerId)).status).toBe(409);
+      const offer3of4 = (yield* getQuestion()).reconciliationOffer!;
+      expect(offer3of4.offerId).not.toBe(offer4of4.offerId);
+      expect(offer3of4.issues[0]!.checked).toBe(3);
+      expect((yield* postAnswer("Approve", offer4of4.offerId)).status).toBe(409);
+      expect((yield* postAnswer("Approve", offer3of4.offerId)).status).toBe(200);
+      checkedOne = 4;
+
+      // 6c. Expiry is strictly fixed per issued offerId: neither a refresh at +18h (tested at +25h)
+      // nor a refresh at +72h can extend or revive the original offerId, while the fresh offerId succeeds!
+      const baseOffer = (yield* getQuestion()).reconciliationOffer!;
+      yield* TestClock.setTime(nowMs + 18 * 60 * 60 * 1000);
+      const renewedAt18h = (yield* getQuestion()).reconciliationOffer!;
+      expect(renewedAt18h.offerId).not.toBe(baseOffer.offerId);
+      yield* TestClock.setTime(nowMs + 25 * 60 * 60 * 1000);
+      expect((yield* postAnswer("Approve", baseOffer.offerId)).status).toBe(409);
+      expect((yield* postAnswer("Approve", renewedAt18h.offerId)).status).toBe(200);
+      yield* TestClock.setTime(nowMs);
+      const baseOffer2 = (yield* getQuestion()).reconciliationOffer!;
+      yield* TestClock.setTime(nowMs + 72 * 60 * 60 * 1000);
+      const refreshedAt72h = (yield* getQuestion()).reconciliationOffer!;
+      expect(refreshedAt72h.offerId).not.toBe(baseOffer2.offerId);
+      expect((yield* postAnswer("Approve", baseOffer2.offerId)).status).toBe(409);
+      expect((yield* postAnswer("Approve", refreshedAt72h.offerId)).status).toBe(200);
+      yield* TestClock.setTime(nowMs);
+
+      // 7. Two-view issue add + remove: GET A -> add DEMO-3 -> GET B -> POST A fails 409; remove DEMO-2 -> GET B -> POST A fails 409!
+      const offerBeforeAdd = (yield* getQuestion()).reconciliationOffer!;
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier: "DEMO-3",
+        linkedAt: "2026-12-14T19:30:00.000Z",
+        title: null,
+        url: null,
+      });
+      const offerWith3 = (yield* getQuestion()).reconciliationOffer!;
+      expect((yield* postAnswer("Approve", offerBeforeAdd.offerId)).status).toBe(409);
+      yield* store.unlinkIssue({ threadId, provider: "linear", identifier: "DEMO-3" });
+      yield* getQuestion();
+      expect((yield* postAnswer("Approve", offerWith3.offerId)).status).toBe(409);
+
+      // 8. Two-view new feedback + edited feedback: GET A -> new/edited feedback -> GET B -> POST A fails 409!
+      const offerBeforeNewFb = (yield* getQuestion()).reconciliationOffer!;
+      yield* insertFeedback(
+        12,
+        "req-12",
+        "2026-12-14T19:15:00.000Z",
+        "Changes needed\n\nAdd PDF export.",
+      );
+      yield* getQuestion();
+      expect((yield* postAnswer("Approve", offerBeforeNewFb.offerId)).status).toBe(409);
+      const offerWith3Fb = (yield* getQuestion()).reconciliationOffer!;
+      yield* rawSql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = json_set(payload_json, '$.questionAnswer.answers.q1', 'Changes needed\n\nAdd JSON export.')
+        WHERE thread_id = ${threadId} AND ordinal = 12`;
+      yield* getQuestion();
+      expect((yield* postAnswer("Approve", offerWith3Fb.offerId)).status).toBe(409);
+
+      // 9. Missing offer, expired 72h offer, and typed SQL/evidence read faults ALL return 409 with zero dispatch!
+      const offerForFaults = (yield* getQuestion()).reconciliationOffer!;
+      const beforeFaults = dispatched.length;
+      sqlFailSubstring = "json_extract(payload_json, '$.requestId') IN";
+      expect((yield* postAnswer("Approve", offerForFaults.offerId)).status).toBe(409);
+      sqlFailSubstring = "ORDER BY ordinal ASC LIMIT";
+      expect((yield* postAnswer("Approve", offerForFaults.offerId)).status).toBe(409);
+      sqlFailSubstring = "";
+      evidenceMode = "fail";
+      expect((yield* postAnswer("Approve", offerForFaults.offerId)).status).toBe(409);
+      evidenceMode = "initial";
+      nowMs += 72 * 60 * 60 * 1000;
+      yield* TestClock.setTime(nowMs);
+      expect((yield* postAnswer("Approve", offerForFaults.offerId)).status).toBe(409);
+      nowMs -= 72 * 60 * 60 * 1000;
+      yield* TestClock.setTime(nowMs);
+      yield* store.deleteMeta(`card-reconcile-offer:${threadId}:${openReqId}`);
+      expect((yield* postAnswer("Approve", offerForFaults.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeFaults);
+
+      // 10. Narrow/spoofed option labels never become reconciliation targets.
       openOptions = [
-        { label: "Approve", description: "Ship" },
-        { label: "Approve & resolve earlier feedback", description: "Spoofed label" },
+        { label: "Approve footer only", description: "Narrow" },
+        { label: "Approve & resolve earlier feedback", description: "Spoofed" },
         { label: "Changes needed", description: "Needs work" },
       ];
       const spoofedCard = yield* getQuestion();
-      expect(spoofedCard.questions[0]!.options.map((o) => o.label)).toEqual([
-        "Approve",
-        "Approve & confirm earlier feedback resolved",
-        "Approve & resolve earlier feedback",
-        "Changes needed",
-      ]);
-      const spoofClick = yield* postAnswer("Approve & resolve earlier feedback");
-      expect(spoofClick.status).toBe(200);
-      expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
-
-      // 6. Stale offer: if earlier feedback mutates in SQLite after GET /question, POST /answer refuses with 409.
+      expect(spoofedCard.reconciliationOffer).toBeUndefined();
       openOptions = [
         { label: "Approve", description: "Ship it" },
         { label: "Changes needed", description: "Needs work" },
       ];
-      yield* getQuestion();
-      yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = json_set(payload_json, '$.questionAnswer.answers.q1', 'Changes needed\n\nAlso add JSON export.')
-        WHERE thread_id = ${threadId} AND ordinal = 13`;
-      const beforeCount = dispatched.length;
-      const staleRes = yield* postAnswer("Approve & resolve earlier feedback");
-      expect(staleRes.status).toBe(409);
-      expect(dispatched.length).toBe(beforeCount);
+
+      // 11. Closed card with reconciliationOfferId returns 409 (never falls back to a thread message).
+      const offerBeforeClose = (yield* getQuestion()).reconciliationOffer!;
+      openStatus = "resolved";
+      const beforeClosed = dispatched.length;
+      expect((yield* postAnswer("Approve", offerBeforeClose.offerId)).status).toBe(409);
+      expect(dispatched.length).toBe(beforeClosed);
+      openStatus = "pending";
+
+      // 11b. Post-ship Update card (USA-4883): never resolves UI feedback; resolves Plan feedback
+      // ONLY after a shipped release (no pending releases) with all active issues completed & 100% checked.
+      openHeader = "Update";
+      openOptions = [
+        { label: "Got it", description: "Acknowledge" },
+        { label: "Something's off", description: "Report an issue" },
+      ];
+      issuesCompleted = true;
+      yield* store.queueRelease({
+        projectId: "project:demo",
+        pr: 6413,
+        ownerThreadId: threadId,
+        state: "shipped",
+        releaseId: "rel-6413",
+        deployedSha: "a".repeat(40),
+        at: "2026-12-14T19:45:00.000Z",
+      });
+      yield* store.updateRelease({
+        projectId: "project:demo",
+        pr: 6413,
+        ownerThreadId: threadId,
+        state: "shipped",
+        releaseId: "rel-6413",
+        deployedSha: "a".repeat(40),
+        at: "2026-12-14T19:50:00.000Z",
+      });
+      // UI feedback alone MUST NOT be offered on an Update card.
+      expect((yield* getQuestion()).reconciliationOffer).toBeUndefined();
+      // Replace feedback with a Plan redirect: now post-ship Update card offers resolve on "Got it".
+      yield* rawSql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+      const planFeedbackItem = {
+        id: "card-plan-10",
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 10,
+        status: "completed",
+        title: null,
+        startedAt: feedbackAt1,
+        updatedAt: feedbackAt1,
+        completedAt: feedbackAt1,
+        type: "user_input_request",
+        requestId: "req-plan-10",
+        questions: [
+          {
+            id: "q1",
+            header: "Plan",
+            question: "Approve backend rollout?",
+            options: [
+              { label: "Approve", description: "Approve" },
+              { label: "Changes needed", description: "Changes needed" },
+            ],
+          },
+        ],
+        questionAnswer: {
+          requestId: "req-plan-10",
+          answers: { q1: "Approve\n\nUse the queue helper instead and go ahead." },
+          attachmentsByQuestionId: {},
+          answeredBy: "user",
+        },
+      };
+      yield* rawSql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+        ${threadId}, 10, 'user_input_request', 'completed', ${JSON.stringify(planFeedbackItem)}
+      )`;
+      // Unchecked or incomplete issues cannot offer Update resolve.
+      checkedOne = 3;
+      expect((yield* getQuestion()).reconciliationOffer).toBeUndefined();
+      checkedOne = 4;
+      issuesCompleted = false;
+      expect((yield* getQuestion()).reconciliationOffer).toBeUndefined();
+      issuesCompleted = true;
+      const updateCard = yield* getQuestion();
+      expect(updateCard.reconciliationOffer).toBeDefined();
+      expect(updateCard.reconciliationOffer?.targetOptionLabels).toEqual(["Got it"]);
+      expect(updateCard.reconciliationOffer?.feedback[0]?.text).toBe(
+        "Use the queue helper instead and go ahead.",
+      );
+      // Plain Got it stays ack-only; re-open and verify Something's off + offerId fails 409, while Got it + offerId attaches exact binding.
+      expect((yield* postAnswer("Got it")).status).toBe(200);
+      expect(dispatched.at(-1)).not.toHaveProperty("reconciliation");
+      const updateCard2 = yield* getQuestion();
+      expect(
+        (yield* postAnswer("Something's off", updateCard2.reconciliationOffer!.offerId)).status,
+      ).toBe(409);
+      expect((yield* postAnswer("Got it", updateCard2.reconciliationOffer!.offerId)).status).toBe(
+        200,
+      );
+      expect(dispatched.at(-1)).toHaveProperty("reconciliation");
+      openHeader = "UI";
+      openOptions = [
+        { label: "Approve", description: "Ship it" },
+        { label: "Changes needed", description: "Needs work" },
+      ];
+      issuesCompleted = false;
+
+      // 12. 33 linked issues returns HTTP 200 with normal card (omitting optional offer, NEVER 500!).
+      for (let i = 3; i <= 33; i++) {
+        yield* store.linkIssue({
+          threadId,
+          provider: "linear",
+          identifier: `DEMO-${i}`,
+          linkedAt: "2026-12-14T18:00:00.000Z",
+          title: null,
+          url: null,
+        });
+      }
+      const hugeCard = yield* getQuestion();
+      expect(hugeCard.questions[0]!.options.map((o) => o.label)).toEqual([
+        "Approve",
+        "Changes needed",
+      ]);
+      expect(hugeCard.reconciliationOffer).toBeUndefined();
     }),
 );

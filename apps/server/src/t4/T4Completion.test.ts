@@ -2273,3 +2273,55 @@ it.effect.each([
       });
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "reconciles post-ship Update resolve for backend Plan redirects while keeping plain Got it, no-release Update, and UI feedback blocked (AI-436 / USA-4883)",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(24)));
+      yield* link;
+      const first = yield* service();
+      yield* first.capture(id, ["DEMO-1"], at(12));
+      const planRedirect = "Approve\n\nUse the queue helper instead and go ahead.";
+      yield* card(
+        13,
+        "Plan",
+        "Approve backend change?",
+        ["Approve", "Changes needed"],
+        planRedirect,
+        id,
+        "user",
+      );
+      expect(isScopeRefusal(yield* first.refusal(state.shell))).toBe(true);
+
+      // Post-ship Update WITHOUT a release never reconciles even when bound.
+      const boundUpdate = bindFeedback(
+        [[13, planRedirect]],
+        [{ identifier: "DEMO-1", ...milestones }],
+      );
+      yield* card(
+        14,
+        "Update",
+        "Shipped backend change",
+        ["Got it", "Something's off"],
+        "Got it",
+        id,
+        "user",
+        boundUpdate,
+      );
+      expect(isScopeRefusal(yield* (yield* service()).refusal(state.shell))).toBe(true);
+
+      // Once a release ships, plain Got it (unbound) stays blocked; bound post-ship Update resolves cleanly.
+      yield* store.queueRelease({ ...delivery, at: at(16) });
+      yield* store.updateRelease({ ...delivery, at: at(18) });
+      // Verify legitimate later completion (resolved while 2/3, then checked off to 3/3 before settle) closes cleanly!
+      state.issue = { ...state.issue, ...milestones, total: 3, checked: 2, completed: false };
+      expect(yield* Effect.isSuccess((yield* service()).request(state.shell))).toBe(false);
+      state.issue = { ...state.issue, ...milestones, total: 3, checked: 3, completed: true };
+      const guard = yield* service();
+      expect(yield* Effect.isSuccess(guard.request(state.shell))).toBe(true);
+      yield* (yield* service()).sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);

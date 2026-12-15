@@ -721,21 +721,22 @@ export function isChoiceOfAlternative(rawText: string, offered: OfferedAlternati
   return chosen !== undefined;
 }
 
-type CardHeaderKind = "plan" | "ui" | "production" | "spend" | "question" | "other";
+type CardHeaderKind = "plan" | "ui" | "production" | "spend" | "update" | "question" | "other";
 export type ReconcilingCardHeader = Exclude<CardHeaderKind, "question" | "other">;
 
 const NEGATIVE_OR_DEFER_OPTION =
   /^(?:changes needed|change something|decline|reject|cancel|no|not yet|remind me\b|park\b|pause\b|stop\b|skip\b|dismiss\b|wait\b|other\b|something'?s wrong|keep open|keep watching|defer\b|hold\b)/i;
 
-const BINARY_APPROVE_OPTION = /^(?:approve|run it)(?:\b|$)/i;
-
 const decodeCardReconciliation = Schema.decodeUnknownOption(CardReconciliationBinding);
+
+/** Canonical SHA-256 hex digest helper for server-verified card bindings and offer snapshots. */
+export function sha256Hex(input: string): string {
+  return NodeCrypto.createHash("sha256").update(input).digest("hex");
+}
 
 /** Canonical SHA-256 digest binding a specific typed card feedback answer to its question id. */
 export function cardFeedbackAnswerDigest(questionId: string, answer: string): string {
-  return NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([questionId, answer.trim()]))
-    .digest("hex");
+  return sha256Hex(JSON.stringify([questionId, answer.trim()]));
 }
 
 function cardHeaderKind(header: string | undefined): CardHeaderKind {
@@ -744,6 +745,7 @@ function cardHeaderKind(header: string | undefined): CardHeaderKind {
   if (normalized === "ui") return "ui";
   if (normalized === "production") return "production";
   if (normalized === "spend") return "spend";
+  if (normalized === "update") return "update";
   if (normalized === "question") return "question";
   return "other";
 }
@@ -761,22 +763,41 @@ function singleAnswerValue(value: unknown): string | undefined {
   return undefined;
 }
 
-function isPositiveOptionLabel(
+export function isPositiveOptionLabel(
   header: ReconcilingCardHeader,
   label: string,
   question: NonNullable<ContextItem["questions"]>[number],
 ): boolean {
   const cleaned = normalizeChoiceLabel(label);
   if (!cleaned || NEGATIVE_OR_DEFER_OPTION.test(cleaned)) return false;
-  if (header === "ui") return /^approve(?:\b|$)/i.test(cleaned);
-  if (header === "production") return BINARY_APPROVE_OPTION.test(cleaned);
-  if (header === "spend") return BINARY_APPROVE_OPTION.test(cleaned);
-  if (BINARY_APPROVE_OPTION.test(cleaned)) return true;
+  if (header === "update") return cleaned === "got it" || cleaned === "acknowledged";
+  if (header === "ui") return cleaned === "approve";
+  if (header === "production" || header === "spend") {
+    return cleaned === "approve" || cleaned === "run it";
+  }
+  if (cleaned === "approve" || cleaned === "run it") return true;
   return (
     !CONTROL_OPTION.test(cleaned) &&
     cleaned.length >= 3 &&
     offeredAlternatives([question]) !== undefined
   );
+}
+
+/** Extract the user's full feedback text (never clipped) and optional leading choice label. */
+function extractCardFeedbackText(
+  question: NonNullable<ContextItem["questions"]>[number],
+  answer: string,
+): { readonly option?: string; readonly text: string } {
+  const trimmed = answer.trim();
+  for (const opt of question.options ?? []) {
+    const label = opt.label.trim();
+    if (!label || !trimmed.startsWith(label)) continue;
+    const after = trimmed.slice(label.length);
+    if (!after || !/^[\s,.:;—–-]/.test(after)) continue;
+    const rest = after.replace(/^[\s,.:;—–-]+/, "").trim();
+    if (rest) return { option: label, text: rest };
+  }
+  return { text: trimmed };
 }
 
 export interface ApprovedCardSummary {
@@ -855,11 +876,11 @@ export function requiredApprovalsForCardFeedback(
   if (kind === "ui") return new Set(["ui"]);
   if (kind === "production") return new Set(["production"]);
   if (kind === "spend") return new Set(["spend"]);
-  if (kind === "question") return new Set(["plan", "ui", "production", "spend"]);
+  if (kind === "question") return new Set(["plan", "ui", "production", "spend", "update"]);
   if (kind === "plan") {
     return startsWithPositivePlanOption(question, answer)
-      ? new Set(["plan"])
-      : new Set(["plan", "ui", "production", "spend"]);
+      ? new Set(["plan", "update"])
+      : new Set(["plan", "ui", "production", "spend", "update"]);
   }
   return undefined;
 }
@@ -870,9 +891,12 @@ export interface CardFeedbackEntry {
   readonly at: string;
   readonly ordinal: number;
   readonly header: CardHeaderKind;
+  readonly rawHeader: string;
+  readonly question: string;
+  readonly option?: string;
   readonly required: ReadonlySet<ReconcilingCardHeader> | undefined;
   readonly answerDigest: string;
-  readonly excerpt: string;
+  readonly text: string;
 }
 
 export type ReconciledIssueSnapshots = Readonly<
@@ -971,27 +995,41 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     const decoded = Option.getOrUndefined(decodeItem(row.payload));
     return decoded ? contextItemOf(decoded) : undefined;
   });
-  const laterCompletedCards = Effect.fnUntraced(function* (threadId: string, afterOrdinal: number) {
+  const laterReconcilingCards = Effect.fnUntraced(function* (
+    targets: Readonly<Record<string, number>>,
+  ) {
+    const byThread = new Map<string, Array<ContextItem>>();
+    if (!Object.keys(targets).length) return byThread;
     const throughClause = options.through
       ? sql`AND COALESCE(json_extract(payload_json, '$.completedAt'), json_extract(payload_json, '$.updatedAt')) <= ${options.through}`
       : sql``;
-    const rows = yield* sql<{ readonly payload: string | null }>`
-      SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload
-      FROM orchestration_v2_projection_turn_items
-      WHERE thread_id = ${threadId}
-        AND type = 'user_input_request'
-        AND status = 'completed'
-        AND ordinal > ${afterOrdinal} ${throughClause}
-      ORDER BY ordinal DESC LIMIT 64
+    const rows = yield* sql<{ readonly id: string; readonly payload: string | null }>`
+      SELECT targets.key AS id, item.value AS payload
+      FROM json_each(${encodeTargets(targets)}) targets, json_each((
+        SELECT json_group_array(payload_json) FROM (
+          SELECT CASE WHEN length(payload_json)<=65536 THEN payload_json END AS payload_json
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = targets.key
+            AND type = 'user_input_request'
+            AND status = 'completed'
+            AND ordinal > targets.value
+            AND json_extract(payload_json, '$.questionAnswer.answeredBy') = 'user'
+            AND json_type(payload_json, '$.questionAnswer.reconciliation') = 'object'
+            ${throughClause}
+          ORDER BY ordinal DESC LIMIT 64
+        )
+      )) item
     `.pipe(NodeSqliteClient.readOnly);
-    const items: ContextItem[] = [];
     for (const row of rows) {
       if (!row.payload) continue;
       const decoded = Option.getOrUndefined(decodeItem(row.payload));
       const item = decoded ? contextItemOf(decoded) : undefined;
-      if (item) items.push(item);
+      if (!item) continue;
+      const list = byThread.get(row.id) ?? [];
+      list.push(item);
+      byThread.set(row.id, list);
     }
-    return items;
+    return byThread;
   });
   const rememberNeutral = (text: string) => {
     const key = text.replace(/[ .!?]+$/, "");
@@ -1082,28 +1120,19 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           } else if (intent === "work") {
             const list = cardWorks.get(id) ?? [];
             const requestId = item.questionAnswer?.requestId ?? item.requestId ?? "";
-            const stripped =
-              q.options?.reduce<string | undefined>((found, opt) => {
-                if (found !== undefined) return found;
-                const label = opt.label.trim();
-                if (label && answer.startsWith(label)) {
-                  const rest = answer
-                    .slice(label.length)
-                    .replace(/^[\s,.:;—–-]+/, "")
-                    .trim();
-                  if (rest) return rest;
-                }
-                return undefined;
-              }, undefined) ?? answer;
+            const extracted = extractCardFeedbackText(q, answer);
             list.push({
               requestId,
               questionId: q.id,
               at,
               ordinal: item.ordinal,
               header: cardHeaderKind(q.header),
+              rawHeader: (q.header ?? "").trim(),
+              question: (q.question ?? "").trim(),
+              ...(extracted.option ? { option: extracted.option } : {}),
               required: requiredApprovalsForCardFeedback(q, answer),
               answerDigest: cardFeedbackAnswerDigest(q.id, answer),
-              excerpt: clip(stripped.replace(/\s+/g, " ").trim(), 140),
+              text: extracted.text,
             });
             cardWorks.set(id, list);
           }
@@ -1231,11 +1260,36 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     }
   }
   if (before.size) return yield* new CompletionHistoryUnavailable();
+  // First pass: check unavailability and collect every owner that needs batched reconciling cards.
+  const reconcileTargets: Record<string, number> = {};
   for (const [id, previous] of intents) {
     const control = controls.get(id);
     const unavailableAt = unavailable.get(id);
     if (unavailableAt && (!control || control.at <= unavailableAt))
       return yield* new CompletionHistoryUnavailable();
+    if (control?.intent === "pause") continue;
+    if (
+      control?.intent === "none" &&
+      control.at > previous.at &&
+      (previous.intent === "stop" || previous.intent === "pause")
+    ) {
+      continue;
+    }
+    if (previous.intent === "stop") continue;
+    const cutoff = control?.at ?? "";
+    const pauseAt = cardPauses.get(id);
+    const activePause = pauseAt && pauseAt > previous.at && pauseAt > cutoff ? pauseAt : undefined;
+    const generalAt = previous.work?.["*"]?.at ?? "";
+    const works = (cardWorks.get(id) ?? []).filter(
+      (entry) => entry.at > generalAt && entry.at > cutoff,
+    );
+    if (works.length > 0 && (!activePause || works.some((entry) => entry.at > activePause))) {
+      reconcileTargets[id] = Math.min(...works.map((entry) => entry.ordinal));
+    }
+  }
+  const laterByOwner = yield* laterReconcilingCards(reconcileTargets);
+  for (const [id, previous] of intents) {
+    const control = controls.get(id);
     if (control?.intent === "pause") {
       intents.set(id, { ...previous, intent: "pause", at: control.at });
       continue;
@@ -1264,8 +1318,7 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     if (works.length > 0 && (!activePause || works.some((entry) => entry.at > activePause))) {
       const approvalCutoff =
         options.latestDeliveryAt?.get(id) ?? options.earliestDeliveryAt?.get(id);
-      const minOrdinal = Math.min(...works.map((entry) => entry.ordinal));
-      const later = yield* laterCompletedCards(id, minOrdinal);
+      const later = laterByOwner.get(id) ?? [];
       const activeLinks = (options.links ?? []).filter(
         (link) =>
           link.threadId === id && link.provider === "linear" && !issueDeferred(previous, link),
@@ -1281,7 +1334,10 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         const summary = approvedCardSummary(candidate);
         if (!summary) continue;
         // A UI Show approval corresponds to a shipped code release owned by this thread.
-        if (summary.header === "ui") {
+        // A post-ship Update card resolves earlier Plan/Question feedback after delivery.
+        if (summary.header === "update") {
+          if (!approvalCutoff) continue;
+        } else if (summary.header === "ui") {
           if (!approvalCutoff || at > approvalCutoff) continue;
         } else if (approvalCutoff && at > approvalCutoff) {
           continue;
@@ -1348,6 +1404,7 @@ export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(f
     readonly cardHeader: ReconcilingCardHeader;
     readonly beforeOrdinal: number;
     readonly earliestDeliveryAt?: string;
+    readonly intent?: CompletionIntent;
   },
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -1358,40 +1415,54 @@ export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(f
       AND type = 'user_input_request'
       AND status = 'completed'
       AND ordinal < ${options.beforeOrdinal}
-    ORDER BY ordinal ASC LIMIT 128
+    ORDER BY ordinal ASC LIMIT 129
   `.pipe(NodeSqliteClient.readOnly);
   const completed: ContextItem[] = [];
-  for (const row of rows) {
-    if (!row.payload) continue;
+  let truncated = rows.length > 128;
+  for (const row of rows.slice(0, 128)) {
+    if (!row.payload) {
+      truncated = true;
+      continue;
+    }
     const decoded = Option.getOrUndefined(decodeItem(row.payload));
     const item = decoded ? contextItemOf(decoded) : undefined;
     if (item && item.ordinal !== undefined) completed.push(item);
+    else truncated = true;
   }
-  if (!completed.length)
+  if (truncated || !completed.length)
     return {
       pending: [] as ReadonlyArray<CardFeedbackEntry>,
       activeLinks: [] as ReadonlyArray<T4IssueLink>,
+      truncated,
     };
 
-  const intents = yield* readCompletionIntents([threadId], {
-    ...(options.store ? { store: options.store } : {}),
-    links: options.links,
-    ...(options.earliestDeliveryAt
-      ? { earliestDeliveryAt: new Map([[threadId, options.earliestDeliveryAt]]) }
-      : {}),
-  }).pipe(Effect.orElseSucceed(() => undefined));
-  const intent = intents?.get(threadId);
-  if (intent?.intent === "stop" || intent?.intent === "pause") {
+  const intent =
+    options.intent ??
+    (yield* readCompletionIntents([threadId], {
+      ...(options.store ? { store: options.store } : {}),
+      links: options.links,
+      ...(options.earliestDeliveryAt
+        ? { earliestDeliveryAt: new Map([[threadId, options.earliestDeliveryAt]]) }
+        : {}),
+    })).get(threadId);
+  if (intent?.intent === "stop" || intent?.intent === "pause" || intent?.unavailable) {
     return {
       pending: [] as ReadonlyArray<CardFeedbackEntry>,
       activeLinks: [] as ReadonlyArray<T4IssueLink>,
+      truncated: false,
     };
   }
   const activeLinks = options.links.filter(
     (link) =>
       link.threadId === threadId && link.provider === "linear" && !issueDeferred(intent, link),
   );
-  if (!activeLinks.length) return { pending: [] as ReadonlyArray<CardFeedbackEntry>, activeLinks };
+  if (!activeLinks.length) {
+    return {
+      pending: [] as ReadonlyArray<CardFeedbackEntry>,
+      activeLinks,
+      truncated: false,
+    };
+  }
 
   const entries: CardFeedbackEntry[] = [];
   const approvals: Array<ApprovedCardSummary & { readonly ordinal: number; readonly at: string }> =
@@ -1417,28 +1488,19 @@ export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(f
       if (!requestId) continue;
       const required = requiredApprovalsForCardFeedback(q, answer);
       if (!required?.has(options.cardHeader)) continue;
-      const stripped =
-        q.options?.reduce<string | undefined>((found, opt) => {
-          if (found !== undefined) return found;
-          const label = opt.label.trim();
-          if (label && answer.startsWith(label)) {
-            const rest = answer
-              .slice(label.length)
-              .replace(/^[\s,.:;—–-]+/, "")
-              .trim();
-            if (rest) return rest;
-          }
-          return undefined;
-        }, undefined) ?? answer;
+      const extracted = extractCardFeedbackText(q, answer);
       entries.push({
         requestId,
         questionId: q.id,
         at,
         ordinal: item.ordinal,
         header: cardHeaderKind(q.header),
+        rawHeader: (q.header ?? "").trim(),
+        question: (q.question ?? "").trim(),
+        ...(extracted.option ? { option: extracted.option } : {}),
         required,
         answerDigest: cardFeedbackAnswerDigest(q.id, answer),
-        excerpt: clip(stripped.replace(/\s+/g, " ").trim(), 140),
+        text: extracted.text,
       });
     }
   }
@@ -1451,7 +1513,7 @@ export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(f
         return approvalReconcilesCardFeedback(entry, approval, requiredIssues) !== undefined;
       }),
   );
-  return { pending: pending.slice(-32), activeLinks };
+  return { pending, activeLinks, truncated: false };
 });
 
 /** Re-verify every feedback target in a server-generated offer against live SQLite turn items. */

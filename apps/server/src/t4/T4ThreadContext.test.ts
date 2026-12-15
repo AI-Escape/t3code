@@ -15,6 +15,7 @@ import {
   isChoiceOfAlternative,
   normalizeOutcomeText,
   offeredAlternatives,
+  readCompletionIntents,
   readThreadContext,
   relatedThreads,
   requiredApprovalsForCardFeedback,
@@ -510,7 +511,37 @@ describe("t4 thread context (AI-172)", () => {
       ),
     ).toBeUndefined();
     expect(approvedCardHeader(makeCard("Question", binaryOptions, "Approve"))).toBeUndefined();
-    expect(approvedCardHeader(makeCard("Update", [{ label: "Got it" }], "Got it"))).toBeUndefined();
+    expect(approvedCardHeader(makeCard("Update", [{ label: "Got it" }], "Got it"))).toBe("update");
+    expect(
+      approvedCardHeader(
+        makeCard("Update", [{ label: "Got it" }, { label: "Something's off" }], "Something's off"),
+      ),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader({
+        type: "user_input_request",
+        ordinal: 12,
+        requestId: "req-12",
+        status: "completed",
+        questions: [
+          { id: "q", header: "Update", question: "Live?", options: [{ label: "Got it" }] },
+        ],
+        questionAnswer: {
+          requestId: "req-12",
+          answers: { q: "Got it" },
+          answeredBy: "user",
+        },
+      }),
+    ).toBeUndefined();
+    expect(
+      approvedCardHeader(
+        makeCard(
+          "UI",
+          [{ label: "Approve footer only" }, { label: "Changes needed" }],
+          "Approve footer only",
+        ),
+      ),
+    ).toBeUndefined();
     expect(approvedCardHeader(makeCard("UI", binaryOptions, "Changes needed"))).toBeUndefined();
     expect(
       approvedCardHeader(makeCard("UI", binaryOptions, "Approve\n\nAlso fix the tooltip")),
@@ -565,9 +596,12 @@ describe("t4 thread context (AI-172)", () => {
       at: feedbackAt,
       ordinal: 10,
       header: "ui" as const,
+      rawHeader: "UI",
+      question: "Ship initial screen?",
+      option: "Changes needed",
       required: new Set(["ui" as const]),
       answerDigest: digest,
-      excerpt: "Also add account export and permanent account deletion.",
+      text: "Also add account export and permanent account deletion.",
     };
     const makeApproval = (
       ordinal: number,
@@ -692,7 +726,7 @@ describe("t4 thread context (AI-172)", () => {
           "Add a summary block above the details section.",
         ),
       ),
-    ).toEqual(["plan", "production", "spend", "ui"]);
+    ).toEqual(["plan", "production", "spend", "ui", "update"]);
     expect(
       asSorted(
         requiredApprovalsForCardFeedback(
@@ -700,7 +734,7 @@ describe("t4 thread context (AI-172)", () => {
           "Changes needed\n\nUse JSONB instead.",
         ),
       ),
-    ).toEqual(["plan", "production", "spend", "ui"]);
+    ).toEqual(["plan", "production", "spend", "ui", "update"]);
     expect(
       asSorted(
         requiredApprovalsForCardFeedback(
@@ -708,7 +742,7 @@ describe("t4 thread context (AI-172)", () => {
           "Full zero-shift pass (Recommended)\n\nand also upgrade React compiler.",
         ),
       ),
-    ).toEqual(["plan"]);
+    ).toEqual(["plan", "update"]);
     expect(
       asSorted(
         requiredApprovalsForCardFeedback(
@@ -716,7 +750,7 @@ describe("t4 thread context (AI-172)", () => {
           "Approve\n\nAlso add dark mode.",
         ),
       ),
-    ).toEqual(["plan"]);
+    ).toEqual(["plan", "update"]);
     expect(
       asSorted(
         requiredApprovalsForCardFeedback(
@@ -729,7 +763,7 @@ describe("t4 thread context (AI-172)", () => {
           "Plan without vendor\n\nAlso rebase.",
         ),
       ),
-    ).toEqual(["plan", "production", "spend", "ui"]);
+    ).toEqual(["plan", "production", "spend", "ui", "update"]);
     expect(
       asSorted(
         requiredApprovalsForCardFeedback(
@@ -739,4 +773,134 @@ describe("t4 thread context (AI-172)", () => {
       ),
     ).toBeNull();
   });
+
+  it.effect(
+    "batches later reconciling card reads across many owners in one SQL query (AI-436)",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+          thread_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT
+        )`;
+        const rev = "9ab4b8ca3a4903a85a24e9b3171911425702f5b36e76fa1a455a00498864719f";
+        const feedbackAt = "2026-12-14T10:00:00.000Z";
+        const approveAt = "2026-12-14T12:00:00.000Z";
+        const deliveryAt = "2026-12-14T14:00:00.000Z";
+        const ownerCount = 24;
+        const ownerIds: Array<ThreadId> = [];
+        const links = [];
+        const deliveries = new Map<string, string>();
+        for (let i = 0; i < ownerCount; i++) {
+          const threadId = ThreadId.make(`thread:batch-${i}`);
+          const issueId = `DEMO-${i + 1}`;
+          ownerIds.push(threadId);
+          links.push({
+            threadId,
+            provider: "linear" as const,
+            identifier: issueId,
+            linkedAt: "2026-12-14T09:00:00.000Z",
+            title: null,
+            url: null,
+          });
+          deliveries.set(threadId, deliveryAt);
+          const feedbackAnswer = `Changes needed\n\nImplement export ${i}.`;
+          const feedbackItem = {
+            id: `fb-${i}`,
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 10,
+            status: "completed",
+            title: null,
+            startedAt: feedbackAt,
+            updatedAt: feedbackAt,
+            completedAt: feedbackAt,
+            type: "user_input_request",
+            requestId: `req-fb-${i}`,
+            questions: [
+              {
+                id: "q0",
+                header: "UI",
+                question: `Ship screen ${i}?`,
+                options: [
+                  { label: "Approve", description: "Approve" },
+                  { label: "Changes needed", description: "Changes needed" },
+                ],
+              },
+            ],
+            questionAnswer: {
+              requestId: `req-fb-${i}`,
+              answers: { q0: feedbackAnswer },
+              attachmentsByQuestionId: {},
+              answeredBy: "user",
+            },
+          };
+          const approveItem = {
+            ...feedbackItem,
+            id: `ok-${i}`,
+            ordinal: 12,
+            startedAt: approveAt,
+            updatedAt: approveAt,
+            completedAt: approveAt,
+            requestId: `req-ok-${i}`,
+            questionAnswer: {
+              requestId: `req-ok-${i}`,
+              answers: { q0: "Approve" },
+              attachmentsByQuestionId: {},
+              answeredBy: "user",
+              reconciliation: {
+                feedback: [
+                  {
+                    requestId: `req-fb-${i}`,
+                    questionId: "q0",
+                    at: feedbackAt,
+                    answerDigest: cardFeedbackAnswerDigest("q0", feedbackAnswer),
+                  },
+                ],
+                issues: [{ identifier: issueId, revision: rev }],
+              },
+            },
+          };
+          yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+            ${threadId}, 10, 'user_input_request', 'completed', ${JSON.stringify(feedbackItem)}
+          )`;
+          yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+            ${threadId}, 12, 'user_input_request', 'completed', ${JSON.stringify(approveItem)}
+          )`;
+        }
+
+        let statementCount = 0;
+        let reconcileQueryCount = 0;
+        const instrumented = new Proxy(sql, {
+          apply(target, thisArg, argArray) {
+            if (Array.isArray(argArray[0])) {
+              const joined = argArray[0].join(" ");
+              if (joined.includes("SELECT ")) statementCount++;
+              if (joined.includes("questionAnswer.reconciliation")) reconcileQueryCount++;
+            }
+            return Reflect.apply(target, thisArg, argArray);
+          },
+        });
+        const intents = yield* readCompletionIntents(ownerIds, {
+          links,
+          earliestDeliveryAt: deliveries,
+          latestDeliveryAt: deliveries,
+        }).pipe(Effect.provideService(SqlClient.SqlClient, instrumented));
+
+        // One single owner-batched reconciliation read covers all 24 owners (2 SELECT queries total instead of 25).
+        expect(reconcileQueryCount).toBe(1);
+        expect(statementCount).toBe(2);
+        for (let i = 0; i < ownerCount; i++) {
+          const intent = intents.get(ownerIds[i]!);
+          expect(intent?.intent).toBe("none");
+          expect(intent?.cardReconciled).toEqual([
+            { at: feedbackAt, issues: { [`DEMO-${i + 1}`]: { revision: rev } } },
+          ]);
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
