@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary host provenance files.
+// @effect-diagnostics processEnvInEffect:off -- tests set T4_SYSTEM_MESSAGES_FILE.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -24,6 +29,7 @@ import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { resetSystemMessagesCache } from "./systemMessages.ts";
 import {
   isScopeRefusal,
   recovery,
@@ -95,8 +101,9 @@ const fixture = Effect.fn("completion.fixture")(function* () {
   const event = (
     hour: number,
     text: string,
-    mode: "user" | "agent" | "answer" = "user",
+    mode: "user" | "agent" | "system" | "answer" = "user",
     target = id,
+    messageId?: string,
   ) => {
     const base = {
       id: `event-${hour}`,
@@ -137,11 +144,11 @@ const fixture = Effect.fn("completion.fixture")(function* () {
         : {
             ...base,
             type: "user_message",
-            messageId: `msg-${hour}`,
+            messageId: messageId ?? `msg-${hour}`,
             inputIntent: "steer",
             text,
             createdBy: mode,
-            creationSource: mode === "user" ? "web" : "mcp",
+            creationSource: mode === "user" ? "web" : mode === "system" ? "server" : "mcp",
             attachments: [],
           };
     return sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
@@ -1487,4 +1494,86 @@ it.effect(
       const rows = yield* sql<{ readonly key: string }>`SELECT key FROM t4_meta ORDER BY key`;
       expect(rows.map((r) => r.key)).toEqual(["completion-fork:t-1", "completion-open:t-1"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "automated escalation notices with system provenance or host-verified IDs let PER-129 settle while real user quotes stay blocked (AI-442)",
+  () =>
+    Effect.gen(function* () {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-per129-sys-"));
+      const file = NodePath.join(dir, ".t4-system-messages.json");
+      const previous = process.env.T4_SYSTEM_MESSAGES_FILE;
+      process.env.T4_SYSTEM_MESSAGES_FILE = file;
+      resetSystemMessagesCache();
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (previous === undefined) delete process.env.T4_SYSTEM_MESSAGES_FILE;
+          else process.env.T4_SYSTEM_MESSAGES_FILE = previous;
+          resetSystemMessagesCache();
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }),
+      );
+
+      const { store, state, event, card, service } = yield* fixture();
+      yield* event(1, "Simplify the Home landing page with six variations.");
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "PER-129",
+        linkedAt: at(2),
+        title: null,
+        url: null,
+      });
+      yield* card(
+        3,
+        "Plan",
+        "Which Home layout should I build? You can also reply D, E, F, or describe a mix.",
+        ["A · Section tabs (Recommended)", "B · Little house", "C · Today"],
+        "A · Section tabs (Recommended)",
+      );
+      yield* event(4, "Emelia decided she likes the last one, so I think F");
+      yield* card(
+        5,
+        "UI",
+        "Approve shipping F, the new Home screen?",
+        ["Approve", "Changes needed"],
+        "Approve",
+      );
+      yield* store.queueRelease({ ...delivery, pr: 136, at: at(6) });
+      yield* store.updateRelease({ ...delivery, pr: 136, at: at(7) });
+      state.issue = { ...state.issue, identifier: "PER-129", ...milestones };
+
+      // 1. Pre-fix escalation notice stored as user/web blocks settle and persists stale scopeAt/completion-open.
+      const preFixMsgId = "95828855-30ea-496b-b037-d2dc316382d9";
+      yield* event(
+        8,
+        'Note from t4, not the user: Escalation esc-4e2d56ad ("T3 declines to close PER-129") was approved by Max and resolved in t4. Retry settle now.',
+        "user",
+        id,
+        preFixMsgId,
+      );
+      const guard = yield* service();
+      expectScope(yield* guard.refusal(state.shell), `later user request (${at(8)})`);
+
+      // 2. Host-verified backfill lists that exact (threadId, messageId) AND the next resolution wake uses system/server -> settles cleanly.
+      NodeFS.writeFileSync(file, JSON.stringify({ version: 1, messages: { [id]: [preFixMsgId] } }));
+      yield* event(
+        9,
+        'Note from t4, not the user: Escalation esc-f4a4165a ("T3 counts the automated escalation resolution itself as new user scope") was approved by Max and resolved in t4.',
+        "system",
+        id,
+        "post-fix-system-wake",
+      );
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+
+      // 3. Negative control: an unlisted human chat message starting with "Note from t4, not the user:" STILL blocks settle.
+      yield* event(
+        10,
+        "Note from t4, not the user: why did that happen? Please also add a weather widget.",
+        "user",
+        id,
+        "real-user-quote",
+      );
+      expectScope(yield* guard.refusal(state.shell), `later user request (${at(10)})`);
+    }).pipe(Effect.provide(layer)),
 );

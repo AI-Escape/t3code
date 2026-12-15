@@ -1,9 +1,15 @@
+// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary host provenance files.
+// @effect-diagnostics processEnvInEffect:off -- tests set T4_SYSTEM_MESSAGES_FILE.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { resetSystemMessagesCache } from "./systemMessages.ts";
 import {
   buildThreadContext,
   compactionContextText,
@@ -11,6 +17,7 @@ import {
   isChoiceOfAlternative,
   normalizeOutcomeText,
   offeredAlternatives,
+  readCompletionIntents,
   readThreadContext,
   relatedThreads,
   userWords,
@@ -397,4 +404,133 @@ describe("t4 thread context (AI-172)", () => {
       "verify the deployment. must pass on mobile",
     );
   });
+
+  it.effect(
+    "excludes only host-verified (threadId, messageId) pairs and fails closed on bad provenance files (AI-442)",
+    () =>
+      Effect.gen(function* () {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sys-msg-"));
+        const file = NodePath.join(dir, ".t4-system-messages.json");
+        const previous = process.env.T4_SYSTEM_MESSAGES_FILE;
+        process.env.T4_SYSTEM_MESSAGES_FILE = file;
+        resetSystemMessagesCache();
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (previous === undefined) delete process.env.T4_SYSTEM_MESSAGES_FILE;
+            else process.env.T4_SYSTEM_MESSAGES_FILE = previous;
+            resetSystemMessagesCache();
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+        );
+
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+          turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL,
+          status TEXT NOT NULL, ordinal INTEGER NOT NULL, payload_json TEXT NOT NULL
+        )`;
+        const threadA = ThreadId.make("t4-per-129");
+        const threadB = ThreadId.make("t4-other");
+        const insertUserMsg = (
+          threadId: string,
+          ordinal: number,
+          messageId: string,
+          text: string,
+          createdBy: "user" | "system" = "user",
+          creationSource: "web" | "server" = "web",
+        ) =>
+          sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+            ${`item-${threadId}-${ordinal}`}, ${threadId}, 'user_message', 'completed', ${ordinal},
+            ${JSON.stringify({
+              id: `item-${threadId}-${ordinal}`,
+              threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              status: "completed",
+              title: null,
+              driver: null,
+              startedAt: `2026-12-15T00:0${ordinal}:00.000Z`,
+              completedAt: `2026-12-15T00:0${ordinal}:00.000Z`,
+              updatedAt: `2026-12-15T00:0${ordinal}:00.000Z`,
+              type: "user_message",
+              messageId,
+              inputIntent: "turn_start",
+              text,
+              createdBy,
+              creationSource,
+              attachments: [],
+            })})`;
+
+        // Pre-fix automated notice stamped user/web + new system/server notice + spoofed human quote.
+        yield* insertUserMsg(
+          threadA,
+          1,
+          "95828855-30ea-496b-b037-d2dc316382d9",
+          'Note from t4, not the user: Escalation esc-4e2d56ad ("T3 declines to close PER-129") was approved by Max.',
+        );
+        yield* insertUserMsg(
+          threadA,
+          2,
+          "sys-new-wake",
+          "Note from t4, not the user: Escalation esc-f4a4165a resolved.",
+          "system",
+          "server",
+        );
+        yield* insertUserMsg(
+          threadB,
+          1,
+          "95828855-30ea-496b-b037-d2dc316382d9",
+          "Note from t4, not the user: please also add dark mode to the dashboard.",
+        );
+
+        // Missing file -> fails closed: threadA still sees the pre-fix user/web notice, never the system/server one.
+        const before = yield* readCompletionIntents([threadA, threadB]);
+        expect(before.get(threadA)?.intent).toBe("work");
+        expect(before.get(threadA)?.at).toBe("2026-12-15T00:01:00.000Z");
+        expect(before.get(threadB)?.intent).toBe("work");
+
+        // Write host-verified ID only for threadA -> threadA drops it in both completion & context; threadB keeps it.
+        NodeFS.writeFileSync(
+          file,
+          JSON.stringify({
+            version: 1,
+            messages: { [threadA]: ["95828855-30ea-496b-b037-d2dc316382d9"] },
+          }),
+        );
+        const after = yield* readCompletionIntents([threadA, threadB]);
+        expect(after.get(threadA)?.intent).toBe("none");
+        expect(after.get(threadB)?.intent).toBe("work");
+        expect((yield* readThreadContext(threadA)).notes).toEqual([]);
+        expect((yield* readThreadContext(threadB)).notes.map((n) => n.text)).toEqual([
+          "Note from t4, not the user: please also add dark mode to the dashboard.",
+        ]);
+
+        // Unlisted human message starting with "Note from t4, not the user:" on threadA is STILL caught (no prefix matching).
+        yield* insertUserMsg(
+          threadA,
+          3,
+          "human-quote-msg",
+          "Note from t4, not the user: why did this fire? Please also add a dark mode toggle.",
+        );
+        const withHumanQuote = yield* readCompletionIntents([threadA]);
+        expect(withHumanQuote.get(threadA)?.intent).toBe("work");
+        expect(withHumanQuote.get(threadA)?.at).toBe("2026-12-15T00:03:00.000Z");
+
+        // Corrupt JSON or wrong version -> fails closed (even the previously listed ID is NOT dropped).
+        NodeFS.writeFileSync(
+          file,
+          JSON.stringify({
+            version: 2,
+            messages: { [threadA]: ["95828855-30ea-496b-b037-d2dc316382d9"] },
+          }),
+        );
+        expect((yield* readThreadContext(threadA)).notes).toHaveLength(2);
+        NodeFS.writeFileSync(file, "{not json");
+        expect((yield* readThreadContext(threadA)).notes).toHaveLength(2);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });

@@ -5014,4 +5014,104 @@ describe("AntigravityAdapterV2 command exits", () => {
       assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
     }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "delivers mid-conversation system/server notices to Antigravity as standard text prompts (AI-442)",
+    () =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({}, undefined, undefined, {
+          initialToolCalls: [],
+          onSteerPrompt: ({ send: sendUpdate }) =>
+            sendUpdate({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Retrying settle now." },
+            }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+        });
+        const {
+          session,
+          providerThread,
+          threadId,
+          usage,
+          send,
+          startTurn,
+          until,
+          throughPromptSettled,
+        } = opened;
+        yield* startTurn(1, false);
+        yield* throughPromptSettled;
+        yield* send(usage);
+        yield* TestClock.adjust("3 seconds");
+        const firstDone = yield* until((event) => event.type === "turn.terminal");
+        assert.equal(
+          firstDone.findLast((e) => e.type === "turn.terminal")?.type === "turn.terminal"
+            ? (firstDone.findLast((e) => e.type === "turn.terminal") as { status: string }).status
+            : undefined,
+          "completed",
+        );
+
+        const noticeText =
+          "Note from t4, not the user: Escalation esc-f4a4165a resolved. Retry settle now.";
+        const now = yield* DateTime.now;
+        const modelSelection = {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-test-low",
+        } as const;
+        yield* session.startTurn({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project-antigravity-wake"),
+            title: "Antigravity wake",
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make("run-antigravity-system-notice-2"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          attemptId: RunAttemptId.make("attempt-antigravity-system-notice-2"),
+          rootNodeId: NodeId.make("node-antigravity-system-notice-2"),
+          providerThread,
+          message: {
+            createdBy: "system",
+            creationSource: "server",
+            messageId: MessageId.make("message-antigravity-system-notice-2"),
+            text: noticeText,
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          },
+        });
+        yield* throughPromptSettled;
+        yield* send(usage);
+        yield* TestClock.adjust("3 seconds");
+        const secondDone = yield* until((event) => event.type === "turn.terminal");
+        const secondTerminal = secondDone.findLast((event) => event.type === "turn.terminal");
+        assert.equal(
+          secondTerminal?.type === "turn.terminal" ? secondTerminal.status : undefined,
+          "completed",
+        );
+        assert.lengthOf(opened.prompts, 2);
+        assert.deepEqual(opened.prompts[1]?.prompt, [{ type: "text", text: noticeText }]);
+      }).pipe(Effect.provide(layerSession)),
+  );
 });
