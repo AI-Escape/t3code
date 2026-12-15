@@ -882,7 +882,7 @@ const CLOSE_OBJECT_TAIL = new RegExp(
 );
 
 const SINGLE_ID_PREFIX_CONFIRM = new RegExp(
-  `^${CONJUNCTION_ID_TOKEN.source}\\s*:\\s*(?:proceed|continue|confirm|approve|go\\s+ahead|ready|ship|merge)\\b`,
+  `^${CONJUNCTION_ID_TOKEN.source}\\s*:\\s*(?:(?:proceed|continue|go\\s+ahead)(?:\\s+with\\s+(?:the\\s+)?(?:updated\\s+|current\\s+|approved\\s+)?(?:plan|changes?|work|fix|update|release|deploy|delivery|closure|settlement|completion))?|(?:confirm|approve)(?:\\s+(?:the\\s+)?(?:updated\\s+|current\\s+|approved\\s+)?(?:plan|work|completion|closure|settlement|release|delivery|fix|this(?:\\s+(?:plan|work|issue|action))?|it))?|(?:ready|ship|merge)(?:\\s+(?:the\\s+)?(?:updated\\s+|current\\s+)?(?:plan|changes?|work|fix|release|delivery|this|it))?)[.:?!]?$`,
   "i",
 );
 
@@ -896,8 +896,10 @@ const ACTION_FREE_SINGLE_ID = new RegExp(
   "i",
 );
 
-const OPEN_ACTION_PROMPT =
-  /^(?:what|how)\s+(?:should|can|shall|do)\s+(?:we|i)\s+(?:do|proceed)(?:\s+(?:next|now|here|with\s+.*))?[?]?$/i;
+const OPEN_ACTION_PROMPT = new RegExp(
+  `^(?:what|how)\\s+(?:should|can|shall|do)\\s+(?:we|i)\\s+(?:do|proceed)(?:\\s+(?:next|now|here|with\\s+(?:it|this(?:\\s+(?:one|issue|ticket|task|item|work|thread))?|that(?:\\s+(?:one|issue|ticket|task|item|work|thread))?|the\\s+(?:current\\s+)?(?:issue|ticket|task|item|work|thread)|${CONJUNCTION_ID_TOKEN.source})))?[?]?$`,
+  "i",
+);
 
 const ISSUE_SELECTOR_QUESTION = /^\s*(?:which|what)\b/i;
 

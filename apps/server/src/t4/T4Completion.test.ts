@@ -4784,6 +4784,103 @@ it.effect.each([
       },
     ],
   },
+  // Positive full-tail binding for prefixed prompts and "with <object>" open prompts (objects.json)
+  {
+    name: "object-prefix-proceed-postponing-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1: Proceed with postponing this issue?",
+        options: [{ label: "Proceed", description: "Proceed." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-prefix-proceed-investigating-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1: Proceed with investigating this issue?",
+        options: [{ label: "Proceed", description: "Proceed." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-prefix-confirm-completion-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1: Confirm completion?",
+        options: [{ label: "Proceed", description: "Proceed." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-prefix-confirm-postponement-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1: Confirm postponement?",
+        options: [{ label: "Proceed", description: "Proceed." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-prefix-confirm-reopening-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "DEMO-1: Confirm reopening?",
+        options: [{ label: "Proceed", description: "Proceed." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-open-with-id-desc-close-positive",
+    expected: true,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do with DEMO-1?",
+        options: [{ label: "Proceed", description: "Close it." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-open-with-report-about-id-label-close-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do with the report about DEMO-1?",
+        options: [{ label: "Close it", description: "Choose this option." }],
+        answer: "Close it\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
+  {
+    name: "object-open-with-report-about-id-desc-close-holds",
+    expected: false,
+    twoLinked: false,
+    prompts: [
+      {
+        question: "What should I do with the report about DEMO-1?",
+        options: [{ label: "Proceed", description: "Close it." }],
+        answer: "Proceed\n\nOk doing it, settle you are done",
+      },
+    ],
+  },
 ] as const)(
   "prevents description broadening and ambiguous prompt/multi-option targeting: $name (AI-444)",
   ({ name, expected, twoLinked, prompts }) =>
