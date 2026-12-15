@@ -3365,7 +3365,7 @@ it.effect(
             ? dispatchEffect.pipe(
                 Effect.provideService(Orchestrator.T4CardReconciliationCheck, {
                   commandId: testCase.commandId,
-                  current: Effect.succeed(undefined),
+                  current: Effect.undefined,
                 }),
               )
             : "check" in testCase && testCase.check === "reject"

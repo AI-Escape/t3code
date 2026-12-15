@@ -1084,6 +1084,9 @@ it.effect(
                   timedOut: false,
                   stdoutTruncated: false,
                   stdoutInvalidUtf8: false,
+                  stderr: "",
+                  stderrTruncated: false,
+                  stderrInvalidUtf8: false,
                   stdout: JSON.stringify({ version: 1, status: "ok", issues }),
                 } as never;
               }),
@@ -1819,6 +1822,9 @@ it.effect(
                   timedOut: false,
                   stdoutTruncated: false,
                   stdoutInvalidUtf8: false,
+                  stderr: "",
+                  stderrTruncated: false,
+                  stderrInvalidUtf8: false,
                   stdout: JSON.stringify({
                     version: 1,
                     status: "ok",
@@ -2137,7 +2143,7 @@ it.effect(
                 }),
               );
             }
-          });
+          }).pipe(Effect.orDie);
 
         const res = yield* s.post(mode === "retry-return" ? "sub-retry" : `sub-${mode}`, offerA);
         dispatchHook = undefined;
