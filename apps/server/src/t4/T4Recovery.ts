@@ -346,22 +346,27 @@ function scopeClaimKey(
   return keyOf(choice, afterDeferral(intent, links)?.at);
 }
 
-const earliestDeliveries = Effect.fn("t4.recovery.earliestDeliveries")(function* (
+const releaseDeliveries = Effect.fn("t4.recovery.releaseDeliveries")(function* (
   ids: ReadonlyArray<string>,
 ) {
   const store = yield* T4Store.T4Store;
-  const map = new Map<string, string>();
+  const earliest = new Map<string, string>();
+  const latest = new Map<string, string>();
   const rows = yield* store.releaseQueue({ shippedSince: "" });
   const wanted = new Set(ids);
   for (const row of rows) {
     if (!row.ownerThreadId || !wanted.has(row.ownerThreadId)) continue;
+    let start: string | undefined;
     for (const candidate of [row.queuedAt, row.mergedAt, row.stagedAt, row.shippedAt]) {
-      if (!candidate) continue;
-      const prior = map.get(row.ownerThreadId);
-      if (!prior || candidate < prior) map.set(row.ownerThreadId, candidate);
+      if (candidate && (!start || candidate < start)) start = candidate;
     }
+    if (!start) continue;
+    const priorEarliest = earliest.get(row.ownerThreadId);
+    if (!priorEarliest || start < priorEarliest) earliest.set(row.ownerThreadId, start);
+    const priorLatest = latest.get(row.ownerThreadId);
+    if (!priorLatest || start > priorLatest) latest.set(row.ownerThreadId, start);
   }
-  return map;
+  return { earliest, latest };
 });
 
 // A retired requester can leave many independent owners on a single page.
@@ -382,14 +387,15 @@ const scopeClaimKeys = Effect.fn("t4.recovery.scopeClaimKeys")(function* (
       "completion-armed:" + id,
     ]),
   );
-  const delivered = yield* earliestDeliveries(ids);
+  const delivered = yield* releaseDeliveries(ids);
   const read = (batch: ReadonlyArray<Recovery>) =>
     readCompletionIntents(
       batch.map((choice) => ThreadId.make(choice.threadId)),
       {
         store: { meta: (key) => Effect.succeed(prior.get(key)) },
         links: batch.flatMap((choice) => byOwner.get(choice.threadId) ?? []),
-        earliestDeliveryAt: delivered,
+        earliestDeliveryAt: delivered.earliest,
+        latestDeliveryAt: delivered.latest,
       },
     ).pipe(Effect.orElseSucceed(() => undefined));
   for (let start = 0; start < choices.length; start += 16) {
@@ -421,7 +427,7 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
   const links = scopeKey
     ? (yield* store.issueLinks(choice.threadId)).filter((link) => link.provider === "linear")
     : [];
-  const delivered = yield* earliestDeliveries(choice.members);
+  const delivered = yield* releaseDeliveries(choice.members);
   // Limit how many user directions can be decoded together. Read inherited
   // authority once per component instead of issuing a query for every owner.
   for (let start = 0; start < choice.members.length; start += 16) {
@@ -429,7 +435,8 @@ const recheck = Effect.fn("t4.recovery.recheck")(function* (
     const intents = yield* readCompletionIntents(ids, {
       store: { meta: (key) => Effect.succeed(prior.get(key)) },
       links,
-      earliestDeliveryAt: delivered,
+      earliestDeliveryAt: delivered.earliest,
+      latestDeliveryAt: delivered.latest,
     });
     for (const { intent } of intents.values()) {
       if (intent === "stop" || intent === "pause" || intent === "accept") return false;

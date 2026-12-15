@@ -105,5 +105,7 @@ export const UserInputAttachmentAnswerPayload = Schema.Struct({
   questionTextById: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   answers: ProviderUserInputAnswers,
   attachmentsByQuestionId: UserInputAttachments,
+  // t4 fork (AI-436): tag MCP-submitted answers so agent replies cannot reconcile user card feedback.
+  answeredBy: Schema.optional(Schema.Literals(["user", "agent"])),
 });
 export type UserInputAttachmentAnswerPayload = typeof UserInputAttachmentAnswerPayload.Type;

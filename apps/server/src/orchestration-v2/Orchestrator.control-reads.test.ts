@@ -3158,3 +3158,142 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
     assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "tags MCP-submitted runtime-request answers as agent-authored while keeping dashboard/user answers untagged (AI-436)",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:answer-author");
+      const sessionId = ProviderSessionId.make("session:answer-author");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-answer-author"),
+        threadId,
+        projectId: ProjectId.make("project:answer-author"),
+        title: "Answer author",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* projections.apply({
+        id: EventId.make("answer-author:session"),
+        type: "provider-session.attached",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: sessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: "/repo",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      for (const [index, commandId, expectedAnsweredBy] of [
+        [1, CommandId.make("mcp:agent-answer-1"), "agent"],
+        [2, CommandId.make("t4:dashboard-answer:req:sub-12345678"), undefined],
+      ] as const) {
+        const requestId = RuntimeRequestId.make(`request:answer-author:${index}`);
+        const nodeId = NodeId.make(`node:answer-author:${index}`);
+        yield* projections.apply({
+          id: EventId.make(`answer-author:request:${index}`),
+          type: "runtime-request.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: requestId,
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "live", providerSessionId: sessionId },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make(`answer-author:node:${index}`),
+          type: "node.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: nodeId,
+            threadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: nodeId,
+            kind: "user_input_request",
+            status: "waiting",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: requestId,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make(`answer-author:item:${index}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`item:answer-author:${index}`),
+            threadId,
+            runId: null,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index,
+            status: "waiting",
+            title: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "user_input_request",
+            requestId,
+            questions: [
+              {
+                id: "q1",
+                header: "UI",
+                question: "Ship it?",
+                options: [
+                  { label: "Approve", description: "Approve" },
+                  { label: "Changes needed", description: "Changes needed" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+        });
+        yield* orchestrator.dispatch({
+          type: "runtime-request.respond",
+          commandId,
+          threadId,
+          requestId,
+          answers: { q1: "Approve" },
+        });
+        const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
+        assert.equal(response.item?.type, "user_input_request");
+        if (response.item?.type === "user_input_request") {
+          assert.equal(response.item.questionAnswer?.answeredBy, expectedAnsweredBy);
+        }
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
