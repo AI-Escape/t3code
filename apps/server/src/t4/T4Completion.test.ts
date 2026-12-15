@@ -161,7 +161,7 @@ const fixture = Effect.fn("completion.fixture")(function* () {
     header: string,
     question: string,
     options: ReadonlyArray<string>,
-    answer: string,
+    answer: string | ReadonlyArray<string>,
     target = id,
     answeredBy?: "user" | "agent",
     reconciliation?: CardReconciliationBinding,
@@ -2413,4 +2413,656 @@ it.effect(
       );
       expectScope(yield* guard.refusal(state.shell), `later user request (${at(10)})`);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "allows completed ops flow to close after verified-human card reply 'Ok doing it, settle you are done' (AI-444)",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, event, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(20)));
+      yield* event(10, "Back up the older laptop to S3 cold storage and factory reset it.");
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "OPS-130",
+        linkedAt: at(11),
+        title: "Back up laptop and factory reset",
+        url: null,
+      });
+      yield* event(12, 'but the setup command is stuck on "operation running", not sure why');
+      yield* card(
+        13,
+        "Update",
+        "The AES-256 backup is 100% verified and safe to reset — let me know once wiped.",
+        ["Reset done — remove from network & close (Recommended)", "Remind me tomorrow 9 AM"],
+        "Reset done — remove from network & close (Recommended)\n\nCan we clear it out while keeping the OS license for another user?",
+        id,
+        "user",
+      );
+      yield* event(14, "prompt me with recommendation and before that file an escalation.");
+      yield* card(
+        15,
+        "Question",
+        "How do you want to proceed with resetting the AES-256 backed-up laptop?",
+        [
+          "Full factory reset & remove from network now (Recommended)",
+          "Full factory reset — clean up network after wipe",
+          "Remind me tomorrow 9 AM",
+        ],
+        "Full factory reset & remove from network now (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      state.issue = {
+        ...state.issue,
+        identifier: "OPS-130",
+        total: 0,
+        checked: 0,
+        outcomes: [],
+      };
+      const guard = yield* service();
+      const firstRefusal = yield* guard.refusal(state.shell);
+      expectScope(firstRefusal, "no checklist criteria");
+      expect(firstRefusal).not.toContain("later user request");
+
+      state.issue = { ...state.issue, identifier: "OPS-130", ...milestones };
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+      yield* guard.request(state.shell);
+      yield* guard.sweep;
+      expect(state.dispatched).toBe(1);
+      expect(yield* store.meta(`completion-open:${id}`)).toBeFalsy();
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "strips selected option labels so benign card notes and multi-select picks do not create fake scope (AI-444)",
+  () =>
+    Effect.gen(function* () {
+      const { state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(20)));
+      yield* link;
+      yield* card(
+        13,
+        "Question",
+        "How do you want to proceed?",
+        ["Full factory reset & remove from network now (Recommended)", "Skip cleanup"],
+        "Full factory reset & remove from network now (Recommended)\n\nThanks!",
+      );
+      yield* card(
+        14,
+        "Question",
+        "Confirm next step?",
+        ["Proceed with reset (Recommended)", "Wait"],
+        "Proceed with reset (Recommended)\n\nOk doing it",
+      );
+      yield* card(
+        15,
+        "Question",
+        "Which directories should be backed up?",
+        ["Documents", "Pictures", "Desktop"],
+        ["Documents", "Pictures"],
+      );
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "reconciles earlier prose requests after direct user chat settle instruction while preserving hard completion checks (AI-444)",
+  () =>
+    Effect.gen(function* () {
+      const { state, service, link, event } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(20)));
+      yield* link;
+      yield* event(13, "the setup command is stuck on operation running, help debug");
+      yield* event(14, "Ok doing it, settle you are done");
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+      yield* guard.request(state.shell);
+      yield* guard.sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "coexists with AI-436: plain Approve stays blocked, bound resolve control enforces snapshots even after close directive, and explicit user close directive still settles (AI-436 + AI-444)",
+  () =>
+    Effect.gen(function* () {
+      const { store, state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(22)));
+      yield* link;
+      state.issue = { ...state.issue, ...milestones };
+      yield* store.queueRelease({ ...delivery, at: at(16) });
+      yield* store.updateRelease({ ...delivery, at: at(18) });
+
+      // Earlier UI card feedback is NOT cleared by a plain human Approve pick without reconciliation binding.
+      yield* card(
+        13,
+        "UI",
+        "Ship the report screen?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nAlso add CSV export and verify the download.",
+        id,
+        "user",
+      );
+      yield* card(
+        14,
+        "UI",
+        "Ship the revised report screen?",
+        ["Approve", "Changes needed"],
+        "Approve",
+        id,
+        "user",
+      );
+      expectScope(yield* (yield* service()).refusal(state.shell), "later user request");
+
+      // A swapped Linear outcome behind an AI-436 bound reconciliation still blocks even if a later close directive arrives.
+      const bound = bindFeedback(
+        [[13, "Changes needed\n\nAlso add CSV export and verify the download."]],
+        [{ identifier: "DEMO-1", ...milestones }],
+      );
+      yield* card(
+        15,
+        "UI",
+        "Ship the revised report screen with CSV export?",
+        ["Approve", "Changes needed"],
+        "Approve",
+        id,
+        "user",
+        bound,
+      );
+      // Swap out an approved outcome -> unverifiedCardAt blocks even after an explicit close directive!
+      state.issue = { ...state.issue, ...withoutVerification };
+      yield* card(
+        19,
+        "Question",
+        "Wrap up?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* (yield* service()).refusal(state.shell), "later user request");
+
+      // Restoring the exact approved outcomes lets settlement proceed cleanly.
+      state.issue = { ...state.issue, ...milestones };
+      const guard = yield* service();
+      expect(yield* guard.refusal(state.shell)).toBeUndefined();
+      yield* guard.request(state.shell);
+      yield* guard.sweep;
+      expect(state.dispatched).toBe(1);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  "agent-submitted card close directive",
+  "untagged pre-upgrade card close directive",
+  "agent-authored deceptive option label with no typed note",
+  "multiline deceptive option label with no typed note",
+  "multiline option label with extra typed request",
+  "multiselect comma-joined deceptive option labels",
+  "multiselect per-option extra request alongside general close note",
+  "quoted brief excerpt containing settle directive",
+  "direct chat blockquote containing settle directive",
+  "neutral reply on follow-up card after earlier work",
+  "unrelated linked issue card with close directive",
+  "unlinked issue card with close directive",
+  "negative Changes needed option with close note",
+  "negative Changes needed option with neutral Thanks note",
+  "negative Something's off option with close note",
+  "multi-question card mixing close note and new work",
+  "compound card note adding work alongside settle",
+  "new user request arriving after close directive",
+  "unchecked Linear criteria after close directive",
+  "dropped recorded outcome after close directive",
+  "explicit user checklist mismatch after close directive",
+  "direct chat pause followed by close directive",
+  "card pause followed by close directive",
+  "card pause then direct chat work then close directive",
+  "keepOpen hold followed by close directive",
+  "pending release after close directive",
+  "issue-specific settle mention on two-issue thread",
+] as const)("still blocks %s (AI-444 adversarial controls)", (scenario) =>
+  Effect.gen(function* () {
+    const { sql, store, state, service, link, event, card } = yield* fixture();
+    yield* TestClock.setTime(Date.parse(at(22)));
+    yield* link;
+    const guard = yield* service();
+
+    if (scenario === "agent-submitted card close directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "agent",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "untagged pre-upgrade card close directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        undefined,
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "agent-authored deceptive option label with no typed note") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Ok doing it, settle you are done"],
+        "Ok doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "multiline deceptive option label with no typed note") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Proceed now\nOk doing it, settle you are done"],
+        "Proceed now\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "multiline option label with extra typed request") {
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Proceed now\n(includes cleanup)"],
+        "Proceed now\n(includes cleanup)\n\nAlso back up the downloads folder.",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "multiselect comma-joined deceptive option labels") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Select actions",
+        ["Ok doing it", "settle you are done"],
+        "Ok doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "multiselect per-option extra request alongside general close note") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Select steps",
+        ["Back up Drive\n(AES-256)", "Remove Tailscale"],
+        "- Back up Drive\n  (AES-256) - Also export checksum CSV\n  for audit\n- Remove Tailscale\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "quoted brief excerpt containing settle directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Proceed (Recommended)"],
+        'Proceed (Recommended)\n\nFeedback on brief:\n\n> "Ok doing it, settle you are done"\n\nLooks right',
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "direct chat blockquote containing settle directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* event(14, "> Ok doing it, settle you are done");
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "neutral reply on follow-up card after earlier work") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "Ready?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "unrelated linked issue card with close directive") {
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "DEMO-2",
+        linkedAt: at(12),
+        title: null,
+        url: null,
+      });
+      state.batch = (ids) =>
+        encode({
+          version: 1,
+          status: "ok",
+          issues: ids.map((identifier) => ({ ...state.issue, identifier })),
+        });
+      yield* event(13, "Implement CSV export for DEMO-1.");
+      yield* card(
+        14,
+        "Question",
+        "DEMO-2: Ready to close the adjusted footer?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "unlinked issue card with close directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Question",
+        "OTHER-99: Proceed with unrelated cleanup?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "negative Changes needed option with neutral Thanks note") {
+      yield* card(
+        14,
+        "Plan",
+        "Approve?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nThanks",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "negative Something's off option with close note") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Update",
+        "Live in prod",
+        ["Got it", "Something's off"],
+        "Something's off\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "negative Changes needed option with close note") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* card(
+        14,
+        "Plan",
+        "Approve?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "multi-question card mixing close note and new work") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      const item = {
+        id: "card-multi-14",
+        threadId: id,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 14,
+        status: "completed",
+        title: null,
+        startedAt: at(14),
+        updatedAt: at(14),
+        completedAt: at(14),
+        type: "user_input_request",
+        requestId: "req-multi-14",
+        questions: [
+          {
+            id: "q1",
+            header: "Question",
+            question: "Proceed with cleanup?",
+            options: [{ label: "Proceed", description: "Proceed" }],
+          },
+          {
+            id: "q2",
+            header: "Question",
+            question: "Anything else?",
+            options: [{ label: "Nothing else", description: "None" }],
+          },
+        ],
+        questionAnswer: {
+          requestId: "req-multi-14",
+          answers: {
+            q1: "Proceed\n\nOk doing it, settle you are done",
+            q2: "Nothing else\n\nAlso export a CSV report.",
+          },
+          attachmentsByQuestionId: {},
+          answeredBy: "user",
+        },
+      };
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
+          (${id}, 14, 'user_input_request', 'completed', ${encode(item)})`;
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "compound card note adding work alongside settle") {
+      yield* card(
+        14,
+        "Question",
+        "Proceed?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, also export CSV, settle you are done",
+        id,
+        "user",
+      );
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "new user request arriving after close directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* event(14, "Ok doing it, settle you are done");
+      yield* event(15, "Actually also back up the D: drive.");
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "unchecked Linear criteria after close directive") {
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* event(14, "Ok doing it, settle you are done");
+      state.issue = { ...state.issue, ...milestones, checked: 2 };
+      expectScope(yield* guard.refusal(state.shell), "1 of 3 criteria unchecked");
+      return;
+    }
+
+    if (scenario === "dropped recorded outcome after close directive") {
+      state.issue = { ...state.issue, ...milestones };
+      yield* guard.capture(id, ["DEMO-1"], at(12));
+      yield* event(13, "Also verify the encrypted manifest.");
+      yield* event(14, "Ok doing it, settle you are done");
+      state.issue = { ...state.issue, ...firstTwo };
+      expectScope(yield* guard.refusal(state.shell), "1 previously recorded outcome missing");
+      return;
+    }
+
+    if (scenario === "explicit user checklist mismatch after close directive") {
+      yield* event(
+        13,
+        "DEMO-1\n- [ ] Research the problem.\n- [ ] Implement the remaining milestones.\n- [ ] Verify each deployed outcome.",
+      );
+      yield* event(14, "Ok doing it, settle you are done");
+      state.issue = { ...state.issue, ...firstTwo };
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+      return;
+    }
+
+    if (scenario === "direct chat pause followed by close directive") {
+      yield* event(13, "Pause this project.");
+      yield* card(
+        14,
+        "Question",
+        "Proceed?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
+      yield* event(15, "Ok doing it, settle you are done");
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
+      return;
+    }
+
+    if (scenario === "card pause followed by close directive") {
+      yield* card(
+        13,
+        "Plan",
+        "Build it?",
+        ["Approve", "Changes needed"],
+        "Pause this thread for now",
+        id,
+        "user",
+      );
+      yield* card(
+        14,
+        "Question",
+        "Proceed?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
+      return;
+    }
+
+    if (scenario === "card pause then direct chat work then close directive") {
+      yield* card(
+        13,
+        "Plan",
+        "Build it?",
+        ["Approve", "Changes needed"],
+        "Pause this thread for now",
+        id,
+        "user",
+      );
+      yield* event(14, "Also verify the encrypted manifest.");
+      yield* card(
+        15,
+        "Question",
+        "Proceed?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.pause);
+      return;
+    }
+
+    if (scenario === "keepOpen hold followed by close directive") {
+      yield* store.setKeepOpen(id, { at: at(13), by: "user" });
+      yield* card(
+        14,
+        "Question",
+        "Proceed?",
+        ["Proceed (Recommended)"],
+        "Proceed (Recommended)\n\nOk doing it, settle you are done",
+        id,
+        "user",
+      );
+      expect(yield* guard.refusal(state.shell)).toContain("keep this thread open");
+      return;
+    }
+
+    if (scenario === "pending release after close directive") {
+      yield* store.updateRelease({ ...delivery, state: "merged" });
+      yield* event(14, "Ok doing it, settle you are done");
+      expect(yield* guard.refusal(state.shell)).toBe(recovery.release);
+      return;
+    }
+
+    if (scenario === "issue-specific settle mention on two-issue thread") {
+      yield* store.linkIssue({
+        threadId: id,
+        provider: "linear",
+        identifier: "DEMO-2",
+        linkedAt: at(12),
+        title: null,
+        url: null,
+      });
+      state.batch = (ids) =>
+        encode({
+          version: 1,
+          status: "ok",
+          issues: ids.map((identifier) => ({ ...state.issue, identifier })),
+        });
+      yield* event(13, "Extend delivery across both issues.");
+      yield* event(14, "DEMO-1 is done, settle");
+      expectScope(yield* guard.refusal(state.shell), "later user request");
+    }
+  }).pipe(Effect.provide(layer)),
 );

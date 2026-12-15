@@ -582,7 +582,16 @@ const make = Effect.gen(function* () {
           decision.at > scopeAt
             ? decision.at
             : "";
-        const confirmed = !!exact || (same && prior.confirmed) || !!confirmation;
+        const generalCloseAt = intent?.closeReconciled?.["*"] ?? "";
+        const issueCloseAt = intent?.closeReconciled?.[identifier] ?? "";
+        const closeAtForIssue = issueCloseAt > generalCloseAt ? issueCloseAt : generalCloseAt;
+        const closeReconciled =
+          !tasks &&
+          !unverifiedCardAt &&
+          !!scopeAt &&
+          !!closeAtForIssue &&
+          closeAtForIssue > scopeAt;
+        const confirmed = !!exact || (same && prior.confirmed) || !!confirmation || closeReconciled;
         if (replacement && confirmed) unassigned = false;
         const { item, lost, missing } = retainOutcomes(
           prior,

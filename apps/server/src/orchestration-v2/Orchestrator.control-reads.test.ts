@@ -45,6 +45,8 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { withCreationProvenance } from "./ThreadManagementService.ts";
+import { readCompletionIntents } from "../t4/T4ThreadContext.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 declare module "node:sqlite" {
@@ -3398,6 +3400,181 @@ it.effect(
             testCase.expectedReconciliation,
           );
         }
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "grants card closeReconciled only through server-confirmed user provenance (AI-444)",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sessionId = ProviderSessionId.make("session:close-provenance");
+      const now = yield* DateTime.now;
+      const cases = [
+        {
+          suffix: "user-web",
+          provenance: { createdBy: "user", creationSource: "web" } as const,
+          commandId: CommandId.make("web:close-provenance"),
+          spoofedAnsweredBy: undefined,
+          expectedAnsweredBy: "user" as const,
+          expectCloseReconciled: true,
+        },
+        {
+          suffix: "agent-spoof",
+          provenance: { createdBy: "agent", creationSource: "mcp" } as const,
+          commandId: CommandId.make("ws:agent-spoof-close"),
+          spoofedAnsweredBy: "user" as const,
+          expectedAnsweredBy: "agent" as const,
+          expectCloseReconciled: false,
+        },
+        {
+          suffix: "untagged-legacy",
+          provenance: undefined,
+          commandId: CommandId.make("legacy:untagged-close"),
+          spoofedAnsweredBy: undefined,
+          expectedAnsweredBy: undefined,
+          expectCloseReconciled: false,
+        },
+      ] as const;
+
+      for (const entry of cases) {
+        const threadId = ThreadId.make(`thread:close-provenance:${entry.suffix}`);
+        const requestId = RuntimeRequestId.make(`request:close-provenance:${entry.suffix}`);
+        const nodeId = NodeId.make(`node:close-provenance:${entry.suffix}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${entry.suffix}`),
+          threadId,
+          projectId: ProjectId.make("project:close-provenance"),
+          title: "Close provenance",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* projections.apply({
+          id: EventId.make(`close-provenance:session:${entry.suffix}`),
+          type: "provider-session.attached",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: sessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: "/repo",
+            model: modelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make(`close-provenance:request:${entry.suffix}`),
+          type: "runtime-request.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: requestId,
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "live", providerSessionId: sessionId },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make(`close-provenance:node:${entry.suffix}`),
+          type: "node.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: nodeId,
+            threadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: nodeId,
+            kind: "user_input_request",
+            status: "waiting",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: requestId,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make(`close-provenance:item:${entry.suffix}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`item:close-provenance:${entry.suffix}`),
+            threadId,
+            runId: null,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "waiting",
+            title: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "user_input_request",
+            requestId,
+            questions: [
+              {
+                id: "q1",
+                header: "Question",
+                question: "How do you want to proceed with resetting the laptop?",
+                options: [
+                  {
+                    label: "Full factory reset & remove from Tailscale now (Recommended)",
+                    description: "Reset now",
+                  },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+        });
+        const baseCommand = {
+          type: "runtime-request.respond" as const,
+          commandId: entry.commandId,
+          threadId,
+          requestId,
+          answers: {
+            q1: "Full factory reset & remove from Tailscale now (Recommended)\n\nOk doing it, settle you are done",
+          },
+          ...(entry.spoofedAnsweredBy === undefined ? {} : { answeredBy: entry.spoofedAnsweredBy }),
+        };
+        const stamped = entry.provenance
+          ? withCreationProvenance(baseCommand, entry.provenance)
+          : baseCommand;
+        yield* orchestrator.dispatch(stamped);
+        const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
+        assert.equal(response.item?.type, "user_input_request");
+        if (response.item?.type === "user_input_request") {
+          assert.equal(response.item.questionAnswer?.answeredBy, entry.expectedAnsweredBy);
+        }
+        const intents = yield* readCompletionIntents([threadId]);
+        const recorded = intents.get(threadId)?.closeReconciled?.["*"];
+        assert.equal(Boolean(recorded), entry.expectCloseReconciled);
       }
     }).pipe(Effect.provide(layerTest)),
 );

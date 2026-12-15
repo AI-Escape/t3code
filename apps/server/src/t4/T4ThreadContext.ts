@@ -271,6 +271,9 @@ const Intent = Schema.Struct({
       }),
     ),
   ),
+  // t4 fork (AI-444): latest explicit user settle/close directive per scope ("*" for unscoped
+  // thread-wide directives, or explicit Linear issue IDs when scoped to a card naming issues).
+  closeReconciled: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 export type CompletionIntent = typeof Intent.Type;
 
@@ -372,7 +375,7 @@ function conversational(clause: string) {
     .trim();
   if (!words) return true;
   if (
-    /^(?:ok(?:ay)?|yes|thanks?(?: a lot)?|thank you|thanks? for (?:checking|the (?:quick )?update)|appreciate it|(?:sounds|looks) good(?: to me)?|(?:good|great)(?: work| to know)?|got it|understood|that(?:'s helpful| makes sense)|approved)$/.test(
+    /^(?:ok(?:ay)?|yes|thanks?(?: a lot)?|thank you|thanks? for (?:checking|the (?:quick )?update)|appreciate it|(?:sounds|looks) good(?: to me)?|(?:good|great)(?: work| to know)?|got it|understood|that(?:'s helpful| makes sense)|approved|(?:ok(?:ay)? )?(?:doing (?:it|that)(?: now)?|on it|will do)|all set)$/.test(
       words,
     )
   )
@@ -726,7 +729,325 @@ type CardHeaderKind = "plan" | "ui" | "production" | "spend" | "update" | "quest
 export type ReconcilingCardHeader = Exclude<CardHeaderKind, "question" | "other">;
 
 const NEGATIVE_OR_DEFER_OPTION =
-  /^(?:changes needed|change something|decline|reject|cancel|no|not yet|remind me\b|park\b|pause\b|stop\b|skip\b|dismiss\b|wait\b|other\b|something'?s wrong|keep open|keep watching|defer\b|hold\b)/i;
+  /^(?:changes needed|change something|decline|reject|cancel|no|not yet|remind me\b|park\b|pause\b|stop\b|skip\b|dismiss\b|wait\b|other\b|something'?s (?:wrong|off)|keep open|keep watching|defer\b|hold\b)/i;
+
+const NEGATIVE_NOTE_OPTION =
+  /^(?:still stuck|stuck|not done|needs? (?:work|fixes?|changes?)|try again|redo)\b/i;
+
+const CLOSE_BLOCKER =
+  /\b(?:don'?t|do\s+not|dont|not|never|no|wait|hold|pause|keep|still|yet|unless|except|but|however|although|though|if|when|once|after|before|until|then|also|plus|too|next|first|later|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|remind|check|verify|fix|add|build|update|change|ship|deploy|merge|push|run|test|export|implement|create|make|send|email|ask|revert|rollback|remove|delete|rename|open|investigate|debug|look\s+into|follow\s+up|instead|rather|otherwise|only)\b/i;
+
+const CLOSE_ACK_CLAUSE =
+  /^(?:(?:ok(?:ay)?|yes|yep|yeah|yup|sure|alright|all\s+right)(?:\s+(?:doing\s+(?:it|that)(?:\s+now)?|i'?m\s+doing\s+(?:it|that)(?:\s+now)?|on\s+it|will\s+do|thanks?(?:\s+a\s+lot)?|thank\s+you|got\s+it|all\s+(?:good|set)|sounds\s+good|looks\s+good))?|(?:i'?m\s+)?doing\s+(?:it|that)(?:\s+now)?|on\s+it|will\s+do|thanks?(?:\s+a\s+lot)?|thank\s+you|appreciate\s+it|(?:sounds|looks)\s+good(?:\s+to\s+me)?|(?:good|great|awesome|perfect|nice|cool|sweet)(?:\s+(?:work|job|to\s+know))?|got\s+it|understood|all\s+(?:good|set)|(?:we(?:'re|\s+are)|i(?:'m|\s+am))\s+(?:all\s+)?(?:good|set)(?:\s+to\s+go)?|good\s+to\s+go|go\s+ahead)$/;
+
+const CLOSE_DONE_CLAUSE =
+  /^(?:(?:you(?:'re|\s+are|re)|we(?:'re|\s+are|re)|it(?:'s|\s+is)|that(?:'s|\s+is))\s+(?:all\s+)?(?:done|finished|complete)|all\s+done|done|finished)$/;
+
+const CLOSE_VERB_CLAUSE =
+  /^(?:(?:ok(?:ay)?|alright|all\s+right|yes|yep|yeah|thanks?)\s+)?(?:(?:please|just|go\s+ahead\s+and|feel\s+free\s+to|you(?:'re|\s+are|re)\s+(?:good|free)\s+to|good\s+to|you\s+can)\s+)?(?:(?:(?:you(?:'re|\s+are|re)|we(?:'re|\s+are|re)|all)\s+)?(?:done|finished)(?:\s+and|\s+so|\s+)?)?(?:(?:wrap\s+up\s+and\s+)?settle(?:\s+(?:it|this|this\s+thread|the\s+thread|this\s+session|the\s+session|up))?(?:\s+and\s+close(?:\s+(?:it|this|this\s+thread|the\s+thread|this\s+session|the\s+session|out))?)?|close\s+(?:it|this|this\s+thread|the\s+thread|this\s+session|the\s+session|out))(?:\s+(?:now|please|out|up))?(?:\s+(?:(?:you(?:'re|\s+are|re)|we(?:'re|\s+are|re)|it(?:'s|\s+is))\s+(?:all\s+)?(?:done|finished)|all\s+done|done))?(?:\s+(?:now|please|thanks?|thank\s+you))?$/;
+
+const LINEAR_ID_GLOBAL = /\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/g;
+const NON_ISSUE_PREFIXES = new Set([
+  "UTF",
+  "SHA",
+  "AES",
+  "ISO",
+  "HTTP",
+  "HTTPS",
+  "TLS",
+  "SSL",
+  "RSA",
+  "HMAC",
+  "BASE",
+  "ARM",
+  "AMD",
+  "X86",
+  "GPT",
+  "ANSI",
+  "ASCII",
+  "RFC",
+  "CVE",
+  "PCI",
+  "SOC",
+  "EC2",
+  "EBS",
+  "RDS",
+  "KMS",
+  "TCP",
+  "UDP",
+  "IPV",
+  "WIN",
+  "MAC",
+]);
+
+function extractIssueIds(
+  text: string,
+  linkedIds: ReadonlySet<string>,
+  linkedPrefixes: ReadonlySet<string>,
+): ReadonlyArray<string> {
+  const found = new Set<string>();
+  for (const match of text.matchAll(LINEAR_ID_GLOBAL)) {
+    const id = match[0]!;
+    const prefix = id.slice(0, id.indexOf("-"));
+    if (linkedIds.has(id) || linkedPrefixes.has(prefix) || !NON_ISSUE_PREFIXES.has(prefix)) {
+      found.add(id);
+    }
+  }
+  return [...found];
+}
+
+function mergeCloseTargets(
+  base: Readonly<Record<string, string>> | undefined,
+  extra: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (!base && !extra) return undefined;
+  const out: Record<string, string> = { ...base };
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    if (value > (out[key] ?? "")) out[key] = value;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/**
+ * True only when every clause in `rawText` is an acknowledgement or an explicit instruction to
+ * settle/close this thread, with at least one explicit settle/close verb and zero extra requests,
+ * conditionals, negations, questions, quotes, or issue-specific targets.
+ */
+export function isCloseDirective(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > 240) return false;
+  if (trimmed.includes("?") || /https?:\/\/\S+/i.test(trimmed)) return false;
+  if (/(?:^\s*>|["“”`]|:(?:\s|$))/m.test(trimmed)) return false;
+  if (/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/m.test(trimmed)) return false;
+  if (/\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/.test(trimmed)) return false;
+  const normalized = trimmed
+    .replaceAll("’", "'")
+    .replace(/\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*/gu, " ")
+    .trim();
+  if (!normalized || /(?:^|[^\p{L}])'|'(?:[^\p{L}]|$)/u.test(normalized)) return false;
+  if (CLOSE_BLOCKER.test(normalized)) return false;
+
+  const clauses = normalized
+    .toLowerCase()
+    .split(/[.,!\n;]+|\s+[—–-]\s+/)
+    .map((part) => part.replace(/\s+/gu, " ").trim())
+    .filter(Boolean);
+  if (!clauses.length) return false;
+
+  let hasCloseVerb = false;
+  for (const clause of clauses) {
+    if (CLOSE_VERB_CLAUSE.test(clause)) {
+      hasCloseVerb = true;
+      continue;
+    }
+    if (CLOSE_ACK_CLAUSE.test(clause) || CLOSE_DONE_CLAUSE.test(clause)) continue;
+    return false;
+  }
+  return hasCloseVerb;
+}
+
+interface ExtractedCardReply {
+  readonly selectedOptions: ReadonlyArray<string>;
+  readonly typedNote: string;
+  readonly hasNegativeOption: boolean;
+}
+
+function unwrapAnswerValue(value: unknown): unknown {
+  if (value && typeof value === "object" && !Array.isArray(value) && "answers" in value) {
+    return unwrapAnswerValue((value as { readonly answers?: unknown }).answers);
+  }
+  return value;
+}
+
+function bulletFormOf(label: string): string {
+  return label
+    .split("\n")
+    .map((line, i) => (i === 0 ? `- ${line}` : line ? `  ${line}` : ""))
+    .join("\n");
+}
+
+function matchCommaJoinedOptions(
+  line: string,
+  singleLineLabels: ReadonlyArray<string>,
+  seen: ReadonlySet<string>,
+): ReadonlyArray<string> | undefined {
+  if (singleLineLabels.length < 2 || singleLineLabels.length > 24) return undefined;
+  const search = (
+    rest: string,
+    used: ReadonlySet<string>,
+    acc: ReadonlyArray<string>,
+  ): ReadonlyArray<string> | undefined => {
+    for (const label of singleLineLabels) {
+      if (used.has(label)) continue;
+      if (rest === label) return acc.length >= 1 ? [...acc, label] : undefined;
+      if (rest.startsWith(`${label}, `)) {
+        const nextUsed = new Set(used);
+        nextUsed.add(label);
+        const found = search(rest.slice(label.length + 2), nextUsed, [...acc, label]);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  return search(line, seen, []);
+}
+
+/**
+ * Strip exact matched selected option label(s) from a card answer on full-line boundaries (single
+ * select, multiline labels, multiselect arrays/bullets with 2-space indented continuations,
+ * per-option `label - note` entries, and exact comma-joined multiselect picks) so completion
+ * checks classify only the user's own typed note and never the agent's option wording.
+ */
+export function extractCardTypedNote(
+  question: NonNullable<ContextItem["questions"]>[number],
+  rawValue: unknown,
+): ExtractedCardReply {
+  const unwrapped = unwrapAnswerValue(rawValue);
+  const sortedLabels = [
+    ...new Set(
+      (question.options ?? [])
+        .map((opt) => opt.label.replaceAll("\r\n", "\n").trim())
+        .filter(Boolean),
+    ),
+  ].toSorted((a, b) => b.length - a.length);
+  const bulletedLabels = sortedLabels.map((label) => ({
+    label,
+    bullet: bulletFormOf(label),
+  }));
+  const singleLineLabels = sortedLabels.filter((label) => !label.includes("\n"));
+
+  const selectedOptions: string[] = [];
+  const noteParts: string[] = [];
+  const seen = new Set<string>();
+
+  const stripLeading = (input: string, fromArray: boolean) => {
+    let remaining = input.replaceAll("\r\n", "\n").trim();
+    while (remaining) {
+      let matched = false;
+      let stoppedAtBlankLine = false;
+      for (const label of sortedLabels) {
+        if (seen.has(label)) continue;
+        if (remaining === label) {
+          seen.add(label);
+          selectedOptions.push(label);
+          remaining = "";
+          matched = true;
+          break;
+        }
+        if (remaining.startsWith(`${label}\n`)) {
+          seen.add(label);
+          selectedOptions.push(label);
+          const after = remaining.slice(label.length + 1);
+          stoppedAtBlankLine = after.startsWith("\n");
+          remaining = after.trimStart();
+          matched = true;
+          break;
+        }
+        if (fromArray && remaining.startsWith(`${label} - `)) {
+          seen.add(label);
+          selectedOptions.push(label);
+          const perOptionNote = remaining.slice(label.length + 3).trim();
+          if (perOptionNote) noteParts.push(perOptionNote);
+          remaining = "";
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        if (stoppedAtBlankLine) break;
+        continue;
+      }
+
+      for (const { label, bullet } of bulletedLabels) {
+        if (seen.has(label)) continue;
+        if (remaining === bullet) {
+          seen.add(label);
+          selectedOptions.push(label);
+          remaining = "";
+          matched = true;
+          break;
+        }
+        if (remaining.startsWith(`${bullet}\n`)) {
+          seen.add(label);
+          selectedOptions.push(label);
+          const after = remaining.slice(bullet.length + 1);
+          stoppedAtBlankLine = after.startsWith("\n");
+          remaining = after.trimStart();
+          matched = true;
+          break;
+        }
+        if (remaining.startsWith(`${bullet} - `)) {
+          seen.add(label);
+          selectedOptions.push(label);
+          const afterDash = remaining.slice(bullet.length + 3);
+          const lines = afterDash.split("\n");
+          const noteLines = [lines[0]!.trim()];
+          let consumed = 1;
+          while (consumed < lines.length) {
+            const line = lines[consumed]!;
+            if (line.startsWith("  ")) {
+              noteLines.push(line.slice(2).trimEnd());
+              consumed++;
+            } else if (line === "" && lines[consumed + 1]?.startsWith("  ")) {
+              noteLines.push("");
+              consumed++;
+            } else {
+              break;
+            }
+          }
+          const perOptionNote = noteLines.join("\n").trim();
+          if (perOptionNote) noteParts.push(perOptionNote);
+          stoppedAtBlankLine = lines[consumed] === "";
+          remaining = lines.slice(consumed).join("\n").trimStart();
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        if (stoppedAtBlankLine) break;
+        continue;
+      }
+
+      if (seen.size === 0) {
+        const nl = remaining.indexOf("\n");
+        const firstLine = nl >= 0 ? remaining.slice(0, nl).trimEnd() : remaining;
+        const commaMatched = matchCommaJoinedOptions(firstLine, singleLineLabels, seen);
+        if (commaMatched) {
+          for (const label of commaMatched) {
+            seen.add(label);
+            selectedOptions.push(label);
+          }
+          remaining = nl >= 0 ? remaining.slice(nl + 1).trimStart() : "";
+          break;
+        }
+      }
+      break;
+    }
+    const leftover = remaining.trim();
+    if (leftover) noteParts.push(leftover);
+  };
+
+  if (Array.isArray(unwrapped)) {
+    for (const entry of unwrapped) {
+      const text = answerText(entry).trim();
+      if (text) stripLeading(text, true);
+    }
+  } else {
+    const text = answerText(unwrapped).trim();
+    if (text) stripLeading(text, false);
+  }
+
+  const hasNegativeOption = selectedOptions.some((label) => {
+    const cleaned = normalizeChoiceLabel(label);
+    return NEGATIVE_OR_DEFER_OPTION.test(cleaned) || NEGATIVE_NOTE_OPTION.test(cleaned);
+  });
+
+  return {
+    selectedOptions,
+    typedNote: noteParts.join("\n").trim(),
+    hasNegativeOption,
+  };
+}
 
 const decodeCardReconciliation = Schema.decodeUnknownOption(CardReconciliationBinding);
 
@@ -1001,6 +1322,14 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
   const before = new Map<string, number>(ids.map((id) => [id, Number.MAX_SAFE_INTEGER]));
   const cardPauses = new Map<string, string>();
   const cardWorks = new Map<string, Array<CardFeedbackEntry>>();
+  const closeReconciles = new Map<string, Record<string, string>>();
+  const recordClose = (threadId: string, targets: ReadonlyArray<string>, at: string) => {
+    const current = closeReconciles.get(threadId) ?? {};
+    for (const target of targets) {
+      if (at > (current[target] ?? "")) current[target] = at;
+    }
+    closeReconciles.set(threadId, current);
+  };
   const ignored = new Set<string>();
   const precedingCard = Effect.fnUntraced(function* (threadId: string, ordinal: number) {
     const [row] = yield* sql<{ readonly payload: string | null }>`
@@ -1120,27 +1449,65 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         if (options.through && at > options.through) continue;
         const deliveryCutoff = options.earliestDeliveryAt?.get(id);
         const answers = item.questionAnswer?.answers;
+        const verifiedUserCard = item.questionAnswer?.answeredBy === "user";
+        const linkedIds = new Set(
+          (options.links ?? [])
+            .filter((link) => link.threadId === id && link.provider === "linear")
+            .map((link) => link.identifier),
+        );
+        const linkedPrefixes = new Set(
+          [...linkedIds].map((identifier) => identifier.slice(0, identifier.indexOf("-"))),
+        );
+        let cardHasCloseDirective = false;
+        let cardHasWorkOrPause = false;
+        let cardHasNegativeOption = false;
+        const cardIssueIds = new Set<string>();
         for (const q of item.questions ?? []) {
-          const answer = answerText(answers?.[q.id] ?? answers?.[q.question ?? ""]).trim();
+          for (const issueId of extractIssueIds(q.question ?? "", linkedIds, linkedPrefixes)) {
+            cardIssueIds.add(issueId);
+          }
+          const rawVal = answers?.[q.id] ?? answers?.[q.question ?? ""];
+          const answer = answerText(rawVal).trim();
+          if (!answer) continue;
+          const extracted = extractCardTypedNote(q, rawVal);
+          for (const label of extracted.selectedOptions) {
+            for (const issueId of extractIssueIds(label, linkedIds, linkedPrefixes)) {
+              cardIssueIds.add(issueId);
+            }
+          }
+          if (extracted.hasNegativeOption) cardHasNegativeOption = true;
+          const typedNote = extracted.typedNote;
+          if (!typedNote || disposition(typedNote)) continue;
+          let intent = direction(typedNote);
           if (
-            !answer ||
-            disposition(answer) ||
-            q.options?.some((option) => option.label === answer)
-          )
+            verifiedUserCard &&
+            intent === "work" &&
+            !extracted.hasNegativeOption &&
+            isCloseDirective(typedNote)
+          ) {
+            cardHasCloseDirective = true;
             continue;
-          let intent = direction(answer);
+          }
+          if (extracted.hasNegativeOption && intent === "none") {
+            intent = "work";
+          }
           if (intent === "work" && (!deliveryCutoff || at <= deliveryCutoff)) {
             const offered = offeredAlternatives([q]);
-            if (offered && isChoiceOfAlternative(answer, offered)) intent = "none";
+            if (offered && isChoiceOfAlternative(typedNote, offered)) intent = "none";
           } else if (intent === "none") {
             rememberNeutral(answer);
           }
-          if (intent === "pause" && at > (cardPauses.get(id) ?? "")) {
-            cardPauses.set(id, at);
+          if (intent === "pause") {
+            cardHasWorkOrPause = true;
+            if (at > (cardPauses.get(id) ?? "")) cardPauses.set(id, at);
           } else if (intent === "work") {
+            cardHasWorkOrPause = true;
             const list = cardWorks.get(id) ?? [];
             const requestId = item.questionAnswer?.requestId ?? item.requestId ?? "";
-            const extracted = extractCardFeedbackText(q, answer);
+            const display =
+              extracted.selectedOptions.length > 0
+                ? { option: extracted.selectedOptions[0], text: typedNote }
+                : extractCardFeedbackText(q, answer);
             list.push({
               requestId,
               questionId: q.id,
@@ -1149,13 +1516,21 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
               header: cardHeaderKind(q.header),
               rawHeader: (q.header ?? "").trim(),
               question: (q.question ?? "").trim(),
-              ...(extracted.option ? { option: extracted.option } : {}),
+              ...(display.option ? { option: display.option } : {}),
               required: requiredApprovalsForCardFeedback(q, answer),
               answerDigest: cardFeedbackAnswerDigest(q.id, answer),
-              text: extracted.text,
+              text: display.text,
             });
             cardWorks.set(id, list);
           }
+        }
+        if (
+          verifiedUserCard &&
+          cardHasCloseDirective &&
+          !cardHasWorkOrPause &&
+          !cardHasNegativeOption
+        ) {
+          recordClose(id, cardIssueIds.size ? [...cardIssueIds] : ["*"], at);
         }
         continue;
       }
@@ -1189,6 +1564,10 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
       )
         continue;
       let intent = direction(text);
+      if (intent === "work" && isCloseDirective(text)) {
+        recordClose(id, ["*"], at);
+        continue;
+      }
       const deliveryCutoff = options.earliestDeliveryAt?.get(id);
       if (
         intent === "work" &&
@@ -1299,7 +1678,7 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
     if (previous.intent === "stop") continue;
     const cutoff = control?.at ?? "";
     const pauseAt = cardPauses.get(id);
-    const activePause = pauseAt && pauseAt > previous.at && pauseAt > cutoff ? pauseAt : undefined;
+    const activePause = pauseAt && pauseAt > cutoff ? pauseAt : undefined;
     const generalAt = previous.work?.["*"]?.at ?? "";
     const works = (cardWorks.get(id) ?? []).filter(
       (entry) => entry.at > generalAt && entry.at > cutoff,
@@ -1354,9 +1733,10 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
       continue;
     }
     if (previous.intent === "stop") continue;
+    const latestClose = mergeCloseTargets(previous.closeReconciled, closeReconciles.get(id));
     const cutoff = control?.at ?? "";
     const pauseAt = cardPauses.get(id);
-    const activePause = pauseAt && pauseAt > previous.at && pauseAt > cutoff ? pauseAt : undefined;
+    const activePause = pauseAt && pauseAt > cutoff ? pauseAt : undefined;
     const generalAt = previous.work?.["*"]?.at ?? "";
     const works = (cardWorks.get(id) ?? []).filter(
       (entry) => entry.at > generalAt && entry.at > cutoff,
@@ -1444,21 +1824,33 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
             ...reconciledEntries.toSorted((a, b) => a.at.localeCompare(b.at)),
           ]
         : previous.cardReconciled;
-    const card: CompletionIntent | undefined =
-      activePause && (!latestUnreconciledWork || activePause >= latestUnreconciledWork)
-        ? { intent: "pause", at: activePause }
-        : latestUnreconciledWork
-          ? { intent: "work", at: latestUnreconciledWork }
-          : undefined;
-    if (card) {
+    if (activePause) {
       intents.set(id, {
         ...previous,
-        ...card,
-        work: { ...previous.work, "*": { at: card.at } },
+        intent: "pause",
+        at: activePause,
+        ...(latestUnreconciledWork
+          ? { work: { ...previous.work, "*": { at: latestUnreconciledWork } } }
+          : {}),
         ...(cardReconciled ? { cardReconciled } : {}),
       });
-    } else if (reconciledEntries.length > 0 && cardReconciled) {
-      intents.set(id, { ...previous, cardReconciled });
+      continue;
+    }
+    if (latestUnreconciledWork) {
+      intents.set(id, {
+        ...previous,
+        intent: "work",
+        at: latestUnreconciledWork,
+        work: { ...previous.work, "*": { at: latestUnreconciledWork } },
+        ...(cardReconciled ? { cardReconciled } : {}),
+        ...(latestClose ? { closeReconciled: latestClose } : {}),
+      });
+    } else if ((reconciledEntries.length > 0 && cardReconciled) || latestClose) {
+      intents.set(id, {
+        ...previous,
+        ...(cardReconciled ? { cardReconciled } : {}),
+        ...(latestClose ? { closeReconciled: latestClose } : {}),
+      });
     }
   }
   return intents as ReadonlyMap<string, CompletionIntent>;
@@ -1545,22 +1937,39 @@ export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(f
     const summary = approvedCardSummary(item);
     if (summary) approvals.push({ ...summary, ordinal: item.ordinal, at });
     const answers = item.questionAnswer?.answers;
+    const verifiedUserCard = item.questionAnswer?.answeredBy === "user";
     for (const q of item.questions ?? []) {
-      const answer = answerText(answers?.[q.id] ?? answers?.[q.question ?? ""]).trim();
-      if (!answer || disposition(answer) || q.options?.some((option) => option.label === answer)) {
+      const rawVal = answers?.[q.id] ?? answers?.[q.question ?? ""];
+      const answer = answerText(rawVal).trim();
+      if (!answer) continue;
+      const extracted = extractCardTypedNote(q, rawVal);
+      const typedNote = extracted.typedNote;
+      if (!typedNote || disposition(typedNote)) continue;
+      let dir = direction(typedNote);
+      if (
+        verifiedUserCard &&
+        dir === "work" &&
+        !extracted.hasNegativeOption &&
+        isCloseDirective(typedNote)
+      ) {
         continue;
       }
-      let dir = direction(answer);
+      if (extracted.hasNegativeOption && dir === "none") {
+        dir = "work";
+      }
       if (dir === "work" && (!options.earliestDeliveryAt || at <= options.earliestDeliveryAt)) {
         const offered = offeredAlternatives([q]);
-        if (offered && isChoiceOfAlternative(answer, offered)) dir = "none";
+        if (offered && isChoiceOfAlternative(typedNote, offered)) dir = "none";
       }
       if (dir !== "work") continue;
       const requestId = item.questionAnswer?.requestId ?? item.requestId ?? "";
       if (!requestId) continue;
       const required = requiredApprovalsForCardFeedback(q, answer);
       if (!required?.has(options.cardHeader)) continue;
-      const extracted = extractCardFeedbackText(q, answer);
+      const display =
+        extracted.selectedOptions.length > 0
+          ? { option: extracted.selectedOptions[0], text: typedNote }
+          : extractCardFeedbackText(q, answer);
       entries.push({
         requestId,
         questionId: q.id,
@@ -1569,10 +1978,10 @@ export const readPendingCardFeedback = Effect.fn("t4.readPendingCardFeedback")(f
         header: cardHeaderKind(q.header),
         rawHeader: (q.header ?? "").trim(),
         question: (q.question ?? "").trim(),
-        ...(extracted.option ? { option: extracted.option } : {}),
+        ...(display.option ? { option: display.option } : {}),
         required,
         answerDigest: cardFeedbackAnswerDigest(q.id, answer),
-        text: extracted.text,
+        text: display.text,
       });
     }
   }

@@ -18,7 +18,9 @@ import {
   cardFeedbackAnswerDigest,
   compactionContextText,
   type ContextItem,
+  extractCardTypedNote,
   isChoiceOfAlternative,
+  isCloseDirective,
   normalizeOutcomeText,
   offeredAlternatives,
   readCompletionIntents,
@@ -1038,4 +1040,176 @@ describe("t4 thread context (AI-172)", () => {
         expect((yield* readThreadContext(threadA)).notes).toHaveLength(2);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it("strips matched selected option labels on full-line boundaries without eating user prose (AI-444)", () => {
+    const question = {
+      id: "q1",
+      header: "Question",
+      question: "How do you want to proceed with resetting the laptop?",
+      options: [
+        { label: "Full factory reset & remove from Tailscale now (Recommended)" },
+        { label: "Full factory reset — clean up Tailscale after wipe" },
+        { label: "Changes needed" },
+        { label: "Remind me tomorrow 9 AM" },
+      ],
+    };
+
+    expect(
+      extractCardTypedNote(
+        question,
+        "Full factory reset & remove from Tailscale now (Recommended)\n\nOk doing it, settle you are done",
+      ),
+    ).toEqual({
+      selectedOptions: ["Full factory reset & remove from Tailscale now (Recommended)"],
+      typedNote: "Ok doing it, settle you are done",
+      hasNegativeOption: false,
+    });
+
+    expect(
+      extractCardTypedNote(
+        question,
+        "Full factory reset & remove from Tailscale now (Recommended)",
+      ),
+    ).toEqual({
+      selectedOptions: ["Full factory reset & remove from Tailscale now (Recommended)"],
+      typedNote: "",
+      hasNegativeOption: false,
+    });
+
+    expect(
+      extractCardTypedNote(question, "Changes needed\n\nOk doing it, settle you are done"),
+    ).toEqual({
+      selectedOptions: ["Changes needed"],
+      typedNote: "Ok doing it, settle you are done",
+      hasNegativeOption: true,
+    });
+
+    expect(extractCardTypedNote(question, "Remind me tomorrow 9 AM\n\nThanks")).toEqual({
+      selectedOptions: ["Remind me tomorrow 9 AM"],
+      typedNote: "Thanks",
+      hasNegativeOption: true,
+    });
+
+    const multi = {
+      id: "q2",
+      header: "Question",
+      question: "Which options?",
+      options: [
+        { label: "Option A" },
+        { label: "Option B" },
+        { label: "Option C\nLine 2" },
+        { label: "Ok doing it" },
+        { label: "settle you are done" },
+      ],
+    };
+    expect(extractCardTypedNote(multi, ["Option A", "Option B"])).toEqual({
+      selectedOptions: ["Option A", "Option B"],
+      typedNote: "",
+      hasNegativeOption: false,
+    });
+    expect(extractCardTypedNote(multi, "- Option A\n- Option B\n\nAlso add Option C")).toEqual({
+      selectedOptions: ["Option A", "Option B"],
+      typedNote: "Also add Option C",
+      hasNegativeOption: false,
+    });
+    expect(extractCardTypedNote(multi, "Option C\r\nLine 2")).toEqual({
+      selectedOptions: ["Option C\nLine 2"],
+      typedNote: "",
+      hasNegativeOption: false,
+    });
+    expect(
+      extractCardTypedNote(
+        multi,
+        "- Option C\n  Line 2 - Also keep v1 compatibility\n  with legacy rows\n- Option B\n\nOk doing it, settle you are done",
+      ),
+    ).toEqual({
+      selectedOptions: ["Option C\nLine 2", "Option B"],
+      typedNote: "Also keep v1 compatibility\nwith legacy rows\nOk doing it, settle you are done",
+      hasNegativeOption: false,
+    });
+    expect(extractCardTypedNote(multi, ["Option A - Also export CSV", "Option B"])).toEqual({
+      selectedOptions: ["Option A", "Option B"],
+      typedNote: "Also export CSV",
+      hasNegativeOption: false,
+    });
+    expect(extractCardTypedNote(multi, "Ok doing it, settle you are done")).toEqual({
+      selectedOptions: ["Ok doing it", "settle you are done"],
+      typedNote: "",
+      hasNegativeOption: false,
+    });
+    expect(
+      extractCardTypedNote(multi, "Ok doing it, settle you are done\n\nAlso fix login"),
+    ).toEqual({
+      selectedOptions: ["Ok doing it", "settle you are done"],
+      typedNote: "Also fix login",
+      hasNegativeOption: false,
+    });
+    expect(extractCardTypedNote(multi, "Option A and also export CSV")).toEqual({
+      selectedOptions: [],
+      typedNote: "Option A and also export CSV",
+      hasNegativeOption: false,
+    });
+  });
+
+  it("distinguishes explicit user settle/close directives from extra work, quotes, conditionals, negations, and plain done notes (AI-444)", () => {
+    for (const valid of [
+      "Ok doing it, settle you are done",
+      "Ok doing it, settle you're done",
+      "Ok doing it, settle, you are done",
+      "You're done, go ahead and settle",
+      "You are done, settle this thread",
+      "All done, close this thread",
+      "Thanks, settle this thread",
+      "Looks good, close it",
+      "You're good to settle now",
+      "Feel free to settle",
+      "Wrap up and settle",
+      "Settle and close this thread",
+      "Please settle",
+      "Settle",
+      "Just settle it",
+      "Ok doing it — settle you are done",
+    ]) {
+      expect(isCloseDirective(valid), valid).toBe(true);
+    }
+
+    for (const rejected of [
+      "All done",
+      "I'm done",
+      "You're done",
+      "Ok doing it",
+      "Thanks!",
+      "Ok doing it, also export CSV, settle you are done",
+      "Add dark mode and settle",
+      "Fix the bug, then settle",
+      "If checks pass, settle you are done",
+      "Settle once the deploy finishes",
+      "Settle after you verify production",
+      "Don't settle yet",
+      "Do not settle",
+      "Not done yet, settle later",
+      "Should we settle?",
+      "Are you done? Settle?",
+      "Close the modal",
+      "Close PR #42",
+      "Close out the invoice",
+      "DEMO-1 is done, settle",
+      "Settle https://example.com",
+      "- [x] Done\nSettle",
+      "Wait, settle",
+      "Hold on, settle",
+      "Keep open, settle",
+      "Only settle this",
+      "> Ok doing it, settle you are done",
+      '"Ok doing it, settle you are done"',
+      "'Ok doing it, settle you are done'",
+      "`settle you are done`",
+      'Feedback on brief:\n\n> "Ok doing it, settle you are done"\n\nLooks good',
+      "General note:\nOk doing it, settle you are done",
+      "Brief: Ok doing it, settle you are done",
+      '(I started this answer on your earlier question - "Ready?" - before you replaced it with this one.)\n\nOk doing it, settle you are done',
+    ]) {
+      expect(isCloseDirective(rejected), rejected).toBe(false);
+    }
+  });
 });
