@@ -41,10 +41,11 @@ export interface ContextItem {
     readonly id: string;
     readonly header?: string;
     readonly question?: string;
-    readonly options?: ReadonlyArray<{ readonly label: string }>;
+    readonly options?: ReadonlyArray<{ readonly label: string; readonly description?: string }>;
   }>;
   readonly questionAnswer?: {
     readonly requestId?: string | undefined;
+    readonly questionTextById?: Readonly<Record<string, string>> | undefined;
     readonly answers?: Readonly<Record<string, unknown>>;
     readonly answeredBy?: "user" | "agent" | undefined;
     readonly reconciliation?: CardReconciliationBinding | undefined;
@@ -656,7 +657,12 @@ export function isChoiceOfAlternative(rawText: string, offered: OfferedAlternati
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.length > 240) return false;
   if (/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/m.test(trimmed)) return false;
-  if (/\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/.test(trimmed)) return false;
+  if (
+    /(?<![A-Za-z0-9-])[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}(?![A-Za-z0-9])/.test(
+      trimmed,
+    )
+  )
+    return false;
   if (/\b(?:both|mix|combine|combining|blend|hybrid|merge)\b/i.test(trimmed)) return false;
 
   const sentences = trimmed
@@ -732,7 +738,7 @@ const NEGATIVE_OR_DEFER_OPTION =
   /^(?:changes needed|change something|decline|reject|cancel|no|not yet|remind me\b|park\b|pause\b|stop\b|skip\b|dismiss\b|wait\b|other\b|something'?s (?:wrong|off)|keep open|keep watching|defer\b|hold\b)/i;
 
 const NEGATIVE_NOTE_OPTION =
-  /^(?:still stuck|stuck|not done|needs? (?:work|fixes?|changes?)|try again|redo)\b/i;
+  /^(?:still stuck|stuck|not done|not ready|needs? (?:work|fixes?|changes?)|try again|redo|don'?t|do not|leave (?:it |this )?open|keep (?:it |this )?open|abort|block)\b/i;
 
 const CLOSE_BLOCKER =
   /\b(?:don'?t|do\s+not|dont|not|never|no|wait|hold|pause|keep|still|yet|unless|except|but|however|although|though|if|when|once|after|before|until|then|also|plus|too|next|first|later|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|remind|check|verify|fix|add|build|update|change|ship|deploy|merge|push|run|test|export|implement|create|make|send|email|ask|revert|rollback|remove|delete|rename|open|investigate|debug|look\s+into|follow\s+up|instead|rather|otherwise|only)\b/i;
@@ -746,7 +752,10 @@ const CLOSE_DONE_CLAUSE =
 const CLOSE_VERB_CLAUSE =
   /^(?:(?:ok(?:ay)?|alright|all\s+right|yes|yep|yeah|thanks?)\s+)?(?:(?:please|just|go\s+ahead\s+and|feel\s+free\s+to|you(?:'re|\s+are|re)\s+(?:good|free)\s+to|good\s+to|you\s+can)\s+)?(?:(?:(?:you(?:'re|\s+are|re)|we(?:'re|\s+are|re)|all)\s+)?(?:done|finished)(?:\s+and|\s+so|\s+)?)?(?:(?:wrap\s+up\s+and\s+)?settle(?:\s+(?:it|this|this\s+thread|the\s+thread|this\s+session|the\s+session|up))?(?:\s+and\s+close(?:\s+(?:it|this|this\s+thread|the\s+thread|this\s+session|the\s+session|out))?)?|close\s+(?:it|this|this\s+thread|the\s+thread|this\s+session|the\s+session|out))(?:\s+(?:now|please|out|up))?(?:\s+(?:(?:you(?:'re|\s+are|re)|we(?:'re|\s+are|re)|it(?:'s|\s+is))\s+(?:all\s+)?(?:done|finished)|all\s+done|done))?(?:\s+(?:now|please|thanks?|thank\s+you))?$/;
 
-const LINEAR_ID_GLOBAL = /\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/g;
+const LINEAR_ID_GLOBAL =
+  /(?<![A-Za-z0-9-])([A-Za-z][A-Za-z0-9]{0,19})[-\u2010\u2011\u2012\u2013\u2212]([1-9][0-9]{0,9})(?![A-Za-z0-9])/g;
+const LINEAR_URL_ISSUE_GLOBAL =
+  /linear\.app\/[^/\s]+\/issue\/([A-Za-z][A-Za-z0-9]{0,19})-([1-9][0-9]{0,9})(?![A-Za-z0-9])/gi;
 const NON_ISSUE_PREFIXES = new Set([
   "UTF",
   "SHA",
@@ -777,7 +786,9 @@ const NON_ISSUE_PREFIXES = new Set([
   "UDP",
   "IPV",
   "WIN",
+  "WINDOWS",
   "MAC",
+  "MACOS",
 ]);
 
 function extractIssueIds(
@@ -786,9 +797,12 @@ function extractIssueIds(
   linkedPrefixes: ReadonlySet<string>,
 ): ReadonlyArray<string> {
   const found = new Set<string>();
+  for (const match of text.matchAll(LINEAR_URL_ISSUE_GLOBAL)) {
+    found.add(`${match[1]!.toUpperCase()}-${match[2]!}`);
+  }
   for (const match of text.matchAll(LINEAR_ID_GLOBAL)) {
-    const id = match[0]!;
-    const prefix = id.slice(0, id.indexOf("-"));
+    const prefix = match[1]!.toUpperCase();
+    const id = `${prefix}-${match[2]!}`;
     if (linkedIds.has(id) || linkedPrefixes.has(prefix) || !NON_ISSUE_PREFIXES.has(prefix)) {
       found.add(id);
     }
@@ -819,7 +833,12 @@ export function isCloseDirective(rawText: string): boolean {
   if (trimmed.includes("?") || /https?:\/\/\S+/i.test(trimmed)) return false;
   if (/(?:^\s*>|["“”`]|:(?:\s|$))/m.test(trimmed)) return false;
   if (/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/m.test(trimmed)) return false;
-  if (/\b[A-Z][A-Z0-9]{0,19}-[1-9][0-9]{0,9}\b/.test(trimmed)) return false;
+  if (
+    /(?<![A-Za-z0-9-])[A-Za-z][A-Za-z0-9]{0,19}[-\u2010\u2011\u2012\u2013\u2212][1-9][0-9]{0,9}(?![A-Za-z0-9])/.test(
+      trimmed,
+    )
+  )
+    return false;
   const normalized = trimmed
     .replaceAll("’", "'")
     .replace(/\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*/gu, " ")
@@ -1453,31 +1472,72 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         const linkedIds = new Set(
           (options.links ?? [])
             .filter((link) => link.threadId === id && link.provider === "linear")
-            .map((link) => link.identifier),
+            .map((link) => link.identifier.toUpperCase()),
         );
         const linkedPrefixes = new Set(
           [...linkedIds].map((identifier) => identifier.slice(0, identifier.indexOf("-"))),
         );
-        let cardHasCloseDirective = false;
+        const cardCloseEntries: Array<{
+          readonly questionIndex: number;
+          readonly issueIds: ReadonlyArray<string>;
+        }> = [];
+        const issueIdsByQuestion: Array<ReadonlyArray<string>> = [];
         let cardHasWorkOrPause = false;
         let cardHasNegativeOption = false;
-        const cardIssueIds = new Set<string>();
-        for (const q of item.questions ?? []) {
-          for (const issueId of extractIssueIds(q.question ?? "", linkedIds, linkedPrefixes)) {
-            cardIssueIds.add(issueId);
-          }
+        const questions = item.questions ?? [];
+        for (const [questionIndex, q] of questions.entries()) {
           const rawVal = answers?.[q.id] ?? answers?.[q.question ?? ""];
           const answer = answerText(rawVal).trim();
-          if (!answer) continue;
-          const extracted = extractCardTypedNote(q, rawVal);
-          for (const label of extracted.selectedOptions) {
-            for (const issueId of extractIssueIds(label, linkedIds, linkedPrefixes)) {
-              cardIssueIds.add(issueId);
+          const extracted = answer
+            ? extractCardTypedNote(q, rawVal)
+            : {
+                selectedOptions: [] as ReadonlyArray<string>,
+                typedNote: "",
+                hasNegativeOption: false,
+              };
+          const optionDescByLabel = new Map(
+            (q.options ?? []).map((opt) => [
+              opt.label.replaceAll("\r\n", "\n").trim(),
+              opt.description ?? "",
+            ]),
+          );
+          const questionTextIssueIds = new Set<string>();
+          for (const source of [
+            q.header ?? "",
+            q.question ?? "",
+            item.questionAnswer?.questionTextById?.[q.id] ?? "",
+          ]) {
+            for (const issueId of extractIssueIds(source, linkedIds, linkedPrefixes)) {
+              questionTextIssueIds.add(issueId);
             }
           }
+          const selectedOptionIssueIds = new Set<string>();
+          for (const label of extracted.selectedOptions) {
+            for (const issueId of extractIssueIds(label, linkedIds, linkedPrefixes)) {
+              selectedOptionIssueIds.add(issueId);
+            }
+            const desc = optionDescByLabel.get(label);
+            if (desc) {
+              for (const issueId of extractIssueIds(desc, linkedIds, linkedPrefixes)) {
+                selectedOptionIssueIds.add(issueId);
+              }
+            }
+          }
+          // Prefer issue IDs named on the user's selected option over the question prompt so
+          // picking "demo-2" under a "DEMO-1 or DEMO-2?" prompt scopes strictly to DEMO-2.
+          const effectiveQuestionIssueIds =
+            selectedOptionIssueIds.size > 0
+              ? [...selectedOptionIssueIds]
+              : [...questionTextIssueIds];
+          issueIdsByQuestion[questionIndex] = effectiveQuestionIssueIds;
+          if (!answer) continue;
           if (extracted.hasNegativeOption) cardHasNegativeOption = true;
           const typedNote = extracted.typedNote;
-          if (!typedNote || disposition(typedNote)) continue;
+          if (!typedNote) continue;
+          if (disposition(typedNote)) {
+            cardHasWorkOrPause = true;
+            continue;
+          }
           let intent = direction(typedNote);
           if (
             verifiedUserCard &&
@@ -1485,7 +1545,10 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
             !extracted.hasNegativeOption &&
             isCloseDirective(typedNote)
           ) {
-            cardHasCloseDirective = true;
+            cardCloseEntries.push({
+              questionIndex,
+              issueIds: effectiveQuestionIssueIds,
+            });
             continue;
           }
           if (extracted.hasNegativeOption && intent === "none") {
@@ -1500,6 +1563,8 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
           if (intent === "pause") {
             cardHasWorkOrPause = true;
             if (at > (cardPauses.get(id) ?? "")) cardPauses.set(id, at);
+          } else if (intent === "stop") {
+            cardHasWorkOrPause = true;
           } else if (intent === "work") {
             cardHasWorkOrPause = true;
             const list = cardWorks.get(id) ?? [];
@@ -1526,11 +1591,22 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         }
         if (
           verifiedUserCard &&
-          cardHasCloseDirective &&
+          cardCloseEntries.length > 0 &&
           !cardHasWorkOrPause &&
           !cardHasNegativeOption
         ) {
-          recordClose(id, cardIssueIds.size ? [...cardIssueIds] : ["*"], at);
+          for (const entry of cardCloseEntries) {
+            if (entry.issueIds.length > 0) {
+              recordClose(id, entry.issueIds, at);
+              continue;
+            }
+            const otherIssueIds = new Set<string>();
+            for (const [idx, idsForQ] of issueIdsByQuestion.entries()) {
+              if (idx === entry.questionIndex) continue;
+              for (const issueId of idsForQ) otherIssueIds.add(issueId);
+            }
+            recordClose(id, otherIssueIds.size > 0 ? [...otherIssueIds] : ["*"], at);
+          }
         }
         continue;
       }

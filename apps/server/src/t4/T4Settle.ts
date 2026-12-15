@@ -583,7 +583,10 @@ const make = Effect.gen(function* () {
             ? decision.at
             : "";
         const generalCloseAt = intent?.closeReconciled?.["*"] ?? "";
-        const issueCloseAt = intent?.closeReconciled?.[identifier] ?? "";
+        const issueCloseAt =
+          intent?.closeReconciled?.[identifier] ??
+          intent?.closeReconciled?.[identifier.toUpperCase()] ??
+          "";
         const closeAtForIssue = issueCloseAt > generalCloseAt ? issueCloseAt : generalCloseAt;
         const closeReconciled =
           !tasks &&

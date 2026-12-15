@@ -3066,3 +3066,179 @@ it.effect.each([
     }
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect.each([
+  { name: "unrelated-upper", label: "DEMO-2", choice: "Proceed", expected: false },
+  { name: "unrelated-lower", label: "demo-2", choice: "Proceed", expected: false },
+  { name: "unrelated-mixed", label: "Demo-2", choice: "Proceed", expected: false },
+  {
+    name: "unrelated-url",
+    label: "https://linear.app/demo/issue/demo-2/review",
+    choice: "Proceed",
+    expected: false,
+  },
+  {
+    name: "unrelated-option",
+    label: "Which issue do you mean?",
+    choice: "demo-2",
+    expected: false,
+  },
+  {
+    name: "unrelated-option-under-both-prompt",
+    label: "DEMO-1 or DEMO-2: which one is done?",
+    choice: "demo-2",
+    expected: false,
+  },
+  { name: "same-lower", label: "demo-1", choice: "Proceed", expected: true },
+  { name: "same-upper", label: "DEMO-1", choice: "Proceed", expected: true },
+  {
+    name: "same-url-lower",
+    label: "https://linear.app/demo/issue/demo-1/review",
+    choice: "Proceed",
+    expected: true,
+  },
+  { name: "unscoped", label: "Do you have anything else?", choice: "Proceed", expected: true },
+  { name: "label-only", label: "DEMO-1", choice: "Settle this thread.", expected: false },
+  { name: "pause-label", label: "DEMO-1", choice: "Pause", expected: false },
+  { name: "negative-note", label: "DEMO-1", choice: "Proceed", expected: false },
+  { name: "additional-note", label: "DEMO-1", choice: "Proceed", expected: false },
+  { name: "normal-note", label: "DEMO-1", choice: "Proceed", expected: true },
+  { name: "separate-question", label: "DEMO-1", choice: "Proceed", expected: false },
+  { name: "extra-question", label: "DEMO-2", choice: "Proceed", expected: false },
+  {
+    name: "extra-question-unscoped-after-unrelated",
+    label: "DEMO-2",
+    choice: "Proceed",
+    expected: false,
+  },
+  { name: "conflicting-sibling-negative", label: "DEMO-1", choice: "Proceed", expected: false },
+  { name: "conflicting-sibling-pause-pick", label: "DEMO-1", choice: "Proceed", expected: false },
+] as const)(
+  "enforces case-insensitive per-question close targeting: $name (AI-444)",
+  ({ name, label, choice, expected }) =>
+    Effect.gen(function* () {
+      const { sql, store, state, service, link, card } = yield* fixture();
+      yield* TestClock.setTime(Date.parse(at(22)));
+      yield* link;
+      state.issue = { ...state.issue, ...milestones };
+      const first = yield* service();
+      yield* first.capture(id, ["DEMO-1"], at(12));
+      yield* card(
+        13,
+        "UI",
+        "Ship the first screen for DEMO-1?",
+        ["Approve", "Changes needed"],
+        "Changes needed\n\nPlease reconcile all archived invoices and flag duplicate payments.",
+        id,
+        "user",
+      );
+      expectScope(yield* first.refusal(state.shell), "later user request");
+
+      const close = "Ok doing it, settle you are done";
+      const options = [choice, "Changes needed"];
+      const ans = `${choice}\n\n${close}`;
+      const insertMultiCard = (
+        questions: ReadonlyArray<{
+          readonly id: string;
+          readonly question: string;
+          readonly options?: ReadonlyArray<string>;
+        }>,
+        answers: Readonly<Record<string, string>>,
+      ) => {
+        const item = {
+          id: `card-multi-${name}`,
+          threadId: id,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 14,
+          status: "completed",
+          title: null,
+          startedAt: at(14),
+          updatedAt: at(14),
+          completedAt: at(14),
+          type: "user_input_request",
+          requestId: `req-multi-${name}`,
+          questions: questions.map((q) => ({
+            id: q.id,
+            header: "Question",
+            question: q.question,
+            options: (q.options ?? options).map((opt) => ({ label: opt, description: opt })),
+          })),
+          questionAnswer: {
+            requestId: `req-multi-${name}`,
+            answers,
+            attachmentsByQuestionId: {},
+            answeredBy: "user",
+          },
+        };
+        return sql`INSERT INTO orchestration_v2_projection_turn_items VALUES
+            (${id}, 14, 'user_input_request', 'completed', ${encode(item)})`;
+      };
+
+      if (name === "extra-question") {
+        yield* insertMultiCard(
+          [
+            { id: "q0", question: "DEMO-2: Done?" },
+            { id: "q1", question: "DEMO-1: Ready for a prototype?" },
+          ],
+          { q0: ans, q1: choice },
+        );
+      } else if (name === "extra-question-unscoped-after-unrelated") {
+        yield* insertMultiCard(
+          [
+            { id: "q0", question: "demo-2: Done?" },
+            { id: "q1", question: "Anything else?" },
+          ],
+          { q0: choice, q1: ans },
+        );
+      } else if (name === "separate-question") {
+        yield* insertMultiCard(
+          [
+            { id: "q0", question: "DEMO-1: Done?" },
+            { id: "q1", question: "DEMO-1: Ready for a prototype?" },
+          ],
+          { q0: ans, q1: `${choice}\n\nAdd the labels too.` },
+        );
+      } else if (name === "conflicting-sibling-negative") {
+        yield* insertMultiCard(
+          [
+            { id: "q0", question: "DEMO-1: Done?" },
+            { id: "q1", question: "DEMO-2: Confirm?" },
+          ],
+          { q0: ans, q1: `${choice}\n\nDo not settle this thread.` },
+        );
+      } else if (name === "conflicting-sibling-pause-pick") {
+        yield* insertMultiCard(
+          [
+            { id: "q0", question: "DEMO-1: Done?" },
+            { id: "q1", question: "DEMO-2: Hold?", options: ["Pause", "Proceed"] },
+          ],
+          { q0: ans, q1: "Pause" },
+        );
+      } else {
+        const reply =
+          name === "label-only"
+            ? choice
+            : name === "negative-note"
+              ? `${choice}\n\nDo not settle this thread.`
+              : name === "additional-note"
+                ? `${ans}\nAdd the labels too.`
+                : ans;
+        yield* card(14, "Question", `${label} updates?`, options, reply, id, "user");
+      }
+
+      yield* store.queueRelease({ ...delivery, at: at(16) });
+      yield* store.updateRelease({ ...delivery, at: at(18) });
+      const guard = yield* service();
+      const accepted = yield* Effect.isSuccess(guard.request(state.shell));
+      yield* (yield* service()).sweep;
+      expect({ accepted, dispatched: state.dispatched }).toEqual({
+        accepted: expected,
+        dispatched: Number(expected),
+      });
+    }).pipe(Effect.provide(layer)),
+);

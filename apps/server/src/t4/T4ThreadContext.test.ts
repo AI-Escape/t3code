@@ -1194,6 +1194,8 @@ describe("t4 thread context (AI-172)", () => {
       "Close PR #42",
       "Close out the invoice",
       "DEMO-1 is done, settle",
+      "demo-2 is done, settle",
+      "Ok doing it, settle Demo-2",
       "Settle https://example.com",
       "- [x] Done\nSettle",
       "Wait, settle",
