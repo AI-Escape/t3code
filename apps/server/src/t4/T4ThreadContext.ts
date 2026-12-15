@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { isHostVerifiedSystemMessage } from "./systemMessages.ts";
 import type { T4IssueLink, T4StoreShape } from "./T4Store.ts";
 
 /** The fields of a turn item this reads; `OrchestrationV2TurnItem` fits it. */
@@ -992,6 +993,7 @@ export const readCompletionIntents = Effect.fn("t4.readCompletionIntents")(funct
         }
         continue;
       }
+      if (isHostVerifiedSystemMessage(id, item.messageId)) continue;
       const text = userWords(item);
       if (!text) continue;
       const at = iso(item.startedAt ?? item.updatedAt);
@@ -1244,7 +1246,14 @@ export const readThreadContext = Effect.fn("t4.readThreadContext")(function* (th
     rows.flatMap(({ payload_json }) =>
       Option.match(decodeItem(payload_json), {
         onNone: () => [],
-        onSome: (item) => contextItemOf(item) ?? [],
+        onSome: (item) => {
+          const ctx = contextItemOf(item);
+          if (!ctx) return [];
+          if (ctx.type === "user_message" && isHostVerifiedSystemMessage(threadId, ctx.messageId)) {
+            return [];
+          }
+          return [ctx];
+        },
       }),
     ),
   );
