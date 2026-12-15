@@ -55,7 +55,6 @@ import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as T4Config from "../../t4/T4Config.ts";
-import * as T4Settle from "../../t4/T4Settle.ts";
 import * as T4Ledger from "../../t4/T4Ledger.ts";
 import * as T4Sql from "../../t4/T4Sql.ts";
 import * as T4Store from "../../t4/T4Store.ts";
@@ -551,12 +550,9 @@ it.effect(
     });
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
-      const call = (action: string, target?: string) =>
+      const call = (action: string) =>
         server
-          .callTool({
-            name: "t3_thread_organize",
-            arguments: { action, ...(target ? { threadId: target } : {}) },
-          })
+          .callTool({ name: "t3_thread_organize", arguments: { action } })
           .pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
             Effect.provideService(McpSchema.McpServerClient, client),
@@ -568,11 +564,6 @@ it.effect(
           "the user asked to keep this thread open",
         );
       }
-      for (const action of ["settle", "archive"]) {
-        expect(declaredFailure(yield* call(action, "other"))).toMatchObject({
-          message: "Outstanding work on other",
-        });
-      }
       expect(dispatched).toEqual([]);
       yield* call("allow_settle");
       expect(kept.size).toBe(0);
@@ -583,16 +574,6 @@ it.effect(
         layerThreadToolkit.pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
           Layer.provide(NodeCrypto.layer),
-          Layer.provide(
-            Layer.mock(T4Settle.T4Settle)({
-              authorize: (shell) =>
-                shell.id === threadId
-                  ? Effect.succeed(Effect.succeed(true))
-                  : Effect.fail(
-                      new T4Settle.T4SettleRefusal({ refused: "Outstanding work on " + shell.id }),
-                    ),
-            }),
-          ),
           Layer.provideMerge(store),
           Layer.provide(
             Layer.mock(ThreadManagement.ThreadManagementService)({

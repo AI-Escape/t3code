@@ -11,8 +11,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
-import { type Completion, unavailable } from "./T4Completion.ts";
-import * as T4Settle from "./T4Settle.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Store from "./T4Store.ts";
@@ -35,7 +33,6 @@ export interface WakeSource {
 }
 
 export interface WakeSources {
-  readonly completion?: Completion;
   readonly threadId: string;
   readonly sources: ReadonlyArray<WakeSource>;
   /** Threads the check leaves alone: a delegated child or subagent (its parent hears its end), archived. */
@@ -171,8 +168,7 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
       : [];
   const runWatch = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
   const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
-  const settle = yield* Effect.serviceOption(T4Settle.T4Settle);
-  const wake = wakeSourcesOf({
+  return wakeSourcesOf({
     shell,
     childTasks: yield* threads
       .getThreadRecords(ThreadId.make(threadId), ["subagents"], { omitSettledSubagents: true })
@@ -193,8 +189,6 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
       threadId,
     ),
   });
-  const completion = settle._tag === "Some" ? yield* settle.value.inspect(shell) : unavailable;
-  return { ...wake, completion };
 });
 
 /**

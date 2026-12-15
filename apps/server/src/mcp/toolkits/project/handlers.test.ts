@@ -39,7 +39,6 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
-import { T4Settle } from "../../../t4/T4Settle.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Sql from "../../../t4/T4Sql.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
@@ -1114,14 +1113,7 @@ const makeT4McpLaunchHarness = Effect.fn("test.makeT4McpLaunchHarness")(function
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 
-  const captured: string[] = [];
   const t4Overrides = Layer.mergeAll(
-    Layer.mock(T4Settle)({
-      capture: (_id, ids) =>
-        Effect.sync(() => {
-          captured.push(...ids);
-        }),
-    }),
     storeLayer,
     T4Spawn.layer,
     Layer.mock(T4Ledger.T4Ledger)({
@@ -1251,7 +1243,7 @@ const makeT4McpLaunchHarness = Effect.fn("test.makeT4McpLaunchHarness")(function
         Effect.map((chunks) => chunks.at(-1)?.result),
       );
 
-  return { projectId, callLaunch, launched, captured };
+  return { projectId, callLaunch, launched };
 });
 
 it.effect(
@@ -1360,7 +1352,6 @@ it.effect(
         threadId: (firstRetry as { readonly threadId: string }).threadId,
       });
       expect(retryHarness.launched).toHaveLength(1);
-      expect(retryHarness.captured).toEqual(["USA-4582"]);
 
       const enteredFail = yield* Deferred.make<void>();
       const releaseFail = yield* Deferred.make<void>();

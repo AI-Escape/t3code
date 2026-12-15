@@ -54,7 +54,6 @@ import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Http from "./T4Http.ts";
 import * as T4Ledger from "./T4Ledger.ts";
-import { T4Settle } from "./T4Settle.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
@@ -447,7 +446,6 @@ it.effect("drops send_to_user before a refused ask while keeping the accepted ca
 );
 
 const makeLaunchHttpHarness = Effect.fn("test.makeLaunchHttpHarness")(function* (options?: {
-  readonly onCapture?: () => Effect.Effect<void>;
   readonly onFirstLaunch?: () => Effect.Effect<void, string>;
   readonly gitBranches?: ReadonlyArray<string>;
   readonly isGitRepo?: boolean;
@@ -470,7 +468,6 @@ const makeLaunchHttpHarness = Effect.fn("test.makeLaunchHttpHarness")(function* 
     Layer.mergeAll(
       storeLayer,
       T4Spawn.layer,
-      Layer.mock(T4Settle)({ capture: () => options?.onCapture?.() ?? Effect.void }),
       NodeCrypto.layer,
       Layer.succeed(T4Config.T4ServerConfig, {
         ...T4Config.defaultT4ServerConfig,
@@ -612,13 +609,7 @@ it.effect(
     Effect.gen(function* () {
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
-      const enteredCapture = yield* Deferred.make<boolean>();
-      const releaseCapture = yield* Deferred.make<void>();
       const harness = yield* makeLaunchHttpHarness({
-        onCapture: () =>
-          Deferred.succeed(enteredCapture, true).pipe(
-            Effect.andThen(Deferred.await(releaseCapture)),
-          ),
         onFirstLaunch: () =>
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
       });
@@ -631,24 +622,17 @@ it.effect(
         modelPreset: "codex",
       };
 
-      const firstFiber = yield* harness.postLaunch(payload).pipe(
-        Effect.tap(() => Deferred.succeed(enteredCapture, false)),
-        Effect.forkChild,
-      );
+      const firstFiber = yield* harness.postLaunch(payload).pipe(Effect.forkChild);
       yield* Deferred.await(entered);
       const secondFiber = yield* harness
         .postLaunch({ ...payload, message: "Second overlapping launch with user notes" })
         .pipe(Effect.forkChild);
 
       yield* Deferred.succeed(release, undefined);
-      expect(yield* Deferred.await(enteredCapture)).toBe(true);
-      // The second request can inspect the owner while the first awaits evidence.
-      const second = yield* Fiber.join(secondFiber);
-      expect(second.status).toBe(409);
-      yield* Deferred.succeed(releaseCapture, undefined);
-      const first = yield* Fiber.join(firstFiber);
+      const [first, second] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(secondFiber)]);
 
       expect(first.status).toBe(200);
+      expect(second.status).toBe(409);
       expect(first.body).toMatchObject({
         title: payload.title,
         branch: "max/usa-4581-confirm-edi",

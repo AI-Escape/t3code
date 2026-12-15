@@ -187,88 +187,57 @@ describe("T4Store", () => {
       }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("stops both recovery cursors at an unknown key inside a long chain", () =>
-    Effect.gen(function* () {
-      const store = yield* T4Store.T4Store;
-      const link = (fromThreadId: string, toThreadId: string) =>
-        store.recordHandoff({
-          kind: "handoff",
-          fromThreadId,
-          toThreadId,
-          projectId: "p",
-          fromTitle: "",
-          summary: "",
+  it.effect(
+    "clears stale completion and recovery meta keys without touching unrelated meta or tables (AI-451)",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const staleKeys = [
+          "completion-open:t4-usa-4977",
+          "completion-baseline:t4-usa-4977",
+          "completion-fork:t4-usa-4977",
+          "completion-armed:t4-usa-4977",
+          "completion-request:t4-usa-4977",
+          "recovery:incident-1",
+          "recovery-armed:t4-usa-4977",
+          "recovery-open",
+          "recovery-from",
+          "recovery-invalid-watches",
+          "recovery-oversize-warning",
+        ];
+        for (const key of staleKeys) {
+          yield* store.setMeta(key, "stale-value");
+        }
+        yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
+        yield* store.setMeta("legacy-import", "2026-12-01T00:00:00Z");
+        yield* store.setKeepOpen("t4-kept", { at: "2026-12-14T00:00:00Z", by: "user" });
+        yield* store.linkIssue({
+          threadId: "t4-usa-4977",
+          provider: "linear",
+          identifier: "USA-4977",
+          url: "https://linear.app/usa/issue/USA-4977",
+          title: "Separate domains",
+          linkedAt: "2026-12-14T00:00:00Z",
         });
-      const id = (n: number) => "a-" + String(n).padStart(3, "0");
-      for (let i = 0; i < 256; i++) {
-        yield* link(id(i), id(i + 1));
-        yield* store.setMeta("completion-open:" + id(i), "pending");
-      }
-      yield* link("a-010-x", "peer");
-      yield* store.setMeta("completion-open:a-010-y", "pending");
-      const first = yield* store.recoveryPage();
-      assert.isTrue(first.overflow);
-      assert.isEmpty(first.ids);
-      assert.equal(yield* store.meta("recovery-from"), "a-010");
-      assert.equal(yield* store.meta("recovery-open"), "completion-open:a-010");
-      const next = yield* store.recoveryPage();
-      assert.isTrue(next.overflow);
-      assert.deepEqual(next.ids.toSorted(), ["a-010-x", "a-010-y", "peer"]);
-    }).pipe(Effect.provide(layer)),
-  );
 
-  it.effect("walks complete families past held pages and skips an oversized component", () =>
-    Effect.gen(function* () {
-      const store = yield* T4Store.T4Store;
-      for (let i = 0; i < 258; i++) {
-        yield* store.recordHandoff({
-          kind: "spawn",
-          fromThreadId: "a",
-          toThreadId: "branch-" + i,
-          fromTitle: "",
-          projectId: "p",
-          summary: "",
-        });
-      }
-      for (const [from, to] of [
-        ["b", "c"],
-        ["c", "d"],
-        ["d", "b"],
-        ["z", "y"],
-      ] as const) {
-        yield* store.recordHandoff({
-          kind: "handoff",
-          fromThreadId: from,
-          toThreadId: to,
-          fromTitle: "",
-          projectId: "p",
-          summary: "",
-        });
-      }
-      for (const id of ["a", "b", "c", "d", "out", "outcome"]) {
-        yield* store.setMeta("completion-open:" + id, "pending");
-      }
-      yield* store.setMeta("completion-open:out", "");
-      assert.isUndefined(yield* store.meta("completion-open:out"));
-      yield* store.compareSetMeta("completion-open:already-cleared", undefined, "");
-      const first = yield* store.recoveryPage();
-      assert.isTrue(first.overflow);
-      assert.deepEqual(first.ids.toSorted(), ["b", "c", "d"]);
-      assert.deepEqual((yield* store.recoveryPage()).ids.toSorted(), ["outcome", "y", "z"]);
-      for (let i = 0; i < 3; i++) {
-        yield* store.settleHandoffs({ fromThreadId: "a", toThreadId: "branch-" + i });
-      }
-      const backInRange = yield* store.recoveryPage();
-      assert.isFalse(backInRange.overflow);
-      assert.include(backInRange.ids, "a");
-      assert.lengthOf(backInRange.ids, 256);
-      assert.include((yield* store.recoveryPage()).ids, "c");
-      yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
-      const { waiting, ciWatches, invalidWatchLists } = yield* store.recoveryWaits(["b", "c"]);
-      assert.deepEqual([...ciWatches], ["c"]);
-      assert.equal(waiting.size, 0);
-      assert.isEmpty(invalidWatchLists);
-    }).pipe(Effect.provide(layer)),
+        const cleared = yield* store.clearStaleCompletionMeta;
+        assert.equal(cleared, staleKeys.length);
+
+        for (const key of staleKeys) {
+          assert.isUndefined(yield* store.meta(key), `expected ${key} cleared`);
+        }
+        assert.equal(
+          yield* store.meta("workflow-commit-watches"),
+          JSON.stringify([{ threadId: "c" }]),
+        );
+        assert.equal(yield* store.meta("legacy-import"), "2026-12-01T00:00:00Z");
+        assert.isTrue((yield* store.keepOpen()).has("t4-kept"));
+        assert.deepEqual(
+          (yield* store.issueLinks("t4-usa-4977")).map((link) => link.identifier),
+          ["USA-4977"],
+        );
+        assert.equal(yield* store.clearStaleCompletionMeta, 0);
+      }).pipe(Effect.provide(layer)),
   );
 
   it.effect("keeps one open handoff per (from, to) and settles it", () =>
