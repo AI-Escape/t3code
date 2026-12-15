@@ -188,11 +188,11 @@ describe("T4Store", () => {
   );
 
   it.effect(
-    "clears stale completion and recovery meta keys without touching unrelated meta or tables (AI-451)",
+    "preserves historical completion and recovery meta keys without disturbing store reads (AI-451)",
     () =>
       Effect.gen(function* () {
         const store = yield* T4Store.T4Store;
-        const staleKeys = [
+        const legacyKeys = [
           "completion-open:t4-usa-4977",
           "completion-baseline:t4-usa-4977",
           "completion-fork:t4-usa-4977",
@@ -205,11 +205,10 @@ describe("T4Store", () => {
           "recovery-invalid-watches",
           "recovery-oversize-warning",
         ];
-        for (const key of staleKeys) {
-          yield* store.setMeta(key, "stale-value");
+        for (const key of legacyKeys) {
+          yield* store.setMeta(key, "legacy-history");
         }
         yield* store.setMeta("workflow-commit-watches", JSON.stringify([{ threadId: "c" }]));
-        yield* store.setMeta("legacy-import", "2026-12-01T00:00:00Z");
         yield* store.setKeepOpen("t4-kept", { at: "2026-12-14T00:00:00Z", by: "user" });
         yield* store.linkIssue({
           threadId: "t4-usa-4977",
@@ -220,23 +219,18 @@ describe("T4Store", () => {
           linkedAt: "2026-12-14T00:00:00Z",
         });
 
-        const cleared = yield* store.clearStaleCompletionMeta;
-        assert.equal(cleared, staleKeys.length);
-
-        for (const key of staleKeys) {
-          assert.isUndefined(yield* store.meta(key), `expected ${key} cleared`);
+        for (const key of legacyKeys) {
+          assert.equal(yield* store.meta(key), "legacy-history", `expected ${key} preserved`);
         }
         assert.equal(
           yield* store.meta("workflow-commit-watches"),
           JSON.stringify([{ threadId: "c" }]),
         );
-        assert.equal(yield* store.meta("legacy-import"), "2026-12-01T00:00:00Z");
         assert.isTrue((yield* store.keepOpen()).has("t4-kept"));
         assert.deepEqual(
           (yield* store.issueLinks("t4-usa-4977")).map((link) => link.identifier),
           ["USA-4977"],
         );
-        assert.equal(yield* store.clearStaleCompletionMeta, 0);
       }).pipe(Effect.provide(layer)),
   );
 

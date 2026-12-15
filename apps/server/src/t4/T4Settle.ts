@@ -55,15 +55,6 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const crypto = yield* SecureRandom.SecureRandom;
 
-  // AI-451: clear stale AI-300/401 completion & recovery meta keys once on startup without
-  // touching threads, messages, handoffs, issue links, release queue rows, or schema tables.
-  yield* store.clearStaleCompletionMeta.pipe(
-    Effect.tap((cleared) =>
-      cleared > 0 ? Effect.logInfo("t4 cleared stale completion meta", { cleared }) : Effect.void,
-    ),
-    Effect.ignore,
-  );
-
   const refusal: T4SettleShape["refusal"] = Effect.fn("t4.T4Settle.refusal")(
     function* (thread: Parameters<T4SettleShape["refusal"]>[0]) {
       const world = yield* ledger.world([thread]);

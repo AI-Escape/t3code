@@ -441,8 +441,6 @@ export interface T4StoreShape {
   ) => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
   readonly setMeta: (key: string, value: string) => Effect.Effect<void, StoreError>;
   readonly deleteMeta: (keyPrefix: string) => Effect.Effect<void, StoreError>;
-  /** AI-451: delete stale AI-300/401 completion & recovery keys from t4_meta without touching other data. */
-  readonly clearStaleCompletionMeta: Effect.Effect<number, StoreError>;
   readonly roles: (
     threadIds?: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlyArray<T4RoleRow>, StoreError>;
@@ -1353,21 +1351,6 @@ const make = Effect.gen(function* () {
       Effect.asVoid,
     );
 
-  const clearStaleCompletionMeta: T4StoreShape["clearStaleCompletionMeta"] = sql<{
-    readonly key: string;
-  }>`
-    DELETE FROM t4_meta
-    WHERE (key >= 'completion-open:' AND key < 'completion-open;')
-       OR (key >= 'completion-baseline:' AND key < 'completion-baseline;')
-       OR (key >= 'completion-fork:' AND key < 'completion-fork;')
-       OR (key >= 'completion-armed:' AND key < 'completion-armed;')
-       OR (key >= 'completion-request:' AND key < 'completion-request;')
-       OR (key >= 'recovery:' AND key < 'recovery;')
-       OR (key >= 'recovery-armed:' AND key < 'recovery-armed;')
-       OR key IN ('recovery-open', 'recovery-from', 'recovery-invalid-watches', 'recovery-oversize-warning')
-    RETURNING key
-  `.pipe(Effect.map((rows) => rows.length));
-
   const roles: T4StoreShape["roles"] = (ids) =>
     sql<{
       readonly id: string;
@@ -1461,7 +1444,6 @@ const make = Effect.gen(function* () {
     metaValues,
     setMeta,
     deleteMeta,
-    clearStaleCompletionMeta,
     roles,
     upsertRole,
     deleteRole,

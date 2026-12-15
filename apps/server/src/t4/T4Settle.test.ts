@@ -246,10 +246,10 @@ describe("T4Settle (AI-451 clean 5-rule settle)", () => {
   });
 
   it.effect(
-    "clears stale completion/recovery meta on startup and lets previously stuck threads settle",
+    "treats existing completion/recovery meta rows as inert while preserving t4_meta history",
     () => {
       const stuck = makeShell("t4-usa-4977", { title: "USA-4977 Set up separate domains" });
-      const { layer } = makeHarness({
+      const { layer, dispatched } = makeHarness({
         shells: new Map([[stuck.id as string, stuck]]),
         preSeed: (store) =>
           Effect.gen(function* () {
@@ -273,13 +273,18 @@ describe("T4Settle (AI-451 clean 5-rule settle)", () => {
         const settle = yield* T4Settle.T4Settle;
         const store = yield* T4Store.T4Store;
 
-        assert.isUndefined(yield* store.meta(`completion-open:${stuck.id}`));
-        assert.isUndefined(yield* store.meta(`completion-baseline:${stuck.id}`));
-        assert.isUndefined(yield* store.meta(`completion-armed:${stuck.id}`));
-        assert.isUndefined(yield* store.meta(`recovery-armed:${stuck.id}`));
+        // Existing t4_meta history stays intact, and T4Settle ignores it completely.
+        assert.equal(yield* store.meta(`completion-open:${stuck.id}`), "pending");
+        assert.equal(yield* store.meta(`completion-baseline:${stuck.id}`), '{"hash":"old"}');
+        assert.equal(yield* store.meta(`completion-armed:${stuck.id}`), "1");
+        assert.equal(yield* store.meta(`recovery-armed:${stuck.id}`), "1");
         assert.equal(yield* store.meta("workflow-commit-watches"), '[{"threadId":"keep-me"}]');
         assert.lengthOf(yield* store.issueLinks(stuck.id), 1);
+
         assert.isUndefined(yield* settle.refusal(stuck));
+        yield* settle.request(stuck);
+        yield* settle.sweep;
+        assert.deepEqual(dispatched, [{ type: "thread.settle", threadId: stuck.id }]);
       }).pipe(Effect.provide(layer));
     },
   );
