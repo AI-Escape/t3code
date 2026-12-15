@@ -629,6 +629,7 @@ const make = Effect.gen(function* () {
             ? sql`AND NOT EXISTS (
           SELECT 1 FROM t4_release_queue WHERE project_id = ${input.exceptReleases.projectId}
             AND owner_thread_id = ${input.fromThreadId} AND state != 'shipped'
+            AND (updated_at >= t4_handoffs.created_at OR state IN ('queued', 'staging', 'held', 'failed'))
             AND pr NOT IN ${sql.in(input.exceptReleases.prs)}
         )`
             : sql``
@@ -1055,7 +1056,8 @@ const make = Effect.gen(function* () {
             WHERE from_thread_id = ${row.threadId} AND to_thread_id = ${manager}
               AND settled_at IS NULL AND coalesce(updated_at, created_at) <= ${row.at}
               AND NOT EXISTS (SELECT 1 FROM t4_release_queue WHERE project_id = ${row.projectId}
-                AND owner_thread_id = ${row.threadId} AND state != 'shipped')
+                AND owner_thread_id = ${row.threadId} AND state != 'shipped'
+                AND (updated_at >= t4_handoffs.created_at OR state IN ('queued', 'staging', 'held', 'failed')))
               AND NOT EXISTS (SELECT 1 FROM t4_release_notices WHERE project_id = ${row.projectId}
                 AND thread_id = ${row.threadId} AND owner = 1)`;
           }

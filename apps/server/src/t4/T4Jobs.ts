@@ -46,7 +46,7 @@ export const layer = Layer.effectDiscard(
     yield* scheduler.register("t4-settle-requests", yield* throttled(60_000, settle.sweep));
     yield* scheduler.register("t4-stall-recovery", yield* throttled(60_000, T4Stalls.sweep));
     const runWatch = yield* T4RunWatch.T4RunWatch;
-    yield* scheduler.register("t4-workflow-runs", yield* throttled(30_000, runWatch.sweep));
+    yield* scheduler.register("t4-workflow-runs", yield* throttled(60_000, runWatch.sweep));
     // Each watch keeps its own interval (a minute at the least); the job only looks.
     const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
     yield* scheduler.register("t4-reply-watches", yield* throttled(30_000, replyWatch.sweep));

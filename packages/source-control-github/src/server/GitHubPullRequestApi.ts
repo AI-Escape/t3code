@@ -1409,11 +1409,20 @@ export const make = Effect.gen(function* () {
     lookup: (_key: string) =>
       Effect.succeed(Option.none<{ readonly etag: string; readonly body: string }>()),
   });
+  // Repos/hosts where /stacks returns 404 (no ETag), cached so PR refresh sweeps don't spend
+  // a REST call per linked PR every cycle (AI-470).
+  const unsupportedStacks = yield* Cache.make({
+    capacity: 256,
+    timeToLive: "6 hours",
+    lookup: (_key: string) => Effect.succeed(false),
+  });
   const revalidatedRestRead = Effect.fn("GitHubPullRequestApi.revalidatedRestRead")(function* <A>(
-    input: RestReadInput<A>,
+    input: RestReadInput<A> & {
+      readonly credential?: Effect.Success<ReturnType<typeof api.credential>>;
+    },
   ) {
     const host = normalizeHost(input.host);
-    const { token, fingerprint } = yield* api.credential(host);
+    const { token, fingerprint } = input.credential ?? (yield* api.credential(host));
     const key = `${fingerprint}\0${host}\0${input.path}`;
     const previous = yield* Cache.get(validators, key);
     const response = yield* api
@@ -2340,28 +2349,36 @@ export const make = Effect.gen(function* () {
       },
     ),
 
-    getPullRequestStack: Effect.fn("GitHubPullRequestApi.getPullRequestStack")(function (input) {
+    getPullRequestStack: Effect.fn("GitHubPullRequestApi.getPullRequestStack")(function* (input) {
       const { owner, name } = parseRepositorySelector(input.repository);
+      const host = normalizeHost(input.host);
+      const credential = yield* api.credential(host);
+      const repoKey = `${credential.fingerprint}\0${host}\0${owner.toLowerCase()}/${name.toLowerCase()}`;
+      if (yield* Cache.get(unsupportedStacks, repoKey)) return null;
       // Polled by the pull request sync for every linked pull request, so revalidate it.
-      return revalidatedRestRead({
+      const stack = yield* revalidatedRestRead({
         cwd: input.cwd,
         host: input.host,
         operation: "getPullRequestStack",
         path: `repos/${owner}/${name}/stacks?pull_request=${input.number}`,
         decode: decodePullRequestStacksJson,
+        credential,
       }).pipe(
-        // @effect-diagnostics-next-line flatMapConditionalToFilterOrFail:off - the fallback needs a non-null stack, which a predicate that also reads includeDetails cannot refine.
-        Effect.flatMap((stack) => {
-          if (!input.includeDetails || stack === null) return Effect.succeed(stack);
-          return restRead({
-            cwd: input.cwd,
-            host: input.host,
-            operation: "getPullRequestStack",
-            path: `repos/${owner}/${name}/stacks/${stack.number}`,
-            decode: (raw) => decodePullRequestStacksJson(`[${raw}]`),
-          });
+        // 404 on the listing endpoint means stacks are unsupported for this repo/credential;
+        // other failures preserve synced stacks for a retry.
+        Effect.catchTags({
+          GitHubApiNotFoundError: () =>
+            Cache.set(unsupportedStacks, repoKey, true).pipe(Effect.as(null)),
         }),
-        // 404 means stacks are unsupported; other failures must preserve synced stacks for a retry.
+      );
+      if (!input.includeDetails || stack === null) return stack;
+      return yield* restRead({
+        cwd: input.cwd,
+        host: input.host,
+        operation: "getPullRequestStack",
+        path: `repos/${owner}/${name}/stacks/${stack.number}`,
+        decode: (raw) => decodePullRequestStacksJson(`[${raw}]`),
+      }).pipe(
         Effect.catchTags({
           GitHubApiNotFoundError: () => Effect.succeed(null),
         }),

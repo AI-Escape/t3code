@@ -55,6 +55,18 @@ export const isSettled = (t: Pick<Shell, "settledOverride" | "settledAt">) =>
 export const isRetired = (t: Pick<Shell, "archivedAt" | "settledOverride" | "settledAt">) =>
   t.archivedAt !== null || isSettled(t);
 
+/**
+ * A pending runtime request that pauses the live turn (tool approval or live AskUserQuestion),
+ * as opposed to a secret/link or message-mode card that stays open while background wakes
+ * continue (AI-470).
+ */
+export const hasBlockingRuntimeRequest = (t: {
+  readonly pendingRuntimeRequest?: Shell["pendingRuntimeRequest"];
+}): boolean =>
+  t.pendingRuntimeRequest != null &&
+  t.pendingRuntimeRequest.blocking !== false &&
+  t.pendingRuntimeRequest.userOnly !== true;
+
 export function stateOf(t: Shell, nowMs: number): T4ThreadState {
   if (t.archivedAt !== null) return "archived";
   if (isRunning(t)) return "running";

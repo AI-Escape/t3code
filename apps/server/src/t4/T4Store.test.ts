@@ -541,4 +541,99 @@ describe("T4Store", () => {
     assert.isNull(held.mergedAt);
     assert.equal(held.note, "waits on the user's promotion");
   });
+
+  it.effect(
+    "closes the release-manager handoff when a PR ships even with older feature-branch merged rows, but keeps it open for concurrent or active PRs (AI-470)",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const sql = yield* SqlClient.SqlClient;
+        // Historical feature-branch PR merged 5 days earlier (USA-4413 pattern).
+        yield* store.updateRelease({
+          projectId: "p",
+          pr: 5891,
+          state: "merged",
+          ownerThreadId: "owner",
+          ownerTitle: "USA-4413",
+          at: "2026-12-10T02:57:02Z",
+        });
+        // Later handoff created after the historical feature-branch merge.
+        yield* store.insertHandoffRow({
+          id: "h-new",
+          kind: "handoff",
+          fromThreadId: "owner",
+          fromTitle: "USA-4413",
+          toThreadId: "rm",
+          projectId: "p",
+          summary: "PR #6643",
+          createdAt: "2026-12-15T15:15:52Z",
+          updatedAt: null,
+          settledAt: null,
+        });
+        yield* store.updateRelease({
+          projectId: "p",
+          pr: 6643,
+          state: "shipped",
+          ownerThreadId: "owner",
+          ownerTitle: "USA-4413",
+          at: "2026-12-15T16:18:27Z",
+          notice: { batch: "b1", sender: "rm" },
+        });
+        const notices = yield* store.pendingReleaseNotices("b1");
+        yield* store.finishReleaseNotices(notices, "rm");
+        assert.deepEqual(yield* store.openHandoffs(["owner"]), []);
+
+        // Concurrent merged PR updated after the handoff's createdAt still keeps the handoff open.
+        yield* store.insertHandoffRow({
+          id: "h-two",
+          kind: "handoff",
+          fromThreadId: "owner2",
+          fromTitle: "USA-5000",
+          toThreadId: "rm",
+          projectId: "p",
+          summary: "PR #7001 and #7002",
+          createdAt: "2026-12-15T17:00:00Z",
+          updatedAt: null,
+          settledAt: null,
+        });
+        yield* store.updateRelease({
+          projectId: "p",
+          pr: 7001,
+          state: "merged",
+          ownerThreadId: "owner2",
+          at: "2026-12-15T17:05:00Z",
+        });
+        yield* store.updateRelease({
+          projectId: "p",
+          pr: 7002,
+          state: "shipped",
+          ownerThreadId: "owner2",
+          at: "2026-12-15T17:10:00Z",
+          notice: { batch: "b2", sender: "rm" },
+        });
+        const notices2 = yield* store.pendingReleaseNotices("b2");
+        yield* store.finishReleaseNotices(notices2, "rm");
+        assert.equal((yield* store.openHandoffs(["owner2"])).length, 1);
+
+        // And a queued/staging PR created earlier still keeps a newer handoff open.
+        yield* sql`DELETE FROM t4_release_queue WHERE pr = 7001`;
+        yield* store.updateRelease({
+          projectId: "p",
+          pr: 7000,
+          state: "staging",
+          ownerThreadId: "owner2",
+          at: "2026-12-14T10:00:00Z",
+        });
+        yield* store.updateRelease({
+          projectId: "p",
+          pr: 7003,
+          state: "shipped",
+          ownerThreadId: "owner2",
+          at: "2026-12-15T17:20:00Z",
+          notice: { batch: "b3", sender: "rm" },
+        });
+        yield* store.finishReleaseNotices(yield* store.pendingReleaseNotices("b3"), "rm");
+        assert.equal((yield* store.openHandoffs(["owner2"])).length, 1);
+      }).pipe(Effect.provide(layer)),
+  );
 });

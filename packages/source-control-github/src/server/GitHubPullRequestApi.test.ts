@@ -1272,6 +1272,39 @@ layer("GitHubPullRequestApi.layer", (it) => {
       });
 
       assert.isNull(stack);
+      assert.strictEqual(mockedExecute.mock.calls.length, 1);
+
+      // Cached per credential+host+repo so polling other linked PRs spends zero REST calls (AI-470).
+      const second = yield* cli.getPullRequestStack({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 8,
+      });
+      assert.isNull(second);
+      assert.strictEqual(mockedExecute.mock.calls.length, 1);
+
+      // A different credential checks again rather than inheriting another account's 404.
+      mockedCredential.mockImplementationOnce(() =>
+        Effect.succeed({ token: Redacted.make("other"), fingerprint: "github.com:other" }),
+      );
+      mockedExecute.mockReturnValueOnce(
+        Effect.fail(
+          new GitHubRequestPolicy.GitHubApiNotFoundError({
+            host: "github.com",
+            operation: "getPullRequestStack",
+          }),
+        ),
+      );
+      assert.isNull(
+        yield* cli.getPullRequestStack({
+          cwd: "/w",
+          repository: "acme/web",
+          host: "github.com",
+          number: 8,
+        }),
+      );
+      assert.strictEqual(mockedExecute.mock.calls.length, 2);
     }),
   );
 
@@ -2175,6 +2208,49 @@ layer("GitHubPullRequestApi.layer", (it) => {
         host: "github.com",
         token: Redacted.make("token"),
         credentialFingerprint: "same-repository-cache",
+      }),
+    ),
+  );
+
+  it.effect("caches 403 check-runs refusal per credential and repository (AI-470)", () =>
+    Effect.gen(function* () {
+      const sha = "b".repeat(40);
+      let checkRunCalls = 0;
+      let reads = 0;
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind !== "rest") return Effect.die("Expected REST");
+        if (call.path.includes("/pulls/")) {
+          return Effect.succeed(
+            output(encodeJson({ head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } } })),
+          );
+        }
+        if (call.path.includes("/check-runs")) {
+          checkRunCalls++;
+          return Effect.fail(
+            new GitHubRequestPolicy.GitHubApiResponseError({
+              host: "github.com",
+              operation: "revalidateChecks",
+              status: 403,
+            }),
+          );
+        }
+        return Effect.succeed(output(encodeJson({ workflow_runs: [] })));
+      });
+      const revalidate = yield* makeChecksRevalidator;
+      const read = Effect.sync(() => {
+        reads++;
+        return { state: "open" as const, checks: [], headSha: sha, workflowApprovalsRequired: 0 };
+      });
+      yield* revalidate(pullRequestInput, read);
+      yield* revalidate(pullRequestInput, read);
+      yield* revalidate({ ...pullRequestInput, number: 99 }, read);
+      expect(checkRunCalls).toBe(1);
+      expect(reads).toBe(3);
+    }).pipe(
+      Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+        host: "github.com",
+        token: Redacted.make("token"),
+        credentialFingerprint: "pat-without-checks-read",
       }),
     ),
   );

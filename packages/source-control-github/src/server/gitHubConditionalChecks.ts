@@ -49,10 +49,18 @@ export const KnownWorkflowRuns = Context.Reference<{
 
 type Validator = { etag: string | undefined; next: boolean; body: string };
 
-const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
+// Non-rate-limit 403 (e.g. fine-grained PAT lacking checks:read) is classified as
+// GitHubApiResponseError by GitHubRest, while rate-limit 403s become GitHubApiRateLimitError
+// (AI-470). Marking 403 unsupported avoids burning a non-304 REST call on every sweep.
+const UNSUPPORTED_STATUSES = new Set([403, 404, 405, 501]);
 
 export const makeChecksRevalidator = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const unsupportedRepos = yield* Cache.make({
+    capacity: 256,
+    timeToLive: "30 minutes",
+    lookup: (_key: string) => Effect.succeed(false),
+  });
   const entries = yield* Cache.makeWith(
     (_key: string) =>
       Effect.sync(() => ({
@@ -77,11 +85,13 @@ export const makeChecksRevalidator = Effect.gen(function* () {
     Effect.gen(function* () {
       const credential = yield* GitHubRequestPolicy.PinnedGitHubCredential;
       if (credential === null) return yield* read;
+      const repoKey = `${credential.credentialFingerprint}\0${input.host}\0${input.repository.toLowerCase()}`;
+      if (yield* Cache.get(unsupportedRepos, repoKey)) return yield* read;
       const key = `${credential.credentialFingerprint}\0${input.host}\0${input.repository}\0${input.number}`;
       const entry = yield* Cache.get(entries, key);
       return yield* entry.gate.withPermit(
         Effect.gen(function* () {
-          if (!entry.supported) return yield* read;
+          if (!entry.supported || (yield* Cache.get(unsupportedRepos, repoKey))) return yield* read;
           const fail = (status: number) =>
             new GitHubRequestPolicy.GitHubApiResponseError({
               host: input.host,
@@ -92,6 +102,12 @@ export const makeChecksRevalidator = Effect.gen(function* () {
             endpoint: string,
             head = false,
           ) {
+            const markUnsupported = () => {
+              entry.supported = false;
+              return head
+                ? Effect.succeed(null)
+                : Cache.set(unsupportedRepos, repoKey, true).pipe(Effect.as(null));
+            };
             const previous = entry.validators.get(endpoint);
             const response = yield* api
               .rest({
@@ -102,16 +118,11 @@ export const makeChecksRevalidator = Effect.gen(function* () {
               })
               .pipe(
                 Effect.catchTags({
-                  GitHubApiNotFoundError: () =>
-                    Effect.sync(() => {
-                      entry.supported = false;
-                      return null;
-                    }),
+                  GitHubApiNotFoundError: () => markUnsupported(),
                   GitHubApiResponseError: (error) =>
-                    Effect.sync(() => {
-                      entry.supported &&= !UNSUPPORTED_STATUSES.has(error.status);
-                      return null;
-                    }),
+                    UNSUPPORTED_STATUSES.has(error.status)
+                      ? markUnsupported()
+                      : Effect.succeed(null),
                 }),
               );
             if (response === null) {
