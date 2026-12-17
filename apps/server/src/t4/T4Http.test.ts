@@ -43,7 +43,10 @@ import {
 } from "../mcp/McpToolAccess.testkit.ts";
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
-import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  ThreadManagementService,
+  type ThreadManagementServiceShape,
+} from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -865,6 +868,128 @@ it.effect(
       resetClaudeAccountState();
       resetCodexAccountState();
       expect((yield* dryRun()).threads.map((t) => t.threadId)).toEqual(["thread:claude-limited"]);
+    }),
+);
+
+const operatorServices = (
+  world: ReadonlyArray<OrchestrationV2ThreadShell>,
+  threads: Partial<ThreadManagementServiceShape>,
+) =>
+  Layer.build(
+    Layer.mergeAll(
+      NodeCrypto.layer,
+      Layer.mock(EnvironmentAuth)({
+        authenticateHttpRequest: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("dashboard"),
+            subject: "dashboard",
+            method: "bearer-access-token",
+            scopes: [AuthOrchestrationOperateScope],
+          }),
+      }),
+      Layer.mock(T4Ledger.T4Ledger)({
+        world: () =>
+          Effect.succeed({
+            threads: world,
+            projects: [],
+            handoffs: [],
+            releaseManagers: new Map(),
+          } as never),
+        isReleaseManager: () => false,
+        facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+      }),
+      Layer.mock(ThreadManagementService)(threads),
+      Layer.mock(T4Delivery.T4Delivery)({}),
+    ),
+  );
+
+const antigravityLimited = (id: string, usageLimitResetAt: string): OrchestrationV2ThreadShell => ({
+  ...liveThreadShell(ThreadId.make(id)),
+  title: id,
+  providerInstanceId: ProviderInstanceId.make("antigravity"),
+  modelSelection: { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
+  status: "failed",
+  lastErrorClass: "usage_limit",
+  usageLimitResetAt,
+});
+
+it.effect(
+  "POST /api/t4/resume-limited leaves an Antigravity thread alone until the reset it named (AI-539)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* operatorServices(
+        [
+          antigravityLimited("thread:quota-out", "2099-01-01T00:00:00.000Z"),
+          antigravityLimited("thread:quota-back", "2000-01-01T00:00:00.000Z"),
+        ],
+        {},
+      );
+      const res = yield* Effect.promise(() =>
+        handler(
+          new Request("http://t4.local/api/t4/resume-limited", {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+            body: JSON.stringify({ dryRun: true }),
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+      const body = (yield* Effect.promise(() => res.json())) as {
+        threads: ReadonlyArray<{ threadId: string }>;
+      };
+      expect(body.threads.map((t) => t.threadId)).toEqual(["thread:quota-back"]);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/threads/:threadId/settle-stopped settles only a thread a usage limit stopped (AI-539)",
+  () =>
+    Effect.gen(function* () {
+      const stopped = antigravityLimited("thread:stopped", "2099-01-01T00:00:00.000Z");
+      const idle: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("thread:idle")),
+        status: "completed",
+      };
+      const dispatched: Array<{ type: string; threadId: string }> = [];
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* operatorServices([stopped, idle], {
+        getThreadShell: (id) =>
+          Effect.succeed(id === stopped.id ? stopped : id === idle.id ? idle : null),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push({
+              type: command.type,
+              threadId: "threadId" in command ? String(command.threadId) : "",
+            });
+            return {} as never;
+          }),
+      });
+      const settle = (threadId: string) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(
+              `http://t4.local/api/t4/threads/${encodeURIComponent(threadId)}/settle-stopped`,
+              { method: "POST", headers: { authorization: "Bearer fixture" } },
+            ),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as unknown };
+        });
+
+      expect(yield* settle("thread:stopped")).toEqual({
+        status: 200,
+        body: { threadId: "thread:stopped", settled: true },
+      });
+      expect(dispatched).toEqual([{ type: "thread.settle", threadId: "thread:stopped" }]);
+      expect(yield* settle("thread:idle")).toEqual({
+        status: 200,
+        body: { threadId: "thread:idle", settled: false },
+      });
+      expect((yield* settle("thread:missing")).status).toBe(404);
+      expect(dispatched).toHaveLength(1);
     }),
 );
 

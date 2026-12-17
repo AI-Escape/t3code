@@ -201,7 +201,17 @@ const blockedForItsModel = (thread: Shell, nowMs: number, anyProviderFree: boole
   if (thread.providerInstanceId === CODEX_INSTANCE_ID) {
     return everyCodexAccountUsedUp(nowMs, process.env) && anyProviderFree;
   }
-  return false;
+  return limitStillOn(thread, nowMs);
+};
+
+/**
+ * t4 (AI-539): a provider t4 has one account for (Antigravity) refuses until the reset it named,
+ * and T3's limit recovery resumes the thread then. A free Claude seat set off this sweep every
+ * 15 minutes, and each probe failed again and moved the thread back to the top of Sessions.
+ */
+const limitStillOn = (thread: Shell, nowMs: number) => {
+  const resetMs = thread.usageLimitResetAt == null ? NaN : Date.parse(thread.usageLimitResetAt);
+  return Number.isFinite(resetMs) && resetMs > nowMs;
 };
 
 const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape, nowMs: number) => {
@@ -217,7 +227,7 @@ const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape,
       ? !everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model)
       : thread.providerInstanceId === CODEX_INSTANCE_ID
         ? !everyCodexAccountUsedUp(nowMs, process.env)
-        : true,
+        : !limitStillOn(thread, nowMs),
   );
   return candidates
     .filter((thread) => !blockedForItsModel(thread, nowMs, anyProviderFree))
@@ -724,6 +734,36 @@ export const layer = Layer.mergeAll(
       if (input.keepOpen) yield* store.clearSettleRequest(threadId);
       return json({ threadId, keepOpen: input.keepOpen });
     }),
+  ),
+
+  // AI-539: the dashboard's Settle asks the session to wind itself down, which a session stopped
+  // on a usage limit cannot do - three real-time sessions stayed after Settle (2026-12-17). The
+  // user's Settle settles such a session here; any other answers `settled: false` and is told.
+  route(
+    "POST",
+    "/api/t4/threads/:threadId/settle-stopped",
+    AuthOrchestrationOperateScope,
+    (params) =>
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const ledger = yield* T4Ledger.T4Ledger;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const thread = yield* threads.getThreadShell(ThreadId.make(params.threadId ?? ""));
+        if (thread === null) return json({ error: "thread not found" }, 404);
+        const stopped = thread.status === "failed" && thread.lastErrorClass === "usage_limit";
+        if (!stopped || ledger.isReleaseManager(yield* ledger.world(), thread))
+          return json({ threadId: thread.id, settled: false });
+        const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
+        yield* threads.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make(`t4:settle-stopped:${uuid}`),
+          threadId: thread.id,
+        });
+        yield* Effect.logInfo("t4 settled a limit-stopped thread for the user", {
+          threadId: thread.id,
+        });
+        return json({ threadId: thread.id, settled: true });
+      }),
   ),
 
   route("POST", "/api/t4/threads/:threadId/delete", AuthOrchestrationOperateScope, (params) =>
