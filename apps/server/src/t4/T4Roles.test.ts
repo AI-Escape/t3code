@@ -365,6 +365,14 @@ describe("t4 roles", () => {
       "exit 1: t4-probe: the command timed out",
       "timed out after 60 s",
       "the check ran past 90 seconds",
+      // AI-529: rate limits and server errors (GitHub answers a rate limit as HTTP 403).
+      "exit 1: t4-probe: gh api repos/Supermaxman/mserv/actions/runs: gh: API rate limit exceeded for user ID 1005359. If you reach out to GitHub Support for help, please include the request ID B860:31A244 (HTTP 403)",
+      "exit 1: t4-probe: gh api repos/AI-Escape/t4/actions/runs: You have exceeded a secondary rate limit (HTTP 403)",
+      "exit 1: t4-probe: Linear rate limited; try again in a minute",
+      "exit 1: t4-probe: Sentry answered HTTP 429: Too Many Requests",
+      "exit 1: t4-probe: Sentry answered HTTP 503: upstream connect error or disconnect/reset before headers",
+      "exit 1: t4-probe: gh api repos/AI-Escape/t4/actions/runs: HTTP 502: Bad Gateway",
+      "exit 1: t4-probe: the command took over 50 s",
     ]) {
       assert.isTrue(isTransientNetworkError(err), `expected transient: ${err}`);
     }
@@ -374,6 +382,8 @@ describe("t4 roles", () => {
       "exit 1: t4-probe: missing SENTRY_AUTH_TOKEN key",
       "exit 2: usars: unknown command 'chat'",
       "not the trigger JSON: error connecting to something",
+      "not the trigger JSON: API rate limit exceeded",
+      "exit 1: t4-probe: gh api repos/AI-Escape/t4/actions/runs: Resource not accessible by personal access token (HTTP 403)",
       "",
     ]) {
       assert.isFalse(isTransientNetworkError(err), `expected non-transient: ${err}`);
@@ -540,7 +550,7 @@ describe("t4 roles", () => {
       }),
   );
 
-  it.effect("notifies once if a transient network failure persists past 3 hours (AI-465)", () =>
+  it.effect("never wakes the role for a transient failure, however long it lasts (AI-529)", () =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("proj-long");
       const threadId = ThreadId.make("t4-rm-long");
@@ -550,6 +560,7 @@ describe("t4 roles", () => {
       };
       const meta = new Map<string, string>();
       const delivered: Array<T4DeliverInput> = [];
+      let probeError = "t4-probe: cannot reach host: Could not resolve host: typo.invalid";
 
       const roleRow: T4RoleRow = {
         id: "role-rm-proj-long",
@@ -616,12 +627,15 @@ describe("t4 roles", () => {
         }),
         Layer.mock(ProcessRunner.ProcessRunner)({
           run: () =>
-            Effect.succeed({
-              code: 1,
-              stdout: "",
-              stderr: "t4-probe: cannot reach host: Could not resolve host: typo.invalid",
-              timedOut: false,
-            } as never),
+            Effect.sync(
+              () =>
+                ({
+                  code: 1,
+                  stdout: "",
+                  stderr: probeError,
+                  timedOut: false,
+                }) as never,
+            ),
         }),
       );
 
@@ -641,11 +655,18 @@ describe("t4 roles", () => {
           yield* sweep;
           assert.equal(delivered.length, 0);
 
-          // Past 3 hours total: notifies once.
+          // Past 3 hours, and a day later: still silent, still retrying every 15 minutes.
           yield* TestClock.adjust("20 minutes");
           yield* sweep;
-          assert.equal(delivered.length, 1);
-          assert.include(delivered[0]!.text, "Could not resolve host");
+          assert.equal(delivered.length, 0);
+          // The shared GitHub user runs out of requests (2026-12-17): GitHub says 403.
+          probeError =
+            "t4-probe: gh api repos/Supermaxman/mserv/actions/runs: gh: API rate limit exceeded for user ID 1005359. (HTTP 403)";
+          for (let i = 0; i < 96; i++) {
+            yield* TestClock.adjust("15 minutes");
+            yield* sweep;
+          }
+          assert.equal(delivered.length, 0);
         }),
         layer,
       );

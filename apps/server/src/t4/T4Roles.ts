@@ -125,7 +125,6 @@ const FAIL_NOTE_AFTER = 3;
 const FAIL_NOTE_EVERY_MS = 6 * 3600_000;
 const TRANSIENT_BACKOFF_AFTER = 3;
 const TRANSIENT_BACKOFF_MINUTES = 15;
-const TRANSIENT_NOTE_AFTER_MS = 3 * 3600_000;
 const PROBE_TIMEOUT = "60 seconds";
 const RM_COMPACT_KEY = "rm-compact-at";
 /** A project's release manager is a standing role of this kind (made by `ensureReleaseManagerRoles`). */
@@ -786,22 +785,15 @@ const tickRole = Effect.fn("t4.T4Roles.tickRole")(function* (
     .pipe(Effect.orElseSucceed(() => null));
   if (shell === null || shell.deletedAt !== null) return 0;
 
-  // Failing triggers: one note after a few failures in a row, at most every 6 h.
-  // Transient network/DNS/timeout errors back off silently for up to 3 h so a WAN outage
-  // does not wake every idle role and release manager into a dead network (AI-465).
+  // Failing triggers: one note after a few real failures in a row, at most every 6 h.
+  // Transient failures (network, DNS, timeouts, rate limits, 5xx) only back off and never wake
+  // the role: a shared GitHub rate limit woke every release manager at once, and each asked the
+  // user to turn its trigger off (AI-465, AI-529). The last error shows in Settings -> Roles.
   for (const trigger of config.triggers) {
     const state = states.get(trigger.id)!;
-    const persistentFailure = state.failures >= FAIL_NOTE_AFTER;
-    const prolongedTransient =
-      (state.transientFailures ?? 0) >= TRANSIENT_BACKOFF_AFTER &&
-      state.transientSince != null &&
-      now - msOf(state.transientSince) >= TRANSIENT_NOTE_AFTER_MS;
-    if (
-      (!persistentFailure && !prolongedTransient) ||
-      now - msOf(state.lastFailNoteAt) < FAIL_NOTE_EVERY_MS
-    )
+    if (state.failures < FAIL_NOTE_AFTER || now - msOf(state.lastFailNoteAt) < FAIL_NOTE_EVERY_MS)
       continue;
-    const count = persistentFailure ? state.failures : (state.transientFailures ?? 0);
+    const count = state.failures;
     yield* delivery
       .deliver({
         target: shell,
