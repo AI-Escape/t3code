@@ -26,6 +26,7 @@ const harness = (input: {
   answered?: boolean;
   outgoing?: ReadonlyArray<Partial<T4Store.T4Handoff>>;
   failures?: number;
+  ownerPendingRuntimeRequest?: Record<string, unknown> | null;
 }) => {
   const rm = {
     id: "t4-rm",
@@ -43,14 +44,33 @@ const harness = (input: {
     latestRunCompletedAt: DateTime.makeUnsafe(0),
     latestUserMessageAt: null,
   } as never;
+  const owner = {
+    id: "t4-owner",
+    title: "APP-1 Fix it",
+    status: "completed",
+    activeRunId: null,
+    pendingRuntimeRequest: input.ownerPendingRuntimeRequest ?? null,
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    snoozedUntil: null,
+    updatedAt: DateTime.makeUnsafe(0),
+    createdAt: DateTime.makeUnsafe(0),
+    latestRunCompletedAt: DateTime.makeUnsafe(0),
+    latestUserMessageAt: null,
+  } as never;
   const meta = new Map<string, string>();
   const delivered: Array<string> = [];
   const layer = Layer.mergeAll(
     Layer.mock(T4Ledger.T4Ledger)({
       world: () =>
         Effect.succeed({
-          threads: [rm],
-          byId: new Map([["t4-rm", rm]]),
+          threads: [rm, owner],
+          byId: new Map([
+            ["t4-rm", rm],
+            ["t4-owner", owner],
+          ]),
           releaseManagers: new Set(["t4-rm"]),
           open: [],
           live: input.answered
@@ -70,7 +90,7 @@ const harness = (input: {
                   : []),
               ],
         } as never),
-      isReleaseManager: () => true,
+      isReleaseManager: (_world, thread) => thread.id === "t4-rm",
       facts: () => ({ isReleaseManager: true, owes: 1, owedBy: 0 }),
     }),
     Layer.mock(T4Store.T4Store)({
@@ -123,13 +143,16 @@ const harness = (input: {
 };
 
 describe("t4 release guard", () => {
-  it("counts an owner unless every PR of theirs in the queue is held for the user", () => {
+  it("counts an owner unless every PR of theirs in the queue is explicitly user-paused", () => {
     expect(T4ReleaseGuard.onlyHeld([], "o")).toBe(false);
-    expect(T4ReleaseGuard.onlyHeld([{ ownerThreadId: "o", state: "held" }], "o")).toBe(true);
+    expect(T4ReleaseGuard.onlyHeld([{ ownerThreadId: "o", state: "held" }], "o")).toBe(false);
+    expect(
+      T4ReleaseGuard.onlyHeld([{ ownerThreadId: "o", state: "held", userPause: true }], "o"),
+    ).toBe(true);
     expect(
       T4ReleaseGuard.onlyHeld(
         [
-          { ownerThreadId: "o", state: "held" },
+          { ownerThreadId: "o", state: "held", userPause: true },
           { ownerThreadId: "o", state: "merged" },
         ],
         "o",
@@ -138,7 +161,7 @@ describe("t4 release guard", () => {
     expect(
       T4ReleaseGuard.onlyHeld(
         [
-          { ownerThreadId: "o", state: "held" },
+          { ownerThreadId: "o", state: "held", userPause: true },
           { ownerThreadId: "o", state: "shipped" },
         ],
         "o",
@@ -175,7 +198,7 @@ describe("t4 release guard", () => {
           { wakeInMs: 3 * 24 * HOUR },
           { awaiting: true },
           { running: true },
-          { queue: [{ ownerThreadId: "t4-owner", state: "held" as const }] },
+          { queue: [{ ownerThreadId: "t4-owner", state: "held" as const, userPause: true }] },
         ],
         (input) => {
           const h = harness(input);
@@ -277,7 +300,7 @@ it.effect(
     const queue: Partial<T4Store.T4ReleaseRow>[] = [
       { pr: 6273, state: "merged", ownerThreadId: "t4-owner", updatedAt: "1970-01-01T00:00:00Z" },
       { pr: 6285, state: "queued", ownerThreadId: "t4-owner", updatedAt: "1970-01-01T01:00:00Z" },
-      { pr: 6310, state: "held", ownerThreadId: "t4-owner" },
+      { pr: 6310, state: "held", userPause: true, ownerThreadId: "t4-owner" },
     ];
     const h = harness({ queue, running: true, watching: true, wakeInMs: HOUR, awaiting: true });
     return h.run(
@@ -406,3 +429,129 @@ it.effect("counts both handoff directions once from the latest assignment", () =
     }) as never,
   );
 });
+
+it.effect(
+  "wakes for ready holds and legacy bare holds even when the owner has an open secret or message card (AI-500)",
+  () => {
+    const queue: Partial<T4Store.T4ReleaseRow>[] = [
+      {
+        pr: 6736,
+        projectId: "app",
+        ownerThreadId: "t4-owner",
+        state: "held",
+        updatedAt: "1970-01-01T00:00:00Z",
+        dependency: {
+          id: "dep-6736",
+          managerThreadId: "t4-rm",
+          nextAction: "Check #6736 after #6605 ships",
+          since: "1970-01-01T00:00:00Z",
+          blockedBy: { pr: 6605, project: "app" },
+          outcome: "shipped",
+          resolvedAt: "1970-01-01T00:00:00Z",
+        },
+      },
+      // Legacy bare-held PR with an open handoff and neither dependency nor userPause.
+      {
+        pr: 6480,
+        projectId: "app",
+        ownerThreadId: "t4-owner",
+        state: "held",
+        updatedAt: "1970-01-01T00:00:00Z",
+      },
+    ];
+    const h = harness({
+      queue,
+      watching: true,
+      ownerPendingRuntimeRequest: {
+        id: "secret-1",
+        kind: "user_input",
+        blocking: true,
+        userOnly: true,
+      },
+    });
+    return h.run(
+      Effect.gen(function* () {
+        // Delayed by 16 hours before sweep runs: fires ready once, not immediately followed by reminder.
+        yield* TestClock.adjust("16 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]).toContain("#6736: #6605 shipped");
+        expect(h.delivered[0]).toContain(
+          "Untracked hold: #6480 held without blockedBy or userPause",
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        // 2 hours after ready was delivered, reminder fires once.
+        yield* TestClock.adjust("2 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(2);
+      }) as never,
+    );
+  },
+);
+
+it.effect(
+  "stops 2h churn for actively tracked PR-blocked holds while surfacing deadlocked bare-held blockers immediately (AI-500)",
+  () => {
+    const d = {
+      managerThreadId: "t4-rm",
+      nextAction: "Assign migration slot",
+      since: "1970-01-01T00:00:00Z",
+    };
+    const queue: Partial<T4Store.T4ReleaseRow>[] = [
+      {
+        pr: 6346,
+        projectId: "app",
+        state: "queued",
+        updatedAt: "1970-01-01T00:00:00Z",
+      },
+      // Blocked on an actively tracked PR: daily summary only, no 2h churn.
+      {
+        pr: 6351,
+        projectId: "app",
+        state: "held",
+        updatedAt: "1970-01-01T00:00:00Z",
+        dependency: { ...d, id: "dep-6351", blockedBy: { pr: 6346, project: "app" } },
+      },
+      // Legacy bare-held blocker deadlocking a downstream PR: wake immediately.
+      {
+        pr: 6537,
+        projectId: "app",
+        state: "held",
+        updatedAt: "1970-01-01T00:00:00Z",
+      },
+      {
+        pr: 6542,
+        projectId: "app",
+        state: "held",
+        updatedAt: "1970-01-01T00:00:00Z",
+        dependency: { ...d, id: "dep-6542", blockedBy: { pr: 6537, project: "app" } },
+      },
+    ];
+    const h = harness({ queue, answered: true, watching: true });
+    return h.run(
+      Effect.gen(function* () {
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]).toContain("#6542");
+        expect(h.delivered[0]).toContain("blocker #6537 is held without blockedBy or userPause");
+        expect(h.delivered[0]).not.toContain("#6351");
+        // Chain the bare-held blocker onto the active queue with an explicit dependency.
+        queue[2] = {
+          ...queue[2],
+          dependency: { ...d, id: "dep-6537", blockedBy: { pr: 6351, project: "app" } },
+        };
+        // At 3 hours: actively tracked PR-blocked holds should not churn with 2h reminders.
+        yield* TestClock.adjust("3 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        // At 25 hours: grouped into the daily summary.
+        yield* TestClock.adjust("22 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(2);
+        expect(h.delivered[1]).toContain("Open over 24 hours: #6351");
+      }) as never,
+    );
+  },
+);

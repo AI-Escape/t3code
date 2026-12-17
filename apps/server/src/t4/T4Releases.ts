@@ -15,7 +15,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { userMessageText } from "./T4ThreadContext.ts";
-import { ago, hasBlockingRuntimeRequest, isRetired, shortId, stateOf } from "./T4Threads.ts";
+import { ago, hasBlockingRuntimeRequest, isRetired, isSnoozed, shortId } from "./T4Threads.ts";
 
 type Row = T4Store.T4ReleaseRow;
 
@@ -45,7 +45,8 @@ export const describeHold = (row: Row) => {
 
 const priority = (row: Row, now: number) => {
   if (row.dependency) return dueAt(row.dependency) > now ? 4 : row.dependency.outcome ? 0 : 2;
-  return row.state === "held" ? 5 : row.state === "failed" || row.state === "queued" ? 1 : 3;
+  if (row.state === "held") return row.userPause ? 5 : 2;
+  return row.state === "failed" || row.state === "queued" ? 1 : 3;
 };
 
 /** When the row reached its current state. */
@@ -127,14 +128,17 @@ export const releaseManagerBriefFor = Effect.fn("t4.releaseManagerBriefFor")(fun
 
 export const dependencyFields = (row: Row) => {
   const d = row.dependency;
-  return d
-    ? {
-        blockedBy: d.blockedBy,
-        nextAction: d.nextAction,
-        managerThreadId: d.managerThreadId,
-        outcome: d.outcome,
-      }
-    : {};
+  return {
+    ...(row.userPause ? { userPause: true } : {}),
+    ...(d
+      ? {
+          blockedBy: d.blockedBy,
+          nextAction: d.nextAction,
+          managerThreadId: d.managerThreadId,
+          outcome: d.outcome,
+        }
+      : {}),
+  };
 };
 
 /** A queue row as release_queue returns it by default: ~200 bytes. */
@@ -245,7 +249,7 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
       notes.push(`Closed recipient for #${first.pr}, notice retired`);
       continue;
     }
-    if (hasBlockingRuntimeRequest(target) || stateOf(target, now) === "snoozed") continue;
+    if (hasBlockingRuntimeRequest(target) || isSnoozed(target, now)) continue;
     const prs = rows.map((r) => r.pr);
     const manager = managers.get(first.projectId) ?? first.sender ?? undefined;
     let text: string;

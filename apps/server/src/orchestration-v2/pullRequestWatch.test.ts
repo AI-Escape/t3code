@@ -1240,4 +1240,72 @@ describe("evaluatePullRequestWatch", () => {
       ["no-checks"],
     );
   });
+
+  it("reports a fast ci_rerun repeat failure on the same head when the job URL changes (AI-500)", () => {
+    const attempt1 = {
+      ...check("Verify core", "failure"),
+      url: "https://github.com/AI-Escape/t4/actions/runs/49897390705/job/153774452656",
+    };
+    const attempt2 = {
+      ...check("Verify core", "failure"),
+      url: "https://github.com/AI-Escape/t4/actions/runs/49897390705/job/153803115895",
+    };
+    const webOk = {
+      ...check("Verify web", "success"),
+      url: "https://github.com/AI-Escape/t4/actions/runs/49897390705/job/153803120575",
+    };
+
+    const first = evaluatePullRequestWatch(
+      watch({ headSha: "035a4ff153513cb4b33e3d0b8f28fed3e0b7d42b" }),
+      detail({
+        headSha: "035a4ff153513cb4b33e3d0b8f28fed3e0b7d42b",
+        checks: [attempt1, webOk],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(
+      first.changes.map((c) => c.kind),
+      ["checks-failed", "checks-finished"],
+    );
+    assert.deepEqual(first.next.failedCheckKeys, [attempt1.url]);
+
+    // Early poll right after ci_rerun still seeing attempt 1 does not double-fire.
+    const stalePoll = evaluatePullRequestWatch(
+      first.next,
+      detail({
+        headSha: "035a4ff153513cb4b33e3d0b8f28fed3e0b7d42b",
+        checks: [attempt1, webOk],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(stalePoll.changes, []);
+
+    // Fast 22s rerun finishes as failure with a new job URL before any pending poll -> wakes!
+    const fastRerunFail = evaluatePullRequestWatch(
+      stalePoll.next,
+      detail({
+        headSha: "035a4ff153513cb4b33e3d0b8f28fed3e0b7d42b",
+        checks: [attempt2, webOk],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(
+      fastRerunFail.changes.map((c) => c.kind),
+      ["checks-failed", "checks-finished"],
+    );
+    assert.deepEqual(fastRerunFail.next.failedCheckKeys, [attempt2.url]);
+
+    // Subsequent poll of attempt 2 stays quiet.
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        fastRerunFail.next,
+        detail({
+          headSha: "035a4ff153513cb4b33e3d0b8f28fed3e0b7d42b",
+          checks: [attempt2, webOk],
+        }),
+        noRemarks,
+      ).changes,
+      [],
+    );
+  });
 });

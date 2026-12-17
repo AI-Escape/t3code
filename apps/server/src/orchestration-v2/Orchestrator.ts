@@ -5972,6 +5972,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ...(existing.endedWatch && {
                         headSha: existing.endedWatch.headSha,
                         failedChecks: existing.endedWatch.failedChecks,
+                        ...(existing.endedWatch.failedCheckKeys !== undefined && {
+                          failedCheckKeys: existing.endedWatch.failedCheckKeys,
+                        }),
                         passed: existing.endedWatch.passed,
                         passedChecks: existing.endedWatch.passedChecks,
                         conflicting: existing.endedWatch.conflicting,

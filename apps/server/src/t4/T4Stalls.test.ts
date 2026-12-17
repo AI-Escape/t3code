@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   SUPERSEDED_COMMAND_SILENCE_MINUTES,
+  isStallEligible,
   stallDecision,
   turnSilentMinutes,
   type StallTurnItem,
@@ -180,5 +181,46 @@ describe("turnSilentMinutes (AI-424)", () => {
   it("uses runStartedAt when the run has no items yet", () => {
     expect(silent([], 16)).toBe(16);
     expect(silent([], 10)).toBeUndefined();
+  });
+
+  it("keeps stall recovery active when a running thread only has a non-blocking secret or message card (AI-500)", () => {
+    const base = {
+      activeRunId: "run:1" as never,
+      status: "running" as const,
+    };
+    expect(
+      isStallEligible({
+        ...base,
+        pendingRuntimeRequest: {
+          id: "secret-1" as never,
+          kind: "user_input",
+          createdAt: utcAt(60),
+          blocking: true,
+          userOnly: true,
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isStallEligible({
+        ...base,
+        pendingRuntimeRequest: {
+          id: "msg-card" as never,
+          kind: "user_input",
+          createdAt: utcAt(5),
+          blocking: false,
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isStallEligible({
+        ...base,
+        pendingRuntimeRequest: {
+          id: "approval-1" as never,
+          kind: "command",
+          createdAt: utcAt(5),
+          blocking: true,
+        },
+      }),
+    ).toBe(false);
   });
 });

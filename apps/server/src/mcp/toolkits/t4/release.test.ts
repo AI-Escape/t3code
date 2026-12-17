@@ -888,11 +888,27 @@ it.effect(
       const event = { pr: 6332, ...slot, blockedBy: { event: "slot 12" } };
       const ready = yield* call(RM, "release_queue", { prs: [event] });
       expect(ready.body.entries[0]).toMatchObject({ ...event, outcome: "cleared" });
+      // Note-only update on an operational hold preserves its dependency instead of wiping it (AI-500).
       yield* call(RM, "release_queue", {
-        prs: [{ pr: 6332, state: "held", note: "Wait for approval" }],
+        prs: [{ pr: 6332, state: "held", note: "Updated hold note" }],
+      });
+      const preserved = yield* store.releaseQueue({ projectId });
+      expect(preserved.find((row) => row.pr === 6332)?.dependency?.outcome).toBe("cleared");
+      expect(preserved.find((row) => row.pr === 6332)?.note).toBe("Updated hold note");
+
+      // New ambiguous bare held (no blockedBy/nextAction, no userPause) is refused.
+      expect(
+        (yield* call(RM, "release_queue", { prs: [{ pr: 6999, state: "held", note: "bare" }] }))
+          .isError,
+      ).toBe(true);
+
+      // Explicit userPause replaces the operational hold with a quiet human pause.
+      yield* call(RM, "release_queue", {
+        prs: [{ pr: 6332, state: "held", userPause: true, note: "Wait for approval" }],
       });
       const rows = yield* store.releaseQueue({ projectId });
       expect(rows.find((row) => row.pr === 6332)?.dependency).toBeUndefined();
+      expect(rows.find((row) => row.pr === 6332)?.userPause).toBe(true);
       expect(rows.find((row) => row.pr === 6305)?.dependency?.outcome).toBe("shipped");
     }).pipe(Effect.provide(layer)),
 );

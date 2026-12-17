@@ -20,7 +20,7 @@ import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ProviderActivity from "./providerActivity.ts";
 import * as T4Store from "./T4Store.ts";
-import { isRunning, shortId } from "./T4Threads.ts";
+import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
 
 const TOOL_ITEM_TYPES = new Set([
   "command_execution",
@@ -124,12 +124,16 @@ const pushUser = Effect.fn("t4.T4Stalls.pushUser")(function* (title: string, mes
 });
 
 /** Minutes the thread's running turn has been silent, or undefined if it isn't stalled. */
+export const isStallEligible = (
+  thread: Pick<OrchestrationV2ThreadShell, "activeRunId" | "status" | "pendingRuntimeRequest">,
+): boolean =>
+  isRunning(thread) && !hasBlockingRuntimeRequest(thread) && thread.activeRunId !== null;
+
 const silentMinutes = Effect.fn("t4.silentMinutes")(function* (
   thread: OrchestrationV2ThreadShell,
   silenceMinutes: number,
 ) {
-  if (!isRunning(thread) || thread.pendingRuntimeRequest !== null || thread.activeRunId === null)
-    return undefined;
+  if (!isStallEligible(thread) || thread.activeRunId === null) return undefined;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const records = yield* threads
     .getProjectThreadRecords(

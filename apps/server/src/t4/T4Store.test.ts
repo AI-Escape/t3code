@@ -636,4 +636,82 @@ describe("T4Store", () => {
         assert.equal((yield* store.openHandoffs(["owner2"])).length, 1);
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "preserves dependency id, clock, and outcome when nextAction or note is edited on the same blocker, and persists explicit userPause (AI-500)",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const first = yield* store.updateRelease({
+          projectId: "p",
+          pr: 6480,
+          state: "held",
+          ownerThreadId: "owner",
+          at: "2026-12-16T00:00:00Z",
+          note: "Initial note",
+          dependency: {
+            managerThreadId: "rm",
+            blockedBy: { pr: 6486, project: "p" },
+            nextAction: "Check head and assign slot",
+          },
+        });
+        assert.isDefined(first.dependency);
+        const origId = first.dependency!.id;
+
+        // Rewording nextAction for the same blocker keeps id and since (no 2h timer reset).
+        const reworded = yield* store.updateRelease({
+          projectId: "p",
+          pr: 6480,
+          state: "held",
+          ownerThreadId: "owner",
+          at: "2026-12-16T02:00:00Z",
+          dependency: {
+            managerThreadId: "rm",
+            blockedBy: { pr: 6486, project: "p" },
+            nextAction: "Read live DB head, refresh main, assign slot",
+          },
+        });
+        assert.equal(reworded.dependency?.id, origId);
+        assert.equal(reworded.dependency?.since, "2026-12-16T00:00:00Z");
+        assert.equal(
+          reworded.dependency?.nextAction,
+          "Read live DB head, refresh main, assign slot",
+        );
+
+        // Editing note alone on a held row preserves its existing dependency.
+        const noteOnly = yield* store.updateRelease({
+          projectId: "p",
+          pr: 6480,
+          state: "held",
+          note: "Updated dashboard note",
+          at: "2026-12-16T03:00:00Z",
+        });
+        assert.equal(noteOnly.dependency?.id, origId);
+        assert.equal(noteOnly.note, "Updated dashboard note");
+        assert.isUndefined(noteOnly.userPause);
+
+        // Explicit userPause replaces dependency and persists across reads.
+        const paused = yield* store.updateRelease({
+          projectId: "p",
+          pr: 6480,
+          state: "held",
+          userPause: true,
+          note: "Paused at Max's request",
+          at: "2026-12-16T04:00:00Z",
+        });
+        assert.isUndefined(paused.dependency);
+        assert.equal(paused.userPause, true);
+        const listed = yield* store.releaseQueue({ projectId: "p" });
+        assert.equal(listed.find((r) => r.pr === 6480)?.userPause, true);
+
+        // Moving back to queued clears userPause.
+        const resumed = yield* store.updateRelease({
+          projectId: "p",
+          pr: 6480,
+          state: "queued",
+          at: "2026-12-16T05:00:00Z",
+        });
+        assert.isUndefined(resumed.userPause);
+      }).pipe(Effect.provide(layer)),
+  );
 });
