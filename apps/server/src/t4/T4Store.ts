@@ -115,6 +115,7 @@ export interface ReleaseNotice extends ReleaseKey {
 
 export interface T4ReleaseRow {
   readonly dependency?: Dependency | undefined;
+  readonly userPause?: boolean | undefined;
   readonly projectId: string;
   readonly pr: number;
   readonly title: string | null;
@@ -137,6 +138,7 @@ export interface T4ReleaseUpdate {
   readonly dependency?:
     | Pick<Dependency, "blockedBy" | "nextAction" | "managerThreadId">
     | undefined;
+  readonly userPause?: boolean | undefined;
   readonly notice?: Notice | undefined;
   /** Compare again inside the transaction after the watch's GitHub requests. */
   readonly observed?: T4ReleaseRow | null;
@@ -203,9 +205,18 @@ export const applyReleaseUpdate = (
     target === "merged"
       ? state === "merged" || state === "staging" || state === "shipped"
       : state === "staging" || state === "shipped";
+  const keepHold = state === "held" && update.dependency === undefined && update.userPause !== true;
   return {
     ...base,
-    dependency: update.state === undefined ? base.dependency : undefined,
+    dependency: keepHold ? base.dependency : undefined,
+    userPause:
+      state !== "held"
+        ? undefined
+        : update.userPause === true
+          ? true
+          : update.dependency !== undefined
+            ? undefined
+            : base.userPause,
     state,
     title: update.title ?? base.title,
     ownerThreadId: update.ownerThreadId ?? base.ownerThreadId,
@@ -533,6 +544,7 @@ interface ReleaseDbRow {
   readonly staged_at: string | null;
   readonly shipped_at: string | null;
   readonly dependency: string | null;
+  readonly user_pause?: number | null | undefined;
   readonly deployed_sha: string | null;
   readonly release_id: string | null;
   readonly deployed_at: string | null;
@@ -543,6 +555,7 @@ const releaseOf = (row: ReleaseDbRow): T4ReleaseRow => ({
   projectId: row.project_id,
   pr: Number(row.pr),
   ...(row.dependency ? { dependency: decodeDependency(row.dependency) } : {}),
+  ...(row.user_pause ? { userPause: true } : {}),
   title: row.title,
   ownerThreadId: row.owner_thread_id,
   ownerTitle: row.owner_title,
@@ -1100,11 +1113,18 @@ const make = Effect.gen(function* () {
           if (
             prev &&
             prev.managerThreadId === request.managerThreadId &&
-            prev.nextAction === request.nextAction &&
             existing?.ownerThreadId === row.ownerThreadId &&
             encodeBlocker(prev.blockedBy) === encodeBlocker(blocker)
           ) {
-            row = { ...row, dependency: prev };
+            // Rewording nextAction or refreshing a note on the same blocker keeps the
+            // original dependency id, clock, and resolved outcome so the 2h guard cannot loop (AI-500).
+            row = {
+              ...row,
+              dependency:
+                prev.nextAction === request.nextAction
+                  ? prev
+                  : { ...prev, nextAction: request.nextAction },
+            };
           } else {
             const outcome =
               "pr" in blocker
@@ -1139,12 +1159,13 @@ const make = Effect.gen(function* () {
         yield* sql`
           INSERT OR REPLACE INTO t4_release_queue
             (project_id, pr, title, owner_thread_id, owner_title, issue, state, commit_sha, note,
-             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at, deployed_sha, dependency)
+             queued_at, merged_at, staged_at, shipped_at, updated_at, release_id, deployed_at, deployed_sha, dependency, user_pause)
           VALUES (${row.projectId}, ${row.pr}, ${row.title}, ${row.ownerThreadId}, ${row.ownerTitle},
                   ${row.issue}, ${row.state}, ${row.commitSha}, ${row.note}, ${row.queuedAt},
                   ${row.mergedAt}, ${row.stagedAt}, ${row.shippedAt}, ${row.updatedAt},
                   ${row.releaseId ?? null}, ${shipment?.deployedAt ?? null}, ${row.deployedSha ?? null},
-                  ${row.dependency ? encodeDependency(row.dependency) : null})
+                  ${row.dependency ? encodeDependency(row.dependency) : null},
+                  ${row.userPause ? 1 : 0})
         `;
         if (
           row.state === "shipped" &&

@@ -1,5 +1,5 @@
 /** t4 fork: a hold belongs to a PR. A thread may owe several releases and be busy on another. */
-import { ThreadId } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
@@ -11,20 +11,30 @@ import { describeHold, dueAt, prOfHandoff } from "./T4Releases.ts";
 import { releaseMerges } from "./T4ReleaseWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Store from "./T4Store.ts";
-import { isRetired, isRunning, lastActivityMs, stateOf } from "./T4Threads.ts";
+import {
+  hasBlockingRuntimeRequest,
+  isRetired,
+  isRunning,
+  isSnoozed,
+  lastActivityMs,
+} from "./T4Threads.ts";
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 type Row = T4Store.T4ReleaseRow;
 
+const rmHasNonSecretCard = (t: {
+  readonly pendingRuntimeRequest?: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
+}) => t.pendingRuntimeRequest != null && t.pendingRuntimeRequest.userOnly !== true;
+
 export const onlyHeld = (
-  queue: ReadonlyArray<Pick<Row, "ownerThreadId" | "state" | "dependency">>,
+  queue: ReadonlyArray<Pick<Row, "ownerThreadId" | "state" | "dependency" | "userPause">>,
   ownerThreadId: string,
 ) => {
   const mine = queue.filter(
     (row) => row.ownerThreadId === ownerThreadId && row.state !== "shipped",
   );
-  return mine.length > 0 && mine.every((row) => row.state === "held" && !row.dependency);
+  return mine.length > 0 && mine.every((row) => row.state === "held" && row.userPause === true);
 };
 
 interface Obligation {
@@ -32,11 +42,34 @@ interface Obligation {
   readonly label: string;
   readonly since: number;
   readonly ready: boolean;
+  readonly dailyOnly?: boolean;
 }
+
+const loadBlockers = Effect.fn("t4.T4ReleaseGuard.loadBlockers")(function* (
+  projectId: string | undefined,
+  queue: ReadonlyArray<Row>,
+) {
+  const store = yield* T4Store.T4Store;
+  const map = new Map<string, Row>();
+  for (const row of queue) map.set(`${row.projectId}:${row.pr}`, row);
+  const extraProjects = new Set<string>();
+  for (const row of queue) {
+    const b = row.dependency?.blockedBy;
+    if (b && "pr" in b && b.project !== projectId && b.project !== row.projectId) {
+      extraProjects.add(b.project);
+    }
+  }
+  for (const pid of extraProjects) {
+    const other = yield* store.releaseQueue({ projectId: pid });
+    for (const row of other) map.set(`${row.projectId}:${row.pr}`, row);
+  }
+  return map;
+});
 
 const obligations = (
   manager: string,
   queue: ReadonlyArray<Row>,
+  blockers: ReadonlyMap<string, Row>,
   world: T4Ledger.T4World,
   scheduled: ReadonlyArray<{ threadId: string; text: string }>,
   merged: ReadonlyMap<number, number>,
@@ -46,10 +79,7 @@ const obligations = (
   const list: Obligation[] = [];
   const paused = (id: string | null) => {
     const owner = id ? world.byId.get(id) : undefined;
-    return (
-      owner &&
-      (isRetired(owner) || owner.pendingRuntimeRequest || stateOf(owner, now) === "snoozed")
-    );
+    return owner && (isRetired(owner) || hasBlockingRuntimeRequest(owner) || isSnoozed(owner, now));
   };
   const future = (pr: number, owner?: string | null) =>
     scheduled.some(
@@ -62,11 +92,51 @@ const obligations = (
     if (!d || d.managerThreadId !== manager || paused(row.ownerThreadId) || dueAt(d) > now)
       continue;
     if (future(row.pr, row.ownerThreadId)) continue;
+    if (d.outcome) {
+      list.push({
+        key: `hold:${d.id}:${d.outcome}`,
+        label: `#${row.pr}: ${describeHold(row)}`,
+        since: dueAt(d),
+        ready: true,
+      });
+      continue;
+    }
+    if ("pr" in d.blockedBy) {
+      const blockedPr = d.blockedBy.pr;
+      const blocker =
+        blockers.get(`${d.blockedBy.project}:${blockedPr}`) ??
+        (row.projectId === undefined ? queue.find((r) => r.pr === blockedPr) : undefined);
+      const bareHeld =
+        blocker !== undefined &&
+        blocker.state === "held" &&
+        !blocker.dependency &&
+        !blocker.userPause;
+      const untracked = blocker === undefined || blocker.state === "shipped";
+      if (bareHeld || untracked) {
+        list.push({
+          key: `hold:${d.id}:blocked-untracked`,
+          label: `#${row.pr}: ${describeHold(row)} (blocker #${d.blockedBy.pr} is ${bareHeld ? "held without blockedBy or userPause" : blocker?.state === "shipped" ? "already shipped" : "not in release_queue"})`,
+          since: dueAt(d),
+          ready: true,
+        });
+      } else {
+        // Blocker PR is open and tracked in release_queue: T3 wakes immediately when it ships
+        // or drops, so only check daily instead of churning every 2 hours (AI-500).
+        list.push({
+          key: `hold:${d.id}:pending`,
+          label: `#${row.pr}: ${describeHold(row)}`,
+          since: dueAt(d),
+          ready: false,
+          dailyOnly: true,
+        });
+      }
+      continue;
+    }
     list.push({
-      key: `hold:${d.id}:${d.outcome ?? "pending"}`,
+      key: `hold:${d.id}:pending`,
       label: `#${row.pr}: ${describeHold(row)}`,
       since: dueAt(d),
-      ready: !!d.outcome,
+      ready: false,
     });
   }
   // Only release assignments to the recorded owner count. A done + ask
@@ -109,13 +179,22 @@ const obligations = (
     }
     for (const row of mine) {
       if (
-        row.state === "held" ||
         row.state === "shipped" ||
+        (row.state === "held" && (row.dependency !== undefined || row.userPause === true)) ||
         future(row.pr, row.ownerThreadId) ||
         assignments.has(row.pr)
       )
         continue;
       const since = Date.parse(row.updatedAt);
+      if (row.state === "held") {
+        list.push({
+          key: `bare-hold:${row.pr}:${row.ownerThreadId}:${since}`,
+          since,
+          ready: true,
+          label: `#${row.pr} held without blockedBy or userPause (${entry.fromTitle}): record blockedBy + nextAction, userPause: true, or advance`,
+        });
+        continue;
+      }
       list.push({
         key: `pr:${row.pr}:${row.ownerThreadId}:${since}`,
         since,
@@ -160,8 +239,8 @@ export const sweep = Effect.gen(function* () {
       ledger.isReleaseManager(world, thread) &&
       (assigned.get(thread.projectId) ?? thread.id) === thread.id &&
       !isRetired(thread) &&
-      !thread.pendingRuntimeRequest &&
-      stateOf(thread, now) !== "snoozed",
+      !rmHasNonSecretCard(thread) &&
+      !isSnoozed(thread, now),
   );
   if (!managers.length) return;
   const watching = yield* runWatch.watchingThreads;
@@ -179,7 +258,16 @@ export const sweep = Effect.gen(function* () {
   const future = upcoming(tasks);
   for (const rm of managers) {
     const queue = yield* store.releaseQueue({ projectId: rm.projectId });
-    const items = obligations(rm.id, queue, world, future, yield* releaseMerges(queue), now);
+    const blockers = yield* loadBlockers(rm.projectId, queue);
+    const items = obligations(
+      rm.id,
+      queue,
+      blockers,
+      world,
+      future,
+      yield* releaseMerges(queue),
+      now,
+    );
     if (!items.length) continue;
     const prefix = `release-guard:${rm.id}`;
     const dailyKey = prefix + ":daily";
@@ -194,21 +282,27 @@ export const sweep = Effect.gen(function* () {
     const due = items.flatMap((item) => {
       const last = marks.get(prefix + ":" + item.key);
       const age = now - item.since;
+      const isReadyMark = last === "ready" || last?.startsWith("ready:") === true;
+      const readyAt = last?.startsWith("ready:") ? Number(last.slice(6)) : item.since;
+      const reminderAge = isReadyMark ? now - Math.max(item.since, readyAt) : age;
       const phase =
         item.ready && !last
           ? "ready"
           : age >= DAY
-            ? daily
+            ? daily && (!isReadyMark || reminderAge >= 2 * HOUR)
               ? "daily"
               : undefined
-            : age >= 2 * HOUR && (!last || last === "ready")
+            : !item.dailyOnly && reminderAge >= 2 * HOUR && (!last || isReadyMark)
               ? "reminder"
               : undefined;
       return phase ? [{ ...item, phase }] : [];
     });
     // Preserve fast recovery for a newly abandoned handoff with no wake at all.
     const early = items.filter(
-      (item) => !item.key.startsWith("hold:") && now - item.since < 2 * HOUR,
+      (item) =>
+        !item.key.startsWith("hold:") &&
+        !item.key.startsWith("bare-hold:") &&
+        now - item.since < 2 * HOUR,
     );
     const abandoned =
       !due.length &&
@@ -226,27 +320,29 @@ export const sweep = Effect.gen(function* () {
         due
           .map(
             (item) =>
-              `- ${item.phase === "daily" ? "Open over 24 hours" : item.phase === "ready" ? "Dependency changed" : "No progress for 2 hours"}: ${item.label}`,
+              `- ${item.phase === "daily" ? "Open over 24 hours" : item.phase === "ready" ? (item.key.startsWith("bare-hold:") ? "Untracked hold" : "Dependency changed") : "No progress for 2 hours"}: ${item.label}`,
           )
           .join("\n");
     const fresh = yield* threads.getThreadShell(ThreadId.make(rm.id));
     if (
       !fresh ||
       isRetired(fresh) ||
-      fresh.pendingRuntimeRequest ||
-      stateOf(fresh, now) === "snoozed" ||
+      rmHasNonSecretCard(fresh) ||
+      isSnoozed(fresh, now) ||
       (isRunning(fresh) && abandoned)
     )
       continue;
     const stillCurrent = Effect.gen(function* () {
       const latest = yield* ledger.world();
       const current = yield* store.releaseQueue({ projectId: rm.projectId });
+      const currentBlockers = yield* loadBlockers(rm.projectId, current);
       const assignedTo = (yield* store.releaseManagers()).get(rm.projectId);
       if (!ledger.isReleaseManager(latest, fresh) || (assignedTo && assignedTo !== rm.id))
         return false;
       const valid = obligations(
         rm.id,
         current,
+        currentBlockers,
         latest,
         upcoming((yield* scheduled.list()).tasks),
         yield* releaseMerges(current),
@@ -282,6 +378,10 @@ export const sweep = Effect.gen(function* () {
     if (!sent) continue;
     yield* store.setMeta(prefix, String(now));
     if (due.some((item) => item.phase === "daily")) yield* store.setMeta(dailyKey, String(now));
-    for (const item of due) yield* store.setMeta(prefix + ":" + item.key, item.phase);
+    for (const item of due)
+      yield* store.setMeta(
+        prefix + ":" + item.key,
+        item.phase === "ready" ? `ready:${now}` : item.phase,
+      );
   }
 }).pipe(Effect.ignoreCause({ log: true }));

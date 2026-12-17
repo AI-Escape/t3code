@@ -423,6 +423,7 @@ const ReleaseDependency = {
   nextAction: Schema.optional(Schema.String),
   managerThreadId: Schema.optional(Schema.String),
   outcome: Schema.optional(Schema.String),
+  userPause: Schema.optional(Schema.Boolean),
 };
 
 const ReleaseEntry = Schema.Struct({
@@ -458,8 +459,8 @@ const ReleaseQueueTool = Tool.make("release_queue", {
   description: [
     "Read open PRs oldest first. Managers see the project, others see their own and waits. An owner handoff naming a PR queues it.",
     "waitFor a PR in any project. Continue if already live, else end your turn. stopWaiting cancels. Owners and waiters hear shipped or dropped once.",
-    "Only the manager writes prs. Plain held pauses for a person. For operational holds use held with blockedBy {pr, project?} or {event, notBefore?} (unique name, optional ISO time) and nextAction. Signal the event with clearedEvent. Recheck on wake. No merge approval is implied.",
-    "Shipped means live in production. Dropped removes a PR. Staging and failed are silent. Ask the owner for fixes via t3_handoff. Feature merges tell the owner, branch thread and waiters. notify false records only.",
+    "Only the manager writes prs. Held needs blockedBy {pr, project?} or {event, notBefore?} + nextAction, or userPause: true for human pauses (note-only keeps an existing hold). Clear events with clearedEvent. Recheck on wake; no merge approval.",
+    "Shipped = live in prod. Dropped removes a PR. Staging/failed are silent; ask owners via t3_handoff. Feature merges notify owner, branch thread and waiters. notify: false records only.",
   ].join(" "),
   parameters: Schema.Struct({
     prs: Schema.optional(
@@ -469,6 +470,7 @@ const ReleaseQueueTool = Tool.make("release_queue", {
           state: ReleaseState,
           blockedBy: Schema.optional(ReleaseBlocker),
           nextAction: Schema.optional(Schema.String),
+          userPause: Schema.optional(Schema.Boolean),
           owner: Schema.optional(
             ThreadRef.annotate({ description: "Owning thread, if t4 doesn't know it." }),
           ),

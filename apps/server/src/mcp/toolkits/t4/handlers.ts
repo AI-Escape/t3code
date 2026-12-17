@@ -1181,15 +1181,46 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           return yield* invalid("Only this project's current release manager can record releases.");
         if (input.clearedEvent !== undefined && (!cleared || cleared.length > 200))
           return yield* invalid("Use a unique event name of 1–200 characters.");
+        const needsExisting = updates.some(
+          (u) => u.state === "held" && !u.blockedBy && u.nextAction === undefined && !u.userPause,
+        );
+        const existingByPr = needsExisting
+          ? new Map(
+              (yield* store
+                .releaseQueue({ projectId: me.projectId })
+                .pipe(Effect.mapError(ledgerUnavailable))).map((row) => [row.pr, row] as const),
+            )
+          : new Map<number, T4Store.T4ReleaseRow>();
         const seen = new Set<number>();
         for (const update of updates) {
-          const { pr, blockedBy: b, state } = update;
+          const { pr, blockedBy: b, state, userPause } = update;
           if (!Number.isSafeInteger(pr) || pr <= 0 || seen.has(pr))
             return yield* invalid("Pass each positive PR number once.");
           seen.add(pr);
           if (state === "failed" && !update.note?.trim())
             return yield* invalid(`PR #${pr}: a failed release needs a note`);
-          if (!b && update.nextAction === undefined) continue;
+          if (userPause === true) {
+            if (state !== "held" || b !== undefined || update.nextAction !== undefined)
+              return yield* invalid(
+                'Use userPause only with state "held" and without blockedBy or nextAction.',
+              );
+            continue;
+          }
+          if (!b && update.nextAction === undefined) {
+            if (state === "held") {
+              const prev = existingByPr.get(pr);
+              if (
+                prev !== undefined &&
+                prev.state === "held" &&
+                (prev.dependency !== undefined || prev.userPause === true)
+              )
+                continue;
+              return yield* invalid(
+                "Use held with either blockedBy + nextAction (for an operational wait) or userPause: true (for a human pause or gated promotion).",
+              );
+            }
+            continue;
+          }
           const nextAction = update.nextAction?.trim();
           if (
             state !== "held" ||
@@ -1325,6 +1356,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
               pr: update.pr,
               state: update.state,
               dependency: dependencies.get(update.pr),
+              userPause: update.userPause,
               ...(update.state === "shipped" ? { ...batch, notice } : {}),
               ownerThreadId: owner?.id,
               ownerTitle: owner?.title,

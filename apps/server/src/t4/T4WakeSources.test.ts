@@ -79,7 +79,12 @@ it.effect("reports an open release-manager handoff even without a watched or que
     assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, [
       { kind: "release", detail: "#6332 Assign slot" },
     ]);
-    yield* store.updateRelease(hold);
+    // Editing note alone preserves the operational hold; explicit userPause clears it (AI-500).
+    yield* store.updateRelease({ ...hold, note: "Still waiting on #6201" });
+    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, [
+      { kind: "release", detail: "#6332 Assign slot" },
+    ]);
+    yield* store.updateRelease({ ...hold, userPause: true });
     assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
     assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
     yield* store.setMeta("completion-open:t1", "pending");

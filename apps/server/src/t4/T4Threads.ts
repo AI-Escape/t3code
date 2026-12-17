@@ -67,13 +67,17 @@ export const hasBlockingRuntimeRequest = (t: {
   t.pendingRuntimeRequest.blocking !== false &&
   t.pendingRuntimeRequest.userOnly !== true;
 
+export const isSnoozed = (t: Pick<Shell, "snoozedUntil">, nowMs: number): boolean => {
+  const snoozed = ms(t.snoozedUntil ?? null);
+  return snoozed !== null && snoozed > nowMs;
+};
+
 export function stateOf(t: Shell, nowMs: number): T4ThreadState {
   if (t.archivedAt !== null) return "archived";
   if (isRunning(t)) return "running";
   if (t.pendingRuntimeRequest !== null) return "waiting-you";
   if (isSettled(t)) return "settled";
-  const snoozed = ms(t.snoozedUntil ?? null);
-  if (snoozed !== null && snoozed > nowMs) return "snoozed";
+  if (isSnoozed(t, nowMs)) return "snoozed";
   return "idle";
 }
 

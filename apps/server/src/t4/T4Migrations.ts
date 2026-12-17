@@ -245,6 +245,13 @@ const Migration0010 = Effect.gen(function* () {
   ) WITHOUT ROWID`;
 });
 
+// Explicit user pause on held rows: distinguishes intentional human pauses
+// from legacy or incomplete holds (AI-500).
+const Migration0011 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`ALTER TABLE t4_release_queue ADD COLUMN user_pause INTEGER NOT NULL DEFAULT 0`;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -256,6 +263,7 @@ const t4MigrationEntries = [
   [8, "T4DeployedRevision", Migration0008],
   [9, "ResetUnnormalizedCompletionBaselines", Migration0009],
   [10, "ReleaseDependencies", Migration0010],
+  [11, "T4ReleaseUserPause", Migration0011],
 ] as const;
 
 const run = Migrator.make({});

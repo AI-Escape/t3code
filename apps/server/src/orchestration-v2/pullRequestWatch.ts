@@ -50,6 +50,9 @@ export interface PullRequestWatchReport {
 const isFailedCheck = (check: PullRequestCheck) =>
   check.status === "failure" || check.status === "cancelled";
 
+/** Per-attempt check identity (`url` carries the GitHub Actions job ID, which changes on rerun). */
+const failedCheckKey = (check: PullRequestCheck) => check.url ?? check.name;
+
 // A GitHub Actions job's URL extends its workflow run's URL; their names need not match.
 const workflowRunOf = (url: string | null) => url?.match(/^.*\/actions\/runs\/\d+/)?.[0] ?? null;
 const approvalKey = (check: PullRequestCheck) => workflowRunOf(check.url) ?? check.name;
@@ -93,6 +96,7 @@ export function evaluatePullRequestWatch(
 
   // Hosts can return no checks on read failure; preserve prior state.
   let failedChecks = headMoved ? [] : watch.failedChecks;
+  let failedCheckKeys = headMoved ? [] : watch.failedCheckKeys;
   let passed = headMoved ? false : watch.passed;
   let passedChecks = headMoved ? [] : watch.passedChecks;
   let owedChecks = headMoved ? [] : (watch.owedChecks ?? []);
@@ -107,7 +111,12 @@ export function evaluatePullRequestWatch(
   const failed = checks.filter(isFailedCheck);
   const awaiting = checks.filter((check) => check.status === "action-required");
   const failedBefore = failedChecks;
-  const newlyFailed = failed.filter((check) => !failedBefore.includes(check.name));
+  const failedKeysBefore = failedCheckKeys;
+  const newlyFailed = failed.filter((check) =>
+    failedKeysBefore !== undefined
+      ? !failedKeysBefore.includes(failedCheckKey(check))
+      : !failedBefore.includes(check.name),
+  );
   let toldFailed = false;
   let baselineChecksWake = false;
   let checksSettled = false;
@@ -170,6 +179,7 @@ export function evaluatePullRequestWatch(
       approvalAnnounced = true;
     }
     failedChecks = failed.map((check) => check.name);
+    failedCheckKeys = failed.map(failedCheckKey);
   }
   const required = checks.filter((check) => check.required === true);
   const gate = required.length > 0 ? required : checks;
@@ -219,7 +229,10 @@ export function evaluatePullRequestWatch(
       // rerun, owes one wake once all have finished; one first told after the others finished gets
       // it now. When every check failed, the failed wake lists all of CI. Only emptiness of the
       // owed list matters, and the failed checks are never empty.
-      const rerun = failedBefore.some((name) => !failedChecks.includes(name));
+      const rerun =
+        failedKeysBefore !== undefined
+          ? failedKeysBefore.some((key) => !(failedCheckKeys ?? []).includes(key))
+          : failedBefore.some((name) => !failedChecks.includes(name));
       const running =
         unread ||
         awaitingApproval.length > 0 ||
@@ -366,6 +379,7 @@ export function evaluatePullRequestWatch(
       startedAt: watch.startedAt,
       headSha,
       failedChecks,
+      ...(failedCheckKeys !== undefined && { failedCheckKeys }),
       passed,
       passedChecks,
       owedChecks,

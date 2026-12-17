@@ -88,6 +88,11 @@ export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   failedChecks: Schema.Array(TrimmedNonEmptyString),
+  /**
+   * Per-attempt identities (`url ?? name`) of currently failed checks, so a fast rerun that
+   * fails again on the same head with a new job URL still triggers `checks-failed` (AI-500).
+   */
+  failedCheckKeys: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   passed: Schema.Boolean,
   passedChecks: Schema.Array(TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
