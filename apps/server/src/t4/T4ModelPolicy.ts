@@ -1,9 +1,7 @@
 /**
- * t4 fork: agents launch, delegate and switch threads only onto models the user chose for the
- * client: its default (T4DefaultModel), the launch presets, or the calling thread's own (and, when
- * switching a thread, that thread's current model). Upstream invites an agent to pick any catalog
- * model, and PMs launched whole features off-default. The release manager's model is not on the
- * list: a PM told "use Codex" switched nine threads onto it (AI-515).
+ * t4 fork: agents launch, delegate and switch threads only onto models the user chose: the client's
+ * default, a launch preset, the caller's own or the switched thread's current model. Not the release
+ * manager's: a PM told "use Codex" moved nine threads onto it (AI-515).
  */
 import type { ModelSelection, ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
