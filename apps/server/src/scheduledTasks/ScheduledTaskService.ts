@@ -65,7 +65,7 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
 import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "../t4/codexAccounts.ts";
-import { cronRetryAt, onceRetryAt } from "../t4/scheduleRetry.ts";
+import { cronRetryAt, limitOutlastsRetry, onceRetryAt } from "../t4/scheduleRetry.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -1154,12 +1154,17 @@ export const layer = Layer.effect(
         retryState !== undefined && retryState.regularNextRunAt === task?.nextRunAt
           ? retryState.attempts
           : 0;
-      const retryAt =
+      const plannedRetryAt =
         task === null
           ? null
           : task.schedule.type === "cron"
             ? cronRetryAt(task, priorAttempts, outcomeNowMs)
             : onceRetryAt(task, task.runCount, outcomeNowMs);
+      // t4 fork (AI-539): no retry while the limit is still on; the stopped thread resumes itself.
+      const retryAt =
+        failure?.class === "usage_limit" && limitOutlastsRetry(failure.resetAt, plannedRetryAt)
+          ? null
+          : plannedRetryAt;
       const expectedCronNext =
         task !== null && task.schedule.type === "cron" ? task.nextRunAt : null;
       const updated = yield* sql<{ readonly task_id: string; readonly next_run_at: string | null }>`

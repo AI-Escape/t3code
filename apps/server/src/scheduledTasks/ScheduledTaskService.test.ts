@@ -844,6 +844,21 @@ it.effect.each([
     retry: true,
   },
   { status: "failed", failureClass: "unknown", error: "Provider failed", retry: false },
+  // AI-539: a limit still on at the retry would only open another thread beside the stopped one.
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "You have reached your Antigravity quota for this period.",
+    resetAt: "2026-11-17T13:55:00.000Z",
+    retry: false,
+  },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Rate limit resets in a minute",
+    resetAt: "2026-11-15T07:01:00.000Z",
+    retry: true,
+  },
 ] as const)(
   "a recurring cron task retries $error with bounded backoff and cap without crossing next tick (AI-232)",
   (outcome) =>
@@ -857,6 +872,7 @@ it.effect.each([
           readonly status: "completed" | "cancelled" | "failed";
           readonly failureClass?: string | undefined;
           readonly error?: string | undefined;
+          readonly resetAt?: string | undefined;
         }>
       >([outcome, outcome, outcome, outcome, { status: "completed" }, outcome]);
       const layer = ScheduledTaskService.layer.pipe(
@@ -898,7 +914,13 @@ it.effect.each([
                               status: "failed",
                               runId,
                               nodeId: "node:root",
-                              failure: { class: current.failureClass, message: current.error },
+                              failure: {
+                                class: current.failureClass,
+                                message: current.error,
+                                ...(current.resetAt === undefined
+                                  ? {}
+                                  : { resetAt: current.resetAt }),
+                              },
                             },
                           ],
                   } as never;
