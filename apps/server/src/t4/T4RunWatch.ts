@@ -1,8 +1,8 @@
 /**
  * t4 fork: wake a thread when a GitHub Actions run finishes, so agents end their turn instead of
- * blocking in `gh run watch` (a message to a running Codex turn lands only after the call returns).
- * Each watched run is checked every 30 s and one message posted when it completes. Watches live in
- * t4_meta (a handful at a time); one older than six hours is dropped with a note.
+ * blocking in `gh run watch`. Watches live in t4_meta and end after six hours. Each lookup is one
+ * `gh api` call: every client's token shares one REST quota, and `gh run list` / `gh run view` cost
+ * two or three calls each (AI-544).
  */
 import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -30,6 +30,12 @@ const MAX_AGE_MS = 6 * 3600_000;
 const HARD_MAX_AGE_MS = 8 * 3600_000;
 const RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
 const MAX_PER_THREAD = 10;
+/**
+ * A commit watch with nothing running is looked at every 5 minutes, not every minute: it only waits
+ * for a later run or its quiet spell to end (AI-544). The slack keeps it on the 5th sweep, not the 6th.
+ */
+const IDLE_CHECK_MS = 5 * 60_000;
+const SWEEP_SLACK_MS = 5_000;
 
 const isRateLimitText = (text: string) => /rate limit|secondary rate limit/i.test(text);
 
@@ -78,6 +84,8 @@ const CommitWatch = Schema.Struct({
   /** Whether this watch has posted to its thread yet. */
   posted: Schema.optional(Schema.Boolean),
   backendPending: Schema.optional(Schema.Boolean),
+  /** With nothing running, when GitHub is next asked (AI-544); absent, at the next sweep. */
+  nextCheckAt: Schema.optional(Schema.Number),
 });
 type CommitWatch = typeof CommitWatch.Type;
 const CommitWatches = Schema.fromJsonString(Schema.Array(CommitWatch));
@@ -92,19 +100,82 @@ const COMMIT_QUIET_MS = 20 * 60_000;
  */
 const FULL_SHA = /^[0-9a-f]{40}$/i;
 
-const RunListItem = Schema.Struct({
-  databaseId: Schema.Number,
-  headSha: Schema.optional(Schema.String),
-  event: Schema.optional(Schema.String),
-  name: Schema.optional(Schema.String),
-  workflowName: Schema.optional(Schema.String),
-  displayTitle: Schema.optional(Schema.String),
-  status: Schema.optional(Schema.String),
-  conclusion: Schema.optional(Schema.String),
-  url: Schema.optional(Schema.String),
-  attempt: Schema.optional(Schema.Number),
+/** A workflow run as GitHub's REST API names its fields, cut down by `--jq` to what is read here. */
+const ApiRun = Schema.Struct({
+  id: Schema.Number,
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  display_title: Schema.optional(Schema.NullOr(Schema.String)),
+  head_branch: Schema.optional(Schema.NullOr(Schema.String)),
+  head_sha: Schema.optional(Schema.NullOr(Schema.String)),
+  event: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+  conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+  run_attempt: Schema.optional(Schema.NullOr(Schema.Number)),
+  workflow_id: Schema.optional(Schema.NullOr(Schema.Number)),
+  /** The repository's `owner/name`. */
+  repository: Schema.optional(Schema.NullOr(Schema.String)),
 });
-const decodeRunList = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(RunListItem)));
+const RUN_FIELDS =
+  "{id, name, display_title, head_branch, head_sha, event, status, conclusion, html_url, run_attempt, workflow_id, repository: .repository.full_name}";
+const decodeApiRuns = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(ApiRun)));
+const decodeApiRun = Schema.decodeUnknownEffect(Schema.fromJsonString(ApiRun));
+const decodeWorkflows = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(Schema.Struct({ id: Schema.Number, name: Schema.String }))),
+);
+/**
+ * A repo's workflow names are read again after six hours, or after ten minutes when a run names a
+ * workflow not among them. A run's `name` is its `run-name` when the workflow sets one, and
+ * production deploys are told apart by their workflow's name.
+ */
+const WORKFLOW_NAMES_MS = 6 * 3600_000;
+const WORKFLOW_NAMES_RETRY_MS = 10 * 60_000;
+const decodeJobs = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.optional(Schema.NullOr(Schema.String)),
+        conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+);
+
+/** A run in the shape `gh run list --json` printed, which the watch code reads. */
+interface RunItem {
+  readonly databaseId: number;
+  readonly headSha?: string | undefined;
+  readonly headBranch?: string | undefined;
+  readonly event?: string | undefined;
+  readonly name?: string | undefined;
+  readonly workflowName?: string | undefined;
+  readonly displayTitle?: string | undefined;
+  readonly status?: string | undefined;
+  readonly conclusion?: string | undefined;
+  readonly url?: string | undefined;
+  readonly attempt?: number | undefined;
+  readonly repository?: string | undefined;
+}
+const runItem = (
+  run: typeof ApiRun.Type,
+  workflows?: ReadonlyMap<number, string> | undefined,
+): RunItem => ({
+  databaseId: run.id,
+  headSha: run.head_sha ?? undefined,
+  headBranch: run.head_branch ?? undefined,
+  event: run.event ?? undefined,
+  name: run.name ?? undefined,
+  workflowName:
+    (run.workflow_id == null ? undefined : workflows?.get(run.workflow_id)) ??
+    run.name ??
+    undefined,
+  displayTitle: run.display_title ?? undefined,
+  status: run.status ?? undefined,
+  conclusion: run.conclusion ?? "",
+  url: run.html_url ?? undefined,
+  attempt: run.run_attempt ?? undefined,
+  repository: run.repository ?? undefined,
+});
 
 /**
  * A run's key in a commit watch's `reported`: a re-run keeps its run id and
@@ -128,26 +199,6 @@ export interface WorkflowRun {
   readonly cancelledJobs: ReadonlyArray<string>;
 }
 
-const RunView = Schema.Struct({
-  event: Schema.optional(Schema.String),
-  name: Schema.optional(Schema.String),
-  displayTitle: Schema.optional(Schema.String),
-  headBranch: Schema.optional(Schema.String),
-  headSha: Schema.optional(Schema.String),
-  url: Schema.optional(Schema.String),
-  status: Schema.optional(Schema.String),
-  conclusion: Schema.optional(Schema.String),
-  jobs: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        name: Schema.optional(Schema.String),
-        conclusion: Schema.optional(Schema.String),
-      }),
-    ),
-  ),
-});
-const decodeRunView = Schema.decodeUnknownEffect(Schema.fromJsonString(RunView));
-
 const FAILED = new Set(["failure", "timed_out", "startup_failure", "action_required"]);
 /** Runs that did nothing worth reading on their own (a train decision that declined). */
 const QUIET = new Set(["skipped", "neutral", "stale"]);
@@ -160,7 +211,7 @@ const CANCELLED_NOTE =
   "A cancelled job usually hit its time limit or was stopped by hand (`ci logs` shows which). If these are a PR's checks, they are not green until it passes.";
 
 /** " (failed: a; cancelled: b)" for a run's jobs, or "". */
-const jobsDetail = (run: WorkflowRun | null) => {
+const jobsDetail = (run: Pick<WorkflowRun, "failedJobs" | "cancelledJobs"> | null) => {
   if (run === null) return "";
   const parts = [
     run.failedJobs.length > 0 ? `failed: ${run.failedJobs.join(", ")}` : null,
@@ -186,6 +237,10 @@ const finishedMessage = (watch: Watch, run: WorkflowRun) =>
 export class T4RunWatchError extends Schema.TaggedError<T4RunWatchError>()("T4RunWatchError", {
   message: Schema.String,
 }) {}
+
+const noRun = new T4RunWatchError({ message: "GitHub returned no run" });
+const noRuns = new T4RunWatchError({ message: "GitHub returned no runs" });
+const noJobs = new T4RunWatchError({ message: "GitHub returned no jobs" });
 
 export interface T4RunWatchShape {
   /** Reads the run; watches it unless it already finished. */
@@ -261,50 +316,77 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
-  const view = Effect.fn("t4.T4RunWatch.view")(function* (
-    runId: string,
+  /** `gh api` with one REST call; its output after `--jq`, or the error it printed. */
+  const ghApi = Effect.fn("t4.T4RunWatch.ghApi")(function* (
+    path: string,
+    jq: string,
     repository: string | null,
     cwd: string | null,
   ) {
     const result = yield* processes
       .run({
         command: "gh",
-        args: [
-          "run",
-          "view",
-          runId,
-          ...(repository === null ? [] : ["--repo", repository]),
-          "--json",
-          "name,displayTitle,headBranch,headSha,url,status,conclusion,jobs,event",
-        ],
+        args: ["api", `repos/${repository ?? "{owner}/{repo}"}/${path}`, "--jq", jq],
         ...(cwd === null ? {} : { cwd }),
         timeout: "30 seconds",
         timeoutBehavior: "timedOutResult",
       })
       .pipe(Effect.mapError((cause) => new T4RunWatchError({ message: String(cause) })));
     if (result.timedOut || result.code !== 0) {
-      const message = (result.stderr || result.stdout).trim().slice(0, 400) || "gh run view failed";
+      const message =
+        (result.stderr || result.stdout).trim().slice(0, 400) || `gh api ${path} failed`;
       yield* noteRateLimit(message);
       return yield* new T4RunWatchError({ message });
     }
-    const run = yield* decodeRunView(result.stdout).pipe(
-      Effect.mapError(() => new T4RunWatchError({ message: "gh run view returned no run" })),
+    return result.stdout;
+  });
+
+  /** A finished run's failed and cancelled jobs (its latest attempt). */
+  const jobsOf = Effect.fn("t4.T4RunWatch.jobsOf")(function* (
+    runId: string,
+    repository: string | null,
+    cwd: string | null,
+  ) {
+    const jobs = yield* ghApi(
+      `actions/runs/${runId}/jobs?per_page=100`,
+      "[.jobs[] | {name, conclusion}]",
+      repository,
+      cwd,
+    ).pipe(Effect.flatMap((text) => decodeJobs(text).pipe(Effect.mapError(() => noJobs))));
+    return {
+      failedJobs: jobs
+        .filter((job) => FAILED.has(job.conclusion ?? ""))
+        .map((job) => job.name ?? "job"),
+      cancelledJobs: jobs
+        .filter((job) => job.conclusion === "cancelled")
+        .map((job) => job.name ?? "job"),
+    };
+  });
+
+  /** A run, with its failed and cancelled jobs once it finished other than green. */
+  const view = Effect.fn("t4.T4RunWatch.view")(function* (
+    runId: string,
+    repository: string | null,
+    cwd: string | null,
+  ) {
+    const run = yield* ghApi(`actions/runs/${runId}`, RUN_FIELDS, repository, cwd).pipe(
+      Effect.flatMap((text) => decodeApiRun(text).pipe(Effect.mapError(() => noRun))),
+      // As `gh run view --json name` did: the run's own name stands for its workflow's here.
+      Effect.map((run) => runItem(run)),
     );
-    const deployment = { ...run, workflowName: run.name };
+    const jobs =
+      run.status === "completed" && run.conclusion !== "success"
+        ? yield* jobsOf(runId, repository, cwd)
+        : { failedJobs: [], cancelledJobs: [] };
     return {
       name: run.name ?? "",
       title: run.displayTitle ?? "",
       branch: run.headBranch ?? "",
-      headSha: isProductionRun(deployment) ? deployedSha(deployment) : (run.headSha ?? ""),
+      headSha: isProductionRun(run) ? deployedSha(run) : (run.headSha ?? ""),
       url: run.url ?? "",
       status: run.status ?? "",
       conclusion: run.conclusion ?? "",
-      failedJobs: (run.jobs ?? [])
-        .filter((job) => FAILED.has(job.conclusion ?? ""))
-        .map((job) => job.name ?? "job"),
-      cancelledJobs: (run.jobs ?? [])
-        .filter((job) => job.conclusion === "cancelled")
-        .map((job) => job.name ?? "job"),
+      ...jobs,
     } satisfies WorkflowRun;
   });
 
@@ -318,38 +400,61 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
-  const listRuns = Effect.fn("t4.T4RunWatch.listRuns")(function* (
-    commit: string | null,
+  const workflowNames = new Map<
+    string,
+    { readonly at: number; readonly names: ReadonlyMap<number, string> }
+  >();
+  /** The names of the runs' workflows, read once in a while per repo (what `gh run list` re-read every time). */
+  const namesFor = Effect.fn("t4.T4RunWatch.namesFor")(function* (
+    runs: ReadonlyArray<typeof ApiRun.Type>,
     repository: string | null,
     cwd: string | null,
   ) {
-    const result = yield* processes
-      .run({
-        command: "gh",
-        args: [
-          "run",
-          "list",
-          ...(commit ? ["--commit", commit] : ["--event", "workflow_dispatch"]),
-          ...(repository === null ? [] : ["--repo", repository]),
-          "--limit",
-          commit ? "50" : "100",
-          "--json",
-          "databaseId,name,workflowName,displayTitle,status,conclusion,url,attempt,headSha,event",
-        ],
-        ...(cwd === null ? {} : { cwd }),
-        timeout: "30 seconds",
-        timeoutBehavior: "timedOutResult",
-      })
-      .pipe(Effect.mapError((cause) => new T4RunWatchError({ message: String(cause) })));
-    if (result.timedOut || result.code !== 0) {
-      const message = (result.stderr || result.stdout).trim().slice(0, 400) || "gh run list failed";
-      yield* noteRateLimit(message);
-      return yield* new T4RunWatchError({ message });
-    }
-    return yield* decodeRunList(result.stdout).pipe(
-      Effect.mapError(() => new T4RunWatchError({ message: "gh run list returned no runs" })),
+    const key = runs.find((run) => run.repository)?.repository ?? repository ?? cwd ?? "";
+    const cached = workflowNames.get(key);
+    const now = yield* Clock.currentTimeMillis;
+    const known = runs.every(
+      (run) => run.workflow_id == null || cached?.names.has(run.workflow_id),
     );
+    if (
+      cached !== undefined &&
+      now - cached.at < (known ? WORKFLOW_NAMES_MS : WORKFLOW_NAMES_RETRY_MS)
+    ) {
+      return cached.names;
+    }
+    if (runs.length === 0) return cached?.names;
+    const names = yield* ghApi(
+      "actions/workflows?per_page=100",
+      "[.workflows[] | {id, name}]",
+      repository,
+      cwd,
+    ).pipe(
+      Effect.flatMap((text) => decodeWorkflows(text).pipe(Effect.mapError(() => noRuns))),
+      Effect.map((list) => new Map(list.map((w) => [w.id, w.name] as const))),
+      // Stale names beat none; with none, the lookup fails like `gh run list` did.
+      Effect.catch((error) => (cached ? Effect.succeed(cached.names) : Effect.fail(error))),
+    );
+    if (names !== cached?.names) workflowNames.set(key, { at: now, names });
+    return names;
   });
+
+  /** The runs for a commit, or (no commit) the latest dispatched ones. */
+  const listRuns = (commit: string | null, repository: string | null, cwd: string | null) =>
+    ghApi(
+      commit
+        ? `actions/runs?head_sha=${commit}&per_page=50`
+        : "actions/runs?event=workflow_dispatch&per_page=100",
+      `[.workflow_runs[] | ${RUN_FIELDS}]`,
+      repository,
+      cwd,
+    ).pipe(
+      Effect.flatMap((text) => decodeApiRuns(text).pipe(Effect.mapError(() => noRuns))),
+      Effect.flatMap((runs) =>
+        namesFor(runs, repository, cwd).pipe(
+          Effect.map((names) => runs.map((run) => runItem(run, names))),
+        ),
+      ),
+    );
 
   const headRuns = (commit: string, repository: string | null, cwd: string | null) =>
     listRuns(commit, repository, cwd).pipe(
@@ -359,7 +464,6 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-  type RunItem = typeof RunListItem.Type;
   const sameRepo = (
     a: Pick<CommitWatch, "repository" | "cwd">,
     b: Pick<CommitWatch, "repository" | "cwd">,
@@ -409,9 +513,10 @@ const make = Effect.gen(function* () {
           const previous = list.find((w) => sameWatch(w, input));
           const reported =
             previous?.reported ?? runs.filter((run) => run.status === "completed").map(runKey);
+          const { nextCheckAt: _checkedLater, ...kept } = previous ?? {};
           yield* saveCommits([
             ...list.filter((w) => !sameWatch(w, input)),
-            { ...previous, ...input, since: previous?.since ?? now, reported, lastActivity: now },
+            { ...kept, ...input, since: previous?.since ?? now, reported, lastActivity: now },
           ]);
         }),
       );
@@ -431,7 +536,13 @@ const make = Effect.gen(function* () {
     if (list.length === 0) return;
     const now = yield* Clock.currentTimeMillis;
     const next: Array<CommitWatch> = [];
+    // One lookup per repo (dispatched runs) and per commit each sweep, however many watches share it.
     const dispatches = new Map<string, ReadonlyArray<RunItem> | null>();
+    const heads = new Map<string, ReadonlyArray<RunItem> | null>();
+    const jobs = new Map<
+      string,
+      { failedJobs: Array<string>; cancelledJobs: Array<string> } | null
+    >();
     for (const w of list) {
       const expired = now - w.since > MAX_AGE_MS;
       const hardExpired = now - w.since > HARD_MAX_AGE_MS;
@@ -457,10 +568,20 @@ const make = Effect.gen(function* () {
         if (!hardExpired) next.push(w);
         continue;
       }
-      const repo = w.repository ?? w.cwd ?? "";
-      const head = yield* headRuns(w.commit, w.repository, w.cwd).pipe(
-        Effect.orElseSucceed(() => null),
-      );
+      if (!expired && (w.nextCheckAt ?? 0) > now) {
+        next.push(w);
+        continue;
+      }
+      const headKey = `${w.repository ?? w.cwd ?? ""}:${w.commit}`;
+      if (!heads.has(headKey)) {
+        heads.set(
+          headKey,
+          yield* headRuns(w.commit, w.repository, w.cwd).pipe(Effect.orElseSucceed(() => null)),
+        );
+      }
+      const head = heads.get(headKey) ?? null;
+      // Watches from different worktrees of one repo share its lookup (AI-544).
+      const repo = head?.find((run) => run.repository)?.repository ?? w.repository ?? w.cwd ?? "";
       if (head && !dispatches.has(repo)) {
         const recent = yield* listRuns(null, w.repository, w.cwd).pipe(
           Effect.orElseSucceed(() => null),
@@ -499,6 +620,12 @@ const make = Effect.gen(function* () {
         (run) => run.status === "completed" && !w.reported.includes(runKey(run)),
       );
       const running = runs.filter((run) => run.status !== "completed");
+      // Every minute while a run is going (or none has started in the watch's first minutes);
+      // otherwise the watch only waits for a later run, so every 5 minutes (AI-544).
+      const nextCheckAt =
+        running.length > 0 || (runs.length === 0 && now - w.since < IDLE_CHECK_MS)
+          ? undefined
+          : now + IDLE_CHECK_MS - SWEEP_SLACK_MS;
       let lastActivity = w.lastActivity;
       const held = [...(w.held ?? [])];
       let quietRuns = w.quietRuns ?? 0;
@@ -520,12 +647,16 @@ const make = Effect.gen(function* () {
           quietRuns += 1;
           continue;
         }
-        const detail =
-          conclusion === "success"
-            ? null
-            : yield* view(String(run.databaseId), w.repository, w.cwd).pipe(
-                Effect.orElseSucceed(() => null),
-              );
+        const jobsKey = `${repo}:${runKey(run)}`;
+        if (conclusion !== "success" && !jobs.has(jobsKey)) {
+          jobs.set(
+            jobsKey,
+            yield* jobsOf(String(run.databaseId), w.repository, w.cwd).pipe(
+              Effect.orElseSucceed(() => null),
+            ),
+          );
+        }
+        const detail = jobs.get(jobsKey) ?? null;
         // A cancelled run posts at once when a job in it failed (a PR gate);
         // otherwise it waits like a success for the stage to end.
         if (conclusion === "cancelled") {
@@ -570,6 +701,7 @@ const make = Effect.gen(function* () {
               quietRuns,
               lastActivity,
               backendPending: !!backendPending,
+              nextCheckAt,
             });
           }
           continue;
@@ -594,7 +726,7 @@ const make = Effect.gen(function* () {
           "skipped:" + reported.join(","),
         );
         if (!accepted) {
-          if (!hardExpired) next.push({ ...w, reported, quietRuns, lastActivity });
+          if (!hardExpired) next.push({ ...w, reported, quietRuns, lastActivity, nextCheckAt });
           continue;
         }
         posted = true;
@@ -637,6 +769,7 @@ const make = Effect.gen(function* () {
         quietRuns,
         posted,
         lastActivity: running.length > 0 ? now : lastActivity,
+        nextCheckAt,
       });
     }
     yield* lock.withPermits(1)(

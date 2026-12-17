@@ -130,14 +130,20 @@ const RM_COMPACT_KEY = "rm-compact-at";
 /** A project's release manager is a standing role of this kind (made by `ensureReleaseManagerRoles`). */
 const RELEASE_MANAGER_KIND = "release-manager";
 const rmRoleId = (projectId: string) => `role-rm-${projectId}`;
+/**
+ * Every 15 minutes (5 until AI-544): release managers ride their own deploys, so this is a safety
+ * net, and every client's GitHub token shares one account's 5,000 REST calls an hour.
+ */
 const RM_DEPLOY_TRIGGER = {
   id: "deploy-failed",
   label: "Production deploy failed",
   command: "t4-probe gh-main-red --name-match deploy",
-  everyMinutes: 5,
+  everyMinutes: 15,
   batchMinutes: 0,
   enabled: true,
 } as const;
+/** Set once release managers made before AI-544 have moved from every 5 minutes to every 15. */
+const RM_DEPLOY_EVERY_KEY = "rm-deploy-trigger-every-15";
 const triggerKey = (roleId: string, triggerId: string) => `role-trigger:${roleId}:${triggerId}`;
 const checkInsKey = (roleId: string) => `role-checkins:${roleId}`;
 const turnsKey = (roleId: string) => `role-turns:${roleId}`;
@@ -901,11 +907,38 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
   const rms = yield* store.releaseManagers();
   const rows = yield* store.roles();
   const rm = yield* rmCompaction;
+  // Once per server: a deploy check still on the old 5-minute default moves to 15 (AI-544); an
+  // interval someone set by hand later is theirs.
+  const moveDeployCheck =
+    (yield* store.meta(RM_DEPLOY_EVERY_KEY).pipe(Effect.orElseSucceed(() => undefined))) ===
+    undefined;
   for (const [projectId, threadId] of rms) {
     const existing = rows.find((r) => r.kind === RELEASE_MANAGER_KIND && r.projectId === projectId);
     if (existing !== undefined) {
-      if (existing.threadId !== threadId || !existing.enabled) {
-        yield* store.upsertRole({ ...existing, threadId, enabled: true, updatedAt: iso(now) });
+      const config = moveDeployCheck ? yield* configOf(existing) : undefined;
+      const slow = (t: typeof Trigger.Type) =>
+        t.id === RM_DEPLOY_TRIGGER.id && t.everyMinutes === 5;
+      const configJson =
+        config !== undefined && config.triggers.some(slow)
+          ? yield* encodeConfig({
+              ...config,
+              triggers: config.triggers.map((t) =>
+                slow(t) ? { ...t, everyMinutes: RM_DEPLOY_TRIGGER.everyMinutes } : t,
+              ),
+            }).pipe(Effect.orDie)
+          : existing.configJson;
+      if (
+        existing.threadId !== threadId ||
+        !existing.enabled ||
+        configJson !== existing.configJson
+      ) {
+        yield* store.upsertRole({
+          ...existing,
+          threadId,
+          enabled: true,
+          configJson,
+          updatedAt: iso(now),
+        });
       }
       continue;
     }
@@ -934,6 +967,7 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
     });
     yield* Effect.logInfo("t4: release manager is now a standing role", { projectId });
   }
+  if (moveDeployCheck) yield* store.setMeta(RM_DEPLOY_EVERY_KEY, iso(now));
 }).pipe(Effect.ignoreCause({ log: true }));
 
 /** Every minute: release managers' roles, the compaction table, then each enabled role's due triggers. */

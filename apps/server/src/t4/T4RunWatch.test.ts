@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -13,11 +14,40 @@ import * as T4Store from "./T4Store.ts";
 /** Test runs name a short commit; GitHub knows it by this full SHA. */
 const full = (commit: string) => commit.padEnd(40, "0");
 
+/** Workflow ids by name, as GitHub numbers them. */
+const workflowIds = new Map<string, number>();
+const workflowId = (name: string) =>
+  workflowIds.get(name) ?? workflowIds.set(name, workflowIds.size + 1).get(name)!;
+
+/**
+ * A test run as GitHub's REST API names its fields (`gh api ... --jq`). Dispatched runs carry a
+ * `run-name`, which GitHub reports as the run's `name` (usa-rs's trains).
+ */
+const apiRun = (id: string, r: Record<string, unknown>) => ({
+  id: Number(id),
+  name:
+    (r.event === "workflow_dispatch" ? r.displayTitle : undefined) ??
+    r.name ??
+    r.workflowName ??
+    null,
+  workflow_id: workflowId(String(r.workflowName ?? r.name ?? "CI")),
+  display_title: r.displayTitle ?? null,
+  head_branch: r.headBranch ?? null,
+  head_sha: r.headSha ?? (r.commit === undefined ? null : full(String(r.commit))),
+  event: r.event ?? "push",
+  status: r.status ?? null,
+  conclusion: r.conclusion || null,
+  html_url: r.url ?? null,
+  run_attempt: r.attempt ?? 1,
+  repository: r.repository ?? "AI-Escape/usa-rs",
+});
+
 const harness = () => {
   const meta = new Map<string, string>();
   const delivered: Array<{ threadId: string; text: string }> = [];
   const runs = new Map<string, Record<string, unknown>>();
   const listed: Array<string> = [];
+  const calls: Array<string> = [];
   const settled = new Set<string>();
   const pendingByThread = new Map<string, Record<string, unknown>>();
   const state = {
@@ -55,55 +85,54 @@ const harness = () => {
             } as never),
         }),
         Layer.mock(ProcessRunner.ProcessRunner)({
+          // Every lookup is one `gh api` call (AI-544); its `--jq` keeps GitHub's field names.
           run: (input) => {
-            if (input.args[0] === "api") {
-              const commit = String(input.args[1]).split("/commits/")[1] ?? "";
-              const known = commit !== "0000000";
-              return Effect.succeed({
-                stdout: known ? `${full(commit)}\n` : "",
-                stderr: known ? "" : "gh: No commit found for SHA: 0000000 (HTTP 422)",
-                code: known ? 0 : 1,
-                timedOut: false,
-              } as never);
+            const reply = (stdout: string, stderr = "", code = 0) =>
+              Effect.succeed({ stdout, stderr, code, timedOut: false } as never);
+            const path = String(input.args[1]);
+            calls.push(path);
+            if (input.args[0] !== "api") return reply("", `unexpected gh ${input.args[0]}`, 1);
+            if (path.includes("/commits/")) {
+              const commit = path.split("/commits/")[1] ?? "";
+              return commit === "0000000"
+                ? reply("", "gh: No commit found for SHA: 0000000 (HTTP 422)", 1)
+                : reply(`${full(commit)}\n`);
             }
-            if (input.args[1] === "list") {
-              if (input.args[2] === "--commit") listed.push(String(input.args[3]));
-              if (state.listFails)
-                return Effect.succeed({
-                  stdout: "",
-                  stderr: state.listError,
-                  code: 1,
-                  timedOut: false,
-                } as never);
+            const query = new URLSearchParams(path.split("?")[1] ?? "");
+            if (path.includes("/actions/workflows?")) {
+              if (state.listFails) return reply("", state.listError, 1);
+              return reply(JSON.stringify([...workflowIds].map(([name, id]) => ({ id, name }))));
+            }
+            if (/\/actions\/runs\?/.test(path)) {
+              const commit = query.get("head_sha");
+              if (commit !== null) listed.push(commit);
+              if (state.listFails) return reply("", state.listError, 1);
               const list = [...runs.entries()]
                 .filter(([, r]) =>
-                  input.args[2] === "--event"
-                    ? r.event === input.args[3]
-                    : full(String(r.commit)) === input.args[3],
+                  commit === null
+                    ? r.event === query.get("event")
+                    : full(String(r.commit)) === commit,
                 )
-                .map(([id, r]) => ({ databaseId: Number(id), ...r }));
-              return Effect.succeed({
-                stdout: JSON.stringify(list),
-                stderr: "",
-                code: 0,
-                timedOut: false,
-              } as never);
+                .map(([id, r]) => apiRun(id, r));
+              return reply(JSON.stringify(list));
             }
-            const run = runs.get(String(input.args[2]));
-            return Effect.succeed({
-              stdout: run === undefined ? "" : JSON.stringify(run),
-              stderr: run === undefined ? "run not found" : "",
-              code: run === undefined ? 1 : 0,
-              timedOut: false,
-            } as never);
+            const [, id, jobs] = /\/actions\/runs\/(\d+)(\/jobs)?/.exec(path) ?? [];
+            const run = runs.get(String(id));
+            if (run === undefined) return reply("", "gh: Not Found (HTTP 404)", 1);
+            return reply(JSON.stringify(jobs ? (run.jobs ?? []) : apiRun(String(id), run)));
           },
         }),
       ),
     ),
   );
+  // One service for the whole test, as the server has: its workflow-name cache lives in memory.
+  let built: Context.Context<T4RunWatch.T4RunWatch> | undefined;
   const use = <A, E>(f: (watch: T4RunWatch.T4RunWatchShape) => Effect.Effect<A, E>) =>
-    T4RunWatch.T4RunWatch.pipe(Effect.flatMap(f), Effect.provide(layer));
-  return { meta, delivered, runs, listed, settled, pendingByThread, state, use };
+    Effect.gen(function* () {
+      built ??= yield* Effect.scoped(Layer.build(layer));
+      return yield* T4RunWatch.T4RunWatch.pipe(Effect.flatMap(f), Effect.provide(built));
+    });
+  return { meta, delivered, runs, listed, calls, settled, pendingByThread, state, use };
 };
 
 const input = { threadId: "t4-rm", repository: null, cwd: "/srv/Code/usa-rs", note: null };
@@ -179,14 +208,23 @@ describe("t4 watch_workflow_run", () => {
         expect(h.delivered).toHaveLength(1);
         expect(h.delivered[0]!.text).toContain("staging #10: success");
 
-        // The production deploy the staging train triggers starts afterwards.
+        // The production deploy the staging train triggers starts afterwards. With nothing
+        // running, GitHub is asked every 5 minutes, not every minute (AI-544).
         h.runs.set("11", {
           commit: "abc1234",
           name: "Production",
           displayTitle: "production",
           status: "in_progress",
         });
+        const calls = h.calls.length;
+        for (let minute = 1; minute <= 4; minute++) {
+          yield* TestClock.adjust("1 minute");
+          yield* h.use((w) => w.sweep);
+        }
+        expect(h.calls.length).toBe(calls);
+        yield* TestClock.adjust("1 minute");
         yield* h.use((w) => w.sweep);
+        expect(h.calls.length).toBe(calls + 2);
         expect(h.delivered).toHaveLength(1);
         h.runs.set("11", { ...h.runs.get("11"), status: "completed", conclusion: "success" });
         yield* h.use((w) => w.sweep);
@@ -501,9 +539,11 @@ it.effect(
       });
       h.runs.set("5", { ...backend, event: "push" });
       h.state.deliveryFailures = 1;
-      yield* h.use((w) => w.sweep);
-      yield* h.use((w) => w.sweep);
-      yield* h.use((w) => w.sweep);
+      // Nothing is running, so each look is 5 minutes after the last.
+      for (let look = 0; look < 3; look++) {
+        yield* TestClock.adjust("5 minutes");
+        yield* h.use((w) => w.sweep);
+      }
       expect(h.delivered).toHaveLength(1);
       expect(h.delivered[0]!.text).toContain("#49347194410: success");
       expect(h.delivered[0]!.text).not.toMatch(/#4:|#5:/);
@@ -606,5 +646,72 @@ it.effect("backs off sweeps for 5 minutes when GitHub reports rate limit exceede
         expect(h.delivered[0]!.text).toContain("CI #90: success");
       }),
     );
+  }),
+);
+
+it.effect("asks GitHub once per repo and commit each sweep, and one call per lookup (AI-544)", () =>
+  Effect.gen(function* () {
+    const h = harness();
+    h.runs.set("100", { commit: "c0ffee1", displayTitle: "deploy", status: "in_progress" });
+    // The release manager and the owner watch the same merge; another thread, from its own
+    // worktree, watches a second commit of the same repo.
+    yield* h.use((w) => w.watchCommit({ ...input, commit: "c0ffee1" }));
+    yield* h.use((w) => w.watchCommit({ ...input, threadId: "t-owner", commit: "c0ffee1" }));
+    h.runs.set("101", { commit: "c0ffee2", displayTitle: "checks", status: "in_progress" });
+    yield* h.use((w) =>
+      w.watchCommit({
+        ...input,
+        threadId: "t-other",
+        cwd: "/t3/worktrees/usa-1",
+        commit: "c0ffee2",
+      }),
+    );
+    h.calls.length = 0;
+    yield* h.use((w) => w.sweep);
+    // One lookup per commit, one list of dispatched runs for the repo.
+    expect(h.calls.toSorted()).toEqual([
+      `repos/{owner}/{repo}/actions/runs?event=workflow_dispatch&per_page=100`,
+      `repos/{owner}/{repo}/actions/runs?head_sha=${full("c0ffee1")}&per_page=50`,
+      `repos/{owner}/{repo}/actions/runs?head_sha=${full("c0ffee2")}&per_page=50`,
+    ]);
+
+    // A failed run's jobs are read once for both its watches; a green run's never.
+    h.runs.set("100", {
+      ...h.runs.get("100"),
+      status: "completed",
+      conclusion: "failure",
+      jobs: [{ name: "migrate", conclusion: "failure" }],
+    });
+    h.runs.set("101", { ...h.runs.get("101"), status: "completed", conclusion: "success" });
+    h.calls.length = 0;
+    yield* h.use((w) => w.sweep);
+    expect(h.calls.filter((path) => !path.includes("?head_sha="))).toEqual([
+      "repos/{owner}/{repo}/actions/runs?event=workflow_dispatch&per_page=100",
+      "repos/{owner}/{repo}/actions/runs/100/jobs?per_page=100",
+    ]);
+    expect(h.delivered.map((d) => d.threadId).toSorted()).toEqual(["t-other", "t-owner", "t4-rm"]);
+    expect(h.delivered.find((d) => d.threadId === "t4-rm")!.text).toContain(
+      "deploy #100: failure (failed: migrate)",
+    );
+
+    // Nothing runs now: no call until 5 minutes have passed.
+    h.calls.length = 0;
+    yield* TestClock.adjust("4 minutes");
+    yield* h.use((w) => w.sweep);
+    expect(h.calls).toEqual([]);
+    yield* TestClock.adjust("1 minute");
+    yield* h.use((w) => w.sweep);
+    expect(h.calls).toHaveLength(3);
+  }),
+);
+
+it.effect("a watched run costs one call a minute while it runs (AI-544)", () =>
+  Effect.gen(function* () {
+    const h = harness();
+    h.runs.set("200", { name: "Deploy", status: "in_progress", jobs: [] });
+    yield* h.use((w) => w.watch({ ...input, runId: "200" }));
+    h.calls.length = 0;
+    yield* h.use((w) => w.sweep);
+    expect(h.calls).toEqual(["repos/{owner}/{repo}/actions/runs/200"]);
   }),
 );

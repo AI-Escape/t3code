@@ -672,4 +672,80 @@ describe("t4 roles", () => {
       );
     }),
   );
+
+  it.effect("moves release managers' deploy check from every 5 minutes to 15, once (AI-544)", () =>
+    Effect.gen(function* () {
+      const meta = new Map<string, string>();
+      const rmRow = (projectId: string, everyMinutes: number): T4RoleRow => ({
+        id: `role-rm-${projectId}`,
+        kind: "release-manager",
+        title: `Release manager — ${projectId}`,
+        projectId: ProjectId.make(projectId),
+        threadId: ThreadId.make(`t4-rm-${projectId}`),
+        enabled: true,
+        configJson: JSON.stringify({
+          brief: "",
+          model: null,
+          compactAtTokens: 200_000,
+          checkIns: [],
+          triggers: [
+            {
+              id: "deploy-failed",
+              label: "Production deploy failed",
+              command: "t4-probe gh-main-red --name-match deploy",
+              everyMinutes,
+              batchMinutes: 0,
+              enabled: false,
+            },
+          ],
+          quietHours: null,
+          maxTriggerTurnsPerDay: 24,
+        }),
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+      const rows = [rmRow("usa-rs", 5), rmRow("zappy", 10)];
+      const every = (projectId: string) =>
+        JSON.parse(rows.find((r) => r.projectId === projectId)!.configJson).triggers[0]
+          .everyMinutes;
+      const layer = Layer.mergeAll(
+        Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
+        Layer.mock(T4Store)({
+          roles: () => Effect.sync(() => [...rows]),
+          upsertRole: (row) =>
+            Effect.sync(() => {
+              rows[rows.findIndex((r) => r.id === row.id)] = row;
+            }),
+          meta: (key) => Effect.sync(() => meta.get(key)),
+          setMeta: (key, value) => Effect.sync(() => void meta.set(key, value)),
+          deleteMeta: () => Effect.void,
+          releaseManagers: () =>
+            Effect.succeed(new Map(rows.map((r) => [r.projectId as string, r.threadId as string]))),
+          threadRoles: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(null),
+          getShellSnapshot: () => Effect.succeed({ threads: [] } as never),
+        }),
+        Layer.mock(T4Delivery)({ deliver: () => Effect.die("no delivery expected") }),
+        Layer.mock(ProcessRunner.ProcessRunner)({ run: () => Effect.die("no probe expected") }),
+      );
+      yield* Effect.provide(
+        Effect.gen(function* () {
+          yield* sweep;
+          assert.equal(every("usa-rs"), 15);
+          // An interval other than the old default was someone's choice.
+          assert.equal(every("zappy"), 10);
+          assert.isTrue(meta.has("rm-deploy-trigger-every-15"));
+
+          // Set back to 5 by hand afterwards: left alone.
+          rows[0] = rmRow("usa-rs", 5);
+          yield* sweep;
+          assert.equal(every("usa-rs"), 5);
+        }),
+        layer,
+      );
+    }),
+  );
 });
