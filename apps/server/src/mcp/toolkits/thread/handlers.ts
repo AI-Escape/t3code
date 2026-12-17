@@ -31,6 +31,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
+import * as T4ModelPolicy from "../../../t4/T4ModelPolicy.ts";
 import * as T4Settle from "../../../t4/T4Settle.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
@@ -248,8 +249,20 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           projection: { thread },
         } = yield* readThread(input.threadId);
         const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+        const { caller, limits } = yield* readCaller();
+        // t4 fork: an agent switches a thread only onto a model the user chose (T4ModelPolicy).
+        if (caller !== undefined) {
+          const refusal = yield* T4ModelPolicy.unlistedModelRefusal({
+            projectId: thread.projectId,
+            selection: modelSelection,
+            callerSelection: caller.modelSelection,
+            currentSelection: thread.modelSelection,
+          });
+          if (refusal !== undefined)
+            return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: refusal });
+        }
         yield* refuseAgentModePick({
-          callerRuntimeMode: (yield* readCaller()).limits.runtimeMode,
+          callerRuntimeMode: limits.runtimeMode,
           picked: modelSelection.options,
           descriptors: providerOptionDescriptors(
             providers.find((provider) => provider.instanceId === modelSelection.instanceId),

@@ -1,7 +1,9 @@
 /**
- * t4 fork: agents launch and delegate only on models the user chose for the client: its default
- * (T4DefaultModel), the launch presets, the release manager's model, or the calling thread's own.
- * Upstream invites an agent to pick any catalog model, and PMs launched whole features off-default.
+ * t4 fork: agents launch, delegate and switch threads only onto models the user chose for the
+ * client: its default (T4DefaultModel), the launch presets, or the calling thread's own (and, when
+ * switching a thread, that thread's current model). Upstream invites an agent to pick any catalog
+ * model, and PMs launched whole features off-default. The release manager's model is not on the
+ * list: a PM told "use Codex" switched nine threads onto it (AI-515).
  */
 import type { ModelSelection, ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -19,6 +21,8 @@ export const unlistedModelRefusal = Effect.fn("t4.unlistedModelRefusal")(functio
   readonly projectId: ProjectId;
   readonly selection: ModelRef;
   readonly callerSelection?: ModelRef | undefined;
+  /** t3_thread_configure: the thread's current model, so an agent may change only its options. */
+  readonly currentSelection?: ModelRef | undefined;
   /** t3_thread_launch takes presets by name; delegate_task and create_threads take a model. */
   readonly byPreset?: boolean;
 }) {
@@ -29,8 +33,8 @@ export const unlistedModelRefusal = Effect.fn("t4.unlistedModelRefusal")(functio
   const allowed: ModelRef[] = [
     ...(clientDefault === undefined ? [] : [clientDefault]),
     ...presets.map(([, selection]) => selection),
-    ...(config.value.releaseManagerModel === null ? [] : [config.value.releaseManagerModel]),
     ...(input.callerSelection === undefined ? [] : [input.callerSelection]),
+    ...(input.currentSelection === undefined ? [] : [input.currentSelection]),
   ];
   if (
     allowed.some(
@@ -55,6 +59,9 @@ export const unlistedModelRefusal = Effect.fn("t4.unlistedModelRefusal")(functio
     ...(input.callerSelection === undefined
       ? []
       : [`your own model ${describe(input.callerSelection)}`]),
+    ...(input.currentSelection === undefined
+      ? []
+      : [`the thread's current model ${describe(input.currentSelection)}`]),
   ];
   return [
     `${describe(input.selection)} is not one of the models the user set for agents on this client.`,
