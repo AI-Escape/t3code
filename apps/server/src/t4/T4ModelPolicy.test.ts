@@ -49,6 +49,42 @@ describe("t4 unlistedModelRefusal", () => {
     }),
   );
 
+  it.effect("does not offer the release manager's model to other agents (AI-515)", () =>
+    Effect.gen(function* () {
+      const astra = { instanceId: codex, model: "gpt-6.3-astra" };
+      const refusal = yield* unlistedModelRefusal({
+        projectId,
+        selection: { instanceId: codex, model: "gpt-6.2-sol" },
+        callerSelection: astra,
+        byPreset: true,
+      }).pipe(
+        Effect.provide(ServerSettings.layerTest({ defaultModelSelection: opus })),
+        Effect.provideService(T4Config.T4ServerConfig, {
+          ...config,
+          releaseManagerModel: { instanceId: codex, model: "gpt-6.2-sol" },
+          launchPresets: { codex: astra, claude: opus },
+        }),
+      );
+      expect(refusal).toContain("gpt-6.2-sol (codex) is not one of the models the user set");
+      expect(refusal).toContain('modelPreset "codex" for gpt-6.3-astra (codex)');
+    }),
+  );
+
+  it.effect("lets a thread keep its current model, naming it among the choices", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* run({ projectId, selection: terra, callerSelection: opus, currentSelection: terra }),
+      ).toBeUndefined();
+      const refusal = yield* run({
+        projectId,
+        selection: { instanceId: codex, model: "gpt-6-luna" },
+        callerSelection: opus,
+        currentSelection: terra,
+      });
+      expect(refusal).toContain("the thread's current model gpt-6.1-terra (codex)");
+    }),
+  );
+
   it.effect("does nothing without t4's config", () =>
     Effect.gen(function* () {
       expect(yield* run({ projectId, selection: terra }, false)).toBeUndefined();

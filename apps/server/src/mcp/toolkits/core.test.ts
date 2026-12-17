@@ -902,6 +902,111 @@ it.effect("only a full-access client may change a thread's own agent mode", () =
   ),
 );
 
+// t4 fork (AI-515): told "use Codex", a PM switched nine threads onto the release manager's model.
+it.effect("an agent switches a thread only onto a model the user chose", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const codex = ProviderInstanceId.make("codex");
+    const astra = { instanceId: codex, model: "gpt-6.3-astra" };
+    const sol = { instanceId: codex, model: "gpt-6.2-sol" };
+    const neon = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" };
+    const opus = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" };
+    const picks: Array<unknown> = [];
+    const configure = (modelSelection: Record<string, unknown>) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: { threadId: "worker-thread", modelSelection },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(T4Config.T4ServerConfig, {
+            ...T4Config.defaultT4ServerConfig,
+            releaseManagerModel: sol,
+            launchPresets: { codex: astra, claude: opus },
+          }),
+          Effect.provide(ServerSettings.layerTest({ defaultModelSelection: neon })),
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            ThreadManagement.ThreadManagementService.of({
+              getThreadShell: (id: string) =>
+                Effect.succeed(
+                  (id === threadId
+                    ? {
+                        id: threadId,
+                        projectId: "project",
+                        providerInstanceId: codex,
+                        activeRunId: "run-pm",
+                        archivedAt: null,
+                        modelSelection: { ...astra, options: [] },
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                        deletedAt: null,
+                      }
+                    : {
+                        id: ThreadId.make("worker-thread"),
+                        projectId: "project",
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                        deletedAt: null,
+                      }) as never,
+                ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: ThreadId.make("worker-thread"),
+                    projectId: "project",
+                    providerInstanceId: "antigravity",
+                    modelSelection: {
+                      ...neon,
+                      options: [{ id: "thought_level", value: "xhigh" }],
+                    },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never),
+              dispatch: (command: { readonly modelSelection?: unknown }) =>
+                Effect.sync(() => {
+                  picks.push(command.modelSelection);
+                  return { sequence: 7 } as never;
+                }),
+            } as never),
+          ),
+        );
+
+    const releaseManagers = yield* configure({ ...sol, options: { reasoningEffort: "high" } });
+    expect(declaredFailure(releaseManagers)).toMatchObject({ code: "invalid_request" });
+    expect(JSON.stringify(declaredFailure(releaseManagers))).toContain(
+      "gpt-6.2-sol (codex) is not one of the models the user set",
+    );
+    expect(JSON.stringify(declaredFailure(releaseManagers))).toContain(
+      "the thread's current model gemini-4-neon (antigravity)",
+    );
+    expect(
+      declaredFailure(yield* configure({ instanceId: "codex", model: "gpt-6.1-terra" })),
+    ).toMatchObject({ code: "invalid_request" });
+    expect(picks).toEqual([]);
+
+    // A preset, the caller's own model and new options on the thread's current model pass.
+    expect((yield* configure({ ...opus, options: { effort: "xhigh" } })).isError).toBe(false);
+    expect((yield* configure({ ...astra, options: { reasoningEffort: "high" } })).isError).toBe(
+      false,
+    );
+    expect((yield* configure({ ...neon, options: { thought_level: "high" } })).isError).toBe(false);
+    expect(picks).toHaveLength(3);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+      ),
+    ),
+  ),
+);
+
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
