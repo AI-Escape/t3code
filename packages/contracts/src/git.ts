@@ -391,6 +391,8 @@ export const GitCommandFailureReason = Schema.Literals([
   "branch_already_exists",
   "branch_checked_out_in_worktree",
   "config_locked",
+  // t4 fork (AI-546): classify ENOSPC so disk-full failures surface clearly and do not retry.
+  "disk_full",
   "host_key_unverified",
   "not_a_repository",
   "path_already_exists",

@@ -56,4 +56,123 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       ),
     ),
   );
+
+  it.effect("identifies unused ancestor local branches safe to recreate on retry (AI-546)", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-orphan-branch-" });
+      const wtDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-orphan-wt-" });
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const runGit = (args: ReadonlyArray<string>, repoDir = cwd) =>
+        driver.execute({ operation: "test.setupRepo", cwd: repoDir, args });
+
+      yield* runGit(["init", "-b", "main"]);
+      yield* runGit([
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "c1",
+      ]);
+      // Orphan branch created at c1 (will become strict ancestor once main moves to c2).
+      yield* runGit(["branch", "feature/orphan-behind", "main"]);
+      // Branch with a unique commit ahead of main.
+      yield* runGit(["checkout", "-b", "feature/with-work"]);
+      yield* runGit([
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "work",
+      ]);
+      yield* runGit(["checkout", "main"]);
+      // Advance main to c2 and create an orphan branch at c2 plus a checked-out worktree branch.
+      yield* runGit([
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "c2",
+      ]);
+      yield* runGit(["branch", "feature/orphan-same", "main"]);
+      yield* runGit([
+        "worktree",
+        "add",
+        "-b",
+        "feature/checked-out",
+        `${wtDir}/checked-out`,
+        "main",
+      ]);
+      const mainSha = (yield* runGit(["rev-parse", "main"])).stdout.trim();
+
+      assert.isTrue(
+        yield* workflow.isUnusedAncestorBranch({
+          cwd,
+          branch: "feature/orphan-behind",
+          startRef: "main",
+        }),
+      );
+      assert.isTrue(
+        yield* workflow.isUnusedAncestorBranch({
+          cwd,
+          branch: "feature/orphan-same",
+          startRef: mainSha,
+        }),
+      );
+      assert.isFalse(
+        yield* workflow.isUnusedAncestorBranch({
+          cwd,
+          branch: "feature/with-work",
+          startRef: "main",
+        }),
+      );
+      assert.isFalse(
+        yield* workflow.isUnusedAncestorBranch({
+          cwd,
+          branch: "feature/checked-out",
+          startRef: "main",
+        }),
+      );
+      assert.isFalse(
+        yield* workflow.isUnusedAncestorBranch({ cwd, branch: "main", startRef: "main" }),
+      );
+      assert.isFalse(
+        yield* workflow.isUnusedAncestorBranch({
+          cwd,
+          branch: "feature/does-not-exist",
+          startRef: "main",
+        }),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        GitWorkflowService.layer.pipe(
+          Layer.provide(
+            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+              resolve: () => Effect.succeed({ kind: "git" } as VcsDriverRegistry.VcsDriverHandle),
+            }),
+          ),
+          Layer.provide(Layer.mock(GitManager.GitManager)({})),
+          Layer.provideMerge(GitVcsDriver.layer),
+          Layer.provideMerge(VcsProcess.layer),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-orphan-branch-" }).pipe(
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+  );
 });

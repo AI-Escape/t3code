@@ -9534,3 +9534,151 @@ it.layer(layerTest)("branch change totals after a failed read", (it) => {
     }),
   );
 });
+
+it.layer(layerTest)("disk_full classification and worktree retry guard (AI-546)", (it) => {
+  it.effect(
+    "classifies ENOSPC as disk_full with actionable detail and does not retry createWorktree",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir("git-disk-full-");
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let branchCalls = 0;
+        let worktreeAddCalls = 0;
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.suspend(() => {
+            if (ChildProcess.isStandardCommand(command)) {
+              const args = command.args.map(String);
+              if (args.includes("branch") && !args.includes("-D") && !args.includes("-d")) {
+                branchCalls += 1;
+              }
+              if (args.includes("worktree") && args.includes("add") && !args.includes("-h")) {
+                worktreeAddCalls += 1;
+                return Effect.succeed(
+                  makeFailedHandle(
+                    "fatal: unable to write new index file: No space left on device\n",
+                  ),
+                );
+              }
+            }
+            return delegate.spawn(command);
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const worktreePath = NodePath.join(yield* makeTmpDir("git-disk-full-wt-"), "wt");
+        const error = yield* driver
+          .createWorktree({
+            cwd,
+            refName: initialBranch,
+            newRefName: "feature/disk-full",
+            path: worktreePath,
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(error.reason, "disk_full");
+        assert.include(error.detail, "The disk is full");
+        assert.equal(branchCalls, 1);
+        assert.equal(worktreeAddCalls, 1);
+      }),
+  );
+
+  it.effect(
+    "does not retry into branch_already_exists when cleanup cannot delete the newly created branch",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir("git-branch-left-behind-");
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let branchCreateCalls = 0;
+        let worktreeAddCalls = 0;
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.suspend(() => {
+            if (ChildProcess.isStandardCommand(command)) {
+              const args = command.args.map(String);
+              if (args.includes("branch") && args.includes("feature/left-behind")) {
+                if (args.includes("-D")) {
+                  return Effect.succeed(
+                    makeFailedHandle("fatal: cannot lock ref: Permission denied\n"),
+                  );
+                }
+                branchCreateCalls += 1;
+              }
+              if (args.includes("worktree") && args.includes("add") && !args.includes("-h")) {
+                worktreeAddCalls += 1;
+                return Effect.succeed(
+                  makeFailedHandle("fatal: simulated transient checkout crash\n"),
+                );
+              }
+            }
+            return delegate.spawn(command);
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const worktreePath = NodePath.join(yield* makeTmpDir("git-left-behind-wt-"), "wt");
+        const error = yield* driver
+          .createWorktree({
+            cwd,
+            refName: initialBranch,
+            newRefName: "feature/left-behind",
+            path: worktreePath,
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(error.operation, "GitVcsDriver.createWorktree");
+        assert.notEqual(error.reason, "branch_already_exists");
+        assert.equal(branchCreateCalls, 1);
+        assert.equal(worktreeAddCalls, 1);
+      }),
+  );
+
+  it.effect(
+    "still retries once on an unclassified worktree add failure when branch cleanup succeeds",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir("git-branch-cleaned-");
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let worktreeAddCalls = 0;
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.suspend(() => {
+            if (ChildProcess.isStandardCommand(command)) {
+              const args = command.args.map(String);
+              if (args.includes("worktree") && args.includes("add") && !args.includes("-h")) {
+                worktreeAddCalls += 1;
+                if (worktreeAddCalls === 1) {
+                  return Effect.succeed(
+                    makeFailedHandle("fatal: simulated transient checkout crash\n"),
+                  );
+                }
+              }
+            }
+            return delegate.spawn(command);
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const worktreePath = NodePath.join(yield* makeTmpDir("git-cleaned-wt-"), "wt");
+        const createdFiber = yield* driver
+          .createWorktree({
+            cwd,
+            refName: initialBranch,
+            newRefName: "feature/retry-after-clean",
+            path: worktreePath,
+          })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const created = yield* Fiber.join(createdFiber);
+
+        assert.equal(worktreeAddCalls, 2);
+        assert.equal(created.worktree.refName, "feature/retry-after-clean");
+      }),
+  );
+});
