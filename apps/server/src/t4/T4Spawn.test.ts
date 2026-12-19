@@ -152,6 +152,14 @@ describe("t4 launch coordination and branch selection", () => {
       expect(yield* T4Spawn.pickAvailableBranch("foo", new Set(["foo/bar"]), "1234")).toBe(
         "foo-1234",
       );
+      // Reverse prefix conflict: existing `foo` prevents creating `foo/bar`; flattening resolves it.
+      expect(yield* T4Spawn.pickAvailableBranch("foo/bar", new Set(["foo"]), "1234")).toBe(
+        "foo-bar",
+      );
+      expect(
+        yield* T4Spawn.pickAvailableBranch("foo/bar", new Set(["foo", "foo-bar"]), "abcd"),
+      ).toBe("foo-bar-abcd");
+      expect(yield* T4Spawn.pickAvailableBranch("a/b/c", new Set(["a/b"]), "1234")).toBe("a-b-c");
     }),
   );
 

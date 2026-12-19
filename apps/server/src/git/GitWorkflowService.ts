@@ -149,6 +149,13 @@ export class GitWorkflowService extends Context.Service<
     readonly deleteLocalBranch: (
       input: GitVcsDriver.GitDeleteLocalBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
+    // t4 fork (AI-546): true only when `branch` is an existing local branch not checked out in
+    // any worktree and with zero commits beyond `startRef`.
+    readonly isUnusedAncestorBranch: (input: {
+      readonly cwd: string;
+      readonly branch: string;
+      readonly startRef: string;
+    }) => Effect.Effect<boolean, GitCommandError>;
     readonly createRef: (
       input: VcsCreateRefInput,
     ) => Effect.Effect<VcsCreateRefResult, GitCommandError>;
@@ -564,6 +571,49 @@ export const make = Effect.gen(function* () {
         Effect.andThen(git.deleteLocalBranch(input)),
       );
     }),
+    // t4 fork (AI-546): verify an existing local branch is safe to delete and recreate on retry.
+    isUnusedAncestorBranch: Effect.fn("GitWorkflowService.isUnusedAncestorBranch")(
+      function* (input) {
+        if (
+          input.branch.length === 0 ||
+          input.branch.startsWith("-") ||
+          input.startRef.length === 0 ||
+          input.startRef.startsWith(":")
+        ) {
+          return false;
+        }
+        const resolvedStart = input.startRef === "-" ? "@{-1}" : input.startRef;
+        if (resolvedStart.startsWith("-")) return false;
+        yield* ensureGitCommand("GitWorkflowService.isUnusedAncestorBranch", input.cwd);
+        const refName = `refs/heads/${input.branch}`;
+        const exists = yield* git.execute({
+          operation: "GitWorkflowService.isUnusedAncestorBranch.exists",
+          cwd: input.cwd,
+          args: ["show-ref", "--verify", "--quiet", refName],
+          allowNonZeroExit: true,
+        });
+        if (exists.exitCode !== 0) return false;
+        const worktrees = yield* git.execute({
+          operation: "GitWorkflowService.isUnusedAncestorBranch.worktrees",
+          cwd: input.cwd,
+          args: ["worktree", "list", "--porcelain"],
+          allowNonZeroExit: true,
+          maxOutputBytes: 16 * 1024 * 1024,
+        });
+        if (worktrees.exitCode !== 0) return false;
+        const checkedOutLine = `branch ${refName}`;
+        for (const line of worktrees.stdout.split(/\r?\n/)) {
+          if (line === checkedOutLine) return false;
+        }
+        const ancestor = yield* git.execute({
+          operation: "GitWorkflowService.isUnusedAncestorBranch.isAncestor",
+          cwd: input.cwd,
+          args: ["merge-base", "--is-ancestor", `${refName}^{commit}`, `${resolvedStart}^{commit}`],
+          allowNonZeroExit: true,
+        });
+        return ancestor.exitCode === 0;
+      },
+    ),
     createRef: Effect.fn("GitWorkflowService.createRef")(function (input) {
       return ensureGitCommand("GitWorkflowService.createRef", input.cwd).pipe(
         Effect.flatMap((handle) =>

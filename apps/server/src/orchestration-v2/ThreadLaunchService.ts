@@ -71,6 +71,8 @@ import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+// t4 fork (AI-546): suffix colliding branches on workspace-preparation retry.
+import { pickAvailableBranch } from "../t4/T4Spawn.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -956,35 +958,119 @@ const make = Effect.gen(function* () {
               ok ? undefined : (detail ?? "submodule checkout failed"),
             ),
         };
+        // t4 fork (AI-546): recover when createWorktree hits branch_already_exists / ref_name_conflict
+        // (e.g. Retry or restart resume after an earlier failed attempt left an empty branch behind).
+        const createSingleWorktree = (candidateBranch: string) =>
+          git
+            .createWorktree(
+              {
+                cwd: project.workspaceRoot,
+                refName: startRef,
+                newRefName: candidateBranch,
+                baseRefName,
+                path: null,
+              },
+              { progress },
+            )
+            .pipe(
+              Effect.catchIf(
+                (error) => error.reason === "ref_not_found",
+                (cause) =>
+                  Effect.fail(
+                    new ThreadLaunchBaseRefError({
+                      projectId: project.id,
+                      projectTitle: project.title,
+                      workspaceRoot: project.workspaceRoot,
+                      baseRef: requestedBaseRef,
+                      cause,
+                    }),
+                  ),
+              ),
+            );
+        const isProtectedBaseBranch = (name: string) =>
+          name === "main" ||
+          name === "master" ||
+          name === requestedBaseRef ||
+          name === baseRefName ||
+          baseRefName.endsWith(`/${name}`);
+        const anotherThreadOwnsBranch = Effect.fn("anotherThreadOwnsBranch")(function* (
+          name: string,
+        ) {
+          const pending = yield* pendingBranchesForProject(project.id, input.commandId);
+          if (pending.includes(name)) return true;
+          const snapshot = yield* threads
+            .getShellSnapshot({ location: "active" })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (snapshot === null) return true;
+          return snapshot.threads.some(
+            (other) =>
+              other.id !== threadId &&
+              other.projectId === project.id &&
+              other.deletedAt === null &&
+              other.archivedAt === null &&
+              other.branch === name,
+          );
+        });
+        const createSingleWorktreeWithRecovery = Effect.gen(function* () {
+          let currentBranch = branch!;
+          let retriedOrphanDelete = false;
+          for (let attempt = 0; ; attempt += 1) {
+            const outcome = yield* createSingleWorktree(currentBranch).pipe(Effect.result);
+            if (outcome._tag === "Success") return outcome.success.worktree;
+            const error = outcome.failure;
+            const collision =
+              error._tag === "GitCommandError" &&
+              (error.reason === "branch_already_exists" || error.reason === "ref_name_conflict");
+            if (!collision || attempt >= 3) {
+              return yield* error;
+            }
+            if (
+              error.reason === "branch_already_exists" &&
+              !retriedOrphanDelete &&
+              !isProtectedBaseBranch(currentBranch) &&
+              !(yield* anotherThreadOwnsBranch(currentBranch)) &&
+              (yield* git
+                .isUnusedAncestorBranch({
+                  cwd: project.workspaceRoot,
+                  branch: currentBranch,
+                  startRef,
+                })
+                .pipe(
+                  Effect.catchCauseIf(
+                    (cause) => !Cause.hasInterruptsOnly(cause),
+                    () => Effect.succeed(false),
+                  ),
+                ))
+            ) {
+              retriedOrphanDelete = true;
+              // Propagate deleteLocalBranch errors (e.g. disk_full) rather than masking them.
+              yield* git.deleteLocalBranch({
+                cwd: project.workspaceRoot,
+                refName: currentBranch,
+                force: true,
+              });
+              continue;
+            }
+            const taken = new Set<string>([
+              ...(yield* git
+                .listLocalBranchNames(project.workspaceRoot)
+                .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []))),
+              ...(yield* pendingBranchesForProject(project.id, input.commandId)),
+              currentBranch,
+            ]);
+            const nextBranch = yield* pickAvailableBranch(currentBranch, taken);
+            currentBranch = nextBranch;
+            branch = nextBranch;
+            yield* reservePendingBranch(input.commandId, project.id, nextBranch);
+            yield* setupTracker.update(threadId, (snapshot) => ({
+              ...snapshot,
+              branch: nextBranch,
+            }));
+          }
+        }).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
         const worktree =
           taskPlan === null
-            ? (yield* git
-                .createWorktree(
-                  {
-                    cwd: project.workspaceRoot,
-                    refName: startRef,
-                    newRefName: branch!,
-                    baseRefName,
-                    path: null,
-                  },
-                  { progress },
-                )
-                .pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "ref_not_found",
-                    (cause) =>
-                      Effect.fail(
-                        new ThreadLaunchBaseRefError({
-                          projectId: project.id,
-                          projectTitle: project.title,
-                          workspaceRoot: project.workspaceRoot,
-                          baseRef: requestedBaseRef,
-                          cause,
-                        }),
-                      ),
-                  ),
-                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                )).worktree
+            ? yield* createSingleWorktreeWithRecovery
             : yield* taskFolders
                 .create({
                   plan: taskPlan,

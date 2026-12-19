@@ -246,6 +246,7 @@ function makeHarness(options: HarnessOptions = {}) {
       remoteExists: options.remoteExists ?? (() => Effect.succeed(true)),
       remoteBranchExists: () => Effect.succeed(true),
       listLocalBranchNames: () => Effect.succeed([]),
+      isUnusedAncestorBranch: () => Effect.succeed(false),
       removeWorktree,
       deleteLocalBranch,
       ...options.git,
@@ -3388,6 +3389,307 @@ it.effect(
         yield* setupTracker.awaitWorkspaceRelease(secondThreadId);
         assert.deepEqual(yield* launches.pendingWorktreeBranches(projectId), []);
         assert.isTrue(gitBranches.has(branch));
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "recovers on retry when a prior failed preparation left an unused orphan branch behind (AI-546)",
+  () =>
+    Effect.gen(function* () {
+      const branches = new Set<string>(["main"]);
+      let failFirst = true;
+      const harness = makeHarness({
+        git: {
+          listLocalBranchNames: () => Effect.sync(() => [...branches]),
+          isUnusedAncestorBranch: ({ branch }) => Effect.sync(() => branches.has(branch)),
+          deleteLocalBranch: ({ refName }) =>
+            Effect.sync(() => {
+              branches.delete(refName);
+            }),
+        },
+        createWorktree: (input) =>
+          Effect.gen(function* () {
+            const name = input.newRefName ?? input.refName;
+            if (failFirst) {
+              failFirst = false;
+              // Simulate a crash/disk-full that left the newly created branch behind.
+              branches.add(name);
+              return yield* new GitCommandError({
+                operation: "GitVcsDriver.createWorktree",
+                command: "git",
+                cwd: input.cwd,
+                reason: "disk_full",
+                detail: "The disk is full (no space left on device). Free disk space, then retry.",
+                exitCode: 128,
+              });
+            }
+            if (branches.has(name)) {
+              return yield* new GitCommandError({
+                operation: "GitVcsDriver.createWorktree.createBranch",
+                command: "git",
+                cwd: input.cwd,
+                reason: "branch_already_exists",
+                detail: "git branch failed",
+                exitCode: 128,
+              });
+            }
+            branches.add(name);
+            return {
+              worktree: { path: `/worktrees/${name}`, refName: name },
+            };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const branch = "feature/usa-4778-orphan";
+        const launched = yield* launches.launch(
+          launchInput({
+            command: "command:launch:orphan-retry",
+            thread: "thread:launch:orphan-retry",
+            message: "Recover after disk full",
+            workspace: { type: "worktree", baseRef: "main", branch },
+          }),
+        );
+        yield* preparationSettled(launched.threadId);
+        const failed = yield* threads.getThreadProjection(launched.threadId);
+        assert.equal(failed.runs[0]?.status, "failed");
+        assert.equal(failed.thread.worktreePath, null);
+        assert.isTrue(branches.has(branch));
+
+        yield* launches.retryPreparation({
+          commandId: CommandId.make("command:launch:orphan-retry:retry"),
+          threadId: launched.threadId,
+          runId: launched.projection.runs[0]!.id,
+        });
+        yield* preparationSettled(launched.threadId);
+        const recovered = yield* threads.getThreadProjection(launched.threadId);
+        assert.equal(recovered.thread.branch, branch);
+        assert.equal(recovered.thread.worktreePath, `/worktrees/${branch}`);
+        assert.equal(recovered.runs[0]?.status, "starting");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "suffixes instead of deleting when a colliding branch has work or belongs to another thread (AI-546)",
+  () =>
+    Effect.gen(function* () {
+      const branches = new Set<string>(["main", "feature/in-use"]);
+      const deleted: Array<string> = [];
+      const harness = makeHarness({
+        git: {
+          listLocalBranchNames: () => Effect.sync(() => [...branches]),
+          isUnusedAncestorBranch: () => Effect.succeed(false),
+          deleteLocalBranch: ({ refName }) =>
+            Effect.sync(() => {
+              deleted.push(refName);
+            }),
+        },
+        createWorktree: (input) =>
+          Effect.gen(function* () {
+            const name = input.newRefName ?? input.refName;
+            if (branches.has(name)) {
+              return yield* new GitCommandError({
+                operation: "GitVcsDriver.createWorktree.createBranch",
+                command: "git",
+                cwd: input.cwd,
+                reason: "branch_already_exists",
+                detail: "git branch failed",
+                exitCode: 128,
+              });
+            }
+            branches.add(name);
+            return {
+              worktree: { path: `/worktrees/${name}`, refName: name },
+            };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const launched = yield* launches.launch(
+          launchInput({
+            command: "command:launch:suffix-collision",
+            thread: "thread:launch:suffix-collision",
+            message: "Worktree with existing branch",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/in-use" },
+          }),
+        );
+        yield* preparationSettled(launched.threadId);
+        const projection = yield* threads.getThreadProjection(launched.threadId);
+        assert.deepEqual(deleted, []);
+        assert.match(projection.thread.branch ?? "", /^feature\/in-use-[0-9a-f]{4}$/);
+        assert.equal(projection.thread.worktreePath, `/worktrees/${projection.thread.branch}`);
+        assert.equal(projection.runs[0]?.status, "starting");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "does not delete a colliding branch owned by another active thread even if it has zero commits (AI-546)",
+  () =>
+    Effect.gen(function* () {
+      const branches = new Set<string>(["main"]);
+      const deleted: Array<string> = [];
+      const harness = makeHarness({
+        git: {
+          listLocalBranchNames: () => Effect.sync(() => [...branches]),
+          isUnusedAncestorBranch: () => Effect.succeed(true),
+          deleteLocalBranch: ({ refName }) =>
+            Effect.sync(() => {
+              deleted.push(refName);
+            }),
+        },
+        createWorktree: (input) =>
+          Effect.gen(function* () {
+            const name = input.newRefName ?? input.refName;
+            if (branches.has(name)) {
+              return yield* new GitCommandError({
+                operation: "GitVcsDriver.createWorktree.createBranch",
+                command: "git",
+                cwd: input.cwd,
+                reason: "branch_already_exists",
+                detail: "git branch failed",
+                exitCode: 128,
+              });
+            }
+            branches.add(name);
+            return {
+              worktree: { path: `/worktrees/${name}`, refName: name },
+            };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const first = yield* launches.launch(
+          launchInput({
+            command: "command:launch:owner-1",
+            thread: "thread:launch:owner-1",
+            message: "First owner",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/shared-name" },
+          }),
+        );
+        yield* preparationSettled(first.threadId);
+
+        const second = yield* launches.launch(
+          launchInput({
+            command: "command:launch:owner-2",
+            thread: "thread:launch:owner-2",
+            message: "Second thread colliding on same name",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/shared-name" },
+          }),
+        );
+        yield* preparationSettled(second.threadId);
+        const secondProjection = yield* threads.getThreadProjection(second.threadId);
+        assert.deepEqual(deleted, []);
+        assert.match(secondProjection.thread.branch ?? "", /^feature\/shared-name-[0-9a-f]{4}$/);
+        assert.equal(secondProjection.runs[0]?.status, "starting");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "propagates disk_full from orphan branch deletion instead of masking it as branch_already_exists (AI-546)",
+  () =>
+    Effect.gen(function* () {
+      const branches = new Set<string>(["main", "feature/orphan-disk-full"]);
+      const harness = makeHarness({
+        git: {
+          listLocalBranchNames: () => Effect.sync(() => [...branches]),
+          isUnusedAncestorBranch: () => Effect.succeed(true),
+          deleteLocalBranch: () =>
+            Effect.fail(
+              new GitCommandError({
+                operation: "GitVcsDriver.deleteLocalBranch",
+                command: "git",
+                cwd: project.workspaceRoot,
+                reason: "disk_full",
+                detail: "The disk is full (no space left on device). Free disk space, then retry.",
+                exitCode: 128,
+              }),
+            ),
+        },
+        createWorktree: (input) =>
+          Effect.fail(
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree.createBranch",
+              command: "git",
+              cwd: input.cwd,
+              reason: "branch_already_exists",
+              detail: "git branch failed",
+              exitCode: 128,
+            }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const launched = yield* launches.launch(
+          launchInput({
+            command: "command:launch:orphan-delete-disk-full",
+            thread: "thread:launch:orphan-delete-disk-full",
+            message: "Retry while disk is still full",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/orphan-disk-full" },
+          }),
+        );
+        yield* preparationSettled(launched.threadId);
+        const projection = yield* threads.getThreadProjection(launched.threadId);
+        assert.equal(projection.runs[0]?.status, "failed");
+        assert.include(
+          projection.turnItems.find((item) => item.type === "error")?.failure.message ?? "",
+          "The disk is full (no space left on device)",
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "flattens ref_name_conflict branches when an existing branch is a path prefix (AI-546)",
+  () =>
+    Effect.gen(function* () {
+      const branches = new Set<string>(["main", "feature"]);
+      const harness = makeHarness({
+        git: {
+          listLocalBranchNames: () => Effect.sync(() => [...branches]),
+        },
+        createWorktree: (input) =>
+          Effect.gen(function* () {
+            const name = input.newRefName ?? input.refName;
+            if ([...branches].some((existing) => name.startsWith(`${existing}/`))) {
+              return yield* new GitCommandError({
+                operation: "GitVcsDriver.createWorktree.createBranch",
+                command: "git",
+                cwd: input.cwd,
+                reason: "ref_name_conflict",
+                detail: "git branch failed",
+                exitCode: 128,
+              });
+            }
+            branches.add(name);
+            return {
+              worktree: { path: `/worktrees/${name}`, refName: name },
+            };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const launched = yield* launches.launch(
+          launchInput({
+            command: "command:launch:ref-name-conflict",
+            thread: "thread:launch:ref-name-conflict",
+            message: "Branch under existing prefix",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/nested-task" },
+          }),
+        );
+        yield* preparationSettled(launched.threadId);
+        const projection = yield* threads.getThreadProjection(launched.threadId);
+        assert.equal(projection.thread.branch, "feature-nested-task");
+        assert.equal(projection.thread.worktreePath, "/worktrees/feature-nested-task");
+        assert.equal(projection.runs[0]?.status, "starting");
       }).pipe(Effect.provide(harness.layer));
     }),
 );

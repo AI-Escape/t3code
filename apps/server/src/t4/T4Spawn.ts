@@ -179,29 +179,40 @@ export const localBranchNames = Effect.fn("t4.localBranchNames")(function* (work
 const branchTaken = (candidate: string, taken: ReadonlySet<string>): boolean => {
   if (taken.has(candidate)) return true;
   for (const existing of taken) {
-    if (existing.startsWith(`${candidate}/`)) return true;
+    // t4 fork (AI-546): check both ref-hierarchy directions (`foo` blocks `foo/bar` and vice versa).
+    if (existing.startsWith(`${candidate}/`) || candidate.startsWith(`${existing}/`)) return true;
   }
   return false;
 };
 
-/** Keeps `desired` when free; otherwise suffixes it to avoid Git and pending-checkout collisions. */
+/** Keeps `desired` when free; otherwise flattens prefix conflicts and/or suffixes to avoid collisions. */
 export const pickAvailableBranch = Effect.fn("t4.pickAvailableBranch")(function* (
   desired: string,
   taken: ReadonlySet<string>,
   firstSuffix?: string,
 ) {
   if (!branchTaken(desired, taken)) return desired;
+  // t4 fork (AI-546): if an existing branch is a path prefix of `desired` (e.g. `foo` blocks
+  // `foo/bar`), suffixing still nests under `foo/`; flatten `/` to `-` first so it can succeed.
+  let base = desired;
+  for (const existing of taken) {
+    if (base.startsWith(`${existing}/`)) {
+      base = base.replaceAll("/", "-");
+      break;
+    }
+  }
+  if (!branchTaken(base, taken)) return base;
   if (firstSuffix !== undefined && firstSuffix.length > 0) {
-    const first = `${desired}-${firstSuffix}`;
+    const first = `${base}-${firstSuffix}`;
     if (!branchTaken(first, taken)) return first;
   }
   for (let attempt = 0; attempt < 32; attempt += 1) {
     const suffix = (yield* Random.nextIntBetween(0, 0xffff)).toString(16).padStart(4, "0");
-    const candidate = `${desired}-${suffix}`;
+    const candidate = `${base}-${suffix}`;
     if (!branchTaken(candidate, taken)) return candidate;
   }
   for (let n = 2; ; n += 1) {
-    const candidate = `${desired}-${n}`;
+    const candidate = `${base}-${n}`;
     if (!branchTaken(candidate, taken)) return candidate;
   }
 });

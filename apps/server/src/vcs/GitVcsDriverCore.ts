@@ -650,6 +650,8 @@ function gitCommandContext(
 
 // Stderr can echo credentials from argv/URLs; classify fixed patterns without exposing matched text.
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
+  // t4 fork (AI-546): match ENOSPC before generic lock/ref patterns so disk-full surfaces clearly.
+  [/no space left on device|\bENOSPC\b/i, "disk_full"],
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
   [/is already (?:used by worktree at|checked out at)/i, "branch_checked_out_in_worktree"],
   [/a branch named .+ already exists/i, "branch_already_exists"],
@@ -687,6 +689,7 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
 
 // Reasons the user can act on get a sentence in place of the generic detail.
 const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string>> = {
+  disk_full: "The disk is full (no space left on device). Free disk space, then retry.",
   push_rejected_by_remote:
     "The remote rejected the push. Push this branch from a terminal to see the server's message.",
   push_rejected_non_fast_forward:
@@ -1770,7 +1773,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           new GitCommandError({
             ...gitCommandContext({ operation, cwd, args }),
             ...(reason === null ? {} : { reason }),
-            detail: options.fallbackErrorDetail ?? gitFailureDetail(reason),
+            // t4 fork (AI-546): prefer actionable disk_full text over generic fallback details.
+            detail:
+              reason === "disk_full"
+                ? gitFailureDetail(reason)
+                : (options.fallbackErrorDetail ?? gitFailureDetail(reason)),
             ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
             stdoutLength: result.stdout.length,
             stderrLength: result.stderr.length,
@@ -8727,9 +8734,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const targetBranch = input.newRefName ?? input.refName;
     // t4 fork: one worktree creation at a time per repository, retried once (t4/worktreeNaming.ts).
     let attemptedPath: string | null = null;
+    // t4 fork (AI-546): track whether createBranchAt created newRefName and cleanup removed it.
+    // Retrying addWorktree while the branch still exists only fails with branch_already_exists
+    // and masks the real error (such as ENOSPC during checkout).
+    let branchLeftBehind = false;
     const progress = options?.progress;
     const addWorktree = Effect.gen(function* () {
       attemptedPath = null;
+      branchLeftBehind = false;
       const resolveWorktreePath = Effect.gen(function* () {
         if (input.path != null) return input.path;
         // Resolve sub/.. before taking the basename.
@@ -8813,6 +8825,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           { cwd: input.cwd, branch: newRefName, startPoint: input.refName },
           "git branch failed",
         );
+        branchLeftBehind = true;
       }
       const checkoutRef = newRefName ?? input.refName;
       const onCheckoutProgress = progress?.onCheckoutProgress;
@@ -8949,6 +8962,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 Effect.andThen(
                   deleteLocalBranch({ cwd: input.cwd, refName: newRefName, force: true }),
                 ),
+                Effect.andThen(
+                  Effect.sync(() => {
+                    branchLeftBehind = false;
+                  }),
+                ),
                 Effect.catch((cause) =>
                   Effect.logWarning("could not clean up a failed worktree or its branch", {
                     cause,
@@ -8967,15 +8985,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             : Effect.void,
         ),
       );
+      branchLeftBehind = false;
       return { worktreePath, base, newRefName };
     });
     const { worktreePath, base, newRefName } = yield* withWorktreeCreationLock(
       path.resolve(input.cwd),
       addWorktree,
-      // Retry only a failure git did not explain as lasting (an existing branch or path) and that
-      // left no checkout behind, so no checkout hook ran.
+      // Retry only a failure git did not explain as lasting (an existing branch, full disk, or
+      // path), that cleaned up any branch it created, and that left no checkout behind.
       (error) =>
-        error.reason !== undefined && error.reason !== "config_locked"
+        branchLeftBehind || (error.reason !== undefined && error.reason !== "config_locked")
           ? Effect.succeed(false)
           : attemptedPath === null
             ? Effect.succeed(true)
