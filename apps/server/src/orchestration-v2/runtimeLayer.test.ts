@@ -12328,16 +12328,17 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         createdBy: "user",
         creationSource: "web",
       });
+      const answered = scenario === "queued-resume";
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`recovery:message:${scenario}`),
         threadId,
-        messageId: MessageId.make(`recovery:message:${scenario}`),
-        text: "Work on this.",
+        messageId: MessageId.make(answered ? "async-answer:plan" : `recovery:message:${scenario}`),
+        text: answered ? "> Build the integration?\n\nApprove" : "Work on this.",
         attachments: [],
         dispatchMode: { type: "defer_start" },
         createdBy: "user",
-        creationSource: "web",
+        creationSource: answered ? "server" : "web",
       });
       if (scenario === "queued-resume") {
         yield* orchestrator.dispatch({
@@ -12998,6 +12999,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
       }
       if (scenario === "queued-resume") {
+        assert.deepEqual(
+          after.messages.filter((message) => message.id === "async-answer:plan"),
+          [before.messages.find((message) => message.id === "async-answer:plan")!],
+        );
         const held = after.runs[1]!;
         assert.equal(held.status, "queued");
         assert.isTrue(held.queueHeld);

@@ -8,6 +8,7 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CLAUDE_INSTANCE_ID, claudeAccountsBlockedUntil } from "../t4/claudeAccounts.ts";
 import { isAccountHandOff, nextResumeSlotAt, takeResumeSlot } from "../t4/limitResumePace.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -94,6 +95,11 @@ const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("provider-session.") ||
   (event.type === "turn-item.updated" && event.payload.type === "error");
 
+const blockedUntilMs = ({ modelSelection }: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
+  modelSelection.instanceId === CLAUDE_INSTANCE_ID
+    ? claudeAccountsBlockedUntil(undefined, modelSelection.model)
+    : 0;
+
 /**
  * t4 fork: one sweep's commands, oldest stop first. Resumes take a slot of the
  * shared pace (limitResumePace.ts) unless the thread is being handed to
@@ -108,11 +114,19 @@ export function limitRecoveryCommands(
   const stoppedAtMs = (thread: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
     DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt);
   let paced = 0;
+  let blockedUntil = Infinity;
   const commands = candidates
     .toSorted((left, right) => stoppedAtMs(left) - stoppedAtMs(right))
     .flatMap((thread) => {
       const command = limitRecoveryCommand(thread, autoResume, nowMs, snooze);
       if (command === null) return [];
+      if (command.type === "message.dispatch") {
+        const availableAt = blockedUntilMs(thread);
+        if (availableAt > nowMs) {
+          blockedUntil = Math.min(blockedUntil, availableAt);
+          return [];
+        }
+      }
       if (
         command.type === "message.dispatch" &&
         !isAccountHandOff(stoppedAtMs(thread), Date.parse(thread.usageLimitResetAt!)) &&
@@ -123,7 +137,7 @@ export function limitRecoveryCommands(
       }
       return [{ thread, command }];
     });
-  return { commands, paced };
+  return { commands, paced, blockedUntil };
 }
 
 const makeSweep = Effect.gen(function* () {
@@ -149,7 +163,7 @@ const makeSweep = Effect.gen(function* () {
       autoResume: preferences.autoResumeLimitedThreads,
       snooze: preferences.snoozeLimitedThreads,
     });
-    const { commands, paced } = limitRecoveryCommands(
+    const { commands, paced, blockedUntil } = limitRecoveryCommands(
       candidates,
       preferences.autoResumeLimitedThreads,
       nowMs,
@@ -163,7 +177,8 @@ const makeSweep = Effect.gen(function* () {
             threadId: command.threadId,
             limitRecovery: command.limitRecovery,
           });
-        } else {
+        } else if (blockedUntilMs(thread) <= nowMs) {
+          // The previous dispatch can have exhausted the last account in this same sweep.
           yield* threads.dispatch(command);
         }
       }).pipe(
@@ -180,7 +195,7 @@ const makeSweep = Effect.gen(function* () {
     const wakeAt = yield* projections.getLimitRecoveryWakeAt(now);
     // t4 fork: threads the pace held back are due when its next slot frees.
     const pacedAt = paced > 0 ? nextResumeSlotAt(nowMs) : Infinity;
-    yield* due.record(readVersion, Math.min(wakeAt ?? Infinity, pacedAt), nowMs);
+    yield* due.record(readVersion, Math.min(wakeAt ?? Infinity, pacedAt, blockedUntil), nowMs);
   });
 });
 
