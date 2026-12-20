@@ -707,7 +707,8 @@ describe("orchestrator MCP toolkit", () => {
             threadId: delegated.childThreadId,
             itemId: finalItem!.itemId,
             textOffset: nextTextOffset,
-            maxCharsPerItem: 50_000,
+            // t4 fork: tool outputs over 30 KB spill to disk (largeToolOutput.ts); stay inline to exercise paging.
+            maxCharsPerItem: 10_000,
           }).pipe(Effect.withTracer(tracer));
           const nextPage = yield* decodeThreadRead(continuation.structuredContent);
           text += nextPage.items[0]?.text ?? "";
