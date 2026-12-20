@@ -88,8 +88,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// t4 fork: customizes <pull_request_linking> text, while upstream Muse fixtures record upstream wording verbatim.
+const PULL_REQUEST_LINKING_BLOCK = /<pull_request_linking>[\s\S]*?<\/pull_request_linking>/gu;
+
+function normalizeMuseInstructionBlocks(value: string): string {
+  return value.replace(
+    PULL_REQUEST_LINKING_BLOCK,
+    "<pull_request_linking><any></pull_request_linking>",
+  );
+}
+
 function replayValueMatches(expected: unknown, actual: unknown): boolean {
   if (expected === MUSE_REPLAY_ANY) return true;
+  if (typeof expected === "string" && typeof actual === "string") {
+    return (
+      expected === actual ||
+      normalizeMuseInstructionBlocks(expected) === normalizeMuseInstructionBlocks(actual)
+    );
+  }
   if (Array.isArray(expected)) {
     return (
       Array.isArray(actual) &&
