@@ -4,12 +4,17 @@ import type * as ProjectionStore from "./ProjectionStore.ts";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 
+const isNonBlockingMessageQuestion = (
+  req: ProjectionStore.ProjectionLimitRecoveryCandidate["pendingRuntimeRequest"],
+): boolean => req !== null && req.kind === "user_input" && req.blocking === false;
+
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   autoResume: boolean,
   nowMs: number,
   snooze = false,
 ): OrchestrationV2Command | null {
+  const hasOpenMessageCard = isNonBlockingMessageQuestion(thread.pendingRuntimeRequest);
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
@@ -17,7 +22,8 @@ export function limitRecoveryCommand(
     !thread.usageLimitResetAt ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
-    thread.pendingRuntimeRequest !== null
+    // t4 fork (AI-561): non-blocking message-mode question cards do not block limit recovery.
+    (thread.pendingRuntimeRequest !== null && !hasOpenMessageCard)
   )
     return null;
   const resetMs = Date.parse(thread.usageLimitResetAt);
@@ -65,7 +71,9 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
-    text: "Continue where you left off.",
+    text: hasOpenMessageCard
+      ? "Continue where you left off. If your open question card is still missing its final brief or required UI screenshots/videos, write the full brief as your final reply without reposting a duplicate card."
+      : "Continue where you left off.",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
     createdBy: "agent",

@@ -1,4 +1,8 @@
-import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  RuntimeRequestId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
 import {
   REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
   SEND_TO_USER_MAX_LENGTH,
@@ -80,4 +84,35 @@ const RequestUserInputAsyncTool = Tool.make(REQUEST_USER_INPUT_ASYNC_TOOL_NAME, 
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
-export const MessageToolkit = Toolkit.make(SendToUserTool, RequestUserInputAsyncTool);
+// t4 fork (AI-561): let agents legitimately withdraw a duplicate or superseded open question card
+// without faking a user answer via `t3_pending_request` (PER-73).
+const WithdrawQuestionTool = Tool.make("withdraw_question", {
+  description:
+    "Withdraw an open question card you posted (e.g. a duplicate or superseded card) without recording a user answer. Omit `requestId` to withdraw all open cards on this thread.",
+  parameters: Schema.Struct({
+    requestId: Schema.optional(RuntimeRequestId),
+    reason: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(500))),
+  }),
+  success: Schema.Struct({
+    withdrawn: Schema.Boolean,
+    requestIds: Schema.Array(RuntimeRequestId),
+    message: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SecureRandom.SecureRandom,
+  ],
+})
+  .annotate(Tool.Title, "Withdraw an open question card")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+export const MessageToolkit = Toolkit.make(
+  SendToUserTool,
+  RequestUserInputAsyncTool,
+  WithdrawQuestionTool,
+);

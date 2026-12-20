@@ -1054,6 +1054,118 @@ it.effect(
           "> What next?\n\n- Prep, USA-1\n- USA-2",
         );
       }
+      // t4 fork (AI-561): runtime-request.withdraw cancels an open message-mode card without recording
+      // a fake user answer or dispatching an `async-answer:` message (PER-73).
+      {
+        const withdrawReqId = RuntimeRequestId.make("request:withdraw-dup");
+        const withdrawNodeId = NodeId.make("node:withdraw-dup");
+        const withdrawItemId = TurnItemId.make("item:withdraw-dup");
+        const beforeUserMsgs = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+          turnItemTypes: ["user_message"],
+        })).turnItems.length;
+        yield* projections.apply({
+          id: EventId.make("request:withdraw-dup"),
+          type: "runtime-request.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: withdrawReqId,
+            nodeId: withdrawNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make("node:withdraw-dup"),
+          type: "node.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: withdrawNodeId,
+            threadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: withdrawNodeId,
+            kind: "user_input_request",
+            status: "waiting",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: withdrawReqId,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make("item:withdraw-dup"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: withdrawItemId,
+            threadId,
+            runId: null,
+            nodeId: withdrawNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 890,
+            status: "waiting",
+            title: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "user_input_request",
+            requestId: withdrawReqId,
+            responseMode: "message",
+            questions: [
+              {
+                id: "dup",
+                header: "Question",
+                question: "Duplicate card?",
+                options: [{ label: "Yes", description: "Yes" }],
+              },
+            ],
+          },
+        });
+        yield* orchestrator.dispatch({
+          type: "runtime-request.withdraw",
+          commandId: CommandId.make("withdraw:dup"),
+          threadId,
+          requestId: withdrawReqId,
+          reason: "Duplicate card",
+        });
+        assert.equal(
+          (yield* projections.getRuntimeRequest(threadId, withdrawReqId))?.status,
+          "cancelled",
+        );
+        const after = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+          turnItemTypes: ["user_input_request", "user_message"],
+        });
+        const withdrawnItem = after.turnItems.find(
+          (item) => item.type === "user_input_request" && item.requestId === withdrawReqId,
+        );
+        assert.equal(withdrawnItem?.status, "cancelled");
+        assert.isUndefined(
+          withdrawnItem?.type === "user_input_request" ? withdrawnItem.questionAnswer : undefined,
+        );
+        const afterUserMsgs = after.turnItems.filter((item) => item.type === "user_message");
+        assert.equal(afterUserMsgs.length, beforeUserMsgs);
+        assert.isUndefined(
+          afterUserMsgs.find(
+            (item) =>
+              item.type === "user_message" && item.messageId === `async-answer:${withdrawReqId}`,
+          ),
+        );
+      }
       yield* sql`INSERT INTO orchestration_v2_projection_turn_items
         (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
           type, status, ordinal, updated_at, payload_json)

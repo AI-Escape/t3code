@@ -727,7 +727,21 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         question: string;
         answer: string;
         isNote: boolean;
+        isMultiSelect: boolean;
       }> = [];
+      const extractDecisionPicks = (value: unknown): ReadonlyArray<string> => {
+        if (value === null || value === undefined) return [];
+        if (typeof value === "string") {
+          const trimmed = value.trim();
+          return trimmed.length === 0 ? [] : [trimmed];
+        }
+        if (Array.isArray(value)) return value.flatMap(extractDecisionPicks);
+        if (typeof value === "object" && "answers" in value) {
+          return extractDecisionPicks((value as { answers?: unknown }).answers);
+        }
+        const text = String(value).trim();
+        return text.length === 0 ? [] : [text];
+      };
       // Two indexed queries over every thread in scope (T4Decisions.ts). Read
       // thread by thread, ~190 threads held T3's one reader ~30 s a call and
       // stalled everything behind it (usa-rs, 2026-11-02).
@@ -741,9 +755,23 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         if (thread === undefined) continue;
         const question = entry.question;
         const raw = entry.answer;
-        const answer = Array.isArray(raw) ? raw.map(String).join(", ") : String(raw);
+        const isStructuredList =
+          Array.isArray(raw) || (typeof raw === "object" && raw !== null && "answers" in raw);
+        const picks = extractDecisionPicks(raw);
+        const answer = picks.join(", ");
         const labels = new Set((question?.options ?? []).map((option) => option.label));
-        const picked = answer.split(",").map((part) => part.trim());
+        const isMultiSelect =
+          question?.multiSelect === true || (isStructuredList && picks.length > 1);
+        const isNote = isStructuredList
+          ? picks.length === 0 || !picks.every((pick) => labels.has(pick))
+          : !(
+              labels.has(answer) ||
+              (answer.includes(",") &&
+                answer
+                  .split(",")
+                  .map((part) => part.trim())
+                  .every((part) => labels.has(part)))
+            );
         const questionText = question?.question ?? question?.header ?? entry.questionId;
         decisions.push({
           answeredAt: entry.resolvedAt,
@@ -751,11 +779,12 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           threadTitle: thread.title,
           question: questionText,
           answer,
-          isNote: !(labels.has(answer) || picked.every((part) => labels.has(part))),
+          isNote,
+          isMultiSelect,
         });
       }
-      // Notes only unless asked: every new thread calls this, and with every
-      // "Approve + merge when green" pick it returned ~160 KB (usa-rs,
+      // Notes (and multi-select picks) unless asked: every new thread calls this, and with every
+      // single-click "Approve + merge when green" pick it returned ~160 KB (usa-rs,
       // 2026-10-30, 341 of 503 entries were picks).
       const terms = [...new Set(input.search?.trim().toLowerCase().split(/\s+/u).filter(Boolean))];
       const ranked = decisions
@@ -774,12 +803,19 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             right.entry.answeredAt.localeCompare(left.entry.answeredAt),
         );
       const seen = new Set<string>();
-      const kept: typeof decisions = [];
+      const kept: Array<{
+        answeredAt: string;
+        threadId: ThreadId;
+        threadTitle: string;
+        question: string;
+        answer: string;
+        isNote: boolean;
+      }> = [];
       let omittedPicks = 0;
       let size = 0;
       let truncated = false;
       for (const { entry } of ranked) {
-        if (!entry.isNote && input.picks !== true) {
+        if (!entry.isNote && !entry.isMultiSelect && input.picks !== true) {
           omittedPicks += 1;
           continue;
         }
@@ -798,7 +834,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           canSpill || input.full === true
             ? entry.answer
             : entry.answer.replaceAll(/\s+/g, " ").slice(0, 800).toWellFormed();
-        const short = { ...entry, question, answer };
+        const { isMultiSelect: _isMultiSelect, ...publicEntry } = entry;
+        const short = { ...publicEntry, question, answer };
         if (question.length < entry.question.length || answer.length < entry.answer.length) {
           truncated = true;
         }
@@ -947,8 +984,11 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       };
       const commit = input.commit?.trim();
       if (commit !== undefined && commit.length > 0) {
-        if (!/^[0-9a-f]{7,40}$/i.test(commit))
-          return yield* invalid(`'${commit}' is not a commit SHA`);
+        if (!/^[0-9a-f]{7,40}$/i.test(commit)) {
+          return yield* invalid(
+            `'${commit}' is not a pushed commit SHA. Resolve the actual 40-character commit SHA first (e.g. \`git rev-parse HEAD\` after pushing, or the PR's merge commit SHA) and pass that to \`watch_workflow_run\`.`,
+          );
+        }
         const { commit: sha, runs } = yield* runWatch
           .watchCommit({ ...where, commit })
           .pipe(

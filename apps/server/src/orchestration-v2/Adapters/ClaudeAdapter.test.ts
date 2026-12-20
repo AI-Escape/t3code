@@ -7600,6 +7600,27 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         ["dev-server", false, false],
         [WAKE_TASK_ID, false, false],
       ]);
+      // t4 fork (AI-561): waiting with omitted ids attaches to all running non-daemon tasks.
+      const attachedAll = yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: [],
+        awaited: true,
+      });
+      assert.deepStrictEqual(attachedAll.matched, ["dev-server", WAKE_TASK_ID]);
+      assert.deepStrictEqual(
+        marks(yield* nextRoster((t) => t.every((x) => x.awaited === true))),
+        [
+          ["dev-server", true, false],
+          [WAKE_TASK_ID, true, false],
+        ],
+      );
+      const releasedAgain = yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: [],
+        awaited: false,
+      });
+      assert.deepStrictEqual(releasedAgain.matched, ["dev-server", WAKE_TASK_ID]);
+      yield* nextRoster((t) => !t.some((x) => x.awaited === true));
       assert.deepStrictEqual(
         yield* awaitTasks({
           providerThread: h.providerThread,

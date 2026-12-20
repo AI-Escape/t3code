@@ -487,6 +487,7 @@ const T3_MCP_TOOL_DEFINITIONS = {
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   request_user_input_async: tool(["Ask", "Asking", "Asked", "the user a question"], "send-to-user"),
+  withdraw_question: tool(["Withdraw", "Withdrawing", "Withdrew", "a question card"], "question-respond"),
   t3_handoff: tool(["Send", "Sending", "Sent", "a handoff"], "thread-send"),
   t3_owed: tool(["Check", "Checking", "Checked", "open handoffs"], "thread-list"),
   t3_decisions: tool(["Read", "Reading", "Read", "recorded decisions"], "question-list"),

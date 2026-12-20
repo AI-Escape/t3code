@@ -6672,6 +6672,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly failure_payload_json: string;
           readonly run_model: string;
           readonly last_error: string | null;
+          readonly pending_message_request_id: string | null;
+          readonly pending_message_created_at: string | null;
         }>`
           SELECT t.payload_json, r.run_id, r.completed_at,
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
@@ -6686,7 +6688,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 AND session.provider_instance_id = t.provider_instance_id
               ORDER BY session.updated_at DESC, session.provider_session_id DESC
               LIMIT 1
-            ) AS last_error
+            ) AS last_error,
+            (
+              SELECT request.runtime_request_id
+              FROM orchestration_v2_projection_runtime_requests request
+              WHERE request.thread_id = t.thread_id AND request.status = 'pending'
+                AND request.kind = 'user_input'
+                AND json_valid(request.payload_json)
+                AND json_extract(request.payload_json, '$.responseCapability.type') = 'message'
+              ORDER BY request.created_at DESC
+              LIMIT 1
+            ) AS pending_message_request_id,
+            (
+              SELECT request.created_at
+              FROM orchestration_v2_projection_runtime_requests request
+              WHERE request.thread_id = t.thread_id AND request.status = 'pending'
+                AND request.kind = 'user_input'
+                AND json_valid(request.payload_json)
+                AND json_extract(request.payload_json, '$.responseCapability.type') = 'message'
+              ORDER BY request.created_at DESC
+              LIMIT 1
+            ) AS pending_message_created_at
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
             SELECT latest.run_id FROM orchestration_v2_projection_runs latest
@@ -6772,9 +6794,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 )
               )
             )
+            -- t4 fork (AI-561): a pending message-mode question card does not block limit recovery
+            -- so an interrupted asking run can resume and finish its brief on the same requestId.
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runtime_requests request
               WHERE request.thread_id = t.thread_id AND request.status = 'pending'
+                AND NOT (
+                  request.kind = 'user_input'
+                  AND json_valid(request.payload_json)
+                  AND json_extract(request.payload_json, '$.responseCapability.type') = 'message'
+                )
             )`
             }
           ORDER BY t.thread_id
@@ -6802,7 +6831,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             updatedAt: thread.updatedAt,
             archivedAt: thread.archivedAt,
             settledOverride: thread.settledOverride,
-            pendingRuntimeRequest: null,
+            pendingRuntimeRequest:
+              row.pending_message_request_id === null || row.pending_message_created_at === null
+                ? null
+                : {
+                    id: RuntimeRequestId.make(row.pending_message_request_id),
+                    kind: "user_input",
+                    createdAt: DateTime.makeUnsafe(row.pending_message_created_at),
+                    blocking: false,
+                  },
             limitRecovery: thread.limitRecovery ?? null,
             snoozedUntil: thread.snoozedUntil ?? null,
           });

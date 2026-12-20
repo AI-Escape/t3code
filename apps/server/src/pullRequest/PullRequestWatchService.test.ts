@@ -26,6 +26,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
 import * as PullRequestWatchService from "./PullRequestWatchService.ts";
@@ -35,25 +36,27 @@ const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
 const NOW = DateTime.makeUnsafe("2026-08-20T00:00:00.000Z");
 
-function makeProject(): OrchestrationProjectShell {
+function makeProject(
+  repositoryIdentity: OrchestrationProjectShell["repositoryIdentity"] = {
+    canonicalKey: "github.com/t3tools/t3code",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "git@github.com:T3Tools/T3Code.git",
+    },
+    provider: SourceControlProviderKind.make("github"),
+    displayName: "T3Tools/T3Code",
+    owner: "T3Tools",
+    name: "T3Code",
+  },
+): OrchestrationProjectShell {
   return {
     id: PROJECT_ID,
     title: "Project",
     workspaceRoot: "/workspace/project",
     defaultModelSelection: null,
     scripts: [],
-    repositoryIdentity: {
-      canonicalKey: "github.com/t3tools/t3code",
-      locator: {
-        source: "git-remote",
-        remoteName: "origin",
-        remoteUrl: "git@github.com:T3Tools/T3Code.git",
-      },
-      provider: SourceControlProviderKind.make("github"),
-      displayName: "T3Tools/T3Code",
-      owner: "T3Tools",
-      name: "T3Code",
-    },
+    repositoryIdentity,
     createdAt: "2026-08-01T00:00:00.000Z",
     updatedAt: "2026-08-01T00:00:00.000Z",
   };
@@ -130,7 +133,9 @@ interface HarnessOptions {
   readonly readFailure?: PullRequestProviderError;
   readonly readState?: PullRequestSummary["state"];
   readonly readChecksState?: PullRequestSummary["checksState"];
+  readonly project?: OrchestrationProjectShell;
   readonly snoozedUntil?: string;
+  readonly originRemoteUrl?: string;
 }
 
 const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
@@ -175,7 +180,18 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   });
 
   const prHarness = yield* makePullRequestServiceHarness({
-    projects: [makeProject()],
+    projects: [
+      options.project ?? makeProject(),
+      ...(options.project !== undefined && options.project.repositoryIdentity == null
+        ? [
+            {
+              ...makeProject(),
+              id: ProjectId.make("project:github-host"),
+              workspaceRoot: "/workspace/github-host",
+            },
+          ]
+        : []),
+    ],
     providers: [
       fakePullRequestProvider("github", {
         getChangeRequestSummary: ({ number, repository }) =>
@@ -205,6 +221,23 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
     observedOrchestrator,
     prHarness.layer,
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
+    ...(options.originRemoteUrl === undefined
+      ? []
+      : [
+          Layer.mock(ProcessRunner.ProcessRunner)({
+            run: () =>
+              Effect.succeed({
+                code: 0 as never,
+                stdout: `${options.originRemoteUrl}\n`,
+                stderr: "",
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+          }),
+        ]),
   );
   const service = yield* PullRequestWatchService.PullRequestWatchService.pipe(
     Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(dependencies))),
@@ -470,5 +503,55 @@ describe("PullRequestWatchService", () => {
         });
       }),
     ),
+  );
+
+  it.effect(
+    "defaults repository from project identity or worktree git origin when number is given without url (AI-561)",
+    () =>
+      Effect.gen(function* () {
+        // From project.repositoryIdentity
+        const fromProject = yield* makeHarness();
+        const res1 = yield* fromProject.setWatching(true, { number: 42 });
+        expect(res1).toMatchObject({
+          host: "github.com",
+          repository: "t3tools/t3code",
+          number: 42,
+          url: "https://github.com/t3tools/t3code/pull/42",
+          wasWatching: false,
+        });
+        expect(yield* Ref.get(fromProject.commands)).toMatchObject([
+          {
+            type: "thread.pull-request.watch",
+            host: "github.com",
+            repository: "t3tools/t3code",
+            number: 42,
+            watching: true,
+          },
+        ]);
+
+        // Fallback to worktree's `git remote get-url origin` when project.repositoryIdentity is null
+        const fromGit = yield* makeHarness({
+          project: makeProject(null),
+          thread: { ...makeThread([]), worktreePath: "/t3/worktrees/usa-42" },
+          originRemoteUrl: "git@github.com:AI-Escape/t3code.git",
+        });
+        const res2 = yield* fromGit.setWatching(true, { number: 99 });
+        expect(res2).toMatchObject({
+          host: "github.com",
+          repository: "ai-escape/t3code",
+          number: 99,
+          url: "https://github.com/ai-escape/t3code/pull/99",
+          wasWatching: false,
+        });
+        expect(yield* Ref.get(fromGit.commands)).toMatchObject([
+          {
+            type: "thread.pull-request.watch",
+            host: "github.com",
+            repository: "ai-escape/t3code",
+            number: 99,
+            watching: true,
+          },
+        ]);
+      }),
   );
 });

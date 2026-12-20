@@ -94,13 +94,8 @@ const handlers = {
         ...(input.taskId === undefined ? [] : [input.taskId]),
       ];
       const waiting = input.waiting ?? true;
-      // t4 fork (AI-125): clearing needs no ids; 158 calls a week invented "placeholder" for one.
-      if (taskIds.length === 0 && waiting) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "Pass `taskIds`, the background task ids to wait on.",
-        });
-      }
+      // t4 fork (AI-125, AI-561): omitted ids clear all tasks (`waiting=false`) or attach to all
+      // running non-daemon background tasks (`waiting=true`) so agents never guess or fabricate IDs.
       return yield* threads
         .awaitBackgroundTasks({
           threadId: caller.thread.threadId,

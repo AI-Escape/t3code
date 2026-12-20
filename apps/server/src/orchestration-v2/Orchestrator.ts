@@ -833,6 +833,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "queued-run.edit":
     case "runtime-request.respond":
     case "runtime-request.ask":
+    case "runtime-request.withdraw":
     case "runtime-request.delivery.fail":
     case "thread.user-input.dismiss":
     case "checkpoint.rollback":
@@ -8523,7 +8524,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
+        // t4 fork (AI-561): message-mode question cards do not block resuming an interrupted/limited run.
+        projection.runtimeRequests.some(
+          (request) =>
+            request.status === "pending" &&
+            !(request.kind === "user_input" && request.responseCapability.type === "message"),
+        )
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -8550,7 +8556,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
-        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        projection.runtimeRequests.some(
+          (request) =>
+            request.status === "pending" &&
+            !(request.kind === "user_input" && request.responseCapability.type === "message"),
+        ) ||
         (projection.thread.snoozedUntil != null &&
           DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
       ) {
@@ -12979,6 +12989,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
   });
+
+  // t4 fork (AI-561): cancel open message-mode question card(s) without recording a fake user answer
+  // or dispatching an `async-answer:` message (PER-73).
+  const dispatchWithdrawQuestion = Effect.fn("orchestrationV2.dispatch.withdrawQuestion")(
+    function* (
+      command: Extract<
+        OrchestrationV2InternalCommand,
+        { readonly type: "runtime-request.withdraw" }
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const { threadId } = command;
+      const now = yield* DateTime.now;
+      const emitEvent = emit(events, command);
+      if (planBriefHold !== undefined && command.requestId === undefined) {
+        yield* planBriefHold.discardOlder(threadId, DateTime.toEpochMillis(now));
+      }
+      const open = yield* projectionStore
+        .getPendingMessageUserInputs(threadId)
+        .pipe(mapDispatchError(command));
+      const matchingRequests =
+        command.requestId === undefined
+          ? open.runtimeRequests
+          : open.runtimeRequests.filter((request) => request.id === command.requestId);
+      if (matchingRequests.length === 0) return;
+      const matchedRequestIds = new Set(matchingRequests.map((request) => request.id));
+      const matchedNodeIds = new Set(matchingRequests.map((request) => request.nodeId));
+      for (const request of matchingRequests) {
+        yield* emitEvent({
+          type: "runtime-request.updated",
+          threadId,
+          nodeId: request.nodeId,
+          occurredAt: now,
+          payload: { ...request, status: "cancelled", resolvedAt: now },
+        });
+      }
+      for (const node of open.nodes) {
+        if (!matchedNodeIds.has(node.id)) continue;
+        yield* emitEvent({
+          type: "node.updated",
+          threadId,
+          nodeId: node.id,
+          ...(node.runId === null ? {} : { runId: node.runId }),
+          occurredAt: now,
+          payload: { ...node, status: "cancelled", completedAt: now },
+        });
+      }
+      for (const item of open.turnItems) {
+        if (item.type === "user_input_request" && !matchedRequestIds.has(item.requestId)) continue;
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId,
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          occurredAt: now,
+          payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+        });
+      }
+    },
+  );
 
   const dispatchSecretRequestRecord = Effect.fn("orchestrationV2.dispatch.secretRequestRecord")(
     function* (
@@ -19341,6 +19411,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "runtime-request.ask":
         yield* dispatchMessageQuestion(command, events);
+        break;
+      case "runtime-request.withdraw":
+        yield* dispatchWithdrawQuestion(command, events);
         break;
       case "thread.background-work.settle":
         cancelUnsettledEffects = yield* dispatchBackgroundWorkSettle(command, events, effects);

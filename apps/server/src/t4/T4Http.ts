@@ -10,7 +10,9 @@ import {
   CommandId,
   MessageId,
   ModelSelection,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
   ProjectId,
   ScheduledTaskId,
   ThreadId,
@@ -68,7 +70,16 @@ import {
   RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
-import { assembleQuestionBrief, type QuestionMessage } from "./questionBrief.ts";
+import {
+  answerRequiresReadyBrief,
+  assembleQuestionBrief,
+  briefContinuationRuns,
+  briefResumeMessagePrefix,
+  type BriefStatus,
+  hasUiMedia,
+  isUiCard,
+  type QuestionMessage,
+} from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
 import { isRetired, isSettled, isSnoozed, shortId } from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
@@ -213,6 +224,14 @@ const RESUME_NOTE =
   "real state (git, PRs, `t3_owed`, Linear) and carry on from where you were. Your local stack may " +
   "have been stopped while you were idle - bring it back only if you need it.)";
 
+const RESUME_OPEN_CARD_NOTE =
+  "(Thread tools: your open question card is still open on the dashboard, but your previous turn " +
+  "stopped before its full brief landed. Finish writing the complete brief (including any " +
+  "required UI screenshots/videos for UI cards) as your final reply without reposting a duplicate card.)";
+
+const isNonBlockingMessageQuestion = (req: Shell["pendingRuntimeRequest"]): boolean =>
+  req !== null && req.kind === "user_input" && req.blocking === false;
+
 // The list can be hours old by the time this thread gets a slot (AI-553).
 const stillWaiting = (queued: Shell, fresh: Shell | null, nowMs: number): fresh is Shell =>
   fresh !== null &&
@@ -224,9 +243,99 @@ const stillWaiting = (queued: Shell, fresh: Shell | null, nowMs: number): fresh 
   fresh.deletedAt === null &&
   !isRetired(fresh) &&
   !isSnoozed(fresh, nowMs) &&
-  fresh.pendingRuntimeRequest === null &&
+  (fresh.pendingRuntimeRequest === null ||
+    isNonBlockingMessageQuestion(fresh.pendingRuntimeRequest)) &&
   !(fresh.limitRecovery?.runId === fresh.latestRunId && !fresh.limitRecovery.autoResume) &&
   !isThreadProviderBlocked(fresh, nowMs, process.env);
+
+const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(function* (input: {
+  readonly threads: ThreadManagementService.ThreadManagementServiceShape;
+  readonly thread: Shell;
+  readonly open: OrchestrationV2RuntimeRequest;
+  readonly item: Extract<OrchestrationV2TurnItem, { readonly type: "user_input_request" }>;
+  readonly requestItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+}) {
+  const { threads, thread, open, item, requestItems, runtimeRequests } = input;
+  const askedAt = DateTime.toEpochMillis(open.createdAt);
+  const runs =
+    item.runId === null
+      ? []
+      : yield* threads
+          .getProjectThreadRecords({ projectId: thread.projectId, threadId: thread.id }, ["runs"])
+          .pipe(
+            Effect.map((r) => r.runs),
+            Effect.orElseSucceed(() => []),
+          );
+  const asked = runs.find((run) => run.id === item.runId);
+  const continuationRuns = briefContinuationRuns({
+    runs,
+    askedRunId: item.runId,
+    openRequestId: open.id,
+    askedAt,
+    requestItems,
+    runtimeRequests,
+  });
+  const recentRunIds =
+    asked === undefined
+      ? item.runId === null
+        ? []
+        : [item.runId]
+      : runs
+          .filter((run) => run.ordinal >= asked.ordinal)
+          .sort((a, b) => a.ordinal - b.ordinal)
+          .slice(0, 6)
+          .map((run) => run.id);
+  const runIds = [...new Set([...continuationRuns.map((run) => run.id), ...recentRunIds])].slice(
+    0,
+    8,
+  );
+  const messages =
+    runIds.length === 0
+      ? []
+      : yield* threads
+          .getProjectThreadRecords(
+            { projectId: thread.projectId, threadId: thread.id },
+            ["messages"],
+            {
+              messageRunIds: runIds,
+            },
+          )
+          .pipe(
+            Effect.map((r) => r.messages),
+            Effect.orElseSucceed(() => []),
+          );
+  // AI-154 / AI-561: read send_to_user tool calls and provider error items for the asking + continuation runs.
+  const runItems =
+    runIds.length === 0
+      ? []
+      : yield* threads
+          .getProjectThreadRecords(
+            { projectId: thread.projectId, threadId: thread.id },
+            ["turnItems"],
+            {
+              turnItemTypes: ["dynamic_tool", "error"],
+              turnItemRunIds: runIds,
+            },
+          )
+          .pipe(
+            Effect.map((r) => r.turnItems),
+            Effect.orElseSucceed(() => []),
+          );
+  return assembleQuestionBrief({
+    messages,
+    dynamicTools: runItems,
+    errorItems: runItems,
+    requestItems,
+    runtimeRequests,
+    askedAt,
+    askedRunId: item.runId,
+    openRequestId: open.id,
+    runs,
+    responseMode: open.responseCapability.type,
+    questions: item.questions,
+  });
+});
 
 export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
   thread: Shell,
@@ -255,10 +364,28 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
         return yield* threads.dispatch(due).pipe(Effect.isSuccess);
     }
     const delivery = yield* T4Delivery.T4Delivery;
+    const openQuestionId = isNonBlockingMessageQuestion(fresh.pendingRuntimeRequest)
+      ? fresh.pendingRuntimeRequest?.id
+      : undefined;
+    const briefResumeMessageId =
+      openQuestionId === undefined
+        ? undefined
+        : yield* Effect.serviceOption(SecureRandom.SecureRandom).pipe(
+            Effect.flatMap((cryptoOpt) =>
+              Option.isSome(cryptoOpt)
+                ? cryptoOpt.value.uuidV4().pipe(Effect.orDie)
+                : Effect.succeed(String(nowMs)),
+            ),
+            Effect.map((suffix) =>
+              MessageId.make(`${briefResumeMessagePrefix(openQuestionId)}${suffix}`),
+            ),
+          );
     return yield* delivery
       .deliver({
         target: fresh,
-        text: RESUME_NOTE,
+        text:
+          openQuestionId === undefined ? RESUME_NOTE : `${RESUME_NOTE}\n\n${RESUME_OPEN_CARD_NOTE}`,
+        ...(briefResumeMessageId === undefined ? {} : { messageId: briefResumeMessageId }),
         force: true,
         createdBy: "system",
         creationSource: "server",
@@ -434,7 +561,7 @@ export const layer = Layer.mergeAll(
       }
       const all: Array<Record<string, unknown>> = [];
       for (const thread of waiting) {
-        const key = `${DateTime.formatIso(thread.updatedAt)}|${thread.activeRunId ?? ""}|${thread.pendingRuntimeRequest?.id ?? ""}`;
+        const key = `${DateTime.formatIso(thread.updatedAt)}|${thread.status}|${thread.latestRunId ?? ""}|${thread.activeRunId ?? ""}|${thread.pendingRuntimeRequest?.id ?? ""}`;
         const cached = pendingByThread.get(thread.id);
         if (cached !== undefined && cached.key === key && now - cached.at < PENDING_CACHE_MS) {
           all.push(...cached.rows);
@@ -528,6 +655,17 @@ export const layer = Layer.mergeAll(
           if (request.kind === "user_input" || item?.type === "user_input_request") {
             const questions = item?.type === "user_input_request" ? item.questions : [];
             const first = questions[0];
+            const briefStatus: BriefStatus =
+              request.responseCapability.type !== "message" || item?.type !== "user_input_request"
+                ? "ready"
+                : (yield* readOpenQuestionBrief({
+                    threads,
+                    thread,
+                    open: request,
+                    item,
+                    requestItems: records.turnItems,
+                    runtimeRequests: records.runtimeRequests,
+                  })).briefStatus;
             pending.push({
               ...base,
               kind: "question",
@@ -537,6 +675,7 @@ export const layer = Layer.mergeAll(
               // t4 fork: what the dashboard needs to answer it (POST .../answer).
               questionId: first?.id ?? null,
               multiSelect: first?.multiSelect === true,
+              briefStatus,
             });
           } else {
             pending.push({
@@ -1025,62 +1164,14 @@ export const layer = Layer.mergeAll(
         (candidate) => candidate.type === "user_input_request" && candidate.requestId === open.id,
       );
       if (item?.type !== "user_input_request") return json({ error: "not a question" }, 400);
-      // The turn that asked and any since (a follow-up and its reply), at most six.
-      const runs =
-        item.runId === null
-          ? []
-          : yield* threads
-              .getProjectThreadRecords({ projectId: thread.projectId, threadId }, ["runs"])
-              .pipe(
-                Effect.map((r) => r.runs),
-                Effect.orElseSucceed(() => []),
-              );
-      const asked = runs.find((run) => run.id === item.runId);
-      const runIds =
-        asked === undefined
-          ? item.runId === null
-            ? []
-            : [item.runId]
-          : runs
-              .filter((run) => run.ordinal >= asked.ordinal)
-              .sort((a, b) => a.ordinal - b.ordinal)
-              .slice(0, 6)
-              .map((run) => run.id);
-      const messages =
-        runIds.length === 0
-          ? []
-          : yield* threads
-              .getProjectThreadRecords({ projectId: thread.projectId, threadId }, ["messages"], {
-                messageRunIds: runIds,
-              })
-              .pipe(
-                Effect.map((r) => r.messages),
-                Effect.orElseSucceed(() => []),
-              );
-      // AI-154: what the agent posted with `send_to_user` is a tool call, not a
-      // message; the user saw it in the thread, so the window shows it too.
-      const sentItems =
-        runIds.length === 0
-          ? []
-          : yield* threads
-              .getProjectThreadRecords({ projectId: thread.projectId, threadId }, ["turnItems"], {
-                turnItemTypes: ["dynamic_tool"],
-                turnItemRunIds: runIds,
-              })
-              .pipe(
-                Effect.map((r) => r.turnItems),
-                Effect.orElseSucceed(() => []),
-              );
-      // AI-116: the brief is kept apart, so later messages (handoffs, the agent's
-      // replies) never push it out of the window.
-      const { said, brief } = assembleQuestionBrief({
-        messages,
-        dynamicTools: sentItems,
+      // AI-116 / AI-561: keep the brief apart from later unrelated turns and expose readiness.
+      const { said, brief, briefStatus } = yield* readOpenQuestionBrief({
+        threads,
+        thread,
+        open,
+        item,
         requestItems: records.turnItems,
         runtimeRequests: records.runtimeRequests,
-        askedAt: DateTime.toEpochMillis(open.createdAt),
-        askedRunId: item.runId,
-        openRequestId: open.id,
       });
       const shown = (m: QuestionMessage<(typeof said)[number]["runId"]>) => ({
         role: m.role,
@@ -1095,6 +1186,7 @@ export const layer = Layer.mergeAll(
         responseMode: open.responseCapability.type,
         askedAt: DateTime.formatIso(open.createdAt),
         askedRunId: item.runId,
+        briefStatus,
         questions: item.questions.map((q) => ({
           id: q.id,
           header: q.header,
@@ -1253,6 +1345,31 @@ export const layer = Layer.mergeAll(
           }
         }
         return (yield* closed()) ?? json({ error: "that question is no longer open" }, 409);
+      }
+      // t4 fork (AI-561): hold affirmative approvals on message-mode cards until the brief (and UI media) is ready.
+      if (
+        request.status === "pending" &&
+        request.responseCapability.type === "message" &&
+        item?.type === "user_input_request" &&
+        answerRequiresReadyBrief(questions, answers)
+      ) {
+        const { brief, briefStatus } = yield* readOpenQuestionBrief({
+          threads,
+          thread,
+          open: request,
+          item,
+          requestItems: records.turnItems,
+          runtimeRequests: records.runtimeRequests,
+        });
+        if (briefStatus !== "ready") {
+          const error =
+            briefStatus === "pending"
+              ? "The agent is still writing this card's brief. Wait for it to finish before approving, or send changes or a note instead."
+              : isUiCard(questions) && !hasUiMedia(brief?.text, questions)
+                ? "This UI card's screenshots or videos haven't arrived yet. Wait for the agent to attach them before approving, or choose Changes needed."
+                : "The agent's turn stopped before this card's brief finished. Wait for it to resume before approving, or choose Changes needed.";
+          return json({ error, briefStatus }, 409);
+        }
       }
       let result = yield* respond(commandId);
       // A failure recorded under this submission (a lock timeout, say) while the

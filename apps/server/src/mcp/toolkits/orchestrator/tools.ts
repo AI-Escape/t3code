@@ -151,7 +151,7 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 const BackgroundWaitTool = Tool.make("t3_background_wait", {
   description:
-    "Keep thread Working for background work (checks, tests, builds, devbox jobs, Monitors auto-wait). Pass `taskIds`. Not for work left running. `waiting=false` clears; no ids: all.",
+    "Keep thread Working for background work (checks, tests, builds, ui-proof, scripts/dev, devbox jobs, Monitors auto-wait). Omit `taskIds` to attach to all running non-daemon tasks (or clear all with `waiting=false`). Never call in the same turn as Bash or invent placeholder/9-char IDs.",
   parameters: Schema.Struct({
     taskIds: Schema.optional(
       Schema.Array(TrimmedNonEmptyString).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
