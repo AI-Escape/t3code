@@ -473,6 +473,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               anyway: input.anyway === true || isReplaying,
               title: input.title,
               message: input.message,
+              attachmentsCount: attachments.length,
+              isReplaying,
             }).pipe(
               Effect.provideService(T4Ledger.T4Ledger, t4Ledger.value),
               Effect.provideService(T4Store.T4Store, t4Store.value),
@@ -686,6 +688,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               projectId: thread.projectId,
               issues,
               message: input.message,
+              attachmentsCount: attachments.length,
             }).pipe(
               Effect.provideService(T4Store.T4Store, t4Store.value),
               Effect.ignoreCause({ log: true }),

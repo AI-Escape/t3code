@@ -245,4 +245,168 @@ describe("t4 launch coordination and branch selection", () => {
         ),
       ),
   );
+
+  it.effect(
+    "refuses promptless agent launches while allowing external callers, attachments, and replays",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project:ai-escape");
+        const caller = {
+          ...liveThreadShell(ThreadId.make("t4-caller-5590")),
+          projectId,
+          title: "Parent",
+        };
+        const world: T4Ledger.T4World = {
+          threads: [caller],
+          byId: new Map([[caller.id, caller]]),
+          releaseManagers: new Set(),
+          open: [],
+          live: [],
+        };
+        const ledgerLayer = Layer.mock(T4Ledger.T4Ledger)({
+          world: () => Effect.succeed(world),
+          isReleaseManager: () => false,
+          facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+        });
+
+        for (const message of [undefined, "", "   \n\t "]) {
+          const refused = yield* T4Spawn.beforeLaunch({
+            caller,
+            projectId,
+            issues: [],
+            anyway: true,
+            title: "Placeholder worktree",
+            message,
+            attachmentsCount: 0,
+          }).pipe(Effect.provide(ledgerLayer));
+          expect("refused" in refused).toBe(true);
+          if ("refused" in refused) {
+            expect(refused.refused).toContain("Pass the task in `message`");
+            expect(refused.owner).toBeUndefined();
+          }
+        }
+
+        const withMessage = yield* T4Spawn.beforeLaunch({
+          caller,
+          projectId,
+          issues: [],
+          anyway: false,
+          title: "Worker",
+          message: "Implement the fix",
+          attachmentsCount: 0,
+        }).pipe(Effect.provide(ledgerLayer));
+        expect("refused" in withMessage).toBe(false);
+        if (!("refused" in withMessage)) {
+          expect(withMessage.message).toContain("Implement the fix");
+          expect(withMessage.message).toContain("Spawned by thread");
+        }
+
+        const withAttachments = yield* T4Spawn.beforeLaunch({
+          caller,
+          projectId,
+          issues: [],
+          anyway: false,
+          title: "Worker with files",
+          message: undefined,
+          attachmentsCount: 1,
+        }).pipe(Effect.provide(ledgerLayer));
+        expect("refused" in withAttachments).toBe(false);
+        if (!("refused" in withAttachments)) {
+          expect(withAttachments.message).toContain("Spawned by thread");
+        }
+
+        const externalIdle = yield* T4Spawn.beforeLaunch({
+          caller: undefined,
+          projectId,
+          issues: [],
+          anyway: false,
+          title: "CLI idle thread",
+          message: undefined,
+          attachmentsCount: 0,
+        }).pipe(Effect.provide(ledgerLayer));
+        expect("refused" in externalIdle).toBe(false);
+        if (!("refused" in externalIdle)) {
+          expect(externalIdle.message).toBeUndefined();
+        }
+
+        const replayed = yield* T4Spawn.beforeLaunch({
+          caller,
+          projectId,
+          issues: [],
+          anyway: true,
+          title: "Replayed launch",
+          message: undefined,
+          attachmentsCount: 0,
+          isReplaying: true,
+        }).pipe(Effect.provide(ledgerLayer));
+        expect("refused" in replayed).toBe(false);
+      }).pipe(
+        Effect.provide(
+          T4Store.layer.pipe(
+            Layer.provideMerge(T4Sql.layerMemory),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("afterLaunch records a spawn handoff only when a prompt or attachment was sent", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:ai-escape");
+      const caller = {
+        ...liveThreadShell(ThreadId.make("t4-caller-5591")),
+        projectId,
+        title: "Parent",
+      };
+      const store = yield* T4Store.T4Store;
+
+      for (const [index, message] of ([undefined, "", "   "] as const).entries()) {
+        yield* T4Spawn.afterLaunch({
+          caller,
+          threadId: `t4-idle-${index}`,
+          projectId,
+          issues: [],
+          message,
+          attachmentsCount: 0,
+        });
+      }
+      expect(yield* store.openHandoffs()).toEqual([]);
+
+      yield* T4Spawn.afterLaunch({
+        caller,
+        threadId: "t4-worker-msg",
+        projectId,
+        issues: [],
+        message: "Run verification",
+        attachmentsCount: 0,
+      });
+      yield* T4Spawn.afterLaunch({
+        caller,
+        threadId: "t4-worker-file",
+        projectId,
+        issues: [],
+        message: undefined,
+        attachmentsCount: 1,
+      });
+      const handoffs = yield* store.openHandoffs();
+      expect(handoffs).toHaveLength(2);
+      expect(
+        handoffs.map((entry) => ({
+          kind: entry.kind,
+          toThreadId: entry.toThreadId,
+          summary: entry.summary,
+        })),
+      ).toEqual([
+        { kind: "spawn", toThreadId: "t4-worker-msg", summary: "Run verification" },
+        { kind: "spawn", toThreadId: "t4-worker-file", summary: "" },
+      ]);
+    }).pipe(
+      Effect.provide(
+        T4Store.layer.pipe(
+          Layer.provideMerge(T4Sql.layerMemory),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+  );
 });

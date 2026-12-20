@@ -1243,7 +1243,13 @@ const makeT4McpLaunchHarness = Effect.fn("test.makeT4McpLaunchHarness")(function
         Effect.map((chunks) => chunks.at(-1)?.result),
       );
 
-  return { projectId, callLaunch, launched };
+  const openHandoffs = () =>
+    T4Store.T4Store.pipe(
+      Effect.flatMap((store) => store.openHandoffs()),
+      Effect.provide(built),
+    );
+
+  return { projectId, callLaunch, launched, openHandoffs };
 });
 
 it.effect(
@@ -1389,5 +1395,43 @@ it.effect(
       expect(failResult).toMatchObject({ code: "orchestration_error" });
       expect(okResult).toMatchObject({ projectId: failHarness.projectId });
       expect(failHarness.launched).toHaveLength(1);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch refuses promptless agent launches without creating a thread or spawn handoff",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeT4McpLaunchHarness();
+
+      for (const message of [undefined, "", "   \n "]) {
+        const refused = yield* harness.callLaunch({
+          title: "Blank worktree placeholder",
+          ...(message === undefined ? {} : { message }),
+          branch: "fix/placeholder",
+          anyway: true,
+        });
+        expect(refused).toMatchObject({
+          code: "invalid_request",
+          message: expect.stringContaining("Pass the task in `message`"),
+        });
+      }
+      expect(harness.launched).toHaveLength(0);
+      expect(yield* harness.openHandoffs()).toEqual([]);
+
+      const started = yield* harness.callLaunch({
+        title: "Real worker thread",
+        message: "Implement the approved fix",
+        branch: "fix/real-worker",
+      });
+      expect(started).toMatchObject({ projectId: harness.projectId });
+      expect(harness.launched).toHaveLength(1);
+      const handoffs = yield* harness.openHandoffs();
+      expect(handoffs).toHaveLength(1);
+      expect(handoffs[0]).toMatchObject({
+        kind: "spawn",
+        toThreadId: (started as { readonly threadId: string }).threadId,
+        summary: "Implement the approved fix",
+      });
     }),
 );
