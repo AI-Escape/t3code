@@ -1,3 +1,5 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
@@ -26,7 +28,6 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -50,6 +51,7 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -126,6 +128,9 @@ interface CoreSupportOptions {
   readonly wrapScheduledTasks?: (
     real: ScheduledTaskService.ScheduledTaskService["Service"],
   ) => Partial<ScheduledTaskService.ScheduledTaskService["Service"]>;
+  readonly wrapProjects?: (
+    real: ProjectService.ProjectService["Service"],
+  ) => Partial<ProjectService.ProjectService["Service"]>;
 }
 
 const seedThreadsLayer = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
@@ -212,11 +217,24 @@ const layerCoreSupport = (options: CoreSupportOptions = {}) => {
             }),
           ),
         ).pipe(Layer.provide(layerSupport));
+  const layerProjects =
+    options.wrapProjects === undefined
+      ? Layer.empty
+      : Layer.effect(
+          ProjectService.ProjectService,
+          Effect.map(ProjectService.ProjectService, (real) =>
+            ProjectService.ProjectService.of({
+              ...real,
+              ...options.wrapProjects!(real),
+            }),
+          ),
+        ).pipe(Layer.provide(layerSupport));
 
   return Layer.mergeAll(
     layerSupport,
     layerThreads,
     layerScheduledTasks,
+    layerProjects,
     DocumentText.layer.pipe(Layer.provide(layerSupport)),
     FetchHttpClient.layer,
   );
@@ -692,24 +710,29 @@ it.effect(
       expect(dispatched).toMatchObject([{ type: "thread.archive" }]);
     }).pipe(
       Effect.provide(
-        layerThreadToolkit.pipe(
+        McpHttpServer.layerThreadToolkit.pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-          Layer.provide(NodeCrypto.layer),
           Layer.provideMerge(store),
           Layer.provide(
-            Layer.mock(ThreadManagement.ThreadManagementService)({
-              getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
-              getProjectThreadRecords: ({ threadId: id }) =>
-                Effect.succeed(
-                  McpToolAccessTestkit.idleThreadProjection(
-                    McpToolAccessTestkit.liveThreadShell(id),
-                  ),
-                ),
-              dispatch: (command) => {
-                dispatched.push(command);
-                return Effect.succeed({ sequence: 1 } as never);
-              },
-            }),
+            Layer.merge(
+              layerCoreSupport({
+                seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId)],
+                wrapThreads: () => ({
+                  getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+                  getProjectThreadRecords: ({ threadId: id }) =>
+                    Effect.succeed(
+                      McpToolAccessTestkit.idleThreadProjection(
+                        McpToolAccessTestkit.liveThreadShell(id),
+                      ),
+                    ),
+                  dispatch: (command) => {
+                    dispatched.push(command);
+                    return Effect.succeed({ sequence: 1 } as never);
+                  },
+                }),
+              }),
+              store,
+            ),
           ),
         ),
       ),
@@ -1066,15 +1089,7 @@ it.effect("an agent switches a thread only onto a model the user chose", () =>
     );
     expect((yield* configure({ ...neon, options: { thought_level: "high" } })).isError).toBe(false);
     expect(picks).toHaveLength(3);
-  }).pipe(
-    Effect.provide(
-      layerThreadToolkit.pipe(
-        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provide(NodeCrypto.layer),
-        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
-      ),
-    ),
-  ),
+  }).pipe(Effect.provide(layerThreadServer())),
 );
 
 it.effect("hides act-as-caller tools from a client caller", () =>
@@ -1380,55 +1395,36 @@ it.effect(
       });
     }).pipe(
       Effect.provide(
-        layerOrchestratorToolkit.pipe(
-          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-          Layer.provide(NodeCrypto.layer),
-          Layer.provide(
-            Layer.mock(ThreadManagement.ThreadManagementService)({
-              getThreadShell: (id) =>
-                Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { activeRunId: null })),
-              awaitBackgroundTasks: ({ taskIds, awaited }) => {
-                if (taskIds.includes("fast-check")) {
-                  return Effect.succeed({
-                    matched: [],
-                    unmatched: [],
-                    alreadyCompleted: ["fast-check"],
-                    ...(awaited ? { autoAwaited: ["fast-check"] } : {}),
-                  });
-                }
-                if (taskIds.includes("agy-cmd")) {
-                  return Effect.succeed({
-                    matched: ["agy-cmd"],
-                    unmatched: [],
-                    ...(awaited
-                      ? { autoAwaited: ["agy-cmd"], autoAwaitedNote: "custom already-held note" }
-                      : {}),
-                  });
-                }
+        layerOrchestratorServer({
+          wrapThreads: () => ({
+            getThreadShell: (id) =>
+              Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { activeRunId: null })),
+            awaitBackgroundTasks: ({ taskIds, awaited }) => {
+              if (taskIds.includes("fast-check")) {
                 return Effect.succeed({
-                  matched: taskIds,
+                  matched: [],
                   unmatched: [],
-                  ...(awaited ? { autoAwaited: taskIds.filter((id) => id === "devbox-job") } : {}),
+                  alreadyCompleted: ["fast-check"],
+                  ...(awaited ? { autoAwaited: ["fast-check"] } : {}),
                 });
-              },
-            }),
-          ),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
-          Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
-          Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-          Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
-          Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-          Layer.provide(
-            Layer.merge(
-              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-              HandoffTestkit.layerUnused,
-            ),
-          ),
-          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-        ),
+              }
+              if (taskIds.includes("agy-cmd")) {
+                return Effect.succeed({
+                  matched: ["agy-cmd"],
+                  unmatched: [],
+                  ...(awaited
+                    ? { autoAwaited: ["agy-cmd"], autoAwaitedNote: "custom already-held note" }
+                    : {}),
+                });
+              }
+              return Effect.succeed({
+                matched: taskIds,
+                unmatched: [],
+                ...(awaited ? { autoAwaited: taskIds.filter((id) => id === "devbox-job") } : {}),
+              });
+            },
+          }),
+        }),
       ),
     ),
 );

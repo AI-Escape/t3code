@@ -1040,7 +1040,7 @@ export interface ProjectionStoreV2Shape {
   /** t4 fork: a thread's open message-mode questions, whatever turn asked them. */
   readonly getPendingMessageUserInputs: (
     threadId: ThreadId,
-  ) => Effect.Effect<ProjectionPendingUserInputs, ProjectionStoreV2Error>;
+  ) => Effect.Effect<ProjectionPendingNativeRequests, ProjectionStoreV2Error>;
   readonly getPlan: (
     threadId: ThreadId,
     planId: PlanId,

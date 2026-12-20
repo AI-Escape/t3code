@@ -45,7 +45,7 @@ import {
 } from "../mcp/McpToolAccess.testkit.ts";
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
-import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
 import {
   ThreadManagementService,
   type ThreadManagementServiceShape,

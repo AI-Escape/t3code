@@ -48,9 +48,13 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  type PullRequestComment,
+  type PullRequestDetail,
+  PullRequestOperationError,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
+  SourceControlProviderKind,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -6156,6 +6160,59 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
   },
 );
 
+const watchedPullRequestDetail = (input: {
+  readonly projectId: ProjectId;
+  readonly number: number;
+  readonly at: string;
+}) =>
+  ({
+    provider: SourceControlProviderKind.make("github"),
+    capabilities: {
+      diff: true,
+      comment: true,
+      actions: [],
+      mergeMethods: [],
+      search: false,
+      checksAlwaysReport: true,
+      review: { inlineComment: false, reply: false, resolve: false, verdicts: [] },
+      reviewers: { request: false, listCandidates: false },
+    },
+    viewerPermissions: {
+      actions: [],
+      comment: true,
+      resolve: true,
+      verdicts: [],
+      requestReviewers: false,
+    },
+    projectId: input.projectId,
+    projectTitle: "Watch wake",
+    workspaceRoot: "/workspace/watch",
+    repository: "pingdotgg/t3code",
+    number: input.number,
+    title: "Watched pull request",
+    body: "",
+    url: `https://github.com/pingdotgg/t3code/pull/${input.number}`,
+    author: { login: "agent-user", name: null, avatarUrl: null },
+    state: "open",
+    isDraft: false,
+    mergeability: "mergeable",
+    additions: 1,
+    deletions: 0,
+    changedFiles: 1,
+    headBranch: "feature",
+    headSha: "abc1234def",
+    baseBranch: "main",
+    createdAt: input.at,
+    updatedAt: input.at,
+    mergedAt: null,
+    closedAt: null,
+    reviewers: [],
+    labels: [],
+    checks: [{ name: "lint", status: "failure", description: null, url: null }],
+    mergeCapabilities: { merge: true, squash: true, rebase: true },
+    viewer: "agent-user",
+  }) satisfies PullRequestDetail;
+
 it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
   const HEAD_A = "a".repeat(40);
   const HEAD_B = "b".repeat(40);
@@ -6237,6 +6294,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             addressedProject: () => Effect.undefined,
             summary: summaryFailure,
             invalidate: () => Effect.void,
@@ -6416,6 +6474,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             addressedProject: () => Effect.undefined,
             summary: (input) =>
               input.number === 90 && summaryMode === "fail"
@@ -6663,6 +6722,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeServices.layer,
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              pollsChecks: () => false,
               addressedProject: () => Effect.undefined,
               summary: summaryFailure,
               invalidate: () => Effect.void,
@@ -6879,6 +6939,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeServices.layer,
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              pollsChecks: () => false,
               addressedProject: () => Effect.undefined,
               summary: summaryFailure,
               invalidate: () => Effect.void,
@@ -6984,6 +7045,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             addressedProject: () => Effect.undefined,
             summary: summaryFailure,
             invalidate: () => Effect.void,
@@ -7081,6 +7143,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeServices.layer,
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              pollsChecks: () => false,
               addressedProject: () => Effect.undefined,
               summary: (input) =>
                 summaryMode === "fault"
@@ -7182,6 +7245,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             addressedProject: () => Effect.undefined,
             summary: summaryFailure,
             invalidate: () => Effect.void,
@@ -7311,6 +7375,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeServices.layer,
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              pollsChecks: () => false,
               addressedProject: () => Effect.undefined,
               summary: summaryFailure,
               invalidate: () => Effect.void,
@@ -7475,6 +7540,7 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             addressedProject: () => Effect.undefined,
             summary: (input) =>
               input.number === 90

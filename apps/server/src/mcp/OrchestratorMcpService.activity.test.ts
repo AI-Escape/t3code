@@ -6,13 +6,13 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ShellSnapshot,
-  type OrchestratorMcpThreadReadResult,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderInstanceId,
+  RunAttemptId,
   RunId,
   SECRET_REQUEST_UNSAVED_NOTE,
   ThreadId,
@@ -717,17 +717,19 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
             expect(result.items[0]).toMatchObject({
               text,
               textTruncated: index < expected.length - 1,
-              nextTextOffset: index < expected.length - 1 ? textOffset : null,
               ...(index < expected.length - 1
                 ? { remainingChars: "a😀bc".length - textOffset }
                 : {}),
             });
+            expect(result.items[0]?.nextTextOffset).toBe(
+              index < expected.length - 1 ? textOffset : undefined,
+            );
             expect("remainingChars" in result.items[0]!).toBe(index < expected.length - 1);
           }
         }
         for (const [maxCharsPerItem, expected] of [
           [1, { text: "😀", textTruncated: true, nextTextOffset: 3 }],
-          [5, { text: "😀bc", textTruncated: false, nextTextOffset: null }],
+          [5, { text: "😀bc", textTruncated: false }],
         ] as const) {
           const midPair = yield* service.readThread(makeScope(), {
             threadId: parentThreadId,
@@ -737,6 +739,9 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
             maxCharsPerItem,
           });
           expect(midPair.items[0]).toMatchObject(expected);
+          if (!expected.textTruncated) {
+            expect(midPair.items[0]?.nextTextOffset).toBeUndefined();
+          }
         }
         // t4 fork: its defaults are 50 items of 1,500 chars; this checks upstream's paging at 10 x 500.
         const first = yield* service.readThread(makeScope(), {
@@ -1287,6 +1292,7 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           yield* service.requestSecret(makeScope(), {
             label: "Staging login",
             reason: "Signs in the QA account.",
+            steps: [{ instruction: "Enter the staging login.", fields: ["email", "password"] }],
             fields,
           });
           expect(dispatched[0]).toMatchObject({
@@ -1322,7 +1328,7 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
                         id: card.turnItemId,
                         threadId: parentThreadId,
                         runId: activeRunId,
-                        secretStatus: outcome,
+                        secretStatus: outcome as never,
                       }),
                     ],
             });

@@ -62,6 +62,11 @@ import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
+const threadShell = (
+  projectId: ProjectId,
+  state: { archivedAt?: string | null; deletedAt?: string | null } = {},
+) => ({ projectId, archivedAt: null, deletedAt: null, ...state }) as never;
+
 const awaitRunningTurn = (
   threadManagement: ThreadManagementService.ThreadManagementService["Service"],
   threadId: ThreadId,
@@ -1840,6 +1845,8 @@ it.effect.each([
           ManagedPolicy.layerTest(),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            streamStoredEventsFrom: () => Stream.never,
             sendToThread: (input) =>
               Ref.update(sent, (all) => [...all, input.messageId]).pipe(Effect.as({} as never)),
             getThreadShell: () => Effect.succeed(threadShell(projectId)),
@@ -1976,6 +1983,8 @@ it.effect.each([
             ManagedPolicy.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
               sendToThread: (input) =>
                 Effect.gen(function* () {
                   const gate = yield* Deferred.make<void>();
@@ -2134,6 +2143,8 @@ it.effect(
             ManagedPolicy.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
               sendToThread: (input) =>
                 Effect.gen(function* () {
                   const gate = yield* Deferred.make<void>();
@@ -2244,6 +2255,8 @@ it.effect("a run for an archived thread unarchives it and is sent (AI-167)", () 
           ManagedPolicy.layerTest(),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            streamStoredEventsFrom: () => Stream.never,
             getThreadShell: () => Effect.succeed(threadShell(projectId)),
             dispatch: (command) =>
               command.type === "thread.unarchive"
@@ -2261,7 +2274,7 @@ it.effect("a run for an archived thread unarchives it and is sent (AI-167)", () 
                     : Ref.update(sent, (n) => n + 1).pipe(Effect.as({} as never)),
                 ),
               ),
-            getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+            getProjectThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
@@ -2527,8 +2540,10 @@ it.effect(
             ManagedPolicy.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
               getThreadShell: () => Effect.succeed(threadShell(projectId)),
-              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
               sendToThread: (input) =>
                 Ref.update(sends, (all) => [
                   ...all,
@@ -2636,6 +2651,9 @@ it.effect.each([
             ManagedPolicy.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
+              awaitActiveSteerDelivery: () => Effect.void,
               sendToThread: (input) =>
                 Ref.update(sent, (all) => [...all, input.messageId]).pipe(Effect.as({} as never)),
               getThreadShell: () => Effect.succeed(threadShell(projectId)),
@@ -2649,6 +2667,9 @@ it.effect.each([
                   }
                   if (filter?.runForMessageId === messageId) {
                     return { runs: [steeredRun] } as never;
+                  }
+                  if (filter?.turnItemTypes?.includes("user_message")) {
+                    return { turnItems: [] } as never;
                   }
                   return {
                     runs: [steeredRun],
@@ -2748,10 +2769,15 @@ it.effect(
             ManagedPolicy.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
+              awaitActiveSteerDelivery: () => Effect.void,
               sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
               getThreadShell: () => Effect.succeed(threadShell(projectId)),
               getProjectThreadRecords: (_thread, _fields, filter) =>
-                Effect.map(Ref.get(sent), (messageId) => {
+                Effect.gen(function* () {
+                  const messageId = yield* Ref.get(sent);
+                  const moved = yield* Deferred.isDone(firstRunEnded);
                   const followUpRun = {
                     id: "run:followup",
                     status: "completed",
@@ -2760,13 +2786,16 @@ it.effect(
                   };
                   if (filter?.scheduledRunMessageId !== undefined) return { runs: [] } as never;
                   if (filter?.runForMessageId === messageId) return { runs: [firstRun] } as never;
+                  if (filter?.runIds?.includes(firstRun.id as never)) {
+                    return { runs: [firstRun] } as never;
+                  }
                   if (filter?.runIds?.includes("run:followup" as never)) {
                     return { runs: [followUpRun] } as never;
                   }
                   return {
-                    runs: [followUpRun],
+                    runs: [moved ? followUpRun : firstRun],
                     // After decline, Orchestrator moved `messageId` to `run:followup`.
-                    messages: [{ id: messageId, runId: "run:followup" }],
+                    messages: [{ id: messageId, runId: moved ? "run:followup" : firstRun.id }],
                     turnItems: [],
                   } as never;
                 }),
@@ -2857,10 +2886,15 @@ it.effect(
             ManagedPolicy.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
+              awaitActiveSteerDelivery: () => Effect.void,
               sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
               getThreadShell: () => Effect.succeed(threadShell(projectId)),
               getProjectThreadRecords: (_thread, _fields, filter) =>
-                Effect.map(Ref.get(sent), (messageId) => {
+                Effect.gen(function* () {
+                  const messageId = yield* Ref.get(sent);
+                  const promoted = yield* Deferred.isDone(queuedCancelled);
                   const queuedRun = {
                     id: "run:queued",
                     status: "cancelled",
@@ -2870,12 +2904,15 @@ it.effect(
                   if (filter?.scheduledRunMessageId === messageId) {
                     return { runs: [queuedRun] } as never;
                   }
+                  if (filter?.runIds?.includes("run:queued" as never)) {
+                    return { runs: [queuedRun] } as never;
+                  }
                   if (filter?.runIds?.includes("run:active" as never)) {
                     return { runs: [activeRun] } as never;
                   }
                   return {
-                    runs: [activeRun],
-                    messages: [{ id: messageId, runId: "run:active" }],
+                    runs: [promoted ? activeRun : queuedRun],
+                    messages: [{ id: messageId, runId: promoted ? "run:active" : "run:queued" }],
                     turnItems: [],
                   } as never;
                 }),

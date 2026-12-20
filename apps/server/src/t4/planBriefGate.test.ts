@@ -36,6 +36,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -48,8 +49,8 @@ import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -57,7 +58,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderEventIngestor from "../orchestration-v2/ProviderEventIngestor.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
-import { layerNoTaskFolders } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
+import { layerNoTaskFolders } from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -117,10 +118,10 @@ const driver = ProviderDriverKind.make("codex");
 const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
   openSession: () => Effect.die("sessions are not used in plan brief gate tests"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 
 const codexProviderInstance = {
   instanceId: modelSelection.instanceId,
@@ -133,20 +134,20 @@ const codexProviderInstance = {
   textGeneration: {} as ProviderInstance["textGeneration"],
 } satisfies ProviderInstance;
 
-const claudeInstanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
+const claudeInstanceId = ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID;
 const claudeProviderInstance = {
   ...codexProviderInstance,
   instanceId: claudeInstanceId,
-  driverKind: ClaudeAdapterV2.CLAUDE_PROVIDER,
+  driverKind: ClaudeAdapter.CLAUDE_PROVIDER,
   continuationIdentity: {
-    driverKind: ClaudeAdapterV2.CLAUDE_PROVIDER,
+    driverKind: ClaudeAdapter.CLAUDE_PROVIDER,
     continuationKey: "claude:test",
   },
   displayName: "Claude test",
   orchestrationAdapter: {
     ...orchestrationAdapter,
     instanceId: claudeInstanceId,
-    driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+    driver: ClaudeAdapter.CLAUDE_PROVIDER,
   },
 } satisfies ProviderInstance;
 
@@ -233,6 +234,7 @@ const makeTestLayer = () =>
     Layer.provide(layerTestProviderInstanceRegistry),
     Layer.provide(layerGitWorkflowTest),
     Layer.provide(layerProjectServiceTest),
+    Layer.provide(FetchHttpClient.layer),
     Layer.provideMerge(layerPlatformTest),
   );
 
@@ -1341,8 +1343,8 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
               const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
                 prefix: "t3-claude-plan-brief-",
               });
-              let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
-              const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+              let openedOptions: ClaudeAdapter.ClaudeAgentSdkQueryOptions | undefined;
+              const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
                 instanceId: claudeInstanceId,
                 settings: DEFAULT_CLAUDE_SETTINGS,
                 environment: {},
@@ -1415,7 +1417,7 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
               const run = proj.runs[0]!;
               const now = yield* DateTime.now;
               const sessionId = ProviderSessionId.make("session-claude-plan");
-              const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                 runtimeMode: "full-access",
                 interactionMode: "default",
                 cwd: worktreePath,
@@ -1454,7 +1456,7 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
               assert.isFunction(canUseTool);
 
               // Track whether ClaudeAdapterV2 emits any runtime_request.updated for the held Plan.
-              const emittedRequests: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+              const emittedRequests: Array<ProviderAdapter.ProviderAdapterEvent> = [];
               yield* runtime.events.pipe(
                 Stream.filter((event) => event.type === "runtime_request.updated"),
                 Stream.runForEach((event) => Effect.sync(() => void emittedRequests.push(event))),
@@ -1584,7 +1586,7 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
               yield* hold.hold({
                 threadId,
                 runId: heldRun2Id,
-                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                driver: ClaudeAdapter.CLAUDE_PROVIDER,
                 providerInstanceId: claudeInstanceId,
                 providerSessionId: sessionId,
                 cwd: worktreePath,
@@ -1672,7 +1674,7 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
                 nodeId: run.rootNodeId!,
                 event: {
                   type: "turn_item.updated",
-                  driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                  driver: ClaudeAdapter.CLAUDE_PROVIDER,
                   turnItem: newerTurnItem,
                 },
               });

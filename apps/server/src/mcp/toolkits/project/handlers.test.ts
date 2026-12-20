@@ -1,6 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- a directory junction needs no privilege on Windows.
 import * as NodeFSP from "node:fs/promises";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -300,7 +299,7 @@ const clientLaunchHarness = (input: {
       toolkit
         .handle(name, params)
         .pipe(Stream.unwrap, Stream.runCollect, Effect.provideContext(built));
-    return { projectId, modelSelection, built, call };
+    return { projectId, modelSelection, built, call, dependencies: layerDependencies };
   });
 };
 
@@ -1111,7 +1110,7 @@ const makeT4McpLaunchHarness = Effect.fn("test.makeT4McpLaunchHarness")(function
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
   let firstCall = true;
 
-  const base = clientLaunchHarness({
+  const base = yield* clientLaunchHarness({
     runtimeModeCeiling: "full-access",
     callerThread: caller,
     launched,
@@ -1324,7 +1323,7 @@ it.effect(
       );
       expect(branches[0]).toBe("max/usa-4581-edi");
       expect(branches[1]).toMatch(/^max\/usa-4581-edi-[0-9a-f]{4}$/);
-    }),
+    }).pipe(Effect.scoped),
 );
 
 it.effect(
@@ -1404,7 +1403,7 @@ it.effect(
       expect(failResult).toMatchObject({ code: "orchestration_error" });
       expect(okResult).toMatchObject({ projectId: failHarness.projectId });
       expect(failHarness.launched).toHaveLength(1);
-    }),
+    }).pipe(Effect.scoped),
 );
 
 it.effect(
@@ -1442,5 +1441,5 @@ it.effect(
         toThreadId: (started as { readonly threadId: string }).threadId,
         summary: "Implement the approved fix",
       });
-    }),
+    }).pipe(Effect.scoped),
 );

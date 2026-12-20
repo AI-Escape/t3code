@@ -1633,7 +1633,7 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
       for (const token of [agentToken, "cliToken"]) {
         expect(yield* listed(token)).toEqual(["t3_feedback"]);
       }
-      expect((yield* rpc("agentToken", "tools/list", {})).result?.tools).toMatchObject([
+      expect((yield* rpc(agentToken, "tools/list", {})).result?.tools).toMatchObject([
         { description: "Client-only feedback instructions." },
       ]);
       expect((yield* rpc("cliToken", "tools/list", {})).result?.tools).toMatchObject([
@@ -2320,7 +2320,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           invented: "Fake viewport.",
         }),
       );
-      const fresh = yield* session("otherToken", undefined, { "t3-direct-tools": "1" });
+      const fresh = yield* session(otherToken, undefined, { "t3-direct-tools": "1" });
       expect(yield* fresh.tools).toEqual(
         original.map((tool) => ({
           ...tool,
@@ -2328,7 +2328,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         })),
       );
       const compact = yield* session(
-        "proxyToken",
+        proxyToken,
         "deferred-proxy",
         {},
         `/mcp?${MCP_COMPACT_SCHEMA_QUERY}=1`,

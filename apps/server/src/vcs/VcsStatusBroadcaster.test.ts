@@ -102,6 +102,7 @@ function makeTestWorkflowService(
     resolvePullRequest: () => unimplemented("resolvePullRequest"),
     preparePullRequestThread: () => unimplemented("preparePullRequestThread"),
     listRefs: () => unimplemented("listRefs"),
+    isUnusedAncestorBranch: () => Effect.succeed(false),
     createWorktree: () => unimplemented("createWorktree"),
     updateWorktreeSubmodules: () => unimplemented("updateWorktreeSubmodules"),
     listLocalBranchNames: () => unimplemented("listLocalBranchNames"),

@@ -2173,7 +2173,7 @@ const make = Effect.gen(function* () {
     ) =>
       Effect.promise(async () => {
         if (!NodeFS.existsSync(dir)) return;
-        const listed = await listTranscriptFiles(dir, windowStartMs);
+        const listed = await listTranscriptFiles([dir], windowStartMs);
         const livePaths = new Set<string>();
         const targets: Array<{
           path: string;

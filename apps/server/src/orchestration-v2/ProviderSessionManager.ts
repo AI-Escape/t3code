@@ -442,7 +442,7 @@ function sessionKey(providerSessionId: ProviderSessionId): string {
 }
 
 // t4 fork (AI-165): the app thread an event's record belongs to, for T4ProviderActivity.
-function t4EventThreadId(event: ProviderAdapter.ProviderAdapterV2Event): string | undefined {
+function t4EventThreadId(event: ProviderAdapter.ProviderAdapterEvent): string | undefined {
   switch (event.type) {
     case "turn_item.updated":
       return event.turnItem.threadId;

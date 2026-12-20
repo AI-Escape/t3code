@@ -131,6 +131,7 @@ const withService = <A, E>(
     }>;
     readonly directory?: string;
     readonly runStatus?: "running" | "completed";
+    readonly removeFails?: boolean;
     readonly failedRecords?: number;
     readonly resolver?: Layer.Layer<SecretResolver.SecretResolver>;
   } = {},
@@ -193,10 +194,27 @@ const withService = <A, E>(
       ),
     ).pipe(Layer.provide(layerRealThreads));
 
-    const layerSecretStore = ServerSecretStore.layer.pipe(
+    const layerBaseSecretStore = ServerSecretStore.layer.pipe(
       Layer.provide(layerServerConfig),
       Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
     );
+    const layerSecretStore = options.removeFails
+      ? Layer.effect(
+          ServerSecretStore.ServerSecretStore,
+          Effect.map(ServerSecretStore.ServerSecretStore, (real) =>
+            ServerSecretStore.ServerSecretStore.of({
+              ...real,
+              remove: (name) =>
+                Effect.fail(
+                  new ServerSecretStore.SecretStoreRemoveError({
+                    resource: name,
+                    cause: new Error("read-only"),
+                  }),
+                ),
+            }),
+          ),
+        ).pipe(Layer.provide(layerBaseSecretStore))
+      : layerBaseSecretStore;
     const layerDeps = Layer.mergeAll(
       NodeCrypto.layer,
       NodeServices.layer,
@@ -746,7 +764,7 @@ it.effect("a failed file write leaves the card open for another answer", () =>
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
     yield* withService(
-      ({ service, stored, dispatched }) =>
+      ({ service, storedValues, dispatched }) =>
         Effect.gen(function* () {
           // A plain file where the files directory goes makes the write fail.
           yield* fs.writeFileString(path.join(directory, "files"), "");
@@ -755,7 +773,7 @@ it.effect("a failed file write leaves the card open for another answer", () =>
             .pipe(Effect.flip);
           assert.equal(failed.reason, "store_failed");
           assert.equal(dispatched.length, 0);
-          assert.deepEqual(valuesOf(stored), []);
+          assert.deepEqual(yield* storedValues, []);
           yield* fs.remove(path.join(directory, "files"));
           yield* service.answer({
             threadId,

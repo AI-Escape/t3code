@@ -214,7 +214,7 @@ const MAX_LISTED_TASKS = 10;
 // t4 fork: 50 x 1,500-char reads (upstream: 10).
 const DEFAULT_THREAD_LIST_LIMIT = 50;
 const DEFAULT_THREAD_READ_LIMIT = 50;
-const DEFAULT_THREAD_RUN_LIMIT = 10;
+const DEFAULT_THREAD_RUN_LIMIT = 1;
 // t4 fork (AI-93): long items cost agents their context; a cut item says how to read on.
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 1_500;
 const SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 120;
@@ -1168,6 +1168,7 @@ function compactListItemFromShell(
     ...(shell.lineage.parentThreadId === null
       ? {}
       : { parentThreadId: shell.lineage.parentThreadId }),
+    ...orchestratorMcpThreadReadOnly(shell),
   };
 }
 
@@ -1179,25 +1180,29 @@ export function scheduledTaskRows(tasks: ReadonlyArray<OrchestratorMcpScheduledT
   readonly tasks: ReadonlyArray<OrchestratorMcpScheduledTaskRow>;
   readonly more?: string;
 } {
-  const rows = tasks.map((task): OrchestratorMcpScheduledTaskRow => ({
-    scheduledTaskId: task.scheduledTaskId,
-    title: task.title,
-    enabled: task.enabled,
-    boundThreadId: task.boundThreadId,
-    schedule: task.schedule,
-    nextRunAt: task.nextRunAt,
-    lastRunStatus: task.lastRunStatus,
-    ...(task.heldReason === undefined ? {} : { heldReason: task.heldReason }),
-    promptPreview: task.prompt.slice(
-      0,
-      textPageEnd(task.prompt, 0, SCHEDULED_TASK_PROMPT_PREVIEW_CHARS),
-    ),
-    promptLength: task.prompt.length,
-    ...(task.blockedByPolicy === undefined ? {} : { blockedByPolicy: task.blockedByPolicy }),
-  }));
+  const rows = tasks.map((task): OrchestratorMcpScheduledTaskRow => {
+    const prompt = task.prompt ?? "";
+    return {
+      scheduledTaskId: task.scheduledTaskId,
+      title: task.title,
+      enabled: task.enabled,
+      boundThreadId: task.boundThreadId,
+      schedule: task.schedule,
+      nextRunAt: task.nextRunAt,
+      lastRunStatus: task.lastRunStatus,
+      ...(task.heldReason === undefined ? {} : { heldReason: task.heldReason }),
+      promptPreview: prompt.slice(
+        0,
+        textPageEnd(prompt, 0, SCHEDULED_TASK_PROMPT_PREVIEW_CHARS),
+      ),
+      promptLength: prompt.length,
+      ...(task.blockedByPolicy === undefined ? {} : { blockedByPolicy: task.blockedByPolicy }),
+    };
+  });
   const cut = tasks.some(
     (task) =>
-      task.prompt.length > SCHEDULED_TASK_PROMPT_PREVIEW_CHARS || task.webhookUrl !== undefined,
+      (task.prompt ?? "").length > SCHEDULED_TASK_PROMPT_PREVIEW_CHARS ||
+      task.webhookUrl !== undefined,
   );
   return cut
     ? {
@@ -1586,7 +1591,7 @@ function timelineItem(input: {
       ? commandPage(item, text, offset, end)
       : {}),
     textTruncated,
-    nextTextOffset: textTruncated ? end : null,
+    ...(textTruncated ? { nextTextOffset: end } : {}),
     ...(textTruncated ? { remainingChars: text.length - end } : {}),
     updatedAt: DateTime.formatIso(input.row.item.updatedAt),
   };

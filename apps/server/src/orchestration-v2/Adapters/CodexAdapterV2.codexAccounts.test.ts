@@ -39,8 +39,12 @@ import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 
 import * as PortScanner from "../../preview/PortScanner.ts";
-import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
-import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
+import * as ServerConfig from "../../config.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
+import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
+import * as CodexAdapter from "./CodexAdapter.ts";
+import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
 import {
   codexAccountSessionId,
   isCodexAccountExhausted,
@@ -83,19 +87,18 @@ const MODEL_SELECTION: ModelSelection = {
   model: "gpt-5.4",
 };
 
-const RUNTIME_POLICY: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+const RUNTIME_POLICY: ProviderAdapter.ProviderAdapterRuntimePolicy = {
   cwd: "/tmp",
   runtimeMode: "full-access",
   interactionMode: "default",
 };
 
 const testLayer = Layer.mergeAll(
-  NodeServices.layer,
-  NodeCrypto.layer,
   IdAllocator.layer,
   McpProviderSessions.layer,
   PortScanner.layerTest,
-);
+  ServerSettings.layerTest(),
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 const makeFakeAppServer = Effect.fn("makeFakeAppServer")(function* (handlers: {
   readonly onRequest: (
@@ -202,8 +205,8 @@ it.effect(
         Effect.orDie,
       );
 
-      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
-        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      const adapter = yield* CodexAdapter.makeCodexAdapter({
+        instanceId: CODEX_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CODEX_SETTINGS,
         environment: {},
         clientFactory: {
@@ -290,6 +293,10 @@ it.effect(
         fileSystem: yield* FileSystem.FileSystem,
         idAllocator: yield* IdAllocator.IdAllocatorV2,
         serverConfig,
+        sampleUsage: yield* CodexSampleUsage.CodexSampleUsage.pipe(
+          Effect.provide(CodexSampleUsage.layer),
+          Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+        ),
       });
 
       const appThreadId = ThreadId.make("thread:codex-multi");
@@ -310,13 +317,13 @@ it.effect(
       // 2. Resume matching rollout on acct-1 succeeds natively.
       const storedThread: OrchestrationV2ProviderThread = {
         id: ProviderThreadId.make("pt:codex-multi"),
-        driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+        driver: CODEX_DRIVER_KIND,
         providerInstanceId: ProviderInstanceId.make("codex"),
         providerSessionId: codexAccountSessionId("acct-1"),
         appThreadId,
         ownerNodeId: null,
         nativeThreadRef: {
-          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          driver: CODEX_DRIVER_KIND,
           nativeId: "native-1",
           strength: "strong",
         },
@@ -341,7 +348,7 @@ it.effect(
       // 3. Usage limit on acct-1 marks acct-1 exhausted and sets failover message + ~1 min resetAt.
       const terminalDeferred =
         yield* Deferred.make<
-          Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>
+          Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }>
         >();
       yield* session1.events.pipe(
         Stream.runForEach((event) =>
