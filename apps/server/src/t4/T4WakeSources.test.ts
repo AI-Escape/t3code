@@ -165,13 +165,14 @@ describe("wakeSourcesOf", () => {
     );
   });
 
-  it("counts a PR on its way to production, not one shipped", () => {
+  it("counts a PR on its way to production, not one queued or shipped (AI-558)", () => {
     assert.deepStrictEqual(
       kinds(
         inputs({
           releases: [
             { ownerThreadId: "t1", pr: 1, state: "staging" },
             { ownerThreadId: "t1", pr: 2, state: "shipped" },
+            { ownerThreadId: "t1", pr: 6, state: "queued" },
             { ownerThreadId: "t2", pr: 3, state: "queued" },
             { ownerThreadId: "t1", pr: 5, state: "held" },
           ],
@@ -179,6 +180,62 @@ describe("wakeSourcesOf", () => {
         }),
       ),
       ["release", "release"],
+    );
+    // A PR handed back by the release manager stays queued, and the owner owes the RM (incoming
+    // handoff): zero wake sources until the owner sets watch_pull_request or hands back again.
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          releases: [{ ownerThreadId: "t1", pr: 6734, state: "queued" }],
+          handoffs: [
+            { fromThreadId: "rm", toThreadId: "t1", kind: "handoff", summary: "PR #6734" },
+          ],
+        }),
+      ).sources,
+      [],
+    );
+    // While the owner waits on the RM (outgoing handoff), the handoff itself is the wake source.
+    assert.deepStrictEqual(
+      kinds(
+        inputs({
+          releases: [{ ownerThreadId: "t1", pr: 6734, state: "queued" }],
+          handoffs: [
+            { fromThreadId: "t1", toThreadId: "rm", kind: "handoff", summary: "PR #6734" },
+          ],
+        }),
+      ),
+      ["handoff"],
+    );
+  });
+
+  it("suppresses an owner's release-hold wake source while the release manager has an open handoff to that owner (AI-558)", () => {
+    const dependency = {
+      id: "hold-7186",
+      managerThreadId: "rm",
+      blockedBy: { pr: 6201, project: "app" },
+      nextAction: "Merge once #6201 ships",
+      since: "2026-12-01",
+    };
+    // When RM holds the ball (no RM -> owner handoff), the owner has a release wake source.
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          releases: [{ ownerThreadId: "t1", pr: 7186, state: "held", dependency }],
+        }),
+      ).sources,
+      [{ kind: "release", detail: "PR #7186 held" }],
+    );
+    // When RM hands the held PR back to the owner to act, the hold does not mask missing watches.
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          releases: [{ ownerThreadId: "t1", pr: 7186, state: "held", dependency }],
+          handoffs: [
+            { fromThreadId: "rm", toThreadId: "t1", kind: "handoff", summary: "PR #7186" },
+          ],
+        }),
+      ).sources,
+      [],
     );
   });
 

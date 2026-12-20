@@ -229,6 +229,14 @@ export function formatIssueOwnerRefusal(input: {
     : `${input.issue} is owned by "${input.owner.title}" (${detail}, ${input.link}) - message that thread, or pass anyway`;
 }
 
+const hasInitialPrompt = (input: {
+  readonly message: string | undefined;
+  readonly attachmentsCount?: number | undefined;
+}): boolean => Boolean(input.message?.trim()) || (input.attachmentsCount ?? 0) > 0;
+
+const EMPTY_AGENT_LAUNCH_REFUSAL =
+  "Pass the task in `message` (or attach files). `t3_thread_launch` starts a working thread, not an idle worktree placeholder.";
+
 /** Refusal details (with live issue owner when applicable), or the message and pending branches. */
 export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
   readonly caller: Shell | undefined;
@@ -237,7 +245,16 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
   readonly anyway: boolean;
   readonly title: string;
   readonly message: string | undefined;
+  readonly attachmentsCount?: number | undefined;
+  readonly isReplaying?: boolean | undefined;
 }) {
+  if (input.caller !== undefined && input.isReplaying !== true && !hasInitialPrompt(input)) {
+    return {
+      refused: EMPTY_AGENT_LAUNCH_REFUSAL,
+      owner: undefined,
+    } as const;
+  }
+
   const ledger = yield* T4Ledger.T4Ledger;
   const store = yield* T4Store.T4Store;
   const now = yield* Clock.currentTimeMillis;
@@ -323,8 +340,14 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
     input.caller === undefined
       ? ""
       : spawnFooter(input.caller, ledger.isReleaseManager(world, input.caller));
+  const message =
+    footer.length === 0 || !hasInitialPrompt(input)
+      ? input.message
+      : input.message?.trim()
+        ? input.message + footer
+        : footer.trimStart();
   return {
-    message: input.message === undefined ? undefined : input.message + footer,
+    message,
     preparingBranches,
   } as const;
 });
@@ -336,6 +359,7 @@ export const afterLaunch = Effect.fn("t4.afterLaunch")(function* (input: {
   readonly projectId: string;
   readonly issues: ReadonlyArray<string>;
   readonly message: string | undefined;
+  readonly attachmentsCount?: number | undefined;
 }) {
   const store = yield* T4Store.T4Store;
   const linkedAt = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
@@ -349,7 +373,7 @@ export const afterLaunch = Effect.fn("t4.afterLaunch")(function* (input: {
       linkedAt,
     });
   }
-  if (input.caller !== undefined) {
+  if (input.caller !== undefined && hasInitialPrompt(input)) {
     yield* store.recordHandoff({
       kind: "spawn",
       fromThreadId: input.caller.id,

@@ -8,7 +8,7 @@ import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
-import { describeHold, dueAt, prOfHandoff } from "./T4Releases.ts";
+import { describeHold, dueAt, prsOfHandoff } from "./T4Releases.ts";
 import { releaseMerges } from "./T4ReleaseWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Store from "./T4Store.ts";
@@ -141,28 +141,32 @@ const obligations = (
     });
   }
   // Only release assignments to the recorded owner count. A done + ask
-  // may leave this as the only live direction of the handoff.
+  // may leave this as the only live direction of the handoff. Check every PR
+  // reference in the summary so an unrelated leading mention does not hide the owner's PR.
   const assignments = new Set<number>();
   for (const entry of world.live) {
     if (entry.kind !== "handoff" || entry.fromThreadId !== manager) continue;
-    const pr = prOfHandoff(entry.summary);
-    if (!pr || assignments.has(pr) || future(pr, entry.toThreadId) || paused(entry.toThreadId))
-      continue;
-    const row = queue.find(
-      (r) => r.projectId === entry.projectId && r.pr === pr && r.ownerThreadId === entry.toThreadId,
-    );
-    if (!row || row.state === "held" || row.state === "shipped") continue;
-    assignments.add(pr);
-    const since = Math.max(
-      Date.parse(entry.updatedAt ?? entry.createdAt),
-      Date.parse(row.updatedAt),
-    );
-    list.push({
-      key: `assignment:${entry.id}:${pr}:${since}`,
-      since,
-      ready: false,
-      label: `#${pr} unanswered release assignment to "${world.byId.get(entry.toThreadId)?.title ?? row.ownerTitle ?? entry.toThreadId}"`,
-    });
+    const prs = prsOfHandoff(entry.summary);
+    if (prs.length === 0 || paused(entry.toThreadId)) continue;
+    for (const pr of prs) {
+      if (assignments.has(pr) || future(pr, entry.toThreadId)) continue;
+      const row = queue.find(
+        (r) =>
+          r.projectId === entry.projectId && r.pr === pr && r.ownerThreadId === entry.toThreadId,
+      );
+      if (!row || row.state === "held" || row.state === "shipped") continue;
+      assignments.add(pr);
+      const since = Math.max(
+        Date.parse(entry.updatedAt ?? entry.createdAt),
+        Date.parse(row.updatedAt),
+      );
+      list.push({
+        key: `assignment:${entry.id}:${pr}:${since}`,
+        since,
+        ready: false,
+        label: `#${pr} unanswered release assignment to "${world.byId.get(entry.toThreadId)?.title ?? row.ownerTitle ?? entry.toThreadId}"`,
+      });
+    }
   }
   for (const entry of owed) {
     if (onlyHeld(queue, entry.fromThreadId) || paused(entry.fromThreadId)) continue;

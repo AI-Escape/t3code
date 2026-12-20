@@ -218,12 +218,13 @@ import {
   discoverClaudeSkills,
   readClaudeSettingsEnv,
 } from "../../provider/Drivers/ClaudeSkills.ts";
-// t4 fork: questionsAsMessages, declineSafetyChecks.
+// t4 fork: questionsAsMessages, declineSafetyChecks, planBriefGate.
 import {
   QUESTION_POSTED_NOTE,
   T4_CLAUDE_SEND_TO_USER_INSTRUCTIONS,
   t4QuestionsAsMessages,
 } from "../../t4/questionsAsMessages.ts";
+import * as T4PlanBriefGate from "../../t4/planBriefGate.ts";
 import { awaitsOnItsOwn } from "../../t4/autoAwait.ts";
 import * as T4ProviderActivity from "../../t4/providerActivity.ts";
 import {
@@ -6668,6 +6669,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const planBriefHold = Option.getOrUndefined(
+    yield* Effect.serviceOption(T4PlanBriefGate.T4PlanBriefHold),
+  );
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
@@ -14936,6 +14940,40 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             // t4 fork: questionsAsMessages - post it as a message-mode question
             // and let Claude end its turn with its reply as the final message.
             if (t4QuestionsAsMessages()) {
+              const messageRequest: OrchestrationV2RuntimeRequest = {
+                ...artifacts.request,
+                responseCapability: { type: "message" },
+              };
+              const messageTurnItem: OrchestrationV2TurnItem =
+                artifacts.turnItem.type === "user_input_request"
+                  ? { ...artifacts.turnItem, responseMode: "message" }
+                  : artifacts.turnItem;
+              // t4 fork (AI-552): hold USA-RS Plan cards until the turn's final brief is checked.
+              if (T4PlanBriefGate.shouldHoldPlanCard(questions)) {
+                if (planBriefHold !== undefined && messageTurnItem.type === "user_input_request") {
+                  yield* planBriefHold.hold({
+                    threadId: context.input.threadId,
+                    runId: context.input.runId,
+                    driver: CLAUDE_PROVIDER,
+                    providerInstanceId: context.input.providerThread.providerInstanceId,
+                    providerSessionId: context.input.providerThread.providerSessionId,
+                    cwd: context.input.runtimePolicy.cwd,
+                    node: artifacts.node,
+                    runtimeRequest: messageRequest,
+                    turnItem: messageTurnItem,
+                  });
+                } else {
+                  yield* Effect.logWarning(
+                    "t4: held Plan card dropped because T4PlanBriefHold is unavailable",
+                    { threadId: context.input.threadId, runId: context.input.runId },
+                  );
+                }
+                return {
+                  behavior: "deny",
+                  message: QUESTION_POSTED_NOTE,
+                  toolUseID: callbackOptions.toolUseID,
+                } satisfies PermissionResult;
+              }
               yield* Effect.all(
                 [
                   emitProviderEvent({
@@ -14946,18 +14984,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   emitProviderEvent({
                     type: "runtime_request.updated",
                     driver: CLAUDE_PROVIDER,
-                    runtimeRequest: {
-                      ...artifacts.request,
-                      responseCapability: { type: "message" },
-                    },
+                    runtimeRequest: messageRequest,
                   }),
                   emitProviderEvent({
                     type: "turn_item.updated",
                     driver: CLAUDE_PROVIDER,
-                    turnItem:
-                      artifacts.turnItem.type === "user_input_request"
-                        ? { ...artifacts.turnItem, responseMode: "message" }
-                        : artifacts.turnItem,
+                    turnItem: messageTurnItem,
                   }),
                 ],
                 { concurrency: 1 },

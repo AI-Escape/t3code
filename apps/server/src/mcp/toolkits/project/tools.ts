@@ -202,7 +202,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ),
     message: Schema.optional(
       Schema.String.check(Schema.isMaxLength(120000)).annotate({
-        description: "First prompt. Omit it and `attachments` for idle.",
+        description: "The task. Agents must pass this or `attachments`.",
       }),
     ),
     attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),

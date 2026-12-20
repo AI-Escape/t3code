@@ -2,6 +2,7 @@ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as T4 from "../t4/layer.ts";
 import * as T4Jobs from "../t4/T4Jobs.ts";
+import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
@@ -138,6 +139,7 @@ const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
       IdAllocator.layer,
       ThreadCommandExecutor.layer,
       GitVcsDriver.layer,
+      T4PlanBriefGate.layer,
     ),
   ),
 );
@@ -252,6 +254,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
       ProviderSwitchService.layer,
       layerRunExecutionServiceProvided,
       ThreadForkService.layer,
+      T4PlanBriefGate.layer,
     ),
   ),
 );

@@ -13,17 +13,32 @@ import * as Effect from "effect/Effect";
 
 export interface GuardQuestion {
   readonly id: string;
-  readonly header?: string | null;
-  readonly question?: string | null;
-  readonly options?: ReadonlyArray<{
-    readonly label: string;
-    readonly description?: string | null;
-  }> | null;
+  readonly header?: string | null | undefined;
+  readonly question?: string | null | undefined;
+  readonly options?:
+    | ReadonlyArray<{
+        readonly label: string;
+        readonly description?: string | null | undefined;
+        readonly preview?: string | null | undefined;
+      }>
+    | null
+    | undefined;
 }
 
 export interface AskGuardOptions {
   readonly cwd?: string | null;
 }
+
+export const formatGuardQuestions = (questions: ReadonlyArray<GuardQuestion>) =>
+  questions.map((q) => ({
+    question: q.question ?? "",
+    header: q.header ?? "",
+    options: (q.options ?? []).map((o) => ({
+      label: o.label,
+      ...(o.description && o.description.trim().length > 0 ? { description: o.description } : {}),
+      ...(o.preview && o.preview.trim().length > 0 ? { preview: o.preview } : {}),
+    })),
+  }));
 
 const codexAskGuardCommands = (env: NodeJS.ProcessEnv = process.env): ReadonlyArray<string> => {
   const raw = env.T4_CODEX_ASK_GUARD?.trim();
@@ -59,15 +74,7 @@ export const hookPayload = (
   session_id: threadId,
   ...(options?.cwd ? { cwd: options.cwd } : {}),
   tool_input: {
-    questions: questions.map((q) => ({
-      question: q.question ?? "",
-      header: q.header ?? "",
-      options: (q.options ?? []).map((o) =>
-        o.description && o.description.trim().length > 0
-          ? { label: o.label, description: o.description }
-          : { label: o.label },
-      ),
-    })),
+    questions: formatGuardQuestions(questions),
   },
 });
 

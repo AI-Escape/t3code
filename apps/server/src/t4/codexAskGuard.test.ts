@@ -65,8 +65,9 @@ describe("t4 Codex ask guard (AI-172)", () => {
             {
               label: "Approve",
               description: "Deploy the fix and reprocess the one missed dinner.",
+              preview: "![mockup](/t3/worktrees/demo/mockup.png)",
             },
-            { label: "Changes needed", description: "   " },
+            { label: "Changes needed", description: "   ", preview: "   " },
           ],
         },
       ]),
@@ -83,6 +84,7 @@ describe("t4 Codex ask guard (AI-172)", () => {
               {
                 label: "Approve",
                 description: "Deploy the fix and reprocess the one missed dinner.",
+                preview: "![mockup](/t3/worktrees/demo/mockup.png)",
               },
               { label: "Changes needed" },
             ],

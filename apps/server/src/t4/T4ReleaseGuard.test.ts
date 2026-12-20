@@ -555,3 +555,43 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "tracks an unanswered release assignment even when another PR number appears earlier in the summary (AI-558)",
+  () => {
+    const h = harness({
+      answered: true,
+      watching: true,
+      queue: [
+        {
+          projectId: "app",
+          pr: 6734,
+          state: "queued",
+          ownerThreadId: "t4-owner",
+          updatedAt: "1970-01-01T00:00:00Z",
+        },
+      ],
+      outgoing: [
+        {
+          kind: "handoff",
+          id: "f748ef9ba3",
+          fromThreadId: "t4-rm",
+          toThreadId: "t4-owner",
+          projectId: "app",
+          summary:
+            "#6946 is on main at c4da2b2fc4 (fixes the CI hang). Include both fixes in #6734 and push.",
+          createdAt: "1970-01-01T00:00:00Z",
+        },
+      ],
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* TestClock.adjust("2 hours");
+        yield* T4ReleaseGuard.sweep;
+        expect(h.delivered).toHaveLength(1);
+        expect(h.delivered[0]).toContain("#6734 unanswered release assignment");
+        expect(h.delivered[0]).not.toContain("#6946");
+      }) as never,
+    );
+  },
+);
