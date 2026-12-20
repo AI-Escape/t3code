@@ -9,6 +9,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_INSTANCE_ID, claudeAccountsBlockedUntil } from "../t4/claudeAccounts.ts";
+import { CODEX_INSTANCE_ID, codexAccountsBlockedUntil } from "../t4/codexAccounts.ts";
 import { isAccountHandOff, nextResumeSlotAt, takeResumeSlot } from "../t4/limitResumePace.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -98,7 +99,9 @@ const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
 const blockedUntilMs = ({ modelSelection }: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
   modelSelection.instanceId === CLAUDE_INSTANCE_ID
     ? claudeAccountsBlockedUntil(undefined, modelSelection.model)
-    : 0;
+    : modelSelection.instanceId === CODEX_INSTANCE_ID
+      ? codexAccountsBlockedUntil()
+      : 0;
 
 /**
  * t4 fork: one sweep's commands, oldest stop first. Resumes take a slot of the

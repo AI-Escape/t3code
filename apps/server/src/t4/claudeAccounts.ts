@@ -304,6 +304,10 @@ export const anotherClaudeAccountFree = (
   );
 };
 
+/** Whether t4 manages a configured Claude account list (file or env). */
+export const hasClaudeAccounts = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  accountFiles(env).length > 0;
+
 /** Earliest reset across usable logins. Zero or a past time means a seat is available. */
 export const claudeAccountsBlockedUntil = (
   env: NodeJS.ProcessEnv = process.env,
@@ -320,6 +324,12 @@ export const claudeAccountsBlockedUntil = (
   return earliest;
 };
 
+/**
+ * Whether every configured account (the main login when it exists) is used up
+ * for `model`; false without t4 accounts. Wakes wait then instead of starting a
+ * refused turn (ai-escape's 3-hourly AI-40 wake hit the weekly limit 10 times,
+ * 2026-11-09).
+ */
 export const everyClaudeAccountUsedUp = (
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,

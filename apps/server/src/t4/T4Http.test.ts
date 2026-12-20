@@ -941,6 +941,99 @@ it.effect(
       resetClaudeAccountState();
       resetCodexAccountState();
       expect((yield* dryRun()).threads.map((t) => t.threadId)).toEqual(["thread:claude-limited"]);
+
+      // Both exhausted (no candidate provider free) -> neither resumed (AI-556).
+      NodeFS.writeFileSync(claudeState, JSON.stringify({ exhaustedUntil: { c1: future } }));
+      NodeFS.writeFileSync(codexState, JSON.stringify({ exhaustedUntil: { "fleet-1": future } }));
+      resetClaudeAccountState();
+      resetCodexAccountState();
+      expect((yield* dryRun()).threads.map((t) => t.threadId)).toEqual([]);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/resume-limited skips exhausted Codex even when Claude is free and no Claude candidate is stopped (AI-556)",
+  () =>
+    Effect.gen(function* () {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-resume-codex-only-"));
+      const claudeTok = NodePath.join(dir, "c1.token");
+      NodeFS.writeFileSync(claudeTok, "tok-claude");
+      const codexHome = NodePath.join(dir, "codex-1");
+      NodeFS.mkdirSync(codexHome, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(codexHome, "auth.json"),
+        JSON.stringify({ tokens: { access_token: "tok-codex" } }),
+      );
+      const codexList = NodePath.join(dir, "codex-accounts.json");
+      NodeFS.writeFileSync(
+        codexList,
+        JSON.stringify({ accounts: [{ key: "fleet-1", home: codexHome }] }),
+      );
+      const claudeState = NodePath.join(dir, "state.json");
+      const codexState = NodePath.join(dir, "codex-state.json");
+      NodeFS.writeFileSync(claudeState, JSON.stringify({ exhaustedUntil: {} }));
+      NodeFS.writeFileSync(
+        codexState,
+        JSON.stringify({ exhaustedUntil: { "fleet-1": FUTURE_EXHAUSTION_EPOCH_MS } }),
+      );
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          process.env.T4_CLAUDE_ACCOUNTS = claudeTok;
+          process.env.CLAUDE_CONFIG_DIR = dir;
+          process.env.T4_CODEX_ACCOUNTS_FILE = codexList;
+          process.env.T4_CODEX_ACCOUNTS_STATE = codexState;
+          resetClaudeAccountState();
+          resetCodexAccountState();
+        }),
+        () =>
+          Effect.sync(() => {
+            delete process.env.T4_CLAUDE_ACCOUNTS;
+            delete process.env.CLAUDE_CONFIG_DIR;
+            delete process.env.T4_CODEX_ACCOUNTS_FILE;
+            delete process.env.T4_CODEX_ACCOUNTS_STATE;
+            resetClaudeAccountState();
+            resetCodexAccountState();
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+      );
+
+      const codexRm: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("thread:codex-rm")),
+        title: "Release manager — usa-rs",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-sol" },
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        usageLimitResetAt: "2099-01-01T00:00:00.000Z",
+      };
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* operatorServices(
+        [codexRm, antigravityLimited("thread:ag-out", "2099-01-01T00:00:00.000Z")],
+        {},
+      );
+      const dryRun = () =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request("http://t4.local/api/t4/resume-limited", {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify({ dryRun: true }),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return res.json() as Promise<{ threads: ReadonlyArray<{ threadId: string }> }>;
+        });
+
+      // Exact usa-rs scenario: Codex RM + Antigravity stopped while Claude is free -> 0 resumed.
+      expect((yield* dryRun()).threads).toEqual([]);
+
+      // Without multi-account Codex file, still respects usageLimitResetAt until reset.
+      delete process.env.T4_CODEX_ACCOUNTS_FILE;
+      delete process.env.T4_CODEX_ACCOUNTS_STATE;
+      resetCodexAccountState();
+      expect((yield* dryRun()).threads).toEqual([]);
     }),
 );
 

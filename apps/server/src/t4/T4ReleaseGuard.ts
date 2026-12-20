@@ -7,6 +7,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
+import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
 import { describeHold, dueAt, prOfHandoff } from "./T4Releases.ts";
 import { releaseMerges } from "./T4ReleaseWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
@@ -258,6 +259,16 @@ export const sweep = Effect.gen(function* () {
   const future = upcoming(tasks);
   for (const rm of managers) {
     const queue = yield* store.releaseQueue({ projectId: rm.projectId });
+    const reconciled = yield* T4ReleaseAlert.reconcileReleaseManager({
+      rm,
+      queue,
+      world,
+      store,
+      now,
+    });
+    if (reconciled.suppressFollowUp || T4ReleaseAlert.shouldSuppressReleaseGuardFollowUp(rm, now)) {
+      continue;
+    }
     const blockers = yield* loadBlockers(rm.projectId, queue);
     const items = obligations(
       rm.id,
