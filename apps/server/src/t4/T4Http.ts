@@ -17,7 +17,6 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "@t3tools/contracts";
-import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -69,7 +68,7 @@ import {
   RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
   RUNTIME_REQUEST_REPLACED_MESSAGE,
 } from "./answerReceipts.ts";
-import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
+import { assembleQuestionBrief, type QuestionMessage } from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
 import { isRetired, isSettled, isSnoozed, shortId } from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
@@ -1072,77 +1071,16 @@ export const layer = Layer.mergeAll(
                 Effect.map((r) => r.turnItems),
                 Effect.orElseSucceed(() => []),
               );
-      const sent = sentItems.flatMap((candidate) => {
-        if (candidate.type !== "dynamic_tool" || candidate.status !== "completed") return [];
-        const text = sentMessageFromToolItem(candidate);
-        if (text === undefined || text.trim().length === 0) return [];
-        const at = candidate.completedAt ?? candidate.startedAt ?? candidate.updatedAt;
-        return [
-          {
-            role: "assistant",
-            text,
-            createdAt: DateTime.toEpochMillis(at),
-            runId: candidate.runId,
-            sent: true,
-          },
-        ];
-      });
-      const said = [
-        ...messages
-          .filter((m) => m.role !== "system" && m.text.trim().length > 0)
-          .map((m) => ({
-            role: m.role as string,
-            text: m.text,
-            createdAt: DateTime.toEpochMillis(m.createdAt),
-            runId: m.runId,
-          })),
-        ...sent,
-      ].toSorted((a, b) => a.createdAt - b.createdAt);
-      const askedAt = DateTime.toEpochMillis(open.createdAt);
-      const prevAskAt = previousAskAt({
-        askedAt,
-        askedRunId: item.runId,
-        openRequestId: open.id,
-        requestItems: records.turnItems.flatMap((candidate) =>
-          candidate.type === "user_input_request"
-            ? [
-                {
-                  requestId: candidate.requestId,
-                  runId: candidate.runId,
-                  at: DateTime.toEpochMillis(
-                    candidate.startedAt ?? candidate.completedAt ?? candidate.updatedAt,
-                  ),
-                },
-              ]
-            : [],
-        ),
-        runtimeRequests: records.runtimeRequests.map((candidate) => ({
-          id: candidate.id,
-          createdAt: DateTime.toEpochMillis(candidate.createdAt),
-        })),
-        toolItems: sentItems.flatMap((candidate) =>
-          candidate.type === "dynamic_tool"
-            ? [
-                {
-                  runId: candidate.runId,
-                  status: candidate.status,
-                  toolName: candidate.toolName,
-                  output: candidate.output,
-                  at: DateTime.toEpochMillis(
-                    candidate.completedAt ?? candidate.startedAt ?? candidate.updatedAt,
-                  ),
-                },
-              ]
-            : [],
-        ),
-      });
       // AI-116: the brief is kept apart, so later messages (handoffs, the agent's
       // replies) never push it out of the window.
-      const brief = questionBrief({
-        said,
-        askedAt,
+      const { said, brief } = assembleQuestionBrief({
+        messages,
+        dynamicTools: sentItems,
+        requestItems: records.turnItems,
+        runtimeRequests: records.runtimeRequests,
+        askedAt: DateTime.toEpochMillis(open.createdAt),
         askedRunId: item.runId,
-        ...(prevAskAt === undefined ? {} : { prevAskAt }),
+        openRequestId: open.id,
       });
       const shown = (m: QuestionMessage<(typeof said)[number]["runId"]>) => ({
         role: m.role,
