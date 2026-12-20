@@ -3706,16 +3706,23 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       }),
     );
 
-    it.effect("lists tasks without their prompts unless one task is named", () =>
+    it.effect("lists tasks with prompt previews unless one task is named", () =>
       Effect.gen(function* () {
         const named = task({});
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
           Effect.provide(service([named], null)),
         );
         const listed = yield* mcp.listScheduledTasks(supervisedClient, { projectId });
+        // t4 fork (AI-93): list_scheduled_tasks formats rows via scheduledTaskRows (120-char preview).
+        const compact = OrchestratorMcpService.scheduledTaskRows(listed.tasks);
         assert.deepEqual(
-          listed.tasks.map((summary) => [summary.scheduledTaskId, summary.prompt]),
-          [[named.id, undefined]],
+          compact.tasks.map((summary) => [
+            summary.scheduledTaskId,
+            "prompt" in summary,
+            summary.promptPreview,
+            summary.promptLength,
+          ]),
+          [[named.id, false, named.prompt, named.prompt.length]],
         );
         const one = yield* mcp.listScheduledTasks(supervisedClient, {
           projectId,
@@ -4655,8 +4662,10 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
       let pages = 0;
       let cursor: number | null = 0;
       while (cursor !== null) {
+        // t4 fork: compact rows fit 99 threads under 30 KB; pass detail: true to exercise budget splitting.
         const page: OrchestratorMcpThreadListResult = yield* mcp.listThreads(client, {
           allProjects: true,
+          detail: true,
           limit: 100,
           cursor,
         });

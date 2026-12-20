@@ -1169,9 +1169,7 @@ it("a sent message keeps its prompt in the saved draft until its file finishes u
   const editor = page.getByTestId("composer-editor");
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
   await userEvent.click(editor);
-  const input = document.querySelector<HTMLInputElement>(
-    'form[data-chat-composer-form] input[type="file"]',
-  );
+  const input = document.querySelector<HTMLInputElement>('body > input[type="file"]');
   const files = new DataTransfer();
   files.items.add(new File(["step 1 took 9s\n"], "build.log", { type: "text/plain" }));
   input!.files = files.files;

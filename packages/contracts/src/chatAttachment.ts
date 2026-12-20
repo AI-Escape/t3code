@@ -20,7 +20,7 @@ export const PROVIDER_SEND_TURN_MAX_FILE_BYTES = 50 * 1024 * 1024;
 // preview, and transcript caps at 50 MiB.
 export const PROVIDER_SEND_TURN_MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024 * 1024;
 /** A person on a direct route (this machine or Tailscale) may send files past the usual cap. */
-export const PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES = PROVIDER_SEND_TURN_MAX_UPLOAD_FILE_BYTES;
+export const PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES = 5 * 1024 * 1024 * 1024;
 export const PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES = [
   "image/gif",
   "image/jpeg",

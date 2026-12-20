@@ -1154,6 +1154,7 @@ function compactListItemFromShell(
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
 ): OrchestratorMcpThreadListItem {
+  const background = threadBackgroundWork(shell);
   return {
     threadId: shell.id,
     title: shell.title,
@@ -1163,6 +1164,12 @@ function compactListItemFromShell(
     ...(shell.linkedPullRequest == null ? {} : { linkedPullRequest: shell.linkedPullRequest }),
     ...(threadSettlement(shell).settled ? { settled: true } : {}),
     ...(isSnoozed(shell, nowMs) ? { snoozed: true } : {}),
+    ...(scope.threadGroups === true && shell.group ? { group: shell.group } : {}),
+    ...(background.blockedOnThreadWait ? { blockedOnThreadWait: true } : {}),
+    ...(background.pendingBackgroundTasks === undefined ||
+    background.pendingBackgroundTasks.length === 0
+      ? {}
+      : { pendingBackgroundTasks: background.pendingBackgroundTasks }),
     ...(shell.lineage.parentThreadId === null
       ? {}
       : { parentThreadId: shell.lineage.parentThreadId }),
