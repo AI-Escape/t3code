@@ -41,8 +41,12 @@ export interface WakeSources {
   readonly settling: boolean;
 }
 
-/** Release states still on the way to production: their notices wake the owner. */
-const IN_FLIGHT = new Set(["queued", "merged", "staging"]);
+/**
+ * Release states already on the release branch: T4ReleaseWatch wakes the owner when live.
+ * AI-558: `queued` is excluded — an active request to the release manager already carries a
+ * `handoff` source, while a PR handed back to its owner stays `queued` with no server wake.
+ */
+const IN_FLIGHT = new Set(["merged", "staging"]);
 
 type Shell = Pick<
   OrchestrationV2ThreadShell,
@@ -126,16 +130,24 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
   if (shell.blockedOnThreadWait === true)
     sources.push({ kind: "thread-wait", detail: "t3_thread_wait" });
   // An open entry from this thread: the other side owes it an answer (a release
-  // request, a child it launched, an ask).
+  // request, a child it launched, an ask). Track incoming senders too so an RM
+  // hold handed back to the owner does not mask missing owner-side watches (AI-558).
+  const incomingSenders = new Set<string>();
   for (const handoff of input.handoffs) {
     if (handoff.fromThreadId === id && handoff.toThreadId !== id) {
       sources.push({ kind: "handoff", detail: `${handoff.kind}: ${clip(handoff.summary, 60)}` });
+    } else if (handoff.toThreadId === id && handoff.fromThreadId !== id) {
+      incomingSenders.add(handoff.fromThreadId);
     }
   }
   for (const row of input.releases) {
     if (row.dependency?.managerThreadId === id) {
       sources.push({ kind: "release", detail: clip(`#${row.pr} ${row.dependency.nextAction}`) });
-    } else if (row.ownerThreadId === id && (IN_FLIGHT.has(row.state) || row.dependency)) {
+    } else if (
+      row.ownerThreadId === id &&
+      (IN_FLIGHT.has(row.state) ||
+        (row.dependency !== undefined && !incomingSenders.has(row.dependency.managerThreadId)))
+    ) {
       sources.push({ kind: "release", detail: `PR #${row.pr} ${row.state}` });
     }
   }

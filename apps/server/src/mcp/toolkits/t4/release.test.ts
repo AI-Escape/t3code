@@ -31,14 +31,33 @@ import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import { prOfHandoff, releaseNotice } from "./handlers.ts";
 
 describe("t4 release queue helpers", () => {
-  it("finds the PR an owner's handoff names", () => {
+  it("finds the PR an owner's handoff names and prefers owned PRs over unrelated references (AI-558)", () => {
     expect(prOfHandoff("PR #2340 is green, merge word given (USA-1653)")).toBe(2340);
     expect(
       prOfHandoff("Fixes the #12 regression: https://github.com/o/r/pull/2401 - merge when green"),
     ).toBe(2401);
     expect(prOfHandoff("#57 ready")).toBe(57);
+    expect(prOfHandoff("Fork PR 108 is green")).toBe(108);
     expect(prOfHandoff("ready to release, see the branch")).toBeUndefined();
     expect(prOfHandoff("color &#35; entity")).toBeUndefined();
+    expect(
+      T4Releases.prsOfHandoff(
+        "#6946 is on main at c4da2b2fc4. Include both fixes in #6734 (also PR 6734).",
+      ),
+    ).toEqual([6946, 6734]);
+    expect(
+      T4Releases.releasePrForOwner(
+        "#6946 is on main at c4da2b2fc4. Include both fixes in #6734.",
+        new Set([6734]),
+      ),
+    ).toBe(6734);
+    expect(
+      T4Releases.releasePrForOwner(
+        "#6946 is on main. Please rebase and re-run checks.",
+        new Set([6734]),
+        "PR #6734 is green",
+      ),
+    ).toBe(6734);
   });
 
   it("writes one notice per owner and state", () => {
@@ -969,5 +988,80 @@ it.effect(
       yield* TestClock.adjust("25 hours");
       yield* T4ReleaseGuard.sweep;
       expect(delivered).toEqual([]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "binds the owner's PR across multi-PR handbacks and reminds owners to re-watch unwatched PRs (AI-558)",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const ownerShell = shells.get(OWNER)! as any;
+      const originalPrs = ownerShell.pullRequests;
+      // Owner's linked PR has no active watch (dropped when handing off to the release manager).
+      ownerShell.pullRequests = [
+        {
+          host: "github.com",
+          repository: "acme/app",
+          number: 2340,
+          url: "https://github.com/acme/app/pull/2340",
+          source: "agent",
+          linkedAt: "2026-11-21T00:00:00.000Z",
+          snapshot: { state: "open" },
+          stack: null,
+        },
+      ];
+      try {
+        // Owner mentions an unrelated PR before its own linked PR: queues the owned PR.
+        const toRm = yield* call(OWNER, "t3_handoff", {
+          message: "Rebased onto #6946; PR #2340 is green and ready to merge.",
+        });
+        expect(toRm.isError).toBe(false);
+        expect(toRm.body.notes).toContain("PR #2340 is in the release manager's queue");
+
+        // RM hands back mentioning another PR first and the owned PR past char 160: ledger pins
+        // the owned PR and the footer reminds the owner to re-watch it after pushing.
+        delivered.length = 0;
+        const padding = "x".repeat(170);
+        const handback = yield* call(RM, "t3_handoff", {
+          to: OWNER,
+          done: true,
+          ask: true,
+          message: `#6946 is on main (${padding}). Include both fixes in #2340 and push.`,
+        });
+        expect(handback.isError).toBe(false);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain("PR #2340 is not currently watched");
+        expect(delivered[0]!.text).toContain("watch_pull_request");
+        const openAfterFirst = yield* store.openHandoffs();
+        expect(openAfterFirst).toHaveLength(1);
+        expect(openAfterFirst[0]!.summary.startsWith("PR #2340 ")).toBe(true);
+
+        // Second RM handback mentioning only an unrelated PR preserves the owned PR from the prior handoff.
+        delivered.length = 0;
+        yield* call(RM, "t3_handoff", {
+          to: OWNER,
+          done: true,
+          ask: true,
+          message: "#6946 landed too — please re-run checks.",
+        });
+        const openAfterSecond = yield* store.openHandoffs();
+        expect(openAfterSecond).toHaveLength(1);
+        expect(openAfterSecond[0]!.summary.startsWith("PR #2340 ")).toBe(true);
+
+        // Once the PR is actively watched, RM handbacks do not add the unwatched-PR note.
+        ownerShell.pullRequests = originalPrs;
+        delivered.length = 0;
+        yield* call(RM, "t3_handoff", {
+          to: OWNER,
+          done: true,
+          ask: true,
+          message: "Please check #2340 again.",
+        });
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).not.toContain("is not currently watched");
+      } finally {
+        ownerShell.pullRequests = originalPrs;
+      }
     }).pipe(Effect.provide(layer)),
 );
