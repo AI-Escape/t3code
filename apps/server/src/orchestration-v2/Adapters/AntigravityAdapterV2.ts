@@ -290,9 +290,10 @@ export function makeAntigravityAcpAdapterFlavor(
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,
     compactMcpToolSchemas: true,
+    // t4 fork (AI-561): Antigravity exposes MCP tools under the `mcp_t3-code_` prefix.
     providerMcpInstructions: `## Questions and waiting in T3
 
-Use the t3-code MCP tool \`${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` for user decisions. It opens a card on the user's dashboard and phone and returns immediately. End the turn with your full brief as the final reply, including the decision, relevant links, and screenshots. The user's answer arrives as the next message. For T3 handoffs, checks, deploys, or scheduled wakes, set the watch and end the turn so the next message can resume it. Non-daemon background commands stay held automatically; call \`t3_background_wait\` only with \`waiting=false\` to release one early.`,
+Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` for user decisions. It opens a card on the user's dashboard and phone and returns immediately. End the turn with your full brief as the final reply, including the decision, relevant links, and screenshots. The user's answer arrives as the next message. For T3 handoffs, checks, deploys, or scheduled wakes, set the watch and end the turn so the next message can resume it. Non-daemon background commands stay held automatically; call \`mcp_t3-code_t3_background_wait\` only with \`waiting=false\` to release one early.`,
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,

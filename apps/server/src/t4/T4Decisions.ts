@@ -19,6 +19,7 @@ export interface AnsweredQuestion {
     | {
         readonly question?: string | null | undefined;
         readonly header?: string | null | undefined;
+        readonly multiSelect?: boolean | null | undefined;
         readonly options?: ReadonlyArray<{ readonly label: string }> | null | undefined;
       }
     | undefined;
@@ -37,6 +38,13 @@ const decodeItem = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       requestId: Text,
+      questionAnswer: Schema.optional(
+        Schema.NullOr(
+          Schema.Struct({
+            answeredBy: Text,
+          }),
+        ),
+      ),
       questions: Schema.optional(
         Schema.NullOr(
           Schema.Array(
@@ -44,6 +52,7 @@ const decodeItem = Schema.decodeUnknownOption(
               id: Schema.String,
               question: Text,
               header: Text,
+              multiSelect: Schema.optional(Schema.NullOr(Schema.Boolean)),
               options: Schema.optional(
                 Schema.NullOr(Schema.Array(Schema.Struct({ label: Schema.String }))),
               ),
@@ -88,14 +97,22 @@ export const answeredQuestions = Effect.fn("t4.T4Decisions.answeredQuestions")(f
     string,
     ReadonlyArray<NonNullable<AnsweredQuestion["question"]> & { readonly id: string }>
   >();
+  const agentAnsweredRequests = new Set<string>();
   for (const row of items) {
     const item = Option.getOrUndefined(decodeItem(row.payload_json));
-    if (item?.requestId != null) questionsByRequest.set(item.requestId, item.questions ?? []);
+    if (item?.requestId != null) {
+      questionsByRequest.set(item.requestId, item.questions ?? []);
+      // t4 fork (AI-561): exclude agent-submitted answers (e.g. legacy withdrawals via t3_pending_request).
+      if (item.questionAnswer?.answeredBy === "agent") {
+        agentAnsweredRequests.add(item.requestId);
+      }
+    }
   }
   const out: Array<AnsweredQuestion> = [];
   for (const row of requests) {
     const request = Option.getOrUndefined(decodeRequest(row.payload_json));
     if (request === undefined) continue;
+    if (request.id != null && agentAnsweredRequests.has(request.id)) continue;
     const questions = request.id == null ? [] : (questionsByRequest.get(request.id) ?? []);
     for (const [questionId, answer] of Object.entries(request.answers ?? {})) {
       out.push({

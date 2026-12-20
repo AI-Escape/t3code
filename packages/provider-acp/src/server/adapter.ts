@@ -12871,7 +12871,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (awaited) {
                     if (runningOutliving.length > 0) {
                       const runningIds = new Set(runningOutliving.map((tool) => tool.toolCallId));
-                      const matched = unique.filter((taskId) => matchesKnownId(taskId, runningIds));
+                      // t4 fork (AI-561): omitted taskIds attaches to all running outliving tasks.
+                      const matched =
+                        unique.length === 0
+                          ? [...runningIds]
+                          : unique.filter((taskId) => matchesKnownId(taskId, runningIds));
                       if (matched.length === 0) return { matched: [] };
                       const allAlreadyHeld = runningOutliving.every(
                         (tool) => !activeContext!.unawaitedToolCallIds.has(tool.toolCallId),
@@ -12908,9 +12912,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     }
                     if (recentForThread.length === 0) return { matched: [] };
                     const completedIds = new Set(recentForThread.map((entry) => entry.toolCallId));
-                    const alreadyCompleted = unique.filter((taskId) =>
-                      matchesKnownId(taskId, completedIds),
-                    );
+                    const alreadyCompleted =
+                      unique.length === 0
+                        ? [...completedIds]
+                        : unique.filter((taskId) => matchesKnownId(taskId, completedIds));
                     if (alreadyCompleted.length === 0) return { matched: [] };
                     const autoAwaited = alreadyCompleted.filter((taskId) => {
                       const exact = recentForThread.find((entry) => entry.toolCallId === taskId);

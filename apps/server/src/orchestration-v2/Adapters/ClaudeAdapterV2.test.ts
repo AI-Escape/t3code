@@ -12251,6 +12251,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           [WAKE_TASK_ID, false],
         ],
       );
+      // t4 fork (AI-561): waiting with omitted ids attaches to all running non-daemon tasks.
+      const attachedAll = yield* awaitBackgroundTasks({
+        providerThread: harness.providerThread,
+        taskIds: [],
+        awaited: true,
+      });
+      assert.deepStrictEqual(attachedAll.matched, ["dev-server", WAKE_TASK_ID]);
+      assert.deepStrictEqual(
+        marks(yield* nextRoster((tasks) => tasks.every((task) => task.awaited === true))),
+        [
+          ["dev-server", true],
+          [WAKE_TASK_ID, true],
+        ],
+      );
+      const releasedAgain = yield* awaitBackgroundTasks({
+        providerThread: harness.providerThread,
+        taskIds: [],
+        awaited: false,
+      });
+      assert.deepStrictEqual(releasedAgain.matched, ["dev-server", WAKE_TASK_ID]);
+      yield* nextRoster((tasks) => !tasks.some((task) => task.awaited === true));
       yield* Queue.offer(harness.sdkMessages, turnOneResult);
       yield* Queue.take(harness.terminalReceipts);
     }).pipe(

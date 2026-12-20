@@ -395,4 +395,79 @@ describe("t4 thread context (AI-172)", () => {
         expect((yield* readThreadContext(threadA)).notes).toHaveLength(2);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it("preserves multi-select card picks across compaction and excludes agent-submitted answers (AI-561)", () => {
+    const ctx = buildThreadContext([
+      {
+        type: "user_input_request",
+        ordinal: 1,
+        status: "completed",
+        requestId: "req-agent-fake",
+        completedAt: "2026-12-16T23:45:00.000Z",
+        questions: [{ id: "q1", header: "Question", question: "Duplicate?", options: [] }],
+        questionAnswer: { answers: { q1: "Withdrawn by agent" }, answeredBy: "agent" },
+      },
+      {
+        type: "user_input_request",
+        ordinal: 2,
+        status: "completed",
+        requestId: "req-invoice-multi",
+        completedAt: "2026-12-16T16:22:00.000Z",
+        questions: [
+          {
+            id: "fixes",
+            header: "Question",
+            question: "Which invoice fixes should I run?",
+            multiSelect: true,
+            options: [
+              { label: "SEB prepay bill" },
+              { label: "AllPoints $2 hold" },
+              { label: "Skip all" },
+            ],
+          },
+        ],
+        questionAnswer: {
+          answers: { fixes: ["SEB prepay bill", "AllPoints $2 hold"] },
+        },
+      },
+      {
+        type: "user_input_request",
+        ordinal: 3,
+        status: "pending",
+        requestId: "req-open-multi",
+        questions: [
+          {
+            id: "next",
+            header: "Question",
+            question: "Which follow-ups to run?",
+            multiSelect: true,
+            options: [{ label: "Fix A" }, { label: "Fix B" }],
+          },
+        ],
+      },
+      ...Array.from({ length: 10 }, (_, idx) => typed(idx + 4, "y".repeat(1_000))),
+    ]);
+
+    expect(ctx.answers).toHaveLength(1);
+    expect(ctx.answers[0]).toMatchObject({
+      requestId: "req-invoice-multi",
+      multiSelect: true,
+      picks: ["SEB prepay bill", "AllPoints $2 hold"],
+      answer: "SEB prepay bill; AllPoints $2 hold",
+    });
+    expect(ctx.open[0]).toMatchObject({
+      requestId: "req-open-multi",
+      multiSelect: true,
+      options: ["Fix A", "Fix B"],
+    });
+
+    const restored = compactionContextText(ctx);
+    expect(restored).not.toContain("Withdrawn by agent");
+    expect(restored).toContain("Selected (2):");
+    expect(restored).toContain("- SEB prepay bill");
+    expect(restored).toContain("- AllPoints $2 hold");
+    expect(restored).toContain("req-invoice-multi");
+    expect(restored).toContain("act on their selection immediately");
+    expect(restored).toContain("Options: Fix A | Fix B");
+  });
 });

@@ -204,7 +204,7 @@ import {
   t4QuestionsAsMessages,
 } from "../../t4/questionsAsMessages.ts";
 import * as T4PlanBriefGate from "../../t4/planBriefGate.ts";
-import { awaitsOnItsOwn } from "../../t4/autoAwait.ts";
+import { awaitsOnItsOwn, isNonDaemonBackgroundTask } from "../../t4/autoAwait.ts";
 import * as T4ProviderActivity from "../../t4/providerActivity.ts";
 import {
   claudeAutoCompactWindowFor,
@@ -7105,10 +7105,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Map<string, OrchestrationV2PendingBackgroundTask>>(),
         );
-        // t4 fork (AI-205, AI-133): terminal notifications can beat a wait call for fast jobs.
+        // t4 fork (AI-205, AI-133, AI-561): terminal notifications can beat a wait call for fast jobs.
         const recentBackgroundTaskCompletions = new Map<
           string,
-          { readonly completedAt: number; readonly autoAwaited: boolean }
+          {
+            readonly nativeThreadId: string;
+            readonly taskId: string;
+            readonly completedAt: number;
+            readonly autoAwaited: boolean;
+          }
         >();
         const backgroundTaskKey = (nativeThreadId: string, taskId: string) =>
           JSON.stringify([nativeThreadId, taskId]);
@@ -12393,6 +12398,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const key = backgroundTaskKey(liveQuery.nativeThreadId, message.task_id);
             recentBackgroundTaskCompletions.delete(key);
             recentBackgroundTaskCompletions.set(key, {
+              nativeThreadId: liveQuery.nativeThreadId,
+              taskId: message.task_id,
               completedAt: yield* Clock.currentTimeMillis,
               autoAwaited,
             });
@@ -17236,8 +17243,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 yield* Ref.get(pendingBackgroundTasksByNativeThread),
                 nativeThreadId,
               );
-              // t4 fork (AI-125): clearing with no ids clears every task.
-              const named = taskIds.length === 0 && !awaited ? [...roster.keys()] : taskIds;
+              // t4 fork (AI-125, AI-561): omitted ids clear every task (`waiting=false`), or attach
+              // to all running non-daemon background tasks (`waiting=true`).
+              const omittedWaitIds = taskIds.length === 0 && awaited;
+              const named =
+                taskIds.length === 0
+                  ? awaited
+                    ? [...roster.values()]
+                        .filter((task) => isNonDaemonBackgroundTask(task))
+                        .map((task) => task.taskId)
+                    : [...roster.keys()]
+                  : taskIds;
               const unique = [...new Set(named)];
               const autoAwaitedLive =
                 (yield* Ref.get(autoAwaitedBackgroundTasksByNativeThread)).get(nativeThreadId) ??
@@ -17246,6 +17262,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const recentSince = (yield* Clock.currentTimeMillis) - 30 * 60 * 1_000;
               const alreadyCompleted: Array<string> = [];
               const autoAwaited: Array<string> = [];
+              if (omittedWaitIds && matched.length === 0) {
+                for (const completed of recentBackgroundTaskCompletions.values()) {
+                  if (
+                    completed.nativeThreadId !== nativeThreadId ||
+                    completed.completedAt < recentSince
+                  ) {
+                    continue;
+                  }
+                  alreadyCompleted.push(completed.taskId);
+                  if (completed.autoAwaited) autoAwaited.push(completed.taskId);
+                }
+              }
               for (const taskId of unique) {
                 if (roster.has(taskId)) {
                   if (awaited && autoAwaitedLive.has(taskId)) autoAwaited.push(taskId);

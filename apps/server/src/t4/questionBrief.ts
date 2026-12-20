@@ -1,10 +1,11 @@
 /**
- * t4 fork (AI-116, AI-154, AI-215): an open question's brief. Only the trailing pre-ask
- * `send_to_user` burst (after any earlier ask attempt or ordinary message, within `gapMs`)
- * and post-ask `send_to_user` calls up to `main` are attached to `main`.
+ * t4 fork (AI-116, AI-154, AI-215, AI-561): question brief assembly and `briefStatus` readiness.
+ * Interrupted message-mode runs suppress error text and stale pre-ask notes; resumed continuation
+ * runs attach their completed brief to the same `requestId`.
  */
 import type {
   OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2TurnItem,
   RunId,
@@ -15,8 +16,118 @@ import * as DateTime from "effect/DateTime";
 
 export const PRE_ASK_SEND_GAP_MS = 2 * 60_000;
 
+export type BriefStatus = "pending" | "interrupted" | "ready";
+
+export const briefResumeMessagePrefix = (requestId: string): string =>
+  `t4:brief-resume:${requestId}:`;
+
 const QUESTION_TOOL_RE = /^(?:AskUserQuestion|ask_question)$|(?:^|[:._-])request_user_input_async$/;
 const QUESTION_POSTED_MARKER = "Your question is posted to the user";
+
+// Synthetic provider error replies persisted as assistant messages when a turn hits quota/network errors.
+const SYNTHETIC_ERROR_RE =
+  /^(?:You['’]ve hit your (?:usage )?limit\b|API Error:|Claude usage limit reached\b|Your (?:ChatGPT|Claude|Codex|Antigravity) usage limit\b|stream disconnected before completion:|Out of extra usage\b|Credit balance is too low\b|Prompt is too long\b)/i;
+const SHORT_GENERIC_ERROR_RE =
+  /^(?:Connection error\b|Request timed out\b|Network error\b|Service unavailable\b|Internal server error\b|Overloaded\b|Too many requests\b|Rate limit(?:ed| exceeded)\b|Authentication failed\b|Error:)/i;
+const STRUCTURED_BRIEF_RE = /^#{1,6}\s|^:::/m;
+
+const LOCAL_MEDIA_EMBED_RE = /!\[[^\]]*\]\(\s*(?:file:\/\/)?(\/[^)\s]+)\s*(?:"[^"]*")?\)/gi;
+const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|svg|mp4|webm|mov|m4v)(?:[?#].*)?$/i;
+const CONTACT_SHEET_RE = /\/contact\.png(?:[?#].*)?$/i;
+
+const REJECTION_OPTION_RE =
+  /^(?:changes needed|change something|reject\b|cancel\b|no\b|skip\b|dismiss\b|not yet\b|decline\b|stop\b|hold\b|never mind\b|withdraw\b|close\b|don['’]t\b|do not\b)/i;
+
+const ACTIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+  "queued",
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+const isBriefErrorText = (text: string, runErrorTexts?: ReadonlySet<string>): boolean => {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  if (runErrorTexts !== undefined && runErrorTexts.has(trimmed)) return true;
+  if (trimmed.length <= 1_000 && SYNTHETIC_ERROR_RE.test(trimmed)) return true;
+  if (
+    trimmed.length <= 500 &&
+    !STRUCTURED_BRIEF_RE.test(trimmed) &&
+    SHORT_GENERIC_ERROR_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+};
+
+interface BriefQuestionInfo {
+  readonly id?: string | undefined;
+  readonly header?: string | undefined;
+  readonly options?: ReadonlyArray<{
+    readonly label: string;
+    readonly preview?: string | undefined;
+  }>;
+}
+
+export const isUiCard = (questions: ReadonlyArray<BriefQuestionInfo>): boolean =>
+  questions.some((q) => (q.header ?? "").trim().toLowerCase() === "ui");
+
+const hasLocalMediaEmbed = (text: string): boolean => {
+  for (const match of text.matchAll(LOCAL_MEDIA_EMBED_RE)) {
+    const path = match[1];
+    if (path === undefined) continue;
+    if (CONTACT_SHEET_RE.test(path)) continue;
+    if (MEDIA_EXT_RE.test(path)) return true;
+  }
+  return false;
+};
+
+export const hasUiMedia = (
+  briefText: string | undefined,
+  questions: ReadonlyArray<BriefQuestionInfo>,
+): boolean =>
+  (briefText !== undefined && hasLocalMediaEmbed(briefText)) ||
+  questions.some((q) =>
+    (q.options ?? []).some((opt) => opt.preview !== undefined && hasLocalMediaEmbed(opt.preview)),
+  );
+
+/**
+ * True when an answer selects a non-rejection option (e.g. Approve, Run it, a layout choice —
+ * with or without a trailing note), so the server must hold it until `briefStatus === "ready"`.
+ * Explicit rejections (`Changes needed`, `Reject`, `Cancel`, ...) and custom non-option notes stay allowed.
+ */
+export const answerRequiresReadyBrief = (
+  questions: ReadonlyArray<{
+    readonly id: string;
+    readonly options: ReadonlyArray<{ readonly label: string }>;
+  }>,
+  answers: Readonly<Record<string, string | ReadonlyArray<string>>>,
+): boolean => {
+  for (const q of questions) {
+    if (q.options.length === 0) continue;
+    const raw = answers[q.id];
+    if (raw === undefined) continue;
+    const picks = typeof raw === "string" ? [raw] : raw;
+    for (const pick of picks) {
+      const normalized = pick.trim().toLowerCase();
+      if (normalized.length === 0) continue;
+      const matched = q.options.find((opt) => {
+        const label = opt.label.trim().toLowerCase();
+        return (
+          label.length > 0 &&
+          (normalized === label ||
+            normalized.startsWith(`${label}\n`) ||
+            normalized.startsWith(`${label}\r\n`))
+        );
+      });
+      if (matched !== undefined && !REJECTION_OPTION_RE.test(matched.label.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
 
 const hasQuestionPostedNote = (output: unknown): boolean => {
   if (typeof output === "string") return output.includes(QUESTION_POSTED_MARKER);
@@ -35,12 +146,72 @@ export interface QuestionMessage<RunId = string> {
   readonly runId: RunId | null;
   /** Posted with `send_to_user`. */
   readonly sent?: boolean;
+  readonly streaming?: boolean;
 }
 
 export interface QuestionBrief<RunId = string> extends QuestionMessage<RunId> {
   /** The messages joined into the brief, in order, when there are several. */
   readonly parts?: ReadonlyArray<QuestionMessage<RunId>>;
 }
+
+/**
+ * The asking run followed by any explicit continuation runs (restart, usage-limit, manual, or
+ * brief-resume) belonging to `openRequestId`, stopping before any later `user_input_request`.
+ * Stray handoffs, wakes, or unrelated turns never join the chain.
+ */
+export const briefContinuationRuns = (input: {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly askedRunId: RunId | null;
+  readonly openRequestId: RuntimeRequestId;
+  readonly askedAt: number;
+  readonly requestItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly runtimeRequests?: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+}): ReadonlyArray<OrchestrationV2Run> => {
+  if (input.askedRunId === null) return [];
+  const asked = input.runs.find((r) => r.id === input.askedRunId);
+  if (asked === undefined) return [];
+  const sorted = input.runs
+    .filter((r) => r.ordinal >= asked.ordinal)
+    .toSorted((a, b) => a.ordinal - b.ordinal);
+  const laterAskRunIds = new Set<RunId>();
+  const requestCreatedAt = new Map(
+    (input.runtimeRequests ?? []).map((r) => [r.id, DateTime.toEpochMillis(r.createdAt)]),
+  );
+  for (const item of input.requestItems ?? []) {
+    if (
+      item.type !== "user_input_request" ||
+      item.requestId === input.openRequestId ||
+      item.runId === null ||
+      item.runId === input.askedRunId
+    ) {
+      continue;
+    }
+    const at =
+      requestCreatedAt.get(item.requestId) ??
+      DateTime.toEpochMillis(item.startedAt ?? item.completedAt ?? item.updatedAt);
+    if (at > input.askedAt) laterAskRunIds.add(item.runId);
+  }
+  const resumePrefix = briefResumeMessagePrefix(input.openRequestId);
+  const eligible: Array<OrchestrationV2Run> = [asked];
+  const eligibleIds = new Set<RunId>([asked.id]);
+  for (const run of sorted) {
+    if (run.id === asked.id) continue;
+    if (laterAskRunIds.has(run.id)) break;
+    const continues =
+      (run.restartContinuationOfRunId !== undefined &&
+        eligibleIds.has(run.restartContinuationOfRunId)) ||
+      (run.usageLimitContinuationOfRunId !== undefined &&
+        eligibleIds.has(run.usageLimitContinuationOfRunId)) ||
+      (run.manualContinuationOfRunId !== undefined &&
+        eligibleIds.has(run.manualContinuationOfRunId)) ||
+      run.userMessageId.startsWith(resumePrefix);
+    if (continues) {
+      eligible.push(run);
+      eligibleIds.add(run.id);
+    }
+  }
+  return eligible;
+};
 
 /** Latest earlier ask or refused question tool call in `askedRunId` before `askedAt`. */
 export const previousAskAt = <RunId, RequestId>(input: {
@@ -101,13 +272,22 @@ export const questionBrief = <RunId>(input: {
   readonly askedRunId: RunId | null;
   readonly prevAskAt?: number;
   readonly preAskGapMs?: number;
+  readonly errorTexts?: ReadonlySet<string>;
+  readonly allowPreAskFallback?: boolean;
 }): QuestionBrief<RunId> | undefined => {
+  const allowPreAsk = input.allowPreAskFallback !== false;
   const ownRun = input.said
-    .filter((m) => m.role === "assistant" && m.runId === input.askedRunId)
+    .filter(
+      (m) =>
+        m.role === "assistant" &&
+        m.runId === input.askedRunId &&
+        m.streaming !== true &&
+        !isBriefErrorText(m.text, input.errorTexts),
+    )
     .toSorted((a, b) => a.createdAt - b.createdAt);
   const pick = (candidates: ReadonlyArray<QuestionMessage<RunId>>) =>
-    candidates.find((m) => m.createdAt >= input.askedAt) ??
-    candidates.filter((m) => m.createdAt < input.askedAt).at(-1);
+    candidates.filter((m) => m.createdAt >= input.askedAt).at(-1) ??
+    (allowPreAsk ? candidates.filter((m) => m.createdAt < input.askedAt).at(-1) : undefined);
   const main = pick(ownRun.filter((m) => m.sent !== true)) ?? pick(ownRun);
   if (main === undefined) return undefined;
 
@@ -123,14 +303,16 @@ export const questionBrief = <RunId>(input: {
   }
 
   const preAskSent: Array<QuestionMessage<RunId>> = [];
-  let anchor = input.askedAt;
-  for (let i = ownRun.length - 1; i >= 0; i--) {
-    const m = ownRun[i]!;
-    if (m.sent !== true || m.createdAt >= input.askedAt) continue;
-    if (m.createdAt <= cutoff) break;
-    if (anchor - m.createdAt > gapMs) break;
-    anchor = m.createdAt;
-    if (m !== main) preAskSent.push(m);
+  if (allowPreAsk) {
+    let anchor = input.askedAt;
+    for (let i = ownRun.length - 1; i >= 0; i--) {
+      const m = ownRun[i]!;
+      if (m.sent !== true || m.createdAt >= input.askedAt) continue;
+      if (m.createdAt <= cutoff) break;
+      if (anchor - m.createdAt > gapMs) break;
+      anchor = m.createdAt;
+      if (m !== main) preAskSent.push(m);
+    }
   }
 
   const maxPostAskAt = Math.max(input.askedAt, main.createdAt);
@@ -151,9 +333,33 @@ export const questionBrief = <RunId>(input: {
   };
 };
 
+const errorTextsByRun = (
+  errorItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined,
+): Map<RunId | null, Set<string>> => {
+  const map = new Map<RunId | null, Set<string>>();
+  if (errorItems === undefined) return map;
+  for (const item of errorItems) {
+    if (item.type !== "error") continue;
+    let bucket = map.get(item.runId);
+    const add = (value: string | null | undefined) => {
+      const trimmed = value?.trim();
+      if (!trimmed) return;
+      if (bucket === undefined) {
+        bucket = new Set();
+        map.set(item.runId, bucket);
+      }
+      bucket.add(trimmed);
+    };
+    add(item.failure.message);
+    add(item.title);
+  }
+  return map;
+};
+
 /**
- * Shared brief assembly used by both `T4Http` (`/api/t4/threads/:id/question`) and the
- * USA-RS Plan brief gate so the hook inspects the exact brief the dashboard will render.
+ * Shared brief assembly used by `T4Http` (`/api/t4/threads/:id/question`, `/api/t4/pending`,
+ * `POST /answer`) and the USA-RS Plan brief gate so every surface resolves the exact same brief
+ * and `briefStatus`.
  */
 export const assembleQuestionBrief = (input: {
   readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
@@ -164,9 +370,14 @@ export const assembleQuestionBrief = (input: {
   readonly askedRunId: RunId | null;
   readonly openRequestId: RuntimeRequestId;
   readonly minPrevAskAt?: number;
+  readonly runs?: ReadonlyArray<OrchestrationV2Run>;
+  readonly errorItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly responseMode?: OrchestrationV2RuntimeRequest["responseCapability"]["type"];
+  readonly questions?: ReadonlyArray<BriefQuestionInfo>;
 }): {
   readonly said: ReadonlyArray<QuestionMessage<RunId | null>>;
   readonly brief: QuestionBrief<RunId | null> | undefined;
+  readonly briefStatus: BriefStatus;
 } => {
   const sent: Array<QuestionMessage<RunId | null>> = input.dynamicTools.flatMap((candidate) => {
     if (candidate.type !== "dynamic_tool" || candidate.status !== "completed") return [];
@@ -191,6 +402,7 @@ export const assembleQuestionBrief = (input: {
         text: m.text,
         createdAt: DateTime.toEpochMillis(m.createdAt),
         runId: m.runId,
+        ...(m.streaming ? { streaming: true } : {}),
       })),
     ...sent,
   ].toSorted((a, b) => a.createdAt - b.createdAt);
@@ -237,11 +449,110 @@ export const assembleQuestionBrief = (input: {
         ? input.minPrevAskAt
         : Math.max(computedPrevAskAt, input.minPrevAskAt)
       : computedPrevAskAt;
+  const errorsByRun = errorTextsByRun(input.errorItems);
+  const askedErrors = errorsByRun.get(input.askedRunId);
+  const readinessFor = (brief: QuestionBrief<RunId | null> | undefined): BriefStatus => {
+    if (brief === undefined) return "interrupted";
+    if (
+      input.questions !== undefined &&
+      isUiCard(input.questions) &&
+      !hasUiMedia(brief.text, input.questions)
+    ) {
+      return "interrupted";
+    }
+    return "ready";
+  };
+
+  // Non-message-mode (live blocking) cards carry their brief from before the tool call.
+  if (input.responseMode !== undefined && input.responseMode !== "message") {
+    const brief = questionBrief({
+      said,
+      askedAt: input.askedAt,
+      askedRunId: input.askedRunId,
+      ...(prevAskAt === undefined ? {} : { prevAskAt }),
+      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
+    });
+    return { said, brief, briefStatus: "ready" };
+  }
+
+  const eligibleRuns =
+    input.runs === undefined
+      ? []
+      : briefContinuationRuns({
+          runs: input.runs,
+          askedRunId: input.askedRunId,
+          openRequestId: input.openRequestId,
+          askedAt: input.askedAt,
+          requestItems: input.requestItems,
+          runtimeRequests: input.runtimeRequests,
+        });
+
+  if (eligibleRuns.length === 0) {
+    const brief = questionBrief({
+      said,
+      askedAt: input.askedAt,
+      askedRunId: input.askedRunId,
+      ...(prevAskAt === undefined ? {} : { prevAskAt }),
+      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
+    });
+    return { said, brief, briefStatus: readinessFor(brief) };
+  }
+
+  const activeEligible = eligibleRuns.some((r) => ACTIVE_RUN_STATUSES.has(r.status));
+
+  // Prefer the newest completed continuation run that delivered a valid non-error brief.
+  for (let i = eligibleRuns.length - 1; i >= 1; i--) {
+    const continuation = eligibleRuns[i]!;
+    if (continuation.status !== "completed") continue;
+    const continuationErrors = errorsByRun.get(continuation.id);
+    const resumedBrief = questionBrief({
+      said,
+      askedAt: input.askedAt,
+      askedRunId: continuation.id,
+      allowPreAskFallback: false,
+      ...(continuationErrors === undefined ? {} : { errorTexts: continuationErrors }),
+    });
+    if (resumedBrief !== undefined) {
+      return {
+        said,
+        brief: resumedBrief,
+        briefStatus: activeEligible ? "pending" : readinessFor(resumedBrief),
+      };
+    }
+  }
+
+  const askedRun = eligibleRuns[0]!;
+  if (activeEligible) {
+    // While the asking turn or its continuation is still running, never surface stale pre-ask notes.
+    const postAskBrief = questionBrief({
+      said,
+      askedAt: input.askedAt,
+      askedRunId: askedRun.id,
+      allowPreAskFallback: false,
+      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
+    });
+    return { said, brief: postAskBrief, briefStatus: "pending" };
+  }
+
+  if (askedRun.status !== "completed") {
+    // Ended in usage_limit, network error, cancellation, or restart without a completed continuation:
+    // never attach pre-ask progress notes or error messages as the brief.
+    const postAskBrief = questionBrief({
+      said,
+      askedAt: input.askedAt,
+      askedRunId: askedRun.id,
+      allowPreAskFallback: false,
+      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
+    });
+    return { said, brief: postAskBrief, briefStatus: "interrupted" };
+  }
+
   const brief = questionBrief({
     said,
     askedAt: input.askedAt,
-    askedRunId: input.askedRunId,
+    askedRunId: askedRun.id,
     ...(prevAskAt === undefined ? {} : { prevAskAt }),
+    ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
   });
-  return { said, brief };
+  return { said, brief, briefStatus: readinessFor(brief) };
 };

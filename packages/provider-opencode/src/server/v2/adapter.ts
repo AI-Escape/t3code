@@ -5631,7 +5631,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const state = nativeThreadId == null ? undefined : threads.get(nativeThreadId);
           if (state === undefined) return { matched: [] };
           const sessions = sessionsOf(state);
-          const matched = [...new Set(taskIds)].filter((taskId) => {
+          // t4 fork (AI-561): omitted taskIds attaches to (or clears) all running shells on this thread.
+          const targetIds =
+            taskIds.length === 0
+              ? [...shells.entries()]
+                  .filter(([, shell]) => shell.running && sessions.includes(shell.state))
+                  .map(([id]) => id)
+              : [...new Set(taskIds)];
+          const matched = targetIds.filter((taskId) => {
             const shell = shells.get(taskId);
             return shell === undefined
               ? wakeLaunchingShell(state, taskId) !== undefined

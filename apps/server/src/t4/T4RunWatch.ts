@@ -473,13 +473,12 @@ const make = Effect.gen(function* () {
     b: Pick<CommitWatch, "commit" | "threadId" | "repository" | "cwd">,
   ) => a.threadId === b.threadId && a.commit === b.commit && sameRepo(a, b);
 
-  /** The full SHA for a short one (or a ref), from GitHub. */
-  const fullSha = Effect.fn("t4.T4RunWatch.fullSha")(function* (
+  /** Verify a commit exists on GitHub and return its full 40-character SHA. */
+  const verifyCommitOnGitHub = Effect.fn("t4.T4RunWatch.verifyCommitOnGitHub")(function* (
     commit: string,
     repository: string | null,
     cwd: string | null,
   ) {
-    if (FULL_SHA.test(commit)) return commit.toLowerCase();
     const result = yield* processes
       .run({
         command: "gh",
@@ -492,8 +491,11 @@ const make = Effect.gen(function* () {
     const sha = result.stdout.trim();
     if (result.timedOut || result.code !== 0 || !FULL_SHA.test(sha)) {
       const why = (result.stderr || result.stdout).trim().slice(0, 300);
+      const notFound = /\b(?:404|422|Not Found|No commit found)\b/i.test(why);
       return yield* new T4RunWatchError({
-        message: `GitHub found no commit ${commit}${why ? ` (${why})` : ""}; pass the full 40-character SHA`,
+        message: notFound
+          ? `GitHub found no commit ${commit}${repository ? ` in ${repository}` : ""}${why ? ` (${why})` : ""}. Push the commit first, pass the pushed/merge commit SHA, or pass \`repository\` if watching another repo.`
+          : `GitHub could not verify commit ${commit}${why ? ` (${why})` : ""}`,
       });
     }
     return sha.toLowerCase();
@@ -501,11 +503,21 @@ const make = Effect.gen(function* () {
 
   const watchCommit: T4RunWatchShape["watchCommit"] = Effect.fn("t4.T4RunWatch.watchCommit")(
     function* (given: Parameters<T4RunWatchShape["watchCommit"]>[0]) {
-      const input = {
-        ...given,
-        commit: yield* fullSha(given.commit, given.repository, given.cwd),
-      };
-      const runs = yield* headRuns(input.commit, input.repository, input.cwd);
+      // t4 fork (AI-561): verify short SHAs immediately; for 40-char SHAs, check runs first and
+      // verify commit existence on GitHub whenever zero runs exist so unpushed SHAs fail fast.
+      let sha: string;
+      let runs: ReadonlyArray<RunItem>;
+      if (FULL_SHA.test(given.commit)) {
+        sha = given.commit.toLowerCase();
+        runs = yield* headRuns(sha, given.repository, given.cwd);
+        if (runs.length === 0) {
+          sha = yield* verifyCommitOnGitHub(sha, given.repository, given.cwd);
+        }
+      } else {
+        sha = yield* verifyCommitOnGitHub(given.commit, given.repository, given.cwd);
+        runs = yield* headRuns(sha, given.repository, given.cwd);
+      }
+      const input = { ...given, commit: sha };
       const now = yield* Clock.currentTimeMillis;
       yield* lock.withPermits(1)(
         Effect.gen(function* () {

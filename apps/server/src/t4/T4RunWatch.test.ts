@@ -94,8 +94,8 @@ const harness = () => {
             if (input.args[0] !== "api") return reply("", `unexpected gh ${input.args[0]}`, 1);
             if (path.includes("/commits/")) {
               const commit = path.split("/commits/")[1] ?? "";
-              return commit === "0000000"
-                ? reply("", "gh: No commit found for SHA: 0000000 (HTTP 422)", 1)
+              return commit === "0000000" || commit === full("deadbeef")
+                ? reply("", `gh: No commit found for SHA: ${commit} (HTTP 422)`, 1)
                 : reply(`${full(commit)}\n`);
             }
             const query = new URLSearchParams(path.split("?")[1] ?? "");
@@ -714,4 +714,24 @@ it.effect("a watched run costs one call a minute while it runs (AI-544)", () =>
     yield* h.use((w) => w.sweep);
     expect(h.calls).toEqual(["repos/{owner}/{repo}/actions/runs/200"]);
   }),
+);
+
+it.effect(
+  "rejects unpushed 40-char commit SHAs with an actionable error while skipping extra lookups when runs exist (AI-561)",
+  () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const unpushed = full("deadbeef");
+      const err = yield* Effect.flip(h.use((w) => w.watchCommit({ ...input, commit: unpushed })));
+      expect(err.message).toContain("Push the commit first");
+      expect(h.meta.get("workflow-commit-watches")).toBeUndefined();
+
+      // When a 40-char SHA already has workflow runs on GitHub, no extra /commits/<sha> call is made.
+      const pushed = full("1234abcd");
+      h.runs.set("301", { commit: "1234abcd", name: "CI", status: "in_progress" });
+      h.calls.length = 0;
+      const watched = yield* h.use((w) => w.watchCommit({ ...input, commit: pushed }));
+      expect(watched.commit).toBe(pushed);
+      expect(h.calls.some((path) => path.includes("/commits/"))).toBe(false);
+    }),
 );

@@ -113,4 +113,46 @@ describe("limitRecoveryCommand arming", () => {
     const arm = limitRecoveryCommand(thread, true, nowMs);
     assert.equal(arm?.type, "thread.metadata.update");
   });
+
+  it("arms and resumes a limit-stopped thread whose only pending request is a non-blocking message card (AI-561)", () => {
+    const base = failedThread(6 * HOUR_MS, HOUR_MS);
+    const nonBlocking = {
+      ...base,
+      pendingRuntimeRequest: {
+        id: "req-msg" as never,
+        kind: "user_input" as const,
+        createdAt: base.updatedAt,
+        blocking: false,
+      },
+    };
+    const arm = limitRecoveryCommand(nonBlocking, true, nowMs);
+    assert.equal(arm?.type, "thread.metadata.update");
+
+    const armed = {
+      ...nonBlocking,
+      limitRecovery: {
+        runId: nonBlocking.latestRunId!,
+        resetAt: nonBlocking.usageLimitResetAt!,
+        autoResume: true,
+        snooze: false,
+      },
+    };
+    const dispatch = limitRecoveryCommand(armed, true, nowMs);
+    assert.equal(dispatch?.type, "message.dispatch");
+    if (dispatch?.type === "message.dispatch") {
+      assert.include(dispatch.text, "without reposting a duplicate card");
+    }
+
+    // Blocking live runtime requests still refuse automatic limit recovery.
+    const blocking = {
+      ...base,
+      pendingRuntimeRequest: {
+        id: "req-live" as never,
+        kind: "user_input" as const,
+        createdAt: base.updatedAt,
+        blocking: true,
+      },
+    };
+    assert.isNull(limitRecoveryCommand(blocking, true, nowMs));
+  });
 });

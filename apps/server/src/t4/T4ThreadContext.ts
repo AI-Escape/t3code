@@ -31,13 +31,18 @@ export interface ContextItem {
   readonly messageId?: string;
   readonly inputIntent?: string;
   readonly text?: string;
+  readonly requestId?: string | undefined;
   readonly questions?: ReadonlyArray<{
     readonly id: string;
-    readonly header?: string;
-    readonly question?: string;
+    readonly header?: string | undefined;
+    readonly question?: string | undefined;
+    readonly multiSelect?: boolean | undefined;
     readonly options?: ReadonlyArray<{ readonly label: string }>;
   }>;
-  readonly questionAnswer?: { readonly answers?: Readonly<Record<string, unknown>> };
+  readonly questionAnswer?: {
+    readonly answers?: Readonly<Record<string, unknown>>;
+    readonly answeredBy?: "user" | "agent" | undefined;
+  };
 }
 
 export interface ThreadContext {
@@ -45,12 +50,21 @@ export interface ThreadContext {
   readonly notes: ReadonlyArray<{ readonly at: string; readonly text: string }>;
   readonly answers: ReadonlyArray<{
     readonly at: string;
+    readonly requestId?: string;
     readonly header: string;
     readonly question: string;
+    readonly multiSelect?: boolean;
     readonly options: ReadonlyArray<string>;
+    readonly picks?: ReadonlyArray<string>;
     readonly answer: string;
   }>;
-  readonly open: ReadonlyArray<{ readonly header: string; readonly question: string }>;
+  readonly open: ReadonlyArray<{
+    readonly requestId?: string;
+    readonly header: string;
+    readonly question: string;
+    readonly multiSelect?: boolean;
+    readonly options?: ReadonlyArray<string>;
+  }>;
 }
 
 /** Messages the user did not type: agents, t4's notices, wakes, schedules. */
@@ -129,6 +143,7 @@ const contextItemOf = (item: OrchestrationV2TurnItem): ContextItem | undefined =
       status: item.status,
       completedAt: item.completedAt,
       updatedAt: item.updatedAt,
+      requestId: item.requestId,
       questions: item.questions,
       ...(item.questionAnswer === undefined ? {} : { questionAnswer: item.questionAnswer }),
     };
@@ -146,15 +161,19 @@ export const userWords = (item: ContextItem): string | undefined => {
   return NOT_USER.test(text) ? undefined : userMessageText(text);
 };
 
-const answerText = (value: unknown): string => {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(answerText).join("\n");
+const answerPicks = (value: unknown): ReadonlyArray<string> => {
+  if (value === null || value === undefined) return [];
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length === 0 ? [] : [trimmed];
+  }
+  if (Array.isArray(value)) return value.flatMap(answerPicks);
   if (typeof value === "object") {
     const answers = (value as { answers?: unknown }).answers;
-    if (answers !== undefined) return answerText(answers);
+    if (answers !== undefined) return answerPicks(answers);
   }
-  return String(value);
+  const text = String(value).trim();
+  return text.length === 0 ? [] : [text];
 };
 
 export const buildThreadContext = (
@@ -184,20 +203,36 @@ export const buildThreadContext = (
     const questions = item.questions ?? [];
     if (item.status === "pending" || item.status === "running" || item.status === "waiting") {
       for (const q of questions) {
-        open.push({ header: q.header ?? "", question: clip(q.question ?? "", 400) });
+        open.push({
+          ...(item.requestId === undefined ? {} : { requestId: item.requestId }),
+          header: q.header ?? "",
+          question: clip(q.question ?? "", 400),
+          ...(q.multiSelect === true ? { multiSelect: true } : {}),
+          ...(q.multiSelect === true && q.options && q.options.length > 0
+            ? { options: q.options.map((o) => o.label) }
+            : {}),
+        });
       }
       continue;
     }
     if (item.status !== "completed") continue;
+    // t4 fork (AI-561): exclude agent-submitted answers (e.g. legacy withdrawals via t3_pending_request).
+    if (item.questionAnswer?.answeredBy === "agent") continue;
     const given = item.questionAnswer?.answers ?? {};
     for (const q of questions) {
-      const answer = answerText(given[q.id] ?? given[q.question ?? ""]).trim();
-      if (answer.length === 0) continue;
+      const raw = given[q.id] ?? given[q.question ?? ""];
+      const picks = answerPicks(raw);
+      if (picks.length === 0) continue;
+      const isMulti = q.multiSelect === true || picks.length > 1;
+      const answer = picks.length === 1 ? picks[0]! : picks.join("; ");
       answers.push({
         at: iso(item.completedAt ?? item.updatedAt),
+        ...(item.requestId === undefined ? {} : { requestId: item.requestId }),
         header: q.header ?? "",
         question: clip(q.question ?? "", 400),
+        ...(q.multiSelect === true ? { multiSelect: true } : {}),
         options: (q.options ?? []).map((o) => o.label),
+        ...(isMulti ? { picks: picks.map((p) => clip(p, 500)) } : {}),
         answer: clip(answer, 1500),
       });
     }
@@ -312,14 +347,36 @@ export const compactionContextText = (context: ThreadContext, steersOnly = false
   );
   if (!steersOnly) {
     const { notes, answers, open } = context;
-    const typed = answers.filter(({ answer, options }) => !options.includes(answer));
-    const picks = answers.filter(({ answer, options }) => options.includes(answer));
-    const cardLine = ({ at, header, question, answer }: ThreadContext["answers"][number]) =>
-      dated(at, `[${header || "Question"}] ${question}\nAnswer: ${answer}`);
+    const isHighPriorityAnswer = (entry: ThreadContext["answers"][number]) =>
+      entry.multiSelect === true ||
+      (entry.picks !== undefined && entry.picks.length > 1) ||
+      !entry.options.includes(entry.answer);
+    const typed = answers.filter(isHighPriorityAnswer);
+    const picks = answers.filter((entry) => !isHighPriorityAnswer(entry));
+    const cardLine = (entry: ThreadContext["answers"][number]) => {
+      const tag = `[${entry.header || "Question"}]${entry.requestId ? ` (${entry.requestId})` : ""}`;
+      if (entry.picks !== undefined && (entry.multiSelect === true || entry.picks.length > 1)) {
+        const bullets = entry.picks.map((pick) => `  - ${pick}`).join("\n");
+        return dated(
+          entry.at,
+          `${tag} ${entry.question}\nSelected (${entry.picks.length}):\n${bullets}`,
+        );
+      }
+      return dated(entry.at, `${tag} ${entry.question}\nAnswer: ${entry.answer}`);
+    };
     append("Card replies with notes", typed.map(cardLine));
     append(
-      "Cards still waiting for an answer",
-      open.map(({ question }) => question),
+      "Cards still waiting for an answer (a later user message quoting the question IS their submitted card answer; act on their selection immediately)",
+      open.map((entry) => {
+        const parts = [
+          entry.header ? `[${entry.header}]` : "",
+          entry.multiSelect === true ? "(multi-select)" : "",
+          entry.requestId ? `(${entry.requestId})` : "",
+          entry.question,
+          entry.options && entry.options.length > 0 ? `Options: ${entry.options.join(" | ")}` : "",
+        ].filter(Boolean);
+        return parts.join(" ");
+      }),
     );
     append(
       "What the user wrote in the thread",

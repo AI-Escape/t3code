@@ -40,6 +40,33 @@ const setup = Effect.gen(function* () {
   yield* item("r3", "t2", "Other thread", ["Yes"]);
   yield* request("old", "t1", "resolved", "2026-10-01T10:00:00.000Z", { "0": "Hold" });
   yield* request("open", "t1", "pending", null, {});
+  // t4 fork (AI-561): agent-submitted answers (PER-73) must be excluded, while multi-select metadata is preserved.
+  yield* request("r-agent", "t1", "resolved", "2026-11-03T10:00:00.000Z", {
+    "0": "Withdrawn by PM",
+  });
+  yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES ('item:r-agent',
+    't1', 'node:r-agent', 'user_input_request', ${JSON.stringify({
+      type: "user_input_request",
+      requestId: "r-agent",
+      questions: [{ id: "0", question: "Duplicate?", options: [{ label: "Yes" }] }],
+      questionAnswer: { answeredBy: "agent" },
+    })})`;
+  yield* request("r-multi", "t1", "resolved", "2026-11-04T10:00:00.000Z", {
+    "0": ["SEB prepay bill", "AllPoints $2 hold"],
+  });
+  yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES ('item:r-multi',
+    't1', 'node:r-multi', 'user_input_request', ${JSON.stringify({
+      type: "user_input_request",
+      requestId: "r-multi",
+      questions: [
+        {
+          id: "0",
+          question: "Which fixes?",
+          multiSelect: true,
+          options: [{ label: "SEB prepay bill" }, { label: "AllPoints $2 hold" }],
+        },
+      ],
+    })})`;
 });
 
 describe("T4Decisions.answeredQuestions", () => {
@@ -53,8 +80,10 @@ describe("T4Decisions.answeredQuestions", () => {
         [
           ["t1", "Merge", "Merge it?"],
           ["t1", "only after QA", "Ship today?"],
+          ["t1", ["SEB prepay bill", "AllPoints $2 hold"], "Which fixes?"],
         ],
       );
+      assert.strictEqual(sorted[2]?.question?.multiSelect, true);
       assert.deepStrictEqual(
         sorted[0]?.question?.options?.map((option) => option.label),
         ["Merge", "Hold"],

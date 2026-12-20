@@ -76,6 +76,67 @@ const handlers = {
       return { message: QUESTION_POSTED_NOTE };
     }),
   ),
+  // t4 fork (AI-561): withdraw open message-mode question card(s) without recording an answer (PER-73).
+  withdraw_question: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "withdraw_question");
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const records = yield* threads
+        .getThreadRecords(thread.threadId, ["runtimeRequests"])
+        .pipe(Effect.mapError(dispatchFailure));
+      const pending = records.runtimeRequests.filter(
+        (request) => request.status === "pending" && request.kind === "user_input",
+      );
+      if (input.requestId !== undefined) {
+        const target = pending.find((request) => request.id === input.requestId);
+        if (target === undefined) {
+          return {
+            withdrawn: false,
+            requestIds: [],
+            message: `No open question card matching ${input.requestId} on this thread.`,
+          };
+        }
+        if (target.responseCapability.type !== "message") {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "Live blocking questions cannot be withdrawn with withdraw_question; answer it or stop the turn.",
+          });
+        }
+      }
+      const targets = pending.filter(
+        (request) =>
+          request.responseCapability.type === "message" &&
+          (input.requestId === undefined || request.id === input.requestId),
+      );
+      if (targets.length === 0) {
+        return {
+          withdrawn: false,
+          requestIds: [],
+          message: "No open async question card to withdraw on this thread.",
+        };
+      }
+      yield* threads
+        .dispatch({
+          type: "runtime-request.withdraw",
+          commandId: yield* newCommandId(),
+          threadId: thread.threadId,
+          ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        })
+        .pipe(Effect.mapError(dispatchFailure));
+      const requestIds = targets.map((request) => request.id);
+      return {
+        withdrawn: true,
+        requestIds,
+        message:
+          requestIds.length === 1
+            ? `Withdrew open question card ${requestIds[0]} without recording a user answer.`
+            : `Withdrew ${requestIds.length} open question cards without recording a user answer.`,
+      };
+    }),
+  ),
 } satisfies McpToolAccess.Handlers<typeof MessageToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(MessageToolkit, handlers);

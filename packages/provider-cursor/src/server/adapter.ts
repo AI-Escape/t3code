@@ -3640,7 +3640,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             awaited,
           }) {
             // Cursor shows the agent a shell's id and its pid; either names it.
-            const matched = [...new Set(taskIds)].filter((taskId) => {
+            // t4 fork (AI-561): omitted taskIds attaches to (or clears) all running shells on this thread.
+            const targetIds =
+              taskIds.length === 0
+                ? [...backgroundShells.entries()]
+                    .filter(([, shell]) => shell.providerThreadId === providerThread.id)
+                    .map(([id]) => id)
+                : [...new Set(taskIds)];
+            const matched = targetIds.filter((taskId) => {
               const shell =
                 backgroundShells.get(taskId) ??
                 [...backgroundShells.values()].find(
