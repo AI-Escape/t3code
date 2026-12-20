@@ -23,6 +23,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
@@ -43,8 +44,9 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
-// t4 fork: persistTmpImages.
+// t4 fork: persistTmpImages, planBriefGate.
 import { persistTmpImages } from "../t4/durableImages.ts";
+import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -261,6 +263,9 @@ export const layer: Layer.Layer<
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
+    const planBriefHold = Option.getOrUndefined(
+      yield* Effect.serviceOption(T4PlanBriefGate.T4PlanBriefHold),
+    );
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
 
@@ -363,6 +368,13 @@ export const layer: Layer.Layer<
           return [];
         }
         if (item.questions.length === 0) return [];
+        // t4 fork (AI-552): a newer message-mode card supersedes any earlier held Plan card.
+        if (planBriefHold !== undefined) {
+          yield* planBriefHold.discardOlder(
+            item.threadId,
+            DateTime.toEpochMillis(item.startedAt ?? item.updatedAt),
+          );
+        }
         const open = yield* projections
           .getPendingMessageUserInputs(item.threadId)
           .pipe(Effect.orElseSucceed(() => ({ runtimeRequests: [], nodes: [], turnItems: [] })));
