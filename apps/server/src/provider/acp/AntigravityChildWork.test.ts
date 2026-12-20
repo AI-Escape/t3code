@@ -830,6 +830,11 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
                 },
               },
             }),
+            writeJson([childId, ".system_generated", "messages", "read.json"], { launch: true }),
+            writeJson([childId, ".system_generated", "logs", "transcript.jsonl"], {
+              ...launchStep,
+              created_at: timestamp,
+            }),
           ]);
 
         // Both zombie and revived launched before the server restart and never reported back.
@@ -889,7 +894,11 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             .toSorted(),
         ).toEqual(["call_fresh", "call_revived"]);
 
-        // A later user force-cancellation notice stops all of them again.
+        // A later user force-cancellation notice stops all of them again (once the wake was read).
+        yield* writeJson([revived, ".system_generated", "messages", "read.json"], {
+          launch: true,
+          wake: true,
+        });
         yield* writeJson([ROOT, ".system_generated", "messages", "cancel-notice.json"], {
           id: "cancel-notice",
           recipient: ROOT,
@@ -951,6 +960,11 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
                   toolCall: { id: callId, name: "invoke_subagent" },
                 },
               },
+            }),
+            writeJson([childId, ".system_generated", "messages", "read.json"], { launch: true }),
+            writeJson([childId, ".system_generated", "logs", "transcript.jsonl"], {
+              ...launchStep,
+              created_at: timestamp,
             }),
           ]);
 

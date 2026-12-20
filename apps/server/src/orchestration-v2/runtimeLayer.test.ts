@@ -6295,6 +6295,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
+            changes: () => Effect.succeed(Stream.never),
+            withSharedProjectReads: (effect) => effect,
             addressedProject: () => Effect.undefined,
             summary: summaryFailure,
             invalidate: () => Effect.void,
@@ -6475,6 +6477,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
+            changes: () => Effect.succeed(Stream.never),
+            withSharedProjectReads: (effect) => effect,
             addressedProject: () => Effect.undefined,
             summary: (input) =>
               input.number === 90 && summaryMode === "fail"
@@ -6723,6 +6727,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
+              changes: () => Effect.succeed(Stream.never),
+              withSharedProjectReads: (effect) => effect,
               addressedProject: () => Effect.undefined,
               summary: summaryFailure,
               invalidate: () => Effect.void,
@@ -6940,6 +6946,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
+              changes: () => Effect.succeed(Stream.never),
+              withSharedProjectReads: (effect) => effect,
               addressedProject: () => Effect.undefined,
               summary: summaryFailure,
               invalidate: () => Effect.void,
@@ -7046,6 +7054,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
+            changes: () => Effect.succeed(Stream.never),
+            withSharedProjectReads: (effect) => effect,
             addressedProject: () => Effect.undefined,
             summary: summaryFailure,
             invalidate: () => Effect.void,
@@ -7144,6 +7154,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
+              changes: () => Effect.succeed(Stream.never),
+              withSharedProjectReads: (effect) => effect,
               addressedProject: () => Effect.undefined,
               summary: (input) =>
                 summaryMode === "fault"
@@ -7246,6 +7258,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
+            changes: () => Effect.succeed(Stream.never),
+            withSharedProjectReads: (effect) => effect,
             addressedProject: () => Effect.undefined,
             summary: summaryFailure,
             invalidate: () => Effect.void,
@@ -7376,6 +7390,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
+              changes: () => Effect.succeed(Stream.never),
+              withSharedProjectReads: (effect) => effect,
               addressedProject: () => Effect.undefined,
               summary: summaryFailure,
               invalidate: () => Effect.void,
@@ -7541,6 +7557,8 @@ it.layer(layerTest)("failed-summary pull request watch recovery", (it) => {
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
+            changes: () => Effect.succeed(Stream.never),
+            withSharedProjectReads: (effect) => effect,
             addressedProject: () => Effect.undefined,
             summary: (input) =>
               input.number === 90

@@ -7637,7 +7637,7 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           taskIds: [WAKE_TASK_ID, "never-listed"],
           awaited: true,
         }),
-        { matched: [], unmatchedKind: "finished" },
+        { matched: [], alreadyCompleted: [WAKE_TASK_ID], unmatchedKind: "finished" },
       );
       yield* h.finishTurn();
     }).pipe(Effect.provide(layerAdapterTest)),
