@@ -32,9 +32,9 @@ import {
 } from "./T4Threads.ts";
 import * as T4WakeSources from "./T4WakeSources.ts";
 
-export const IDLE_GRACE_MS = 30 * 60_000;
-export const ESCALATE_AFTER_MS = 90 * 60_000;
-export const MAX_AGE_MS = 14 * 24 * 3600_000;
+const IDLE_GRACE_MS = 30 * 60_000;
+const ESCALATE_AFTER_MS = 90 * 60_000;
+const MAX_AGE_MS = 14 * 24 * 3600_000;
 
 const GuardRecord = Schema.Struct({
   key: Schema.String,
@@ -69,7 +69,7 @@ const readOpenEscalationThreads = (cachePath?: string): ReadonlySet<string> => {
   }
 };
 
-export const handoffFingerprint = (
+const handoffFingerprint = (
   incoming: ReadonlyArray<Pick<T4Store.T4Handoff, "id" | "createdAt" | "updatedAt">>,
 ): string =>
   incoming
@@ -77,7 +77,7 @@ export const handoffFingerprint = (
     .toSorted()
     .join(",");
 
-export const isOwedGuardEligible = (input: {
+const isOwedGuardEligible = (input: {
   readonly thread: OrchestrationV2ThreadShell;
   readonly world: T4Ledger.T4World;
   readonly isReleaseManager: boolean;
