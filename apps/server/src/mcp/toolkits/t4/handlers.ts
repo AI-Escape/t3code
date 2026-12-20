@@ -35,6 +35,10 @@ import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
+import {
+  registerActiveThreadRole,
+  unregisterActiveThreadRole,
+} from "../../../t4/roleInstructions.ts";
 import * as ToolCallLog from "../../../t4/toolCallLog.ts";
 import {
   ago,
@@ -494,10 +498,17 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       `follow them. You run in the main checkout and never archive or settle this thread.\n\n`;
     const modelSelection =
       config.releaseManagerModel ?? project.defaultModelSelection ?? me.modelSelection;
+    const rmThreadId = ThreadId.make(`t4-rm-${id}`);
+    registerActiveThreadRole(rmThreadId, {
+      id: `role-rm-${project.id}`,
+      kind: "release-manager",
+      title,
+      brief: "",
+    });
     const launched = yield* launches
       .launch({
         commandId: CommandId.make(`t4:rm:${id}`),
-        threadId: ThreadId.make(`t4-rm-${id}`),
+        threadId: rmThreadId,
         projectId: project.id,
         title,
         modelSelection,
@@ -513,7 +524,10 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
         createdBy: "agent",
         creationSource: "mcp",
       })
-      .pipe(Effect.mapError(unavailable));
+      .pipe(
+        Effect.onError(() => Effect.sync(() => unregisterActiveThreadRole(rmThreadId))),
+        Effect.mapError(unavailable),
+      );
     const rmId = launched.projection.thread.id;
     const threads = (yield* readCaller()).threads;
     yield* threads

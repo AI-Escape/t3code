@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   type ProviderSetupError,
 } from "@t3tools/contracts";
+import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import { REQUEST_USER_INPUT_ASYNC_TOOL_NAME } from "@t3tools/shared/toolOutput";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -177,6 +178,7 @@ export function makeAntigravityAcpAdapterFlavor(
   const makeRuntime = Effect.fn("AntigravityAdapter.makeRuntime")(
     function* (input: AcpAdapterRuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
+      const threadId = yield* AgentScopeThreadId;
       const profileMcpLogFile =
         profileDirectory === undefined
           ? undefined
@@ -195,10 +197,11 @@ export function makeAntigravityAcpAdapterFlavor(
             ...input,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
-            // t4 fork (AI-230): protect fleet/client instructions from Antigravity's rules budget
-            // via systemPrompt.append and keep `t3-code`'s core tools eager on 1.5.26+.
+            // t4 fork (AI-230, AI-569): protect fleet/client instructions from Antigravity's rules
+            // budget via systemPrompt.append, include standing-role instructions, and keep core tools eager.
             sessionSystemPromptAppend: buildT4AntigravitySystemPromptAppend(
               PULL_REQUEST_LINKING_INSTRUCTIONS,
+              { threadId, cwd: input.cwd },
             ),
             eagerMcpServers: ["t3-code"],
           }),

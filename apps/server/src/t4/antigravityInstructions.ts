@@ -6,6 +6,28 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { assembleT4RoleInstructions } from "./roleInstructions.ts";
+
+export interface BuildT4AntigravitySystemPromptAppendOptions {
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly threadId?: string | null | undefined;
+  readonly cwd?: string | null | undefined;
+  readonly defaultsDir?: string | undefined;
+  readonly clientDir?: string | undefined;
+}
+
+function isAntigravityAppendOptions(
+  value: NodeJS.ProcessEnv | BuildT4AntigravitySystemPromptAppendOptions,
+): value is BuildT4AntigravitySystemPromptAppendOptions {
+  return (
+    "env" in value ||
+    "threadId" in value ||
+    "cwd" in value ||
+    "defaultsDir" in value ||
+    "clientDir" in value
+  );
+}
+
 export function t4AntigravitySystemInstructionsActive(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -57,12 +79,40 @@ export function assembleT4AntigravitySystemInstructions(input?: {
   return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
-/** Prepends t4 fleet/client instructions before T3's base system-prompt append when active. */
+/**
+ * Prepends t4 fleet/client instructions before T3's base system-prompt append and appends any
+ * standing-role override after it when active.
+ */
 export function buildT4AntigravitySystemPromptAppend(
   base: string,
-  env: NodeJS.ProcessEnv = process.env,
+  optionsOrEnv?: NodeJS.ProcessEnv | BuildT4AntigravitySystemPromptAppendOptions,
 ): string {
+  const opts =
+    optionsOrEnv === undefined
+      ? {}
+      : isAntigravityAppendOptions(optionsOrEnv)
+        ? optionsOrEnv
+        : { env: optionsOrEnv };
+  const env = opts.env ?? process.env;
   if (!t4AntigravitySystemInstructionsActive(env)) return base;
-  const t4Instructions = assembleT4AntigravitySystemInstructions({ env });
-  return t4Instructions === undefined ? base : `${t4Instructions}\n\n${base}`;
+  const t4Instructions = assembleT4AntigravitySystemInstructions({
+    defaultsDir: opts.defaultsDir,
+    clientDir: opts.clientDir,
+    env,
+  });
+  const roleInstructions = assembleT4RoleInstructions({
+    threadId: opts.threadId,
+    cwd: opts.cwd,
+    defaultsDir: opts.defaultsDir,
+    clientDir: opts.clientDir,
+    env,
+  });
+  const parts = [
+    ...(t4Instructions === undefined ? [] : [t4Instructions]),
+    base,
+    ...(roleInstructions === undefined
+      ? []
+      : [`<t4_role_instructions>\n${roleInstructions}\n</t4_role_instructions>`]),
+  ];
+  return parts.join("\n\n");
 }

@@ -114,6 +114,10 @@ describe("T4Store", () => {
           } as never);
           assert.include(brief, "10 open - #6332 held");
           assert.include(brief, "Assign migration slot");
+          assert.include(
+            brief,
+            "Gate: green PR checks + user holds/named deps only; never review diffs, audit Shows, or demand skipped CI jobs.",
+          );
           assert.equal(yield* store.waitForRelease({ ...blocker, threadId: "late" }), "shipped");
           yield* store.reconcileReleaseWaiters;
           yield* T4Releases.deliverReleases();
