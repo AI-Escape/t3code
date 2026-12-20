@@ -101,6 +101,7 @@ export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
 const directRunFireKey = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime, trigger: string) =>
   `${taskId}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
+const scheduledMessageId = (fireKey: string) => MessageId.make(`scheduled-task-message:${fireKey}`);
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
@@ -225,6 +226,9 @@ const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
 const decodeMissingFieldsJson = Schema.decodeUnknownOption(MissingFieldsJson);
 const encodeHeadersJson = Schema.encodeSync(HeadersJson);
 const encodeMissingFieldsJson = Schema.encodeSync(MissingFieldsJson);
+const encodeOccurrences = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, ScheduledTaskId)),
+);
 
 /**
  * Clients that predate thread modes send none, and may send a thread loaded before the first run
@@ -622,10 +626,53 @@ export const layer = Layer.effect(
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* () {
       const rows = yield* selectAllRows();
       const origin = yield* readWebhookOrigin;
-      return yield* Effect.forEach(
+      const tasks = yield* Effect.forEach(
         rows,
         (row) => decodeRow(row, origin).pipe(Effect.map(withPolicy)),
         { concurrency: 1 },
+      );
+
+      // t4 (AI-547): a quota reset starts a separate run after recordRunOutcome has finished.
+      // Match only the last dispatch, including Run now. An ordinary follow-up in its thread
+      // is not a recovery. Keep the stored failure for the scheduler's retry bookkeeping.
+      const occurrences: Record<string, ScheduledTaskId> = {};
+      for (const task of tasks) {
+        if (
+          task.lastRunStatus !== "failed" ||
+          task.lastRunAt === null ||
+          task.threadId !== null ||
+          task.schedule.type === "webhook"
+        )
+          continue;
+        const started = DateTime.make(task.lastRunAt);
+        if (Option.isNone(started)) continue;
+        for (const trigger of ["scheduled", "manual"]) {
+          occurrences[scheduledMessageId(directRunFireKey(task.id, started.value, trigger))] =
+            task.id;
+        }
+      }
+      if (Object.keys(occurrences).length === 0) return tasks;
+      const recovered = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+        WITH RECURSIVE attempts(task_id, thread_id, run_id, ordinal, status) AS (
+          SELECT occurrence.value, r.thread_id, r.run_id, r.ordinal, r.status
+          FROM json_each(${encodeOccurrences(occurrences)}) occurrence
+          CROSS JOIN orchestration_v2_projection_messages m ON m.message_id = occurrence.key
+          CROSS JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id
+          WHERE r.thread_id = m.thread_id AND r.status = 'failed'
+          UNION ALL
+          SELECT a.task_id, r.thread_id, r.run_id, r.ordinal, r.status
+          FROM attempts a CROSS JOIN orchestration_v2_projection_runs r
+          WHERE a.status = 'failed' AND r.thread_id = a.thread_id AND r.ordinal > a.ordinal
+            AND json_valid(r.payload_json)
+            AND json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') = a.run_id
+        )
+        SELECT task_id FROM attempts WHERE status = 'completed'
+      `.pipe(NodeSqliteClient.readOnly);
+      const succeeded = new Set(recovered.map((row) => row.task_id));
+      return tasks.map((task) =>
+        succeeded.has(task.id)
+          ? { ...task, lastRunStatus: "succeeded" as const, lastRunError: null }
+          : task,
       );
     });
 
@@ -1331,7 +1378,7 @@ export const layer = Layer.effect(
             ? directRunFireKey(active.id, startedAt, trigger)
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
-        const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
+        const messageId = scheduledMessageId(fireKey);
         const prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
 
