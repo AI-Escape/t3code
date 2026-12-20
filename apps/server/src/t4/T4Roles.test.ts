@@ -1,4 +1,4 @@
-import { assert, describe, it } from "@effect/vitest";
+import { afterEach, assert, describe, it } from "@effect/vitest";
 import {
   MessageId,
   ProjectId,
@@ -31,13 +31,16 @@ import { roleOf } from "./T4Facts.ts";
 import {
   briefUpdatedMessage,
   checkInMessage,
+  deleteRole,
   forceCheckInMessage,
   inQuietHours,
   mergeItems,
   saveRole,
   sweep,
+  syncRoleState,
   triggerMessage,
 } from "./T4Roles.ts";
+import { activeThreadRoleFor, clearActiveThreadRoles } from "./roleInstructions.ts";
 import { T4Store, type T4RoleRow } from "./T4Store.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
 import {
@@ -65,6 +68,9 @@ const now = Date.parse("2026-11-23T20:00:00.000Z");
 const decodeConfig = Schema.decodeSync(T4ServerConfigJson);
 
 describe("t4 roles", () => {
+  afterEach(() => {
+    clearActiveThreadRoles();
+  });
   it("records a trigger's first run as a baseline without pending items", () => {
     const { next, added } = mergeItems(empty, [item("a"), item("b")], now);
     assert.equal(added, 0);
@@ -747,5 +753,291 @@ describe("t4 roles", () => {
         layer,
       );
     }),
+  );
+
+  it.effect(
+    "syncs active role metadata for standing roles and unbacked release managers, and registers new roles before launch (AI-569)",
+    () =>
+      Effect.gen(function* () {
+        const projA = ProjectId.make("proj-a");
+        const projB = ProjectId.make("proj-b");
+        const rmAThread = ThreadId.make("t4-rm-a");
+        const rmBThread = ThreadId.make("t4-rm-b");
+        const sentryThread = ThreadId.make("t4-role-sentry");
+        const disabledThread = ThreadId.make("t4-role-disabled");
+        const rmAShell = { ...liveThreadShell(rmAThread), title: "Release manager — alpha" };
+        const rmBShell = { ...liveThreadShell(rmBThread), title: "Release manager — beta" };
+        const sentryShell = { ...liveThreadShell(sentryThread), title: "Sentry watch — alpha" };
+
+        const storedRoles = new Map<string, T4RoleRow>([
+          [
+            "role-rm-proj-a",
+            {
+              id: "role-rm-proj-a",
+              kind: "release-manager",
+              title: "Release manager — alpha",
+              projectId: projA,
+              threadId: rmAThread,
+              enabled: true,
+              configJson: JSON.stringify({
+                brief: "Custom alpha RM brief.",
+                model: null,
+                compactAtTokens: 150_000,
+                checkIns: [],
+                triggers: [],
+                quietHours: null,
+                maxTriggerTurnsPerDay: 24,
+              }),
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+          ],
+          [
+            "role-sentry",
+            {
+              id: "role-sentry",
+              kind: "sentry-watch",
+              title: "Sentry watch — alpha",
+              projectId: projA,
+              threadId: sentryThread,
+              enabled: true,
+              configJson: JSON.stringify({
+                brief: "Silence noisy healthchecks.",
+                model: null,
+                compactAtTokens: 250_000,
+                checkIns: [],
+                triggers: [],
+                quietHours: null,
+                maxTriggerTurnsPerDay: 50,
+              }),
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+          ],
+          [
+            "role-disabled",
+            {
+              id: "role-disabled",
+              kind: "comms",
+              title: "Comms (off)",
+              projectId: projA,
+              threadId: disabledThread,
+              enabled: false,
+              configJson: JSON.stringify({
+                brief: "Disabled brief.",
+                model: null,
+                compactAtTokens: 250_000,
+                checkIns: [],
+                triggers: [],
+                quietHours: null,
+                maxTriggerTurnsPerDay: 50,
+              }),
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+          ],
+        ]);
+
+        let roleSeenDuringLaunch: ReturnType<typeof activeThreadRoleFor>;
+        const layer = Layer.mergeAll(
+          SecureRandom.layerWebCrypto,
+          Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
+          Layer.mock(ServerSettingsService)({}),
+          Layer.mock(T4Store)({
+            roles: () => Effect.sync(() => [...storedRoles.values()]),
+            upsertRole: (row) => Effect.sync(() => void storedRoles.set(row.id, row)),
+            deleteRole: (id) => Effect.sync(() => void storedRoles.delete(id)),
+            meta: () => Effect.undefined,
+            setMeta: () => Effect.void,
+            deleteMeta: () => Effect.void,
+            releaseManagers: () =>
+              Effect.succeed(
+                new Map<string, string>([
+                  [projA, rmAThread],
+                  [projB, rmBThread],
+                ]),
+              ),
+            threadRoles: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProjectService)({
+            getById: (id) =>
+              Effect.succeed(
+                id === projA
+                  ? Option.some({ id: projA, workspaceRoot: "/srv/Code/alpha" } as never)
+                  : Option.none(),
+              ),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed(
+                id === rmAThread
+                  ? rmAShell
+                  : id === rmBThread
+                    ? rmBShell
+                    : id === sentryThread
+                      ? sentryShell
+                      : null,
+              ),
+            getShellSnapshot: () => Effect.succeed({ threads: [rmAShell, sentryShell] } as never),
+            dispatch: () => Effect.void as never,
+          }),
+          Layer.mock(ThreadLaunchService)({
+            launch: (req) =>
+              Effect.sync(() => {
+                roleSeenDuringLaunch = activeThreadRoleFor(req.threadId);
+                return { projection: { thread: { id: req.threadId } } } as never;
+              }),
+          }),
+          Layer.mock(ScheduledTaskService)({
+            upsert: () => Effect.die("no check-ins"),
+            delete: () => Effect.void as never,
+          }),
+          Layer.mock(T4Delivery)({ deliver: () => Effect.die("no delivery") }),
+        );
+
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* syncRoleState;
+
+            // Release manager backed by t4_roles keeps its customized brief.
+            assert.deepEqual(activeThreadRoleFor(rmAThread), {
+              id: "role-rm-proj-a",
+              kind: "release-manager",
+              title: "Release manager — alpha",
+              brief: "Custom alpha RM brief.",
+            });
+            // Release manager only in t4_release_managers still gets fallback metadata with shell title.
+            assert.deepEqual(activeThreadRoleFor(rmBThread), {
+              id: "role-rm-proj-b",
+              kind: "release-manager",
+              title: "Release manager — beta",
+              brief: "",
+            });
+            // Enabled standing role is registered with its live brief; disabled role is excluded.
+            assert.deepEqual(activeThreadRoleFor(sentryThread), {
+              id: "role-sentry",
+              kind: "sentry-watch",
+              title: "Sentry watch — alpha",
+              brief: "Silence noisy healthchecks.",
+            });
+            assert.isUndefined(activeThreadRoleFor(disabledThread));
+
+            // Deleting a role removes it from the active registry immediately.
+            yield* deleteRole("role-sentry");
+            assert.isUndefined(activeThreadRoleFor(sentryThread));
+
+            // Creating a new role registers its metadata BEFORE launches.launch runs.
+            const created = yield* saveRole({
+              kind: "comms",
+              title: "Comms",
+              projectId: projA,
+              enabled: true,
+              config: {
+                brief: "Own waits on people.",
+                model: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "claude-opus-5-5",
+                },
+                compactAtTokens: 250_000,
+                checkIns: [],
+                triggers: [],
+                quietHours: null,
+                maxTriggerTurnsPerDay: 50,
+              },
+            });
+            assert.isFalse("error" in created);
+            assert.isDefined(roleSeenDuringLaunch);
+            assert.equal(roleSeenDuringLaunch!.kind, "comms");
+            assert.equal(roleSeenDuringLaunch!.brief, "Own waits on people.");
+          }),
+          layer,
+        );
+      }),
+  );
+
+  it.effect(
+    "moves legacy 150k/200k release manager compaction defaults to >= 300k once, keeps custom values, and uses RM default when compactAtTokens is null (AI-569)",
+    () =>
+      Effect.gen(function* () {
+        const meta = new Map<string, string>();
+        const rmRow = (projectId: string, compactAtTokens: number | null): T4RoleRow => ({
+          id: `role-rm-${projectId}`,
+          kind: "release-manager",
+          title: `Release manager — ${projectId}`,
+          projectId: ProjectId.make(projectId),
+          threadId: ThreadId.make(`t4-rm-${projectId}`),
+          enabled: true,
+          configJson: JSON.stringify({
+            brief: "",
+            model: null,
+            compactAtTokens,
+            checkIns: [],
+            triggers: [],
+            quietHours: null,
+            maxTriggerTurnsPerDay: 24,
+          }),
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        });
+        const rows = [
+          rmRow("usa-rs", 200_000),
+          rmRow("legacy-150", 150_000),
+          rmRow("custom", 260_000),
+          rmRow("unset", null),
+        ];
+        const compactOf = (projectId: string) =>
+          JSON.parse(rows.find((r) => r.projectId === projectId)!.configJson).compactAtTokens;
+        const layer = Layer.mergeAll(
+          Layer.succeed(T4ServerConfig, {
+            ...defaultT4ServerConfig,
+            releaseManagerCompactAtTokens: 300_000,
+            standingCompactAtTokens: 150_000,
+          }),
+          Layer.mock(T4Store)({
+            roles: () => Effect.sync(() => [...rows]),
+            upsertRole: (row) =>
+              Effect.sync(() => {
+                rows[rows.findIndex((r) => r.id === row.id)] = row;
+              }),
+            meta: (key) => Effect.sync(() => meta.get(key)),
+            setMeta: (key, value) => Effect.sync(() => void meta.set(key, value)),
+            deleteMeta: () => Effect.void,
+            releaseManagers: () =>
+              Effect.succeed(
+                new Map(rows.map((r) => [r.projectId as string, r.threadId as string])),
+              ),
+            threadRoles: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(null),
+            getShellSnapshot: () => Effect.succeed({ threads: [] } as never),
+          }),
+          Layer.mock(T4Delivery)({ deliver: () => Effect.die("no delivery expected") }),
+          Layer.mock(ProcessRunner.ProcessRunner)({ run: () => Effect.die("no probe expected") }),
+        );
+
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* sweep;
+            assert.equal(compactOf("usa-rs"), 300_000);
+            assert.equal(compactOf("legacy-150"), 300_000);
+            assert.equal(compactOf("custom"), 260_000);
+            assert.isNull(compactOf("unset"));
+            assert.isTrue(meta.has("rm-compact-at-300k"));
+            // A release-manager row with compactAtTokens: null uses releaseManagerCompactAtTokens, not standingCompactAtTokens.
+            assert.equal(compactAtTokensFor("t4-rm-unset"), 300_000);
+            assert.equal(compactAtTokensFor("t4-rm-usa-rs"), 300_000);
+            assert.equal(compactAtTokensFor("t4-rm-custom"), 260_000);
+
+            // A later manual change back to 200_000 is preserved because the migration ran once.
+            rows[0] = rmRow("usa-rs", 200_000);
+            yield* sweep;
+            assert.equal(compactOf("usa-rs"), 200_000);
+            assert.equal(compactAtTokensFor("t4-rm-usa-rs"), 200_000);
+          }),
+          layer,
+        );
+      }),
   );
 });

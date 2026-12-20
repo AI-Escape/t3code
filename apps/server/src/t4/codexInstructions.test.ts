@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { describe, expect, it } from "@effect/vitest";
+import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import {
   assembleT4CodexDeveloperInstructions,
@@ -12,6 +12,11 @@ import {
   stripCodexBaseInstructions,
   t4CodexInstructionsActive,
 } from "./codexInstructions.ts";
+import { clearActiveThreadRoles, registerActiveThreadRole } from "./roleInstructions.ts";
+
+afterEach(() => {
+  clearActiveThreadRoles();
+});
 
 describe("t4 Codex instructions (AI-200)", () => {
   it("strips hostile autonomy, permission, and anti-approval sections from gpt-6.2 prompts while keeping tool and skill rules", () => {
@@ -224,6 +229,60 @@ When the user names a skill in their request, use it faithfully. The user's inst
 
       NodeFS.rmSync(repoClaude);
       expect(assemble()).not.toContain("Instructions outside the repo.");
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("appends standing role override after repo AGENTS.md for role threads and omits it for normal threads (AI-569)", () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-dev-role-"));
+    try {
+      const defaultsDir = NodePath.join(root, "defaults");
+      const clientDir = NodePath.join(root, "client");
+      const repoDir = NodePath.join(root, "usa-rs");
+      NodeFS.mkdirSync(NodePath.join(defaultsDir, "skills", "release-manager"), {
+        recursive: true,
+      });
+      NodeFS.mkdirSync(clientDir, { recursive: true });
+      NodeFS.mkdirSync(repoDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repoDir, ".git"), "gitdir: /example/usa-rs");
+      NodeFS.writeFileSync(NodePath.join(defaultsDir, "AGENTS.md"), "# Standing\nOwner rules.");
+      NodeFS.writeFileSync(NodePath.join(repoDir, "AGENTS.md"), "# Repo\nRepo owner rules.");
+      NodeFS.writeFileSync(
+        NodePath.join(defaultsDir, "skills", "release-manager", "SKILL.md"),
+        "---\nname: release-manager\n---\n\n# Release manager\nMerge green PRs.",
+      );
+
+      registerActiveThreadRole("t4-rm-usa", {
+        id: "role-rm-usa",
+        kind: "release-manager",
+        title: "Release manager — usa-rs",
+        brief: "Keep staging moving.",
+      });
+
+      const normal = assembleT4CodexDeveloperInstructions({
+        threadId: "owner-thread",
+        cwd: repoDir,
+        defaultsDir,
+        clientDir,
+      })!;
+      expect(normal).toContain("# Repo\nRepo owner rules.");
+      expect(normal).not.toContain("# Standing role override:");
+      expect(normal).not.toContain("Merge green PRs.");
+
+      const rm = assembleT4CodexDeveloperInstructions({
+        threadId: "t4-rm-usa",
+        cwd: repoDir,
+        defaultsDir,
+        clientDir,
+      })!;
+      const idxRepo = rm.indexOf("# Repo\nRepo owner rules.");
+      const idxOverride = rm.indexOf("# Standing role override: Release manager — usa-rs");
+      const idxSkill = rm.indexOf("Merge green PRs.");
+      expect(idxRepo).toBeGreaterThan(0);
+      expect(idxOverride).toBeGreaterThan(idxRepo);
+      expect(idxSkill).toBeGreaterThan(idxOverride);
+      expect(rm).toContain("Keep staging moving.");
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });
     }

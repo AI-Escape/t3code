@@ -7,6 +7,8 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { assembleT4RoleInstructions } from "./roleInstructions.ts";
+
 interface CachedModelsTemplates {
   readonly mtimeMs: number;
   readonly bySlug: ReadonlyMap<string, string>;
@@ -180,8 +182,9 @@ function findRepoInstructionsPath(cwd: string): string | undefined {
   return undefined;
 }
 
-/** Reads fleet instructions, client instructions, Codex instructions, then the repository's instructions. */
+/** Reads fleet, client, Codex, and repo instructions, then any standing-role override. */
 export function assembleT4CodexDeveloperInstructions(input: {
+  readonly threadId?: string | null | undefined;
   readonly cwd?: string | null | undefined;
   readonly defaultsDir?: string | undefined;
   readonly clientDir?: string | undefined;
@@ -212,6 +215,16 @@ export function assembleT4CodexDeveloperInstructions(input: {
     seen.add(resolved);
     const text = readTrimmedFile(resolved);
     if (text !== undefined) parts.push(text);
+  }
+  const roleInstructions = assembleT4RoleInstructions({
+    threadId: input.threadId,
+    cwd: input.cwd,
+    defaultsDir,
+    clientDir,
+    env,
+  });
+  if (roleInstructions !== undefined) {
+    parts.push(roleInstructions);
   }
   return parts.length > 0 ? parts.join("\n\n") : undefined;
 }

@@ -1924,7 +1924,10 @@ function codexThreadRuntimeParams(input: {
       })
     : undefined;
   const developerInstructions = t4Instructions
-    ? assembleT4CodexDeveloperInstructions({ cwd: effectiveCwd })
+    ? assembleT4CodexDeveloperInstructions({
+        threadId: input.threadId,
+        cwd: effectiveCwd,
+      })
     : undefined;
   const tools = mcpSession?.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
   const mcpServerConfig: Record<string, Schema.Json> =

@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Store from "./T4Store.ts";
+import { activeThreadRoleFor, registerActiveThreadRole } from "./roleInstructions.ts";
 import { isRetired, isSettled, lastActivityMs } from "./T4Threads.ts";
 
 type Shell = OrchestrationV2ThreadShell;
@@ -195,6 +196,14 @@ const make = Effect.gen(function* () {
     const found = titled[0];
     if (found !== undefined) {
       yield* store.setReleaseManager(projectId, found.id);
+      if (activeThreadRoleFor(found.id) === undefined) {
+        registerActiveThreadRole(found.id, {
+          id: `role-rm-${projectId}`,
+          kind: "release-manager",
+          title: found.title,
+          brief: "",
+        });
+      }
     }
     return found;
   }, Effect.mapError(fail));

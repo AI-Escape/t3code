@@ -131,7 +131,7 @@ const releaseManagerBrief = (
           .slice(0, LISTED)
           .map((entry) => `"${entry.fromTitle.slice(0, 50)}"`)
           .join(", ")}${owed.length > LISTED ? ", …" : ""}.`;
-  return `(t4: ${queue} ${owes} This is current - read \`release_queue\` or \`t3_owed\` only for detail.)\n\n`;
+  return `(t4: ${queue} ${owes} This is current - read \`release_queue\` or \`t3_owed\` only for detail. Gate: green PR checks + user holds/named deps only; never review diffs, audit Shows, or demand skipped CI jobs.)\n\n`;
 };
 
 /** The release manager's brief, read fresh. Empty when the store can't be read. */

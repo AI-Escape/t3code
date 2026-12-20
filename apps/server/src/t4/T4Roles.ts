@@ -30,6 +30,12 @@ import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Store from "./T4Store.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
 import { roleOf } from "./T4Facts.ts";
+import {
+  registerActiveThreadRole,
+  setActiveThreadRoles,
+  unregisterActiveThreadRole,
+  type ActiveRoleMeta,
+} from "./roleInstructions.ts";
 import { isRunning, stateOf } from "./T4Threads.ts";
 import { setThreadCompaction } from "./threadCompaction.ts";
 
@@ -143,6 +149,9 @@ const RM_DEPLOY_TRIGGER = {
 } as const;
 /** Set once release managers made before AI-544 have moved from every 5 minutes to every 15. */
 const RM_DEPLOY_EVERY_KEY = "rm-deploy-trigger-every-15";
+/** Set once release managers on legacy 150k/200k defaults have moved to >= 300k (AI-569). */
+const RM_COMPACT_300K_KEY = "rm-compact-at-300k";
+const RM_LEGACY_COMPACT_DEFAULTS = new Set([150_000, 200_000]);
 const triggerKey = (roleId: string, triggerId: string) => `role-trigger:${roleId}:${triggerId}`;
 const checkInsKey = (roleId: string) => `role-checkins:${roleId}`;
 const turnsKey = (roleId: string) => `role-turns:${roleId}`;
@@ -526,23 +535,32 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
   let launchedNewThread = false;
   if (!isRm && row.enabled && threadId === null) {
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
-    const launched = yield* launches.launch({
-      commandId: CommandId.make(`t4:role:${uuid}`),
-      threadId: ThreadId.make(`t4-role-${uuid}`),
-      projectId: project.id,
-      title,
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      workspaceStrategy: { type: "root" },
-      initialMessage: {
-        messageId: MessageId.make(`t4:role:${uuid}`),
-        text: roleIntro(row, input.config),
-        attachments: [],
-      },
-      createdBy: "user",
-      creationSource: "web",
+    const newThreadId = ThreadId.make(`t4-role-${uuid}`);
+    registerActiveThreadRole(newThreadId, {
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      brief: input.config.brief,
     });
+    const launched = yield* launches
+      .launch({
+        commandId: CommandId.make(`t4:role:${uuid}`),
+        threadId: newThreadId,
+        projectId: project.id,
+        title,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: {
+          messageId: MessageId.make(`t4:role:${uuid}`),
+          text: roleIntro(row, input.config),
+          attachments: [],
+        },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.onError(() => Effect.sync(() => unregisterActiveThreadRole(newThreadId))));
     threadId = launched.projection.thread.id;
     row = { ...row, threadId };
     launchedNewThread = true;
@@ -566,6 +584,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     }
   }
   yield* syncCheckIns(row, input.config, modelSelection);
+  yield* syncRoleState;
   const before = previous === undefined ? undefined : yield* configOf(previous);
   // AI-241: deliver brief edits to an existing enabled role thread so they take effect immediately.
   if (
@@ -598,7 +617,6 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     if (!kept.has(trigger.id))
       yield* store.deleteMeta(triggerKey(id, trigger.id)).pipe(Effect.ignore);
   }
-  yield* syncCompaction;
   return { role: { ...row, config: input.config } } as const;
 });
 
@@ -623,7 +641,7 @@ export const deleteRole = Effect.fn("t4.T4Roles.delete")(function* (id: string) 
   yield* store.deleteMeta(checkInsKey(id)).pipe(Effect.ignore);
   yield* store.deleteMeta(turnsKey(id)).pipe(Effect.ignore);
   yield* store.deleteRole(id);
-  yield* syncCompaction;
+  yield* syncRoleState;
   return { ok: true } as const;
 });
 
@@ -634,14 +652,14 @@ export const setReleaseManagerCompaction = Effect.fn("t4.T4Roles.setRmCompaction
   const value =
     compactAtTokens !== null && compactAtTokens > 0 ? String(Math.round(compactAtTokens)) : "";
   yield* store.setMeta(RM_COMPACT_KEY, value);
-  yield* syncCompaction;
+  yield* syncRoleState;
   return yield* rmCompaction;
 });
 
 /**
- * Rebuilds the per-thread compaction table from the PM, standing role, and release manager points.
+ * Rebuilds per-thread compaction points and active standing-role metadata from the store.
  */
-const syncCompaction = Effect.gen(function* () {
+export const syncRoleState = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
   const config = yield* T4Config.T4ServerConfig;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -649,25 +667,51 @@ const syncCompaction = Effect.gen(function* () {
   const rows = yield* store.roles();
   const rm = yield* rmCompaction;
   const table = new Map<string, number>();
+  const roleMap = new Map<string, ActiveRoleMeta>();
   const set = (threadId: string, at: number | null | undefined) => {
     if (at != null && at > 0) table.set(threadId, at);
   };
   const given = yield* store.threadRoles();
   const active = yield* threads.getShellSnapshot({ location: "active", unsettledOnly: true });
+  const activeById = new Map(active.threads.map((thread) => [thread.id as string, thread]));
   for (const thread of active.threads) {
     if (roleOf(thread, false, given) === "pm") set(thread.id, config.pmCompactAtTokens);
   }
-  for (const threadId of rms.values())
+  for (const [projectId, threadId] of rms) {
     set(threadId, rm.compactAtTokens ?? rm.defaultCompactAtTokens);
+    const shell =
+      activeById.get(threadId) ??
+      (yield* threads
+        .getThreadShell(ThreadId.make(threadId))
+        .pipe(Effect.orElseSucceed(() => null)));
+    roleMap.set(threadId, {
+      id: rmRoleId(projectId),
+      kind: RELEASE_MANAGER_KIND,
+      title: shell?.title ?? config.releaseManagerTitlePrefix,
+      brief: "",
+    });
+  }
   for (const row of rows) {
     if (!row.enabled || row.threadId === null) continue;
-    const own = (yield* configOf(row))?.compactAtTokens;
-    set(row.threadId, own != null && own > 0 ? own : config.standingCompactAtTokens);
+    const roleConfig = yield* configOf(row);
+    const own = roleConfig?.compactAtTokens;
+    const fallback =
+      row.kind === RELEASE_MANAGER_KIND
+        ? (rm.compactAtTokens ?? rm.defaultCompactAtTokens)
+        : config.standingCompactAtTokens;
+    set(row.threadId, own != null && own > 0 ? own : fallback);
+    roleMap.set(row.threadId, {
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      brief: roleConfig?.brief ?? "",
+    });
   }
   setThreadCompaction(table, {
     defaultAt: config.compactAtTokens,
     idleMinTokens: config.idleCompactionMinTokens,
   });
+  setActiveThreadRoles(roleMap);
 }).pipe(Effect.ignoreCause({ log: true }));
 
 const runProbe = Effect.fn("t4.T4Roles.runProbe")(function* (
@@ -911,19 +955,45 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
   const moveDeployCheck =
     (yield* store.meta(RM_DEPLOY_EVERY_KEY).pipe(Effect.orElseSucceed(() => undefined))) ===
     undefined;
+  // Once per server: release managers still on the old 150k/200k defaults move to the >= 300k
+  // server default (AI-569); any custom value or later manual edit stays untouched.
+  const rmTargetCompact =
+    serverConfig.releaseManagerCompactAtTokens !== null &&
+    serverConfig.releaseManagerCompactAtTokens >= 300_000
+      ? serverConfig.releaseManagerCompactAtTokens
+      : null;
+  const moveCompact300k =
+    rmTargetCompact !== null &&
+    (yield* store.meta(RM_COMPACT_300K_KEY).pipe(Effect.orElseSucceed(() => undefined))) ===
+      undefined;
   for (const [projectId, threadId] of rms) {
     const existing = rows.find((r) => r.kind === RELEASE_MANAGER_KIND && r.projectId === projectId);
     if (existing !== undefined) {
-      const config = moveDeployCheck ? yield* configOf(existing) : undefined;
+      const config = moveDeployCheck || moveCompact300k ? yield* configOf(existing) : undefined;
       const slow = (t: typeof Trigger.Type) =>
         t.id === RM_DEPLOY_TRIGGER.id && t.everyMinutes === 5;
+      const nextTriggers =
+        moveDeployCheck && config !== undefined && config.triggers.some(slow)
+          ? config.triggers.map((t) =>
+              slow(t) ? { ...t, everyMinutes: RM_DEPLOY_TRIGGER.everyMinutes } : t,
+            )
+          : undefined;
+      const nextCompactAtTokens =
+        moveCompact300k &&
+        rmTargetCompact !== null &&
+        config !== undefined &&
+        config.compactAtTokens !== null &&
+        RM_LEGACY_COMPACT_DEFAULTS.has(config.compactAtTokens)
+          ? rmTargetCompact
+          : undefined;
       const configJson =
-        config !== undefined && config.triggers.some(slow)
+        config !== undefined && (nextTriggers !== undefined || nextCompactAtTokens !== undefined)
           ? yield* encodeConfig({
               ...config,
-              triggers: config.triggers.map((t) =>
-                slow(t) ? { ...t, everyMinutes: RM_DEPLOY_TRIGGER.everyMinutes } : t,
-              ),
+              ...(nextTriggers === undefined ? {} : { triggers: nextTriggers }),
+              ...(nextCompactAtTokens === undefined
+                ? {}
+                : { compactAtTokens: nextCompactAtTokens }),
             }).pipe(Effect.orDie)
           : existing.configJson;
       if (
@@ -967,12 +1037,13 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
     yield* Effect.logInfo("t4: release manager is now a standing role", { projectId });
   }
   if (moveDeployCheck) yield* store.setMeta(RM_DEPLOY_EVERY_KEY, iso(now));
+  if (moveCompact300k) yield* store.setMeta(RM_COMPACT_300K_KEY, iso(now));
 }).pipe(Effect.ignoreCause({ log: true }));
 
 /** Every minute: release managers' roles, the compaction table, then each enabled role's due triggers. */
 export const sweep = Effect.gen(function* () {
   yield* ensureReleaseManagerRoles;
-  yield* syncCompaction;
+  yield* syncRoleState;
   const roles = yield* runtimes;
   yield* Effect.forEach(
     roles,

@@ -246,6 +246,7 @@ import {
   markClaudeAccountExhausted,
   pickClaudeAccount,
 } from "../../t4/claudeAccounts.ts";
+import { assembleT4RoleInstructions } from "../../t4/roleInstructions.ts";
 import {
   compileClaudeModelSelection,
   type CompiledClaudeModelSelection,
@@ -2798,6 +2799,7 @@ export const claudeT4CompactionHook = (
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
+  readonly threadId?: string | null;
   readonly nativeThreadId: string;
   readonly title?: string;
   readonly resume: boolean;
@@ -2933,6 +2935,12 @@ export function makeClaudeQueryOptions(input: {
       ? { ...input.environment, CLAUDE_CODE_ENABLE_CFC: "1" }
       : input.environment;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
+  // t4 fork (AI-569): persist standing-role skills and live brief across compactions.
+  const roleInstructions = assembleT4RoleInstructions({
+    threadId: input.threadId,
+    cwd: input.cwd,
+    env: input.environment === undefined ? process.env : { ...process.env, ...input.environment },
+  });
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -3006,6 +3014,7 @@ export function makeClaudeQueryOptions(input: {
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
                 : "")),
         ...launchAppendSystemPrompt,
+        ...(roleInstructions === undefined ? [] : [roleInstructions]),
       ].join("\n\n"),
     },
     ...(deviceInstructions ||
@@ -16036,6 +16045,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
+            threadId: turnInput.threadId,
             nativeThreadId,
             title: turnInput.appThread.title,
             resume: shouldResume,

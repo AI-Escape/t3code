@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- workflow fixtures use files and the fake Claude CLI uses Node streams
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 
@@ -100,6 +101,7 @@ import {
 } from "../../provider/ClaudeModelCatalog.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
@@ -646,6 +648,77 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     });
     assert.isUndefined(bare.plugins);
     assert.isNull(bare.extraArgs?.["plugin-dir"]);
+  });
+
+  it("appends standing role instructions to systemPrompt.append for role threads without changing normal threads (AI-569)", () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-claude-role-"));
+    try {
+      const defaultsDir = NodePath.join(root, "defaults");
+      const clientDir = NodePath.join(root, "client");
+      const repoDir = NodePath.join(root, "score-td-dashboard");
+      NodeFS.mkdirSync(NodePath.join(defaultsDir, "skills", "release-manager"), {
+        recursive: true,
+      });
+      NodeFS.mkdirSync(clientDir, { recursive: true });
+      NodeFS.mkdirSync(repoDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repoDir, ".git"), "gitdir: /example/score");
+      NodeFS.writeFileSync(
+        NodePath.join(defaultsDir, "skills", "release-manager", "SKILL.md"),
+        "---\nname: release-manager\n---\n\n# Release manager\nNever review diffs.",
+      );
+      const env = { T4_DEFAULTS_DIR: defaultsDir, T4_CLIENT_DIR: clientDir };
+
+      const baseline = ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        threadId: "owner-thread-1",
+        nativeThreadId: "native-owner-1",
+        resume: false,
+        cwd: repoDir,
+        environment: env,
+      });
+      const baselineAppend = (baseline.systemPrompt as { readonly append?: string }).append ?? "";
+      assert.notInclude(baselineAppend, "# Standing role override:");
+
+      registerActiveThreadRole("t4-rm-score", {
+        id: "role-rm-score",
+        kind: "release-manager",
+        title: "Release manager: score-td-dashboard",
+        brief: "Ship green PRs promptly.",
+      });
+
+      const normalWithActiveRegistry = ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        threadId: "owner-thread-1",
+        nativeThreadId: "native-owner-1",
+        resume: false,
+        cwd: repoDir,
+        environment: env,
+      });
+      assert.equal(
+        (normalWithActiveRegistry.systemPrompt as { readonly append?: string }).append,
+        baselineAppend,
+      );
+
+      const roleOptions = ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        threadId: "t4-rm-score",
+        nativeThreadId: "native-rm-score",
+        resume: true,
+        cwd: repoDir,
+        environment: env,
+      });
+      const roleAppend = (roleOptions.systemPrompt as { readonly append?: string }).append ?? "";
+      assert.isTrue(roleAppend.startsWith(baselineAppend));
+      assert.include(
+        roleAppend,
+        "# Standing role override: Release manager: score-td-dashboard (release-manager)",
+      );
+      assert.include(roleAppend, "Ship green PRs promptly.");
+      assert.include(roleAppend, "# Release manager\nNever review diffs.");
+    } finally {
+      clearActiveThreadRoles();
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("makes a resumed Claude session wait for its MCP servers before the first request", () => {

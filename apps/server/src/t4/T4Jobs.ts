@@ -64,6 +64,7 @@ export const layer = Layer.effectDiscard(
       "t4-archived-handoffs",
       yield* throttled(60_000, T4ArchivedHandoffs.sweep),
     );
+    yield* T4Roles.syncRoleState;
     yield* scheduler.register("t4-roles", yield* throttled(60_000, T4Roles.sweep));
     yield* scheduler.register(
       "t4-schedule-models",
