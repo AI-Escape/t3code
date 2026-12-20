@@ -304,26 +304,27 @@ export const anotherClaudeAccountFree = (
   );
 };
 
-/**
- * Whether every configured account (the main login when it exists) is used up
- * for `model`; false without t4 accounts. Wakes wait then instead of starting a
- * refused turn (ai-escape's 3-hourly AI-40 wake hit the weekly limit 10 times,
- * 2026-11-09).
- */
+/** Earliest reset across usable logins. Zero or a past time means a seat is available. */
+export const claudeAccountsBlockedUntil = (
+  env: NodeJS.ProcessEnv = process.env,
+  model?: string | null,
+): number => {
+  const files = accountFiles(env);
+  if (files.length === 0) return 0;
+  const state = loadState(env, files);
+  let earliest = Infinity;
+  for (const { key } of accountList(env)) {
+    if (key === MAIN_CLAUDE_ACCOUNT && !mainLoginAvailable(env)) continue;
+    earliest = Math.min(earliest, blockedUntil(state, key, model));
+  }
+  return earliest;
+};
+
 export const everyClaudeAccountUsedUp = (
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
   model?: string | null,
-): boolean => {
-  const files = accountFiles(env);
-  if (files.length === 0) return false;
-  const state = loadState(env, files);
-  return accountList(env).every(
-    ({ key }) =>
-      (key === MAIN_CLAUDE_ACCOUNT && !mainLoginAvailable(env)) ||
-      blockedUntil(state, key, model) > nowMs,
-  );
-};
+): boolean => claudeAccountsBlockedUntil(env, model) > nowMs;
 
 /** Test hook: forget the loaded state. */
 export const resetClaudeAccountState = () => {

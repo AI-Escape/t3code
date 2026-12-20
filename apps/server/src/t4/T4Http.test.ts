@@ -32,6 +32,8 @@ import * as Option from "effect/Option";
 import { Tool } from "effect/ai";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -43,6 +45,7 @@ import {
 } from "../mcp/McpToolAccess.testkit.ts";
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import {
   ThreadManagementService,
   type ThreadManagementServiceShape,
@@ -51,7 +54,8 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
-import { resetClaudeAccountState } from "./claudeAccounts.ts";
+import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
+import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
 import { resetCodexAccountState } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -748,6 +752,75 @@ it.effect(
 );
 
 const FUTURE_EXHAUSTION_EPOCH_MS = Date.UTC(2099, 0, 1);
+
+it.effect(
+  "rechecks a queued Claude retry after the pace wait and shares the timer's dispatch",
+  () =>
+    Effect.gen(function* () {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-paced-resume-"));
+      try {
+        vi.stubEnv("T4_CLAUDE_ACCOUNTS_FILE", undefined);
+        vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
+        vi.stubEnv("T4_CLAUDE_ACCOUNTS", NodePath.join(dir, "seat.token"));
+        vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+        resetClaudeAccountState();
+        resetResumePace();
+        const start = Date.UTC(2026, 11, 18, 18, 30);
+        yield* TestClock.setTime(start);
+        const pace = { batch: 1, gapMs: 300_000 };
+        const resetAt = "2026-12-18T18:00:00.000Z";
+        const runId = RunId.make("stopped-on-answer");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const queued: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(ThreadId.make("waiting"), { activeRunId: null }),
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "claude-opus-5-5" },
+          status: "failed",
+          latestRunId: runId,
+          latestRunCompletedAt: DateTime.makeUnsafe(start - 3_600_000),
+          lastErrorClass: "usage_limit",
+          usageLimitResetAt: resetAt,
+          limitRecovery: { runId, resetAt, autoResume: true, snooze: false },
+        };
+        let current = queued;
+        const sent: Array<Parameters<ThreadManagementServiceShape["dispatch"]>[0]> = [];
+        const retry = T4Http.resumeOnPace(queued, pace).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(T4Delivery.T4Delivery)({}),
+              Layer.mock(ThreadManagementService)({
+                getThreadShell: () => Effect.sync(() => current),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    sent.push(command);
+                    return { sequence: 1, storedEvents: [] };
+                  }),
+              }),
+            ),
+          ),
+        );
+        takeResumeSlot(start, pace);
+        const pending = yield* retry.pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 minute");
+        const free = start + 30 * 60_000;
+        markClaudeAccountExhausted("seat", free, start + 60_000);
+        yield* TestClock.adjust("4 minutes");
+        expect(yield* Fiber.join(pending)).toBe(false);
+        expect(nextResumeSlotAt(start + pace.gapMs, pace)).toBe(start + pace.gapMs);
+        yield* TestClock.adjust("25 minutes");
+        current = { ...queued, latestRunId: RunId.make("another-failure") };
+        expect(yield* retry).toBe(false);
+        current = queued;
+        expect(yield* retry).toBe(true);
+        expect(sent).toEqual([limitRecoveryCommand(queued, true, free)]);
+      } finally {
+        vi.unstubAllEnvs();
+        resetClaudeAccountState();
+        resetResumePace();
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+);
 
 it.effect(
   "POST /api/t4/resume-limited filters exhausted providers independently so a blocked Claude account does not block Codex",

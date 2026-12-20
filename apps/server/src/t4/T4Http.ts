@@ -36,6 +36,7 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "./claudeAccounts.ts";
@@ -68,7 +69,7 @@ import {
 } from "./answerReceipts.ts";
 import { previousAskAt, questionBrief, type QuestionMessage } from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
-import { isRetired, isSettled, shortId } from "./T4Threads.ts";
+import { isRetired, isSettled, isSnoozed, shortId } from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
 
 type Shell = OrchestrationV2ThreadShell;
@@ -246,6 +247,61 @@ const RESUME_NOTE =
   "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset. Re-read " +
   "real state (git, PRs, `t3_owed`, Linear) and carry on from where you were. Your local stack may " +
   "have been stopped while you were idle - bring it back only if you need it.)";
+
+// The list can be hours old by the time this thread gets a slot (AI-553).
+const stillWaiting = (queued: Shell, fresh: Shell | null, nowMs: number): fresh is Shell =>
+  fresh !== null &&
+  fresh.status === "failed" &&
+  fresh.lastErrorClass === "usage_limit" &&
+  fresh.latestRunId === queued.latestRunId &&
+  fresh.providerInstanceId === queued.providerInstanceId &&
+  fresh.modelSelection.model === queued.modelSelection.model &&
+  fresh.deletedAt === null &&
+  !isRetired(fresh) &&
+  !isSnoozed(fresh, nowMs) &&
+  fresh.pendingRuntimeRequest === null &&
+  !(fresh.limitRecovery?.runId === fresh.latestRunId && !fresh.limitRecovery.autoResume) &&
+  (fresh.providerInstanceId !== CLAUDE_INSTANCE_ID ||
+    !everyClaudeAccountUsedUp(nowMs, process.env, fresh.modelSelection.model));
+
+export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
+  thread: Shell,
+  pace: ReturnType<typeof resumePace>,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const read = threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null));
+  while (true) {
+    const now = yield* Clock.currentTimeMillis;
+    const at = nextResumeSlotAt(now, pace);
+    if (at > now) {
+      yield* Effect.sleep(Duration.millis(at - now));
+      continue;
+    }
+    const fresh = yield* read;
+    const nowMs = yield* Clock.currentTimeMillis;
+    if (!stillWaiting(thread, fresh, nowMs)) return false;
+    if (!takeResumeSlot(nowMs, pace)) continue;
+    // A due Claude retry can race the scheduled worker. Use its guarded command and identity.
+    if (fresh.providerInstanceId === CLAUDE_INSTANCE_ID) {
+      const due = limitRecoveryCommand(fresh, true, nowMs);
+      if (due?.type === "message.dispatch")
+        return yield* threads.dispatch(due).pipe(Effect.isSuccess);
+    }
+    const delivery = yield* T4Delivery.T4Delivery;
+    return yield* delivery
+      .deliver({
+        target: fresh,
+        text: RESUME_NOTE,
+        force: true,
+        createdBy: "system",
+        creationSource: "server",
+        stillCurrent: Effect.gen(function* () {
+          return stillWaiting(thread, yield* read, yield* Clock.currentTimeMillis);
+        }),
+      })
+      .pipe(Effect.isSuccess);
+  }
+});
 
 export const layer = Layer.mergeAll(
   route("GET", "/api/t4/tool-descriptions", AuthOrchestrationReadScope, () =>
@@ -1323,7 +1379,6 @@ export const layer = Layer.mergeAll(
       );
       const ledger = yield* T4Ledger.T4Ledger;
       const threads = yield* ThreadManagementService.ThreadManagementService;
-      const delivery = yield* T4Delivery.T4Delivery;
       const world = yield* ledger.world();
       const todo = limitedThreads(world, ledger, yield* Clock.currentTimeMillis);
       const listed = todo.map((thread) => ({
@@ -1335,14 +1390,6 @@ export const layer = Layer.mergeAll(
         return json({ started: false, threads: listed });
       if (!claimResumeRun()) return json({ started: false, running: true, threads: listed });
       const pace = resumePace();
-      const resume = (thread: Shell) =>
-        delivery.deliver({
-          target: thread,
-          text: RESUME_NOTE,
-          force: true,
-          createdBy: "system",
-          creationSource: "server",
-        });
       const stillLimited = (threadId: Shell["id"]) =>
         threads.getThreadShell(threadId).pipe(
           Effect.map(
@@ -1350,23 +1397,6 @@ export const layer = Layer.mergeAll(
           ),
           Effect.orElseSucceed(() => true),
         );
-      const resumeOnPace: (thread: Shell) => Effect.Effect<boolean> = Effect.fn(
-        "T4Http.resumeOnPace",
-      )(function* (thread: Shell) {
-        const nowMs = yield* Clock.currentTimeMillis;
-        const at = nextResumeSlotAt(nowMs, pace);
-        if (at > nowMs) {
-          yield* Effect.sleep(Duration.millis(at - nowMs));
-          return yield* resumeOnPace(thread);
-        }
-        const fresh = yield* threads
-          .getThreadShell(thread.id)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (fresh === null || fresh.status !== "failed") return false; // already moving
-        if (!takeResumeSlot(nowMs, pace)) return yield* resumeOnPace(thread);
-        yield* resume(fresh).pipe(Effect.ignore);
-        return true;
-      });
       // `cmd_resume`: probe one per provider; if a provider's probe is refused again within 20 s
       // its limit has not reset - skip the rest for that provider while still resuming others.
       const run = Effect.gen(function* () {
@@ -1375,7 +1405,7 @@ export const layer = Layer.mergeAll(
         for (const thread of todo) {
           const provider = thread.providerInstanceId;
           if (blockedProviders.has(provider)) continue;
-          if (!(yield* resumeOnPace(thread)) || probedProviders.has(provider)) continue;
+          if (!(yield* resumeOnPace(thread, pace)) || probedProviders.has(provider)) continue;
           probedProviders.add(provider);
           yield* Effect.sleep(Duration.seconds(20));
           if (yield* stillLimited(thread.id)) {

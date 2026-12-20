@@ -1,9 +1,14 @@
-import { RunId, ThreadId } from "@t3tools/contracts";
+// @effect-diagnostics nodeBuiltinImport:off - the test uses a temporary account state directory.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { limitRecoveryCommands } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import type { ProjectionLimitRecoveryCandidate } from "../orchestration-v2/ProjectionStore.ts";
+import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
 
 const MIN = 60_000;
@@ -15,6 +20,10 @@ const stopped = (name: string, stoppedAt: number, resetAt = RESET) => {
   const resetIso = DateTime.formatIso(DateTime.makeUnsafe(resetAt));
   return {
     id: ThreadId.make(`thread:${name}`),
+    modelSelection: {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus-5-5",
+    },
     status: "failed",
     lastErrorClass: "usage_limit",
     latestRunId: runId,
@@ -34,9 +43,49 @@ const resumed = ({ commands }: ReturnType<typeof limitRecoveryCommands>) =>
     .filter(({ command }) => command.type === "message.dispatch")
     .map(({ thread }) => thread.id);
 
-afterEach(() => resetResumePace());
+beforeEach(() => {
+  vi.stubEnv("T4_CLAUDE_ACCOUNTS_FILE", undefined);
+  vi.stubEnv("T4_CLAUDE_ACCOUNTS", undefined);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  resetClaudeAccountState();
+  resetResumePace();
+});
 
 describe("t4 limit resume pace", () => {
+  it("keeps the oldest stops through a second Claude limit and wakes at the next usable reset", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "resume-pace-"));
+    try {
+      vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
+      vi.stubEnv("T4_CLAUDE_ACCOUNTS", NodePath.join(dir, "seat.token"));
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      resetClaudeAccountState();
+      const first = ["a", "b", "c"].map((id) => stopped(id, RESET - 90 * MIN));
+      expect(resumed(limitRecoveryCommands(first, true, RESET))).toHaveLength(3);
+      const waiting = [stopped("e", RESET - 10 * MIN), stopped("d", RESET - 20 * MIN)];
+      const retry = RESET + 5 * MIN;
+      const free = RESET + 30 * MIN;
+      markClaudeAccountExhausted("seat", free, retry);
+      markClaudeAccountExhausted("seat", free + MIN, retry, process.env, "fable");
+      const fable = {
+        ...stopped("f", RESET - 30 * MIN),
+        modelSelection: { ...first[0]!.modelSelection, model: "claude-fable-5-2" },
+      };
+      const held = limitRecoveryCommands([...waiting, fable], true, retry);
+      expect(resumed(held)).toEqual([]);
+      expect(held.blockedUntil).toBe(free);
+      expect(nextResumeSlotAt(retry)).toBe(retry);
+      const ready = limitRecoveryCommands([...waiting, fable], true, free);
+      expect(resumed(ready)).toEqual(["thread:d", "thread:e"]);
+      expect(ready.blockedUntil).toBe(free + MIN);
+      expect(resumed(limitRecoveryCommands([fable], true, free + MIN))).toEqual(["thread:f"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("resumes three threads per five minutes at a reset, oldest stop first", () => {
     const threads = ["e", "b", "a", "d", "c"].map((name) =>
       stopped(name, RESET - 3 * 3_600_000 + name.charCodeAt(0) * MIN),
