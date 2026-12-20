@@ -1236,3 +1236,263 @@ it.effect(
       ]);
     }),
 );
+
+it.effect(
+  "GET /pending, GET /question, and POST /answer enforce briefStatus hold across interrupted and resumed UI runs (AI-561)",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:ui-brief-hold");
+      const askRunId = RunId.make("run-ask");
+      const resumeRunId = RunId.make("run-resume");
+      const requestId = RuntimeRequestId.make("req-ui-1");
+      const baseMs = Date.parse("2026-12-19T08:57:00.000Z");
+      const at = (sec: number) => DateTime.makeUnsafe(baseMs + sec * 1_000);
+      let phase: "interrupted" | "resumed_ready" = "interrupted";
+      const dispatched: Array<unknown> = [];
+
+      const currentShell = () => ({
+        ...liveThreadShell(threadId),
+        status: phase === "interrupted" ? ("failed" as const) : ("idle" as const),
+        latestRunId: phase === "interrupted" ? askRunId : resumeRunId,
+        activeRunId: null,
+        updatedAt: phase === "interrupted" ? at(10) : at(90),
+        pendingRuntimeRequest: {
+          id: requestId,
+          kind: "user_input" as const,
+          createdAt: at(5),
+          blocking: false,
+        },
+      });
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === threadId ? currentShell() : null),
+            getShellSnapshot: () =>
+              Effect.succeed({ threads: [currentShell()], archivedThreads: [] } as never),
+            getProjectThreadRecords: (_target, _fields, options) => {
+              const shell = currentShell();
+              const runs = [
+                {
+                  id: askRunId,
+                  threadId,
+                  ordinal: 1,
+                  status: "failed" as const,
+                  providerInstanceId: ProviderInstanceId.make("claude"),
+                  modelSelection: shell.modelSelection,
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  userMessageId: MessageId.make("u-1"),
+                  rootNodeId: NodeId.make("n-root-1"),
+                  activeAttemptId: null,
+                  providerThreadId: null,
+                  requestedAt: at(0),
+                  startedAt: at(1),
+                  completedAt: at(10),
+                },
+                ...(phase === "resumed_ready"
+                  ? [
+                      {
+                        id: resumeRunId,
+                        threadId,
+                        ordinal: 2,
+                        status: "completed" as const,
+                        providerInstanceId: ProviderInstanceId.make("claude"),
+                        modelSelection: shell.modelSelection,
+                        runtimeMode: "full-access" as const,
+                        interactionMode: "default" as const,
+                        userMessageId: MessageId.make("u-2"),
+                        rootNodeId: NodeId.make("n-root-2"),
+                        activeAttemptId: null,
+                        providerThreadId: null,
+                        usageLimitContinuationOfRunId: askRunId,
+                        requestedAt: at(60),
+                        startedAt: at(61),
+                        completedAt: at(90),
+                      },
+                    ]
+                  : []),
+              ];
+              const messages = [
+                {
+                  id: MessageId.make("m-pre"),
+                  threadId,
+                  runId: askRunId,
+                  nodeId: null,
+                  role: "assistant" as const,
+                  text: "Checking the payment screen.",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent" as const,
+                  creationSource: "provider" as const,
+                  createdAt: at(2),
+                  updatedAt: at(2),
+                },
+                {
+                  id: MessageId.make("m-limit"),
+                  threadId,
+                  runId: askRunId,
+                  nodeId: null,
+                  role: "assistant" as const,
+                  text: "You've hit your limit · resets 5pm (America/Los_Angeles)",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent" as const,
+                  creationSource: "provider" as const,
+                  createdAt: at(9),
+                  updatedAt: at(9),
+                },
+                ...(phase === "resumed_ready"
+                  ? [
+                      {
+                        id: MessageId.make("m-ready"),
+                        threadId,
+                        runId: resumeRunId,
+                        nodeId: null,
+                        role: "assistant" as const,
+                        text: "Updated screen ready.\n\n![Desktop](/home/max/artifacts/usa-5387/after.png)",
+                        attachments: [],
+                        streaming: false,
+                        createdBy: "agent" as const,
+                        creationSource: "provider" as const,
+                        createdAt: at(85),
+                        updatedAt: at(85),
+                      },
+                    ]
+                  : []),
+              ];
+              return Effect.succeed({
+                ...idleThreadProjection(shell),
+                runs,
+                messages,
+                runtimeRequests: [
+                  {
+                    id: requestId,
+                    nodeId: NodeId.make("node-ask"),
+                    kind: "user_input" as const,
+                    status: "pending" as const,
+                    createdAt: at(5),
+                    resolvedAt: null,
+                    providerTurnId: null,
+                    nativeRequestRef: null,
+                    responseCapability: { type: "message" as const },
+                  },
+                ],
+                turnItems: options?.turnItemTypes?.includes("dynamic_tool")
+                  ? []
+                  : [
+                      {
+                        type: "user_input_request" as const,
+                        id: TurnItemId.make("item-ask"),
+                        requestId,
+                        threadId,
+                        nodeId: NodeId.make("node-ask"),
+                        runId: askRunId,
+                        providerThreadId: null,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: 1,
+                        status: "running" as const,
+                        title: null,
+                        startedAt: at(5),
+                        completedAt: null,
+                        updatedAt: at(5),
+                        responseMode: "message" as const,
+                        questions: [
+                          {
+                            id: "q1",
+                            header: "UI",
+                            question: "Ship Wire payment method?",
+                            options: [
+                              { label: "Approve", description: "Test and ship" },
+                              { label: "Changes needed", description: "Revise" },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+              } as never);
+            },
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: dispatched.length, storedEvents: [] };
+              }),
+          }),
+        ),
+      );
+
+      const call = (path: string, init?: RequestInit) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(`http://t4.local${path}`, init),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+        });
+
+      // Interrupted UI card: brief is null, briefStatus is interrupted on both /pending and /question.
+      const pending1 = yield* call("/api/t4/pending");
+      expect(pending1.status).toBe(200);
+      expect((pending1.body.pending as Array<Record<string, unknown>>)[0]).toMatchObject({
+        requestId,
+        briefStatus: "interrupted",
+      });
+      const q1 = yield* call(`/api/t4/threads/${threadId}/question?requestId=${requestId}`);
+      expect(q1.status).toBe(200);
+      expect(q1.body).toMatchObject({ requestId, briefStatus: "interrupted", brief: null });
+
+      // Approve is held with 409 while briefStatus is interrupted.
+      const blockedApprove = yield* call(`/api/t4/threads/${threadId}/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId, answer: "Approve" }),
+      });
+      expect(blockedApprove.status).toBe(409);
+      expect(blockedApprove.body.briefStatus).toBe("interrupted");
+      expect(dispatched).toHaveLength(0);
+
+      // Changes needed is still allowed while interrupted.
+      const allowedReject = yield* call(`/api/t4/threads/${threadId}/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId, answer: "Changes needed\n\nAttach screenshots" }),
+      });
+      expect(allowedReject.status).toBe(200);
+      expect(dispatched).toHaveLength(1);
+
+      // Once resumed run completes with UI media, /pending and /question report ready and Approve succeeds.
+      phase = "resumed_ready";
+      const pending2 = yield* call("/api/t4/pending");
+      expect((pending2.body.pending as Array<Record<string, unknown>>)[0]).toMatchObject({
+        requestId,
+        briefStatus: "ready",
+      });
+      const q2 = yield* call(`/api/t4/threads/${threadId}/question?requestId=${requestId}`);
+      expect(q2.body).toMatchObject({
+        requestId,
+        briefStatus: "ready",
+        brief: { runId: resumeRunId },
+      });
+      const okApprove = yield* call(`/api/t4/threads/${threadId}/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requestId, answer: "Approve" }),
+      });
+      expect(okApprove.status).toBe(200);
+      expect(dispatched).toHaveLength(2);
+    }),
+);

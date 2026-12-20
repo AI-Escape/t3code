@@ -14,6 +14,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ProjectedTurnItem,
@@ -412,6 +413,105 @@ it.effect("posts a durable question using the calling provider session", () => {
     ),
   );
 });
+
+it.effect(
+  "withdraw_question cancels open message-mode cards without recording a user answer (AI-561)",
+  () => {
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const openMsgId = RuntimeRequestId.make("req-msg-open");
+    const openLiveId = RuntimeRequestId.make("req-live-open");
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "withdraw_question", arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // Refuses live blocking questions.
+      const liveRefused = yield* call({ requestId: openLiveId });
+      expect(liveRefused.isError).toBe(true);
+      expect(declaredFailure(liveRefused)).toMatchObject({ code: "invalid_request" });
+
+      // Withdraws open message-mode card cleanly when requestId is omitted.
+      const withdrawn = yield* call({ reason: "Duplicate card" });
+      expect(withdrawn.isError).not.toBe(true);
+      expect(withdrawn.structuredContent).toMatchObject({
+        withdrawn: true,
+        requestIds: [openMsgId],
+      });
+      expect(dispatched).toMatchObject([
+        {
+          type: "runtime-request.withdraw",
+          threadId,
+          reason: "Duplicate card",
+        },
+      ]);
+
+      // Missing requestId returns withdrawn: false cleanly without dispatching.
+      const missing = yield* call({ requestId: RuntimeRequestId.make("req-missing") });
+      expect(missing.isError).not.toBe(true);
+      expect(missing.structuredContent).toMatchObject({ withdrawn: false, requestIds: [] });
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerMessageToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedNone,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(
+                    McpToolAccessTestkit.liveThreadShell(threadId),
+                  ),
+                  runtimeRequests: [
+                    {
+                      id: openMsgId,
+                      nodeId: NodeId.make("node-msg"),
+                      kind: "user_input",
+                      status: "pending",
+                      createdAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                      resolvedAt: null,
+                      providerTurnId: null,
+                      nativeRequestRef: null,
+                      responseCapability: { type: "message" },
+                    },
+                    {
+                      id: openLiveId,
+                      nodeId: NodeId.make("node-live"),
+                      kind: "user_input",
+                      status: "pending",
+                      createdAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                      resolvedAt: null,
+                      providerTurnId: null,
+                      nativeRequestRef: null,
+                      responseCapability: {
+                        type: "live",
+                        providerSessionId: scope.thread!.providerSessionId,
+                      },
+                    },
+                  ],
+                } as never),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  return { sequence: dispatched.length, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
 
 it.effect("refuses request_user_input_async when T4_CODEX_ASK_GUARD denies the card", () => {
   const dispatched: OrchestrationV2ServerCommand[] = [];
@@ -1343,6 +1443,14 @@ it.effect(
         matched: ["devbox-job"],
         unmatched: [],
       });
+
+      // t4 fork (AI-561): omitting taskIds with waiting=true (default) attaches to all running non-daemon tasks.
+      const omitted = yield* callWait({});
+      expect(omitted.isError).not.toBe(true);
+      expect(omitted.structuredContent).toEqual({
+        matched: ["running-task"],
+        unmatched: [],
+      });
     }).pipe(
       Effect.provide(
         layerOrchestratorToolkit.pipe(
@@ -1353,6 +1461,12 @@ it.effect(
               getThreadShell: (id) =>
                 Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { activeRunId: null })),
               awaitBackgroundTasks: ({ taskIds, awaited }) => {
+                if (taskIds.length === 0 && awaited) {
+                  return Effect.succeed({
+                    matched: ["running-task"],
+                    unmatched: [],
+                  });
+                }
                 if (taskIds.includes("fast-check")) {
                   return Effect.succeed({
                     matched: [],

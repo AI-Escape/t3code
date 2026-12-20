@@ -54,6 +54,8 @@ export interface T4DeliverInput {
   readonly notice?: boolean;
   readonly createdBy?: "agent" | "user" | "system";
   readonly creationSource?: "mcp" | "server" | "web";
+  /** t4 fork (AI-561): explicit messageId (e.g. `t4:brief-resume:<requestId>:<uuid>`). */
+  readonly messageId?: MessageId;
 }
 
 export interface T4DeliverResult {
@@ -241,7 +243,8 @@ const make = Effect.gen(function* () {
           (yield* hashes
             .digestHex(Digest.sha256, new TextEncoder().encode(target.id + ":" + input.deliveryKey))
             .pipe(Effect.mapError(fail("could not identify delivery"))));
-    const messageId = MessageId.make(key === undefined ? yield* uuid : `message:${key}`);
+    const messageId =
+      input.messageId ?? MessageId.make(key === undefined ? yield* uuid : `message:${key}`);
     if (input.stillCurrent && !(yield* input.stillCurrent)) {
       return yield* new T4DeliveryError({ message: "Release changed before delivery" });
     }

@@ -539,6 +539,7 @@ export const pendingBlockedAlerts = Effect.fn("t4.T4ReleaseAlert.pending")(funct
       options: content.options.map((o) => o.label),
       questionId: QUESTION_ID,
       multiSelect: false,
+      briefStatus: "ready" as const,
     });
   }
   return rows;
@@ -589,6 +590,7 @@ export const readBlockedAlertQuestion = Effect.fn("t4.T4ReleaseAlert.readQuestio
           options: content.options.map(({ label, description }) => ({ label, description })),
         },
       ],
+      briefStatus: "ready" as const,
       brief: {
         role: "assistant" as const,
         text: content.brief,

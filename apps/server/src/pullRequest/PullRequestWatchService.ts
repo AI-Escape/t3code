@@ -6,14 +6,17 @@ import {
   type PullRequestUnavailableError,
   type PullRequestWatchUntil,
 } from "@t3tools/contracts";
+import { parseGitRemoteRepository } from "@t3tools/shared/git";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   resolveTarget,
@@ -84,6 +87,7 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const pullRequests = yield* PullRequestService.PullRequestService;
   const random = yield* SecureRandom.SecureRandom;
+  const processRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
   // Calls are ordered as they arrive. A start must not register its watch after a later stop
   // for the same thread and pull request, or it would undo a stop that already returned.
   let lastCall = 0;
@@ -131,7 +135,40 @@ const make = Effect.gen(function* () {
     const project = yield* pullRequests
       .addressedProject(thread.projectId)
       .pipe(Effect.mapError((cause) => new PullRequestWatchFailedError({ cause })));
-    const target = yield* resolveTarget(input.target, project);
+    // t4 fork (AI-561): when only `number` is given and project.repositoryIdentity is missing,
+    // read the worktree/project's git `origin` remote so `watch_pull_request({ number })` works.
+    let targetInput = input.target;
+    if (
+      targetInput.url === undefined &&
+      targetInput.repository === undefined &&
+      targetInput.number !== undefined &&
+      project?.repositoryIdentity == null &&
+      Option.isSome(processRunner)
+    ) {
+      const cwd = thread.worktreePath ?? project?.workspaceRoot ?? null;
+      if (cwd !== null) {
+        const remote = yield* processRunner.value
+          .run({
+            command: "git",
+            args: ["remote", "get-url", "origin"],
+            cwd,
+            timeout: "5 seconds",
+            timeoutBehavior: "timedOutResult",
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (remote !== null && !remote.timedOut && remote.code === 0) {
+          const parsed = parseGitRemoteRepository(remote.stdout.trim());
+          if (parsed !== null) {
+            targetInput = {
+              ...targetInput,
+              repository: parsed.path,
+              ...(targetInput.host === undefined ? { host: parsed.host } : {}),
+            };
+          }
+        }
+      }
+    }
+    const target = yield* resolveTarget(targetInput, project);
     const callKey = `${thread.id}\u0000${threadPullRequestKeyOf(target)}`;
     if (!watching) stoppedBy.set(callKey, Math.max(stoppedBy.get(callKey) ?? 0, call));
     const watchedLink = (shell: OrchestrationV2ThreadShell) =>

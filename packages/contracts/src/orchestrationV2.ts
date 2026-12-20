@@ -4434,6 +4434,14 @@ const OrchestrationV2InternalCommand = Schema.Union([
     mcpCredentialId: TrimmedNonEmptyString,
     questions: Schema.NonEmptyArray(OrchestrationV2UserInputQuestion),
   }),
+  // t4 fork (AI-561): cancel open message-mode question card(s) without recording a user answer.
+  Schema.Struct({
+    type: Schema.Literal("runtime-request.withdraw"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: Schema.optional(RuntimeRequestId),
+    reason: Schema.optional(TrimmedNonEmptyString),
+  }),
   /** Internal so no client can mark a request saved without the value being stored. */
   Schema.Struct({
     type: Schema.Literal("secret_request.record"),

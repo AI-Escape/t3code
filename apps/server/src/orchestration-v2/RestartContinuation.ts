@@ -43,6 +43,9 @@ import {
 const CONTINUE_PROMPT =
   "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
 
+const OPEN_CARD_BRIEF_NOTE =
+  "Your open question card is still open on the dashboard, but your last turn was cut short before its full brief finished. Write the complete brief (including any required UI screenshots/videos for UI cards) as your final reply without reposting a duplicate card.";
+
 const REDELIVERY_NOTE = "T3 Code restarted before this message reached you, so it is sent again:";
 
 /** t4 fork: an unstarted run's own message, sent again (once more if a restart cut that too). */
@@ -297,7 +300,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const projection = yield* threads.getThreadRecords(
       input.threadId,
       ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
-      { messageIds: [messageId], turnItemTypes: ["secret_request"] },
+      { messageIds: [messageId], turnItemTypes: ["secret_request", "user_input_request"] },
     );
     if (
       !resolveProjectSettings(enabled, projection.thread.projectId).settings
@@ -409,8 +412,43 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       note.work.length === 0
         ? undefined
         : restartCancelledBackgroundWorkNote(note.work, input.cause);
-    const noteText =
-      t4Calls === "" ? workNote : workNote === undefined ? t4Calls : `${workNote}\n\n${t4Calls}`;
+    // t4 fork (AI-561): when the cut run (or its continuation ancestor) left a pending message-mode
+    // question card open, tell the resumed turn to finish its brief on the same card instead of reposting.
+    const sourceAncestors = new Set<RunId>([source.id]);
+    for (let cursor: OrchestrationV2Run | undefined = source; cursor !== undefined;) {
+      const parentId: RunId | undefined =
+        cursor.restartContinuationOfRunId ??
+        cursor.usageLimitContinuationOfRunId ??
+        cursor.manualContinuationOfRunId;
+      if (parentId === undefined || sourceAncestors.has(parentId)) break;
+      sourceAncestors.add(parentId);
+      cursor = projection.runs.find((candidate) => candidate.id === parentId);
+    }
+    const pendingMessageRequestIds = new Set(
+      projection.runtimeRequests
+        .filter(
+          (request) =>
+            request.status === "pending" &&
+            request.kind === "user_input" &&
+            request.responseCapability.type === "message",
+        )
+        .map((request) => request.id),
+    );
+    const cutOpenCard =
+      pendingMessageRequestIds.size > 0 &&
+      projection.turnItems.some(
+        (item) =>
+          item.type === "user_input_request" &&
+          pendingMessageRequestIds.has(item.requestId) &&
+          item.runId !== null &&
+          sourceAncestors.has(item.runId),
+      );
+    const noteParts = [
+      ...(workNote === undefined ? [] : [workNote]),
+      ...(t4Calls === "" ? [] : [t4Calls]),
+      ...(cutOpenCard ? [OPEN_CARD_BRIEF_NOTE] : []),
+    ];
+    const noteText = noteParts.length === 0 ? undefined : noteParts.join("\n\n");
     const text =
       noteText === undefined
         ? CONTINUE_PROMPT
