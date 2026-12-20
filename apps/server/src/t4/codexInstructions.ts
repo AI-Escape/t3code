@@ -1,5 +1,4 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
-// @effect-diagnostics nodeBuiltinImport:off -- small synchronous reads of local instruction files and models_cache.json.
+// oxlint-disable effecttsgo/node-builtin-import -- small synchronous reads of local instruction files and models_cache.json.
 /**
  * t4 fork (AI-200): strip conflicting autonomy/permission rules from Codex's base prompt, promote
  * t4/client/Codex/repo `AGENTS.md` to `role=developer`, and parse card-type prefixes on async titles.

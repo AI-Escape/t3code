@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary account state files.
+// oxlint-disable effecttsgo/node-builtin-import -- tests write temporary account state files.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

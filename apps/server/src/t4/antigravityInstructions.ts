@@ -1,5 +1,4 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
-// @effect-diagnostics nodeBuiltinImport:off -- small synchronous reads of local instruction files at session start.
+// oxlint-disable effecttsgo/node-builtin-import -- small synchronous reads of local instruction files at session start.
 /**
  * t4 fork (AI-230): send `/defaults/AGENTS.md` and `/client/AGENTS.md` via ACP `systemPrompt.append`
  * so Antigravity 1.5.24+ cannot drop them before workspace rules when a project exceeds the rules budget.

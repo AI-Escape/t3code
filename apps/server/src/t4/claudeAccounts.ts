@@ -3,9 +3,9 @@
  * `CLAUDE_CODE_OAUTH_TOKEN`; used-up marks persist in `state.json`, an unlisted account counts as
  * used up, and Fable's own weekly limit (AI-78) marks an account for Fable only.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- token files and a small state file, read synchronously at process start.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- token files and a small state file, read synchronously at process start.
 import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- token files and a small state file, read synchronously at process start.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- token files and a small state file, read synchronously at process start.
 import * as NodePath from "node:path";
 
 const MAIN_CLAUDE_ACCOUNT = "main";

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test makes real folders in a temp dir.
+// oxlint-disable effecttsgo/node-builtin-import -- the test makes real folders in a temp dir.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

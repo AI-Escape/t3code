@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary account state files.
-// @effect-diagnostics processEnvInEffect:off -- tests configure T4_*_ACCOUNTS env vars.
+// oxlint-disable effecttsgo/node-builtin-import -- tests write temporary account state files.
+// oxlint-disable effecttsgo/process-env-in-effect -- tests configure T4_*_ACCOUNTS env vars.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -45,7 +45,7 @@ import {
 } from "../mcp/McpToolAccess.testkit.ts";
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
-import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
 import {
   ThreadManagementService,
   type ThreadManagementServiceShape,

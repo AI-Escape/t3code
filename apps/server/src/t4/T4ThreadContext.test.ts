@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary host provenance files.
-// @effect-diagnostics processEnvInEffect:off -- tests set T4_SYSTEM_MESSAGES_FILE.
+// oxlint-disable effecttsgo/node-builtin-import -- tests write temporary host provenance files.
+// oxlint-disable effecttsgo/process-env-in-effect -- tests set T4_SYSTEM_MESSAGES_FILE.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

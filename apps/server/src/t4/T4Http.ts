@@ -37,7 +37,7 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
@@ -509,9 +509,7 @@ export const layer = Layer.mergeAll(
           Effect.flatMap((service) =>
             service._tag === "Some" ? service.value.watches : Effect.succeed([]),
           ),
-          Effect.flatMap((list) =>
-            Clock.currentTimeMillis.pipe(Effect.map((nowMs) => ({ list, nowMs }))),
-          ),
+          Effect.zipWith(Clock.currentTimeMillis, (list, nowMs) => ({ list, nowMs })),
           Effect.map(({ list, nowMs }) =>
             list.map((w) => ({
               // AI-177: the daily card's id, and whether it is past due there.

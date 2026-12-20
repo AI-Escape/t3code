@@ -242,25 +242,14 @@ const scheduleShape = (schema: ToolProperty | undefined): ToolProperty => {
   };
 };
 
-const launchShape = (properties: ToolProperties): ToolProperties => {
-  const workspace = properties.workspaceStrategy;
-  return {
-    ...properties,
-    attachments: objectArrayShape,
-    delegatedFrom: objectShape,
-    modelSelection: objectShape,
-    workflowRun: objectShape,
-    workspaceStrategy:
-      Predicate.isObject(workspace) && Predicate.isObject(workspace.properties)
-        ? {
-            ...workspace,
-            properties: Object.fromEntries(
-              Object.entries(workspace.properties).filter(([name]) => name !== "repositories"),
-            ),
-          }
-        : (workspace ?? objectShape),
-  };
-};
+const launchShape = (properties: ToolProperties): ToolProperties => ({
+  ...properties,
+  attachments: objectArrayShape,
+  delegatedFrom: objectShape,
+  modelSelection: objectShape,
+  workflowRun: objectShape,
+  workspaceStrategy: objectShape,
+});
 
 const antigravityDescriptions: Readonly<Record<string, string>> = {
   create_threads: "Create threads in this checkout. Use t3_thread_launch for a separate worktree.",
@@ -273,7 +262,8 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   schedule_task: "For a wake, set schedule.type to 'once' with delayMs. Update by id.",
   t3_handoff:
     "Send a handoff. Use check to find the release manager. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager.",
-  t3_thread_launch: "Launch a thread with its task in message.",
+  t3_thread_launch:
+    "Launch a thread with its task in message; workspaceStrategy: {type:'worktree', baseRef, branch}.",
   t3_thread_list:
     "List threads newest first. Use allProjects to search every project, cursor for the next page, and detail for model and timestamps. The t4 field includes state, handoffs, and linked issues.",
   t3_thread_organize:

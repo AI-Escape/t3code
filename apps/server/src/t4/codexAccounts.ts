@@ -4,10 +4,10 @@
  * `~/.codex`); used-up marks persist in `state.json`, and an unlisted or auth-less account counts
  * as used up.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- account list, auth claims, shadow symlinks and state file, read synchronously at process start.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- account list, auth claims, shadow symlinks and state file, read synchronously at process start.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- join account home and state paths.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- join account home and state paths.
 import * as NodePath from "node:path";
 
 import { ProviderSessionId } from "@t3tools/contracts";

@@ -3,12 +3,12 @@
  * path, so when a reply is final each existing `![alt](/tmp/....png)` is copied to
  * `~/artifacts/images/` (T4_DURABLE_IMAGES_DIR) and the link rewritten.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- small synchronous copies, once per finished reply.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- small synchronous copies, once per finished reply.
 import * as NodeCrypto from "node:crypto";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- small synchronous copies, once per finished reply.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- small synchronous copies, once per finished reply.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- small synchronous copies, once per finished reply.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- small synchronous copies, once per finished reply.
 import * as NodePath from "node:path";
 
 const TMP_IMAGE = /(!\[[^\]]*\]\(<?)(\/tmp\/[^)\s>]+?\.(?:png|jpe?g|gif|webp|svg))(>?\))/gi;
