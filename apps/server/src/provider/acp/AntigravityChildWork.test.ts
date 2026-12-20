@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- fixtures name transcript files by URL and seed sqlite summary DBs.
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 

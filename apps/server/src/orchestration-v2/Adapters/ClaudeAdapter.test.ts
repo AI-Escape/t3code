@@ -7607,13 +7607,10 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         awaited: true,
       });
       assert.deepStrictEqual(attachedAll.matched, ["dev-server", WAKE_TASK_ID]);
-      assert.deepStrictEqual(
-        marks(yield* nextRoster((t) => t.every((x) => x.awaited === true))),
-        [
-          ["dev-server", true, false],
-          [WAKE_TASK_ID, true, false],
-        ],
-      );
+      assert.deepStrictEqual(marks(yield* nextRoster((t) => t.every((x) => x.awaited === true))), [
+        ["dev-server", true, false],
+        [WAKE_TASK_ID, true, false],
+      ]);
       const releasedAgain = yield* awaitTasks({
         providerThread: h.providerThread,
         taskIds: [],

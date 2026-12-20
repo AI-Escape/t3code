@@ -1,6 +1,5 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 client and hook settings come from container env.
-// @effect-diagnostics nodeBuiltinImport:off -- short hook subprocess per held Plan card, outside adapter layers.
-// @effect-diagnostics globalTimers:off -- the hook's own kill timer, inside a plain Promise.
+// oxlint-disable effecttsgo/node-builtin-import -- short hook subprocess per held Plan card, outside adapter layers.
+// oxlint-disable effecttsgo/global-timers -- the hook's own kill timer, inside a plain Promise.
 /**
  * t4 fork (AI-552): hold new USA-RS message-mode cards containing a Plan until the asking turn's
  * complete final brief is available, then pass the full brief and questions (including option

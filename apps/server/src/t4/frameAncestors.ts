@@ -1,4 +1,3 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
 // t4 fork: upstream sends `frame-ancestors 'none'`, which blanks the t4 dashboard's phone frame.
 // T4_FRAME_ANCESTORS names the origins allowed to frame T3; every other site is still refused.
 // X-Frame-Options has no allow-list, so it is left out when origins are named.

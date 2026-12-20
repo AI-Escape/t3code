@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalDate:off
+// oxlint-disable effecttsgo/node-builtin-import -- t4 runtime helper
+// oxlint-disable effecttsgo/global-date -- t4 runtime helper
 /**
  * t4 fork (AI-216): client-scoped token and cost usage analytics (`GET /api/t4/usage`).
  * Filters shared Claude/Codex transcripts to this client's own sessions without reading events.
@@ -2235,6 +2235,7 @@ const make = Effect.gen(function* () {
             };
           }
         };
+        // oxlint-disable-next-line effecttsgo/promise-all-in-effect -- fixed worker pool capped at TRANSCRIPT_READ_CONCURRENCY inside Effect.promise.
         await Promise.all(
           Array.from({ length: Math.min(TRANSCRIPT_READ_CONCURRENCY, targets.length) }, worker),
         );

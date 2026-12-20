@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Node file identity and the cross-process lease protect a shared credential.
+// oxlint-disable effecttsgo/node-builtin-import -- Node file identity and the cross-process lease protect a shared credential.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -7,7 +7,6 @@ import { lock } from "proper-lockfile";
 import { ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 
 const tokenName = "antigravity-oauth-token";
 const privateMarkerName = ".t4-private-oauth";
@@ -336,7 +335,7 @@ export function makeAntigravitySharedLogin(input: {
         const name = filename === null ? null : filename.toString();
         if (name !== null && name !== tokenName) return;
         if (debounceTimer !== undefined) clearTimeout(debounceTimer);
-        // @effect-diagnostics-next-line globalTimers:off -- NodeFS.watch callback debounces outside Effect fibers and unrefs the timer.
+        // oxlint-disable-next-line effecttsgo/global-timers -- NodeFS.watch callback debounces outside Effect fibers and unrefs the timer.
         debounceTimer = setTimeout(() => {
           debounceTimer = undefined;
           triggerWatchSync();
@@ -509,14 +508,12 @@ export function makeAntigravitySharedLogin(input: {
           });
           const result = yield* task.pipe(
             Effect.tap(() => restoreLink),
-            Effect.onExit((exit) =>
-              Exit.isSuccess(exit)
-                ? Effect.void
-                : restoreLink.pipe(
-                    Effect.catch(() =>
-                      Effect.logWarning("Could not restore the shared Antigravity login link."),
-                    ),
-                  ),
+            Effect.onError(() =>
+              restoreLink.pipe(
+                Effect.catch(() =>
+                  Effect.logWarning("Could not restore the shared Antigravity login link."),
+                ),
+              ),
             ),
           );
           yield* clearLogin(stamp);

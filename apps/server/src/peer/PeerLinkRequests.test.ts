@@ -1379,4 +1379,3 @@ it.live("stopping the thread closes its open secret card", () =>
     }),
   ),
 );
-

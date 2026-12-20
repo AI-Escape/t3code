@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test uses a temporary account state directory.
+// oxlint-disable effecttsgo/node-builtin-import -- the test uses a temporary account state directory.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

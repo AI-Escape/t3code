@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test writes images in temp folders.
+// oxlint-disable effecttsgo/node-builtin-import -- the test writes images in temp folders.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary Codex account homes and rollout files.
-// @effect-diagnostics processEnvInEffect:off -- tests set T4_CODEX_ACCOUNTS_FILE around each case.
+// oxlint-disable effecttsgo/node-builtin-import -- tests write temporary Codex account homes and rollout files.
+// oxlint-disable effecttsgo/process-env-in-effect -- tests set T4_CODEX_ACCOUNTS_FILE around each case.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

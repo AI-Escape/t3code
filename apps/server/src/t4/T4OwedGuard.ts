@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- reads local t4 escalation cache file.
-// @effect-diagnostics processEnvInEffect:off -- escalation cache path may be overridden by env.
+// oxlint-disable effecttsgo/node-builtin-import -- reads local t4 escalation cache file.
 /**
  * t4 fork: recover cleanly idle threads that owe an open handoff with zero real wake sources.
  * Nudges once at 30m per handoff fingerprint and notifies non-RM senders once 90m later.

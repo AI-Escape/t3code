@@ -2,7 +2,7 @@
  * t4 fork (AI-442): read-only host-verified `(threadId, messageId)` provenance map.
  * Missing, unreadable, oversized, or malformed files fail closed (empty map).
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- small read-only host-verified provenance file.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- small read-only host-verified provenance file.
 import * as NodeFS from "node:fs";
 
 const DEFAULT_SYSTEM_MESSAGES_FILE = "/client/.t4-system-messages.json";

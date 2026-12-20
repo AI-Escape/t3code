@@ -1,6 +1,5 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
-// @effect-diagnostics nodeBuiltinImport:off -- short hook process per question, outside the adapter's layers.
-// @effect-diagnostics globalTimers:off -- the hook's own kill timer, inside a plain Promise.
+// oxlint-disable effecttsgo/node-builtin-import -- short hook process per question, outside the adapter's layers.
+// oxlint-disable effecttsgo/global-timers -- the hook's own kill timer, inside a plain Promise.
 /**
  * t4 fork (AI-172, AI-200): Codex and MCP async questions get the card checks Claude gets from
  * t4's PreToolUse hooks (`defaults/lib/t4-rules-hook` and `defaults/lib/claude-ui-gate`, named as

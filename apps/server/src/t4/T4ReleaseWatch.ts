@@ -1,4 +1,4 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
+// oxlint-disable effecttsgo/process-env-in-effect -- t4 settings come from the client container's env.
 /**
  * t4 fork (AI-177): marks a queued or waited-on PR shipped once a successful production deploy
  * contains its merge commit. The guard uses the same merge evidence for daily reminders.

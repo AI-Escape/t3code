@@ -388,9 +388,9 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           Object.keys(original.inputSchema.properties ?? {}),
         );
       }
-      expect(compact.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0)).toBeLessThanOrEqual(
-        32_000,
-      );
+      expect(
+        compact.reduce((sum, tool) => sum + antigravityToolBytes(tool), 0),
+      ).toBeLessThanOrEqual(32_000);
       // t4 fork: the catalog-wide pass must keep the editor's wording ahead of short built-ins.
       const edited = compactAntigravityTools(
         tools,

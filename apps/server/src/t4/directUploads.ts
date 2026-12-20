@@ -1,4 +1,3 @@
-// @effect-diagnostics processEnvInEffect:off -- t4 settings come from the client container's env.
 // t4 fork: in t4 containers, host Tailscale Serve proxies over Docker's bridge (RFC1918),
 // so upstream's isDirectRouteRequest rejects >50 MB uploads even though no tunnel sits in front.
 // Requests carrying `cf-ray` (Cloudflare Tunnel) still follow the 50 MB tunnel cap.

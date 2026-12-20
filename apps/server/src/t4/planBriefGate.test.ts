@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests run real hook scripts in a temp folder.
-// @effect-diagnostics processEnvInEffect:off -- Plan gate toggles and hook paths come from env.
+// oxlint-disable effecttsgo/node-builtin-import -- tests run real hook scripts in a temp folder.
+// oxlint-disable effecttsgo/process-env-in-effect -- Plan gate toggles and hook paths come from env.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

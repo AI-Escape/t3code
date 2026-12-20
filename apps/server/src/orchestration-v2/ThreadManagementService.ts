@@ -2118,17 +2118,17 @@ const make = Effect.gen(function* () {
           awaited: input.awaited,
           needsUserAction,
         })
-      .pipe(
-        Effect.timeout("15 seconds"),
-        Effect.mapError(
-          (cause) =>
-            new ThreadManagementBackgroundWaitError({
-              threadId: input.threadId,
-              reason: "failed",
-              cause,
-            }),
-        ),
-      );
+        .pipe(
+          Effect.timeout("15 seconds"),
+          Effect.mapError(
+            (cause) =>
+              new ThreadManagementBackgroundWaitError({
+                threadId: input.threadId,
+                reason: "failed",
+                cause,
+              }),
+          ),
+        );
     if (input.awaited && matched.length === 0 && !alreadyCompleted?.length) {
       return yield* new ThreadManagementBackgroundWaitError({
         threadId: input.threadId,

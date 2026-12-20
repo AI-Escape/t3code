@@ -509,9 +509,7 @@ export const layer = Layer.mergeAll(
           Effect.flatMap((service) =>
             service._tag === "Some" ? service.value.watches : Effect.succeed([]),
           ),
-          Effect.flatMap((list) =>
-            Clock.currentTimeMillis.pipe(Effect.map((nowMs) => ({ list, nowMs }))),
-          ),
+          Effect.zipWith(Clock.currentTimeMillis, (list, nowMs) => ({ list, nowMs })),
           Effect.map(({ list, nowMs }) =>
             list.map((w) => ({
               // AI-177: the daily card's id, and whether it is past due there.

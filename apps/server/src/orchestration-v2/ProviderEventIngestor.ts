@@ -432,40 +432,35 @@ export const layer: Layer.Layer<
         const requests = open.runtimeRequests.filter((request) => requestIds.has(request.id));
         const nodeIds = new Set(requests.map((request) => request.nodeId));
         const now = yield* DateTime.now;
-        const events: Array<OrchestrationV2DomainEvent> = [];
-        for (const request of requests) {
-          events.push(
-            yield* makeDomainEvent(input, {
-              type: "runtime-request.updated",
-              threadId: item.threadId,
-              nodeId: request.nodeId,
-              payload: { ...request, status: "cancelled", resolvedAt: now },
-            }),
-          );
-        }
-        for (const node of open.nodes.filter((candidate) => nodeIds.has(candidate.id))) {
-          events.push(
-            yield* makeDomainEvent(input, {
+        const requestEvents = yield* Effect.forEach(requests, (request) =>
+          makeDomainEvent(input, {
+            type: "runtime-request.updated",
+            threadId: item.threadId,
+            nodeId: request.nodeId,
+            payload: { ...request, status: "cancelled", resolvedAt: now },
+          }),
+        );
+        const nodeEvents = yield* Effect.forEach(
+          open.nodes.filter((candidate) => nodeIds.has(candidate.id)),
+          (node) =>
+            makeDomainEvent(input, {
               type: "node.updated",
               threadId: item.threadId,
               nodeId: node.id,
               runId: node.runId,
               payload: { ...node, status: "cancelled", completedAt: now },
             }),
-          );
-        }
-        for (const duplicate of duplicates) {
-          events.push(
-            yield* makeDomainEvent(input, {
-              type: "turn-item.updated",
-              threadId: item.threadId,
-              nodeId: duplicate.nodeId,
-              runId: duplicate.runId,
-              payload: { ...duplicate, status: "cancelled", completedAt: now, updatedAt: now },
-            }),
-          );
-        }
-        return events;
+        );
+        const duplicateEvents = yield* Effect.forEach(duplicates, (duplicate) =>
+          makeDomainEvent(input, {
+            type: "turn-item.updated",
+            threadId: item.threadId,
+            nodeId: duplicate.nodeId,
+            runId: duplicate.runId,
+            payload: { ...duplicate, status: "cancelled", completedAt: now, updatedAt: now },
+          }),
+        );
+        return [...requestEvents, ...nodeEvents, ...duplicateEvents];
       },
     );
 

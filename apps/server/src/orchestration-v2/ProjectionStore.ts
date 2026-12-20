@@ -12670,7 +12670,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         >;
       }) {
         const { row, itemCount, providerThreadsByThreadId, pendingTurnItemsByThreadId } = input;
-        const thread = yield* decodeThreadPayload(row.payload_json);
+        const thread = yield* decodeThreadRowPayload(row);
         const latestUserAuthoredMessageAt =
           row.latest_user_authored_message_at === null
             ? null

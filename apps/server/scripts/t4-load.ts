@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalConsole:off globalDate:off globalFetch:off globalRandom:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-console, effecttsgo/global-date, effecttsgo/global-fetch, effecttsgo/global-random -- standalone load generator script.
 /**
  * t4 fork (AI-176): one T3 server on a fresh `VACUUM INTO` copy of a real database, polled like
  * t4's dashboard, with N replay sessions; per stage, main-thread CPU, read latency and a profile.

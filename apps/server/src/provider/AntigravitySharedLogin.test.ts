@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests assert real POSIX symlink replacement semantics.
+// oxlint-disable effecttsgo/node-builtin-import -- tests assert real POSIX symlink replacement semantics.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";

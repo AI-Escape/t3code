@@ -182,8 +182,6 @@ import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
  */
 export const T4_TOP_LEVEL_WAIT_NEXT =
   "It reports back with t3_handoff, and that wakes you: end your turn now instead of waiting again. While you wait here, messages to you wait too - a handoff that answers you is held until your turn ends.";
-const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
-const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
 const TASK_WAKE_EVENTS = [
   { thread: "parent", eventType: "subagent.updated" },
   { thread: "child", eventType: "run.updated" },
@@ -1191,10 +1189,7 @@ export function scheduledTaskRows(tasks: ReadonlyArray<OrchestratorMcpScheduledT
       nextRunAt: task.nextRunAt,
       lastRunStatus: task.lastRunStatus,
       ...(task.heldReason === undefined ? {} : { heldReason: task.heldReason }),
-      promptPreview: prompt.slice(
-        0,
-        textPageEnd(prompt, 0, SCHEDULED_TASK_PROMPT_PREVIEW_CHARS),
-      ),
+      promptPreview: prompt.slice(0, textPageEnd(prompt, 0, SCHEDULED_TASK_PROMPT_PREVIEW_CHARS)),
       promptLength: prompt.length,
       ...(task.blockedByPolicy === undefined ? {} : { blockedByPolicy: task.blockedByPolicy }),
     };

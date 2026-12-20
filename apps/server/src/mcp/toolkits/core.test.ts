@@ -648,15 +648,15 @@ if ((data.tool_input?.questions ?? []).some((q) => q.header === "UI")) {
 `,
     );
     yield* fileSystem.chmod(hook, 0o755);
-    // @effect-diagnostics-next-line processEnvInEffect:off
+    // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
     const previous = process.env.T4_CODEX_ASK_GUARD;
-    // @effect-diagnostics-next-line processEnvInEffect:off
+    // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
     process.env.T4_CODEX_ASK_GUARD = hook;
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
-        // @effect-diagnostics-next-line processEnvInEffect:off
+        // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
         if (previous === undefined) delete process.env.T4_CODEX_ASK_GUARD;
-        // @effect-diagnostics-next-line processEnvInEffect:off
+        // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
         else process.env.T4_CODEX_ASK_GUARD = previous;
       }),
     );
@@ -1836,7 +1836,9 @@ it.effect("t3_thread_list counts off-page handoffs without loading unrelated ses
     expect(empty.structuredContent).toMatchObject({ total: 4, threads: [] });
     expect(reads).toHaveLength(2);
   }).pipe(
-    Effect.provide(layerOrchestratorServer({ wrapThreads: () => threads }).pipe(Layer.provideMerge(ledger))),
+    Effect.provide(
+      layerOrchestratorServer({ wrapThreads: () => threads }).pipe(Layer.provideMerge(ledger)),
+    ),
   );
 });
 

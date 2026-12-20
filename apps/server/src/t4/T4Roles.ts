@@ -1,4 +1,3 @@
-// @effect-diagnostics processEnvInEffect:off -- trigger commands run with the container's env.
 /**
  * t4 fork (AI-140): standing roles - pinned threads that never settle, woken by check-ins
  * (scheduled tasks bound to the thread) and by triggers: commands printing new items as

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests write temporary escalation cache files.
+// oxlint-disable effecttsgo/node-builtin-import -- tests write temporary escalation cache files.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

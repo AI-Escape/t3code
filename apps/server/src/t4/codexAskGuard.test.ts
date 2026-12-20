@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test runs a real hook script in a temp folder.
-// @effect-diagnostics processEnvInEffect:off - the guard reads its script from the env.
+// oxlint-disable effecttsgo/node-builtin-import -- the test runs a real hook script in a temp folder.
+// oxlint-disable effecttsgo/process-env-in-effect -- the guard reads its script from the env.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
