@@ -26,6 +26,8 @@ import {
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
   OrchestratorMcpTaskStatusInput,
+  OrchestrationV2ForceStopThreadResult,
+  OrchestratorMcpThreadForceStopInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListInput,
@@ -157,6 +159,7 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
     // Agents pass one id as `taskId` often enough to accept it.
     taskId: Schema.optional(TrimmedNonEmptyString),
     waiting: Schema.optional(Schema.Boolean),
+    needsUserAction: Schema.optional(Schema.Boolean),
   }),
   success: Schema.Struct({
     matched: Schema.Array(Schema.String),
@@ -207,8 +210,7 @@ const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   .annotate(Tool.Idempotent, true);
 
 const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
-  description:
-    "Delete one scheduled task by `scheduledTaskId`. It stops at once. To pause instead, use `schedule_task` with `enabled=false`.",
+  description: "Delete a scheduled task now. To pause, use `schedule_task` with `enabled=false`.",
   parameters: OrchestratorMcpDeleteScheduledTaskInput,
   success: OrchestratorMcpDeleteScheduledTaskResult,
   failure: OrchestratorMcpFailure,
@@ -332,6 +334,19 @@ const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   .annotate(Tool.Title, "Interrupt a T3 thread")
   .annotate(Tool.Destructive, true);
 
+const ThreadForceStopTool = Tool.make("t3_thread_force_stop", {
+  description:
+    "Force stop a thread's specified run after it ignores Stop. Can kill the thread's agent process. Use only when the user asks to force stop. For a delegate, use `task_cancel`.",
+  parameters: OrchestratorMcpThreadForceStopInput,
+  success: OrchestrationV2ForceStopThreadResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Force stop a T3 thread")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromThreads);
+
 const ThreadHandoffTool = Tool.make("t3_thread_handoff", {
   description:
     "Move THIS thread with its code and edits. Call this even if the destination is unlinked or unknown: the move card handles linking. Stop at a safe point when the user is leaving. `environmentId` suggests a machine. Call this instead of asking in chat, then end your turn. Put remaining work in `continuationPrompt`.",
@@ -406,6 +421,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadSendTool,
   ThreadWaitTool,
   ThreadInterruptTool,
+  ThreadForceStopTool,
   EnvironmentLinksTool,
   EnvironmentLinkTool,
   EnvironmentUnlinkTool,
