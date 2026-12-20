@@ -210,9 +210,14 @@ const parseIssue = (input: {
   return Effect.succeed({ provider: "linear", identifier, url: input.url ?? null });
 };
 
-/** An owner's handoff to the release manager queues the PR it names (AI-71). */
+/** An owner's handoff to the release manager queues the PR it names (AI-71, AI-558). */
 const queueHandedOffPr = Effect.fn("t4.queueHandedOffPr")(function* (me: Shell, body: string) {
-  const pr = prOfHandoff(body);
+  const linkedPrs = new Set(
+    threadPullRequestsOf(me)
+      .filter((link) => link.source !== "stack-dismissed")
+      .map((link) => link.number),
+  );
+  const pr = T4Releases.releasePrForOwner(body, linkedPrs);
   if (pr === undefined) return undefined;
   const store = yield* T4Store.T4Store;
   yield* store
@@ -425,23 +430,56 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       ? yield* T4Releases.releaseManagerBriefFor(target, world, ask ? me : undefined)
       : "";
   const header = rmBrief + handoffHeader(me, labels) + userWord;
-  const footer =
-    ask && !toReleaseManager
-      ? `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.`
-      : "";
-  // done + ask replaces the inbound entry. Keep its PR when the reply omits
-  // it, or when the PR is beyond the first line saved in the ledger.
+  // done + ask replaces the inbound entry. Keep the owner's PR when the reply omits it, mentions
+  // another PR earlier in prose, or places it past the 160-character summary cap.
   const replyTo =
-    meIsRm && done && ask
-      ? world.live.find((entry) => entry.fromThreadId === target?.id && entry.toThreadId === me.id)
+    meIsRm && ask && target !== undefined
+      ? ((done
+          ? world.live.find(
+              (entry) => entry.fromThreadId === target.id && entry.toThreadId === me.id,
+            )
+          : undefined) ??
+        world.live.find((entry) => entry.fromThreadId === me.id && entry.toThreadId === target.id))
       : undefined;
+  const targetOwnedPrs =
+    meIsRm && ask && target !== undefined
+      ? new Set<number>([
+          ...(yield* store
+            .releaseQueue({ projectId: target.projectId, ownerThreadId: target.id })
+            .pipe(Effect.orElseSucceed(() => [])))
+            .filter((row) => row.state !== "shipped")
+            .map((row) => row.pr),
+          ...threadPullRequestsOf(target)
+            .filter((link) => link.source !== "stack-dismissed")
+            .map((link) => link.number),
+        ])
+      : new Set<number>();
   const releasePr =
-    meIsRm && ask ? (prOfHandoff(body) ?? prOfHandoff(replyTo?.summary ?? "")) : queuedPr;
+    meIsRm && ask ? T4Releases.releasePrForOwner(body, targetOwnedPrs, replyTo?.summary) : queuedPr;
   const firstLine = (body.split("\n")[0] ?? "").slice(0, 160);
   const summary =
     releasePr && prOfHandoff(firstLine) !== releasePr
       ? `PR #${releasePr} ${firstLine}`.slice(0, 160)
       : firstLine;
+  const unwatchedPr =
+    meIsRm && ask && target !== undefined
+      ? threadPullRequestsOf(target).find(
+          (link) =>
+            link.source !== "stack-dismissed" &&
+            link.watch === undefined &&
+            link.snapshot?.state !== "merged" &&
+            link.snapshot?.state !== "closed" &&
+            (releasePr === undefined ? targetOwnedPrs.has(link.number) : link.number === releasePr),
+        )
+      : undefined;
+  const unwatchedNote =
+    unwatchedPr === undefined
+      ? ""
+      : `\nNote: PR #${unwatchedPr.number} is not currently watched (t4 stopped watching it when you handed off). Call \`watch_pull_request\` after you push so CI wakes you.`;
+  const footer =
+    ask && !toReleaseManager
+      ? `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
+      : "";
 
   if (target === undefined) {
     // No release manager yet: start one with this handoff as its first turn.

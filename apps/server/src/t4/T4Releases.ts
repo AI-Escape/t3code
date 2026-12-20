@@ -19,11 +19,44 @@ import { ago, hasBlockingRuntimeRequest, isRetired, isSnoozed, shortId } from ".
 
 type Row = T4Store.T4ReleaseRow;
 
-/** The PR an owner's handoff names: a pull-request URL, else the first `#123`. */
-export const prOfHandoff = (body: string): number | undefined => {
-  const match = /\/pull\/(\d+)/.exec(body) ?? /(?:^|[^\w&])#(\d{1,6})\b/.exec(body);
-  const pr = match === null ? Number.NaN : Number(match[1]);
-  return Number.isInteger(pr) && pr > 0 ? pr : undefined;
+/**
+ * Every unique positive PR number a handoff names: pull-request URLs first, then `#123` or `PR 123`
+ * references in order (AI-558). Preserves `prOfHandoff(body) === prsOfHandoff(body)[0]`.
+ */
+export const prsOfHandoff = (body: string): ReadonlyArray<number> => {
+  const seen = new Set<number>();
+  const add = (raw: string | undefined) => {
+    const pr = raw === undefined ? Number.NaN : Number(raw);
+    if (Number.isInteger(pr) && pr > 0) seen.add(pr);
+  };
+  for (const match of body.matchAll(/\/pull\/(\d{1,6})\b/g)) {
+    add(match[1]);
+  }
+  for (const match of body.matchAll(/(?:^|[^\w&])#(\d{1,6})\b|\bPR\s+#?(\d{1,6})\b/gi)) {
+    add(match[1] ?? match[2]);
+  }
+  return [...seen];
+};
+
+/** The PR an owner's handoff names: a pull-request URL, else the first `#123` or `PR 123`. */
+export const prOfHandoff = (body: string): number | undefined => prsOfHandoff(body)[0];
+
+/**
+ * Pick the PR a release handoff targets for this owner: prefers any PR mentioned in `body` (then
+ * `fallbackSummary`) that belongs to this owner over unrelated PRs mentioned earlier in prose.
+ */
+export const releasePrForOwner = (
+  body: string,
+  ownedPrs: ReadonlySet<number>,
+  fallbackSummary?: string,
+): number | undefined => {
+  const bodyPrs = prsOfHandoff(body);
+  const ownedInBody = bodyPrs.find((pr) => ownedPrs.has(pr));
+  if (ownedInBody !== undefined) return ownedInBody;
+  const fallbackPrs = fallbackSummary ? prsOfHandoff(fallbackSummary) : [];
+  const ownedInFallback = fallbackPrs.find((pr) => ownedPrs.has(pr));
+  if (ownedInFallback !== undefined) return ownedInFallback;
+  return bodyPrs[0] ?? fallbackPrs[0];
 };
 
 const LISTED = 8;
