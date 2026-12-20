@@ -663,18 +663,24 @@ export const anotherCodexAccountFree = (
   );
 };
 
+/** Earliest reset across configured Codex accounts with credentials. Zero or a past time means a seat is available. */
+export const codexAccountsBlockedUntil = (env: NodeJS.ProcessEnv = process.env): number => {
+  const entries = accountList(env);
+  if (entries === null || entries.length === 0) return 0;
+  const marks = loadState(env);
+  let earliest = Infinity;
+  for (const entry of entries) {
+    if (!entryHasCredentials(entry, env)) continue;
+    earliest = Math.min(earliest, marks.get(entry.key) ?? 0);
+  }
+  return earliest;
+};
+
 /** Whether every configured Codex account with credentials is used up; false without t4 accounts. */
 export const everyCodexAccountUsedUp = (
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
-): boolean => {
-  const entries = accountList(env);
-  if (entries === null || entries.length === 0) return false;
-  const marks = loadState(env);
-  return entries.every(
-    (entry) => !entryHasCredentials(entry, env) || (marks.get(entry.key) ?? 0) > nowMs,
-  );
-};
+): boolean => codexAccountsBlockedUntil(env) > nowMs;
 
 /** Test hook: forget cached account list, state, and shadow home memoization. */
 export const resetCodexAccountState = (): void => {

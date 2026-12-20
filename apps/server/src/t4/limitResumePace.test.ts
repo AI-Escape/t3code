@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { limitRecoveryCommands } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import type { ProjectionLimitRecoveryCandidate } from "../orchestration-v2/ProjectionStore.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
+import { markCodexAccountExhausted, resetCodexAccountState } from "./codexAccounts.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
 
 const MIN = 60_000;
@@ -46,11 +47,14 @@ const resumed = ({ commands }: ReturnType<typeof limitRecoveryCommands>) =>
 beforeEach(() => {
   vi.stubEnv("T4_CLAUDE_ACCOUNTS_FILE", undefined);
   vi.stubEnv("T4_CLAUDE_ACCOUNTS", undefined);
+  vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", undefined);
+  vi.stubEnv("T4_CODEX_ACCOUNTS_STATE", undefined);
 });
 
 afterEach(() => {
   vi.unstubAllEnvs();
   resetClaudeAccountState();
+  resetCodexAccountState();
   resetResumePace();
 });
 
@@ -81,6 +85,47 @@ describe("t4 limit resume pace", () => {
       expect(resumed(ready)).toEqual(["thread:d", "thread:e"]);
       expect(ready.blockedUntil).toBe(free + MIN);
       expect(resumed(limitRecoveryCommands([fable], true, free + MIN))).toEqual(["thread:f"]);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("holds queued Codex retries while every configured Codex account is exhausted", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "resume-pace-codex-"));
+    try {
+      const seatHome = NodePath.join(dir, "fleet-1");
+      NodeFS.mkdirSync(seatHome, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(seatHome, "auth.json"),
+        JSON.stringify({ OPENAI_API_KEY: "test-key" }),
+      );
+      const accountsFile = NodePath.join(dir, "accounts.json");
+      NodeFS.writeFileSync(
+        accountsFile,
+        JSON.stringify({ accounts: [{ key: "fleet-1", home: seatHome }] }),
+      );
+      vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", accountsFile);
+      vi.stubEnv("T4_CODEX_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
+      resetCodexAccountState();
+
+      const codexStopped = (id: string, stoppedAt: number) => ({
+        ...stopped(id, stoppedAt),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.2-sol",
+        },
+      });
+      const retry = RESET + 5 * MIN;
+      const free = RESET + 30 * MIN;
+      markCodexAccountExhausted("fleet-1", free, retry);
+
+      const waiting = [codexStopped("b", RESET - 10 * MIN), codexStopped("a", RESET - 20 * MIN)];
+      const held = limitRecoveryCommands(waiting, true, retry);
+      expect(resumed(held)).toEqual([]);
+      expect(held.blockedUntil).toBe(free);
+
+      const ready = limitRecoveryCommands(waiting, true, free);
+      expect(resumed(ready)).toEqual(["thread:a", "thread:b"]);
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

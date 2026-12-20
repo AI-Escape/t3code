@@ -39,12 +39,14 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
-import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "./claudeAccounts.ts";
-import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "./codexAccounts.ts";
+import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
+import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
+import { isThreadProviderBlocked } from "./limitCapacity.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import { factsFor } from "./T4Facts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
+import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Roles from "./T4Roles.ts";
@@ -187,51 +189,16 @@ const body = <S extends Schema.Top>(schema: S) =>
   );
 
 /** `limited_threads()`: open threads stopped on a usage limit, release managers first, oldest stop first. */
-/**
- * Skip threads whose provider/model has every account used up while another provider or model can
- * still run (e.g. Fable's own weekly limit, AI-78, or Claude blocked while a Codex account freed
- * up): otherwise they would only fail again and stop the resumes behind them.
- */
-const blockedForItsModel = (thread: Shell, nowMs: number, anyProviderFree: boolean) => {
-  if (thread.providerInstanceId === CLAUDE_INSTANCE_ID) {
-    return (
-      everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model) &&
-      (!everyClaudeAccountUsedUp(nowMs, process.env, null) || anyProviderFree)
-    );
-  }
-  if (thread.providerInstanceId === CODEX_INSTANCE_ID) {
-    return everyCodexAccountUsedUp(nowMs, process.env) && anyProviderFree;
-  }
-  return limitStillOn(thread, nowMs);
-};
-
-/**
- * t4 (AI-539): a provider t4 has one account for (Antigravity) refuses until the reset it named,
- * and T3's limit recovery resumes the thread then. A free Claude seat set off this sweep every
- * 15 minutes, and each probe failed again and moved the thread back to the top of Sessions.
- */
-const limitStillOn = (thread: Shell, nowMs: number) => {
-  const resetMs = thread.usageLimitResetAt == null ? NaN : Date.parse(thread.usageLimitResetAt);
-  return Number.isFinite(resetMs) && resetMs > nowMs;
-};
-
-const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape, nowMs: number) => {
-  const candidates = world.threads.filter(
-    (thread) =>
-      thread.archivedAt === null &&
-      !isSettled(thread) &&
-      thread.status === "failed" &&
-      thread.lastErrorClass === "usage_limit",
-  );
-  const anyProviderFree = candidates.some((thread) =>
-    thread.providerInstanceId === CLAUDE_INSTANCE_ID
-      ? !everyClaudeAccountUsedUp(nowMs, process.env, thread.modelSelection.model)
-      : thread.providerInstanceId === CODEX_INSTANCE_ID
-        ? !everyCodexAccountUsedUp(nowMs, process.env)
-        : !limitStillOn(thread, nowMs),
-  );
-  return candidates
-    .filter((thread) => !blockedForItsModel(thread, nowMs, anyProviderFree))
+const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape, nowMs: number) =>
+  world.threads
+    .filter(
+      (thread) =>
+        thread.archivedAt === null &&
+        !isSettled(thread) &&
+        thread.status === "failed" &&
+        thread.lastErrorClass === "usage_limit" &&
+        !isThreadProviderBlocked(thread, nowMs, process.env),
+    )
     .toSorted((left, right) => {
       const rm =
         Number(!ledger.isReleaseManager(world, left)) -
@@ -241,7 +208,6 @@ const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape,
         t.latestRunCompletedAt == null ? 0 : DateTime.toEpochMillis(t.latestRunCompletedAt);
       return at(left) - at(right);
     });
-};
 
 const RESUME_NOTE =
   "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset. Re-read " +
@@ -261,8 +227,7 @@ const stillWaiting = (queued: Shell, fresh: Shell | null, nowMs: number): fresh 
   !isSnoozed(fresh, nowMs) &&
   fresh.pendingRuntimeRequest === null &&
   !(fresh.limitRecovery?.runId === fresh.latestRunId && !fresh.limitRecovery.autoResume) &&
-  (fresh.providerInstanceId !== CLAUDE_INSTANCE_ID ||
-    !everyClaudeAccountUsedUp(nowMs, process.env, fresh.modelSelection.model));
+  !isThreadProviderBlocked(fresh, nowMs, process.env);
 
 export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
   thread: Shell,
@@ -281,8 +246,11 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
     const nowMs = yield* Clock.currentTimeMillis;
     if (!stillWaiting(thread, fresh, nowMs)) return false;
     if (!takeResumeSlot(nowMs, pace)) continue;
-    // A due Claude retry can race the scheduled worker. Use its guarded command and identity.
-    if (fresh.providerInstanceId === CLAUDE_INSTANCE_ID) {
+    // A due Claude or Codex retry can race the scheduled worker. Use its guarded command and identity.
+    if (
+      fresh.providerInstanceId === CLAUDE_INSTANCE_ID ||
+      fresh.providerInstanceId === CODEX_INSTANCE_ID
+    ) {
       const due = limitRecoveryCommand(fresh, true, nowMs);
       if (due?.type === "message.dispatch")
         return yield* threads.dispatch(due).pipe(Effect.isSuccess);
@@ -585,6 +553,21 @@ export const layer = Layer.mergeAll(
         }
         pendingByThread.set(thread.id, { key, at: now, rows: pending });
         all.push(...pending);
+      }
+
+      // t4 fork (AI-556): append server-managed blocked-release-manager alert cards.
+      const storeOpt = yield* Effect.serviceOption(T4Store.T4Store);
+      const ledgerOpt = yield* Effect.serviceOption(T4Ledger.T4Ledger);
+      if (Option.isSome(storeOpt) && Option.isSome(ledgerOpt)) {
+        const projectsOpt = yield* Effect.serviceOption(Project.ProjectService);
+        const rmAlerts = yield* T4ReleaseAlert.pendingBlockedAlerts({
+          threads: snapshot.threads,
+          store: storeOpt.value,
+          ledger: ledgerOpt.value,
+          projects: projectsOpt,
+          now,
+        });
+        all.push(...rmAlerts);
       }
 
       return json({ pending: all });
@@ -1003,6 +986,26 @@ export const layer = Layer.mergeAll(
       const threadId = ThreadId.make(params.threadId ?? "");
       const thread = yield* threads.getThreadShell(threadId);
       if (thread === null) return json({ error: "thread not found" }, 404);
+      const readRmAlert = Effect.fnUntraced(function* (wantedRequestId: string | null) {
+        const storeOpt = yield* Effect.serviceOption(T4Store.T4Store);
+        const ledgerOpt = yield* Effect.serviceOption(T4Ledger.T4Ledger);
+        if (Option.isNone(storeOpt) || Option.isNone(ledgerOpt)) return null;
+        const projectsOpt = yield* Effect.serviceOption(Project.ProjectService);
+        return yield* T4ReleaseAlert.readBlockedAlertQuestion({
+          thread,
+          requestId: wantedRequestId,
+          store: storeOpt.value,
+          ledger: ledgerOpt.value,
+          projects: projectsOpt,
+          now: yield* Clock.currentTimeMillis,
+        });
+      });
+      if (T4ReleaseAlert.isRmBlockedRequestId(requestId)) {
+        const alertQuestion = yield* readRmAlert(requestId);
+        return alertQuestion === null
+          ? json({ error: "that question is no longer open" }, 409)
+          : json(alertQuestion);
+      }
       const records = yield* threads.getProjectThreadRecords(
         { projectId: thread.projectId, threadId },
         ["turnItems", "runtimeRequests"],
@@ -1012,7 +1015,13 @@ export const layer = Layer.mergeAll(
         (candidate) =>
           candidate.status === "pending" && (requestId === null || candidate.id === requestId),
       );
-      if (open === undefined) return json({ error: "that question is no longer open" }, 409);
+      if (open === undefined) {
+        if (requestId === null) {
+          const alertQuestion = yield* readRmAlert(null);
+          if (alertQuestion !== null) return json(alertQuestion);
+        }
+        return json({ error: "that question is no longer open" }, 409);
+      }
       const item = records.turnItems.find(
         (candidate) => candidate.type === "user_input_request" && candidate.requestId === open.id,
       );
@@ -1175,10 +1184,29 @@ export const layer = Layer.mergeAll(
     Effect.gen(function* () {
       const input = yield* body(AnswerBody);
       const threads = yield* ThreadManagementService.ThreadManagementService;
-      const crypto = yield* SecureRandom.SecureRandom;
       const threadId = ThreadId.make(params.threadId ?? "");
       const thread = yield* threads.getThreadShell(threadId);
       if (thread === null) return json({ error: "thread not found" }, 404);
+      if (T4ReleaseAlert.isRmBlockedRequestId(input.requestId)) {
+        const storeOpt = yield* Effect.serviceOption(T4Store.T4Store);
+        const deliveryOpt = yield* Effect.serviceOption(T4Delivery.T4Delivery);
+        if (Option.isNone(storeOpt) || Option.isNone(deliveryOpt)) {
+          return json({ error: "that question is no longer open" }, 409);
+        }
+        const res = yield* T4ReleaseAlert.answerBlockedAlert({
+          thread,
+          requestId: input.requestId,
+          ...(input.answer === undefined ? {} : { answer: input.answer }),
+          ...(input.answers === undefined ? {} : { answers: input.answers }),
+          ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+          store: storeOpt.value,
+          delivery: deliveryOpt.value,
+          now: yield* Clock.currentTimeMillis,
+        });
+        if (res.status === 200) pendingByThread.clear();
+        return json(res.body, res.status);
+      }
+      const crypto = yield* SecureRandom.SecureRandom;
       const readRequests = threads.getProjectThreadRecords(
         { projectId: thread.projectId, threadId },
         ["turnItems", "runtimeRequests"],
