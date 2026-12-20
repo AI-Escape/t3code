@@ -652,6 +652,94 @@ it.effect.each([
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "only a completed automatic resume of the last occurrence clears its failure (AI-547)",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const started = "2026-12-19T15:00:02.978Z";
+      const next = "2026-12-20T15:00:00.000Z";
+      for (const id of ["task:triage", "task:other"]) {
+        yield* insertRow(
+          sql,
+          {
+            id,
+            next,
+            enabled: 1,
+            status: "failed",
+            scheduleJson: '{"type":"cron","expression":"0 7 * * *"}',
+          },
+          started,
+        );
+        yield* sql`UPDATE scheduled_tasks
+          SET last_run_at = ${started}, last_run_error = 'Quota', run_count = 2
+          WHERE task_id = ${id}`;
+      }
+      for (const [task, thread, at] of [
+        ["triage", "yesterday", "2026-12-18T15:00:01.170Z"],
+        ["triage", "today", started],
+        ["other", "separate", started],
+      ] as const) {
+        const message = `scheduled-task-message:task:${task}:${Date.parse(at)}:scheduled`;
+        yield* sql`INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (${message}, ${thread}, ${thread}, 'user', 0, ${at}, ${at}, '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${thread}, ${thread}, 1, 'antigravity', 'failed', ${at}, ${JSON.stringify({ userMessageId: message })})`;
+      }
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+        ('old', 'yesterday', 2, 'antigravity', 'completed', ${started}, '{"usageLimitContinuationOfRunId":"yesterday"}'),
+        ('again', 'today', 2, 'antigravity', 'failed', ${started}, '{"usageLimitContinuationOfRunId":"today"}'),
+        ('manual', 'separate', 2, 'antigravity', 'completed', ${started}, '{}')`;
+      const before = (yield* service.list()).tasks;
+      const failed = before.find((task) => task.id === "task:triage");
+      const other = before.find((task) => task.id === "task:other");
+      assert.isDefined(failed);
+      assert.isDefined(other);
+      assert.equal(failed.lastRunStatus, "failed");
+      assert.equal(failed.lastRunError, "Quota");
+      assert.equal(other.lastRunStatus, "failed");
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+        ('resumed', 'today', 3, 'antigravity', 'completed', ${started}, '{"usageLimitContinuationOfRunId":"again"}')`;
+      const after = (yield* service.list()).tasks;
+      assert.deepEqual(
+        after.find((task) => task.id === failed.id),
+        {
+          ...failed,
+          lastRunStatus: "succeeded",
+          lastRunError: null,
+        },
+      );
+      assert.deepEqual(
+        after.find((task) => task.id === other.id),
+        other,
+      );
+    }).pipe(
+      Effect.provide(
+        ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+              }),
+              NodeCrypto.layer,
+              Scheduler.layer,
+            ),
+          ),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
 it.effect("a one-time task is removed once its turn completes", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
