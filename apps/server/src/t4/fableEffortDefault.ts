@@ -1,14 +1,15 @@
 /**
- * t4 fork: Fable (AI-78) and Opus 5.5 (AI-251 -> AI-269) default to high. Upstream's manifest says
- * medium and replaces the bundle when newer, so this runs on every manifest T3 loads.
+ * t4 fork: Fable (AI-78), Opus 5.5 (AI-251 -> AI-269), and Opus 5.6 (AI-576) default to high.
+ * Upstream's manifest says medium and replaces the bundle when newer, so this runs on every
+ * manifest T3 loads.
  */
 import type { ModelManifestData } from "../provider/ModelManifest.ts";
 import { isFableModel } from "./claudeAccounts.ts";
 
 const CLAUDE_PROVIDER = "claudeAgent";
 const T4_FABLE_DEFAULT_EFFORT = "high";
-const T4_OPUS_5_5_SLUG = "claude-opus-5-5";
-const T4_OPUS_5_5_DEFAULT_EFFORT = "high";
+const T4_OPUS_HIGH_SLUGS = new Set(["claude-opus-5-5", "claude-opus-5-6"]);
+const T4_OPUS_DEFAULT_EFFORT = "high";
 
 type Profile = ModelManifestData["providers"] extends infer P
   ? P extends Readonly<Record<string, { readonly profiles: Readonly<Record<string, infer R>> }>>
@@ -40,8 +41,8 @@ export function applyT4FableEffortDefault(
     if (model.profile === undefined) continue;
     if (isFableModel(model.slug)) {
       profileEffort.set(model.profile, effort);
-    } else if (model.slug === T4_OPUS_5_5_SLUG) {
-      profileEffort.set(model.profile, T4_OPUS_5_5_DEFAULT_EFFORT);
+    } else if (T4_OPUS_HIGH_SLUGS.has(model.slug)) {
+      profileEffort.set(model.profile, T4_OPUS_DEFAULT_EFFORT);
     }
   }
   if (profileEffort.size === 0) return manifest;

@@ -378,4 +378,76 @@ describe("usage pricing", () => {
       12,
     );
   });
+
+  it("prices claude-opus-5-6 and claude-sonnet-5-6 with built-in fallback rates when absent from LiteLLM, and defers when present", () => {
+    const empty = parseRateTable({});
+    const usage = (model: string) => ({
+      model,
+      reportedCostUsd: null,
+      speed: "standard" as UsageSpeed,
+      cacheCreation1hTokens: 50_000,
+      totals: {
+        uncachedInputTokens: 100_000,
+        cachedInputTokens: 200_000,
+        cacheCreationTokens: 150_000,
+        outputTokens: 10_000,
+        reasoningTokens: 0,
+      },
+    });
+
+    // Opus 5.6: $4/M input, $0.20/M cache read, $5/M 5m write (100k), $8/M 1h write (50k), $20/M output
+    const opus = priceUsage(empty, usage("claude-opus-5-6"));
+    expect(opus.costSource).toBe("modelPriced");
+    expect(opus.costUsd).toBeCloseTo(
+      100_000 * 4e-6 + 200_000 * 2e-7 + 100_000 * 5e-6 + 50_000 * 8e-6 + 10_000 * 2e-5,
+      12,
+    );
+    expect(opus.categoryCostUsd).toEqual({
+      input: expect.closeTo(0.4, 12),
+      cacheRead: expect.closeTo(0.04, 12),
+      cacheWrite: expect.closeTo(0.9, 12),
+      output: expect.closeTo(0.2, 12),
+    });
+    expect(lookupRate(empty, "anthropic/claude-opus-5-6")).toEqual(
+      lookupRate(empty, "claude-opus-5-6"),
+    );
+    expect(lookupRate(empty, "claude-opus-5-6[1m]")).toEqual(lookupRate(empty, "claude-opus-5-6"));
+    expect(lookupRate(empty, "anthropic/claude-opus-5-6[1m]")).toEqual(
+      lookupRate(empty, "claude-opus-5-6"),
+    );
+
+    // Sonnet 5.6: $2/M input, $0.10/M cache read, $2.50/M 5m write (100k), $4/M 1h write (50k), $10/M output
+    const sonnet = priceUsage(empty, usage("claude-sonnet-5-6"));
+    expect(sonnet.costSource).toBe("modelPriced");
+    expect(sonnet.costUsd).toBeCloseTo(
+      100_000 * 2e-6 + 200_000 * 1e-7 + 100_000 * 2.5e-6 + 50_000 * 4e-6 + 10_000 * 1e-5,
+      12,
+    );
+    expect(sonnet.categoryCostUsd).toEqual({
+      input: expect.closeTo(0.2, 12),
+      cacheRead: expect.closeTo(0.02, 12),
+      cacheWrite: expect.closeTo(0.45, 12),
+      output: expect.closeTo(0.1, 12),
+    });
+    expect(lookupRate(empty, "anthropic/claude-sonnet-5-6")).toEqual(
+      lookupRate(empty, "claude-sonnet-5-6"),
+    );
+    expect(lookupRate(empty, "claude-sonnet-5-6[1m]")).toEqual(
+      lookupRate(empty, "claude-sonnet-5-6"),
+    );
+
+    // Live LiteLLM entries override the fallbacks cleanly.
+    const live = parseRateTable({
+      "anthropic/claude-opus-5-6": rate(6e-6, 6e-7),
+      "anthropic/claude-sonnet-5-6": rate(3e-6, 3e-7),
+    });
+    expect(priceUsage(live, usage("claude-opus-5-6")).costUsd).toBeCloseTo(
+      100_000 * 6e-6 + 200_000 * 6e-7 + 150_000 * 6e-6 + 10_000 * 3e-5,
+      12,
+    );
+    expect(priceUsage(live, usage("claude-sonnet-5-6")).costUsd).toBeCloseTo(
+      100_000 * 3e-6 + 200_000 * 3e-7 + 150_000 * 3e-6 + 10_000 * 1.5e-5,
+      12,
+    );
+  });
 });

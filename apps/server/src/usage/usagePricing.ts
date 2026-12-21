@@ -331,9 +331,23 @@ const UNPRICEABLE_MODELS = new Set([
   "fable",
 ]);
 
-// t4 fork (AI-284): fallback rates for newly released models before a client refreshes
-// LiteLLM's cached table; live LiteLLM entries in `table` always take precedence.
+// t4 fork (AI-284, AI-576): fallback rates for newly released models before LiteLLM lists them
+// or a client refreshes its cached table; live LiteLLM entries in `table` always take precedence.
 const BUILTIN_FALLBACK_RATES: RateTable = parseRateTable({
+  "anthropic/claude-opus-5-6": {
+    input_cost_per_token: 4e-6,
+    output_cost_per_token: 2e-5,
+    cache_read_input_token_cost: 2e-7,
+    cache_creation_input_token_cost: 5e-6,
+    cache_creation_input_token_cost_above_1hr: 8e-6,
+  },
+  "anthropic/claude-sonnet-5-6": {
+    input_cost_per_token: 2e-6,
+    output_cost_per_token: 1e-5,
+    cache_read_input_token_cost: 1e-7,
+    cache_creation_input_token_cost: 2.5e-6,
+    cache_creation_input_token_cost_above_1hr: 4e-6,
+  },
   "openai/gpt-6.3-astra": {
     input_cost_per_token: 8e-6,
     output_cost_per_token: 4e-5,
