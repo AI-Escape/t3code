@@ -3464,6 +3464,243 @@ layer("GitHubPullRequestApi.layer", (it) => {
       }),
   );
 
+  it.effect(
+    "reads real Actions jobs and commit statuses when check contexts are refused, and reuses the cached refusal",
+    () =>
+      Effect.gen(function* () {
+        const input = { ...pullRequestInput, repository: "acme/checks-refused-actions" };
+        mockedExecute.mockImplementation((call) => {
+          if (call.kind === "graphql") {
+            return Effect.succeed(
+              output(
+                encodeJson(
+                  call.variables?.["detailedChecks"] === true
+                    ? {
+                        data: null,
+                        errors: [refusedChecks(["nodes", 0]), refusedChecks(["nodes", 1])],
+                      }
+                    : aggregateOnly("PENDING"),
+                ),
+              ),
+            );
+          }
+          if (call.path.includes("/actions/runs?head_sha=abc123")) {
+            if (call.ifNoneMatch === '"runs-1"')
+              return Effect.succeed(output("", false, false, {}, 304));
+            return Effect.succeed(
+              output(
+                encodeJson({
+                  workflow_runs: [
+                    { id: 2, name: "CI", event: "pull_request" },
+                    { id: 1, name: "CI", event: "pull_request" },
+                  ],
+                }),
+                false,
+                false,
+                { etag: '"runs-1"' },
+              ),
+            );
+          }
+          if (call.path.includes("/actions/runs/2/jobs")) {
+            if (call.ifNoneMatch === '"jobs-2"')
+              return Effect.succeed(output("", false, false, {}, 304));
+            return Effect.succeed(
+              output(
+                encodeJson({
+                  jobs: [
+                    {
+                      name: "test",
+                      status: "completed",
+                      conclusion: "success",
+                      html_url: "https://x/1",
+                    },
+                    {
+                      name: "lint",
+                      status: "in_progress",
+                      conclusion: null,
+                      html_url: "https://x/2",
+                    },
+                  ],
+                }),
+                false,
+                false,
+                { etag: '"jobs-2"' },
+              ),
+            );
+          }
+          if (call.path.includes("/commits/abc123/status")) {
+            if (call.ifNoneMatch === '"status-1"') {
+              return Effect.succeed(output("", false, false, {}, 304));
+            }
+            return Effect.succeed(
+              output(
+                encodeJson({
+                  statuses: [
+                    {
+                      context: "deploy/preview",
+                      state: "success",
+                      target_url: "https://preview.example/1",
+                      description: "Ready",
+                    },
+                  ],
+                }),
+                false,
+                false,
+                { etag: '"status-1"' },
+              ),
+            );
+          }
+          return Effect.fail(
+            new GitHubRequestPolicy.GitHubApiResponseError({
+              host: "github.com",
+              operation: call.operation,
+              status: 404,
+            }),
+          );
+        });
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const detail = yield* cli.getPullRequestDetail(input);
+        expect(variablesOf("PullRequestCore").map((v) => v["detailedChecks"])).toEqual([
+          true,
+          false,
+        ]);
+        expect(restCallsTo("/actions/runs/1/jobs")).toEqual([]);
+        expect(detail.checksState).toBe("pending");
+        expect(detail.checksTruncated).toBe(false);
+        expect(detail.checks.map(({ name, status }) => ({ name, status }))).toEqual(
+          expect.arrayContaining([
+            { name: "test", status: "success" },
+            { name: "lint", status: "pending" },
+            { name: "deploy/preview", status: "success" },
+          ]),
+        );
+        expect(detail.checks.map((c) => c.name)).not.toContain("Overall check status");
+
+        // Second read uses the cached check-context refusal and revalidates Actions REST via ETag.
+        const second = yield* cli.getPullRequestDetail(input);
+        expect(variablesOf("PullRequestCore").map((v) => v["detailedChecks"])).toEqual([
+          true,
+          false,
+          false,
+        ]);
+        expect(restCallsTo("/actions/runs?head_sha=abc123").map((c) => c.ifNoneMatch)).toEqual([
+          undefined,
+          '"runs-1"',
+        ]);
+        expect(second.checksState).toBe("pending");
+        expect(second.checks).toHaveLength(3);
+      }),
+  );
+
+  it.effect(
+    "soft-fails commit statuses when Actions jobs succeed, and preserves Overall check status on Actions failure or empty fallback",
+    () =>
+      Effect.gen(function* () {
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+        // Missing commit-status permission still keeps real Actions jobs.
+        mockedExecute.mockImplementation((call) => {
+          if (call.kind === "graphql") {
+            return Effect.succeed(
+              output(
+                encodeJson(
+                  call.variables?.["detailedChecks"] === true
+                    ? { data: null, errors: [refusedChecks()] }
+                    : aggregateOnly("PENDING"),
+                ),
+              ),
+            );
+          }
+          if (call.path.includes("/actions/runs?head_sha=abc123")) {
+            return Effect.succeed(
+              output(encodeJson({ workflow_runs: [{ id: 2, name: "CI", event: "pull_request" }] })),
+            );
+          }
+          if (call.path.includes("/actions/runs/2/jobs")) {
+            return Effect.succeed(
+              output(
+                encodeJson({
+                  jobs: [{ name: "test", status: "completed", conclusion: "success" }],
+                }),
+              ),
+            );
+          }
+          return Effect.fail(
+            new GitHubRequestPolicy.GitHubApiResponseError({
+              host: "github.com",
+              operation: call.operation,
+              status: 403,
+            }),
+          );
+        });
+        const jobsOnly = yield* cli.getPullRequestDetail({
+          ...pullRequestInput,
+          repository: "acme/checks-refused-no-status",
+        });
+        expect(jobsOnly.checksState).toBe("passing");
+        expect(jobsOnly.checks.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "test", status: "success" },
+        ]);
+
+        // Actions API 403 preserves upstream's synthetic rollup fallback cleanly.
+        mockedExecute.mockImplementation((call) => {
+          if (call.kind === "graphql") {
+            return Effect.succeed(
+              output(
+                encodeJson(
+                  call.variables?.["detailedChecks"] === true
+                    ? { data: null, errors: [refusedChecks()] }
+                    : aggregateOnly("FAILURE"),
+                ),
+              ),
+            );
+          }
+          return Effect.fail(
+            new GitHubRequestPolicy.GitHubApiResponseError({
+              host: "github.com",
+              operation: call.operation,
+              status: 403,
+            }),
+          );
+        });
+        const actionsForbidden = yield* cli.getPullRequestDetail({
+          ...pullRequestInput,
+          repository: "acme/checks-refused-actions-403",
+        });
+        expect(actionsForbidden.checksState).toBe("failing");
+        expect(actionsForbidden.checks).toMatchObject([
+          { name: "Overall check status", status: "failure" },
+        ]);
+
+        // Empty Actions runs + statuses with a non-empty rollup preserves the synthetic fallback.
+        mockedExecute.mockImplementation((call) => {
+          if (call.kind === "graphql") {
+            return Effect.succeed(
+              output(
+                encodeJson(
+                  call.variables?.["detailedChecks"] === true
+                    ? { data: null, errors: [refusedChecks()] }
+                    : aggregateOnly("FAILURE"),
+                ),
+              ),
+            );
+          }
+          if (call.path.includes("/actions/runs?head_sha=abc123")) {
+            return Effect.succeed(output(encodeJson({ workflow_runs: [] })));
+          }
+          return Effect.succeed(output(encodeJson({ statuses: [] })));
+        });
+        const actionsEmpty = yield* cli.getPullRequestDetail({
+          ...pullRequestInput,
+          repository: "acme/checks-refused-actions-empty",
+        });
+        expect(actionsEmpty.checksState).toBe("failing");
+        expect(actionsEmpty.checks).toMatchObject([
+          { name: "Overall check status", status: "failure" },
+        ]);
+      }),
+  );
+
   it.effect.each([
     { name: "generic-forbidden", errors: [refusedChecks([], "Forbidden")] },
     { name: "unrelated-path", errors: [refusedChecks(["totalCount"])] },

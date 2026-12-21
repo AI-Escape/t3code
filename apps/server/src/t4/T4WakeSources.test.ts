@@ -142,6 +142,97 @@ describe("wakeSourcesOf", () => {
     assert.deepStrictEqual(result, ["card", "pr-watch", "background", "thread-wait"]);
   });
 
+  it("excludes settled checks-only PR watches and their non-awaited monitor tasks (AI-572)", () => {
+    // Settled checks-only watch + its passive monitor task: zero wake sources.
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          shell: shell({
+            pullRequests: [
+              {
+                number: 65,
+                snapshot: { state: "open" },
+                watch: { startedAt: "x", checksPending: false },
+              } as never,
+              {
+                number: 66,
+                snapshot: { state: "open" },
+                watch: { startedAt: "x", checksPending: false, until: "checks" },
+              } as never,
+              {
+                number: 67,
+                source: "stack-dismissed",
+                snapshot: { state: "open" },
+                watch: { startedAt: "x", checksPending: true },
+              } as never,
+            ],
+            pendingBackgroundTasks: [
+              {
+                taskId: "pull-request-watch:github.com/acme/app#65",
+                kind: "monitor",
+                description: "Watching pull request #65",
+              },
+            ] as never,
+          }),
+        }),
+      ).sources,
+      [],
+    );
+
+    // Active watches (pending checks, until merged, merged awaiting read) and awaited/non-PR tasks stay active.
+    assert.deepStrictEqual(
+      wakeSourcesOf(
+        inputs({
+          shell: shell({
+            pullRequests: [
+              {
+                number: 70,
+                snapshot: { state: "open" },
+                watch: { startedAt: "x", checksPending: true },
+              } as never,
+              {
+                number: 71,
+                snapshot: { state: "open" },
+                watch: { startedAt: "x", checksPending: false, until: "merged" },
+              } as never,
+              {
+                number: 72,
+                snapshot: { state: "merged" },
+                watch: { startedAt: "x", checksPending: false },
+              } as never,
+            ],
+            pendingBackgroundTasks: [
+              {
+                taskId: "pull-request-watch:github.com/acme/app#70",
+                kind: "monitor",
+                description: "Watching pull request #70",
+                awaited: true,
+              },
+              {
+                taskId: "monitor-logs",
+                kind: "monitor",
+                description: "tail deploy logs",
+              },
+              {
+                taskId: "cmd-1",
+                kind: "command",
+                description: "pytest",
+              },
+            ] as never,
+          }),
+        }),
+      ).sources,
+      [
+        { kind: "pr-watch", detail: "#70" },
+        { kind: "pr-watch", detail: "#71" },
+        { kind: "pr-watch", detail: "#72" },
+        { kind: "background", detail: "Watching pull request #70" },
+        { kind: "background", detail: "tail deploy logs" },
+        { kind: "background", detail: "pytest" },
+      ],
+    );
+  });
+
   it("counts unfinished async delegated tasks, not completed siblings or native tasks", () => {
     const task = {
       origin: "app_owned",

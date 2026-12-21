@@ -85,7 +85,10 @@ import {
   applyPullRequestMergeRules,
   buildReviewSubmission,
   buildReviewerRequest,
+  decodeActionsJobsJson,
+  decodeActionsRunsJson,
   decodeCommitFilesJson,
+  decodeCommitStatusesJson,
   pullRequestChecksFromContexts,
   decodeWorkflowRunsJson,
   decodeUnfinishedWorkflowRunsJson,
@@ -1892,6 +1895,52 @@ export const make = Effect.gen(function* () {
     lookup: (_key: string) => Effect.void,
   });
 
+  /**
+   * The head commit's checks from its Actions jobs and commit statuses, for a token refused check
+   * runs (as t4's `gh pr checks` does).
+   */
+  const readActionsChecks = Effect.fn("GitHubPullRequestApi.readActionsChecks")(function* (
+    input: Parameters<GitHubPullRequestApi["Service"]["getPullRequestDetail"]>[0],
+    headSha: string,
+  ) {
+    const { owner, name } = parseRepositorySelector(input.repository);
+    const root = `repos/${owner}/${name}`;
+    const operation = "getPullRequestDetail";
+    const credential = yield* api.credential(normalizeHost(input.host));
+    const encodedSha = encodeURIComponent(headSha);
+    const runs = yield* revalidatedRestRead({
+      cwd: input.cwd,
+      host: input.host,
+      operation,
+      path: `${root}/actions/runs?head_sha=${encodedSha}&per_page=100`,
+      decode: decodeActionsRunsJson,
+      credential,
+    });
+    const jobs = yield* Effect.forEach(
+      runs,
+      (run) =>
+        revalidatedRestRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation,
+          path: `${root}/actions/runs/${run.id}/jobs?per_page=100`,
+          decode: (raw) => decodeActionsJobsJson(raw, run.name),
+          credential,
+        }),
+      { concurrency: 4 },
+    );
+    // Commit statuses need their own permission; without it the jobs still stand.
+    const statuses = yield* revalidatedRestRead({
+      cwd: input.cwd,
+      host: input.host,
+      operation,
+      path: `${root}/commits/${encodedSha}/status?per_page=100`,
+      decode: decodeCommitStatusesJson,
+      credential,
+    }).pipe(Effect.orElseSucceed(() => []));
+    return pullRequestChecksFromContexts([...jobs.flat(), ...statuses]);
+  });
+
   const getPullRequestDetail: GitHubPullRequestApi["Service"]["getPullRequestDetail"] = Effect.fn(
     "GitHubPullRequestApi.getPullRequestDetail",
   )(function* (input) {
@@ -1944,19 +1993,29 @@ export const make = Effect.gen(function* () {
     });
 
     const detail = (yield* Cache.has(refusedChecks, key))
-      ? read(false)
+      ? read(false).pipe(Effect.map((foundDetail) => ({ ...foundDetail, checksRefused: true })))
       : read(true).pipe(
+          Effect.map((foundDetail) => ({ ...foundDetail, checksRefused: false })),
           Effect.catchIf(isRefusedCheckContexts, (error) =>
             Effect.gen(function* () {
               yield* Cache.set(refusedChecks, key, undefined);
               if (error.reason.errors.some(isRefusedRequestedReviewer)) {
                 yield* Cache.set(refusedReviewers, reviewerKey, undefined);
               }
-              return yield* read(false);
+              return { ...(yield* read(false)), checksRefused: true };
             }),
           ),
         );
-    const { core, repository } = yield* detail.pipe(graphql(target));
+    const { core: baseCore, repository, checksRefused } = yield* detail.pipe(graphql(target));
+    let core = baseCore;
+    if (checksRefused && core.headSha != null) {
+      const actionsChecks = yield* readActionsChecks(input, core.headSha).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (actionsChecks !== null && (actionsChecks.checks.length > 0 || core.checks.length === 0)) {
+        core = { ...core, ...actionsChecks, checksTruncated: false };
+      }
+    }
     const pr = repository?.pullRequest;
     if (!githubDotCom || repository == null || pr == null) return core;
     const mergeCapabilities = yield* readPullRequestMergeCapabilities(target, repository, pr);

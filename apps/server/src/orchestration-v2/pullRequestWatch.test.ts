@@ -1326,6 +1326,155 @@ describe("evaluatePullRequestWatch", () => {
       [],
     );
   });
+
+  it("ignores Overall check status degradation and silently upgrades to real checks on unchanged head (AI-572)", () => {
+    const sha = "475b632abcdef1234567890abcdef1234567890a";
+    const job1 = {
+      ...check("Backend tests", "failure"),
+      url: "https://github.com/acme/app/actions/runs/100/job/200",
+    };
+    const job2 = {
+      ...check("Backend tests", "failure"),
+      url: "https://github.com/acme/app/actions/runs/101/job/300",
+    };
+    const lintOk = {
+      ...check("Lint", "success"),
+      url: "https://github.com/acme/app/actions/runs/100/job/201",
+    };
+    const overallFail = {
+      ...check("Overall check status", "failure"),
+      url: "https://github.com/acme/app/pull/65/checks",
+    };
+    const overallPass = {
+      ...check("Overall check status", "success"),
+      url: "https://github.com/acme/app/pull/65/checks",
+    };
+
+    // Real failure -> degraded Overall check status on unchanged head emits nothing and keeps real keys.
+    const reported = evaluatePullRequestWatch(
+      watch({ headSha: sha }),
+      detail({ headSha: sha, checks: [job1, lintOk] }),
+      noRemarks,
+    );
+    assert.deepEqual(
+      reported.changes.map((c) => c.kind),
+      ["checks-failed", "checks-finished"],
+    );
+    const degraded = evaluatePullRequestWatch(
+      reported.next,
+      detail({ headSha: sha, checks: [overallFail] }),
+      noRemarks,
+    );
+    assert.deepEqual(degraded.changes, []);
+    assert.deepEqual(degraded.next.failedChecks, ["Backend tests"]);
+    assert.deepEqual(degraded.next.failedCheckKeys, [job1.url]);
+    // Recovering back to the exact same job URL stays quiet.
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        degraded.next,
+        detail({ headSha: sha, checks: [job1, lintOk] }),
+        noRemarks,
+      ).changes,
+      [],
+    );
+    // A subsequent real rerun with a new job URL still wakes.
+    const rerunAfterDegrade = evaluatePullRequestWatch(
+      degraded.next,
+      detail({ headSha: sha, checks: [job2, lintOk] }),
+      noRemarks,
+    );
+    assert.deepEqual(
+      rerunAfterDegrade.changes.map((c) => c.kind),
+      ["checks-failed", "checks-finished"],
+    );
+
+    // Recovery: existing watch storing Overall check status silently upgrades without duplicate wake.
+    for (const storedKeys of [[overallFail.url], undefined] as const) {
+      const stored = watch({
+        headSha: sha,
+        failedChecks: ["Overall check status"],
+        ...(storedKeys === undefined ? {} : { failedCheckKeys: storedKeys }),
+        checksPending: false,
+      });
+      const recovered = evaluatePullRequestWatch(
+        stored,
+        detail({ headSha: sha, checks: [job1, lintOk] }),
+        noRemarks,
+      );
+      assert.deepEqual(recovered.changes, []);
+      assert.deepEqual(recovered.next.failedChecks, ["Backend tests"]);
+      assert.deepEqual(recovered.next.failedCheckKeys, [job1.url]);
+      assert.isFalse(recovered.next.checksPending);
+
+      // Polling the upgraded checks again stays quiet.
+      assert.deepEqual(
+        evaluatePullRequestWatch(
+          recovered.next,
+          detail({ headSha: sha, checks: [job1, lintOk] }),
+          noRemarks,
+        ).changes,
+        [],
+      );
+
+      // A subsequent real rerun with a new job URL on the same head wakes normally.
+      const rerun = evaluatePullRequestWatch(
+        recovered.next,
+        detail({ headSha: sha, checks: [job2, lintOk] }),
+        noRemarks,
+      );
+      assert.deepEqual(
+        rerun.changes.map((c) => c.kind),
+        ["checks-failed", "checks-finished"],
+      );
+      assert.deepEqual(rerun.next.failedCheckKeys, [job2.url]);
+
+      // Pushing a new commit wakes normally even from Overall check status.
+      const pushed = evaluatePullRequestWatch(
+        stored,
+        detail({ headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", checks: [job1, lintOk] }),
+        noRemarks,
+      );
+      assert.deepEqual(
+        pushed.changes.map((c) => c.kind),
+        ["checks-failed", "checks-finished"],
+      );
+    }
+
+    // Passing transitions: Overall check status <-> real passing checks on unchanged head stay quiet.
+    const passedOverall = watch({
+      headSha: sha,
+      passed: true,
+      passedChecks: ["Overall check status"],
+      checksPending: false,
+    });
+    const recoveredPass = evaluatePullRequestWatch(
+      passedOverall,
+      detail({ headSha: sha, checks: [check("Backend tests", "success"), lintOk] }),
+      noRemarks,
+    );
+    assert.deepEqual(recoveredPass.changes, []);
+    assert.deepEqual(recoveredPass.next.passedChecks, ["Backend tests", "Lint"]);
+    // Degrading back to Overall check status passing stays quiet and keeps real passedChecks.
+    const degradedPass = evaluatePullRequestWatch(
+      recoveredPass.next,
+      detail({ headSha: sha, checks: [overallPass] }),
+      noRemarks,
+    );
+    assert.deepEqual(degradedPass.changes, []);
+    assert.deepEqual(degradedPass.next.passedChecks, ["Backend tests", "Lint"]);
+    // A genuinely new real check finishing after upgrade still wakes.
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        recoveredPass.next,
+        detail({
+          headSha: sha,
+          checks: [check("Backend tests", "success"), lintOk, check("E2E", "success")],
+        }),
+        noRemarks,
+      ).changes,
+      [{ kind: "checks-passed", count: 3, required: false }],
+    );
+  });
 });
 
 describe("pullRequestWatchMessage", () => {

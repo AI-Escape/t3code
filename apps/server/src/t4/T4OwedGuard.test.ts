@@ -403,4 +403,36 @@ describe("T4OwedGuard (AI-558)", () => {
       }
     });
   });
+
+  it.effect(
+    "nudges a thread whose only PR watch is settled checks-only with a passive monitor task (AI-572)",
+    () => {
+      const h = harness({
+        targetOver: {
+          pullRequests: [
+            {
+              number: 65,
+              snapshot: { state: "open" },
+              watch: { startedAt: "1970-01-01T00:00:00Z", checksPending: false },
+            } as any,
+          ],
+          pendingBackgroundTasks: [
+            {
+              taskId: "pull-request-watch:github.com/acme/app#65",
+              kind: "monitor",
+              description: "Watching pull request #65",
+            } as any,
+          ],
+        },
+      });
+      return h.run(
+        Effect.gen(function* () {
+          yield* TestClock.adjust("30 minutes");
+          yield* h.sweep;
+          expect(h.delivered).toHaveLength(1);
+          expect(h.delivered[0]!.to).toBe("t4-target");
+        }) as never,
+      );
+    },
+  );
 });
