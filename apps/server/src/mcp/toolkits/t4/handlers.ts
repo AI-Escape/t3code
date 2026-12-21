@@ -636,6 +636,16 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   if (toReleaseManager) {
     const unwatched = yield* dropPrWatches(me);
     if (unwatched !== undefined) notes.push(unwatched);
+  } else if (ask) {
+    const watched = threadPullRequestsOf(me).filter(
+      (link) => link.watch !== undefined && link.source !== "stack-dismissed",
+    );
+    if (watched.length > 0) {
+      const prs = watched.map((link) => `#${link.number}`).join(", ");
+      notes.push(
+        `still watching ${watched.length === 1 ? "PR" : "PRs"} ${prs} - if this handoff blocks ${watched.length === 1 ? "the PR" : "them"}, call unwatch_pull_request so conflicts/checks don't wake you while blocked; call watch_pull_request again when you push`,
+      );
+    }
   }
   if (ask) {
     yield* store

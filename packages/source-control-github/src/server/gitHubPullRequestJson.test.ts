@@ -4,6 +4,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildReviewSubmission,
+  decodeActionsJobsJson,
+  decodeActionsRunsJson,
+  decodeCommitStatusesJson,
   referenceSearchQuery,
   toRepositoryReferences,
   toPullRequestWatchFingerprint,
@@ -1273,5 +1276,81 @@ describe("pull request watch fingerprints", () => {
     // GitHub's totalCount counts every timeline item, whatever itemTypes asks for.
     const queued = fingerprint({ ...base, timelineItems: 4 });
     expect(queued.status).toBe(before.status);
+  });
+});
+
+describe("actions checks REST decoding", () => {
+  it("keeps the newest run per workflow and event and maps jobs and commit statuses", () => {
+    const runs = expectSuccess(
+      decodeActionsRunsJson(
+        JSON.stringify({
+          workflow_runs: [
+            { id: 20, name: "CI", event: "pull_request" },
+            { id: 10, name: "CI", event: "pull_request" },
+            { id: 15, name: "CI", event: "push" },
+            { id: 12, name: "  ", event: "pull_request" },
+          ],
+        }),
+      ),
+    );
+    expect(runs).toEqual([
+      { id: 20, name: "CI" },
+      { id: 15, name: "CI" },
+      { id: 12, name: null },
+    ]);
+
+    const jobs = expectSuccess(
+      decodeActionsJobsJson(
+        JSON.stringify({
+          jobs: [
+            {
+              name: "test",
+              status: "completed",
+              conclusion: "failure",
+              started_at: "2026-10-01T00:00:00Z",
+              completed_at: "2026-10-01T00:01:00Z",
+              html_url: "https://github.com/o/r/actions/runs/20/job/1",
+            },
+          ],
+        }),
+        "CI",
+      ),
+    );
+    expect(jobs).toEqual([
+      {
+        name: "test",
+        status: "COMPLETED",
+        conclusion: "FAILURE",
+        startedAt: "2026-10-01T00:00:00Z",
+        completedAt: "2026-10-01T00:01:00Z",
+        detailsUrl: "https://github.com/o/r/actions/runs/20/job/1",
+        workflowName: "CI",
+      },
+    ]);
+
+    const statuses = expectSuccess(
+      decodeCommitStatusesJson(
+        JSON.stringify({
+          statuses: [
+            {
+              context: "deploy/preview",
+              state: "success",
+              target_url: "https://preview.example",
+              description: "Ready",
+              created_at: "2026-10-01T00:02:00Z",
+            },
+          ],
+        }),
+      ),
+    );
+    expect(statuses).toEqual([
+      {
+        context: "deploy/preview",
+        state: "SUCCESS",
+        targetUrl: "https://preview.example",
+        description: "Ready",
+        startedAt: "2026-10-01T00:02:00Z",
+      },
+    ]);
   });
 });

@@ -6,6 +6,7 @@
 import type { OrchestrationV2Subagent, OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import { isOrchestrationV2WorkActive, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -90,6 +91,16 @@ export interface WakeInputs {
 
 const clip = (text: string, max = 80) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
+// Matches pullRequestWatchTasks: settled checks-only watches stay passive until someone acts.
+const isActivePullRequestWatch = (link: NonNullable<Shell["pullRequests"]>[number]): boolean =>
+  link.watch !== undefined &&
+  link.source !== "stack-dismissed" &&
+  !(
+    link.watch.checksPending === false &&
+    link.watch.until !== "merged" &&
+    link.snapshot?.state !== "merged"
+  );
+
 /** The sources, from what was read; pure so it can be tested on its own. */
 export function wakeSourcesOf(input: WakeInputs): WakeSources {
   const { shell } = input;
@@ -106,7 +117,8 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
   if (input.legacyWakes > 0)
     sources.push({ kind: "wake", detail: `${input.legacyWakes} t4 wake(s)` });
   for (const link of shell.pullRequests ?? []) {
-    if (link.watch !== undefined) sources.push({ kind: "pr-watch", detail: `#${link.number}` });
+    if (isActivePullRequestWatch(link))
+      sources.push({ kind: "pr-watch", detail: `#${link.number}` });
   }
   for (const watch of input.runWatches) {
     if (watch.threadId === id)
@@ -116,6 +128,7 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
     if (watch.threadId === id) sources.push({ kind: "reply-watch", detail: watch.who });
   }
   for (const task of shell.pendingBackgroundTasks ?? []) {
+    if (isPullRequestWatchTask(task) && task.awaited !== true) continue;
     sources.push({ kind: "background", detail: clip(task.description ?? task.kind) });
   }
   for (const task of input.childTasks) {

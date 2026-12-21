@@ -1065,3 +1065,38 @@ it.effect(
       }
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "reminds a caller with watched PRs to unwatch if a non-RM ask blocks the PR, without auto-unwatching (AI-572)",
+  () =>
+    Effect.gen(function* () {
+      dispatched.length = 0;
+      const asked = yield* call(OWNER, "t3_handoff", {
+        to: LAUNCHER_PM,
+        ask: true,
+        message: "PR #2340 is blocked on schema sign-off before I can rebase.",
+      });
+      expect(asked.isError).toBe(false);
+      expect(dispatched).toEqual([]);
+      expect(asked.body.notes).toContainEqual(expect.stringContaining("still watching PR #2340"));
+      expect(asked.body.notes).toContainEqual(expect.stringContaining("unwatch_pull_request"));
+
+      // A pure fyi from a thread with a watched PR does not emit the blocked-PR reminder.
+      const fyi = yield* call(OWNER, "t3_handoff", {
+        to: LAUNCHER_PM,
+        fyi: true,
+        message: "Heads-up: CI is running on PR #2340.",
+      });
+      expect(fyi.isError).toBe(false);
+      expect(fyi.body.notes.join("\n")).not.toContain("still watching PR");
+
+      // A non-RM ask from a thread with no watched PRs does not emit the reminder.
+      const noWatch = yield* call(OTHER, "t3_handoff", {
+        to: LAUNCHER_PM,
+        ask: true,
+        message: "Quick question on scope.",
+      });
+      expect(noWatch.isError).toBe(false);
+      expect(noWatch.body.notes.join("\n")).not.toContain("still watching PR");
+    }).pipe(Effect.provide(layer)),
+);

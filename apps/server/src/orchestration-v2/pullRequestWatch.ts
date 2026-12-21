@@ -50,6 +50,12 @@ export interface PullRequestWatchReport {
 const isFailedCheck = (check: PullRequestCheck) =>
   check.status === "failure" || check.status === "cancelled";
 
+const OVERALL_CHECK_STATUS = "Overall check status";
+const isOverallFallbackChecks = (checks: ReadonlyArray<PullRequestCheck>) =>
+  checks.length === 1 && checks[0]?.name === OVERALL_CHECK_STATUS;
+const isOverallFallbackNames = (names: ReadonlyArray<string>) =>
+  names.length === 1 && names[0] === OVERALL_CHECK_STATUS;
+
 /** Per-attempt check identity (`url` carries the GitHub Actions job ID, which changes on rerun). */
 const failedCheckKey = (check: PullRequestCheck) => check.url ?? check.name;
 
@@ -112,11 +118,25 @@ export function evaluatePullRequestWatch(
   const awaiting = checks.filter((check) => check.status === "action-required");
   const failedBefore = failedChecks;
   const failedKeysBefore = failedCheckKeys;
-  const newlyFailed = failed.filter((check) =>
-    failedKeysBefore !== undefined
-      ? !failedKeysBefore.includes(failedCheckKey(check))
-      : !failedBefore.includes(check.name),
-  );
+  // Synthetic rollup fallback transitions on an unchanged head are not new failures or reruns.
+  const degradedFailure =
+    !headMoved &&
+    failedBefore.length > 0 &&
+    !isOverallFallbackNames(failedBefore) &&
+    isOverallFallbackChecks(failed);
+  const recoveredFromOverallFailure =
+    !headMoved &&
+    isOverallFallbackNames(failedBefore) &&
+    failed.length > 0 &&
+    !isOverallFallbackChecks(failed);
+  const newlyFailed =
+    degradedFailure || recoveredFromOverallFailure
+      ? []
+      : failed.filter((check) =>
+          failedKeysBefore !== undefined
+            ? !failedKeysBefore.includes(failedCheckKey(check))
+            : !failedBefore.includes(check.name),
+        );
   let toldFailed = false;
   let baselineChecksWake = false;
   let checksSettled = false;
@@ -178,8 +198,10 @@ export function evaluatePullRequestWatch(
       if (!checksBaseline) changes.push({ kind: "checks-awaiting-approval", checks: awaiting });
       approvalAnnounced = true;
     }
-    failedChecks = failed.map((check) => check.name);
-    failedCheckKeys = failed.map(failedCheckKey);
+    if (!degradedFailure) {
+      failedChecks = failed.map((check) => check.name);
+      failedCheckKeys = failed.map(failedCheckKey);
+    }
   }
   const required = checks.filter((check) => check.required === true);
   const gate = required.length > 0 ? required : checks;
@@ -191,8 +213,17 @@ export function evaluatePullRequestWatch(
     // A pass told on this head stays told through reruns until a gate check fails.
     const told = passed && passedChecks.length === 0 ? gateNames : passedChecks;
     const gateFailed = gate.some(isFailedCheck);
+    const degradedPass =
+      !headMoved &&
+      passedNow &&
+      told.length > 0 &&
+      !isOverallFallbackNames(told) &&
+      isOverallFallbackChecks(gate);
+    const recoveredFromOverallPass =
+      !headMoved && passedNow && isOverallFallbackNames(told) && !isOverallFallbackChecks(gate);
     // Checks can start and finish between sweeps; a new name in the gate is news.
-    const gateGrew = gateNames.some((name) => !told.includes(name));
+    const gateGrew =
+      !degradedPass && !recoveredFromOverallPass && gateNames.some((name) => !told.includes(name));
     // Other checks still pending when required ones passed are owed one wake when all settle.
     // Only those are owed, so later advisory churn never wakes. One turned required is gate news.
     const owed =
@@ -225,26 +256,42 @@ export function evaluatePullRequestWatch(
       changes.push({ kind: "checks-passed", count: checks.length, required: false });
       owedChecks = [];
     } else if (gateFailed) {
-      // A failed gate never sends the passed wake. A failure seen while other checks run, or a
-      // rerun, owes one wake once all have finished; one first told after the others finished gets
-      // it now. When every check failed, the failed wake lists all of CI. Only emptiness of the
-      // owed list matters, and the failed checks are never empty.
-      const rerun =
-        failedKeysBefore !== undefined
-          ? failedKeysBefore.some((key) => !(failedCheckKeys ?? []).includes(key))
-          : failedBefore.some((name) => !failedChecks.includes(name));
-      const running =
-        unread ||
-        awaitingApproval.length > 0 ||
-        checks.some((check) => check.status === "pending" || check.status === "action-required");
-      if (running) {
-        if (owedBefore.length > 0 || rerun || newlyFailed.length > 0) owedChecks = failedChecks;
-      } else if (owedBefore.length > 0 || rerun || (toldFailed && failed.length < checks.length)) {
-        changes.push({
-          kind: "checks-finished",
-          passed: checks.filter((check) => check.status === "success").length,
-          failing: failed,
-        });
+      if (degradedFailure) {
+        owedChecks = owedBefore;
+      } else {
+        // A failed gate never sends the passed wake. A failure seen while other checks run, or a
+        // rerun, owes one wake once all have finished; one first told after the others finished gets
+        // it now. When every check failed, the failed wake lists all of CI. Only emptiness of the
+        // owed list matters, and the failed checks are never empty.
+        const rerun =
+          !recoveredFromOverallFailure &&
+          (failedKeysBefore !== undefined
+            ? failedKeysBefore.some((key) => !(failedCheckKeys ?? []).includes(key))
+            : failedBefore.some((name) => !failedChecks.includes(name)));
+        const running =
+          unread ||
+          awaitingApproval.length > 0 ||
+          checks.some((check) => check.status === "pending" || check.status === "action-required");
+        if (running) {
+          if (
+            owedBefore.length > 0 ||
+            rerun ||
+            newlyFailed.length > 0 ||
+            recoveredFromOverallFailure
+          ) {
+            owedChecks = failedChecks;
+          }
+        } else if (
+          owedBefore.length > 0 ||
+          rerun ||
+          (toldFailed && failed.length < checks.length)
+        ) {
+          changes.push({
+            kind: "checks-finished",
+            passed: checks.filter((check) => check.status === "success").length,
+            failing: failed,
+          });
+        }
       }
     }
     const notifiedChecks = changes.some(
@@ -272,9 +319,9 @@ export function evaluatePullRequestWatch(
     // Without required checks, told names add up, so a varying check list cannot wake twice.
     passedChecks = gateFailed
       ? []
-      : !passedNow
+      : !passedNow || degradedPass
         ? told
-        : required.length > 0
+        : required.length > 0 || recoveredFromOverallPass
           ? gateNames
           : [...new Set([...told, ...gateNames])];
   }
@@ -561,9 +608,9 @@ const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
 };
 
 const WATCHING_CLOSING =
-  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.";
+  "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, wait on a user card, or hand a blocker off to another thread or PM, call unwatch_pull_request first so the thread returns to their inbox and conflicts or checks do not wake you while blocked.";
 const WATCHING_CLOSING_PLURAL =
-  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox.";
+  "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, wait on a user card, or hand a blocker off to another thread or PM, call unwatch_pull_request for each first so the thread returns to their inbox and conflicts or checks do not wake you while blocked.";
 
 export interface PullRequestWatchWake {
   readonly text: string;
