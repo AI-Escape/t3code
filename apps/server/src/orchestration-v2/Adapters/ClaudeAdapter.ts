@@ -16234,6 +16234,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (shouldResume) {
             yield* markOpenedNativeThread(nativeThreadId);
           }
+          let unfinishedTaskAtResume = false;
           yield* querySession.messages.pipe(
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
@@ -16336,6 +16337,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       if (reportedCwd !== null && adapterOptions.onSessionInit) {
                         yield* adapterOptions.onSessionInit(reportedCwd);
                       }
+                    }
+                  }
+                  // t4 fork (AI-577): before the restart prompt attaches, Claude 2.1.354
+                  // emits an init and empty result for lost work. Neither starts a new turn.
+                  if (shouldResume && context.lastTurn === null) {
+                    if (message.type === "system" && message.subtype === "task_notification") {
+                      unfinishedTaskAtResume =
+                        message.status === "stopped" &&
+                        field(message, "reason") === "unfinished_at_resume";
+                    }
+                    if (
+                      unfinishedTaskAtResume &&
+                      (isInit || isClaudeEmptyTaskNotificationSuccess(message))
+                    ) {
+                      if (!isInit) unfinishedTaskAtResume = false;
+                      return;
                     }
                   }
                   yield* handleSdkMessage({ query: querySession, message });
