@@ -8969,6 +8969,59 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each(["before", "after"] as const)(
+    "does not wake twice when an unfinished job reports %s the restart prompt",
+    (timing) =>
+      Effect.gen(function* () {
+        // Claude Code 2.1.354 emitted the stop and init during resume, before prompt.offer.
+        const empty = F.result({
+          result: "",
+          numTurns: 0,
+          origin: { kind: "task-notification" },
+          terminalReason: null,
+        });
+        const h = yield* makeClaudeHarness({
+          query: {
+            onRenameSession: (_, ctrl) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitAndWait(
+                  F.raw({
+                    type: "system",
+                    subtype: "task_notification",
+                    task_id: "bk1m37mbf",
+                    status: "stopped",
+                    reason: "unfinished_at_resume",
+                    summary:
+                      "Background shell command didn't finish before the previous session ended",
+                  }),
+                );
+                yield* ctrl.emitAndWait(F.init());
+                if (timing === "before") yield* ctrl.emitAndWait(empty);
+              }),
+          },
+        });
+        yield* h.startTurn("Server restarted and cancelled job bk1m37mbf.", {
+          title: "Restart test",
+          nativeThreadHasTurns: true,
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        assert.lengthOf(h.claude.renames(), 1);
+        if (timing === "after") yield* h.claude.emitAndWait(empty);
+        yield* h.claude.emitAndWait(F.init({ user_message_uuids: [h.claude.promptUuid(0)] }));
+        yield* h.claude.emitAndWait(F.assistantText("CANCEL-SEEN"));
+        assert.equal((yield* h.finishTurn("CANCEL-SEEN")).status, "completed");
+        assert.lengthOf(h.continuationRequests, 0);
+        assert.isFalse(yield* h.hasPendingBackgroundWork);
+
+        yield* h.startTurn("Start another build.", { title: "Restart test" });
+        yield* h.claude.emitAll([wakeTaskStarted, turnOneResult]);
+        yield* h.awaitTerminal(2);
+        yield* h.claude.emitAll([wakeNotification, wakeTurnInit]);
+        assert.equal((yield* h.awaitContinuation(1)).detail, WAKE_SUMMARY);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("ignores a zero-turn task-notification origin result during a normal user turn", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness();
