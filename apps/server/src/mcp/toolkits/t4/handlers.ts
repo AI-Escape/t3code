@@ -35,6 +35,7 @@ import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
+import { handoffGuard } from "../../../t4/handoffGuard.ts";
 import {
   registerActiveThreadRole,
   unregisterActiveThreadRole,
@@ -422,6 +423,17 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   ];
   const toReleaseManager =
     !meIsRm && (target === undefined || ledger.isReleaseManager(world, target));
+  if (toReleaseManager) {
+    const refused = yield* handoffGuard({
+      threadId: me.id,
+      cwd: me.worktreePath ?? project.workspaceRoot,
+      message: body,
+      toReleaseManager: true,
+      done,
+      ask,
+    });
+    if (refused !== undefined) return yield* invalid(refused);
+  }
   const userWord = toReleaseManager ? yield* T4Releases.latestUserWordFor(me, world, now) : "";
   // t4 fork: a release manager's queue and debts ride on the handoff, and it answers through
   // release_queue, so it gets no footer (AI-93: 984 queue reads and 514 t3_owed in 98 h).
