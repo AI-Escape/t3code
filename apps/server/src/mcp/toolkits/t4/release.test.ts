@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as ServerConfig from "../../../config.ts";
 import { McpSchema, McpServer } from "effect/ai";
 import { describe } from "vite-plus/test";
@@ -1099,4 +1100,145 @@ it.effect(
       expect(noWatch.isError).toBe(false);
       expect(noWatch.body.notes.join("\n")).not.toContain("still watching PR");
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "enforces T4_HANDOFF_GUARD on owner-to-RM handoffs without side effects and skips non-RM or RM-to-owner handoffs (AI-609)",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t4-release-handoff-guard-" });
+      const hook = path.join(dir, "handoff-guard");
+      const invokedFile = path.join(dir, "invoked.json");
+      const modeFile = path.join(dir, "mode");
+      yield* fs.writeFileString(modeFile, "deny");
+      yield* fs.writeFileString(
+        hook,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.writeFileSync(${JSON.stringify(invokedFile)}, JSON.stringify({
+  threadId: process.env.T3CODE_THREAD_ID,
+  payload: data,
+}));
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+if (mode === "deny") {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: "independent review required for " + (data.cwd ?? ""),
+    },
+  }));
+}
+`,
+      );
+      yield* fs.chmod(hook, 0o755);
+      // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+      const previous = process.env.T4_HANDOFF_GUARD;
+      // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+      process.env.T4_HANDOFF_GUARD = hook;
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+          if (previous === undefined) delete process.env.T4_HANDOFF_GUARD;
+          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+          else process.env.T4_HANDOFF_GUARD = previous;
+        }),
+      );
+
+      const projectId = McpToolAccessTestkit.liveThreadShell(OWNER).projectId;
+      delivered.length = 0;
+      dispatched.length = 0;
+
+      // Denied owner -> RM handoff returns the hook reason with zero side effects.
+      const denied = yield* call(OWNER, "t3_handoff", {
+        message: "PR #2340 is green - merge when ready (USA-9)",
+      });
+      expect(denied.isError).toBe(true);
+      expect(denied.body).toMatchObject({
+        code: "invalid_request",
+        message: "independent review required for /srv/Code/app",
+      });
+      expect(yield* store.releaseQueue({ projectId })).toEqual([]);
+      expect(yield* store.openHandoffs()).toEqual([]);
+      expect(delivered).toEqual([]);
+      expect(dispatched).toEqual([]);
+      const captured = JSON.parse(yield* fs.readFileString(invokedFile));
+      expect(captured).toMatchObject({
+        threadId: OWNER,
+        payload: {
+          hook_event_name: "PreToolUse",
+          tool_name: "t3_handoff",
+          session_id: OWNER,
+          cwd: "/srv/Code/app",
+          tool_input: {
+            message: "PR #2340 is green - merge when ready (USA-9)",
+            toReleaseManager: true,
+            done: false,
+            ask: true,
+          },
+        },
+      });
+
+      // Thread with a worktreePath passes its worktreePath as cwd when denied (explicit to: RM too).
+      const deniedWorktree = yield* call(BRANCH_PM, "t3_handoff", {
+        to: RM,
+        ask: true,
+        message: "PR #2341 is green",
+      });
+      expect(deniedWorktree.isError).toBe(true);
+      expect(deniedWorktree.body).toMatchObject({
+        code: "invalid_request",
+        message: "independent review required for /t3/worktrees/edi",
+      });
+      expect(yield* store.releaseQueue({ projectId })).toEqual([]);
+      expect(yield* store.openHandoffs()).toEqual([]);
+      expect(delivered).toEqual([]);
+
+      // Non-RM handoffs (owner -> parent), RM -> owner handoffs, and check: true do NOT invoke the guard.
+      yield* fs.remove(invokedFile);
+      const toParent = yield* call(OWNER, "t3_handoff", {
+        to: LAUNCHER_PM,
+        ask: true,
+        message: "Please confirm scope before merge",
+      });
+      expect(toParent.isError).toBe(false);
+      const fromRm = yield* call(RM, "t3_handoff", {
+        to: OWNER,
+        fyi: true,
+        message: "Queue note from RM",
+      });
+      expect(fromRm.isError).toBe(false);
+      const checkRm = yield* call(OWNER, "t3_handoff", { check: true });
+      expect(checkRm.isError).toBe(false);
+      expect(yield* fs.exists(invokedFile)).toBe(false);
+
+      // Once the guard allows, retrying the same owner -> RM handoff succeeds normally.
+      yield* fs.writeFileString(modeFile, "allow");
+      delivered.length = 0;
+      dispatched.length = 0;
+      const allowed = yield* call(OWNER, "t3_handoff", {
+        message: "PR #2340 is green - merge when ready (USA-9)",
+      });
+      expect(allowed.isError).toBe(false);
+      expect(allowed.body.notes).toContain("PR #2340 is in the release manager's queue");
+      expect(yield* store.releaseQueue({ projectId })).toMatchObject([
+        { pr: 2340, state: "queued" },
+      ]);
+      expect(yield* store.openHandoffs()).toContainEqual(
+        expect.objectContaining({ fromThreadId: OWNER, toThreadId: RM }),
+      );
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.to).toBe(RM);
+      expect(dispatched).toMatchObject([
+        { type: "thread.pull-request.watch", threadId: OWNER, number: 2340, watching: false },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layer.pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    ),
 );
