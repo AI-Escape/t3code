@@ -73,6 +73,30 @@ export const fallbackOffsetMs = (id: string): number => {
 
 export const isOverdue = (w: Watch, nowMs: number) => w.follow !== true && nowMs >= w.deadline;
 
+export const isBundled = (w: Watch, nowMs: number) =>
+  w.bundledAt !== undefined && nowMs < w.deadline;
+
+/** Normalized single-person grouping key for bundling waits (AI-695); null for multi-person/empty. */
+export const personGroupKey = (who: string): string | null => {
+  const trimmed = who.trim();
+  if (trimmed.length === 0) return null;
+  if (/\b(?:and|or)\b|[&/]/i.test(trimmed)) return null;
+  const emails = trimmed.match(/[a-z0-9._%+-]+(?:'[a-z0-9._%+-]+)*@[a-z0-9.-]+\.[a-z]{2,}/gi);
+  if (emails !== null) {
+    const unique = [...new Set(emails.map((email) => email.toLowerCase()))];
+    return unique.length === 1 ? unique[0]! : null;
+  }
+  let stripped = trimmed;
+  while (/\([^()]*\)/.test(stripped)) {
+    stripped = stripped.replaceAll(/\([^()]*\)/g, " ");
+  }
+  stripped = stripped.replaceAll(/\s+/g, " ").trim();
+  if (stripped.length === 0) return null;
+  const head = stripped.split(/\s+(?:at|from)\s+|\s*[—–]\s*|\s+-\s+|\s*:\s*/i)[0] ?? "";
+  const normalized = head.replaceAll(/\s+/g, " ").trim().toLowerCase();
+  return normalized.length > 0 ? normalized : null;
+};
+
 /** How long after its last check a watch is due again. */
 const checkEvery = (w: Watch, nowMs: number) =>
   w.failures >= MAX_FAILURES
@@ -83,7 +107,7 @@ const checkEvery = (w: Watch, nowMs: number) =>
         ? Math.max(w.everyMs, OVERDUE_EVERY_MS)
         : w.everyMs;
 
-export type WaitAction = "bump" | "go_ahead" | "info" | "drop";
+export type WaitAction = "bump" | "bundled" | "go_ahead" | "info" | "drop";
 
 const WatchEvent = Schema.Struct({
   kind: Schema.String,
@@ -116,6 +140,8 @@ const Watch = Schema.Struct({
   /** How many times the user had them asked again, and when last. */
   bumps: Schema.optional(Schema.Number),
   lastBumpAt: Schema.optional(Schema.Number),
+  /** AI-695: when this wait was last included in a bundled list without waking its thread. */
+  bundledAt: Schema.optional(Schema.Number),
   /** The thread has been told its check keeps failing (once per failing streak). */
   failNotified: Schema.optional(Schema.Boolean),
   /** AI-465: consecutive transient network/DNS failures and when the streak started. */
@@ -140,7 +166,10 @@ const encodeWatches = Schema.encodeEffect(Watches);
 
 export class T4ReplyWatchError extends Schema.TaggedError<T4ReplyWatchError>()(
   "T4ReplyWatchError",
-  { message: Schema.String },
+  {
+    message: Schema.String,
+    notFound: Schema.optional(Schema.Boolean),
+  },
 ) {}
 
 const PACIFIC = new Intl.DateTimeFormat("en-US", {
@@ -290,16 +319,25 @@ const replyMessage = (w: Watch, output: string) =>
     "The watch has ended. Act on the reply now; to wait for another answer, call wait_for_reply again.",
   ].join("\n");
 
-/** What the thread hears when the user decides on its wait (AI-177). */
-const resolveMessage = (w: Watch, action: WaitAction, note: string | null) => {
+/** What the thread hears when the user decides on its wait (AI-177, AI-695). */
+const resolveMessage = (
+  w: Watch,
+  action: Exclude<WaitAction, "bundled">,
+  note: string | null,
+  source: "user" | "reply" = "user",
+) => {
   const what = label(w);
-  const said = note ? ` The user's words: ${note}` : "";
+  const cleanNote = note?.trim() || null;
+  const said = cleanNote ? ` The user's words: ${cleanNote}` : "";
   switch (action) {
     case "bump":
       return `The user wants ${what} asked again.${said} Send them one short follow-up where you asked before (an email goes as a draft the user sends), then end your turn in one line. Your wait stays open: t4 still wakes you when they reply.`;
     case "go_ahead":
       return `The user says go ahead without ${what}'s answer.${said} Your wait on them has ended. Carry on with your best judgement; a plan card only if the plan itself changes.`;
     case "info":
+      if (source === "reply") {
+        return `REPLY from ${what} (routed from a combined reply): ${cleanNote || "(no details given)"} Your wait has ended - act on it. If you still need another answer, call wait_for_reply again.`;
+      }
       return `New information on your wait on ${what}, from the user:${said || " (no details given)"} Your wait has ended - act on it. If you still need their answer, call wait_for_reply again.`;
     case "drop":
       return `The user dropped your wait on ${what}.${said} Stop waiting on them; if the work can't go on without it, say so in your reply and settle or hand back as your work allows.`;
@@ -464,8 +502,13 @@ export interface T4ReplyWatchShape {
     readonly id: string;
     readonly action: WaitAction;
     readonly note: string | null;
+    readonly source?: "user" | "reply";
   }) => Effect.Effect<
-    { readonly watch: WatchWithId; readonly delivered: boolean },
+    {
+      readonly watch: WatchWithId;
+      readonly delivered: boolean;
+      readonly threadClosed: boolean;
+    },
     T4ReplyWatchError
   >;
   /** Wait for all active background event/reset check fibers to finish committing. */
@@ -1188,14 +1231,16 @@ const make = Effect.gen(function* () {
             if (w === undefined)
               return yield* new T4ReplyWatchError({
                 message: `no open wait ${input.id} (it was answered, cancelled or its thread closed)`,
+                notFound: true,
               });
             const target = yield* liveTarget(w.threadId);
+            const threadClosed = target === null;
             let delivered = false;
-            if (target !== null) {
+            if (target !== null && input.action !== "bundled") {
               const sent = yield* delivery
                 .deliver({
                   target,
-                  text: resolveMessage(w, input.action, input.note),
+                  text: resolveMessage(w, input.action, input.note, input.source ?? "user"),
                   force: true,
                   patient: true,
                   createdBy: "system",
@@ -1209,15 +1254,33 @@ const make = Effect.gen(function* () {
               delivered = true;
             }
             const now = yield* Clock.currentTimeMillis;
-            const keep = input.action === "bump" && target !== null;
-            const { deadlineCheckedAt: _clearedOnBump, ...withoutDeadlineChecked } = w;
-            const base = input.action === "bump" ? withoutDeadlineChecked : w;
-            const next: WatchWithId = {
-              ...base,
-              bumps: (w.bumps ?? 0) + (input.action === "bump" ? 1 : 0),
-              lastBumpAt: input.action === "bump" ? now : w.lastBumpAt,
-              deadline: input.action === "bump" ? now + BUMP_DUE_MS : w.deadline,
-            };
+            const keep = (input.action === "bump" || input.action === "bundled") && target !== null;
+            let next: WatchWithId;
+            if (keep && input.action === "bundled") {
+              const { deadlineCheckedAt: _clearedOnBundled, ...withoutDeadlineChecked } = w;
+              const dueDelta = w.via === "email" ? 2 * BUMP_DUE_MS : BUMP_DUE_MS;
+              next = {
+                ...withoutDeadlineChecked,
+                bumps: (w.bumps ?? 0) + 1,
+                lastBumpAt: now,
+                bundledAt: now,
+                deadline: now + dueDelta,
+              };
+            } else if (keep && input.action === "bump") {
+              const {
+                deadlineCheckedAt: _clearedOnBump,
+                bundledAt: _clearedBundledOnBump,
+                ...withoutBumpFields
+              } = w;
+              next = {
+                ...withoutBumpFields,
+                bumps: (w.bumps ?? 0) + 1,
+                lastBumpAt: now,
+                deadline: now + BUMP_DUE_MS,
+              };
+            } else {
+              next = w;
+            }
             const remaining = keep
               ? all.map((c) => (c.id === w.id ? next : c))
               : all.filter((c) => c.id !== w.id);
@@ -1227,13 +1290,18 @@ const make = Effect.gen(function* () {
               who: w.who,
               action: input.action,
               delivered,
+              threadClosed,
             });
-            return { watch: next, delivered, remaining, removed: !keep };
+            return { watch: next, delivered, threadClosed, remaining, removed: !keep };
           }),
         )
         .pipe(
           Effect.tap(({ remaining, removed }) => (removed ? streams.sync(remaining) : Effect.void)),
-          Effect.map(({ watch: resolved, delivered }) => ({ watch: resolved, delivered })),
+          Effect.map(({ watch: resolved, delivered, threadClosed }) => ({
+            watch: resolved,
+            delivered,
+            threadClosed,
+          })),
         );
     },
   );

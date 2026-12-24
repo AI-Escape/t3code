@@ -336,7 +336,7 @@ const WaitForReplyTool = Tool.make("wait_for_reply", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
-// t4 fork (AI-177): the comms role's daily waiting-on-people card.
+// t4 fork (AI-177, AI-695): the comms role's daily waiting-on-people card.
 const WaitRow = Schema.Struct({
   n: Schema.Number,
   id: Schema.String,
@@ -351,6 +351,8 @@ const WaitRow = Schema.Struct({
   overdue: Schema.Boolean,
   bumps: Schema.Number,
   lastBump: Schema.NullOr(Schema.String),
+  bundled: Schema.Boolean,
+  bundledAt: Schema.NullOr(Schema.String),
   failing: Schema.NullOr(Schema.String),
 });
 
@@ -358,12 +360,11 @@ const WaitsTool = Tool.make("waits", {
   ...common,
   dependencies: [...common.dependencies, T4ReplyWatch.T4ReplyWatch],
   description:
-    "Every open wait on a person across this client's threads (wait_for_reply), overdue first, numbered. For the comms role's daily card: `digest: true` records that you are posting it, so the user's answer is owed until `resolve_wait` with `done: true`.",
+    "Open person waits across threads, overdue first. Comms daily card: `digest: true` opens a digest if any wait is overdue or one person has >=`minGroupSize` (default 5) unbundled waits.",
   parameters: Schema.Struct({
     digest: Schema.optional(Schema.Boolean),
-    all: Schema.optional(
-      Schema.Boolean.annotate({ description: "Include conversations followed (`follow`)." }),
-    ),
+    all: Schema.optional(Schema.Boolean.annotate({ description: "Include `follow` watches." })),
+    minGroupSize: Schema.optional(Schema.Number),
   }),
   success: Schema.Struct({
     waits: Schema.Array(WaitRow),
@@ -378,21 +379,21 @@ const ResolveWaitTool = Tool.make("resolve_wait", {
   ...common,
   dependencies: [...common.dependencies, T4ReplyWatch.T4ReplyWatch],
   description:
-    "Comms role only: deliver the user's decision on waits to their threads. bump: the thread asks again, the wait stays open; go_ahead: carry on without the answer; info: the user's news (in `note`); drop: stop waiting. Each reaches its thread before the wait changes. `done: true` closes your open digest once every decision in the user's answer is sent.",
+    'Comms only: resolve waits. bump: wake thread to nudge; bundled: advance deadline quietly; go_ahead: proceed; info: send `note` (`source: "reply"` for routed replies); drop: cancel. `ignoreClosed: true` skips closed waits; `done: true` closes digest.',
   parameters: Schema.Struct({
     decisions: Schema.optional(
       Schema.Array(
         Schema.Struct({
           wait: Schema.String.annotate({
-            description: "The wait's id, or its number on your latest `waits` digest.",
+            description: "Wait id or digest number.",
           }),
-          action: Schema.Literals(["bump", "go_ahead", "info", "drop"]),
-          note: Schema.optional(
-            Schema.String.annotate({ description: "The user's words for this wait." }),
-          ),
+          action: Schema.Literals(["bump", "bundled", "go_ahead", "info", "drop"]),
+          note: Schema.optional(Schema.String.annotate({ description: "Details for the thread." })),
+          source: Schema.optional(Schema.Literals(["user", "reply"])),
         }),
       ),
     ),
+    ignoreClosed: Schema.optional(Schema.Boolean),
     done: Schema.optional(Schema.Boolean),
   }),
   success: Schema.Struct({

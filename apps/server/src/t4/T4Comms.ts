@@ -95,7 +95,7 @@ export const pacificWorkHours = (ms: number) => {
 };
 
 const answeredNote = (digest: Digest) =>
-  `t4: the daily waiting-on-people card you posted at ${T4ReplyWatch.pacific(digest.at)} has been answered, and its digest is still open. Read the user's answer, then call \`resolve_wait\` once with a decision for every wait it names (bump, go_ahead, info or drop; nothing for waits they left alone) and \`done: true\`. If you never posted the card, close it with \`resolve_wait\` and \`done: true\` alone. Then end your turn.`;
+  `t4: the daily waiting-on-people card you posted at ${T4ReplyWatch.pacific(digest.at)} has been answered, and its digest is still open. Read the user's answer, then call \`resolve_wait\` once with a decision for every wait it names (bump, bundled, go_ahead, info or drop; nothing for waits they left alone) and \`done: true\`. If you never posted the card, close it with \`resolve_wait\` and \`done: true\` alone. Then end your turn.`;
 
 const missedNote = (overdue: number) =>
   `t4: ${overdue} wait${overdue === 1 ? " is" : "s are"} overdue and you have not posted a waiting-on-people card in over 30 hours. Run your daily check-in now: \`waits\` with \`digest: true\`, then the one card. Then end your turn.`;

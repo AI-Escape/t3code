@@ -517,6 +517,15 @@ export const layer = Layer.mergeAll(
               id: w.id,
               overdue: T4ReplyWatch.isOverdue(w, nowMs),
               bumps: w.bumps ?? 0,
+              lastBumpAt:
+                w.lastBumpAt === undefined
+                  ? null
+                  : DateTime.formatIso(DateTime.makeUnsafe(w.lastBumpAt)),
+              bundled: T4ReplyWatch.isBundled(w, nowMs),
+              bundledAt:
+                w.bundledAt === undefined
+                  ? null
+                  : DateTime.formatIso(DateTime.makeUnsafe(w.bundledAt)),
               threadId: w.threadId,
               who: w.who,
               about: w.about,
