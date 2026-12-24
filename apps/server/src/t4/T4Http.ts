@@ -48,6 +48,7 @@ import * as T4Delivery from "./T4Delivery.ts";
 import { factsFor } from "./T4Facts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
+import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Roles from "./T4Roles.ts";
@@ -529,10 +530,35 @@ export const layer = Layer.mergeAll(
               follow: w.follow === true,
               // AI-429: parsed email thread id / sender addresses for inbox attribution.
               email: T4ReplyWatch.parseEmailWatchTarget(w),
+              // AI-655: event-stream subscription mode and key count.
+              eventMode:
+                (w.events?.length ?? 0) > 0
+                  ? w.eventsPoll === true
+                    ? "hybrid"
+                    : "events"
+                  : "poll",
+              eventCount: w.events?.length ?? 0,
             })),
           ),
         ),
       });
+    }),
+  ),
+
+  // AI-655: per-client event stream status and manual restart for operators.
+  route("GET", "/api/t4/reply-streams", AuthOrchestrationReadScope, () =>
+    Effect.gen(function* () {
+      const service = yield* Effect.serviceOption(T4ReplyStreams.T4ReplyStreams);
+      if (Option.isNone(service)) return json({ streams: [] });
+      return json({ streams: yield* service.value.status });
+    }),
+  ),
+
+  route("POST", "/api/t4/reply-streams/restart", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const service = yield* Effect.serviceOption(T4ReplyStreams.T4ReplyStreams);
+      if (Option.isNone(service)) return json({ restarted: false, streams: [] });
+      return json(yield* service.value.restart);
     }),
   ),
 
