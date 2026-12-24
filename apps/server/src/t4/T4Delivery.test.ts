@@ -37,6 +37,7 @@ describe("deliveryNotes", () => {
 });
 
 const CLAUDE = ProviderInstanceId.make("claudeAgent");
+const CODEX = ProviderInstanceId.make("codex");
 const running = {
   ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-target")),
   providerInstanceId: CLAUDE,
@@ -92,12 +93,6 @@ const deliveryLayer = T4Delivery.layer.pipe(
           }),
       }),
       Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
-      Layer.mock(T4Ledger.T4Ledger)({
-        world: () => Effect.succeed({} as never),
-        isReleaseManager: () => false,
-        facts: () => Effect.die("unused"),
-      } as never),
-      Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
       NodeCrypto.layer,
     ),
   ),
@@ -163,6 +158,57 @@ describe("deliver", () => {
       assert.equal(restart.delivery, "steered");
     }).pipe(Effect.provide(deliveryLayer)),
   );
+
+  it.effect(
+    "omits modelSelection when delivering to a release manager on its configured provider",
+    () =>
+      Effect.gen(function* () {
+        const rmModel = { instanceId: CODEX, model: "gpt-6.2-sol" };
+        const rmTarget = {
+          ...McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-rm-target")),
+          title: "Release manager — usa-rs",
+          providerInstanceId: CODEX,
+          modelSelection: { instanceId: CODEX, model: "gpt-6.3-astra" },
+        };
+        const captured: Array<{
+          readonly modelSelection: unknown;
+          readonly hasModelSelection: boolean;
+        }> = [];
+        const rmLayer = T4Delivery.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () => Effect.succeed(rmTarget),
+                sendToThread: (input) =>
+                  Effect.sync(() => {
+                    captured.push({
+                      modelSelection: input.modelSelection,
+                      hasModelSelection: "modelSelection" in input,
+                    });
+                    return { delivery: "queued" } as never;
+                  }),
+              }),
+              Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+              Layer.mock(T4Ledger.T4Ledger)({
+                world: () => Effect.succeed({} as never),
+                isReleaseManager: () => true,
+                facts: () => Effect.die("unused"),
+              } as never),
+              Layer.succeed(T4Config.T4ServerConfig, {
+                ...T4Config.defaultT4ServerConfig,
+                releaseManagerModel: rmModel,
+              }),
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        const delivery = yield* T4Delivery.T4Delivery.pipe(Effect.provide(rmLayer));
+        yield* delivery.deliver({ target: rmTarget, text: "PR #123 is green", patient: true });
+        assert.lengthOf(captured, 1);
+        assert.isUndefined(captured[0]!.modelSelection);
+        assert.isFalse(captured[0]!.hasModelSelection);
+      }),
+  );
 });
 
 describe("question notes", () => {
@@ -203,12 +249,6 @@ describe("question notes", () => {
             }),
         }),
         Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
-        Layer.mock(T4Ledger.T4Ledger)({
-          world: () => Effect.succeed({} as never),
-          isReleaseManager: () => false,
-          facts: () => Effect.die("unused"),
-        } as never),
-        Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
         NodeCrypto.layer,
       ),
     ),

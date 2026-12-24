@@ -121,6 +121,255 @@ describe("Spec: Queue and Holds", () => {
     },
   );
 
+  it.effect.each(["the reset passes", "the user resumes"] as const)(
+    "drains later runnable queued runs behind a usage-limited provider run until %s",
+    (release) => {
+      const story = Story.make({
+        name: `queue-limit-skip-drain-${release}`,
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex" },
+          codex_alt: { driver: "codex" },
+        },
+      });
+      const t1 = Thread.ref(`limit-skip-drain-${release}`);
+      return story(
+        Story.when(Thread.create(t1, { modelSelection: codexModel })),
+        Story.when(Thread.send(t1, "limited")),
+        Story.turnStarts(t1, "limited"),
+        Story.when(Thread.queue(t1, "queued-codex", { modelSelection: codexModel })),
+        Story.emit(
+          Provider.turnFailed(t1, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+
+        // Switch to another provider and queue later runs that follow the thread selection or
+        // target the healthy provider directly while the turn runs.
+        Story.when(Thread.send(t1, "alt-active", { modelSelection: altModel })),
+        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /alt-active/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.when(
+          Thread.queue(t1, "follows-1", { createdBy: "agent", creationSource: "mcp" }),
+          Thread.queue(t1, "explicit-alt-2", { modelSelection: altModel }),
+          Thread.queue(t1, "follows-3", { createdBy: "agent", creationSource: "mcp" }),
+        ),
+
+        // Completing the active turn drains runnable runs oldest-first while keeping the
+        // usage-limited Codex run queued.
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /follows-1/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /explicit-alt-2/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /follows-3/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.projection(t1, (p) => {
+          const byText = (text: string) =>
+            p.runs.find(
+              (run) => p.messages.find((msg) => msg.id === run.userMessageId)?.text === text,
+            );
+          assert.equal(byText("queued-codex")?.status, "queued");
+          assert.isNotTrue(byText("queued-codex")?.queueHeld);
+          assert.equal(byText("follows-1")?.status, "completed");
+          assert.deepEqual(byText("follows-1")?.modelSelection, altModel);
+          assert.equal(byText("explicit-alt-2")?.status, "completed");
+          assert.deepEqual(byText("explicit-alt-2")?.modelSelection, altModel);
+          assert.equal(byText("follows-3")?.status, "completed");
+          assert.deepEqual(byText("follows-3")?.modelSelection, altModel);
+        }),
+
+        // The held Codex-pinned run still resumes once its reset passes or the user resumes.
+        ...(release === "the reset passes"
+          ? [Story.advance("61 minutes"), Story.resumeQueuedRuns()]
+          : [
+              Story.when(Thread.resumeQueue(t1)),
+              Story.call(story.providers.codex_alt.unloadThread, { threadId: t1 }),
+              Story.succeed(story.providers.codex_alt.unloadThread),
+            ]),
+        Story.call(story.providers.codex.startTurn, { threadId: t1, text: /queued-codex/ }),
+        Story.succeed(story.providers.codex.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "completed", "completed", "completed", "completed", "completed"]),
+      );
+    },
+  );
+
+  it.effect(
+    "drains an older runnable queued run before a new idle arrival when a usage-limited run sits at head",
+    () => {
+      const story = Story.make({
+        name: "queue-limit-idle-fifo",
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex" },
+          codex_alt: { driver: "codex" },
+        },
+      });
+      const t1 = Thread.ref("limit-idle-fifo");
+      return story(
+        Story.when(Thread.create(t1, { modelSelection: codexModel })),
+        Story.when(Thread.send(t1, "limited")),
+        Story.turnStarts(t1, "limited"),
+        Story.when(
+          Thread.queue(t1, "queued-codex", { modelSelection: codexModel }),
+          Thread.queue(t1, "queued-follows", { createdBy: "agent", creationSource: "mcp" }),
+        ),
+        Story.emit(
+          Provider.turnFailed(t1, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+        Story.runs(t1, ["failed", "queued", "queued"]),
+
+        // Switch the idle thread to the healthy provider, then deliver a new idle message:
+        // the older runnable queued run drains first and the new arrival queues behind it.
+        Story.when(Thread.setModel(t1, altModel)),
+        Story.when(Thread.send(t1, "idle-arrival", { modelSelection: altModel })),
+        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /queued-follows/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /idle-arrival/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.projection(t1, (p) => {
+          const byText = (text: string) =>
+            p.runs.find(
+              (run) => p.messages.find((msg) => msg.id === run.userMessageId)?.text === text,
+            );
+          const codexRun = byText("queued-codex");
+          const followsRun = byText("queued-follows");
+          const arrivalRun = byText("idle-arrival");
+          assert.equal(codexRun?.status, "queued");
+          assert.equal(followsRun?.status, "completed");
+          assert.equal(arrivalRun?.status, "completed");
+          assert.isBelow(followsRun!.ordinal, arrivalRun!.ordinal);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "fails only the selected runnable run when starting behind a skipped usage-limited run errors",
+    () => {
+      const story = Story.make({
+        name: "queue-limit-fail-selected-only",
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex" },
+          claude: { driver: "claudeAgent" },
+        },
+      });
+      const t1 = Thread.ref("limit-fail-selected-only");
+      return story(
+        Story.when(Thread.create(t1, { modelSelection: codexModel })),
+        Story.when(Thread.send(t1, "limited")),
+        Story.turnStarts(t1, "limited"),
+        Story.when(
+          Thread.queue(t1, "queued-codex", { modelSelection: codexModel }),
+          Thread.queue(t1, "/goal pause", { createdBy: "agent", creationSource: "mcp" }),
+        ),
+        Story.emit(
+          Provider.turnFailed(t1, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+        // Switching to Claude makes `/goal pause` runnable as a candidate (followsThreadSelection)
+        // while failing `ensureGoalCommandSupported` during queued start.
+        Story.when(Thread.setModel(t1, claudeModel)),
+        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.resumeQueuedRuns(),
+        Story.projection(t1, (p) => {
+          const byText = (text: string) =>
+            p.runs.find(
+              (run) => p.messages.find((msg) => msg.id === run.userMessageId)?.text === text,
+            );
+          assert.equal(byText("queued-codex")?.status, "queued");
+          assert.equal(byText("/goal pause")?.status, "failed");
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "resumes runnable queued runs behind a usage-limited head run after switching models",
+    () => {
+      const story = Story.make({
+        name: "queue-limit-resume-after-switch",
+        defaultModel: codexModel,
+        providers: {
+          codex: { driver: "codex" },
+          codex_alt: { driver: "codex" },
+        },
+      });
+      const t1 = Thread.ref("limit-resume-after-switch");
+      return story(
+        Story.when(Thread.create(t1, { modelSelection: codexModel })),
+        Story.when(Thread.send(t1, "limited")),
+        Story.turnStarts(t1, "limited"),
+        Story.when(
+          Thread.queue(t1, "queued-codex", { modelSelection: codexModel }),
+          Thread.queue(t1, "queued-follows", { createdBy: "agent", creationSource: "mcp" }),
+        ),
+        Story.emit(
+          Provider.turnFailed(t1, {
+            message: "Usage limit reached",
+            class: "usage_limit",
+            code: "usage_limit",
+            resetInMs: 60 * 60_000,
+          }),
+        ),
+        // While still on the limited provider, every queued run targets Codex so resume is refused.
+        Story.when(Thread.resumeQueue(t1)),
+        Story.rejected("OrchestratorDispatchError", /Continue the limited thread/),
+
+        // Switching the idle thread to a healthy provider makes the follow-selection run resumable
+        // via queue.resume while the Codex-pinned head run stays queued.
+        Story.when(Thread.setModel(t1, altModel)),
+        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
+        Story.succeed(story.providers.codex.unloadThread),
+        Story.when(Thread.resumeQueue(t1)),
+        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /queued-follows/ }),
+        Story.succeed(story.providers.codex_alt.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.projection(t1, (p) => {
+          const byText = (text: string) =>
+            p.runs.find(
+              (run) => p.messages.find((msg) => msg.id === run.userMessageId)?.text === text,
+            );
+          assert.equal(byText("queued-codex")?.status, "queued");
+          assert.equal(byText("queued-follows")?.status, "completed");
+          assert.deepEqual(byText("queued-follows")?.modelSelection, altModel);
+        }),
+      );
+    },
+  );
+
   it.effect(
     "starts queued agent and scheduled deliveries on a model selection set while they waited",
     () => {

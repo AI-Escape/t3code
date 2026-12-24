@@ -18,8 +18,6 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as T4Config from "./T4Config.ts";
-import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import {
   hasBlockingRuntimeRequest,
@@ -117,8 +115,6 @@ export const deliveryNotes = (input: {
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const store = yield* T4Store.T4Store;
-  const ledger = yield* T4Ledger.T4Ledger;
-  const config = yield* T4Config.T4ServerConfig;
   const hashes = yield* Digest.Digest;
   const crypto = yield* SecureRandom.SecureRandom;
   const uuid = crypto.uuidV4().pipe(Effect.orDie);
@@ -227,15 +223,6 @@ const make = Effect.gen(function* () {
     const text =
       input.force === true ? input.text : yield* withNotes(target, input.text, queued && running);
 
-    const world = yield* ledger.world().pipe(Effect.mapError(fail("t4 ledger unavailable")));
-    const rmModel = config.releaseManagerModel;
-    const modelSelection =
-      rmModel !== null &&
-      ledger.isReleaseManager(world, target) &&
-      target.modelSelection.instanceId === rmModel.instanceId
-        ? rmModel
-        : undefined;
-
     const key =
       input.deliveryKey === undefined
         ? undefined
@@ -260,7 +247,6 @@ const make = Effect.gen(function* () {
         ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
         text,
         attachments: [],
-        ...(modelSelection === undefined ? {} : { modelSelection }),
         mode: restart ? "restart" : queued ? "queue" : "auto",
         createdBy: input.createdBy ?? "agent",
         creationSource: input.creationSource ?? "mcp",
