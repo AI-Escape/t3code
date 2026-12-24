@@ -2902,18 +2902,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
-  const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
-    function* (
-      threadId: ThreadId,
-      options?: {
-        readonly failedRunId?: RunId;
-        readonly endedRunId?: RunId;
-        readonly queuedRunId?: RunId;
-        /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
-        readonly latestRunEnded?: boolean;
-        readonly userStarted?: boolean;
-      },
-    ) {
+  const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
+    threadId: ThreadId,
+    options?: {
+      readonly failedRunId?: RunId;
+      readonly endedRunId?: RunId;
+      readonly queuedRunId?: RunId;
+      /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
+      readonly latestRunEnded?: boolean;
+      readonly userStarted?: boolean;
+    },
+  ) {
+    let selectedQueuedRunId = options?.queuedRunId;
+    // Untraced helper shares the enclosing `Orchestrator.startNextQueuedRun` span while letting
+    // the catch handler target the selected run instead of a skipped usage-limited head run.
+    const start = Effect.fnUntraced(function* () {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
       const recentRuns: ProjectionRecordFilter["recentCommandRuns"] = {
         omitOlderCompletedRuns: true,
@@ -2935,21 +2938,54 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (yield* cancelStaleQuestionWakes(projection)) {
         projection = yield* readCommandProjection(threadId, recentRuns);
       }
-      let storedQueuedRun =
-        options?.queuedRunId === undefined
-          ? nextQueuedRun(projection)
-          : projection.runs.find(
-              (run) => run.id === options.queuedRunId && run.status === "queued",
-            );
-      while (
-        storedQueuedRun !== undefined &&
-        isStalePullRequestWatchWake(projection, storedQueuedRun)
-      ) {
-        yield* writeSystemEvents(
-          queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
+      let storedQueuedRun: OrchestrationV2Run | undefined;
+      if (options?.queuedRunId !== undefined) {
+        storedQueuedRun = projection.runs.find(
+          (run) => run.id === options.queuedRunId && run.status === "queued",
         );
-        projection = yield* readCommandProjection(threadId, recentRuns);
-        storedQueuedRun = nextQueuedRun(projection);
+        while (
+          storedQueuedRun !== undefined &&
+          isStalePullRequestWatchWake(projection, storedQueuedRun)
+        ) {
+          yield* writeSystemEvents(
+            queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
+          );
+          projection = yield* readCommandProjection(threadId, recentRuns);
+          storedQueuedRun = nextQueuedRun(projection);
+        }
+      } else {
+        for (;;) {
+          const limitNow = options?.userStarted === true ? undefined : yield* DateTime.now;
+          let cancelledStaleWake = false;
+          storedQueuedRun = undefined;
+          for (const candidate of queuedRunsInDeliveryOrder(projection)) {
+            if (
+              candidate.queueHeld === true ||
+              pullRequestWatchWakeAwaitsRead(projection, candidate)
+            ) {
+              continue;
+            }
+            if (isStalePullRequestWatchWake(projection, candidate)) {
+              yield* writeSystemEvents(
+                queuedRunCancellationEvents(projection, candidate, yield* DateTime.now),
+              );
+              projection = yield* readCommandProjection(threadId, recentRuns);
+              cancelledStaleWake = true;
+              break;
+            }
+            const candidateSelection = queuedRunModelSelection(projection, candidate);
+            // Skip runs targeting a usage-limited provider so later runnable runs can drain.
+            if (usageLimitHoldsQueue(projection, candidateSelection.instanceId, limitNow)) {
+              continue;
+            }
+            storedQueuedRun = candidate;
+            break;
+          }
+          if (!cancelledStaleWake) break;
+        }
+      }
+      if (storedQueuedRun !== undefined) {
+        selectedQueuedRunId = storedQueuedRun.id;
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -3897,12 +3933,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         ],
       );
-    },
-    (effect, threadId, options?) =>
-      effect.pipe(
-        Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
+    });
+    return yield* start().pipe(
+      Effect.catch((cause) =>
+        selectedQueuedRunId === undefined
+          ? Effect.fail(cause)
+          : failQueuedRunStart(threadId, cause, selectedQueuedRunId),
       ),
-  );
+    );
+  });
 
   // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
@@ -19292,14 +19331,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
-        const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
-        const nextInstanceId =
-          nextRun === undefined
-            ? projection.thread.providerInstanceId
-            : queuedRunModelSelection(projection, nextRun).instanceId;
+        const orderedQueued = queuedRunsInDeliveryOrder(projection);
+        const eligibleQueued = orderedQueued.filter(
+          (run) => !pullRequestWatchWakeAwaitsRead(projection, run),
+        );
+        const selectedInstanceId =
+          selectedRun === undefined
+            ? undefined
+            : queuedRunModelSelection(projection, selectedRun).instanceId;
         // A manual start only honors a usage limit on the latest executed run.
         const latest = latestExecutedRun(runs);
-        if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {
+        const blockedByLatestUsageLimit =
+          latest?.status === "failed" &&
+          (selectedRun !== undefined
+            ? selectedInstanceId === latest.providerInstanceId
+            : eligibleQueued.length === 0
+              ? projection.thread.providerInstanceId === latest.providerInstanceId
+              : eligibleQueued.every(
+                  (run) =>
+                    queuedRunModelSelection(projection, run).instanceId ===
+                    latest.providerInstanceId,
+                ));
+        if (blockedByLatestUsageLimit) {
           const failure = yield* loadProjectionForCommand(
             command,
             ["turnItems", "providerSessions"],
@@ -19309,7 +19362,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItemRunId: latest.id,
             },
           );
-          if (usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
+          if (usageLimitHoldsQueue({ ...failure, runs }, latest.providerInstanceId)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
@@ -19319,16 +19372,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         if (
           selectedRun !== undefined &&
+          selectedInstanceId !== undefined &&
           instanceDisabledForProject(
             yield* serverSettings.getSettings.pipe(Effect.orDie),
             projection.thread.projectId,
-            nextInstanceId,
+            selectedInstanceId,
           )
         ) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
-            cause: `Provider instance ${nextInstanceId} is disabled for this project. Choose another provider or enable it before sending this message.`,
+            cause: `Provider instance ${selectedInstanceId} is disabled for this project. Choose another provider or enable it before sending this message.`,
           });
         }
         // A later run can finish while an older worktree setup still blocks the queue.
@@ -19353,7 +19407,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? []
             : [
                 selectedRun,
-                ...queuedRunsInDeliveryOrder(projection).filter(
+                ...orderedQueued.filter(
                   (run) => run.id !== selectedRun.id && !isAutomaticCompletionRun(projection, run),
                 ),
               ];
