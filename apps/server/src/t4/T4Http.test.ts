@@ -61,6 +61,8 @@ import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Http from "./T4Http.ts";
 import * as T4Ledger from "./T4Ledger.ts";
+import * as T4ReplyStreams from "./T4ReplyStreams.ts";
+import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
@@ -1494,5 +1496,165 @@ it.effect(
       });
       expect(okApprove.status).toBe(200);
       expect(dispatched).toHaveLength(2);
+    }),
+);
+
+it.effect(
+  "serves GET /api/t4/reply-streams, POST /api/t4/reply-streams/restart, and replyWatches eventMode in /api/t4/state (AI-655)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      let restartCalls = 0;
+      const sampleStatus: ReadonlyArray<T4ReplyStreams.ReplyStreamStatus> = [
+        {
+          name: "usars-events",
+          command: "usars events",
+          running: true,
+          connected: true,
+          pid: 4242,
+          lastEventId: "8123",
+          lastEventAt: "2026-12-23T20:01:00.000Z",
+          lastHeartbeatAt: "2026-12-23T20:02:00.000Z",
+          disconnectedSince: null,
+          fallbackActive: false,
+          subscribedWatchCount: 2,
+          eventsReceived: 12,
+          checksTriggered: 4,
+          restarts: 1,
+          lastError: null,
+        },
+      ];
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          T4Store.layer.pipe(
+            Layer.provide(T4Sql.layerMemory),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: (request) => {
+              const token = request.headers.authorization ?? "";
+              const scopes =
+                token === "Bearer operate"
+                  ? [AuthOrchestrationReadScope, AuthOrchestrationOperateScope]
+                  : token === "Bearer read"
+                    ? [AuthOrchestrationReadScope]
+                    : [];
+              return Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes,
+              });
+            },
+          }),
+          Layer.mock(T4Ledger.T4Ledger)({
+            world: () => Effect.succeed({ threads: [], projects: [] } as never),
+            isReleaseManager: () => false,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+          }),
+          Layer.mock(T4ReplyStreams.T4ReplyStreams)({
+            currentSeq: () => 0,
+            hasMatchingEventSince: () => false,
+            isHealthyForFallback: () => true,
+            fallbackSince: () => null,
+            status: Effect.succeed(sampleStatus),
+            restart: Effect.sync(() => {
+              restartCalls += 1;
+              return { restarted: true, streams: sampleStatus };
+            }),
+          }),
+          Layer.mock(T4ReplyWatch.T4ReplyWatch)({
+            watches: Effect.succeed([
+              {
+                id: "w1",
+                threadId: "t1",
+                who: "Dolma",
+                about: null,
+                check: "usars chat replies",
+                via: "chat",
+                cwd: null,
+                since: Date.parse("2026-12-23T20:00:00Z"),
+                deadline: Date.parse("2026-12-23T21:00:00Z"),
+                everyMs: 60_000,
+                lastCheck: Date.parse("2026-12-23T20:01:00Z"),
+                failures: 0,
+                lastError: null,
+                events: [{ kind: "chat", key: "USA-1" }],
+                eventsPoll: false,
+              },
+              {
+                id: "w2",
+                threadId: "t2",
+                who: "Devon",
+                about: null,
+                check: "usars chat replies",
+                via: "chat",
+                cwd: null,
+                since: Date.parse("2026-12-23T20:00:00Z"),
+                deadline: Date.parse("2026-12-23T21:00:00Z"),
+                everyMs: 60_000,
+                lastCheck: Date.parse("2026-12-23T20:01:00Z"),
+                failures: 0,
+                lastError: null,
+                events: [
+                  { kind: "chat", key: "USA-2" },
+                  { kind: "chat", key: "USA-3" },
+                ],
+                eventsPoll: true,
+              },
+              {
+                id: "w3",
+                threadId: "t3",
+                who: "Vendor",
+                about: null,
+                check: "email replies --from a@b.com",
+                via: "email",
+                cwd: null,
+                since: Date.parse("2026-12-23T20:00:00Z"),
+                deadline: Date.parse("2026-12-23T21:00:00Z"),
+                everyMs: 60_000,
+                lastCheck: 0,
+                failures: 0,
+                lastError: null,
+              },
+            ]),
+          }),
+        ),
+      );
+
+      const req = (method: "GET" | "POST", path: string, token?: string) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(`http://t4.local${path}`, {
+              method,
+              headers: token ? { authorization: `Bearer ${token}` } : {},
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+        });
+
+      expect((yield* req("GET", "/api/t4/reply-streams")).status).toBe(403);
+      const getStreams = yield* req("GET", "/api/t4/reply-streams", "read");
+      expect(getStreams.status).toBe(200);
+      expect(getStreams.body).toEqual({ streams: sampleStatus });
+
+      expect((yield* req("POST", "/api/t4/reply-streams/restart", "read")).status).toBe(403);
+      const postRestart = yield* req("POST", "/api/t4/reply-streams/restart", "operate");
+      expect(postRestart.status).toBe(200);
+      expect(postRestart.body).toEqual({ restarted: true, streams: sampleStatus });
+      expect(restartCalls).toBe(1);
+
+      const state = yield* req("GET", "/api/t4/state?threads=0", "read");
+      expect(state.status).toBe(200);
+      const replyWatches = state.body.replyWatches as Array<Record<string, unknown>>;
+      expect(
+        replyWatches.map((w) => ({ id: w.id, eventMode: w.eventMode, eventCount: w.eventCount })),
+      ).toEqual([
+        { id: "w1", eventMode: "events", eventCount: 1 },
+        { id: "w2", eventMode: "hybrid", eventCount: 2 },
+        { id: "w3", eventMode: "poll", eventCount: 0 },
+      ]);
     }),
 );

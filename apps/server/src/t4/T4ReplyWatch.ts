@@ -1,21 +1,33 @@
+// oxlint-disable effecttsgo/node-builtin-import -- reads and deletes per-check T4_WATCH_EVENTS_FILE temp files.
 /**
- * t4 fork (AI-143, AI-166, AI-177): run a thread's check on an interval and post the reply; a
- * `follow` watch posts every new find until its deadline. A wait never ends by itself: past its
- * deadline it is overdue on the comms role's daily card and wakes no one. Watches live in t4_meta.
+ * t4 fork (AI-143, AI-166, AI-177, AI-655): run a thread's check on an interval (or immediately on
+ * matching stream events) and post the reply; a `follow` watch posts every new find until its
+ * deadline. A wait never ends by itself: past its deadline it is overdue on the comms role's daily
+ * card and wakes no one. Watches live in t4_meta.
  */
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as T4Delivery from "./T4Delivery.ts";
+import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4Store from "./T4Store.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
 
@@ -36,6 +48,13 @@ const TRANSIENT_EVERY_MS = 15 * 60_000;
 const TRANSIENT_NOTIFY_AFTER_MS = 3 * 3600_000;
 /** A bump makes the wait due again a day later. */
 const BUMP_DUE_MS = 86_400_000;
+/** AI-655: event-stream check limits and fallback stagger. */
+const MAX_WATCH_EVENTS = 50;
+const EVENT_CHECK_CONCURRENCY = 3;
+const EVENT_COALESCE_MS = 500;
+const FALLBACK_STAGGER_MS = 60_000;
+
+type CheckTrigger = "poll" | "event" | "deadline" | "reset" | "startup";
 
 /** A short id from what identifies a watch (thread, who, start); stable across restarts. */
 const watchId = (w: Pick<Watch, "threadId" | "who" | "since">) => {
@@ -43,6 +62,13 @@ const watchId = (w: Pick<Watch, "threadId" | "who" | "since">) => {
   for (const ch of `${w.threadId}\u0000${w.who.trim().toLowerCase()}\u0000${w.since}`)
     h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
   return `w${h.toString(36)}`;
+};
+
+/** Deterministic offset in [0, 60_000] ms so disconnect fallback does not thundering-herd. */
+export const fallbackOffsetMs = (id: string): number => {
+  let h = 5381;
+  for (let i = 0; i < id.length; i++) h = ((h * 33) ^ id.charCodeAt(i)) >>> 0;
+  return h % (FALLBACK_STAGGER_MS + 1);
 };
 
 export const isOverdue = (w: Watch, nowMs: number) => w.follow !== true && nowMs >= w.deadline;
@@ -58,6 +84,12 @@ const checkEvery = (w: Watch, nowMs: number) =>
         : w.everyMs;
 
 export type WaitAction = "bump" | "go_ahead" | "info" | "drop";
+
+const WatchEvent = Schema.Struct({
+  kind: Schema.String,
+  key: Schema.String,
+});
+type WatchEvent = typeof WatchEvent.Type;
 
 const Watch = Schema.Struct({
   threadId: Schema.String,
@@ -89,8 +121,19 @@ const Watch = Schema.Struct({
   /** AI-465: consecutive transient network/DNS failures and when the streak started. */
   transientFailures: Schema.optional(Schema.Number),
   transientSince: Schema.optional(Schema.NullOr(Schema.Number)),
+  /** AI-655: stream event keys declared by the check via T4_WATCH_EVENTS_FILE. */
+  events: Schema.optional(Schema.Array(WatchEvent)),
+  /** Hybrid mode: true keeps timer polling active alongside instant event wakes. */
+  eventsPoll: Schema.optional(Schema.Boolean),
+  /** Persisted pending check from an arrived event or reset (survives T3 restarts). */
+  pendingEventCheck: Schema.optional(Schema.Boolean),
+  /** Timestamp when the one-time deadline check ran on an event-driven non-follow watch. */
+  deadlineCheckedAt: Schema.optional(Schema.Number),
+  /** Disambiguates same-millisecond watch replacements during concurrent in-flight checks. */
+  rev: Schema.optional(Schema.Number),
 });
 export type Watch = typeof Watch.Type;
+type WatchWithId = Watch & { readonly id: string };
 const Watches = Schema.fromJsonString(Schema.Array(Watch));
 const decodeWatches = Schema.decodeUnknownEffect(Watches);
 const encodeWatches = Schema.encodeEffect(Watches);
@@ -287,6 +330,115 @@ const failingMessage = (w: Watch) =>
     "Fix the command (run it yourself first) and call wait_for_reply again with the same `who` - that replaces this watch.",
   ].join("\n");
 
+type ParsedEventsSpec =
+  | { readonly status: "absent" }
+  | { readonly status: "clear" }
+  | { readonly status: "invalid"; readonly reason: string }
+  | {
+      readonly status: "events";
+      readonly events: ReadonlyArray<WatchEvent>;
+      readonly poll: boolean;
+    };
+
+const parseWatchEventsFile = (filePath: string): ParsedEventsSpec => {
+  let raw: string;
+  try {
+    raw = NodeFS.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { status: "absent" };
+    return { status: "invalid", reason: String(err) };
+  }
+  if (raw.trim().length === 0) return { status: "clear" };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "invalid", reason: "malformed JSON" };
+  }
+
+  let rawEvents: ReadonlyArray<unknown>;
+  let poll = false;
+  if (Array.isArray(parsed)) {
+    rawEvents = parsed;
+  } else if (typeof parsed === "object" && parsed !== null) {
+    const obj = parsed as Record<string, unknown>;
+    if (!Array.isArray(obj.events)) {
+      return { status: "invalid", reason: "object missing events array" };
+    }
+    rawEvents = obj.events;
+    poll = Boolean(obj.poll);
+  } else {
+    return { status: "invalid", reason: "expected array or object" };
+  }
+
+  const seen = new Set<string>();
+  const events: Array<WatchEvent> = [];
+  for (const item of rawEvents) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as Record<string, unknown>;
+    const kind = typeof rec.kind === "string" ? rec.kind.trim() : "";
+    const key = typeof rec.key === "string" ? rec.key.trim() : "";
+    if (!kind || !key) continue;
+    const dedupeKey = `${kind}\u0000${key}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    events.push({ kind, key });
+    if (events.length >= MAX_WATCH_EVENTS) break;
+  }
+  if (events.length === 0) return { status: "clear" };
+  return { status: "events", events, poll };
+};
+
+const stripOptionalEventFields = (
+  w: WatchWithId,
+  patch: {
+    readonly events: ReadonlyArray<WatchEvent> | undefined;
+    readonly eventsPoll: boolean | undefined;
+    readonly pendingEventCheck: boolean | undefined;
+    readonly deadlineCheckedAt: number | undefined;
+  },
+): WatchWithId => {
+  const { events: _e, eventsPoll: _ep, pendingEventCheck: _p, deadlineCheckedAt: _d, ...rest } = w;
+  return {
+    ...rest,
+    ...(patch.events === undefined ? {} : { events: patch.events }),
+    ...(patch.events === undefined || patch.eventsPoll === undefined
+      ? {}
+      : { eventsPoll: patch.eventsPoll }),
+    ...(patch.pendingEventCheck === true ? { pendingEventCheck: true } : {}),
+    ...(patch.deadlineCheckedAt === undefined
+      ? {}
+      : { deadlineCheckedAt: patch.deadlineCheckedAt }),
+  };
+};
+
+const sameEvents = (
+  a: ReadonlyArray<WatchEvent> | undefined,
+  b: ReadonlyArray<WatchEvent> | undefined,
+): boolean => {
+  const al = a?.length ?? 0;
+  const bl = b?.length ?? 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i++) {
+    if (a![i]!.kind !== b![i]!.kind || a![i]!.key !== b![i]!.key) return false;
+  }
+  return true;
+};
+
+const noopReplyStreams: T4ReplyStreams.T4ReplyStreamsShape = {
+  sync: () => Effect.void,
+  setHandlers: () => Effect.void,
+  currentSeq: () => 0,
+  hasMatchingEventSince: () => false,
+  isHealthyForFallback: () => false,
+  fallbackSince: () => null,
+  recordCheckTriggered: Effect.void,
+  status: Effect.succeed([]),
+  restart: Effect.succeed({ restarted: false, streams: [] }),
+  drain: Effect.void,
+};
+
 export interface T4ReplyWatchShape {
   /** Starts (or replaces: same thread and `who`) a watch. */
   readonly watch: (input: {
@@ -303,7 +455,7 @@ export interface T4ReplyWatchShape {
   /** Ends a thread's watches - one by `who`, or all of them. */
   readonly cancel: (threadId: string, who: string | null) => Effect.Effect<ReadonlyArray<Watch>>;
   readonly sweep: Effect.Effect<void>;
-  readonly watches: Effect.Effect<ReadonlyArray<Watch & { readonly id: string }>>;
+  readonly watches: Effect.Effect<ReadonlyArray<WatchWithId>>;
   /**
    * AI-177: the user's decision on a wait, delivered to its thread before the wait changes - a
    * failed delivery leaves the wait as it was, so the decision is never lost.
@@ -313,9 +465,11 @@ export interface T4ReplyWatchShape {
     readonly action: WaitAction;
     readonly note: string | null;
   }) => Effect.Effect<
-    { readonly watch: Watch & { readonly id: string }; readonly delivered: boolean },
+    { readonly watch: WatchWithId; readonly delivered: boolean },
     T4ReplyWatchError
   >;
+  /** Wait for all active background event/reset check fibers to finish committing. */
+  readonly drain: Effect.Effect<void>;
 }
 
 export class T4ReplyWatch extends Context.Service<T4ReplyWatch, T4ReplyWatchShape>()(
@@ -323,20 +477,54 @@ export class T4ReplyWatch extends Context.Service<T4ReplyWatch, T4ReplyWatchShap
 ) {}
 
 const sameWho = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const sameWatchIdentity = (a: WatchWithId, b: WatchWithId) =>
+  a.id === b.id && a.since === b.since && (a.rev ?? 0) === (b.rev ?? 0);
 
 const make = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
   const delivery = yield* T4Delivery.T4Delivery;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const processes = yield* ProcessRunner.ProcessRunner;
-  const lock = yield* Semaphore.make(1);
+  const scope = yield* Scope.Scope;
+  const streamsOpt = yield* Effect.serviceOption(T4ReplyStreams.T4ReplyStreams);
+  const streams = Option.isSome(streamsOpt) ? streamsOpt.value : noopReplyStreams;
 
-  const load = store.meta(META_KEY).pipe(
+  const lock = yield* Semaphore.make(1);
+  const eventConcurrency = yield* Semaphore.make(EVENT_CHECK_CONCURRENCY);
+
+  const inFlight = new Set<string>();
+  const retriggerWhileInFlight = new Set<string>();
+  const pendingScheduled = new Map<string, { trigger: "event" | "reset" }>();
+  const bgQueuedCounts = new Map<string, number>();
+
+  const trackBgQueued = (id: string) => {
+    bgQueuedCounts.set(id, (bgQueuedCounts.get(id) ?? 0) + 1);
+  };
+  const releaseBgQueued = (id: string) => {
+    const next = (bgQueuedCounts.get(id) ?? 0) - 1;
+    if (next <= 0) bgQueuedCounts.delete(id);
+    else bgQueuedCounts.set(id, next);
+  };
+  const hasBgQueued = (id: string) => (bgQueuedCounts.get(id) ?? 0) > 0 || pendingScheduled.has(id);
+
+  let activeBgCount = 0;
+  const drainWaiters: Array<Deferred.Deferred<void>> = [];
+  const notifyDrainedIfIdle = () => {
+    if (activeBgCount === 0 && drainWaiters.length > 0) {
+      for (const d of drainWaiters.splice(0, drainWaiters.length)) {
+        Deferred.doneUnsafe(d, Exit.void);
+      }
+    }
+  };
+
+  const load = Effect.suspend(() => store.meta(META_KEY)).pipe(
     Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeWatches(text))),
-    Effect.map((list) => list.map((w) => (w.id === undefined ? { ...w, id: watchId(w) } : w))),
-    Effect.orElseSucceed((): ReadonlyArray<Watch> => []),
+    Effect.map((list): ReadonlyArray<WatchWithId> =>
+      list.map((w) => (w.id === undefined ? { ...w, id: watchId(w) } : (w as WatchWithId))),
+    ),
+    Effect.orElseSucceed((): ReadonlyArray<WatchWithId> => []),
   );
-  const withIds = load as Effect.Effect<ReadonlyArray<Watch & { readonly id: string }>>;
+  const withIds = load;
   const save = (list: ReadonlyArray<Watch>) =>
     encodeWatches(list).pipe(
       Effect.flatMap((text) => store.setMeta(META_KEY, text)),
@@ -349,7 +537,8 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const all = yield* load;
         const mine = all.filter((w) => w.threadId === input.threadId);
-        const replaced = mine.some((w) => sameWho(w.who, input.who));
+        const existing = mine.find((w) => sameWho(w.who, input.who));
+        const replaced = existing !== undefined;
         if (!replaced && mine.length >= MAX_PER_THREAD) {
           return yield* new T4ReplyWatchError({
             message: `this thread already waits on ${MAX_PER_THREAD} people (${mine.map((w) => w.who).join(", ")}); cancel one first`,
@@ -370,6 +559,9 @@ const make = Effect.gen(function* () {
           failures: 0,
           lastError: null,
           ...(input.follow === true ? { follow: true, posted: 0 } : {}),
+          ...(existing !== undefined && existing.since === now
+            ? { rev: (existing.rev ?? 0) + 1 }
+            : {}),
         };
         next = { ...next, id: watchId(next) };
         yield* save([
@@ -381,48 +573,91 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const cancel: T4ReplyWatchShape["cancel"] = (threadId, who) =>
-    lock.withPermits(1)(
-      Effect.gen(function* () {
-        const all = yield* load;
-        const gone = all.filter(
-          (w) => w.threadId === threadId && (who === null || sameWho(w.who, who)),
-        );
-        if (gone.length > 0) yield* save(all.filter((w) => !gone.includes(w)));
-        return gone;
-      }),
-    );
+  const cancel: T4ReplyWatchShape["cancel"] = Effect.fn("t4.T4ReplyWatch.cancel")(
+    function* (threadId, who) {
+      const result = yield* lock.withPermits(1)(
+        Effect.gen(function* () {
+          const all = yield* load;
+          const gone = all.filter(
+            (w) => w.threadId === threadId && (who === null || sameWho(w.who, who)),
+          );
+          const remaining = gone.length > 0 ? all.filter((w) => !gone.includes(w)) : all;
+          if (gone.length > 0) yield* save(remaining);
+          return { gone, remaining };
+        }),
+      );
+      if (result.gone.length > 0) {
+        yield* streams.sync(result.remaining);
+      }
+      return result.gone;
+    },
+  );
 
-  const runCheck = (w: Watch) =>
-    processes
+  const runCheck = (w: WatchWithId, trigger: CheckTrigger) => {
+    const eventsFile = NodePath.join(
+      NodeOS.tmpdir(),
+      `t4-watch-events-${w.id}-${NodeCrypto.randomBytes(8).toString("hex")}.json`,
+    );
+    return processes
       .run({
         command: "bash",
         // BASH_ENV (/etc/t4-env.sh) loads the client's keys and t4's helpers.
         args: ["-c", w.check],
         ...(w.cwd === null ? {} : { cwd: w.cwd }),
         // Added to the server's environment, not in place of it.
-        env: { T4_WATCH_SINCE: DateTime.formatIso(DateTime.makeUnsafe(w.cursor ?? w.since)) },
+        env: {
+          T4_WATCH_SINCE: DateTime.formatIso(DateTime.makeUnsafe(w.cursor ?? w.since)),
+          T4_WATCH_EVENTS_FILE: eventsFile,
+          T4_WATCH_TRIGGER: trigger,
+        },
         timeout: "90 seconds",
         timeoutBehavior: "timedOutResult",
       })
       .pipe(
-        Effect.map((result) =>
-          result.timedOut
-            ? ({ kind: "failed", error: "the check ran past 90 seconds" } as const)
-            : result.code !== 0
-              ? ({
-                  kind: "failed",
-                  error: `exit ${result.code}: ${(result.stderr || result.stdout).trim()}`.slice(
-                    0,
-                    600,
-                  ),
-                } as const)
-              : result.stdout.trim().length > 0
-                ? ({ kind: "reply", output: result.stdout } as const)
-                : ({ kind: "none" } as const),
+        Effect.flatMap((result) =>
+          Effect.gen(function* () {
+            if (result.timedOut) {
+              return { kind: "failed", error: "the check ran past 90 seconds" } as const;
+            }
+            if (result.code !== 0) {
+              return {
+                kind: "failed",
+                error: `exit ${result.code}: ${(result.stderr || result.stdout).trim()}`.slice(
+                  0,
+                  600,
+                ),
+              } as const;
+            }
+            const parsedEvents = parseWatchEventsFile(eventsFile);
+            if (parsedEvents.status === "invalid") {
+              yield* Effect.logWarning("t4.reply-watch-events-invalid", {
+                threadId: w.threadId,
+                who: w.who,
+                reason: parsedEvents.reason,
+              });
+            }
+            const eventsSpec =
+              parsedEvents.status === "events"
+                ? { events: parsedEvents.events, poll: parsedEvents.poll }
+                : null;
+            if (result.stdout.trim().length > 0) {
+              return { kind: "reply", output: result.stdout, eventsSpec } as const;
+            }
+            return { kind: "none", eventsSpec } as const;
+          }),
         ),
         Effect.catch((cause) => Effect.succeed({ kind: "failed", error: String(cause) } as const)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            try {
+              NodeFS.unlinkSync(eventsFile);
+            } catch {
+              // File was never created or already deleted.
+            }
+          }),
+        ),
       );
+  };
 
   /** Gone, archived or settled: nobody to wake, and a message would reopen a settled thread. */
   const liveTarget = (threadId: string) =>
@@ -459,172 +694,558 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
-  const sweep: T4ReplyWatchShape["sweep"] = Effect.gen(function* () {
-    const list = yield* load;
-    if (list.length === 0) return;
-    const now = yield* Clock.currentTimeMillis;
-    const ended = new Set<Watch>();
-    const updated = new Map<Watch, Watch>();
-    for (const w of list) {
-      if ((yield* liveTarget(w.threadId)) === null) {
-        ended.add(w);
-        continue;
-      }
-      // A follow watch ends at its deadline; a wait only gets checked less often past it.
-      if (now - w.lastCheck < checkEvery(w, now) && !(w.follow === true && now >= w.deadline))
-        continue;
-      // The next check looks from here: what this one finds is posted now.
-      const startedAt = yield* Clock.currentTimeMillis;
-      const result = yield* runCheck(w);
-      if (result.kind === "reply" && w.follow === true) {
-        const next: Watch = {
-          ...w,
-          lastCheck: now,
-          failures: 0,
-          transientFailures: 0,
-          transientSince: null,
-          lastError: null,
-          failNotified: false,
-          cursor: startedAt,
-          posted: (w.posted ?? 0) + 1,
-        };
-        yield* post(w.threadId, followMessage(next, result.output));
-        yield* Effect.logInfo("t4.reply-watch-followed", {
-          threadId: w.threadId,
-          who: w.who,
-          posted: next.posted,
-        });
-        if (now >= w.deadline) {
-          ended.add(w);
-          yield* post(w.threadId, followEndMessage(next));
-        } else updated.set(w, next);
-        continue;
-      }
-      if (result.kind === "reply") {
-        ended.add(w);
-        yield* post(w.threadId, replyMessage(w, result.output));
-        yield* Effect.logInfo("t4.reply-watch-replied", {
-          threadId: w.threadId,
-          who: w.who,
-          waitedMinutes: Math.round((now - w.since) / 60_000),
-        });
-        continue;
-      }
-      if (w.follow === true && now >= w.deadline) {
-        ended.add(w);
-        yield* post(w.threadId, followEndMessage(w));
-        yield* Effect.logInfo("t4.reply-watch-follow-ended", { threadId: w.threadId, who: w.who });
-        continue;
-      }
-      if (result.kind === "failed") {
-        const transient = isTransientNetworkError(result.error);
-        const failures = transient ? w.failures : w.failures + 1;
-        const transientFailures = transient ? (w.transientFailures ?? 0) + 1 : 0;
-        const transientSince = transient ? (w.transientSince ?? now) : null;
-        let failNotified = w.failNotified ?? false;
-        const prolongedTransient =
-          transient &&
-          transientFailures >= TRANSIENT_BACKOFF_AFTER &&
-          transientSince !== null &&
-          now - transientSince >= TRANSIENT_NOTIFY_AFTER_MS;
-        if ((failures >= MAX_FAILURES || prolongedTransient) && !failNotified) {
-          failNotified = true;
-          yield* post(w.threadId, failingMessage({ ...w, lastError: result.error }));
-          yield* Effect.logWarning("t4.reply-watch-failing", {
-            threadId: w.threadId,
-            who: w.who,
-            error: result.error,
-          });
-        }
-        updated.set(w, {
-          ...w,
-          lastCheck: now,
-          failures,
-          transientFailures,
-          transientSince,
-          lastError: result.error,
-          failNotified,
-        });
-        continue;
-      }
-      updated.set(w, {
-        ...w,
-        lastCheck: now,
-        failures: 0,
-        transientFailures: 0,
-        transientSince: null,
-        lastError: null,
-        failNotified: false,
-      });
-    }
-    if (ended.size === 0 && updated.size === 0) return;
-    yield* lock.withPermits(1)(
-      Effect.gen(function* () {
-        // Re-read: a watch started or cancelled while the checks ran stays as the tool left it.
-        const latest = yield* load;
-        const key = (w: Watch) => `${w.threadId}\u0000${w.who.toLowerCase()}\u0000${w.since}`;
-        const endedKeys = new Set([...ended].map(key));
-        const updates = new Map([...updated].map(([before, after]) => [key(before), after]));
-        yield* save(
-          latest.filter((w) => !endedKeys.has(key(w))).map((w) => updates.get(key(w)) ?? w),
-        );
-      }),
+  const scheduleImmediateFollowUp = (id: string): Effect.Effect<void> =>
+    Effect.sync(() => {
+      trackBgQueued(id);
+      activeBgCount += 1;
+    }).pipe(
+      Effect.andThen(
+        eventConcurrency
+          .withPermits(1)(runSingleWatchById(id, "event", true))
+          .pipe(
+            Effect.ignoreCause({ log: true }),
+            Effect.ensuring(
+              Effect.sync(() => {
+                releaseBgQueued(id);
+                activeBgCount -= 1;
+                notifyDrainedIfIdle();
+              }),
+            ),
+            Effect.forkIn(scope),
+          ),
+      ),
+      Effect.asVoid,
     );
-  }).pipe(Effect.ignoreCause({ log: true }));
 
-  const resolve: T4ReplyWatchShape["resolve"] = Effect.fn("t4.T4ReplyWatch.resolve")(
-    function* (input) {
-      return yield* lock.withPermits(1)(
+  const executeWatchCheck = Effect.fn("t4.T4ReplyWatch.executeWatchCheck")(function* (
+    w: WatchWithId,
+    trigger: CheckTrigger,
+    syncStreamsAfter: boolean,
+  ): Effect.fn.Return<boolean> {
+    if (inFlight.has(w.id)) return false;
+    inFlight.add(w.id);
+
+    let committed = false;
+    let needsFollowUp = false;
+    let needsStreamSync = false;
+
+    yield* Effect.gen(function* () {
+      if (trigger === "event" || trigger === "reset") {
+        yield* streams.recordCheckTriggered;
+      }
+      const startedAt = yield* Clock.currentTimeMillis;
+      const startedSeq = streams.currentSeq();
+      const result = yield* runCheck(w, trigger);
+      const finishedAt = yield* Clock.currentTimeMillis;
+
+      const outcome = yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const all = (yield* withIds) as ReadonlyArray<Watch & { readonly id: string }>;
-          const w = all.find((candidate) => candidate.id === input.id);
-          if (w === undefined)
-            return yield* new T4ReplyWatchError({
-              message: `no open wait ${input.id} (it was answered, cancelled or its thread closed)`,
-            });
-          const target = yield* liveTarget(w.threadId);
-          let delivered = false;
-          if (target !== null) {
-            const sent = yield* delivery
-              .deliver({
-                target,
-                text: resolveMessage(w, input.action, input.note),
-                force: true,
-                patient: true,
-                createdBy: "system",
-                creationSource: "server",
-              })
-              .pipe(Effect.result);
-            if (Result.isFailure(sent))
-              return yield* new T4ReplyWatchError({
-                message: `couldn't reach the thread waiting on ${w.who}; the wait is unchanged - try again`,
-              });
-            delivered = true;
+          const latest = yield* withIds;
+          const current = latest.find((c) => sameWatchIdentity(c, w));
+          const retriggered = retriggerWhileInFlight.delete(w.id);
+          inFlight.delete(w.id);
+          committed = true;
+          if (current === undefined) {
+            return { kind: "dropped" } as const;
           }
-          const now = yield* Clock.currentTimeMillis;
-          const keep = input.action === "bump" && target !== null;
-          const next = {
-            ...w,
-            bumps: (w.bumps ?? 0) + (input.action === "bump" ? 1 : 0),
-            lastBumpAt: input.action === "bump" ? now : w.lastBumpAt,
-            deadline: input.action === "bump" ? now + BUMP_DUE_MS : w.deadline,
-          };
-          yield* save(
-            keep ? all.map((c) => (c.id === w.id ? next : c)) : all.filter((c) => c.id !== w.id),
+
+          if (result.kind === "reply" && current.follow === true) {
+            const nextEvents = result.eventsSpec?.events;
+            const nextEventsPoll = nextEvents === undefined ? undefined : result.eventsSpec?.poll;
+            const endedAtDeadline = finishedAt >= current.deadline;
+            const missedMidCheck =
+              !endedAtDeadline &&
+              nextEvents !== undefined &&
+              (retriggered || streams.hasMatchingEventSince(startedSeq, nextEvents));
+            const next = stripOptionalEventFields(
+              {
+                ...current,
+                lastCheck: finishedAt,
+                failures: 0,
+                transientFailures: 0,
+                transientSince: null,
+                lastError: null,
+                failNotified: false,
+                cursor: startedAt,
+                posted: (current.posted ?? 0) + 1,
+              },
+              {
+                events: nextEvents,
+                eventsPoll: nextEventsPoll,
+                pendingEventCheck: missedMidCheck ? true : undefined,
+                deadlineCheckedAt: current.deadlineCheckedAt,
+              },
+            );
+            const nextList = endedAtDeadline
+              ? latest.filter((c) => !sameWatchIdentity(c, current))
+              : latest.map((c) => (sameWatchIdentity(c, current) ? next : c));
+            yield* save(nextList);
+            needsFollowUp = missedMidCheck;
+            needsStreamSync = endedAtDeadline || !sameEvents(current.events, nextEvents);
+            return {
+              kind: endedAtDeadline ? ("follow_ended_reply" as const) : ("follow_reply" as const),
+              watch: next,
+              output: result.output,
+              nextList,
+            };
+          }
+
+          if (result.kind === "reply") {
+            const nextList = latest.filter((c) => !sameWatchIdentity(c, current));
+            yield* save(nextList);
+            needsStreamSync = (current.events?.length ?? 0) > 0;
+            return {
+              kind: "replied" as const,
+              watch: current,
+              output: result.output,
+              finishedAt,
+              nextList,
+            };
+          }
+
+          if (current.follow === true && finishedAt >= current.deadline) {
+            const nextList = latest.filter((c) => !sameWatchIdentity(c, current));
+            yield* save(nextList);
+            needsStreamSync = (current.events?.length ?? 0) > 0;
+            return {
+              kind: "follow_ended" as const,
+              watch: current,
+              nextList,
+            };
+          }
+
+          if (result.kind === "failed") {
+            const transient = isTransientNetworkError(result.error);
+            const failures = transient ? current.failures : current.failures + 1;
+            const transientFailures = transient ? (current.transientFailures ?? 0) + 1 : 0;
+            const transientSince = transient ? (current.transientSince ?? finishedAt) : null;
+            let failNotified = current.failNotified ?? false;
+            const prolongedTransient =
+              transient &&
+              transientFailures >= TRANSIENT_BACKOFF_AFTER &&
+              transientSince !== null &&
+              finishedAt - transientSince >= TRANSIENT_NOTIFY_AFTER_MS;
+            const shouldNotify = (failures >= MAX_FAILURES || prolongedTransient) && !failNotified;
+            if (shouldNotify) failNotified = true;
+            // Preserve prior events/eventsPoll on check failure; clear pendingEventCheck so backoff governs retries.
+            const next = stripOptionalEventFields(
+              {
+                ...current,
+                lastCheck: finishedAt,
+                failures,
+                transientFailures,
+                transientSince,
+                lastError: result.error,
+                failNotified,
+              },
+              {
+                events: current.events,
+                eventsPoll: current.eventsPoll,
+                pendingEventCheck: undefined,
+                deadlineCheckedAt: current.deadlineCheckedAt,
+              },
+            );
+            const nextList = latest.map((c) => (sameWatchIdentity(c, current) ? next : c));
+            yield* save(nextList);
+            return {
+              kind: shouldNotify ? ("failing_notify" as const) : ("updated" as const),
+              watch: next,
+              error: result.error,
+              nextList,
+            };
+          }
+
+          const nextEvents = result.eventsSpec?.events;
+          const nextEventsPoll = nextEvents === undefined ? undefined : result.eventsSpec?.poll;
+          const missedMidCheck =
+            nextEvents !== undefined &&
+            (retriggered || streams.hasMatchingEventSince(startedSeq, nextEvents));
+          const nextDeadlineCheckedAt =
+            trigger === "deadline" && current.follow !== true && finishedAt >= current.deadline
+              ? finishedAt
+              : current.deadlineCheckedAt;
+          const next = stripOptionalEventFields(
+            {
+              ...current,
+              lastCheck: finishedAt,
+              failures: 0,
+              transientFailures: 0,
+              transientSince: null,
+              lastError: null,
+              failNotified: false,
+            },
+            {
+              events: nextEvents,
+              eventsPoll: nextEventsPoll,
+              pendingEventCheck: missedMidCheck ? true : undefined,
+              deadlineCheckedAt: nextDeadlineCheckedAt,
+            },
           );
-          yield* Effect.logInfo("t4.reply-watch-resolved", {
-            threadId: w.threadId,
-            who: w.who,
-            action: input.action,
-            delivered,
-          });
-          return { watch: next, delivered };
+          const nextList = latest.map((c) => (sameWatchIdentity(c, current) ? next : c));
+          yield* save(nextList);
+          needsFollowUp = missedMidCheck;
+          needsStreamSync = !sameEvents(current.events, nextEvents);
+          return { kind: "updated" as const, watch: next, nextList };
         }),
+      );
+
+      switch (outcome.kind) {
+        case "dropped":
+          break;
+        case "follow_reply":
+          yield* post(outcome.watch.threadId, followMessage(outcome.watch, outcome.output));
+          yield* Effect.logInfo("t4.reply-watch-followed", {
+            threadId: outcome.watch.threadId,
+            who: outcome.watch.who,
+            posted: outcome.watch.posted,
+          });
+          break;
+        case "follow_ended_reply":
+          yield* post(outcome.watch.threadId, followMessage(outcome.watch, outcome.output));
+          yield* Effect.logInfo("t4.reply-watch-followed", {
+            threadId: outcome.watch.threadId,
+            who: outcome.watch.who,
+            posted: outcome.watch.posted,
+          });
+          yield* post(outcome.watch.threadId, followEndMessage(outcome.watch));
+          break;
+        case "replied":
+          yield* post(outcome.watch.threadId, replyMessage(outcome.watch, outcome.output));
+          yield* Effect.logInfo("t4.reply-watch-replied", {
+            threadId: outcome.watch.threadId,
+            who: outcome.watch.who,
+            waitedMinutes: Math.round((outcome.finishedAt - outcome.watch.since) / 60_000),
+          });
+          break;
+        case "follow_ended":
+          yield* post(outcome.watch.threadId, followEndMessage(outcome.watch));
+          yield* Effect.logInfo("t4.reply-watch-follow-ended", {
+            threadId: outcome.watch.threadId,
+            who: outcome.watch.who,
+          });
+          break;
+        case "failing_notify":
+          yield* post(
+            outcome.watch.threadId,
+            failingMessage({ ...outcome.watch, lastError: outcome.error }),
+          );
+          yield* Effect.logWarning("t4.reply-watch-failing", {
+            threadId: outcome.watch.threadId,
+            who: outcome.watch.who,
+            error: outcome.error,
+          });
+          break;
+        case "updated":
+          break;
+      }
+
+      if (needsFollowUp) {
+        yield* scheduleImmediateFollowUp(w.id);
+      }
+      if (syncStreamsAfter && needsStreamSync && outcome.kind !== "dropped") {
+        yield* streams.sync(outcome.nextList);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (!committed) {
+            inFlight.delete(w.id);
+            retriggerWhileInFlight.delete(w.id);
+          }
+        }),
+      ),
+    );
+    return true;
+  });
+
+  // Per-event/reset dispatch helpers stay untraced; executeWatchCheck owns the operation span.
+  const runSingleWatchById = Effect.fnUntraced(function* (
+    id: string,
+    trigger: "event" | "reset",
+    requirePending: boolean,
+  ): Effect.fn.Return<void> {
+    const list = yield* withIds;
+    const w = list.find((c) => c.id === id);
+    if (w === undefined) return;
+    if (requirePending && w.pendingEventCheck !== true) return;
+    if ((yield* liveTarget(w.threadId)) === null) return;
+    yield* executeWatchCheck(w, trigger, true);
+  });
+
+  const scheduleCoalescedCheck = Effect.fnUntraced(function* (
+    id: string,
+    trigger: "event" | "reset",
+  ) {
+    const existing = pendingScheduled.get(id);
+    if (existing !== undefined) {
+      if (trigger === "event") existing.trigger = "event";
+      return;
+    }
+    const token = { trigger };
+    pendingScheduled.set(id, token);
+    yield* Effect.gen(function* () {
+      yield* Effect.sleep(Duration.millis(EVENT_COALESCE_MS));
+      const entry = pendingScheduled.get(id);
+      if (entry !== token) return;
+      // Hand off tracking atomically before deleting from pendingScheduled so sweep() cannot steal during semaphore wait.
+      trackBgQueued(id);
+      pendingScheduled.delete(id);
+      activeBgCount += 1;
+      yield* eventConcurrency
+        .withPermits(1)(runSingleWatchById(id, entry.trigger, true))
+        .pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              releaseBgQueued(id);
+              activeBgCount -= 1;
+              notifyDrainedIfIdle();
+            }),
+          ),
+        );
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (pendingScheduled.get(id) === token) pendingScheduled.delete(id);
+        }),
+      ),
+      Effect.ignoreCause({ log: true }),
+      Effect.forkIn(scope),
+    );
+  });
+
+  const handleStreamEvent: T4ReplyStreams.ReplyStreamHandlers["onEvent"] = Effect.fnUntraced(
+    function* (event) {
+      const toSchedule = yield* lock.withPermits(1)(
+        Effect.gen(function* () {
+          const all = yield* withIds;
+          const scheduleNow: Array<string> = [];
+          let changed = false;
+          const nextList = all.map((w) => {
+            const matches = w.events?.some((e) => e.kind === event.kind && e.key === event.key);
+            if (!matches) return w;
+            if (inFlight.has(w.id)) {
+              retriggerWhileInFlight.add(w.id);
+            } else {
+              scheduleNow.push(w.id);
+            }
+            if (w.pendingEventCheck === true) return w;
+            changed = true;
+            return { ...w, pendingEventCheck: true };
+          });
+          if (changed) yield* save(nextList);
+          return scheduleNow;
+        }),
+      );
+      for (const id of toSchedule) {
+        yield* scheduleCoalescedCheck(id, "event");
+      }
+    },
+  );
+
+  const handleStreamReset: T4ReplyStreams.ReplyStreamHandlers["onReset"] = Effect.fnUntraced(
+    function* () {
+      const toCatchUp = yield* lock.withPermits(1)(
+        Effect.gen(function* () {
+          const all = yield* withIds;
+          const ids: Array<string> = [];
+          let changed = false;
+          const nextList = all.map((w) => {
+            if ((w.events?.length ?? 0) === 0) return w;
+            if (inFlight.has(w.id)) {
+              retriggerWhileInFlight.add(w.id);
+            } else {
+              ids.push(w.id);
+            }
+            if (w.pendingEventCheck === true) return w;
+            changed = true;
+            return { ...w, pendingEventCheck: true };
+          });
+          if (changed) yield* save(nextList);
+          return ids;
+        }),
+      );
+      if (toCatchUp.length === 0) return;
+      const queuedIds = new Set(toCatchUp);
+      for (const id of queuedIds) trackBgQueued(id);
+      activeBgCount += 1;
+      yield* Effect.forEach(
+        toCatchUp,
+        (id) =>
+          eventConcurrency
+            .withPermits(1)(runSingleWatchById(id, "reset", true))
+            .pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (queuedIds.delete(id)) releaseBgQueued(id);
+                }),
+              ),
+            ),
+        { concurrency: EVENT_CHECK_CONCURRENCY, discard: true },
+      ).pipe(
+        Effect.ignoreCause({ log: true }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            for (const id of queuedIds) releaseBgQueued(id);
+            queuedIds.clear();
+            activeBgCount -= 1;
+            notifyDrainedIfIdle();
+          }),
+        ),
+        Effect.forkIn(scope),
       );
     },
   );
 
-  return T4ReplyWatch.of({ watch, cancel, sweep, watches: withIds, resolve });
+  yield* streams.setHandlers({ onEvent: handleStreamEvent, onReset: handleStreamReset });
+  yield* Effect.addFinalizer(() => streams.setHandlers(null).pipe(Effect.ignore));
+
+  const sweep: T4ReplyWatchShape["sweep"] = Effect.gen(function* () {
+    const initial = yield* withIds;
+    const dead: Array<WatchWithId> = [];
+    const active: Array<WatchWithId> = [];
+    for (const w of initial) {
+      if ((yield* liveTarget(w.threadId)) === null) {
+        dead.push(w);
+      } else {
+        active.push(w);
+      }
+    }
+    if (dead.length > 0) {
+      yield* lock.withPermits(1)(
+        Effect.gen(function* () {
+          const latest = yield* withIds;
+          yield* save(latest.filter((c) => !dead.some((d) => sameWatchIdentity(c, d))));
+        }),
+      );
+    }
+
+    // Always reconcile stream supervisor (starts lazily, stops after 60s idle, checks triggers/heartbeat).
+    yield* streams.sync(active);
+    if (active.length === 0) return;
+
+    let ranAny = false;
+    for (const ref of active) {
+      if (inFlight.has(ref.id) || hasBgQueued(ref.id)) continue;
+      // Re-read fresh watch state before each check so earlier checks or concurrent event/reset workers cannot leave stale cursors.
+      const w = (yield* withIds).find((c) => sameWatchIdentity(c, ref));
+      if (w === undefined) continue;
+      if (inFlight.has(w.id) || hasBgQueued(w.id)) continue;
+
+      const now = yield* Clock.currentTimeMillis;
+      const streamHealthy = streams.isHealthyForFallback(now);
+      const fallbackSince = streams.fallbackSince(now);
+
+      const hasEvents = (w.events?.length ?? 0) > 0;
+      const wantsEventOnly = hasEvents && w.eventsPoll !== true;
+      const healthyCheck = w.failures === 0 && (w.transientFailures ?? 0) === 0;
+      const eventDriven = wantsEventOnly && healthyCheck && streamHealthy;
+
+      let trigger: CheckTrigger | null = null;
+      if (eventDriven) {
+        if (w.pendingEventCheck === true) {
+          trigger = "startup";
+        } else if (w.follow === true && now >= w.deadline) {
+          trigger = "deadline";
+        } else if (w.follow !== true && now >= w.deadline && w.deadlineCheckedAt === undefined) {
+          trigger = "deadline";
+        }
+      } else {
+        if (w.pendingEventCheck === true) {
+          trigger = "startup";
+        } else if (w.follow === true && now >= w.deadline) {
+          trigger = "deadline";
+        } else if (now - w.lastCheck >= checkEvery(w, now)) {
+          const staggered =
+            wantsEventOnly &&
+            healthyCheck &&
+            fallbackSince !== null &&
+            w.lastCheck < fallbackSince &&
+            now < fallbackSince + fallbackOffsetMs(w.id);
+          if (!staggered) {
+            trigger = "poll";
+          }
+        }
+      }
+
+      if (trigger !== null) {
+        const ran = yield* executeWatchCheck(w, trigger, false);
+        if (ran) ranAny = true;
+      }
+    }
+
+    if (ranAny) {
+      yield* streams.sync(yield* withIds);
+    }
+  }).pipe(Effect.ignoreCause({ log: true }));
+
+  const resolve: T4ReplyWatchShape["resolve"] = Effect.fn("t4.T4ReplyWatch.resolve")(
+    function* (input) {
+      return yield* lock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const all = yield* withIds;
+            const w = all.find((candidate) => candidate.id === input.id);
+            if (w === undefined)
+              return yield* new T4ReplyWatchError({
+                message: `no open wait ${input.id} (it was answered, cancelled or its thread closed)`,
+              });
+            const target = yield* liveTarget(w.threadId);
+            let delivered = false;
+            if (target !== null) {
+              const sent = yield* delivery
+                .deliver({
+                  target,
+                  text: resolveMessage(w, input.action, input.note),
+                  force: true,
+                  patient: true,
+                  createdBy: "system",
+                  creationSource: "server",
+                })
+                .pipe(Effect.result);
+              if (Result.isFailure(sent))
+                return yield* new T4ReplyWatchError({
+                  message: `couldn't reach the thread waiting on ${w.who}; the wait is unchanged - try again`,
+                });
+              delivered = true;
+            }
+            const now = yield* Clock.currentTimeMillis;
+            const keep = input.action === "bump" && target !== null;
+            const { deadlineCheckedAt: _clearedOnBump, ...withoutDeadlineChecked } = w;
+            const base = input.action === "bump" ? withoutDeadlineChecked : w;
+            const next: WatchWithId = {
+              ...base,
+              bumps: (w.bumps ?? 0) + (input.action === "bump" ? 1 : 0),
+              lastBumpAt: input.action === "bump" ? now : w.lastBumpAt,
+              deadline: input.action === "bump" ? now + BUMP_DUE_MS : w.deadline,
+            };
+            const remaining = keep
+              ? all.map((c) => (c.id === w.id ? next : c))
+              : all.filter((c) => c.id !== w.id);
+            yield* save(remaining);
+            yield* Effect.logInfo("t4.reply-watch-resolved", {
+              threadId: w.threadId,
+              who: w.who,
+              action: input.action,
+              delivered,
+            });
+            return { watch: next, delivered, remaining, removed: !keep };
+          }),
+        )
+        .pipe(
+          Effect.tap(({ remaining, removed }) => (removed ? streams.sync(remaining) : Effect.void)),
+          Effect.map(({ watch: resolved, delivered }) => ({ watch: resolved, delivered })),
+        );
+    },
+  );
+
+  const drain: T4ReplyWatchShape["drain"] = Effect.suspend(() => {
+    if (activeBgCount === 0) return Effect.void;
+    const d = Deferred.makeUnsafe<void>();
+    drainWaiters.push(d);
+    return Deferred.await(d);
+  });
+
+  return T4ReplyWatch.of({ watch, cancel, sweep, watches: withIds, resolve, drain });
 });
 
 export const layer = Layer.effect(T4ReplyWatch, make);
