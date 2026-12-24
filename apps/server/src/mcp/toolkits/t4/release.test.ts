@@ -1,7 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -15,6 +21,7 @@ import { describe } from "vite-plus/test";
 
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProcessRunner from "../../../processRunner.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as T4Config from "../../../t4/T4Config.ts";
 import * as T4Delivery from "../../../t4/T4Delivery.ts";
@@ -1242,3 +1249,464 @@ if (mode === "deny") {
       ),
     ),
 );
+
+const makeWaitsHarness = () => {
+  const commsId = ThreadId.make("t4-comms-0001");
+  const ownerIds = [
+    ThreadId.make("t4-waits-owner-1"),
+    ThreadId.make("t4-waits-owner-2"),
+    ThreadId.make("t4-waits-owner-3"),
+    ThreadId.make("t4-waits-owner-4"),
+    ThreadId.make("t4-waits-owner-5"),
+    ThreadId.make("t4-waits-owner-6"),
+  ] as const;
+  const localShells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+    [commsId, { ...McpToolAccessTestkit.liveThreadShell(commsId), title: "Comms — usa-rs" }],
+    ...ownerIds.map(
+      (id, idx) =>
+        [
+          id,
+          { ...McpToolAccessTestkit.liveThreadShell(id), title: `USA-${3100 + idx} Task ${idx}` },
+        ] as const,
+    ),
+  ]);
+  const sentMessages: Array<{ readonly to: string; readonly text: string }> = [];
+  let failDelivery = false;
+
+  const baseServices = Layer.mergeAll(
+    Layer.mock(ThreadManagement.ThreadManagementService)({
+      getThreadShell: (id) => Effect.succeed(localShells.get(id as ThreadId) ?? null),
+    }),
+    Layer.mock(T4Delivery.T4Delivery)({
+      deliver: (input) =>
+        failDelivery
+          ? Effect.fail({ message: "delivery unavailable" } as never)
+          : Effect.sync(() => {
+              sentMessages.push({ to: input.target.id, text: input.text });
+              return { delivery: "started", how: "started a turn" } as never;
+            }),
+    }),
+    Layer.mock(ProcessRunner.ProcessRunner)({
+      run: () => Effect.succeed({ stdout: "", stderr: "", code: 0, timedOut: false } as never),
+    }),
+    Layer.mock(Project.ProjectService)({
+      getById: (id) =>
+        Effect.succeedSome({ id, title: "usa-rs", workspaceRoot: "/srv/Code/usa-rs" } as never),
+    }),
+    Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+    Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
+    Layer.mock(ScheduledTasks.ScheduledTaskService)({
+      list: () => Effect.succeed({ tasks: [] } as never),
+    }),
+    Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+  );
+
+  const storeLayer = T4Store.layer.pipe(
+    Layer.provideMerge(T4Sql.layerMemory),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+  const localLedgerLayer = Layer.effect(
+    T4Ledger.T4Ledger,
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      return T4Ledger.T4Ledger.of({
+        world: () =>
+          store.openHandoffs().pipe(
+            Effect.orDie,
+            Effect.map((open) => ({
+              threads: [...localShells.values()],
+              byId: new Map([...localShells.entries()].map(([id, shell]) => [id as string, shell])),
+              releaseManagers: new Set<string>(),
+              standingRoles: new Map([
+                [commsId as string, { id: "role-comms", kind: "comms", title: "Comms — usa-rs" }],
+              ]),
+              open,
+              live: open,
+            })),
+          ),
+        isReleaseManager: () => false,
+        findReleaseManager: () => Effect.undefined,
+      } as never);
+    }),
+  ).pipe(Layer.provide(storeLayer));
+
+  const replyWatchLayer = T4ReplyWatch.layer.pipe(
+    Layer.provide(Layer.mergeAll(storeLayer, baseServices)),
+  );
+
+  const waitsLayer = McpHttpServer.layerT4Toolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(replyWatchLayer),
+    Layer.provideMerge(localLedgerLayer),
+    Layer.provideMerge(storeLayer),
+    Layer.provideMerge(baseServices),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+  const invoke = <T = Record<string, unknown>>(
+    as: ThreadId,
+    name: string,
+    args: Record<string, unknown>,
+  ) =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const result = yield* server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scopeOf(as)),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      const text = result.content[0];
+      const body = (result.structuredContent ??
+        (text?.type === "text" ? JSON.parse(text.text) : undefined)) as T;
+      return { isError: result.isError === true, body };
+    });
+
+  return {
+    commsId,
+    ownerIds,
+    sentMessages,
+    setFailDelivery: (next: boolean) => {
+      failDelivery = next;
+    },
+    settleThread: (id: ThreadId) => {
+      const existing = localShells.get(id)!;
+      localShells.set(id, {
+        ...existing,
+        settledAt: DateTime.makeUnsafe("2026-12-23T18:00:00.000Z"),
+      });
+    },
+    layer: waitsLayer,
+    call: invoke,
+  };
+};
+
+interface WaitRowResult {
+  readonly n: number;
+  readonly id: string;
+  readonly who: string;
+  readonly about: string | null;
+  readonly via: string | null;
+  readonly overdue: boolean;
+  readonly bumps: number;
+  readonly lastBump: string | null;
+  readonly bundled: boolean;
+  readonly bundledAt: string | null;
+}
+
+interface WaitsResult {
+  readonly waits: ReadonlyArray<WaitRowResult>;
+  readonly digest: string | null;
+  readonly next: string;
+}
+
+interface ResolveWaitResult {
+  readonly results: ReadonlyArray<string>;
+  readonly digestClosed: boolean;
+}
+
+describe("t4 waits, wait_for_reply, and resolve_wait (AI-695)", () => {
+  it.effect("infers via on raw check commands even with env prefixes and shell wrappers", () =>
+    Effect.gen(function* () {
+      const h = makeWaitsHarness();
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-23T17:00:00Z"));
+        yield* h.call(h.ownerIds[0], "wait_for_reply", {
+          who: "Dolma",
+          check: 'FOO=1 usars chat replies USA-3100 --since "$T4_WATCH_SINCE"',
+        });
+        yield* h.call(h.ownerIds[1], "wait_for_reply", {
+          who: "Devon",
+          check: 'cd /srv/Code/usa-rs && usars chat replies USA-3101 --since "$T4_WATCH_SINCE"',
+        });
+        yield* h.call(h.ownerIds[2], "wait_for_reply", {
+          who: "Kinslee",
+          check: '{ usars chat replies USA-3102 --since "$T4_WATCH_SINCE"; }',
+        });
+        yield* h.call(h.ownerIds[3], "wait_for_reply", {
+          who: "Korin",
+          check: 'DEBUG=1 email replies --since "$T4_WATCH_SINCE" --from korin@vollrath.com',
+        });
+        yield* h.call(h.ownerIds[4], "wait_for_reply", {
+          who: "Vendor",
+          check: 'cd /tmp;email replies --since "$T4_WATCH_SINCE" --thread abc',
+        });
+        yield* h.call(h.ownerIds[5], "wait_for_reply", {
+          who: "Custom",
+          check: 'my-email replies --since "$T4_WATCH_SINCE"',
+        });
+
+        const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
+        const watches = yield* replyWatch.watches;
+        const byWho = new Map(watches.map((w) => [w.who, w]));
+
+        expect(byWho.get("Dolma")?.via).toBe("chat");
+        expect(byWho.get("Devon")?.via).toBe("chat");
+        expect(byWho.get("Kinslee")?.via).toBe("chat");
+        expect(byWho.get("Korin")?.via).toBe("email");
+        expect(byWho.get("Korin")!.deadline - byWho.get("Korin")!.since).toBe(2 * 86_400_000);
+        expect(byWho.get("Vendor")?.via).toBe("email");
+        expect(byWho.get("Custom")?.via).toBeNull();
+        expect(byWho.get("Custom")!.deadline - byWho.get("Custom")!.since).toBe(86_400_000);
+      }).pipe(Effect.provide(h.layer));
+    }),
+  );
+
+  it.effect(
+    "opens a digest when a single person reaches minGroupSize unbundled non-follow waits, and excludes multi-person, bundled, and follow waits",
+    () =>
+      Effect.gen(function* () {
+        const h = makeWaitsHarness();
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-23T17:00:00Z"));
+
+          // 6 multi-person waits (0 overdue) must NOT trigger minGroupSize digest opening.
+          for (const [idx, owner] of h.ownerIds.entries()) {
+            yield* h.call(owner, "wait_for_reply", {
+              who: idx % 2 === 0 ? "Dolma and Kinslee" : "Dolma & Kinslee",
+              about: `multi-${idx}`,
+              check: `usars chat replies USA-${idx}`,
+              deadline: "3d",
+            });
+          }
+          const multiOnly = yield* h.call<WaitsResult>(h.commsId, "waits", { digest: true });
+          expect(multiOnly.isError).toBe(false);
+          expect(multiOnly.body.digest).toBeNull();
+
+          // Cancel multi-person waits, add 5 follow waits on Dolma -> still must NOT trigger.
+          for (const [idx, owner] of h.ownerIds.entries()) {
+            yield* h.call(owner, "wait_for_reply", {
+              who: idx % 2 === 0 ? "Dolma and Kinslee" : "Dolma & Kinslee",
+              cancel: true,
+            });
+          }
+          for (let i = 0; i < 5; i++) {
+            yield* h.call(h.ownerIds[i]!, "wait_for_reply", {
+              who: "Dolma",
+              about: `follow-${i}`,
+              check: `usars chat replies USA-${i} --since "$T4_WATCH_SINCE"`,
+              follow: true,
+              deadline: "7d",
+            });
+          }
+          const followOnly = yield* h.call<WaitsResult>(h.commsId, "waits", {
+            digest: true,
+            all: true,
+          });
+          expect(followOnly.body.digest).toBeNull();
+          for (let i = 0; i < 5; i++) {
+            yield* h.call(h.ownerIds[i]!, "wait_for_reply", { who: "Dolma", cancel: true });
+          }
+
+          // 4 open waits on Dolma variants (< default minGroupSize 5): no digest at default, opens at minGroupSize=3.
+          const variants = [
+            "Dolma",
+            "Dolma (Operations)",
+            "Dolma - Billing",
+            "Dolma: Freight",
+            "Dolma at USA-RS",
+          ];
+          for (let i = 0; i < 4; i++) {
+            yield* h.call(h.ownerIds[i]!, "wait_for_reply", {
+              who: variants[i]!,
+              about: `ask-${i}`,
+              check: `usars chat replies USA-${i}`,
+              deadline: "3d",
+            });
+          }
+          const fourWaits = yield* h.call<WaitsResult>(h.commsId, "waits", { digest: true });
+          expect(fourWaits.body.digest).toBeNull();
+          const customThree = yield* h.call<WaitsResult>(h.commsId, "waits", {
+            digest: true,
+            minGroupSize: 3,
+          });
+          expect(customThree.body.digest).not.toBeNull();
+          expect(customThree.body.next).toContain("grouped lists");
+
+          // minGroupSize < 2 is clamped to 2: a single wait on Devon must not open a digest when Dolma is cleared.
+          for (let i = 0; i < 4; i++) {
+            yield* h.call(h.ownerIds[i]!, "wait_for_reply", { who: variants[i]!, cancel: true });
+          }
+          yield* h.call(h.ownerIds[0], "wait_for_reply", {
+            who: "Devon",
+            about: "solo",
+            check: "usars chat replies USA-99",
+            deadline: "3d",
+          });
+          const clampedOne = yield* h.call<WaitsResult>(h.commsId, "waits", {
+            digest: true,
+            minGroupSize: 1,
+          });
+          expect(clampedOne.body.digest).toBeNull();
+          yield* h.call(h.ownerIds[1], "wait_for_reply", {
+            who: "Devon",
+            about: "second",
+            check: "usars chat replies USA-100",
+            deadline: "3d",
+          });
+          const clampedTwo = yield* h.call<WaitsResult>(h.commsId, "waits", {
+            digest: true,
+            minGroupSize: 1,
+          });
+          expect(clampedTwo.body.digest).not.toBeNull();
+          yield* h.call(h.ownerIds[0], "wait_for_reply", { who: "Devon", cancel: true });
+          yield* h.call(h.ownerIds[1], "wait_for_reply", { who: "Devon", cancel: true });
+
+          // 5 waits on Dolma variants (0 overdue): opens digest at default minGroupSize=5.
+          for (let i = 0; i < 5; i++) {
+            yield* h.call(h.ownerIds[i]!, "wait_for_reply", {
+              who: variants[i]!,
+              about: `ask-${i}`,
+              check: `usars chat replies USA-${i}`,
+              deadline: "3d",
+            });
+          }
+          const fiveWaits = yield* h.call<WaitsResult>(h.commsId, "waits", { digest: true });
+          expect(fiveWaits.body.digest).not.toBeNull();
+          expect(fiveWaits.body.next).toContain("grouped lists");
+          expect(
+            fiveWaits.body.waits.every((w) => w.bundled === false && w.bundledAt === null),
+          ).toBe(true);
+
+          // Bundling one of the 5 drops active unbundled count to 4 -> next digest call does NOT open.
+          const firstId = fiveWaits.body.waits[0]!.id;
+          const bundledOne = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [{ wait: firstId, action: "bundled" }],
+            done: true,
+          });
+          expect(bundledOne.body.digestClosed).toBe(true);
+          expect(bundledOne.body.results[0]).toContain(
+            "bundled - deadline advanced without waking its thread",
+          );
+          expect(h.sentMessages).toEqual([]);
+
+          const afterBundle = yield* h.call<WaitsResult>(h.commsId, "waits", { digest: true });
+          expect(afterBundle.body.digest).toBeNull();
+          const bundledRow = afterBundle.body.waits.find((row) => row.id === firstId)!;
+          expect(bundledRow.bundled).toBe(true);
+          expect(bundledRow.bundledAt).toContain("PT");
+        }).pipe(Effect.provide(h.layer));
+      }),
+  );
+
+  it.effect(
+    "handles resolve_wait bundled, source='reply', closed threads, and ignoreClosed semantics accurately",
+    () =>
+      Effect.gen(function* () {
+        const h = makeWaitsHarness();
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-23T17:00:00Z"));
+          yield* h.call(h.ownerIds[0], "wait_for_reply", {
+            who: "Dolma",
+            about: "USA-3100 payment",
+            check: "usars chat replies USA-3100",
+            deadline: "1h",
+          });
+          yield* h.call(h.ownerIds[1], "wait_for_reply", {
+            who: "Korin",
+            about: "USA-3101 quote",
+            email: { from: "korin@vollrath.com" },
+            deadline: "1h",
+          });
+          yield* h.call(h.ownerIds[2], "wait_for_reply", {
+            who: "Devon",
+            about: "USA-3102 shipping",
+            check: "usars chat replies USA-3102",
+            deadline: "1h",
+          });
+          yield* h.call(h.ownerIds[3], "wait_for_reply", {
+            who: "Alex",
+            about: "USA-3103 closed thread",
+            check: "usars chat replies USA-3103",
+            deadline: "1h",
+          });
+
+          yield* TestClock.adjust("2 hours");
+          const opened = yield* h.call<WaitsResult>(h.commsId, "waits", { digest: true });
+          expect(opened.body.digest).not.toBeNull();
+          const [wDolma, wKorin, wDevon, wAlex] = opened.body.waits;
+
+          // 1. source="reply" routes combined reply without claiming user authority.
+          const routed = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [
+              {
+                wait: wDolma!.id,
+                action: "info",
+                note: "1) Net 30 confirmed.",
+                source: "reply",
+              },
+            ],
+          });
+          expect(routed.body.results[0]).toContain("info - told its thread");
+          expect(h.sentMessages).toHaveLength(1);
+          expect(h.sentMessages[0]!.to).toBe(h.ownerIds[0]);
+          expect(h.sentMessages[0]!.text).toBe(
+            "REPLY from Dolma (USA-3100 payment) (routed from a combined reply): 1) Net 30 confirmed. Your wait has ended - act on it. If you still need another answer, call wait_for_reply again.",
+          );
+          expect(h.sentMessages[0]!.text).not.toContain("from the user");
+
+          // 2. source="user" keeps user wording.
+          const fromUser = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [
+              {
+                wait: wDevon!.id,
+                action: "info",
+                note: "Max approved freight.",
+                source: "user",
+              },
+            ],
+          });
+          expect(fromUser.body.results[0]).toContain("info - told its thread");
+          expect(h.sentMessages).toHaveLength(2);
+          expect(h.sentMessages[1]!.text).toContain("from the user:");
+
+          // 3. bundled on closed thread removes wait without delivering and reports closed thread.
+          h.settleThread(h.ownerIds[3]);
+          const closedBundle = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [{ wait: wAlex!.id, action: "bundled" }],
+          });
+          expect(closedBundle.body.results[0]).toContain(
+            "bundled - its thread is closed; wait removed",
+          );
+          expect(h.sentMessages).toHaveLength(2);
+
+          // 4. ignoreClosed: false (default) fails on already-closed wait and keeps digest open.
+          const failMissing = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [{ wait: wDolma!.id, action: "bundled" }],
+            done: true,
+          });
+          expect(failMissing.body.digestClosed).toBe(false);
+          expect(failMissing.body.results[0]).toContain("NOT SENT");
+
+          // 5. ignoreClosed: true STILL fails on a real delivery failure and keeps digest open.
+          h.setFailDelivery(true);
+          const deliveryFailed = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [{ wait: wKorin!.id, action: "info", note: "retry me", source: "reply" }],
+            ignoreClosed: true,
+            done: true,
+          });
+          expect(deliveryFailed.body.digestClosed).toBe(false);
+          expect(deliveryFailed.body.results[0]).toContain("NOT SENT");
+          h.setFailDelivery(false);
+
+          // 6. ignoreClosed: true skips already-closed waits cleanly and closes the digest.
+          const skipClosed = yield* h.call<ResolveWaitResult>(h.commsId, "resolve_wait", {
+            decisions: [
+              { wait: wDolma!.id, action: "bundled" },
+              { wait: wKorin!.id, action: "bundled" },
+            ],
+            ignoreClosed: true,
+            done: true,
+          });
+          expect(skipClosed.body.digestClosed).toBe(true);
+          expect(skipClosed.body.results).toEqual([
+            `${wDolma!.id}: already closed (skipped)`,
+            `${wKorin!.id} (Korin, USA-3101 quote): bundled - deadline advanced without waking its thread`,
+          ]);
+          // No extra delivery happened for bundled or skipped waits.
+          expect(h.sentMessages).toHaveLength(2);
+        }).pipe(Effect.provide(h.layer));
+      }),
+  );
+});

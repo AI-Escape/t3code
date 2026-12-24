@@ -175,7 +175,216 @@ describe("t4 wait_for_reply", () => {
         .use((w) => w.resolve({ id: "wnope", action: "drop", note: null }))
         .pipe(Effect.flip);
       expect(missing.message).toContain("no open wait");
+      expect(missing.notFound).toBe(true);
     }),
+  );
+
+  it("computes personGroupKey for single people, emails, variants, and multi-person exclusions (AI-695)", () => {
+    expect(T4ReplyWatch.personGroupKey("Dolma")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("  Dolma  ")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("Dolma (Operations)")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("Korin at Vollrath")).toBe("korin");
+    expect(T4ReplyWatch.personGroupKey("Korin from Vollrath")).toBe("korin");
+    expect(T4ReplyWatch.personGroupKey("Dolma — Operations")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("Dolma - Billing")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("Dolma: Operations")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("Dolma : Operations")).toBe("dolma");
+    expect(T4ReplyWatch.personGroupKey("Dolma (USA-RS) - Ops")).toBe("dolma");
+    // Email addresses take precedence and normalize to lowercase.
+    expect(T4ReplyWatch.personGroupKey("Korin <Korin@Vollrath.com>")).toBe("korin@vollrath.com");
+    expect(T4ReplyWatch.personGroupKey("Dolma (Dolma@ShopUSARS.com)")).toBe("dolma@shopusars.com");
+    expect(T4ReplyWatch.personGroupKey("O'Connor@Example.com")).toBe("o'connor@example.com");
+    // Hyphenated names and names containing "and"/"or"/"at" substrings stay intact.
+    expect(T4ReplyWatch.personGroupKey("Mary-Jane")).toBe("mary-jane");
+    expect(T4ReplyWatch.personGroupKey("Jordan")).toBe("jordan");
+    expect(T4ReplyWatch.personGroupKey("Andrew")).toBe("andrew");
+    expect(T4ReplyWatch.personGroupKey("Matt")).toBe("matt");
+    // Multi-person waits and empty/parenthetical-only values return null.
+    expect(T4ReplyWatch.personGroupKey("Dolma and Kinslee")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("Dolma or Devon")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("Dolma & Kinslee")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("Dolma/Kinslee")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("Dolma / Kinslee")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("a@b.com, c@d.com")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("   ")).toBeNull();
+    expect(T4ReplyWatch.personGroupKey("(team)")).toBeNull();
+  });
+
+  it.effect(
+    "resolves bundled waits quietly without waking their thread, extends email by 2d and chat by 1d, and removes closed threads (AI-695)",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const t0 = Date.parse("2026-12-23T17:00:00Z");
+        yield* TestClock.setTime(t0);
+        yield* h.use((w) => w.watch({ ...dolma, deadlineMs: 60_000 }));
+        yield* h.use((w) =>
+          w.watch({
+            ...dolma,
+            threadId: "t-email",
+            who: "Korin",
+            about: "Vollrath quote",
+            check: `email replies --since "$T4_WATCH_SINCE" --from 'korin@vollrath.com'`,
+            via: "email",
+            deadlineMs: 60_000,
+          }),
+        );
+        yield* h.use((w) =>
+          w.watch({
+            ...dolma,
+            threadId: "t-closed",
+            who: "Devon",
+            about: "Old ask",
+            deadlineMs: 60_000,
+          }),
+        );
+        const [chatW, emailW, closedW] = yield* h.use((w) => w.watches);
+
+        // Bundling a live chat wait never calls deliver and advances deadline by +1d.
+        const chatRes = yield* h.use((w) =>
+          w.resolve({ id: chatW!.id, action: "bundled", note: null }),
+        );
+        expect(chatRes.delivered).toBe(false);
+        expect(chatRes.threadClosed).toBe(false);
+        expect(h.delivered).toEqual([]);
+        expect(chatRes.watch.bumps).toBe(1);
+        expect(chatRes.watch.lastBumpAt).toBe(t0);
+        expect(chatRes.watch.bundledAt).toBe(t0);
+        expect(chatRes.watch.deadline).toBe(t0 + 86_400_000);
+        expect(T4ReplyWatch.isBundled(chatRes.watch, t0)).toBe(true);
+        expect(T4ReplyWatch.isBundled(chatRes.watch, t0 + 86_400_000 - 1)).toBe(true);
+        expect(T4ReplyWatch.isBundled(chatRes.watch, t0 + 86_400_000)).toBe(false);
+
+        // Bundling a live email wait never calls deliver and advances deadline by +2d.
+        const emailRes = yield* h.use((w) =>
+          w.resolve({ id: emailW!.id, action: "bundled", note: null }),
+        );
+        expect(emailRes.delivered).toBe(false);
+        expect(emailRes.threadClosed).toBe(false);
+        expect(h.delivered).toEqual([]);
+        expect(emailRes.watch.bumps).toBe(1);
+        expect(emailRes.watch.bundledAt).toBe(t0);
+        expect(emailRes.watch.deadline).toBe(t0 + 2 * 86_400_000);
+        expect(T4ReplyWatch.isBundled(emailRes.watch, t0 + 36 * 3_600_000)).toBe(true);
+        expect(T4ReplyWatch.isBundled(emailRes.watch, t0 + 2 * 86_400_000)).toBe(false);
+
+        // Bundling a wait whose thread is closed removes it cleanly without delivering.
+        h.settled.add("t-closed");
+        const closedRes = yield* h.use((w) =>
+          w.resolve({ id: closedW!.id, action: "bundled", note: null }),
+        );
+        expect(closedRes.delivered).toBe(false);
+        expect(closedRes.threadClosed).toBe(true);
+        expect(h.delivered).toEqual([]);
+        expect((yield* h.use((w) => w.watches)).map((w) => w.id)).toEqual([chatW!.id, emailW!.id]);
+
+        // Later individual bump after expiry clears bundledAt so isBundled stays false.
+        yield* TestClock.adjust("2 days");
+        const bumpedAfter = yield* h.use((w) =>
+          w.resolve({ id: chatW!.id, action: "bump", note: "follow up directly" }),
+        );
+        expect(bumpedAfter.delivered).toBe(true);
+        expect(bumpedAfter.threadClosed).toBe(false);
+        expect(bumpedAfter.watch.bundledAt).toBeUndefined();
+        expect(T4ReplyWatch.isBundled(bumpedAfter.watch, t0 + 2 * 86_400_000)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "formats info resolve messages distinctly for source='reply' vs source='user' without claiming user authority (AI-695)",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* TestClock.setTime(Date.parse("2026-12-23T17:00:00Z"));
+        yield* h.use((w) => w.watch(dolma));
+        yield* h.use((w) => w.watch({ ...dolma, who: "Devon", about: "freight cost" }));
+        yield* h.use((w) => w.watch({ ...dolma, who: "Korin", about: "lead time" }));
+        const [wReply, wReplyEmpty, wUser] = yield* h.use((w) => w.watches);
+
+        const r1 = yield* h.use((w) =>
+          w.resolve({
+            id: wReply!.id,
+            action: "info",
+            note: "Approved, ship today.",
+            source: "reply",
+          }),
+        );
+        expect(r1.delivered).toBe(true);
+        expect(r1.threadClosed).toBe(false);
+        expect(h.delivered[0]!.text).toBe(
+          "REPLY from Dolma (USA-3097 early-pay terms) (routed from a combined reply): Approved, ship today. Your wait has ended - act on it. If you still need another answer, call wait_for_reply again.",
+        );
+        expect(h.delivered[0]!.text).not.toContain("from the user");
+
+        yield* h.use((w) =>
+          w.resolve({
+            id: wReplyEmpty!.id,
+            action: "info",
+            note: null,
+            source: "reply",
+          }),
+        );
+        expect(h.delivered[1]!.text).toContain(
+          "(routed from a combined reply): (no details given)",
+        );
+        expect(h.delivered[1]!.text).not.toContain("from the user");
+
+        yield* h.use((w) =>
+          w.resolve({
+            id: wUser!.id,
+            action: "info",
+            note: "Max checked — use 2 weeks.",
+          }),
+        );
+        expect(h.delivered[2]!.text).toContain("from the user:");
+        expect(h.delivered[2]!.text).toContain("Max checked — use 2 weeks.");
+        expect(h.delivered[2]!.text).not.toContain("routed from a combined reply");
+      }),
+  );
+
+  it.effect(
+    "distinguishes delivery failure (notFound undefined) from missing wait (notFound true) (AI-695)",
+    () =>
+      Effect.gen(function* () {
+        const meta = new Map<string, string>();
+        const layer = T4ReplyWatch.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(T4Store.T4Store)({
+                meta: (key: string) => Effect.succeed(meta.get(key)),
+                setMeta: (key: string, value: string) =>
+                  Effect.sync(() => void meta.set(key, value)),
+              }),
+              Layer.mock(T4Delivery.T4Delivery)({
+                deliver: () => Effect.fail({ message: "thread busy" } as never),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) =>
+                  Effect.succeed({
+                    id,
+                    deletedAt: null,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                  } as never),
+              }),
+              Layer.mock(ProcessRunner.ProcessRunner)({}),
+            ),
+          ),
+        );
+        const use = <A, E>(f: (w: T4ReplyWatch.T4ReplyWatchShape) => Effect.Effect<A, E>) =>
+          T4ReplyWatch.T4ReplyWatch.pipe(Effect.flatMap(f), Effect.provide(layer));
+
+        const { watch: created } = yield* use((w) => w.watch(dolma));
+        const deliveryErr = yield* use((w) =>
+          w.resolve({ id: created.id!, action: "info", note: "answer" }),
+        ).pipe(Effect.flip);
+        expect(deliveryErr.message).toContain("couldn't reach");
+        expect(deliveryErr.notFound).toBeUndefined();
+        // Wait stays intact on failed delivery.
+        expect(yield* use((w) => w.watches)).toHaveLength(1);
+      }),
   );
 
   it.effect("a check that keeps failing tells the thread once and keeps trying", () =>
@@ -1219,6 +1428,29 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
         expect(afterBump!.lastBumpAt).toBeDefined();
         expect(afterBump!.deadline).toBe(Date.parse("2026-12-23T20:00:00Z") + 86_400_000);
         expect(afterBump!.deadlineCheckedAt).toBeUndefined();
+
+        // 4. resolve("bundled") clears deadlineCheckedAt on an event-driven watch without waking its thread.
+        yield* h.watch.cancel(dolma.threadId, "BumpMe");
+        const { watch: bundledEventW } = yield* h.watch.watch({
+          ...dolma,
+          who: "BundledEvent",
+          check: "check-bundled-event",
+          deadlineMs: 60_000,
+        });
+        yield* h.watch.sweep;
+        yield* TestClock.adjust("2 minutes");
+        yield* h.watch.sweep;
+        const deliveredBeforeBundled = h.delivered.length;
+        const bundledEventRes = yield* h.watch.resolve({
+          id: bundledEventW.id!,
+          action: "bundled",
+          note: null,
+        });
+        expect(bundledEventRes.delivered).toBe(false);
+        expect(bundledEventRes.threadClosed).toBe(false);
+        expect(h.delivered).toHaveLength(deliveredBeforeBundled);
+        expect(bundledEventRes.watch.deadlineCheckedAt).toBeUndefined();
+        expect(bundledEventRes.watch.bundledAt).toBe(Date.parse("2026-12-23T20:02:00Z"));
       }),
   );
 

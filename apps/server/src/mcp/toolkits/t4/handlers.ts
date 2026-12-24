@@ -1112,6 +1112,10 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         return yield* invalid(
           "give `check` (a command that prints their reply once it exists) or `email` ({from} / {thread})",
         );
+      if (via === null) {
+        if (/(?:^|[\s;&|{])usars\s+chat\b/.test(check)) via = "chat";
+        else if (/(?:^|[\s;&|{])email\s+replies\b/.test(check)) via = "email";
+      }
       const follow = input.follow === true;
       if (follow && !check.includes("T4_WATCH_SINCE"))
         return yield* invalid(
@@ -1146,7 +1150,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           who,
           about: input.about?.trim() || null,
           check,
-          via: via ?? (/^\s*usars\s+chat\b/.test(check) ? "chat" : null),
+          via,
           cwd: me.worktreePath ?? project?.workspaceRoot ?? null,
           deadlineMs,
           everyMs,
@@ -1203,25 +1207,45 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         overdue: T4ReplyWatch.isOverdue(w, now),
         bumps: w.bumps ?? 0,
         lastBump: w.lastBumpAt === undefined ? null : T4ReplyWatch.pacific(w.lastBumpAt),
+        bundled: T4ReplyWatch.isBundled(w, now),
+        bundledAt: w.bundledAt === undefined ? null : T4ReplyWatch.pacific(w.bundledAt),
         failing: w.failures > 0 ? w.lastError : null,
       }));
       if (input.digest !== true) return { waits: rows, digest: null, next: "" };
       const overdue = rows.filter((row) => row.overdue).length;
-      if (overdue === 0) {
+      const minGroupSize =
+        input.minGroupSize === undefined || !Number.isFinite(input.minGroupSize)
+          ? 5
+          : Math.max(2, Math.floor(input.minGroupSize));
+      const groupCounts = new Map<string, number>();
+      for (const { w } of open) {
+        if (w.follow === true || T4ReplyWatch.isBundled(w, now)) continue;
+        const key = T4ReplyWatch.personGroupKey(w.who);
+        if (key === null) continue;
+        groupCounts.set(key, (groupCounts.get(key) ?? 0) + 1);
+      }
+      const groupedPeople = [...groupCounts.values()].filter(
+        (count) => count >= minGroupSize,
+      ).length;
+      if (overdue === 0 && groupedPeople === 0) {
         return {
           waits: rows,
           digest: null,
-          next: "Nothing is overdue: post no card today. End your turn in one line.",
+          next: "Nothing is overdue and no person reached the grouped-list threshold: post no card today. End your turn in one line.",
         };
       }
       const digest = yield* T4Comms.openDigest(
         me.id,
         rows.map((row) => row.id),
       );
+      const cardHeader = groupedPeople > 0 ? "Question" : "Update";
       return {
         waits: rows,
         digest: digest.id,
-        next: `Post one \`Update\` card now listing these by number (overdue first), then end your turn. When the user answers, call \`resolve_wait\` once with a decision for every wait their answer names and \`done: true\`. Until then you owe it.`,
+        next:
+          overdue > 0
+            ? `Post one \`${cardHeader}\` card now listing these by number (overdue first${groupedPeople > 0 ? `, plus grouped lists for people with ${minGroupSize}+ open waits` : ""}), then end your turn. When the user answers, call \`resolve_wait\` once with a decision for every wait their answer names and \`done: true\`. Until then you owe it.`
+            : `No waits are overdue, but ${groupedPeople} ${groupedPeople === 1 ? "person has" : "people have"} ${minGroupSize}+ open unbundled waits: post one \`Question\` card with grouped lists (numbered as listed above), then end your turn. When the user answers, call \`resolve_wait\` once with a decision for every wait their answer names and \`done: true\`. Until then you owe it.`,
       };
     }),
   ),
@@ -1246,16 +1270,32 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           : undefined;
         const id = byNumber ?? ref;
         const outcome = yield* replyWatch
-          .resolve({ id, action: decision.action, note: decision.note?.trim() || null })
+          .resolve({
+            id,
+            action: decision.action,
+            note: decision.note?.trim() || null,
+            ...(decision.source === undefined ? {} : { source: decision.source }),
+          })
           .pipe(Effect.result);
         if (Result.isFailure(outcome)) {
+          if (input.ignoreClosed === true && outcome.failure.notFound === true) {
+            results.push(`${ref}: already closed (skipped)`);
+            continue;
+          }
           failed = true;
           results.push(`${ref}: NOT SENT - ${outcome.failure.message}`);
           continue;
         }
-        const w = outcome.success.watch;
+        const { watch: w, delivered, threadClosed } = outcome.success;
+        const detail = threadClosed
+          ? " - its thread is closed; wait removed"
+          : decision.action === "bundled"
+            ? " - deadline advanced without waking its thread"
+            : delivered
+              ? " - told its thread"
+              : " - its thread is closed; wait removed";
         results.push(
-          `${ref} (${w.who}${w.about ? `, ${w.about}` : ""}): ${decision.action}${outcome.success.delivered ? " - told its thread" : " - its thread is closed; wait removed"}`,
+          `${ref} (${w.who}${w.about ? `, ${w.about}` : ""}): ${decision.action}${detail}`,
         );
       }
       let closed = false;

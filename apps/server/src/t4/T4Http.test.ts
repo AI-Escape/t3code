@@ -1575,11 +1575,15 @@ it.effect(
                 via: "chat",
                 cwd: null,
                 since: Date.parse("2026-12-23T20:00:00Z"),
-                deadline: Date.parse("2026-12-23T21:00:00Z"),
+                // Far-future deadline so active bundled status is independent of wall clock.
+                deadline: Date.parse("2099-01-01T00:00:00Z"),
                 everyMs: 60_000,
                 lastCheck: Date.parse("2026-12-23T20:01:00Z"),
                 failures: 0,
                 lastError: null,
+                bumps: 1,
+                lastBumpAt: Date.parse("2026-12-23T20:05:00Z"),
+                bundledAt: Date.parse("2026-12-23T20:05:00Z"),
                 events: [{ kind: "chat", key: "USA-1" }],
                 eventsPoll: false,
               },
@@ -1597,6 +1601,9 @@ it.effect(
                 lastCheck: Date.parse("2026-12-23T20:01:00Z"),
                 failures: 0,
                 lastError: null,
+                bumps: 1,
+                lastBumpAt: Date.parse("2026-12-23T20:02:00Z"),
+                bundledAt: Date.parse("2026-12-23T20:02:00Z"),
                 events: [
                   { kind: "chat", key: "USA-2" },
                   { kind: "chat", key: "USA-3" },
@@ -1650,11 +1657,39 @@ it.effect(
       expect(state.status).toBe(200);
       const replyWatches = state.body.replyWatches as Array<Record<string, unknown>>;
       expect(
-        replyWatches.map((w) => ({ id: w.id, eventMode: w.eventMode, eventCount: w.eventCount })),
+        replyWatches.map((w) => ({
+          id: w.id,
+          eventMode: w.eventMode,
+          eventCount: w.eventCount,
+          bundled: w.bundled,
+          bundledAt: w.bundledAt,
+          lastBumpAt: w.lastBumpAt,
+        })),
       ).toEqual([
-        { id: "w1", eventMode: "events", eventCount: 1 },
-        { id: "w2", eventMode: "hybrid", eventCount: 2 },
-        { id: "w3", eventMode: "poll", eventCount: 0 },
+        {
+          id: "w1",
+          eventMode: "events",
+          eventCount: 1,
+          bundled: true,
+          bundledAt: "2026-12-23T20:05:00.000Z",
+          lastBumpAt: "2026-12-23T20:05:00.000Z",
+        },
+        {
+          id: "w2",
+          eventMode: "hybrid",
+          eventCount: 2,
+          bundled: false,
+          bundledAt: "2026-12-23T20:02:00.000Z",
+          lastBumpAt: "2026-12-23T20:02:00.000Z",
+        },
+        {
+          id: "w3",
+          eventMode: "poll",
+          eventCount: 0,
+          bundled: false,
+          bundledAt: null,
+          lastBumpAt: null,
+        },
       ]);
     }),
 );
