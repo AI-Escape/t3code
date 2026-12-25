@@ -3580,6 +3580,143 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  // regression: AI-697 unexpected agy exit after detaching a background command must emit background_work.lost
+  it.effect(
+    "emits background_work.lost before clearing pendingBackgroundTasks when agy exits after detaching a background command",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-bg-lost-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+        const expectedTask = {
+          taskId: agy.command.toolCallId,
+          kind: "command" as const,
+          description: agy.command.title,
+          awaited: true as const,
+        };
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks,
+          [expectedTask],
+        );
+
+        const eventsBeforeExit = agy.harness.events().length;
+        const settledUpdates = new Set(agy.harness.eventsOf("provider_thread.updated"));
+        yield* agy.controller().terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (event) =>
+            !settledUpdates.has(event) &&
+            (event.providerThread.pendingBackgroundTasks ?? []).length === 0,
+        );
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId &&
+            event.turnItem.status === "failed",
+        );
+        yield* Effect.yieldNow;
+
+        const afterExit = agy.harness.events().slice(eventsBeforeExit);
+        const lostEvents = afterExit.filter((event) => event.type === "background_work.lost");
+        assert.lengthOf(lostEvents, 1);
+        const lost = lostEvents[0]!;
+        assert.equal(lost.threadId, agy.threadId);
+        assert.equal(lost.providerThreadId, agy.thread.currentProviderThread().id);
+        assert.deepEqual(lost.tasks, [expectedTask]);
+
+        const lostIndex = afterExit.findIndex((event) => event.type === "background_work.lost");
+        const clearedIndex = afterExit.findIndex(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            (event.providerThread.pendingBackgroundTasks ?? []).length === 0,
+        );
+        assert.isAbove(clearedIndex, lostIndex);
+        assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not emit background_work.lost when Stop retires a detached background command",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-stop-no-lost-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        const terminal = yield* turn1.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+
+        yield* turn1.interrupt({
+          providerTurnId: terminal.providerTurnId,
+          requestRuntimeRestart: true,
+        });
+        yield* agy.controller().terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        yield* Effect.yieldNow;
+        assert.deepEqual(agy.harness.eventsOf("background_work.lost"), []);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each(["open prompt", "held after prompt settled"] as const)(
+    "does not emit background_work.lost when an active turn fails on unexpected agy exit (%s)",
+    (phase) =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-active-exit-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: phase === "open prompt",
+            skipInitialUsage: phase === "open prompt",
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        if (phase === "open prompt") {
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.type === "assistant_message",
+          );
+        } else {
+          yield* Queue.take(agy.promptSettledWithBackgroundWork);
+        }
+        yield* agy.controller().terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        assert.equal((yield* turn1.awaitTerminal()).status, "failed");
+        yield* Effect.yieldNow;
+        assert.deepEqual(agy.harness.eventsOf("background_work.lost"), []);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("keeps an open prompt running when PLANNER_RESPONSE still has pending tool calls", () =>
     Effect.gen(function* () {
       const profile = yield* makeAgyProfile("t3-agy-toolcall-");
