@@ -88,8 +88,8 @@ jobs:
     name: Native fingerprint diff
     needs: detect
     if: needs.detect.outputs.relevant == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
