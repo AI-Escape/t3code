@@ -124,6 +124,83 @@ describe("isAutoSettlementCandidate", () => {
     ).toBe(false);
   });
 
+  it("holds delegated children during the grace window for unrecognized non-daemon background commands (AI-698)", () => {
+    const parentId = ThreadId.make("parent-1");
+    const delegatedChild = (overrides: Partial<SettlementShell> = {}) =>
+      shell({
+        id: ThreadId.make("child-1"),
+        lineage: {
+          rootThreadId: parentId,
+          parentThreadId: parentId,
+          relationshipToParent: "subagent",
+        },
+        latestRunCompletedAt: at(-5 * 60 * 1_000),
+        ...overrides,
+      });
+    const unknownFiniteTask = {
+      taskId: "bg-1",
+      kind: "command" as const,
+      command: 'bash -c "cd backend/api && $(cat $R/run_old.sh)"',
+    };
+
+    // Within 30-minute grace window: holds delegated child.
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        delegatedChild({ pendingBackgroundTasks: [unknownFiniteTask] }),
+        NOW_MS,
+      ),
+    ).toBe(false);
+
+    // At/past 30-minute grace window: allows auto-settlement.
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        delegatedChild({
+          latestRunCompletedAt: at(
+            -ThreadSettlementService.DELEGATED_UNAWAITED_BACKGROUND_GRACE_MS,
+          ),
+          pendingBackgroundTasks: [unknownFiniteTask],
+        }),
+        NOW_MS,
+      ),
+    ).toBe(true);
+
+    // Once pendingBackgroundTasks clears: settles immediately.
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        delegatedChild({ pendingBackgroundTasks: [] }),
+        NOW_MS,
+      ),
+    ).toBe(true);
+
+    // Delegated child with only daemon/watcher commands still settles immediately.
+    for (const daemonCommand of [
+      "pnpm dev",
+      "bash -c 'pnpm dev'",
+      "tail -f server.log",
+      "devbox run -- bash -c 'pnpm vitest --watch'",
+    ]) {
+      expect(
+        ThreadSettlementService.isAutoSettlementCandidate(
+          delegatedChild({
+            pendingBackgroundTasks: [{ taskId: "dev", kind: "command", command: daemonCommand }],
+          }),
+          NOW_MS,
+        ),
+      ).toBe(true);
+    }
+
+    // Top-level threads retain existing behavior for unawaited non-daemon commands.
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        shell({
+          latestRunCompletedAt: at(-5 * 60 * 1_000),
+          pendingBackgroundTasks: [unknownFiniteTask],
+        }),
+        NOW_MS,
+      ),
+    ).toBe(true);
+  });
+
   it("keeps snoozed threads snoozed until a fresh failure or timer wake", () => {
     const snoozed = shell({
       snoozedUntil: at(60 * 60 * 1_000),

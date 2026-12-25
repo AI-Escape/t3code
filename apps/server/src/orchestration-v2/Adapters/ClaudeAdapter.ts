@@ -8365,6 +8365,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 ),
               );
 
+        // t4 fork (AI-125, AI-133, AI-698): auto-await checks/tests/builds/monitors/sleep timers
+        // when a task first qualifies (via task_started, Bash tool_result, or
+        // background_tasks_changed), while preserving a manual release on later snapshots.
+        const shouldAutoAwaitTask = (
+          previous: OrchestrationV2PendingBackgroundTask | undefined,
+          next: OrchestrationV2PendingBackgroundTask,
+        ): boolean =>
+          (awaitsOnItsOwn(next) && (previous === undefined || !awaitsOnItsOwn(previous))) ||
+          (next.kind === "command" &&
+            previous?.command === undefined &&
+            isClaudeSleepTimer(next.command));
+
         const replacePendingBackgroundTasks =
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (
@@ -8376,31 +8388,45 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 backgroundTaskKey(nativeThreadId, task.taskId),
               );
             }
-            yield* Ref.update(pendingBackgroundTasksByNativeThread, (current) => {
-              const updated = new Map(current);
-              if (tasks.length === 0) {
-                updated.delete(nativeThreadId);
-              } else {
-                updated.set(
-                  nativeThreadId,
-                  new Map(
-                    tasks.map((task) => {
-                      const previous = current.get(nativeThreadId)?.get(task.taskId);
-                      return [task.taskId, { ...previous, ...task }] as const;
-                    }),
-                  ),
-                );
-              }
-              return updated;
-            });
-            yield* rememberOpaqueTasks(tasks);
-            if (tasks.length > 0) {
+            const { mergedTasks, autoAwaitTaskIds } = yield* Ref.modify(
+              pendingBackgroundTasksByNativeThread,
+              (current) => {
+                const updated = new Map(current);
+                if (tasks.length === 0) {
+                  updated.delete(nativeThreadId);
+                  return [
+                    {
+                      mergedTasks: [] as OrchestrationV2PendingBackgroundTask[],
+                      autoAwaitTaskIds: [] as string[],
+                    },
+                    updated,
+                  ] as const;
+                }
+                const previousRoster = current.get(nativeThreadId);
+                const nextRoster = new Map<string, OrchestrationV2PendingBackgroundTask>();
+                const mergedTasks: OrchestrationV2PendingBackgroundTask[] = [];
+                const autoAwaitTaskIds: string[] = [];
+                for (const task of tasks) {
+                  const previous = previousRoster?.get(task.taskId);
+                  const next = { ...previous, ...task };
+                  nextRoster.set(task.taskId, next);
+                  mergedTasks.push(next);
+                  if (shouldAutoAwaitTask(previous, next)) {
+                    autoAwaitTaskIds.push(task.taskId);
+                  }
+                }
+                updated.set(nativeThreadId, nextRoster);
+                return [{ mergedTasks, autoAwaitTaskIds }, updated] as const;
+              },
+            );
+            yield* rememberOpaqueTasks(mergedTasks);
+            if (mergedTasks.length > 0) {
               yield* markWakeEligibleOpaqueBackgroundTasks(
                 nativeThreadId,
-                tasks.map((task) => task.taskId),
+                mergedTasks.map((task) => task.taskId),
               );
             }
-            const listed = new Set(tasks.map((task) => task.taskId));
+            const listed = new Set(mergedTasks.map((task) => task.taskId));
             const keepListed = (current: Map<string, Set<string>>) => {
               const marked = current.get(nativeThreadId);
               if (marked === undefined) return current;
@@ -8414,6 +8440,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             yield* Ref.update(awaitedBackgroundTasksByNativeThread, keepListed);
             yield* Ref.update(autoAwaitedBackgroundTasksByNativeThread, keepListed);
             yield* Ref.update(userActionBackgroundTasksByNativeThread, keepListed);
+            if (autoAwaitTaskIds.length > 0) {
+              yield* addTaskIdsToNativeThreadSet(
+                awaitedBackgroundTasksByNativeThread,
+                nativeThreadId,
+                autoAwaitTaskIds,
+              );
+              yield* addTaskIdsToNativeThreadSet(
+                autoAwaitedBackgroundTasksByNativeThread,
+                nativeThreadId,
+                autoAwaitTaskIds,
+              );
+            }
           });
 
         const upsertPendingBackgroundTask =
@@ -8430,11 +8468,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 const previous = roster.get(task.taskId);
                 const next = { ...previous, ...task };
                 // The Bash result and task_started can describe the same job. Preserve a manual release.
-                const startedWait =
-                  (awaitsOnItsOwn(next) && (previous === undefined || !awaitsOnItsOwn(previous))) ||
-                  (next.kind === "command" &&
-                    previous?.command === undefined &&
-                    isClaudeSleepTimer(next.command));
+                const startedWait = shouldAutoAwaitTask(previous, next);
                 roster.set(task.taskId, next);
                 return [
                   { startedWait, next },
@@ -12624,7 +12658,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               return updated;
             });
             const turn = input.activeContext;
-            const notifiedTask =
+            const rawNotifiedTask =
               turn !== null &&
               turn === (yield* Ref.get(activeTurn)) &&
               (yield* isWakeEligibleOpaqueBackgroundTaskOnNativeThread(
@@ -12639,6 +12673,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     .get(input.nativeThreadId)
                     ?.pendingBackgroundTasks?.find((task) => task.taskId === message.task_id))
                 : undefined;
+            // t4 fork (AI-698): pendingBackgroundTasksByNativeThread stores raw tasks without
+            // `awaited`; capture it before clearPendingBackgroundTask removes the flag so
+            // owedWakeTasksForNativeThread keeps holding completion until the wake turn starts.
+            const wasAwaited =
+              rawNotifiedTask !== undefined &&
+              (rawNotifiedTask.awaited === true ||
+                taskIdSetForNativeThread(
+                  yield* Ref.get(awaitedBackgroundTasksByNativeThread),
+                  input.nativeThreadId,
+                ).has(message.task_id));
+            const notifiedTask =
+              rawNotifiedTask === undefined
+                ? undefined
+                : wasAwaited
+                  ? { ...rawNotifiedTask, awaited: true as const }
+                  : rawNotifiedTask;
             const removed = yield* clearPendingBackgroundTask(
               input.nativeThreadId,
               message.task_id,
