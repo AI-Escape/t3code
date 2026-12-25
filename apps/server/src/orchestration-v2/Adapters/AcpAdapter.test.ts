@@ -5333,4 +5333,271 @@ describe("AcpAdapter", () => {
       );
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "emits background_work.lost for carryover subagents and detached background commands on unexpected exit",
+    () =>
+      Effect.gen(function* () {
+        const acp = yield* openAcpHarness({
+          continuation: true,
+          flavor: {
+            enablePostSettleContinuation: true,
+            extractSubagentUpdate: makeBgSubagentExtractor(() => "spawn"),
+            extractBackgroundTaskId: (tool) =>
+              tool.toolCallId === "tool-call-cmd-1" ? "bg-cmd-1" : undefined,
+            isBackgroundCommandTool: (tool) => tool.toolCallId === "tool-call-cmd-1",
+          },
+          runtime: {
+            onPrompt: (_p, _o, ctrl) =>
+              emit(
+                ctrl,
+                u.tc("tool-call-generic-1", "spawn_subagent", "other", "completed", {
+                  rawInput: { description: "background subagent", prompt: "background subagent" },
+                }),
+                u.tc("tool-call-cmd-1", "sleep 60", "execute", "in_progress", {
+                  rawInput: { command: "sleep 60" },
+                }),
+              ).pipe(Effect.as(END_TURN)),
+          },
+        });
+        const t1 = yield* acp.thread.startTurn("turn 1");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* t1.awaitTerminal()).status, "completed");
+        assert.deepEqual(
+          acp.eventsOf("provider_thread.updated").at(-1)?.providerThread.pendingBackgroundTasks ??
+            [],
+          [],
+        );
+
+        yield* acp.controller().terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        const lost = yield* acp.harness.awaitEventOf("background_work.lost");
+        yield* Effect.yieldNow;
+        assert.lengthOf(acp.eventsOf("background_work.lost"), 1);
+        assert.equal(lost.threadId, acp.threadId);
+        assert.equal(lost.providerThreadId, acp.thread.currentProviderThread().id);
+        assert.deepEqual(
+          lost.tasks.map((task) => ({
+            taskId: task.taskId,
+            kind: task.kind,
+            description: task.description,
+            awaited: task.awaited,
+            nativeItemId: task.nativeItemId,
+            runId: task.runId,
+          })),
+          [
+            {
+              taskId: "task-generic-1",
+              kind: "subagent",
+              description: "background subagent",
+              awaited: undefined,
+              nativeItemId: undefined,
+              runId: t1.runId,
+            },
+            {
+              taskId: "bg-cmd-1",
+              kind: "command",
+              description: "sleep 60",
+              awaited: undefined,
+              nativeItemId: "tool-call-cmd-1",
+              runId: t1.runId,
+            },
+          ],
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "deduplicates detached awaited commands across toolCallId and native taskId in background_work.lost",
+    () =>
+      Effect.gen(function* () {
+        const promptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const acp = yield* openAcpHarness({
+          continuation: true,
+          flavor: {
+            enablePostSettleContinuation: true,
+            deferFinalizeForBackgroundWork: true,
+            replyEndsWithUsageUpdate: true,
+            steersWithPrompt: () => true,
+            toolOutlivesPrompt: (tool) => tool.toolCallId === "call_shared_cmd",
+            postSettleCommandHold: {
+              timeout: "30 minutes",
+              isCommand: (tool) => tool.toolCallId === "call_shared_cmd",
+            },
+            unsettledReplyVerifyGrace: "10 seconds",
+            watchPromptOutcome: () => Effect.succeed(() => Effect.succeed("completed" as const)),
+            extractBackgroundTaskId: (tool) =>
+              tool.toolCallId === "call_shared_cmd" ? "native_bg_1" : undefined,
+            isBackgroundCommandTool: (tool) => tool.toolCallId === "call_shared_cmd",
+          },
+          runtime: {
+            onPrompt: Effect.fn("dedup.onPrompt")(function* (_p, _o, ctrl) {
+              yield* emit(
+                ctrl,
+                u.tc("call_shared_cmd", "npm test", "execute", "in_progress", {
+                  rawInput: { command: "npm test" },
+                }),
+                u.msg("Waiting for tests."),
+                { sessionUpdate: "usage_update", size: 100, used: 10 },
+              );
+              return yield* Deferred.await(promptGate);
+            }),
+          },
+        });
+        const t1 = yield* acp.thread.startTurn("run tests");
+        yield* acp.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* t1.awaitTerminal()).status, "completed");
+
+        yield* acp.controller().terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        const lost = yield* acp.harness.awaitEventOf("background_work.lost");
+        yield* Effect.yieldNow;
+        assert.lengthOf(acp.eventsOf("background_work.lost"), 1);
+        assert.deepEqual(lost.tasks, [
+          {
+            taskId: "call_shared_cmd",
+            kind: "command",
+            description: "npm test",
+            awaited: true,
+          },
+        ]);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "followsAgentWorkState emits background_work.lost on settled exit without marking agent terminals awaited and stays silent on active turn exit",
+    () =>
+      Effect.gen(function* () {
+        const makeV2Flavor = (): Partial<AcpAdapterFlavor> => ({
+          followAgentWorkState: true,
+          extractSubagentSessionEvent: (notification) => {
+            const update = notification.update as Record<string, unknown>;
+            if (update.sessionUpdate === "subagent_state" && typeof update.childId === "string") {
+              return {
+                type: "state",
+                parentSessionId: notification.sessionId,
+                childSessionId: update.childId,
+                ...(typeof update.title === "string" ? { title: update.title } : {}),
+                ...(update.status === "running" || update.status === "completed"
+                  ? { status: update.status }
+                  : {}),
+                result: null,
+              };
+            }
+            if (
+              update.sessionUpdate === "subagent_delegation" &&
+              typeof update.childId === "string" &&
+              typeof update.delegationId === "string"
+            ) {
+              return {
+                type: "delegation",
+                parentSessionId: notification.sessionId,
+                childSessionId: update.childId,
+                delegationId: update.delegationId,
+                prompt: typeof update.prompt === "string" ? update.prompt : "",
+              };
+            }
+            return undefined;
+          },
+        });
+
+        const settledAcp = yield* openAcpHarness({
+          continuation: true,
+          flavor: makeV2Flavor(),
+          runtime: {
+            initializeResult: acpInit({ protocolVersion: 2 }),
+            onPrompt: (_p, _o, ctrl) =>
+              emit(
+                ctrl,
+                u.user("run background work"),
+                {
+                  sessionUpdate: "subagent_state",
+                  childId: "child-v2-1",
+                  title: "Research worker",
+                  status: "running",
+                } as unknown as EffectAcpSchema.SessionUpdate,
+                {
+                  sessionUpdate: "subagent_delegation",
+                  childId: "child-v2-1",
+                  delegationId: "del-v2-1",
+                  prompt: "Inspect logs",
+                } as unknown as EffectAcpSchema.SessionUpdate,
+                u.term("term-v2-1", { command: "sleep 60" }),
+                u.state("idle", {
+                  stopReason: "end_turn",
+                  background: [{ type: "terminal", terminalId: "term-v2-1" }],
+                }),
+              ).pipe(Effect.as(END_TURN)),
+          },
+        });
+        const settledTurn = yield* settledAcp.thread.startTurn("run background work");
+        assert.equal((yield* settledTurn.awaitTerminal()).status, "completed");
+
+        const eventsBeforeExit = settledAcp.harness.events().length;
+        const updatesBeforeExit = new Set(settledAcp.eventsOf("provider_thread.updated"));
+        yield* settledAcp
+          .controller()
+          .terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        yield* settledAcp.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) =>
+            !updatesBeforeExit.has(e) &&
+            (e.providerThread.pendingBackgroundTasks?.length ?? 0) === 0,
+        );
+        yield* Effect.yieldNow;
+        const afterExit = settledAcp.harness.events().slice(eventsBeforeExit);
+        const lostEvents = afterExit.filter((event) => event.type === "background_work.lost");
+        assert.lengthOf(lostEvents, 1);
+        const lost = lostEvents[0]!;
+        const terminalTask = lost.tasks.find((task) => task.taskId === "term-v2-1");
+        assert.deepEqual(terminalTask, {
+          taskId: "term-v2-1",
+          kind: "command",
+          description: "sleep 60",
+        });
+        assert.isUndefined(terminalTask?.awaited);
+        const subagentTask = lost.tasks.find((task) => task.kind === "subagent");
+        assert.isDefined(subagentTask);
+        assert.equal(subagentTask?.taskId, "del-v2-1");
+        assert.equal(subagentTask?.description, "Research worker");
+        const lostIndex = afterExit.findIndex((event) => event.type === "background_work.lost");
+        const clearedIndex = afterExit.findIndex(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            (event.providerThread.pendingBackgroundTasks?.length ?? 0) === 0,
+        );
+        assert.isAbove(clearedIndex, lostIndex);
+
+        const activeGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const activeAcp = yield* openAcpHarness({
+          continuation: true,
+          flavor: makeV2Flavor(),
+          runtime: {
+            initializeResult: acpInit({ protocolVersion: 2 }),
+            onPrompt: Effect.fn("v2ActiveExit.onPrompt")(function* (_p, _o, ctrl) {
+              yield* emit(
+                ctrl,
+                u.user("active work"),
+                u.term("term-active", { command: "sleep 60" }),
+                u.state("running", {
+                  background: [{ type: "terminal", terminalId: "term-active" }],
+                }),
+              );
+              return yield* Deferred.await(activeGate);
+            }),
+          },
+        });
+        const activeTurn = yield* activeAcp.thread.startTurn("active work");
+        yield* activeTurn.awaitStarted();
+        yield* activeAcp
+          .controller()
+          .terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        assert.equal((yield* activeTurn.awaitTerminal()).status, "failed");
+        yield* Effect.yieldNow;
+        assert.deepEqual(activeAcp.eventsOf("background_work.lost"), []);
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

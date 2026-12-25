@@ -3,8 +3,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   EventId,
+  MessageId,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderCapabilities,
@@ -21,6 +23,20 @@ import {
   missingWorkspaceMessage,
   type ServerSettings as ServerSettingsType,
 } from "@t3tools/contracts";
+import { makeAcpAdapter } from "@t3tools/provider-acp/server/adapter";
+import {
+  defaultAcpInitializeResult,
+  makeFakeAcpRuntime,
+  type FakeAcpRuntimeController,
+} from "@t3tools/provider-acp/testing";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as EffectAcpErrors from "effect-acp/errors";
+import type * as EffectAcpSchema from "effect-acp/compat";
+import * as Path from "effect/Path";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -53,6 +69,8 @@ import {
   CodexProviderCapabilities,
 } from "./Adapters/CodexAdapterSupport.ts";
 import { normalizeCodexThreadLoadModelSelection } from "./Adapters/CodexAdapter.ts";
+import { makeAntigravityAcpAdapterFlavor } from "./Adapters/AntigravityAdapter.ts";
+import { normalizeAntigravitySessionUpdate } from "../provider/acp/AntigravityProtocol.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
@@ -720,8 +738,19 @@ function layerTest(input: {
   readonly portDiscoveryLayer?: Layer.Layer<PortScanner.PortDiscovery>;
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
+  readonly adapterRegistryLayer?: Layer.Layer<
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+    never,
+    | ChildProcessSpawner.ChildProcessSpawner
+    | IdAllocator.IdAllocatorV2
+    | McpProviderSessions.McpProviderSessions
+    | FileSystem.FileSystem
+    | Path.Path
+    | SecureRandom.SecureRandom
+  >;
+  readonly backgroundWorkCancelled?: Deferred.Deferred<void>;
 }) {
-  const layerConfiguredEventSink =
+  const layerBaseEventSink =
     input.flakyReleaseWrites !== undefined
       ? layerFlakyReleaseEventSink(input.flakyReleaseWrites)
       : input.pauseAttachWrite !== undefined
@@ -738,63 +767,90 @@ function layerTest(input: {
               : input.pauseReleaseStatusWrite !== undefined
                 ? layerPausingReleaseStatusEventSink(input.pauseReleaseStatusWrite)
                 : layerTestEventSink;
-  const layerRegistry = Layer.unwrap(
-    makeProviderAdapter(input.state, {
-      failEventStream: input.failEventStream ?? false,
-      ...(input.normalizeThreadLoadModelSelection === undefined
-        ? {}
-        : { normalizeThreadLoadModelSelection: input.normalizeThreadLoadModelSelection }),
-      ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
-      ...(input.extensionStatuses === undefined
-        ? {}
-        : { extensionStatuses: input.extensionStatuses }),
-      ...(input.startupPhase === undefined ? {} : { startupPhase: input.startupPhase }),
-      ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
-      ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
-      ...(input.hasPendingBackgroundWork === undefined
-        ? {}
-        : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
-      ...(input.hasPendingBackgroundWorkForThread === undefined
-        ? {}
-        : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
-      ...(input.backgroundTasksEndWithProcess === undefined
-        ? {}
-        : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
-      ...(input.canResumeAfterRestart === undefined
-        ? {}
-        : { canResumeAfterRestart: input.canResumeAfterRestart }),
-      ...(input.runtimeIdleTimeoutMs === undefined
-        ? {}
-        : { runtimeIdleTimeoutMs: input.runtimeIdleTimeoutMs }),
-      ...(input.hangSessionScopeClose === undefined
-        ? {}
-        : { hangSessionScopeClose: input.hangSessionScopeClose }),
-      ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
-      ...(input.prepareCompaction === undefined
-        ? {}
-        : { prepareCompaction: input.prepareCompaction }),
-      ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
-      ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
-      ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
-      ...(input.archive === undefined ? {} : { archive: input.archive }),
-      ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
-      ...(input.scopeCloseReached === undefined
-        ? {}
-        : { scopeCloseReached: input.scopeCloseReached }),
-      ...(input.scopeCloseGate === undefined ? {} : { scopeCloseGate: input.scopeCloseGate }),
-      ...(input.eventStreamsEnded === undefined
-        ? {}
-        : { eventStreamsEnded: input.eventStreamsEnded }),
-    }).pipe(
-      Effect.map((adapter) =>
-        ProviderAdapterRegistry.layerSingle({
-          ...adapter,
-          ...(input.retired && { retired: Deferred.await(input.retired) }),
-          ...(input.superseded && { superseded: Deferred.await(input.superseded) }),
-        }),
+  const layerConfiguredEventSink =
+    input.backgroundWorkCancelled === undefined
+      ? layerBaseEventSink
+      : Layer.effect(
+          EventSink.EventSinkV2,
+          Effect.gen(function* () {
+            const delegate = yield* EventSink.EventSinkV2;
+            const recorded = input.backgroundWorkCancelled!;
+            return EventSink.EventSinkV2.of({
+              ...delegate,
+              writeWithEffects: (writeInput) =>
+                delegate
+                  .writeWithEffects(writeInput)
+                  .pipe(
+                    Effect.tap(() =>
+                      writeInput.events.some(
+                        (event) => event.type === "run.background-work-cancelled",
+                      )
+                        ? Deferred.succeed(recorded, undefined)
+                        : Effect.void,
+                    ),
+                  ),
+            });
+          }),
+        ).pipe(Layer.provide(layerBaseEventSink));
+  const layerRegistry =
+    input.adapterRegistryLayer ??
+    Layer.unwrap(
+      makeProviderAdapter(input.state, {
+        failEventStream: input.failEventStream ?? false,
+        ...(input.normalizeThreadLoadModelSelection === undefined
+          ? {}
+          : { normalizeThreadLoadModelSelection: input.normalizeThreadLoadModelSelection }),
+        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+        ...(input.extensionStatuses === undefined
+          ? {}
+          : { extensionStatuses: input.extensionStatuses }),
+        ...(input.startupPhase === undefined ? {} : { startupPhase: input.startupPhase }),
+        ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+        ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+        ...(input.hasPendingBackgroundWork === undefined
+          ? {}
+          : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
+        ...(input.hasPendingBackgroundWorkForThread === undefined
+          ? {}
+          : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
+        ...(input.backgroundTasksEndWithProcess === undefined
+          ? {}
+          : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
+        ...(input.canResumeAfterRestart === undefined
+          ? {}
+          : { canResumeAfterRestart: input.canResumeAfterRestart }),
+        ...(input.runtimeIdleTimeoutMs === undefined
+          ? {}
+          : { runtimeIdleTimeoutMs: input.runtimeIdleTimeoutMs }),
+        ...(input.hangSessionScopeClose === undefined
+          ? {}
+          : { hangSessionScopeClose: input.hangSessionScopeClose }),
+        ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+        ...(input.prepareCompaction === undefined
+          ? {}
+          : { prepareCompaction: input.prepareCompaction }),
+        ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
+        ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
+        ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
+        ...(input.archive === undefined ? {} : { archive: input.archive }),
+        ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
+        ...(input.scopeCloseReached === undefined
+          ? {}
+          : { scopeCloseReached: input.scopeCloseReached }),
+        ...(input.scopeCloseGate === undefined ? {} : { scopeCloseGate: input.scopeCloseGate }),
+        ...(input.eventStreamsEnded === undefined
+          ? {}
+          : { eventStreamsEnded: input.eventStreamsEnded }),
+      }).pipe(
+        Effect.map((adapter) =>
+          ProviderAdapterRegistry.layerSingle({
+            ...adapter,
+            ...(input.retired && { retired: Deferred.await(input.retired) }),
+            ...(input.superseded && { superseded: Deferred.await(input.superseded) }),
+          }),
+        ),
       ),
-    ),
-  );
+    );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
       ? layerTestMcpRegistry
@@ -842,7 +898,9 @@ function layerTest(input: {
     }).pipe(
       Layer.provide(
         Layer.mergeAll(
-          layerRegistry.pipe(Layer.provideMerge(McpProviderSessions.layer)),
+          layerRegistry.pipe(
+            Layer.provideMerge(Layer.mergeAll(McpProviderSessions.layer, IdAllocator.layer)),
+          ),
           layerCommandOutputHub,
           layerConfiguredEventSink,
           IdAllocator.layer,
@@ -2946,5 +3004,247 @@ it.effect(
         assert.equal(yield* archivesOfChild, 1);
         assert.equal(yield* archivesOfChild, 0);
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000, unloads })), Effect.scoped);
+    }),
+);
+
+// regression: AI-697 end-to-end Antigravity detached command exit through ProviderSessionManager
+it.effect(
+  "ProviderSessionManagerV2 records background-work-cancelled and enqueues provider_exit continuation when Antigravity exits after detaching a command",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const backgroundWorkCancelled = yield* Deferred.make<void>();
+      const instanceId = ProviderInstanceId.make("antigravity-e2e");
+      const agyModelSelection = {
+        instanceId,
+        model: "gemini-test-low",
+      } satisfies ModelSelection;
+      const nativeSessionId = "agy-session-per-173";
+      const commandToolCallId = "call_6727559333569071620";
+      const commandTitle = "node fetch_throughput.mjs";
+      let fakeController: FakeAcpRuntimeController | undefined;
+      const promptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+
+      const agyAdapterRegistryLayer = Layer.unwrap(
+        Effect.gen(function* () {
+          const selfInvocation = yield* resolveSelfInvocation();
+          const baseFlavor = makeAntigravityAcpAdapterFlavor({
+            instanceId,
+            selfInvocation,
+            withProcess: (_stop, task) => task,
+            defaultModel: Effect.undefined,
+            random: yield* SecureRandom.SecureRandom,
+            fileSystem: yield* FileSystem.FileSystem,
+            path: yield* Path.Path,
+            host: yield* ProviderHost.ProviderHost,
+            makeRuntime: (runtimeInput) =>
+              Effect.gen(function* () {
+                const fake = yield* makeFakeAcpRuntime({
+                  sessionId: nativeSessionId,
+                  initializeResult: defaultAcpInitializeResult({
+                    protocolVersion: 1,
+                    agentInfo: { name: "Antigravity ACP Server", version: "1.5.29" },
+                    agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+                  }),
+                  configOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-test-low",
+                      options: [{ value: "gemini-test-low", name: "Gemini Test Low" }],
+                    },
+                  ],
+                  modes: {
+                    currentModeId: "yolo",
+                    availableModes: [{ id: "yolo", name: "YOLO" }],
+                  },
+                  models: {
+                    currentModelId: "gemini-test-low",
+                    availableModels: [{ modelId: "gemini-test-low", name: "Gemini Test Low" }],
+                  },
+                  onPrompt: Effect.fn("agyE2e.onPrompt")(function* (_p, _o, ctrl) {
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      ctrl.emitSessionUpdate(
+                        normalizeAntigravitySessionUpdate({ sessionId: nativeSessionId, update })
+                          .update,
+                      );
+                    yield* send({
+                      sessionUpdate: "tool_call",
+                      toolCallId: commandToolCallId,
+                      kind: "execute",
+                      title: commandTitle,
+                      status: "in_progress",
+                      rawInput: { CommandLine: commandTitle, WaitMsBeforeAsync: 10000 },
+                    } as EffectAcpSchema.SessionUpdate);
+                    yield* send({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Waiting for the test download..." },
+                    });
+                    yield* send({ sessionUpdate: "usage_update", size: 1000, used: 100 });
+                    return yield* Deferred.await(promptGate);
+                  }),
+                });
+                fakeController = fake.controller;
+                yield* Effect.addFinalizer(() => fake.controller.close());
+                return fake.attach(runtimeInput);
+              }),
+          });
+          const adapter = yield* makeAcpAdapter({
+            instanceId,
+            selfInvocation,
+            flavor: {
+              ...baseFlavor,
+              unsettledReplyVerifyGrace: "10 seconds",
+              watchPromptOutcome: () => Effect.succeed(() => Effect.succeed("completed" as const)),
+              hasPendingReply: () => Effect.succeed(false),
+            },
+            continuationRequests: { offer: () => Effect.void },
+          });
+          return ProviderAdapterRegistry.layerSingle(adapter);
+        }),
+      ).pipe(Layer.provide(TestProviderHost.layer()));
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-agy-bg-lost-e2e");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: instanceId,
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+        const rootNodeId = idAllocator.derive.rootNode({ runId });
+        const userMessageId = MessageId.make("msg-agy-bg-lost-e2e-1");
+
+        const threadCreated = yield* makeThreadCreatedEvent({ idAllocator, threadId, now });
+        yield* eventSink.write({
+          events: [threadCreated],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection: agyModelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: agyModelSelection,
+          runtimePolicy,
+        });
+
+        assert.isDefined(runtime.subscribeEvents);
+        const subscription = yield* runtime.subscribeEvents!();
+        const turnCompleted = yield* Deferred.make<void>();
+        const subscriptionFiber = yield* subscription.events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "turn.terminal" && event.status === "completed"
+              ? Deferred.succeed(turnCompleted, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+
+        yield* runtime.startTurn({
+          threadId,
+          appThread: threadCreated.payload,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId,
+          rootNodeId,
+          providerThread,
+          modelSelection: agyModelSelection,
+          runtimePolicy,
+          message: {
+            messageId: userMessageId,
+            text: "Start download and wait",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        yield* TestClock.adjust("11 seconds");
+        yield* Deferred.await(turnCompleted);
+
+        // Persist Run 1 as completed on this providerThread, matching RunExecutionService after turn.terminal.
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.created",
+              threadId,
+              runId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                status: "completed",
+                providerInstanceId: instanceId,
+                providerThreadId: providerThread.id,
+                modelSelection: agyModelSelection,
+                userMessageId,
+                rootNodeId,
+                activeAttemptId: attemptId,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+
+        // Simulate OOM kill of agy 16 s after Run 1 finalized.
+        yield* TestClock.adjust("16 seconds");
+        assert.isDefined(fakeController);
+        yield* fakeController!.terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 137 }));
+        yield* Deferred.await(backgroundWorkCancelled);
+        yield* Effect.yieldNow;
+
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+
+        const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+        const run1 = runs.find((run) => run.id === runId);
+        assert.isDefined(run1);
+        assert.deepEqual(run1!.restartCancelledBackgroundWork, [
+          {
+            kind: "shell",
+            label: `${commandTitle} (id ${commandToolCallId})`,
+            id: commandToolCallId,
+            awaited: true,
+          },
+        ]);
+
+        const queued = yield* outbox.listByCommandId(
+          CommandId.make(`command:provider-exit-continuation:${runId}`),
+        );
+        assert.lengthOf(queued, 1);
+        assert.deepEqual(queued[0]!.request, {
+          type: "provider-runtime.continue",
+          sourceRunId: runId,
+          cause: "provider_exit",
+        });
+
+        yield* Fiber.interrupt(subscriptionFiber);
+        yield* subscription.close;
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            adapterRegistryLayer: agyAdapterRegistryLayer,
+            backgroundWorkCancelled,
+          }),
+        ),
+        Effect.scoped,
+      );
     }),
 );

@@ -3984,7 +3984,150 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* emitTool(owner, tool, terminalStatus);
           }
         });
-        const clearTerminatedBackgroundWork = Effect.fnUntraced(function* () {
+        const collectTerminatedBackgroundWork = Effect.fnUntraced(function* (
+          additionalLostSubagents: ReadonlyArray<ActiveAcpSubagent> = [],
+        ) {
+          const providerThreads = yield* Ref.get(providerThreadByNativeSessionId);
+          const carryover = yield* Ref.get(carryoverSubagents);
+          const detachedCommands = yield* Ref.get(detachedBackgroundCommands);
+          const awaitedToolIds = yield* Ref.get(detachedAwaitedToolIds);
+          const bySession = new Map<
+            string,
+            {
+              readonly thread: OrchestrationV2ProviderThread & { readonly appThreadId: ThreadId };
+              readonly tasks: Array<OrchestrationV2PendingBackgroundTask>;
+              readonly seenTaskIds: Set<string>;
+              readonly seenChildThreadIds: Set<ThreadId>;
+            }
+          >();
+          const entryForSession = (nativeSessionId: string) => {
+            const existing = bySession.get(nativeSessionId);
+            if (existing !== undefined) return existing;
+            const thread = providerThreads.get(nativeSessionId);
+            if (thread === undefined || thread.appThreadId === null) return undefined;
+            const created = {
+              thread: { ...thread, appThreadId: thread.appThreadId },
+              tasks: [] as Array<OrchestrationV2PendingBackgroundTask>,
+              seenTaskIds: new Set<string>(),
+              seenChildThreadIds: new Set<ThreadId>(),
+            };
+            bySession.set(nativeSessionId, created);
+            return created;
+          };
+
+          for (const [nativeSessionId, thread] of providerThreads) {
+            const pending = thread.pendingBackgroundTasks;
+            if (pending === undefined || pending.length === 0 || thread.appThreadId === null) {
+              continue;
+            }
+            const entry = entryForSession(nativeSessionId);
+            if (entry === undefined) continue;
+            for (const task of pending) {
+              if (entry.seenTaskIds.has(task.taskId)) continue;
+              entry.seenTaskIds.add(task.taskId);
+              if (task.nativeItemId !== undefined) entry.seenTaskIds.add(task.nativeItemId);
+              if (task.kind === "subagent" && task.childThreadId !== undefined) {
+                entry.seenChildThreadIds.add(task.childThreadId);
+              }
+              entry.tasks.push(task);
+            }
+          }
+
+          const addLostSubagent = (subagent: ActiveAcpSubagent, nativeSessionId: string) => {
+            const entry = entryForSession(nativeSessionId);
+            if (entry === undefined) return;
+            const taskId =
+              subagent.task.nativeTaskRef?.nativeId?.trim() || String(subagent.task.id).trim();
+            if (taskId === "") return;
+            if (
+              entry.seenTaskIds.has(taskId) ||
+              entry.seenTaskIds.has(String(subagent.task.id)) ||
+              (subagent.childSessionId !== null &&
+                entry.seenTaskIds.has(subagent.childSessionId)) ||
+              (subagent.task.childThreadId !== null &&
+                entry.seenChildThreadIds.has(subagent.task.childThreadId))
+            ) {
+              return;
+            }
+            entry.seenTaskIds.add(taskId);
+            entry.seenTaskIds.add(String(subagent.task.id));
+            if (subagent.childSessionId !== null) {
+              entry.seenTaskIds.add(subagent.childSessionId);
+            }
+            if (subagent.task.childThreadId !== null) {
+              entry.seenChildThreadIds.add(subagent.task.childThreadId);
+            }
+            const description =
+              subagent.task.title?.trim() || subagent.task.prompt.trim() || undefined;
+            entry.tasks.push({
+              taskId,
+              kind: "subagent",
+              ...(description === undefined ? {} : { description }),
+              ...(subagent.task.runId === null ? {} : { runId: subagent.task.runId }),
+              providerInstanceId: subagent.task.providerInstanceId,
+              ...(subagent.task.childThreadId === null
+                ? {}
+                : { childThreadId: subagent.task.childThreadId }),
+            });
+          };
+
+          if (carryover !== null) {
+            for (const subagent of carryover.subagents) {
+              if (acpSubagentStatusIsTerminal(subagent.task.status)) continue;
+              addLostSubagent(subagent, subagent.rootSessionId || carryover.sessionId);
+            }
+          }
+          for (const subagent of additionalLostSubagents) {
+            addLostSubagent(subagent, subagent.rootSessionId);
+          }
+
+          for (const [taskId, owner] of detachedCommands) {
+            const toolCallId = owner.toolCallIdsByBackgroundTaskId.get(taskId);
+            if (toolCallId === undefined) continue;
+            const tool = owner.tools.get(toolCallId);
+            const status = tool === undefined ? undefined : toolStatus(tool.status);
+            if (tool === undefined || (status !== "pending" && status !== "running")) continue;
+            const trimmedTaskId = taskId.trim();
+            if (trimmedTaskId === "") continue;
+            const entry = entryForSession(owner.nativeThreadId);
+            if (entry === undefined) continue;
+            const trimmedToolCallId = toolCallId.trim();
+            if (
+              entry.seenTaskIds.has(taskId) ||
+              entry.seenTaskIds.has(trimmedTaskId) ||
+              entry.seenTaskIds.has(toolCallId) ||
+              (trimmedToolCallId !== "" && entry.seenTaskIds.has(trimmedToolCallId))
+            ) {
+              continue;
+            }
+            entry.seenTaskIds.add(taskId);
+            entry.seenTaskIds.add(trimmedTaskId);
+            entry.seenTaskIds.add(toolCallId);
+            if (trimmedToolCallId !== "") entry.seenTaskIds.add(trimmedToolCallId);
+            const description = tool.command?.trim() || tool.title?.trim() || undefined;
+            entry.tasks.push({
+              taskId: trimmedTaskId,
+              kind: "command",
+              runId: owner.input.runId,
+              ...(trimmedToolCallId !== "" && trimmedToolCallId !== trimmedTaskId
+                ? { nativeItemId: trimmedToolCallId }
+                : {}),
+              ...(description === undefined ? {} : { description }),
+              ...(awaitedToolIds.has(toolCallId) ? { awaited: true as const } : {}),
+            });
+          }
+
+          return [...bySession.values()].filter((entry) => entry.tasks.length > 0);
+        });
+        const clearTerminatedBackgroundWork = Effect.fnUntraced(function* (termination: {
+          readonly notifyLostWork: boolean;
+          readonly additionalLostSubagents?: ReadonlyArray<ActiveAcpSubagent>;
+        }) {
+          // Snapshot before endReleasedTools and the Ref resets wipe detached commands and carryover.
+          const lostWorkBySession =
+            termination.notifyLostWork && !(yield* Ref.get(stoppedRunQuarantine))
+              ? yield* collectTerminatedBackgroundWork(termination.additionalLostSubagents)
+              : [];
           pendingWirePrompts.clear();
           yield* endReleasedTools("failed");
           agentRequests.clear();
@@ -4013,6 +4156,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }),
           );
           yield* terminalizeCarryoverSubagents(previousCarryover, "failed");
+          // Emit before clearing pendingBackgroundTasks so session recovery records the loss first.
+          for (const { thread, tasks } of lostWorkBySession) {
+            yield* emitProviderEvent({
+              type: "background_work.lost",
+              driver,
+              threadId: thread.appThreadId,
+              providerThreadId: thread.id,
+              tasks,
+            });
+          }
           const terminatedAt = yield* DateTime.now;
           const threadsWithPending = [...(yield* Ref.get(providerThreadByNativeSessionId))].filter(
             ([, thread]) => (thread.pendingBackgroundTasks?.length ?? 0) > 0,
@@ -4054,7 +4207,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   // complete this turn before it is failed, so stale that timer first.
                   held.backgroundFinalizeGeneration += 1;
                 }
-                yield* clearTerminatedBackgroundWork();
+                const turnWillFail =
+                  held !== null &&
+                  !held.finalized &&
+                  (!held.promptSettled || failHeldTurn || held.interrupted);
+                yield* clearTerminatedBackgroundWork({ notifyLostWork: !turnWillFail });
                 if (!failHeldTurn) return;
                 for (const tool of held.tools.values()) {
                   const status = toolStatus(tool.status);
@@ -4076,17 +4233,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 child.status = "failed";
                 child.result = null;
               }
+              const failedNativeChildSubagents: Array<ActiveAcpSubagent> = [];
               for (const child of nativeChildren.values()) {
                 if (
                   child.subagent === undefined ||
                   acpSubagentStatusIsTerminal(child.subagent.task.status)
                 )
                   continue;
+                failedNativeChildSubagents.push(child.subagent);
                 child.result = null;
                 yield* publishNativeChildStatus(child, "failed");
               }
-              yield* clearTerminatedBackgroundWork();
               const context = yield* Ref.get(activeTurn);
+              const turnWillFail = context !== null && !context.finalized;
+              yield* clearTerminatedBackgroundWork({
+                notifyLostWork: !turnWillFail,
+                additionalLostSubagents: failedNativeChildSubagents,
+              });
               if (context !== null) {
                 if (!context.finalized && !context.interrupted) {
                   yield* terminalizeOpenForegroundTools(context, "failed");
@@ -11455,6 +11618,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }
               yield* stopIdleOutlivingSubagents();
               yield* Ref.set(lastTurnRoute, null);
+              yield* Ref.update(providerThreadByNativeSessionId, (current) => {
+                let changed = false;
+                const next = new Map(current);
+                for (const [sessionId, thread] of current) {
+                  if ((thread.pendingBackgroundTasks?.length ?? 0) === 0) continue;
+                  next.set(sessionId, { ...thread, pendingBackgroundTasks: [] });
+                  changed = true;
+                }
+                return changed ? next : current;
+              });
             }),
           );
         });
@@ -12832,7 +13005,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     });
                     if (!agentAnswered) {
                       yield* terminalizeOpenSubagents(context, "failed");
-                      yield* clearTerminatedBackgroundWork();
+                      yield* clearTerminatedBackgroundWork({ notifyLostWork: false });
                     }
                   }
                   yield* finalizeTurn(
