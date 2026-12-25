@@ -54,11 +54,16 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+// t4 fork (AI-698): classify unrecognized finite commands for delegated child settlement grace.
+import { isNonDaemonBackgroundTask } from "../t4/autoAwait.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt">;
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
+// t4 fork (AI-698): give delegated children a 30-minute grace window while an unrecognized
+// non-daemon background command runs so auto-settle does not detach the CLI mid-command.
+export const DELEGATED_UNAWAITED_BACKGROUND_GRACE_MS = 30 * 60 * 1_000;
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -73,7 +78,16 @@ function latestMillis(values: ReadonlyArray<number | null>): number | null {
   return latest;
 }
 
-function threadActivityAtMs(thread: ProjectionStore.ProjectionSettlementCandidate): number {
+function threadActivityAtMs(
+  thread: Pick<
+    ProjectionStore.ProjectionSettlementCandidate,
+    | "createdAt"
+    | "latestUserMessageAt"
+    | "latestRunRequestedAt"
+    | "latestRunStartedAt"
+    | "latestRunCompletedAt"
+  >,
+): number {
   return (
     latestMillis([
       toMillis(thread.latestUserMessageAt),
@@ -242,6 +256,15 @@ export function isAutoSettlementCandidate(
   if (backgroundWorkHoldsCompletion(pendingTasks)) return false;
   // Settling ends a watch, which would silently drop a reviewer's later comments.
   if (pendingTasks.some(isPullRequestWatchTask)) return false;
+  // t4 fork (AI-698): keep a delegated child alive during the grace window while an unrecognized
+  // finite background command runs so auto-settle does not detach its CLI mid-command.
+  if (
+    isDelegatedAppThread(thread) &&
+    pendingTasks.some(isNonDaemonBackgroundTask) &&
+    nowMs - threadActivityAtMs(thread) < DELEGATED_UNAWAITED_BACKGROUND_GRACE_MS
+  ) {
+    return false;
+  }
   return !threadHasQueuedTurnStart(thread, nowMs);
 }
 

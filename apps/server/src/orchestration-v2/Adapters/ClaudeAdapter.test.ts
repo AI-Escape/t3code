@@ -7508,7 +7508,8 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           tasks.map((t) => [t.taskId, t.awaited === true]),
           [
             [WAKE_TASK_ID, false],
-            ["moved-build", false],
+            // t4 fork (AI-698): auto-backgrounded builds (`vp run build`) are auto-awaited.
+            ["moved-build", true],
             ...sleeps.map(([taskId, , awaited]) => [taskId, awaited]),
           ],
         );
@@ -8144,6 +8145,116 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
             assert.deepStrictEqual(h.publishedRoster(), []);
           }),
         );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "auto-awaits newly-listed commands from background_tasks_changed without overriding manual release (AI-698)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const taskId = "bg-auto-moved";
+        const toolUseId = "toolu_auto_moved_test";
+        const command = "devbox run -- bash -c 'cd backend/api && ./scripts/test.sh tests/orders/'";
+
+        yield* h.startTurn("Run backend order tests.");
+        yield* h.claude.emitAll([
+          F.assistantToolUse({ id: toolUseId, name: "Bash", input: { command } }),
+          F.taskStarted({
+            taskId,
+            toolUseId,
+            description: "Backend order tests",
+            isBackgrounded: false,
+            taskType: "local_bash",
+          }),
+          F.bgTasksChanged([
+            { task_id: taskId, task_type: "local_bash", description: "Backend order tests" },
+          ]),
+        ]);
+        yield* h.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) =>
+            e.providerThread.pendingBackgroundTasks?.some(
+              (t) => t.taskId === taskId && t.awaited === true,
+            ) === true,
+        );
+        assert.isTrue(backgroundWorkHoldsCompletion(h.publishedRoster()));
+
+        // A manual release stays released on subsequent background_tasks_changed snapshots.
+        assert.deepStrictEqual(
+          (yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: [taskId],
+            awaited: false,
+          })).matched,
+          [taskId],
+        );
+        yield* h.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) =>
+            e.providerThread.pendingBackgroundTasks?.some(
+              (t) => t.taskId === taskId && t.awaited !== true,
+            ) === true,
+        );
+        yield* h.claude.emitAndWait(
+          F.bgTasksChanged([
+            { task_id: taskId, task_type: "local_bash", description: "Backend order tests" },
+          ]),
+        );
+        assert.isFalse(backgroundWorkHoldsCompletion(h.publishedRoster()));
+        yield* h.finishTurn();
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "preserves awaited: true on held late-turn task_notification until the wake turn starts (AI-698)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const taskId = "bg-late-awaited";
+        const toolUseId = "toolu_late_awaited";
+        const command = "devbox run -- bash -c 'cd backend/api && ./scripts/test.sh tests/orders/'";
+
+        yield* h.startTurn("Run backend tests and summarize.");
+        yield* h.claude.emitAll([
+          F.assistantToolUse({
+            id: toolUseId,
+            name: "Bash",
+            input: { command, run_in_background: true },
+          }),
+          F.taskStarted({
+            taskId,
+            toolUseId,
+            description: "Backend order tests",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.taskNotification({
+            taskId,
+            toolUseId,
+            summary: "Backend order tests passed",
+          }),
+          F.assistantText("Tests are running in the background; I will review once done."),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(1);
+
+        assert.isTrue(yield* h.hasPendingBackgroundWork);
+        const roster = h.publishedRoster();
+        assert.deepStrictEqual(
+          roster.map((t) => [t.taskId, t.awaited === true]),
+          [[taskId, true]],
+        );
+        assert.isTrue(backgroundWorkHoldsCompletion(roster));
+
+        yield* h.claude.emitAndWait(wakeTurnInit);
+        yield* h.claude.emitAndWait(wakeAssistant);
+        yield* h.awaitContinuation(1);
+        yield* h.startWakeTurn("Background task completed.", { providerTurnOrdinal: 2 });
+        yield* h.claude.emitAndWait(wakeResult);
+        yield* h.awaitTerminal(2);
+        assert.isFalse(yield* h.hasPendingBackgroundWork);
+        assert.deepStrictEqual(h.publishedRoster(), []);
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
