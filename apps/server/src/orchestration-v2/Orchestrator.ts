@@ -13029,8 +13029,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
-  // t4 fork (AI-561): cancel open message-mode question card(s) without recording a fake user answer
-  // or dispatching an `async-answer:` message (PER-73).
+  // t4 fork (AI-561, AI-708): cancel open message-mode question and secret card(s) without recording
+  // a fake user answer or dispatching an `async-answer:` message (PER-73).
   const dispatchWithdrawQuestion = Effect.fn("orchestrationV2.dispatch.withdrawQuestion")(
     function* (
       command: Extract<
@@ -13048,11 +13048,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const open = yield* projectionStore
         .getPendingMessageUserInputs(threadId)
         .pipe(mapDispatchError(command));
+      const { turnItems: openSecretItems } = yield* projectionStore
+        .getThreadRecords(threadId, ["turnItems"], {
+          turnItemTypes: ["secret_request"],
+          turnItemStatuses: ["waiting"],
+          messageRoles: [],
+        })
+        .pipe(mapDispatchError(command));
       const matchingRequests =
         command.requestId === undefined
           ? open.runtimeRequests
           : open.runtimeRequests.filter((request) => request.id === command.requestId);
-      if (matchingRequests.length === 0) return;
+      const matchingSecrets = openSecretItems.filter(
+        (
+          item,
+        ): item is Extract<(typeof openSecretItems)[number], { readonly type: "secret_request" }> =>
+          item.type === "secret_request" &&
+          item.secretStatus === "pending" &&
+          (command.requestId === undefined || item.id === command.requestId),
+      );
+      if (matchingRequests.length === 0 && matchingSecrets.length === 0) return;
       const matchedRequestIds = new Set(matchingRequests.map((request) => request.id));
       const matchedNodeIds = new Set(matchingRequests.map((request) => request.nodeId));
       for (const request of matchingRequests) {
@@ -13084,6 +13099,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(item.runId === null ? {} : { runId: item.runId }),
           occurredAt: now,
           payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+        });
+      }
+      for (const item of matchingSecrets) {
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId,
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          occurredAt: now,
+          payload: {
+            ...item,
+            status: "cancelled",
+            secretStatus: "cancelled",
+            completedAt: now,
+            updatedAt: now,
+          },
         });
       }
     },

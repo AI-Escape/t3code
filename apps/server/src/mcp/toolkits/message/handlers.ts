@@ -76,28 +76,36 @@ const handlers = {
       return { message: QUESTION_POSTED_NOTE };
     }),
   ),
-  // t4 fork (AI-561): withdraw open message-mode question card(s) without recording an answer (PER-73).
+  // t4 fork (AI-561, AI-708): withdraw open message-mode question and secret card(s) without recording an answer (PER-73).
   withdraw_question: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "withdraw_question");
       const threads = yield* ThreadManagement.ThreadManagementService;
       const records = yield* threads
-        .getThreadRecords(thread.threadId, ["runtimeRequests"])
+        .getThreadRecords(thread.threadId, ["runtimeRequests", "turnItems"], {
+          turnItemTypes: ["secret_request"],
+          turnItemStatuses: ["waiting"],
+          messageRoles: [],
+        })
         .pipe(Effect.mapError(dispatchFailure));
-      const pending = records.runtimeRequests.filter(
+      const pendingQuestions = records.runtimeRequests.filter(
         (request) => request.status === "pending" && request.kind === "user_input",
       );
+      const pendingSecrets = records.turnItems.filter(
+        (item) => item.type === "secret_request" && item.secretStatus === "pending",
+      );
       if (input.requestId !== undefined) {
-        const target = pending.find((request) => request.id === input.requestId);
-        if (target === undefined) {
+        const targetQuestion = pendingQuestions.find((request) => request.id === input.requestId);
+        const targetSecret = pendingSecrets.find((item) => item.id === input.requestId);
+        if (targetQuestion === undefined && targetSecret === undefined) {
           return {
             withdrawn: false,
             requestIds: [],
-            message: `No open question card matching ${input.requestId} on this thread.`,
+            message: `No open question or secret card matching ${input.requestId} on this thread.`,
           };
         }
-        if (target.responseCapability.type !== "message") {
+        if (targetQuestion !== undefined && targetQuestion.responseCapability.type !== "message") {
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message:
@@ -105,16 +113,23 @@ const handlers = {
           });
         }
       }
-      const targets = pending.filter(
+      const questionTargets = pendingQuestions.filter(
         (request) =>
           request.responseCapability.type === "message" &&
           (input.requestId === undefined || request.id === input.requestId),
       );
-      if (targets.length === 0) {
+      const secretTargets = pendingSecrets.filter(
+        (item) => input.requestId === undefined || item.id === input.requestId,
+      );
+      const requestIds = [
+        ...questionTargets.map((request) => request.id),
+        ...secretTargets.map((item) => item.id),
+      ];
+      if (requestIds.length === 0) {
         return {
           withdrawn: false,
           requestIds: [],
-          message: "No open async question card to withdraw on this thread.",
+          message: "No open async question or secret card to withdraw on this thread.",
         };
       }
       yield* threads
@@ -126,14 +141,13 @@ const handlers = {
           ...(input.reason === undefined ? {} : { reason: input.reason }),
         })
         .pipe(Effect.mapError(dispatchFailure));
-      const requestIds = targets.map((request) => request.id);
       return {
         withdrawn: true,
         requestIds,
         message:
           requestIds.length === 1
-            ? `Withdrew open question card ${requestIds[0]} without recording a user answer.`
-            : `Withdrew ${requestIds.length} open question cards without recording a user answer.`,
+            ? `Withdrew open card ${requestIds[0]} without recording a user answer.`
+            : `Withdrew ${requestIds.length} open cards without recording a user answer.`,
       };
     }),
   ),

@@ -1167,6 +1167,83 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         );
         expect(yield* pending()).toBe(false);
 
+        // t4 fork (AI-708): tool-calling planner turns and trailing tool steps stay pending
+        // even when agy emits usage_update before the next ACP tool_call lands (including past CHECKPOINT).
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 4,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [{ name: "run_command", args: { CommandLine: "pytest" } }],
+          })}\n${JSON.stringify({ step_index: 5, type: "CHECKPOINT", status: "DONE" })}\n`,
+        );
+        expect(yield* pending()).toBe(true);
+
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 6,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [{ name: "swarm_wait" }],
+          })}\n`,
+        );
+        expect(yield* pending()).toBe(false);
+
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 7,
+            type: "PLANNER_RESPONSE",
+            status: "RUNNING",
+          })}\n`,
+        );
+        expect(yield* pending()).toBe(true);
+
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 8,
+            type: "PLANNER_RESPONSE",
+            status: "CANCELED",
+            tool_calls: [{ name: "run_command" }],
+          })}\n`,
+        );
+        expect(yield* pending()).toBe(false);
+
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 9,
+            type: "GENERIC",
+            status: "RUNNING",
+            content: "Tool is running as a background task",
+          })}\n${JSON.stringify({ step_index: 10, type: "CHECKPOINT", status: "DONE" })}\n`,
+        );
+        expect(yield* pending()).toBe(true);
+
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 11,
+            type: "GENERIC",
+            status: "DONE",
+            content: "Command exited with code 1",
+          })}\n`,
+        );
+        expect(yield* pending()).toBe(true);
+
+        yield* write(
+          ["logs", "transcript.jsonl"],
+          `${JSON.stringify({
+            step_index: 12,
+            type: "GENERIC",
+            status: "CANCELED",
+          })}\n`,
+        );
+        expect(yield* pending()).toBe(false);
+
         // Corrupt read.json fails closed rather than treating messages as unread.
         yield* write(["messages", "read.json"], "{not json");
         expect(yield* pending()).toBe(false);

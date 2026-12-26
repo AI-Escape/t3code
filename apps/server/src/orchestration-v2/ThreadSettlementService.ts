@@ -54,6 +54,8 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+// t4 fork (AI-708): check usage-limit recovery state before dispatching thread.auto-settle.
+import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 // t4 fork (AI-698): classify unrecognized finite commands for delegated child settlement grace.
 import { isNonDaemonBackgroundTask } from "../t4/autoAwait.ts";
 
@@ -437,7 +439,8 @@ export const make = Effect.gen(function* () {
     const threads = yield* projections.getSettlementCandidates(threadId);
     if (threads.length === 0) return;
     let projectShells = threadId === undefined ? yield* projectStore.listShells() : [];
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
     for (const [key, readAtMs] of quietOpenReadAt) {
       if (nowMs - readAtMs >= QUIET_SYNC_INTERVAL_MS) quietOpenReadAt.delete(key);
     }
@@ -447,12 +450,48 @@ export const make = Effect.gen(function* () {
         (automaticSettlementEnabled || settlesWithoutTimer(thread)) &&
         isAutoSettlementCandidate(thread, nowMs),
     );
+    // t4 fork (AI-708): skip delegated threads waiting for usage-limit recovery instead of
+    // dispatching thread.auto-settle on every sweep and hitting lock + rejection retries.
+    const waitingForLimitRecovery = new Set<ThreadId>();
+    if (candidates.some((thread) => isDelegatedAppThread(thread) && thread.status === "failed")) {
+      const recoveries = yield* projections.getLimitRecoveryCandidates({
+        ...(threadId === undefined ? {} : { threadId }),
+        now,
+        autoResume: settings.autoResumeLimitedThreads,
+        snooze: settings.snoozeLimitedThreads,
+        includePendingResumes: true,
+      });
+      for (const recovery of recoveries) {
+        const armed =
+          recovery.limitRecovery?.autoResume === true &&
+          recovery.limitRecovery.runId === recovery.latestRunId &&
+          recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
+        if (armed) {
+          waitingForLimitRecovery.add(recovery.id);
+          continue;
+        }
+        const arm = limitRecoveryCommand(
+          recovery,
+          settings.autoResumeLimitedThreads,
+          nowMs,
+          settings.snoozeLimitedThreads,
+        );
+        if (
+          arm?.type === "thread.metadata.update" &&
+          arm.limitRecovery?.autoResume === true &&
+          !(yield* projections.hasRunInterruptRequest(recovery.id, arm.limitRecovery.runId))
+        ) {
+          waitingForLimitRecovery.add(recovery.id);
+        }
+      }
+    }
 
     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         if (settlesWithoutTimer(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
+          if (waitingForLimitRecovery.has(thread.id)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
           // The store returns a subagent once its parent is done, or once its own run ended and
           // the parent holds its result. A task delegated from a linked environment has no parent
@@ -1072,7 +1111,14 @@ export const make = Effect.gen(function* () {
       case "thread.deleted":
         return retryHeldSettleScripts.pipe(Effect.andThen(enqueueFullSweep()));
       case "thread.metadata-updated":
-        return retryHeldSettleScripts;
+        // t4 fork (AI-708): re-evaluate settlement once a delegated thread disarms or cancels
+        // usage-limit recovery rather than waiting for the periodic sweep.
+        return isDelegatedAppThread(event.payload) &&
+          event.payload.limitRecovery?.autoResume !== true &&
+          event.payload.settledOverride !== "settled" &&
+          event.payload.archivedAt === null
+          ? retryHeldSettleScripts.pipe(Effect.andThen(enqueueThread(event.threadId)))
+          : retryHeldSettleScripts;
       case "thread.pull-request-link-updated":
       case "thread.pull-request-synced":
       case "thread.issue-synced":

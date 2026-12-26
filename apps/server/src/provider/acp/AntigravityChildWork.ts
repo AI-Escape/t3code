@@ -1601,8 +1601,11 @@ const BACKGROUND_TASK_FINISHED = /^Task id "([^"]+)" finished with result:/u;
 const BACKGROUND_TASK_CANCELLED =
   /^(?:Created At: .*\nCompleted At: .*\n)*Task "([^"]+)" cancelled\.\s*$/u;
 const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS"]);
+const CANCELLED_STEP_STATUSES = new Set(["CANCELED", "CANCELLED"]);
 const isRunningStep = (step: TranscriptStep) =>
   RUNNING_STEP_STATUSES.has(step.status?.trim().toUpperCase() ?? "");
+const isCancelledStep = (step: TranscriptStep) =>
+  CANCELLED_STEP_STATUSES.has(step.status?.trim().toUpperCase() ?? "");
 const recordedSince = (step: TranscriptStep, agentStartedAt: number) => {
   const createdAt = parseTranscriptTimestamp(step.created_at);
   return createdAt !== undefined && DateTime.toEpochMillis(createdAt) >= agentStartedAt;
@@ -2006,9 +2009,51 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
   },
 );
 
+// t4 fork (AI-708): skip trailing CHECKPOINT markers when inspecting whether agy is still mid-turn.
+async function readLastSignificantTranscriptStep(
+  profileRoot: string,
+  sessionId: string,
+): Promise<TranscriptStep | undefined> {
+  const transcript = await antigravityManagedPath(
+    profileRoot,
+    ["antigravity-acp", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"],
+    "file",
+  );
+  if (transcript === undefined) return undefined;
+  const handle = await NodeFSP.open(
+    transcript.path,
+    NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size === 0) return undefined;
+    for (const byteCap of [PENDING_REPLY_TAIL_BYTES, TRANSCRIPT_BYTE_CAP]) {
+      const start = Math.max(0, stat.size - byteCap);
+      const buffer = Buffer.alloc(stat.size - start);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      const raw = buffer.toString("utf8", 0, bytesRead);
+      const lines = raw.split("\n");
+      const firstComplete = start > 0 ? 1 : 0;
+      for (let index = lines.length - 1; index >= firstComplete; index -= 1) {
+        const line = lines[index]?.trim();
+        if (!line) continue;
+        const step = Option.getOrUndefined(decodeTranscriptLine(line));
+        if (step === undefined) continue;
+        if (step.type === "CHECKPOINT") continue;
+        return step;
+      }
+      if (start === 0) return undefined;
+    }
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
- * True when `agy` has a high-priority wake queued in the session's inbox or already dequeued as
- * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet.
+ * True when `agy` has a high-priority wake queued in the session's inbox or `transcript.jsonl`
+ * shows the agent is still mid-turn (trailing waking `SYSTEM_MESSAGE`, an active/tool-calling
+ * `PLANNER_RESPONSE`, or an executing/completed tool step awaiting the next `PLANNER_RESPONSE`).
  * Fails closed when records are missing, linked, or unreadable.
  */
 export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
@@ -2018,13 +2063,31 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return false;
       if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
-      const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
-      if (lastStep === undefined || lastStep.type !== "SYSTEM_MESSAGE") return false;
-      return (
-        lastStep.content === undefined ||
-        lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
-        !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
-      );
+      const lastStep = await readLastSignificantTranscriptStep(profileRoot, input.sessionId);
+      if (lastStep === undefined) return false;
+      if (lastStep.type === "SYSTEM_MESSAGE") {
+        return (
+          lastStep.content === undefined ||
+          lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
+          !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
+        );
+      }
+      // t4 fork (AI-708): agy emits usage_update before PreToolUse-delayed tool_call events land;
+      // treat tool-calling planner turns and trailing tool steps as in-flight so deferred finalize
+      // does not prematurely complete a continuation turn mid-tool-loop.
+      if (lastStep.type === "PLANNER_RESPONSE") {
+        if (isRunningStep(lastStep)) return true;
+        const status = lastStep.status?.trim().toUpperCase() ?? "";
+        return (
+          !isCancelledStep(lastStep) &&
+          status !== "ERROR" &&
+          (lastStep.tool_calls?.some((call) => call.name !== "swarm_wait") ?? false)
+        );
+      }
+      if (!NON_TOOL_RESULT_STEP_TYPES.has(lastStep.type)) {
+        return !isCancelledStep(lastStep);
+      }
+      return false;
     };
     return yield* Effect.tryPromise({
       try: read,

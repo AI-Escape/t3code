@@ -1166,6 +1166,64 @@ it.effect(
           ),
         );
       }
+      // t4 fork (AI-708): runtime-request.withdraw also cancels open secret_request cards cleanly.
+      {
+        const withdrawSecretId = TurnItemId.make("turn-item:secret-request:withdraw-obsolete");
+        const beforeUserMsgs = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+          turnItemTypes: ["user_message"],
+        })).turnItems.length;
+        yield* projections.apply({
+          id: EventId.make("item:secret-withdraw"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: withdrawSecretId,
+            threadId,
+            runId: null,
+            nodeId: NodeId.make("node:secret-withdraw"),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 891,
+            status: "waiting",
+            title: "Obsolete Entra Secret",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "secret_request",
+            label: "Obsolete Entra Secret",
+            reason: "Superseded setup",
+            secretStatus: "pending",
+          },
+        });
+        assert.equal(
+          (yield* orchestrator.getThreadShell(threadId))?.pendingRuntimeRequest?.id,
+          RuntimeRequestId.make(withdrawSecretId),
+        );
+        yield* orchestrator.dispatch({
+          type: "runtime-request.withdraw",
+          commandId: CommandId.make("withdraw:secret-obsolete"),
+          threadId,
+          requestId: withdrawSecretId,
+          reason: "Obsolete secret card",
+        });
+        assert.isNull((yield* orchestrator.getThreadShell(threadId))?.pendingRuntimeRequest);
+        const afterSecret = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+          turnItemTypes: ["secret_request", "user_message"],
+        });
+        const withdrawnSecret = afterSecret.turnItems.find((item) => item.id === withdrawSecretId);
+        assert.equal(withdrawnSecret?.status, "cancelled");
+        assert.equal(
+          withdrawnSecret?.type === "secret_request" ? withdrawnSecret.secretStatus : undefined,
+          "cancelled",
+        );
+        assert.equal(
+          afterSecret.turnItems.filter((item) => item.type === "user_message").length,
+          beforeUserMsgs,
+        );
+      }
       yield* sql`INSERT INTO orchestration_v2_projection_turn_items
         (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
           type, status, ordinal, updated_at, payload_json)
