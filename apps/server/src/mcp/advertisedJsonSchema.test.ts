@@ -1,8 +1,13 @@
 import { expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import { Tool } from "effect/ai";
+import { McpSchema, Tool } from "effect/ai";
 
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  antigravityToolBytes,
+  compactAntigravityTool,
+  compactAntigravityTools,
+} from "./advertisedJsonSchema.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
@@ -134,5 +139,51 @@ it("advertises null for t3_queue beforeRunId, which moves a queued message to th
   };
   expect(schema.properties.beforeRunId).toEqual({
     anyOf: [{ type: "string" }, { type: "null" }],
+  });
+});
+
+it("exports delegate_task role enum and description in direct and Antigravity compacted schemas (AI-708)", () => {
+  const expectedRoles = ["implementation", "research", "review", "design", "test", "general"];
+  expect(advertisedOptions(OrchestratorToolkit.tools.delegate_task, ["role"])).toEqual({
+    type: "string",
+    enum: expectedRoles,
+    description: "Task role.",
+  });
+  const direct = advertisedJsonSchema(OrchestratorToolkit.tools.delegate_task);
+
+  const original = new McpSchema.Tool({
+    name: OrchestratorToolkit.tools.delegate_task.name,
+    description: Tool.getDescription(OrchestratorToolkit.tools.delegate_task),
+    inputSchema: direct,
+  });
+  const compact = compactAntigravityTool(original);
+  expect(antigravityToolBytes(compact)).toBeLessThanOrEqual(950);
+  expect(compact.inputSchema.properties?.role).toEqual({
+    type: "string",
+    enum: expectedRoles,
+    description: "Task role.",
+  });
+
+  // Catalog-wide overflow fallback must also preserve delegate_task's role enum.
+  const fillerTools = Array.from({ length: 45 }, (_, index) => {
+    const filler = Tool.make(`filler_${index}`, {
+      description: "Filler tool ".repeat(20),
+      parameters: Schema.Struct({
+        value: Schema.String,
+        extra: Schema.optional(Schema.String),
+      }),
+    });
+    return new McpSchema.Tool({
+      name: filler.name,
+      description: Tool.getDescription(filler),
+      inputSchema: advertisedJsonSchema(filler),
+    });
+  });
+  const overflowed = compactAntigravityTools([original, ...fillerTools]);
+  const overflowDelegate = overflowed.find((tool) => tool.name === "delegate_task")!;
+  expect(overflowDelegate.inputSchema.properties?.role).toEqual({
+    type: "string",
+    enum: expectedRoles,
+    description: "Task role.",
   });
 });

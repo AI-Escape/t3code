@@ -1,14 +1,50 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  CommandId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
+import {
+  makeRun,
+  makeThread,
+  runEvent,
+  threadCreatedEvent,
+  turnItemUpdatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import {
+  gitManagerTestLayer,
+  pullRequestServiceTestLayer,
+  repositoryIdentityResolverTestLayer,
+} from "../../testkit/PullRequestFixtures.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as EventSink from "./EventSink.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import type * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -562,4 +598,227 @@ describe("worktreeUsedByOtherThread", () => {
     const archivedParent = sibling("archived-parent", { archivedAt: at(-1) });
     expect(used([childOf(archivedParent.id)], [archivedParent])).toBe(false);
   });
+});
+
+describe("ThreadSettlementServiceV2 usage-limit recovery guard (AI-708)", () => {
+  it.effect(
+    "skips delegated children waiting for usage-limit recovery and settles once recovery is disarmed",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const now = yield* DateTime.now;
+        const failedAt = DateTime.subtract(now, { minutes: 5 });
+        const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 12 }));
+        const parentId = ThreadId.make("parent-limit-guard");
+        const armedId = ThreadId.make("child-limit-armed");
+        const unarmedId = ThreadId.make("child-limit-unarmed");
+        const stoppedId = ThreadId.make("child-limit-stopped");
+        const armedRunId = RunId.make("run-armed");
+        const unarmedRunId = RunId.make("run-unarmed");
+        const stoppedRunId = RunId.make("run-stopped");
+
+        const dispatched: Array<OrchestrationV2ServerCommand> = [];
+        const settings = { autoResumeLimitedThreads: true, snoozeLimitedThreads: false };
+        const databaseLayer = SqlitePersistence.layerMemory;
+        const serverConfigLayer = Layer.effect(
+          ServerConfig.ServerConfig,
+          ProviderReplayHarness.makeReplayServerConfig("settlement-limit-guard").pipe(Effect.orDie),
+        ).pipe(Layer.provide(NodeServices.layer));
+        const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "settlement-limit-guard" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { databaseLayer, runEffectWorker: false, settings },
+        );
+        const observedOrchestrator = Layer.effect(
+          Orchestrator.OrchestratorV2,
+          Effect.map(Orchestrator.OrchestratorV2, (real) =>
+            Orchestrator.OrchestratorV2.of({
+              ...real,
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                }).pipe(Effect.andThen(real.dispatch(command))),
+            }),
+          ),
+        ).pipe(Layer.provide(baseRuntime));
+        const terminalLayer = Layer.effect(
+          TerminalManager.TerminalManager,
+          Effect.flatMap(ServerConfig.ServerConfig, (config) =>
+            TerminalManager.makeWithOptions({
+              logsDir: config.terminalLogsDir,
+              ptyAdapter: { spawn: () => Effect.die("unused pty") },
+            }),
+          ),
+        ).pipe(Layer.provide(Layer.mergeAll(serverConfigLayer, NodeServices.layer)));
+
+        const vcsLayer = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
+        const baseServices = Layer.mergeAll(
+          ProcessRunner.layer,
+          NodeCrypto.layer,
+          serverConfigLayer,
+        ).pipe(Layer.provideMerge(NodeServices.layer));
+        const layer = Layer.mergeAll(
+          baseRuntime,
+          observedOrchestrator,
+          ProjectStore.layer.pipe(Layer.provide(databaseLayer)),
+          PendingSettleScripts.layer.pipe(Layer.provide(databaseLayer)),
+          ServerSettings.layerTest(settings),
+          gitManagerTestLayer(),
+          pullRequestServiceTestLayer(),
+          repositoryIdentityResolverTestLayer(),
+          vcsLayer,
+          Layer.succeed(
+            ProjectSetupScriptRunner.ProjectSetupScriptRunner,
+            ProjectSetupScriptRunner.ProjectSetupScriptRunner.of({
+              runForThread: () => Effect.succeed({ status: "no-script" as const }),
+            }),
+          ),
+          terminalLayer,
+        ).pipe(Layer.provideMerge(baseServices));
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const seedDelegatedFailedChild = (input: {
+            readonly id: ThreadId;
+            readonly runId: RunId;
+            readonly limitRecovery?: NonNullable<Parameters<typeof makeThread>[2]>["limitRecovery"];
+            readonly stopped?: boolean;
+          }) => {
+            const rootNodeId = NodeId.make(`node:root:${input.runId}`);
+            return sink.write({
+              events: [
+                threadCreatedEvent(
+                  `event:create:${input.id}`,
+                  makeThread(input.id, failedAt, {
+                    lineage: {
+                      rootThreadId: parentId,
+                      parentThreadId: parentId,
+                      relationshipToParent: "subagent",
+                    },
+                    ...(input.limitRecovery === undefined
+                      ? {}
+                      : { limitRecovery: input.limitRecovery }),
+                  }),
+                  failedAt,
+                ),
+                runEvent(
+                  `event:run:${input.runId}`,
+                  "run.updated",
+                  makeRun(input.id, input.runId, failedAt, {
+                    rootNodeId,
+                    status: "failed",
+                    completedAt: failedAt,
+                  }),
+                  failedAt,
+                ),
+                turnItemUpdatedEvent(
+                  `event:error:${input.runId}`,
+                  {
+                    id: TurnItemId.make(`item:error:${input.runId}`),
+                    threadId: input.id,
+                    runId: input.runId,
+                    nodeId: rootNodeId,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "failed",
+                    title: "Usage limit",
+                    startedAt: failedAt,
+                    completedAt: failedAt,
+                    updatedAt: failedAt,
+                    type: "error",
+                    failure: {
+                      class: "usage_limit",
+                      message: "Usage limit reached",
+                      code: null,
+                      retryable: true,
+                      resetAt,
+                    },
+                  },
+                  failedAt,
+                ),
+                ...(input.stopped === true
+                  ? [
+                      turnItemUpdatedEvent(
+                        `event:stop:${input.runId}`,
+                        {
+                          id: TurnItemId.make(`item:stop:${input.runId}`),
+                          threadId: input.id,
+                          runId: input.runId,
+                          nodeId: rootNodeId,
+                          providerThreadId: null,
+                          providerTurnId: null,
+                          nativeItemRef: null,
+                          parentItemId: null,
+                          ordinal: 2,
+                          status: "completed",
+                          title: null,
+                          startedAt: failedAt,
+                          completedAt: failedAt,
+                          updatedAt: failedAt,
+                          type: "run_interrupt_request",
+                          message: "Stopped by user",
+                        },
+                        failedAt,
+                      ),
+                    ]
+                  : []),
+              ],
+            });
+          };
+
+          yield* sink.write({
+            events: [
+              threadCreatedEvent(
+                "event:create:parent",
+                makeThread(parentId, DateTime.subtract(now, { minutes: 10 })),
+                DateTime.subtract(now, { minutes: 10 }),
+              ),
+            ],
+          });
+          yield* seedDelegatedFailedChild({
+            id: armedId,
+            runId: armedRunId,
+            limitRecovery: { runId: armedRunId, resetAt, autoResume: true, snooze: false },
+          });
+          yield* seedDelegatedFailedChild({ id: unarmedId, runId: unarmedRunId });
+          yield* seedDelegatedFailedChild({ id: stoppedId, runId: stoppedRunId, stopped: true });
+
+          const service = yield* ThreadSettlementService.make;
+          yield* service.start();
+          yield* TestClock.adjust(0);
+          yield* service.drain;
+
+          // Only the stopped child dispatches auto-settle; armed and auto-armable children are skipped.
+          expect(
+            dispatched
+              .filter((cmd) => cmd.type === "thread.auto-settle")
+              .map((cmd) => cmd.threadId),
+          ).toEqual([stoppedId]);
+          expect((yield* orchestrator.getThreadShell(stoppedId))?.settledOverride).toBe("settled");
+          expect((yield* orchestrator.getThreadShell(armedId))?.settledOverride).toBeNull();
+          expect((yield* orchestrator.getThreadShell(unarmedId))?.settledOverride).toBeNull();
+
+          // Disarming usage-limit recovery on the armed child immediately re-evaluates and settles it.
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("cmd:disarm-armed"),
+            threadId: armedId,
+            limitRecovery: { runId: armedRunId, resetAt, autoResume: false, snooze: false },
+          });
+          yield* TestClock.adjust(0);
+          yield* service.drain;
+
+          expect(
+            dispatched
+              .filter((cmd) => cmd.type === "thread.auto-settle")
+              .map((cmd) => cmd.threadId),
+          ).toEqual([stoppedId, armedId]);
+          expect((yield* orchestrator.getThreadShell(armedId))?.settledOverride).toBe("settled");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

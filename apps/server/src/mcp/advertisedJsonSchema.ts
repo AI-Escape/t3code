@@ -251,6 +251,63 @@ const launchShape = (properties: ToolProperties): ToolProperties => ({
   workspaceStrategy: objectShape,
 });
 
+// t4 fork (AI-708): preserve delegate_task's role enum + concise description inside Antigravity's
+// 950-byte per-tool cap so Antigravity stops inventing invalid roles rejected by the server.
+const delegateTaskRoleProperty = (
+  originalProperties: ToolProperties | undefined,
+  fallback: ToolProperty | undefined,
+): ToolProperty | undefined => {
+  const source = originalProperties?.role;
+  if (!Predicate.isObject(source)) return fallback;
+  const role: JsonObject = { type: "string" };
+  if (Array.isArray(source.enum)) role.enum = source.enum;
+  if (typeof source.description === "string" && source.description.length > 0) {
+    role.description = source.description;
+  }
+  return role;
+};
+
+const stripPropertyEnums = (properties: ToolProperties): ToolProperties =>
+  Object.fromEntries(
+    Object.entries(properties).map(([name, property]) => [name, shapeOnly(property, false)]),
+  ) as ToolProperties;
+
+const delegateTaskShape = (
+  properties: ToolProperties,
+  originalProperties: ToolProperties | undefined,
+): ToolProperties => {
+  const target = properties.target;
+  const compactTarget =
+    Predicate.isObject(target) && Predicate.isObject(target.properties)
+      ? {
+          ...objectShape,
+          properties: {
+            ...stripPropertyEnums(target.properties as ToolProperties),
+            options: objectShape,
+          },
+        }
+      : target;
+  const role = delegateTaskRoleProperty(originalProperties, properties.role);
+  return {
+    ...stripPropertyEnums(properties),
+    ...(compactTarget === undefined ? {} : { target: compactTarget }),
+    ...(role === undefined ? {} : { role }),
+    ...(properties.isolation === undefined ? {} : { isolation: properties.isolation }),
+    ...(properties.mode === undefined ? {} : { mode: properties.mode }),
+  };
+};
+
+const preserveDelegateTaskRole = (
+  tool: McpSchema.Tool,
+  schema: McpSchema.ToolJson,
+  originalProperties: ToolProperties | undefined,
+): McpSchema.ToolJson => {
+  if (tool.name !== "delegate_task" || schema.properties === undefined) return schema;
+  const role = delegateTaskRoleProperty(originalProperties, schema.properties.role);
+  if (role === undefined) return schema;
+  return { ...schema, properties: { ...schema.properties, role } };
+};
+
 const antigravityDescriptions: Readonly<Record<string, string>> = {
   create_threads: "Create threads in this checkout. Use t3_thread_launch for a separate worktree.",
   delegate_task:
@@ -301,7 +358,12 @@ export function compactAntigravityTool(
   let schema = shapeOnly(tool.inputSchema, tool.name !== "t3_thread_launch") as McpSchema.ToolJson;
   const properties = schema.properties;
   if (properties !== undefined) {
-    if (tool.name === "schedule_task") {
+    if (tool.name === "delegate_task") {
+      schema = {
+        ...schema,
+        properties: delegateTaskShape(properties, tool.inputSchema.properties),
+      };
+    } else if (tool.name === "schedule_task") {
       schema = {
         ...schema,
         properties: { ...properties, schedule: scheduleShape(properties.schedule) },
@@ -317,7 +379,11 @@ export function compactAntigravityTool(
   }
   let compact = new McpSchema.Tool({ ...tool, inputSchema: schema, description: "" });
   if (antigravityToolBytes(compact) > ANTIGRAVITY_TOOL_BYTES - 40) {
-    schema = shapeOnly(schema, false) as McpSchema.ToolJson;
+    schema = preserveDelegateTaskRole(
+      tool,
+      shapeOnly(schema, false) as McpSchema.ToolJson,
+      tool.inputSchema.properties,
+    );
     compact = new McpSchema.Tool({ ...compact, inputSchema: schema });
   }
 
@@ -334,10 +400,14 @@ export function compactAntigravityTools(
   if (bytes <= ANTIGRAVITY_CATALOG_BYTES) return compact;
 
   const schemas = compact.map(
-    (tool) =>
+    (tool, index) =>
       new McpSchema.Tool({
         ...tool,
-        inputSchema: shapeOnly(tool.inputSchema, false) as McpSchema.ToolJson,
+        inputSchema: preserveDelegateTaskRole(
+          tool,
+          shapeOnly(tool.inputSchema, false) as McpSchema.ToolJson,
+          tools[index]?.inputSchema.properties,
+        ),
         description: "",
       }),
   );

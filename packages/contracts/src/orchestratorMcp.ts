@@ -208,7 +208,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
   title: Schema.optional(OrchestratorMcpTitle),
-  role: Schema.optional(OrchestratorMcpTaskRole),
+  // t4 fork (AI-708): keep an explicit concise description alongside the role enum.
+  role: Schema.optional(
+    OrchestratorMcpTaskRole.annotate({
+      description: "Task role.",
+    }),
+  ),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:

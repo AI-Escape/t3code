@@ -7646,6 +7646,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE item.thread_id = ${input.threadId}
                   AND item.provider_thread_id = ${input.currentProviderThreadId}
                   AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                  -- t4 fork (AI-708): app-owned delegates settle via Orchestrator domain events
+                  -- on their own threads, never on the parent's provider stream; inheriting them
+                  -- pins a completed run's event subscription until idle_timeout.
+                  AND (
+                    item.type <> 'subagent'
+                    OR NOT json_valid(item.payload_json)
+                    OR json_extract(item.payload_json, '$.origin') IS NOT 'app_owned'
+                  )
                   AND item.status IN ('pending', 'running', 'waiting')
                   AND item.run_id IS NOT NULL
                   AND run.ordinal < ${input.currentRunOrdinal}

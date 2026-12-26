@@ -8168,6 +8168,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 next.delete(update.toolCallId);
                 return next;
               });
+              // t4 fork (AI-708): if a detached awaited command finishes during a live post-settle
+              // turn, keep the turn open for the agent's reaction instead of racing the 3s debounce.
+              if (
+                active !== null &&
+                !active.finalized &&
+                active.promptSettled &&
+                active.nativeThreadId === notification.sessionId &&
+                postSettleContinuationEnabled
+              ) {
+                active.replyOpen = true;
+                yield* cancelUnsettledReplyVerification(active);
+                yield* rearmDeferredFinalize(active);
+              }
               // When continuations are enabled, the wake turn's finalize clears the roster once
               // the agent reacts; clearing early can finalize a delegated child before its reply.
               if (active === null && !postSettleContinuationEnabled) {

@@ -246,12 +246,15 @@ const itemBase = (input: {
   updatedAt: at,
 });
 const subagentItem = (
-  input: Parameters<typeof itemBase>[0] & { readonly childThreadId?: ThreadId },
+  input: Parameters<typeof itemBase>[0] & {
+    readonly childThreadId?: ThreadId;
+    readonly origin?: "provider_native" | "app_owned";
+  },
 ): OrchestrationV2TurnItem => ({
   ...itemBase(input),
   type: "subagent",
   subagentId: NodeId.make(`node:${input.id}`),
-  origin: "provider_native",
+  origin: input.origin ?? "provider_native",
   driver,
   providerInstanceId,
   childThreadId: input.childThreadId ?? null,
@@ -671,6 +674,16 @@ describe("RunExecutionService provider event routing", () => {
         item("live", interrupted.id),
         item("failed", failed.id),
         item("cancelled", cancelled.id),
+        // t4 fork (AI-708): app-owned delegates settle via Orchestrator domain events, never on
+        // the parent's provider stream; inheriting them pins event subscriptions until idle_timeout.
+        subagentItem({
+          id: TurnItemId.make("turn-item:selection:app-owned"),
+          threadId,
+          runId: failed.id,
+          status: "running",
+          providerThreadId,
+          origin: "app_owned",
+        }),
         item("completed-run", completed.id),
         item("terminal", interrupted.id, "completed"),
         reasoningItem({

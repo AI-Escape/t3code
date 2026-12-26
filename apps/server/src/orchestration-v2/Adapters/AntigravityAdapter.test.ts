@@ -3542,6 +3542,156 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
       }).pipe(Effect.provide(layerSession)),
   );
 
+  // t4 fork (AI-708): a continuation turn must not finalize on the 3s usage_update debounce while
+  // transcript.jsonl shows a tool-calling PLANNER_RESPONSE / delayed tool_call is still in flight.
+  it.effect(
+    "holds a continuation turn open past 3s when transcript shows an in-flight tool call after usage_update (AI-708)",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-cont-tool-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 5000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* profile.writeTranscript(SESSION_ID, [
+          tStep(0, "PLANNER_RESPONSE", "Waiting for background task."),
+        ]);
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId &&
+            e.turnItem.status === "completed",
+        );
+        yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+        const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+
+        // agy emits usage_update for a planner turn that invoked a new run_command whose ACP
+        // tool_call arrives >3s later (e.g. delayed by a PreToolUse hook).
+        yield* profile.writeTranscript(SESSION_ID, [
+          tStep(1, "PLANNER_RESPONSE", undefined, {
+            tool_calls: [{ name: "run_command", args: { CommandLine: "python3 verify.py" } }],
+          }),
+        ]);
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("5 seconds");
+        assert.isUndefined(
+          agy.harness.eventsOf("turn.terminal").find((e) => e.runOrdinal === wake.runOrdinal),
+        );
+
+        const nextCmd = {
+          toolCallId: "call_delayed_verify",
+          title: "python3 verify.py",
+          kind: "execute" as const,
+        };
+        yield* agy.send(
+          u.tc(nextCmd.toolCallId, nextCmd.title, nextCmd.kind, "in_progress", {
+            CommandLine: "python3 verify.py",
+            WaitMsBeforeAsync: 5000,
+          }),
+        );
+        yield* agy.send(u.cmdDone(nextCmd));
+        yield* agy.send(u.msg("Verification passed."));
+        yield* profile.writeTranscript(SESSION_ID, [
+          tStep(2, "PLANNER_RESPONSE", "Verification passed."),
+        ]);
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* wake.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(wake), "Verification passed.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // t4 fork (AI-708): if a detached awaited command finishes during a live continuation turn's
+  // 3s quiet window, keep the turn open for the agent's reaction instead of dropping the wake.
+  it.effect(
+    "re-arms a live continuation turn when a detached awaited command finishes mid-debounce (AI-708)",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-detached-race-");
+        const secondCmd = {
+          toolCallId: "call_bg_second",
+          title: "python3 second.py",
+          kind: "execute" as const,
+        };
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 5000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* agy.send(
+          u.tc(secondCmd.toolCallId, secondCmd.title, secondCmd.kind, "in_progress", {
+            CommandLine: "python3 second.py",
+            WaitMsBeforeAsync: 5000,
+          }),
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* profile.writeTranscript(SESSION_ID, [
+          tStep(0, "PLANNER_RESPONSE", "Waiting for both tasks."),
+        ]);
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+
+        // First detached command finishes and wakes a continuation turn.
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId &&
+            e.turnItem.status === "completed",
+        );
+        yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+        const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+        yield* agy.send(u.msg("First done."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("2 seconds");
+
+        // Second detached command finishes right before the 3s debounce expires.
+        yield* agy.send(u.cmdDone(secondCmd));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === secondCmd.toolCallId &&
+            e.turnItem.status === "completed",
+        );
+        yield* TestClock.adjust("3 seconds");
+        assert.isUndefined(
+          agy.harness.eventsOf("turn.terminal").find((e) => e.runOrdinal === wake.runOrdinal),
+        );
+
+        yield* agy.send(u.msg(" Both done."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* wake.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(wake), "Both done.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   // regression: #56585 a detached command blocked on stdin must not hold a finished thread forever
   it.effect("stops awaiting a detached command that never reports again", () =>
     Effect.gen(function* () {

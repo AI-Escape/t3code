@@ -531,11 +531,12 @@ it.effect("posts a durable question using the calling provider session", () => {
 });
 
 it.effect(
-  "withdraw_question cancels open message-mode cards without recording a user answer (AI-561)",
+  "withdraw_question cancels open message-mode question and secret cards without recording a user answer (AI-561, AI-708)",
   () => {
     const dispatched: OrchestrationV2ServerCommand[] = [];
     const openMsgId = RuntimeRequestId.make("req-msg-open");
     const openLiveId = RuntimeRequestId.make("req-live-open");
+    const openSecretId = TurnItemId.make("turn-item:secret-request:open-1");
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const call = (args: Record<string, unknown>) =>
@@ -551,20 +552,37 @@ it.effect(
       expect(liveRefused.isError).toBe(true);
       expect(declaredFailure(liveRefused)).toMatchObject({ code: "invalid_request" });
 
-      // Withdraws open message-mode card cleanly when requestId is omitted.
-      const withdrawn = yield* call({ reason: "Duplicate card" });
-      expect(withdrawn.isError).not.toBe(true);
-      expect(withdrawn.structuredContent).toMatchObject({
+      // Withdraws a specific open secret_request card by its TurnItemId.
+      const secretOnly = yield* call({
+        requestId: openSecretId,
+        reason: "Obsolete secret card",
+      });
+      expect(secretOnly.isError).not.toBe(true);
+      expect(secretOnly.structuredContent).toMatchObject({
         withdrawn: true,
-        requestIds: [openMsgId],
+        requestIds: [openSecretId],
       });
       expect(dispatched).toMatchObject([
         {
           type: "runtime-request.withdraw",
           threadId,
-          reason: "Duplicate card",
+          requestId: openSecretId,
+          reason: "Obsolete secret card",
         },
       ]);
+
+      // Withdraws both open message-mode question and secret cards when requestId is omitted.
+      const withdrawn = yield* call({ reason: "Duplicate card" });
+      expect(withdrawn.isError).not.toBe(true);
+      expect(withdrawn.structuredContent).toMatchObject({
+        withdrawn: true,
+        requestIds: [openMsgId, openSecretId],
+      });
+      expect(dispatched.at(-1)).toMatchObject({
+        type: "runtime-request.withdraw",
+        threadId,
+        reason: "Duplicate card",
+      });
 
       // Missing requestId returns withdrawn: false cleanly without dispatching.
       const missing = yield* call({ requestId: RuntimeRequestId.make("req-missing") });
@@ -613,6 +631,28 @@ it.effect(
                         type: "live",
                         providerSessionId: scope.thread!.providerSessionId,
                       },
+                    },
+                  ],
+                  turnItems: [
+                    {
+                      id: openSecretId,
+                      threadId,
+                      runId: null,
+                      nodeId: null,
+                      providerThreadId: null,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 1,
+                      status: "waiting",
+                      title: "API Key",
+                      startedAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                      completedAt: null,
+                      updatedAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                      type: "secret_request",
+                      label: "API Key",
+                      reason: "Needed for deploy",
+                      secretStatus: "pending",
                     },
                   ],
                 } as never),

@@ -13128,12 +13128,64 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           });
         }
 
+        const nativeSubagentId = TurnItemId.make("item:inherited-bg:native-subagent");
+        const appOwnedSubagentId = TurnItemId.make("item:inherited-bg:app-owned-subagent");
+        for (const [index, subagent] of [
+          {
+            id: nativeSubagentId,
+            origin: "provider_native" as const,
+            ordinal: 6,
+          },
+          {
+            id: appOwnedSubagentId,
+            origin: "app_owned" as const,
+            ordinal: 7,
+          },
+        ].entries()) {
+          yield* store.apply({
+            id: EventId.make(`event:inherited-bg:subagent:${index}`),
+            type: "turn-item.updated",
+            threadId,
+            runId: interruptedRun,
+            driver,
+            providerInstanceId,
+            occurredAt: at,
+            payload: {
+              id: subagent.id,
+              threadId,
+              runId: interruptedRun,
+              nodeId: null,
+              providerThreadId: pt1,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: subagent.ordinal,
+              type: "subagent",
+              subagentId: NodeId.make(`node:inherited-bg:subagent:${index}`),
+              origin: subagent.origin,
+              driver,
+              providerInstanceId,
+              childThreadId: null,
+              prompt: "Work",
+              result: null,
+              status: "running",
+              title: "subagent",
+              startedAt: at,
+              completedAt: null,
+              updatedAt: at,
+            },
+          });
+        }
+
         const routes = yield* store.getInheritedBackgroundTurnItems({
           threadId,
           currentProviderThreadId: pt1,
           currentRunOrdinal: 3,
         });
-        assert.deepEqual(routes, [{ id: matchId, runId: interruptedRun }]);
+        assert.deepEqual(routes, [
+          { id: matchId, runId: interruptedRun },
+          { id: nativeSubagentId, runId: interruptedRun },
+        ]);
       }),
   );
 

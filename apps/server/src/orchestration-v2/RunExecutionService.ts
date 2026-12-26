@@ -138,6 +138,12 @@ function isSettledRunEligibleForInheritedBackground(status: OrchestrationV2Run["
   return status === "interrupted" || status === "failed" || status === "cancelled";
 }
 
+// t4 fork (AI-708): app-owned subagents (delegate_task children) settle via Orchestrator domain
+// events on their own threads, never on the parent's provider stream; tracking them in
+// activeBackgroundTurnItems pins a completed run's event subscription until idle_timeout.
+const isAppOwnedSubagentTurnItem = (turnItem: OrchestrationV2TurnItem): boolean =>
+  turnItem.type === "subagent" && turnItem.origin === "app_owned";
+
 /** Use durable provider-thread lineage; sessions can host multiple threads. */
 export function selectInheritedBackgroundTurnItems(input: {
   readonly threadId: ThreadId;
@@ -162,6 +168,7 @@ export function selectInheritedBackgroundTurnItems(input: {
     turnItem.runId !== null &&
     settledPriorRunIds.has(turnItem.runId) &&
     backgroundCapableTurnItemTypes.has(turnItem.type) &&
+    !isAppOwnedSubagentTurnItem(turnItem) &&
     !isSettledTurnItemStatus(turnItem.status)
       ? [{ id: turnItem.id, runId: turnItem.runId }]
       : [],
@@ -1732,6 +1739,7 @@ export const layer: Layer.Layer<
               inheritedBackgroundTurnItemsById.get(event.turnItem.id) === event.turnItem.runId;
             if (
               backgroundCapableTurnItemTypes.has(event.turnItem.type) &&
+              !isAppOwnedSubagentTurnItem(event.turnItem) &&
               (belongsToRootRun || belongsToOwnedChildThread || belongsToInheritedBackgroundItem)
             ) {
               yield* Ref.update(activeBackgroundTurnItems, (current) => {
