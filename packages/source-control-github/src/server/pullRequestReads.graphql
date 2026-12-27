@@ -173,6 +173,16 @@ fragment PullRequestCoreFields on PullRequest {
       commit {
         statusCheckRollup {
           state
+          checkCounts: contexts {
+            checkRunCountsByState {
+              state
+              count
+            }
+            statusContextCountsByState {
+              state
+              count
+            }
+          }
           contexts(first: 100) @include(if: $detailedChecks) {
             nodes {
               ...CheckContext

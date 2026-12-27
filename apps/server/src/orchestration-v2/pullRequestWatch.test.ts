@@ -1440,7 +1440,8 @@ describe("evaluatePullRequestWatch", () => {
       );
     }
 
-    // Passing transitions: Overall check status <-> real passing checks on unchanged head stay quiet.
+    // Passing transitions: recovering from synthetic Overall check status wakes once with real
+    // checks and replaces it; degrading from real checks to Overall check status stays quiet.
     const passedOverall = watch({
       headSha: sha,
       passed: true,
@@ -1452,8 +1453,17 @@ describe("evaluatePullRequestWatch", () => {
       detail({ headSha: sha, checks: [check("Backend tests", "success"), lintOk] }),
       noRemarks,
     );
-    assert.deepEqual(recoveredPass.changes, []);
+    assert.deepEqual(recoveredPass.changes, [{ kind: "checks-passed", count: 2, required: false }]);
     assert.deepEqual(recoveredPass.next.passedChecks, ["Backend tests", "Lint"]);
+    // Polling the real passing checks again stays quiet.
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        recoveredPass.next,
+        detail({ headSha: sha, checks: [check("Backend tests", "success"), lintOk] }),
+        noRemarks,
+      ).changes,
+      [],
+    );
     // Degrading back to Overall check status passing stays quiet and keeps real passedChecks.
     const degradedPass = evaluatePullRequestWatch(
       recoveredPass.next,
@@ -1462,6 +1472,15 @@ describe("evaluatePullRequestWatch", () => {
     );
     assert.deepEqual(degradedPass.changes, []);
     assert.deepEqual(degradedPass.next.passedChecks, ["Backend tests", "Lint"]);
+    // Recovering from degraded Overall check status back to the same real checks stays quiet.
+    assert.deepEqual(
+      evaluatePullRequestWatch(
+        degradedPass.next,
+        detail({ headSha: sha, checks: [check("Backend tests", "success"), lintOk] }),
+        noRemarks,
+      ).changes,
+      [],
+    );
     // A genuinely new real check finishing after upgrade still wakes.
     assert.deepEqual(
       evaluatePullRequestWatch(
@@ -1474,6 +1493,465 @@ describe("evaluatePullRequestWatch", () => {
       ).changes,
       [{ kind: "checks-passed", count: 3, required: false }],
     );
+  });
+
+  it("replays USA-5822 without wedging on Overall check status (skipped or early success) (AI-734)", () => {
+    const sha = "5822abcdef1234567890abcdef1234567890abcd";
+    const t0 = Date.parse(STARTED);
+    const overallSkipped = {
+      ...check("Overall check status", "skipped"),
+      url: "https://github.com/acme/app/pull/7790/checks",
+    };
+    const overallSuccess = {
+      ...check("Overall check status", "success"),
+      url: "https://github.com/acme/app/pull/7790/checks",
+    };
+    const passed14 = Array.from({ length: 14 }, (_, i) => check(`job-pass-${i + 1}`, "success"));
+    const skipped6 = Array.from({ length: 6 }, (_, i) => check(`job-skip-${i + 1}`, "skipped"));
+    const pendingJobs = [check("Backend Quality Checks", "pending"), check("Frontend", "pending")];
+
+    // 1. Exact USA-5822 replay: Overall (skipped) -> no wake, stays pending -> real pending -> 14 pass + 6 skipped.
+    const start = watch({ awaitingBaseline: "all", checksPending: true });
+    const step1 = evaluate(
+      start,
+      detail({ headSha: sha, checks: [overallSkipped] }),
+      noRemarks,
+      t0,
+    );
+    assert.deepEqual(step1.changes, []);
+    assert.isTrue(step1.next.checksPending);
+    assert.isNotNull(step1.next.checksAwaitedSince);
+    assert.deepEqual(step1.next.passedChecks, []);
+
+    const step2 = evaluate(
+      step1.next,
+      detail({ headSha: sha, checks: pendingJobs }),
+      noRemarks,
+      t0 + 60_000,
+    );
+    assert.deepEqual(step2.changes, []);
+    assert.isTrue(step2.next.checksPending);
+    assert.isNull(step2.next.checksAwaitedSince);
+
+    const step3 = evaluate(
+      step2.next,
+      detail({ headSha: sha, checks: [...passed14, ...skipped6] }),
+      noRemarks,
+      t0 + 5 * 60_000,
+    );
+    assert.deepEqual(step3.changes, [
+      { kind: "checks-passed", count: 14, skipped: 6, required: false },
+    ]);
+    assert.isFalse(step3.next.checksPending);
+    assert.equal(step3.next.passedChecks.length, 14);
+    assert.notInclude(step3.next.passedChecks, "Overall check status");
+    const msg = pullRequestWatchMessage({
+      number: 7790,
+      url: "https://github.com/acme/app/pull/7790",
+      baseBranch: "main",
+      headSha: sha,
+      report: step3,
+    });
+    assert.include(msg.text, "- 14 checks passed, 6 skipped on 5822abc.");
+    // Re-polling the settled checks stays quiet.
+    assert.deepEqual(
+      evaluate(
+        step3.next,
+        detail({ headSha: sha, checks: [...passed14, ...skipped6] }),
+        noRemarks,
+        t0 + 6 * 60_000,
+      ).changes,
+      [],
+    );
+
+    // 2. Real early Overall (success) -> real jobs pending clears Overall -> real pass wakes.
+    const earlyOverall = evaluatePullRequestWatch(
+      watch({ headSha: sha }),
+      detail({ headSha: sha, checks: [overallSuccess] }),
+      noRemarks,
+    );
+    assert.deepEqual(earlyOverall.changes, [{ kind: "checks-passed", count: 1, required: false }]);
+    assert.deepEqual(earlyOverall.next.passedChecks, ["Overall check status"]);
+    const realPending = evaluatePullRequestWatch(
+      earlyOverall.next,
+      detail({ headSha: sha, checks: pendingJobs }),
+      noRemarks,
+    );
+    assert.deepEqual(realPending.changes, []);
+    assert.isTrue(realPending.next.checksPending);
+    assert.deepEqual(realPending.next.passedChecks, []);
+    const realPassed = evaluatePullRequestWatch(
+      realPending.next,
+      detail({
+        headSha: sha,
+        checks: [check("Backend Quality Checks", "success"), check("Frontend", "success")],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(realPassed.changes, [{ kind: "checks-passed", count: 2, required: false }]);
+    assert.deepEqual(realPassed.next.passedChecks, ["Backend Quality Checks", "Frontend"]);
+
+    // 3. Fast CI finishing between sweeps: Overall (success) -> real pass directly wakes once.
+    const directPass = evaluatePullRequestWatch(
+      earlyOverall.next,
+      detail({
+        headSha: sha,
+        checks: [check("Backend Quality Checks", "success"), check("Frontend", "success")],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(directPass.changes, [{ kind: "checks-passed", count: 2, required: false }]);
+    assert.deepEqual(directPass.next.passedChecks, ["Backend Quality Checks", "Frontend"]);
+  });
+
+  it("never reports all-skipped or all-neutral checks as passed and wakes on real runs (AI-711)", () => {
+    const sha = "7110abcdef1234567890abcdef1234567890abcd";
+    const t0 = Date.parse(STARTED);
+    const skipped11 = Array.from({ length: 11 }, (_, i) => check(`draft-job-${i + 1}`, "skipped"));
+    const start = watch({ awaitingBaseline: "all", checksPending: true });
+
+    // All-skipped draft PR stays pending without waking as passed, then emits no-checks at 15 min.
+    const first = evaluate(start, detail({ headSha: sha, checks: skipped11 }), noRemarks, t0);
+    assert.deepEqual(first.changes, []);
+    assert.isTrue(first.next.checksPending);
+    assert.isFalse(first.next.passed);
+    assert.deepEqual(first.next.passedChecks, []);
+    assert.isNotNull(first.next.checksAwaitedSince);
+
+    const waiting = evaluate(
+      first.next,
+      detail({ headSha: sha, checks: skipped11 }),
+      noRemarks,
+      t0 + 10 * 60_000,
+    );
+    assert.deepEqual(waiting.changes, []);
+    assert.isTrue(waiting.next.checksPending);
+
+    // Draft -> ready on same SHA BEFORE 15 min: real fail and real pass both wake.
+    const earlyFail = evaluate(
+      waiting.next,
+      detail({ headSha: sha, checks: [check("test", "failure"), ...skipped11.slice(1)] }),
+      noRemarks,
+      t0 + 11 * 60_000,
+    );
+    assert.deepEqual(
+      earlyFail.changes.map((c) => c.kind),
+      ["checks-failed", "checks-finished"],
+    );
+    const earlyPass = evaluate(
+      waiting.next,
+      detail({ headSha: sha, checks: [check("test", "success"), ...skipped11.slice(1)] }),
+      noRemarks,
+      t0 + 11 * 60_000,
+    );
+    assert.deepEqual(earlyPass.changes, [
+      { kind: "checks-passed", count: 1, skipped: 10, required: false },
+    ]);
+
+    // After 15 min still all-skipped -> emits truthful no-checks, clears pending, keeps passedChecks empty.
+    const timedOut = evaluate(
+      waiting.next,
+      detail({ headSha: sha, checks: skipped11 }),
+      noRemarks,
+      t0 + 15 * 60_000,
+    );
+    assert.deepEqual(timedOut.changes, [{ kind: "no-checks", minutes: 15, skipped: 11 }]);
+    assert.isFalse(timedOut.next.checksPending);
+    assert.isNull(timedOut.next.checksAwaitedSince);
+    assert.deepEqual(timedOut.next.passedChecks, []);
+    assert.include(
+      pullRequestWatchMessage({
+        number: 11,
+        url: "https://github.com/acme/app/pull/11",
+        baseBranch: "main",
+        headSha: sha,
+        report: timedOut,
+      }).text,
+      "- No checks ran on 7110abc after 15 minutes (11 skipped). None may be configured to run on this change.",
+    );
+    // Subsequent all-skipped poll stays quiet and does not restart the clock.
+    const stillSkipped = evaluate(
+      timedOut.next,
+      detail({ headSha: sha, checks: skipped11 }),
+      noRemarks,
+      t0 + 35 * 60_000,
+    );
+    assert.deepEqual(stillSkipped.changes, []);
+    assert.isFalse(stillSkipped.next.checksPending);
+    assert.isNull(stillSkipped.next.checksAwaitedSince);
+
+    // Draft -> ready on same SHA AFTER 15 min no-checks: real fail and real pass still wake.
+    const lateFail = evaluate(
+      timedOut.next,
+      detail({ headSha: sha, checks: [check("test", "failure"), ...skipped11.slice(1)] }),
+      noRemarks,
+      t0 + 30 * 60_000,
+    );
+    assert.deepEqual(
+      lateFail.changes.map((c) => c.kind),
+      ["checks-failed", "checks-finished"],
+    );
+    const latePass = evaluate(
+      timedOut.next,
+      detail({ headSha: sha, checks: [check("test", "success"), ...skipped11.slice(1)] }),
+      noRemarks,
+      t0 + 30 * 60_000,
+    );
+    assert.deepEqual(latePass.changes, [
+      { kind: "checks-passed", count: 1, skipped: 10, required: false },
+    ]);
+
+    // All-neutral checks wait 15 min and emit neutral no-checks, never passed.
+    const neutralChecks = [check("info-1", "neutral"), check("info-2", "neutral")];
+    const neutralStart = evaluate(
+      start,
+      detail({ headSha: sha, checks: neutralChecks }),
+      noRemarks,
+      t0,
+    );
+    assert.deepEqual(neutralStart.changes, []);
+    assert.isTrue(neutralStart.next.checksPending);
+    const neutralTimeout = evaluate(
+      neutralStart.next,
+      detail({ headSha: sha, checks: neutralChecks }),
+      noRemarks,
+      t0 + 15 * 60_000,
+    );
+    assert.deepEqual(neutralTimeout.changes, [{ kind: "no-checks", minutes: 15, neutral: 2 }]);
+    assert.include(
+      pullRequestWatchMessage({
+        number: 12,
+        url: "https://github.com/acme/app/pull/12",
+        baseBranch: "main",
+        headSha: sha,
+        report: neutralTimeout,
+      }).text,
+      "- No checks ran on 7110abc after 15 minutes (2 neutral). None may be configured to run on this change.",
+    );
+
+    // Synthetic Overall check status (skipped) after 15 min avoids misleading "1 skipped" wording.
+    const overallStart = evaluate(
+      start,
+      detail({ headSha: sha, checks: [check("Overall check status", "skipped")] }),
+      noRemarks,
+      t0,
+    );
+    const overallTimeout = evaluate(
+      overallStart.next,
+      detail({ headSha: sha, checks: [check("Overall check status", "skipped")] }),
+      noRemarks,
+      t0 + 15 * 60_000,
+    );
+    assert.deepEqual(overallTimeout.changes, [
+      { kind: "no-checks", minutes: 15, summaryOnly: "skipped" },
+    ]);
+    assert.include(
+      pullRequestWatchMessage({
+        number: 13,
+        url: "https://github.com/acme/app/pull/13",
+        baseBranch: "main",
+        headSha: sha,
+        report: overallTimeout,
+      }).text,
+      "- No checks ran on 7110abc after 15 minutes (only skipped checks reported). None may be configured to run on this change.",
+    );
+
+    // Non-GitHub hosts (checksAlwaysReport: false, e.g. GitLab skipped pipeline) still report
+    // skipped-only checks after 15 min, while truly empty lists stay quiet.
+    const gitlabSkipped = detail({
+      capabilities: capabilities(false),
+      headSha: sha,
+      checks: [check("Pipeline", "skipped")],
+    });
+    const gitlabStart = evaluate(start, gitlabSkipped, noRemarks, t0);
+    assert.deepEqual(gitlabStart.changes, []);
+    assert.isTrue(gitlabStart.next.checksPending);
+    const gitlabTimeout = evaluate(gitlabStart.next, gitlabSkipped, noRemarks, t0 + 15 * 60_000);
+    assert.deepEqual(gitlabTimeout.changes, [{ kind: "no-checks", minutes: 15, skipped: 1 }]);
+    assert.isFalse(gitlabTimeout.next.checksPending);
+    const gitlabEmptyStart = evaluate(
+      start,
+      detail({ capabilities: capabilities(false), headSha: sha, checks: [] }),
+      noRemarks,
+      t0,
+    );
+    const gitlabEmptyTimeout = evaluate(
+      gitlabEmptyStart.next,
+      detail({ capabilities: capabilities(false), headSha: sha, checks: [] }),
+      noRemarks,
+      t0 + 15 * 60_000,
+    );
+    assert.deepEqual(gitlabEmptyTimeout.changes, []);
+    assert.isFalse(gitlabEmptyTimeout.next.checksPending);
+
+    // Legacy saved watch with skipped job names in passedChecks clears them so a later real pass wakes.
+    const legacySaved = watch({
+      headSha: sha,
+      passed: true,
+      passedChecks: ["draft-job-1", "draft-job-2"],
+      checksPending: false,
+    });
+    const healed = evaluate(
+      legacySaved,
+      detail({
+        headSha: sha,
+        checks: [check("draft-job-1", "skipped"), check("draft-job-2", "skipped")],
+      }),
+      noRemarks,
+      t0,
+    );
+    assert.deepEqual(healed.changes, []);
+    assert.deepEqual(healed.next.passedChecks, []);
+    const readyPass = evaluate(
+      healed.next,
+      detail({
+        headSha: sha,
+        checks: [check("draft-job-1", "success"), check("draft-job-2", "success")],
+      }),
+      noRemarks,
+      t0 + 60_000,
+    );
+    assert.deepEqual(readyPass.changes, [{ kind: "checks-passed", count: 2, required: false }]);
+
+    // Awaiting approval finishing as all-skipped starts the no-checks clock instead of going silent.
+    const approval = { ...check("CI", "action-required"), url: run(1) };
+    const gated = evaluate(
+      watch({ headSha: sha }),
+      detail({ headSha: sha, checks: [approval] }),
+      noRemarks,
+      t0,
+    );
+    assert.deepEqual(gated.next.awaitingApproval, [run(1)]);
+    const approvedSkipped = evaluate(
+      gated.next,
+      detail({ headSha: sha, checks: [{ ...check("job", "skipped"), url: `${run(1)}/job/1` }] }),
+      noRemarks,
+      t0 + 60_000,
+    );
+    assert.deepEqual(approvedSkipped.changes, []);
+    assert.isTrue(approvedSkipped.next.checksPending);
+    assert.isNotNull(approvedSkipped.next.checksAwaitedSince);
+    const approvedTimeout = evaluate(
+      approvedSkipped.next,
+      detail({ headSha: sha, checks: [{ ...check("job", "skipped"), url: `${run(1)}/job/1` }] }),
+      noRemarks,
+      t0 + 16 * 60_000,
+    );
+    assert.deepEqual(approvedTimeout.changes, [{ kind: "no-checks", minutes: 15, skipped: 1 }]);
+  });
+
+  it("reports real passed and skipped counts across all checks-passed paths and required-all-skipped fallback", () => {
+    const req = (name: string, status: PullRequestCheck["status"]) => ({
+      ...check(name, status),
+      required: true,
+    });
+    const t0 = Date.parse(STARTED);
+
+    // 1. Normal gate pass with mixed required passed + skipped, then owed optional settles skipped.
+    const gatePass = evaluatePullRequestWatch(
+      watch(),
+      detail({
+        checks: [req("backend", "success"), req("docs", "skipped"), check("e2e", "pending")],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(gatePass.changes, [
+      { kind: "checks-passed", count: 1, skipped: 1, required: true },
+    ]);
+    assert.include(
+      pullRequestWatchMessage({
+        number: 20,
+        url: "https://github.com/acme/app/pull/20",
+        baseBranch: "main",
+        headSha: "aaaaaaaaaa",
+        report: gatePass,
+      }).text,
+      "- 1 required check passed, 1 skipped on aaaaaaa.",
+    );
+
+    // 2. Settled optional owed check finishes skipped -> reports real passed + skipped counts.
+    const owedSettled = evaluatePullRequestWatch(
+      gatePass.next,
+      detail({
+        checks: [req("backend", "success"), req("docs", "skipped"), check("e2e", "skipped")],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(owedSettled.changes, [
+      { kind: "checks-passed", count: 1, skipped: 2, required: false },
+    ]);
+    assert.include(
+      pullRequestWatchMessage({
+        number: 20,
+        url: "https://github.com/acme/app/pull/20",
+        baseBranch: "main",
+        headSha: "aaaaaaaaaa",
+        report: owedSettled,
+      }).text,
+      "- 1 check passed, 2 skipped on aaaaaaa.",
+    );
+
+    // 3. reportBaselineChecks: all-skipped waits (no premature checks-passed), mixed passes with skipped count.
+    const baselineStart = watch({ awaitingBaseline: "all", notifyBaselineChecks: true });
+    const baselineSkipped = evaluate(
+      baselineStart,
+      detail({ checks: [check("a", "skipped"), check("b", "skipped")] }),
+      noRemarks,
+      t0,
+    );
+    assert.deepEqual(baselineSkipped.changes, []);
+    assert.isTrue(baselineSkipped.next.checksPending);
+    assert.isTrue(baselineSkipped.next.notifyBaselineChecks);
+    const baselineNoChecks = evaluate(
+      baselineSkipped.next,
+      detail({ checks: [check("a", "skipped"), check("b", "skipped")] }),
+      noRemarks,
+      t0 + 15 * 60_000,
+    );
+    assert.deepEqual(baselineNoChecks.changes, [{ kind: "no-checks", minutes: 15, skipped: 2 }]);
+    assert.isUndefined(baselineNoChecks.next.notifyBaselineChecks);
+
+    // reportBaselineChecks Site 3 fallback path (required passed while optional pending, optional disappears).
+    const baselinePending = evaluatePullRequestWatch(
+      baselineStart,
+      detail({
+        checks: [req("backend", "success"), check("docs", "skipped"), check("opt", "pending")],
+      }),
+      noRemarks,
+    );
+    assert.deepEqual(baselinePending.changes, []);
+    assert.isTrue(baselinePending.next.notifyBaselineChecks);
+    const baselineSettled = evaluatePullRequestWatch(
+      baselinePending.next,
+      detail({ checks: [req("backend", "success"), check("docs", "skipped")] }),
+      noRemarks,
+    );
+    assert.deepEqual(baselineSettled.changes, [
+      { kind: "checks-passed", count: 1, skipped: 1, required: false },
+    ]);
+    assert.isTrue(baselineSettled.baselineChecksWake);
+    assert.isUndefined(baselineSettled.next.notifyBaselineChecks);
+
+    // 4. Required-all-skipped falls back to all checks so optional running/passing checks work.
+    const reqSkippedOptPending = evaluate(
+      watch({ awaitingBaseline: "all", checksPending: true }),
+      detail({ checks: [req("backend", "skipped"), check("frontend", "pending")] }),
+      noRemarks,
+      t0,
+    );
+    assert.deepEqual(reqSkippedOptPending.changes, []);
+    assert.isTrue(reqSkippedOptPending.next.checksPending);
+    assert.isNull(reqSkippedOptPending.next.checksAwaitedSince);
+    const reqSkippedOptPassed = evaluate(
+      reqSkippedOptPending.next,
+      detail({ checks: [req("backend", "skipped"), check("frontend", "success")] }),
+      noRemarks,
+      t0 + 20 * 60_000,
+    );
+    assert.deepEqual(reqSkippedOptPassed.changes, [
+      { kind: "checks-passed", count: 1, skipped: 1, required: false },
+    ]);
+    assert.isFalse(reqSkippedOptPassed.next.checksPending);
   });
 });
 

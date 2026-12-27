@@ -38,6 +38,16 @@ fragment PullRequestSummaryFields on PullRequest {
       commit {
         statusCheckRollup {
           state
+          contexts {
+            checkRunCountsByState {
+              state
+              count
+            }
+            statusContextCountsByState {
+              state
+              count
+            }
+          }
         }
       }
     }

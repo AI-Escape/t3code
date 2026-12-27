@@ -16,7 +16,12 @@ const SNIPPET_LENGTH = 200;
 
 export type PullRequestWatchChange =
   | { readonly kind: "checks-failed"; readonly failed: ReadonlyArray<PullRequestCheck> }
-  | { readonly kind: "checks-passed"; readonly count: number; readonly required: boolean }
+  | {
+      readonly kind: "checks-passed";
+      readonly count: number;
+      readonly skipped?: number;
+      readonly required: boolean;
+    }
   | {
       readonly kind: "checks-finished";
       readonly passed: number;
@@ -24,7 +29,13 @@ export type PullRequestWatchChange =
     }
   | { readonly kind: "checks-awaiting-approval"; readonly checks: ReadonlyArray<PullRequestCheck> }
   | { readonly kind: "remarks"; readonly remarks: ReadonlyArray<PullRequestComment> }
-  | { readonly kind: "no-checks"; readonly minutes: number }
+  | {
+      readonly kind: "no-checks";
+      readonly minutes: number;
+      readonly skipped?: number;
+      readonly neutral?: number;
+      readonly summaryOnly?: "skipped" | "neutral";
+    }
   | { readonly kind: "conflicting" }
   | { readonly kind: "needs-rebase" }
   | { readonly kind: "merge-queue-removed"; readonly reason: string | null };
@@ -49,6 +60,23 @@ export interface PullRequestWatchReport {
 
 const isFailedCheck = (check: PullRequestCheck) =>
   check.status === "failure" || check.status === "cancelled";
+
+const isSkippedOrNeutral = (check: PullRequestCheck) =>
+  check.status === "skipped" || check.status === "neutral";
+
+function checksPassedChange(
+  list: ReadonlyArray<PullRequestCheck>,
+  required: boolean,
+): Extract<PullRequestWatchChange, { readonly kind: "checks-passed" }> {
+  const count = list.filter((check) => check.status === "success").length;
+  const skipped = list.filter((check) => check.status === "skipped").length;
+  return {
+    kind: "checks-passed",
+    count,
+    ...(skipped > 0 ? { skipped } : {}),
+    required,
+  };
+}
 
 const OVERALL_CHECK_STATUS = "Overall check status";
 const isOverallFallbackChecks = (checks: ReadonlyArray<PullRequestCheck>) =>
@@ -137,6 +165,12 @@ export function evaluatePullRequestWatch(
             ? !failedKeysBefore.includes(failedCheckKey(check))
             : !failedBefore.includes(check.name),
         );
+  const required = checks.filter((check) => check.required === true);
+  // Required checks that were all skipped/neutral cannot pass or gate on their own; fall back to
+  // all checks so running or succeeding optional checks still drive the watch.
+  const usingRequired = required.some((check) => !isSkippedOrNeutral(check));
+  const gate = usingRequired ? required : checks;
+  const hasDecidedOrRunningCheck = gate.some((check) => !isSkippedOrNeutral(check));
   let toldFailed = false;
   let baselineChecksWake = false;
   let checksSettled = false;
@@ -177,6 +211,7 @@ export function evaluatePullRequestWatch(
       !unread &&
       detail.headSha !== undefined &&
       awaitingApproval.length === 0 &&
+      hasDecidedOrRunningCheck &&
       checks.every((check) => check.status !== "pending" && check.status !== "action-required");
     // A run awaiting approval waits on a person, like a review, so only running checks count.
     // An unfinished baseline read keeps the seed below for the next one.
@@ -203,15 +238,16 @@ export function evaluatePullRequestWatch(
       failedCheckKeys = failed.map(failedCheckKey);
     }
   }
-  const required = checks.filter((check) => check.required === true);
-  const gate = required.length > 0 ? required : checks;
   const passedNow =
     awaitingApproval.length === 0 &&
+    gate.some((check) => check.status === "success") &&
     gate.every((check) => check.status !== "pending" && !isFailedCheck(check));
   if (!untrustworthyChecks && checks.length > 0 && !(unread && passedNow)) {
-    const gateNames = gate.map((check) => check.name);
+    const gatePassedNames = gate
+      .filter((check) => check.status === "success")
+      .map((check) => check.name);
     // A pass told on this head stays told through reruns until a gate check fails.
-    const told = passed && passedChecks.length === 0 ? gateNames : passedChecks;
+    const told = passed && passedChecks.length === 0 ? gatePassedNames : passedChecks;
     const gateFailed = gate.some(isFailedCheck);
     const degradedPass =
       !headMoved &&
@@ -219,11 +255,8 @@ export function evaluatePullRequestWatch(
       told.length > 0 &&
       !isOverallFallbackNames(told) &&
       isOverallFallbackChecks(gate);
-    const recoveredFromOverallPass =
-      !headMoved && passedNow && isOverallFallbackNames(told) && !isOverallFallbackChecks(gate);
     // Checks can start and finish between sweeps; a new name in the gate is news.
-    const gateGrew =
-      !degradedPass && !recoveredFromOverallPass && gateNames.some((name) => !told.includes(name));
+    const gateGrew = !degradedPass && gatePassedNames.some((name) => !told.includes(name));
     // Other checks still pending when required ones passed are owed one wake when all settle.
     // Only those are owed, so later advisory churn never wakes. One turned required is gate news.
     const owed =
@@ -235,25 +268,25 @@ export function evaluatePullRequestWatch(
     const settled =
       failed.length === 0 &&
       awaitingApproval.length === 0 &&
+      checks.some((check) => check.status === "success") &&
       checks.every((check) => check.status !== "pending");
     owedChecks = owed;
     if (passedNow && (told.length === 0 || gateGrew)) {
       // CI running (or, t4: not yet reported) at the start that has since settled green is news.
       // The start rollup can be pending only on optional checks, so a passed gate alone is not.
       if (!checksBaseline || ((watch.checksPending === true || reportBaselineChecks) && settled)) {
-        changes.push({ kind: "checks-passed", count: gate.length, required: required.length > 0 });
+        changes.push(checksPassedChange(gate, usingRequired));
         if (checksBaseline && reportBaselineChecks && watch.checksPending !== true) {
           baselineChecksWake = true;
         }
       }
-      owedChecks =
-        required.length > 0
-          ? checks
-              .filter((check) => check.required !== true && check.status === "pending")
-              .map((check) => check.name)
-          : [];
+      owedChecks = usingRequired
+        ? checks
+            .filter((check) => check.required !== true && check.status === "pending")
+            .map((check) => check.name)
+        : [];
     } else if (settled && owed.length > 0) {
-      changes.push({ kind: "checks-passed", count: checks.length, required: false });
+      changes.push(checksPassedChange(checks, false));
       owedChecks = [];
     } else if (gateFailed) {
       if (degradedFailure) {
@@ -303,7 +336,7 @@ export function evaluatePullRequestWatch(
     if (reportBaselineChecks && checksSettled && !notifiedChecks) {
       changes.push(
         failed.length === 0
-          ? { kind: "checks-passed", count: checks.length, required: false }
+          ? checksPassedChange(checks, false)
           : failed.length < checks.length
             ? {
                 kind: "checks-finished",
@@ -316,32 +349,61 @@ export function evaluatePullRequestWatch(
       baselineChecksWake = true;
     }
     passed = passedNow;
+    const clearedOverallPass = isOverallFallbackNames(told) && !isOverallFallbackChecks(gate);
     // Without required checks, told names add up, so a varying check list cannot wake twice.
-    passedChecks = gateFailed
-      ? []
-      : !passedNow || degradedPass
-        ? told
-        : required.length > 0 || recoveredFromOverallPass
-          ? gateNames
-          : [...new Set([...told, ...gateNames])];
+    // Once real checks appear, drop synthetic "Overall check status" so it can never hide them.
+    // Clear stale saved passes if every check on this head is now skipped/neutral.
+    passedChecks =
+      gateFailed || !hasDecidedOrRunningCheck
+        ? []
+        : !passedNow
+          ? clearedOverallPass
+            ? []
+            : told
+          : degradedPass
+            ? told
+            : usingRequired || isOverallFallbackNames(told)
+              ? gatePassedNames
+              : [...new Set([...told, ...gatePassedNames])];
   }
 
-  // Only a head never read with checks waits for them; a legacy watch's clock starts at its next
-  // push. CI can register late on any host, so every host waits, but running out of time is news
-  // only where a host always reports checks: elsewhere an empty list can mean there are none.
+  // Only a head with no decided or running checks waits for them; a legacy watch's clock starts at
+  // its next push. CI can register late on any host, so every host waits. Running out of time is
+  // news whenever skipped/neutral checks were reported, or on hosts that always report checks
+  // (elsewhere an empty list can mean the repository runs none).
   let checksAwaitedSince = watch.checksAwaitedSince ?? null;
   if (!untrustworthyChecks) {
     const awaitedBefore =
       headMoved ||
       watch.awaitingBaseline === "all" ||
-      (watch.awaitingBaseline === "checks" && watch.checksAwaitedSince == null)
+      (watch.awaitingBaseline === "checks" && watch.checksAwaitedSince == null) ||
+      (!hasDecidedOrRunningCheck &&
+        (watch.checksPending === true ||
+          ((watch.awaitingApproval?.length ?? 0) > 0 && awaitingApproval.length === 0)) &&
+        watch.checksAwaitedSince == null)
         ? DateTime.formatIso(DateTime.makeUnsafe(now))
         : (watch.checksAwaitedSince ?? null);
-    checksAwaitedSince = checks.length > 0 ? null : awaitedBefore;
+    checksAwaitedSince = hasDecidedOrRunningCheck ? null : awaitedBefore;
     const awaitedMs = checksAwaitedSince === null ? 0 : now - Date.parse(checksAwaitedSince);
     if (!unread && awaitedMs >= PULL_REQUEST_WATCH_NO_CHECKS_MS) {
-      if (detail.capabilities.checksAlwaysReport === true) {
-        changes.push({ kind: "no-checks", minutes: Math.round(awaitedMs / 60_000) });
+      if (detail.capabilities.checksAlwaysReport === true || checks.length > 0) {
+        const minutes = Math.round(awaitedMs / 60_000);
+        if (isOverallFallbackChecks(gate)) {
+          changes.push({
+            kind: "no-checks",
+            minutes,
+            summaryOnly: gate[0]?.status === "skipped" ? "skipped" : "neutral",
+          });
+        } else {
+          const skipped = gate.filter((check) => check.status === "skipped").length;
+          const neutral = gate.filter((check) => check.status === "neutral").length;
+          changes.push({
+            kind: "no-checks",
+            minutes,
+            ...(skipped > 0 ? { skipped } : {}),
+            ...(neutral > 0 ? { neutral } : {}),
+          });
+        }
       }
       checksAwaitedSince = null;
       checksPending = false;
@@ -566,10 +628,16 @@ function changeLines(
         `- Checks are waiting for approval or action from a maintainer${context.commit}:`,
         ...listed(change.checks, (check) => `  - ${check.name}${check.url ? ` ${check.url}` : ""}`),
       ];
-    case "checks-passed":
+    case "checks-passed": {
+      const skipped = change.skipped ?? 0;
+      const qualifier = change.required ? "required " : "";
+      const noun = change.count === 1 ? "check" : "checks";
       return [
-        `- All ${change.count} ${change.required ? "required " : ""}${change.count === 1 ? "check" : "checks"} passed${context.commit}.`,
+        skipped === 0
+          ? `- All ${change.count} ${qualifier}${noun} passed${context.commit}.`
+          : `- ${change.count} ${qualifier}${noun} passed, ${skipped} skipped${context.commit}.`,
       ];
+    }
     case "remarks":
       return [
         `- ${change.remarks.length} new ${change.remarks.length === 1 ? "comment" : "comments"}:`,
@@ -580,10 +648,22 @@ function changeLines(
           return `  - ${remark.author?.login ?? "someone"}${where}: ${said}${remark.url ? ` ${remark.url}` : ""}`;
         }),
       ];
-    case "no-checks":
-      return [
-        `- No checks have reported${context.commit} after ${change.minutes} minutes. None may be configured to run on this change.`,
+    case "no-checks": {
+      if (change.summaryOnly !== undefined) {
+        return [
+          `- No checks ran${context.commit} after ${change.minutes} minutes (only ${change.summaryOnly} checks reported). None may be configured to run on this change.`,
+        ];
+      }
+      const details = [
+        ...(change.skipped ? [`${change.skipped} skipped`] : []),
+        ...(change.neutral ? [`${change.neutral} neutral`] : []),
       ];
+      return [
+        details.length === 0
+          ? `- No checks have reported${context.commit} after ${change.minutes} minutes. None may be configured to run on this change.`
+          : `- No checks ran${context.commit} after ${change.minutes} minutes (${details.join(", ")}). None may be configured to run on this change.`,
+      ];
+    }
     case "needs-rebase":
       return [`- The branch requires a rebase onto ${context.baseBranch}.`];
     case "conflicting":
