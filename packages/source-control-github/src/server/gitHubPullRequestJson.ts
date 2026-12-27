@@ -984,13 +984,54 @@ function toRow(
   };
 }
 
+type StateCounts = ReadonlyArray<{ readonly state: string; readonly count: number }> | null;
+
+interface RollupStateCounts {
+  readonly checkRunCountsByState?: StateCounts | undefined;
+  readonly statusContextCountsByState?: StateCounts | undefined;
+}
+
+/**
+ * GitHub rolls all-skipped/neutral check runs up as `SUCCESS`. Only when the rollup says
+ * `SUCCESS`, downgrade it if state counts report checks with zero `SUCCESS` entries;
+ * `statusCheckRollup.state` remains authoritative for failing/pending because raw counts
+ * include historical superseded runs.
+ */
+function effectiveRollupState(
+  state: string | null | undefined,
+  counts: RollupStateCounts | null | undefined,
+): string | null {
+  const normalized = trimmed(state)?.toUpperCase() ?? null;
+  if (normalized !== "SUCCESS") return normalized;
+  let total = 0;
+  let success = 0;
+  let skipped = 0;
+  for (const list of [counts?.checkRunCountsByState, counts?.statusContextCountsByState]) {
+    for (const entry of list ?? []) {
+      if (entry.count <= 0) continue;
+      total += entry.count;
+      const entryState = entry.state.trim().toUpperCase();
+      if (entryState === "SUCCESS") success += entry.count;
+      else if (entryState === "SKIPPED") skipped += entry.count;
+    }
+  }
+  if (total === 0 || success > 0) return normalized;
+  return skipped > 0 ? "SKIPPED" : "NEUTRAL";
+}
+
 function rollupStates(commits: {
   readonly nodes: ReadonlyArray<{
-    readonly commit: { readonly statusCheckRollup: { readonly state: string } | null };
+    readonly commit: {
+      readonly statusCheckRollup: {
+        readonly state: string;
+        readonly contexts?: RollupStateCounts | null | undefined;
+      } | null;
+    };
   } | null> | null;
 }): ReadonlyArray<CheckFields> {
   return nodesOf(commits).flatMap((commitNode) => {
-    const state = trimmed(commitNode.commit.statusCheckRollup?.state);
+    const rollup = commitNode.commit.statusCheckRollup;
+    const state = effectiveRollupState(rollup?.state, rollup?.contexts);
     return state === null ? [] : [{ state }];
   });
 }
@@ -1086,7 +1127,6 @@ export interface GitHubPullRequestWatchFingerprint {
 }
 
 type EditedConnection = WatchedPullRequest["comments"] | WatchedPullRequest["reviews"];
-type StateCounts = ReadonlyArray<{ readonly state: string; readonly count: number }> | null;
 
 const newestEdit = (connection: EditedConnection) =>
   (connection?.nodes ?? []).reduce(
@@ -1218,7 +1258,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
           ? [
               {
                 context: "Overall check status",
-                state: rollup.state,
+                state: effectiveRollupState(rollup.state, rollup.checkCounts) ?? rollup.state,
                 description:
                   "Individual checks are unavailable with the current GitHub credential.",
                 targetUrl: `${pr.url}/checks`,

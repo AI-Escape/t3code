@@ -17,12 +17,13 @@ import {
   toPullRequestActivityPage,
   toPullRequestCore,
   toPullRequestRows,
+  toPullRequestSummary,
   toReviewerCandidates,
   toReviewThreadCommentsPage,
   toReviewThreadPage,
   toViewerPermissions,
 } from "./gitHubPullRequestJson.ts";
-import { PullRequestWatchFingerprint } from "./pullRequestBatches.graphql.ts";
+import { PullRequestSummary, PullRequestWatchFingerprint } from "./pullRequestBatches.graphql.ts";
 import {
   PullRequestActivity,
   PullRequestCore,
@@ -91,6 +92,10 @@ const decodePullRequestActivityJson = through(
   toPullRequestActivityPage,
 );
 const decodePullRequestCoreJson = through(PullRequestCore.result, toPullRequestCore);
+const decodePullRequestSummaryJson = through(PullRequestSummary.result, (result) => {
+  const pullRequest = result.repository?.pullRequest;
+  return pullRequest == null ? null : toPullRequestSummary(pullRequest);
+});
 type Json = Record<string, any>;
 const LAST_PAGE = { hasNextPage: false, endCursor: null };
 const nodesIn = (connection: Json | null | undefined): ReadonlyArray<Json> =>
@@ -404,6 +409,10 @@ describe("pull request detail decoding", () => {
                   commit: {
                     statusCheckRollup: {
                       state: "SUCCESS",
+                      checkCounts: {
+                        checkRunCountsByState: null,
+                        statusContextCountsByState: null,
+                      },
                       contexts: {
                         nodes: rollup,
                         pageInfo: { hasNextPage: false, endCursor: null },
@@ -662,6 +671,131 @@ describe("pull request detail decoding", () => {
     );
 
     expect(detail.comments.map((comment) => comment.id)).toEqual(["c1", "r5"]);
+  });
+
+  it("downgrades SUCCESS rollups with zero SUCCESS counts in summary and aggregate-only core, while keeping real/historical rollups intact", () => {
+    const summaryJson = (rollup: Record<string, unknown>) =>
+      JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              number: 7790,
+              title: "Summary",
+              url: "https://github.com/acme/app/pull/7790",
+              state: "OPEN",
+              isDraft: false,
+              mergeable: "MERGEABLE",
+              reviewDecision: null,
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              updatedAt: "2026-07-05T00:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              headRefName: "feat/summary",
+              baseRefName: "main",
+              author: null,
+              latestReviews: { nodes: [] },
+              commits: { nodes: [{ commit: { statusCheckRollup: rollup } }] },
+            },
+          },
+        },
+      });
+    const aggregateCore = (rollup: Record<string, unknown>) =>
+      detailOf([], {
+        commits: { nodes: [{ commit: { statusCheckRollup: rollup } }] },
+      });
+
+    // All-skipped SUCCESS downgrades to null checksState and Overall check status (skipped).
+    const skippedRollup = {
+      state: "SUCCESS",
+      contexts: {
+        checkRunCountsByState: [{ state: "SKIPPED", count: 1 }],
+        statusContextCountsByState: [],
+      },
+    };
+    expect(
+      expectSuccess(decodePullRequestSummaryJson(summaryJson(skippedRollup))).checksState,
+    ).toBe(null);
+    const skippedCore = aggregateCore({
+      state: "SUCCESS",
+      checkCounts: skippedRollup.contexts,
+    });
+    expect(skippedCore.checksState).toBe(null);
+    expect(skippedCore.checks).toEqual([
+      expect.objectContaining({ name: "Overall check status", status: "skipped" }),
+    ]);
+
+    // All-neutral SUCCESS downgrades to null checksState and Overall check status (neutral).
+    const neutralCounts = {
+      checkRunCountsByState: [{ state: "NEUTRAL", count: 2 }],
+      statusContextCountsByState: null,
+    };
+    expect(
+      expectSuccess(
+        decodePullRequestSummaryJson(summaryJson({ state: "SUCCESS", contexts: neutralCounts })),
+      ).checksState,
+    ).toBe(null);
+    const neutralCore = aggregateCore({ state: "SUCCESS", checkCounts: neutralCounts });
+    expect(neutralCore.checksState).toBe(null);
+    expect(neutralCore.checks).toEqual([
+      expect.objectContaining({ name: "Overall check status", status: "neutral" }),
+    ]);
+
+    // Real SUCCESS with superseded historical CANCELLED check runs stays passing/success.
+    const supersededCounts = {
+      checkRunCountsByState: [
+        { state: "SUCCESS", count: 14 },
+        { state: "CANCELLED", count: 2 },
+      ],
+      statusContextCountsByState: null,
+    };
+    expect(
+      expectSuccess(
+        decodePullRequestSummaryJson(summaryJson({ state: "SUCCESS", contexts: supersededCounts })),
+      ).checksState,
+    ).toBe("passing");
+    const supersededCore = aggregateCore({ state: "SUCCESS", checkCounts: supersededCounts });
+    expect(supersededCore.checksState).toBe("passing");
+    expect(supersededCore.checks).toEqual([
+      expect.objectContaining({ name: "Overall check status", status: "success" }),
+    ]);
+
+    // Commit status SUCCESS counts alongside skipped check runs stay passing/success.
+    const statusSuccessCounts = {
+      checkRunCountsByState: [{ state: "SKIPPED", count: 1 }],
+      statusContextCountsByState: [{ state: "SUCCESS", count: 1 }],
+    };
+    expect(
+      expectSuccess(
+        decodePullRequestSummaryJson(
+          summaryJson({ state: "SUCCESS", contexts: statusSuccessCounts }),
+        ),
+      ).checksState,
+    ).toBe("passing");
+
+    // Absent/all-zero counts preserve fallback to rollup.state.
+    const emptyCounts = { checkRunCountsByState: null, statusContextCountsByState: null };
+    expect(
+      expectSuccess(
+        decodePullRequestSummaryJson(summaryJson({ state: "SUCCESS", contexts: emptyCounts })),
+      ).checksState,
+    ).toBe("passing");
+    expect(aggregateCore({ state: "SUCCESS", checkCounts: emptyCounts }).checksState).toBe(
+      "passing",
+    );
+
+    // FAILURE and PENDING remain authoritative regardless of state counts.
+    expect(
+      expectSuccess(
+        decodePullRequestSummaryJson(
+          summaryJson({ state: "FAILURE", contexts: skippedRollup.contexts }),
+        ),
+      ).checksState,
+    ).toBe("failing");
+    expect(aggregateCore({ state: "PENDING", checkCounts: skippedRollup.contexts }).checks).toEqual(
+      [expect.objectContaining({ name: "Overall check status", status: "pending" })],
+    );
   });
 });
 

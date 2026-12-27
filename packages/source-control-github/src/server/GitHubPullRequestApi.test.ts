@@ -1052,7 +1052,21 @@ layer("GitHubPullRequestApi.layer", (it) => {
         updatedAt: "2026-08-24T12:34:56.000Z",
         mergedAt: null,
         closedAt: null,
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  state: "SUCCESS",
+                  contexts: {
+                    checkRunCountsByState: null,
+                    statusContextCountsByState: null,
+                  },
+                },
+              },
+            },
+          ],
+        },
         stack: number === 7 ? { number: 3, size: 2, baseRefName: "main" } : null,
         stackEntry: number === 7 ? { position: 1 } : null,
       });
@@ -3154,6 +3168,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
                       commit: {
                         statusCheckRollup: {
                           state: "SUCCESS",
+                          checkCounts: {
+                            checkRunCountsByState: null,
+                            statusContextCountsByState: null,
+                          },
                           contexts: {
                             nodes: [
                               checkRun({
@@ -3316,6 +3334,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
                         commit: {
                           statusCheckRollup: {
                             state: "SUCCESS",
+                            checkCounts: {
+                              checkRunCountsByState: null,
+                              statusContextCountsByState: null,
+                            },
                             contexts: {
                               nodes: [checkRun({ name: "first", conclusion: "SUCCESS" })],
                               pageInfo: { hasNextPage: true, endCursor: "c1" },
@@ -3380,22 +3402,44 @@ layer("GitHubPullRequestApi.layer", (it) => {
       ...suffix,
     ],
   });
-  const aggregateOnly = (state: string) =>
+  const aggregateOnly = (
+    state: string,
+    checkCounts: {
+      readonly checkRunCountsByState: ReadonlyArray<{
+        readonly state: string;
+        readonly count: number;
+      }> | null;
+      readonly statusContextCountsByState: ReadonlyArray<{
+        readonly state: string;
+        readonly count: number;
+      }> | null;
+    } = { checkRunCountsByState: null, statusContextCountsByState: null },
+  ) =>
     coreResponse({
       body: "Keep the description",
       labels: { nodes: [{ name: "bug", color: "ff0000", description: null }] },
-      commits: { nodes: [{ commit: { statusCheckRollup: { state } } }] },
+      commits: { nodes: [{ commit: { statusCheckRollup: { state, checkCounts } } }] },
     });
 
   it.effect.each([
     { name: "contexts", state: "SUCCESS", status: "success", checksState: "passing" },
+    {
+      name: "all-skipped-success",
+      state: "SUCCESS",
+      checkCounts: {
+        checkRunCountsByState: [{ state: "SKIPPED", count: 1 }],
+        statusContextCountsByState: null,
+      },
+      status: "skipped",
+      checksState: null,
+    },
     { name: "each-context", state: "FAILURE", status: "failure", checksState: "failing" },
     { name: "with-reviewer", state: "PENDING", status: "pending", checksState: "pending" },
     { name: "http-403", state: "SUCCESS", status: "success", checksState: "passing" },
     { name: "later-page", state: "FAILURE", status: "failure", checksState: "failing" },
   ])(
     "keeps the detail when check contexts are refused: $name",
-    ({ name, state, status, checksState }) =>
+    ({ name, state, checkCounts, status, checksState }) =>
       Effect.gen(function* () {
         const refusal = {
           data: null,
@@ -3414,6 +3458,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
                   commit: {
                     statusCheckRollup: {
                       state,
+                      checkCounts: {
+                        checkRunCountsByState: null,
+                        statusContextCountsByState: null,
+                      },
                       contexts: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "c1" } },
                     },
                   },
@@ -3428,7 +3476,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
             output(encodeJson(refusal), false, false, {}, name === "http-403" ? 403 : 200),
           ),
         );
-        mockedExecute.mockReturnValue(Effect.succeed(output(encodeJson(aggregateOnly(state)))));
+        mockedExecute.mockReturnValue(
+          Effect.succeed(output(encodeJson(aggregateOnly(state, checkCounts)))),
+        );
         const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
         const input = {
           ...pullRequestInput,
