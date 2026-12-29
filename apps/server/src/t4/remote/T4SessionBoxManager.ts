@@ -1487,7 +1487,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const awsDriver = options.awsDriver ?? createDefaultAwsDriver(getConfig);
   const previewProxyDriver = options.previewProxyDriver ?? defaultPreviewProxyDriver;
   const healthPollIntervalMs = options.healthPollIntervalMs ?? 500;
-  const healthTimeoutMs = options.healthTimeoutMs ?? 90_000;
+  const healthTimeoutMs = options.healthTimeoutMs ?? 180_000;
   const slotWaitTimeoutMs = options.slotWaitTimeoutMs ?? 60_000;
   const slotPollIntervalMs = options.slotPollIntervalMs ?? 500;
 

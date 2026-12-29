@@ -1,6 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- temp dirs & Ed25519 keys for live mock agent tests.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -423,4 +425,84 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
         );
       }),
   );
+
+  it("routes requestRaw through the HTTP CONNECT tunnel instead of dialing host:port directly", async () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-connect-"));
+    const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
+    const agent = await startMockSessionAgent({
+      boxId: "box-tr-connect",
+      client: "usa-rs",
+      publicKey: pair.publicKey,
+      fsRoot: NodePath.join(tmp, "box-root"),
+    });
+
+    const connectTargets: Array<string> = [];
+    let bytesUp = 0;
+    let bytesDown = 0;
+    const responseChunks: Array<Buffer> = [];
+    const openSockets = new Set<NodeNet.Socket>();
+    const proxy = NodeHttp.createServer((_req, res) => {
+      res.writeHead(405);
+      res.end();
+    });
+    proxy.on("connect", (req, clientSocket: NodeNet.Socket, head) => {
+      connectTargets.push(req.url ?? "");
+      openSockets.add(clientSocket);
+      clientSocket.on("close", () => openSockets.delete(clientSocket));
+      const upstream = NodeNet.connect(agent.port, "127.0.0.1", () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.byteLength > 0) {
+          bytesUp += head.byteLength;
+          upstream.write(head);
+        }
+        clientSocket.on("data", (chunk: Buffer) => {
+          bytesUp += chunk.byteLength;
+        });
+        upstream.on("data", (chunk: Buffer) => {
+          bytesDown += chunk.byteLength;
+          responseChunks.push(chunk);
+        });
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      openSockets.add(upstream);
+      upstream.on("close", () => {
+        openSockets.delete(upstream);
+        clientSocket.destroy();
+      });
+      clientSocket.on("close", () => upstream.destroy());
+      upstream.on("error", () => clientSocket.destroy());
+      clientSocket.on("error", () => upstream.destroy());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const proxyAddr = proxy.address() as NodeNet.AddressInfo;
+
+    try {
+      const unreachableRelayTarget: SessionBoxTarget = {
+        boxId: "box-tr-connect",
+        client: "usa-rs",
+        // TEST-NET-2 (RFC 5737): directly unreachable so dialing host:port bypasses fail.
+        privateIp: "198.51.100.1",
+        directEndpoint: null,
+        relayProxyUrl: `http://127.0.0.1:${proxyAddr.port}`,
+        privateKey: pair.privateKey,
+        agentPort: 7051,
+      };
+
+      const health = await agentHealth(unreachableRelayTarget, 2_000);
+      expect(health.ok).toBe(true);
+      expect(health.boxId).toBe("box-tr-connect");
+      expect(connectTargets).toEqual(["198.51.100.1:7051"]);
+      expect(bytesUp).toBeGreaterThan(0);
+      expect(bytesDown).toBeGreaterThan(0);
+      expect(Buffer.concat(responseChunks).toString("latin1")).toMatch(/^HTTP\/1\.1 200 /);
+    } finally {
+      for (const sock of openSockets) sock.destroy();
+      openSockets.clear();
+      proxy.closeAllConnections();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await agent.close();
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
