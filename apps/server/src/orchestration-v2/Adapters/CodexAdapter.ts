@@ -13,7 +13,10 @@ import {
   revertCodexThreadFromKnownTurns,
 } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
-import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import {
+  makeProviderTextDeltaCoalescer,
+  resolveTextDeltaFlushIntervalMs,
+} from "./ProviderTextDeltaCoalescer.ts";
 import {
   offerablePromptSuggestion,
   PROMPT_SUGGESTION_INSTRUCTION,
@@ -4941,7 +4944,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           { turnId: string; nativeItemId: string; stream: "summary" | "content"; index: number }
         >();
         const reasoningDeltas = yield* makeProviderTextDeltaCoalescer({
-          flushIntervalMs: CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS,
+          flushIntervalMs: resolveTextDeltaFlushIntervalMs(CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS),
           emit:
             /* Provider events include streaming deltas; avoid a span for each update. */
             Effect.fnUntraced(function* (update) {
@@ -5027,7 +5030,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         });
 
         const agentMessageDeltas = yield* makeProviderTextDeltaCoalescer({
-          flushIntervalMs: CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS,
+          flushIntervalMs: resolveTextDeltaFlushIntervalMs(CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS),
           emit:
             /* Provider events include streaming deltas; avoid a span for each update. */
             Effect.fnUntraced(function* (update) {

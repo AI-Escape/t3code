@@ -36,6 +36,26 @@ interface BufferedProviderText {
   dirty: boolean;
 }
 
+const MIN_TEXT_DELTA_FLUSH_MS = 10;
+const MAX_TEXT_DELTA_FLUSH_MS = 2_000;
+const DEFAULT_TEXT_DELTA_FLUSH_MS = 50;
+
+/**
+ * t4 fork (AI-767): parses `T4_TEXT_DELTA_FLUSH_MS` as a finite integer clamped to `10..2000`,
+ * falling back to `defaultMs` (50 ms) when unset or non-integer so upstream tests stay unchanged.
+ */
+export function resolveTextDeltaFlushIntervalMs(
+  defaultMs = DEFAULT_TEXT_DELTA_FLUSH_MS,
+  raw = process.env.T4_TEXT_DELTA_FLUSH_MS,
+): number {
+  if (raw === undefined) return defaultMs;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return defaultMs;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) return defaultMs;
+  return Math.min(MAX_TEXT_DELTA_FLUSH_MS, Math.max(MIN_TEXT_DELTA_FLUSH_MS, parsed));
+}
+
 function providerTextBufferKey(turnId: string, itemId: string): string {
   return `${turnId}\u0000${itemId}`;
 }

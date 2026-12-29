@@ -42,6 +42,7 @@ import {
   shouldPublishShellApplicationEvent,
   skipUnchangedThreadShells,
   toShellApplicationEvent,
+  trimActivePullRequests,
 } from "./ShellStream.ts";
 
 const emptyShellSnapshot = {
@@ -1363,4 +1364,138 @@ describe("diffThreadShell and applyShellStreamWireOptions", () => {
         ]);
       }),
   );
+});
+
+describe("AI-767 shell trims", () => {
+  it("keeps failed usage_limit subagents and their subagent ancestors when omitting idle subagents", () => {
+    const idleDefaults = {
+      activityRunStatus: null,
+      pendingRuntimeRequest: null,
+      pendingBackgroundTasks: [] as Array<never>,
+    };
+    const root = shellFixture({
+      ...idleDefaults,
+      id: ThreadId.make("root"),
+      status: "completed",
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: ThreadId.make("root"),
+      },
+    });
+    const midSub = shellFixture({
+      ...idleDefaults,
+      id: ThreadId.make("mid-sub"),
+      status: "completed",
+      lineage: {
+        parentThreadId: root.id,
+        relationshipToParent: "subagent",
+        rootThreadId: root.id,
+      },
+    });
+    const limitedLeaf = shellFixture({
+      ...idleDefaults,
+      id: ThreadId.make("limited-leaf"),
+      status: "failed",
+      lastErrorClass: "usage_limit",
+      lineage: {
+        parentThreadId: midSub.id,
+        relationshipToParent: "subagent",
+        rootThreadId: root.id,
+      },
+    });
+    const otherFailedSub = shellFixture({
+      ...idleDefaults,
+      id: ThreadId.make("other-failed-sub"),
+      status: "failed",
+      lastErrorClass: "provider_error",
+      lineage: {
+        parentThreadId: root.id,
+        relationshipToParent: "subagent",
+        rootThreadId: root.id,
+      },
+    });
+    const idleSub = shellFixture({
+      ...idleDefaults,
+      id: ThreadId.make("idle-sub"),
+      status: "completed",
+      lineage: {
+        parentThreadId: root.id,
+        relationshipToParent: "subagent",
+        rootThreadId: root.id,
+      },
+    });
+
+    const kept = omitIdleSubagentShells([root, midSub, limitedLeaf, otherFailedSub, idleSub]);
+    expect(kept.map((t) => t.id)).toEqual([root.id, midSub.id, limitedLeaf.id]);
+  });
+
+  it("trimActivePullRequests keeps open and actively watched PR links while dropping merged/closed unwatched links and endedWatch", () => {
+    const watch = {
+      startedAt: DateTime.makeUnsafe(1_000),
+      fingerprint: "fp-1",
+    };
+    const prBase = {
+      host: "github.com",
+      repository: "AI-Escape/t4",
+      url: "https://github.com/AI-Escape/t4/pull/1",
+      source: "agent" as const,
+      linkedAt: DateTime.makeUnsafe(1_000),
+      stack: null,
+    };
+    const openWithEndedWatch = {
+      ...prBase,
+      number: 101,
+      snapshot: {
+        title: "Open PR",
+        state: "open" as const,
+        draft: false,
+        url: "https://github.com/AI-Escape/t4/pull/101",
+      },
+      endedWatch: watch,
+    };
+    const watchedMerged = {
+      ...prBase,
+      number: 102,
+      snapshot: {
+        title: "Watched merged PR",
+        state: "merged" as const,
+        draft: false,
+        url: "https://github.com/AI-Escape/t4/pull/102",
+      },
+      watch,
+      endedWatch: watch,
+    };
+    const unwatchedMerged = {
+      ...prBase,
+      number: 103,
+      snapshot: {
+        title: "Historical merged PR",
+        state: "merged" as const,
+        draft: false,
+        url: "https://github.com/AI-Escape/t4/pull/103",
+      },
+      endedWatch: watch,
+    };
+    const unwatchedClosed = {
+      ...prBase,
+      number: 104,
+      snapshot: {
+        title: "Historical closed PR",
+        state: "closed" as const,
+        draft: false,
+        url: "https://github.com/AI-Escape/t4/pull/104",
+      },
+    };
+    const thread = shellFixture({
+      id: ThreadId.make("pr-thread"),
+      pullRequests: [openWithEndedWatch, watchedMerged, unwatchedMerged, unwatchedClosed] as never,
+    });
+
+    const [trimmed] = trimActivePullRequests([thread]);
+    expect(trimmed?.pullRequests?.map((l) => l.number)).toEqual([101, 102]);
+    expect(trimmed?.pullRequests?.[0]?.endedWatch).toBeUndefined();
+    expect(trimmed?.pullRequests?.[1]?.watch).toEqual(watch);
+    expect(trimmed?.pullRequests?.[1]?.endedWatch).toBeUndefined();
+  });
 });

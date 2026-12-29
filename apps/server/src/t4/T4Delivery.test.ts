@@ -518,4 +518,78 @@ describe("idempotencyKey", () => {
         assert.instanceOf(exhausted.cause, Orchestrator.OrchestratorCommandPreviouslyRejectedError);
       }),
   );
+
+  it.effect(
+    "allows follow-up delivery to an archived subagent while its parent is open, but still refuses when the parent is archived",
+    () =>
+      Effect.gen(function* () {
+        const openParent = {
+          ...running,
+          id: ThreadId.make("t4-open-parent"),
+          archivedAt: null,
+        };
+        const archivedParent = {
+          ...running,
+          id: ThreadId.make("t4-archived-parent"),
+          archivedAt: running.createdAt,
+        };
+        const subOfOpen = {
+          ...running,
+          id: ThreadId.make("t4-sub-of-open"),
+          archivedAt: running.createdAt,
+          lineage: {
+            parentThreadId: openParent.id,
+            relationshipToParent: "subagent" as const,
+            rootThreadId: openParent.id,
+          },
+        };
+        const subOfArchived = {
+          ...running,
+          id: ThreadId.make("t4-sub-of-archived"),
+          archivedAt: running.createdAt,
+          lineage: {
+            parentThreadId: archivedParent.id,
+            relationshipToParent: "subagent" as const,
+            rootThreadId: archivedParent.id,
+          },
+        };
+        const delivered: string[] = [];
+        const testLayer = T4Delivery.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: (id) =>
+                  Effect.succeed(
+                    id === openParent.id
+                      ? openParent
+                      : id === archivedParent.id
+                        ? archivedParent
+                        : id === subOfOpen.id
+                          ? subOfOpen
+                          : id === subOfArchived.id
+                            ? subOfArchived
+                            : null,
+                  ),
+                sendToThread: (input) =>
+                  Effect.sync(() => {
+                    delivered.push(input.threadId);
+                    return { delivery: "started" } as never;
+                  }),
+              }),
+              Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        const svc = yield* T4Delivery.T4Delivery.pipe(Effect.provide(testLayer));
+        const ok = yield* svc.deliver({ target: subOfOpen, text: "Follow-up" });
+        assert.equal(ok.delivery, "started");
+        assert.deepEqual(delivered, [subOfOpen.id]);
+
+        const refused = yield* Effect.flip(
+          svc.deliver({ target: subOfArchived, text: "Follow-up to closed family" }),
+        );
+        assert.instanceOf(refused.cause, ThreadManagement.ThreadManagementThreadArchivedError);
+      }),
+  );
 });

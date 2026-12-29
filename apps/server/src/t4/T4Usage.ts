@@ -45,22 +45,23 @@ import {
   priceUsage,
   type RateTable,
 } from "../usage/usagePricing.ts";
-import {
-  decodeScanCache,
-  makeScanCacheWriter,
-  SCAN_CACHE_FILE_NAME,
-  type CachedFile,
-  type ScanCache,
-} from "../usage/usageScanCache.ts";
+import { decodeScanCache, SCAN_CACHE_FILE_NAME, type CachedFile } from "../usage/usageScanCache.ts";
 import { listTranscriptFiles, readTranscriptRecords } from "../usage/usageTranscriptReader.ts";
 import * as T4Store from "./T4Store.ts";
+import {
+  migrateJsonUsageCacheIfNeeded,
+  removeObsoleteUpstreamUsageCaches,
+  T4UsageStore,
+  USAGE_DB_FILE_NAME,
+  type IngestRemoteResult,
+  type UsageFileMeta,
+} from "./T4UsageStore.ts";
 
 const LITELLM_RATES_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const LITELLM_RATES_API_URL =
   "https://api.github.com/repos/BerriAI/litellm/contents/model_prices_and_context_window.json?ref=main";
 
-const SCOPED_CACHE_FILE_NAME = "t4-usage-scan-cache-v1.json";
 const RATES_CACHE_FILE_NAME = "usage-model-rates.json";
 const RATES_TTL_MS = 24 * 60 * 60 * 1000;
 const RATES_REFRESH_FLOOR_MS = 60 * 1000;
@@ -1653,27 +1654,22 @@ const FORMATS: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>> = 
   ["codex", codexUsageFormat],
 ]);
 
-interface CwdCacheEntry {
-  readonly s: number;
-  readonly m: number;
-  readonly cwd: string | null;
-}
+class T4UsageMigrationError extends Schema.TaggedError<T4UsageMigrationError>()(
+  "T4UsageMigrationError",
+  { cause: Schema.Defect() },
+) {}
 
-function parseJsonObject(raw: string): Record<string, unknown> | null {
-  try {
-    const val: unknown = JSON.parse(raw);
-    return val && typeof val === "object" && !Array.isArray(val)
-      ? (val as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+export interface IngestUsageInput {
+  readonly sourceKey: string;
+  readonly provider: "claude" | "codex" | "antigravity";
+  readonly records: readonly UsageRecord[];
 }
 
 export class T4Usage extends Context.Service<
   T4Usage,
   {
     readonly readUsage: (input: UsageQueryInput) => Effect.Effect<T4UsageReport>;
+    readonly ingestUsage: (input: IngestUsageInput) => Effect.Effect<IngestRemoteResult>;
   }
 >()("t3/t4/T4Usage") {}
 
@@ -1689,17 +1685,19 @@ const make = Effect.gen(function* () {
   const env = yield* HostProcess.Environment;
 
   const ratesCachePath = path.join(config.stateDir, RATES_CACHE_FILE_NAME);
-  const scopedCachePath = path.join(config.stateDir, SCOPED_CACHE_FILE_NAME);
+  const usageDbPath = path.join(config.stateDir, USAGE_DB_FILE_NAME);
   const sharedUpstreamCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
 
-  const fileCache: ScanCache = new Map();
-  const cwdCache = new Map<string, CwdCacheEntry>();
+  let usageStore: T4UsageStore | null = null;
+  let upstreamSeedChecked = false;
   const antigravityCache = makeAntigravityUsageCache();
-  let cacheLoaded = false;
-  let cacheDirty = false;
-  const cacheLoadLock = yield* Semaphore.make(1);
-  const persistLock = yield* Semaphore.make(1);
-  const writeScanCache = makeScanCacheWriter();
+  const storeLoadLock = yield* Semaphore.make(1);
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      usageStore?.close();
+      usageStore = null;
+    }),
+  );
 
   let rates: RateTable = new Map();
   let ratesFetchedAtMs: number | null = null;
@@ -2025,21 +2023,61 @@ const make = Effect.gen(function* () {
     } satisfies ClientAttribution;
   });
 
-  const ensureCacheLoaded = (attribution: ClientAttribution) =>
-    cacheLoadLock.withPermit(
+  const parseJsonObject = (raw: string): Record<string, unknown> | null => {
+    try {
+      const val: unknown = JSON.parse(raw);
+      return val && typeof val === "object" && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const ensureStoreOpen = (attribution?: ClientAttribution) =>
+    storeLoadLock.withPermit(
       Effect.gen(function* () {
-        if (cacheLoaded) return;
-        cacheLoaded = true;
-        const loadFrom = (filePath: string, filterToClient: boolean) =>
-          Effect.promise(async () => {
-            try {
-              const raw = await NodeFSP.readFile(filePath, "utf8");
-              const parsed = parseJsonObject(raw);
-              if (!parsed) return 0;
-              const decoded = decodeScanCache(parsed, FORMATS);
-              let added = 0;
-              for (const [fp, entry] of decoded) {
-                if (filterToClient) {
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        if (usageStore === null) {
+          const migration = yield* Effect.try({
+            try: () =>
+              migrateJsonUsageCacheIfNeeded({
+                stateDir: config.stateDir,
+                formats: FORMATS,
+                nowIso,
+              }),
+            catch: (cause) => new T4UsageMigrationError({ cause }),
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("t4: failed to migrate legacy usage JSON cache", {
+                cause: error.cause,
+              }).pipe(Effect.as(null)),
+            ),
+          );
+          if (migration !== null) {
+            yield* Effect.logInfo("t4: migrated legacy usage JSON cache to SQLite", {
+              files: migration.fileCount,
+              records: migration.recordCount,
+              totalTokens: migration.totalTokens.toString(),
+              removedObsoleteCaches: migration.removedObsoleteCaches.length,
+            });
+          }
+          usageStore = new T4UsageStore(usageDbPath);
+        }
+
+        if (attribution !== undefined && !upstreamSeedChecked) {
+          upstreamSeedChecked = true;
+          if (usageStore.listFiles().length === 0 && NodeFS.existsSync(sharedUpstreamCachePath)) {
+            const activeStore = usageStore;
+            yield* Effect.promise(async () => {
+              try {
+                const raw = await NodeFSP.readFile(sharedUpstreamCachePath, "utf8");
+                const parsed = parseJsonObject(raw);
+                if (!parsed) return;
+                const decoded = decodeScanCache(parsed, FORMATS);
+                const entries: Array<readonly [string, CachedFile]> = [];
+                const cwds = new Map<string, string | null>();
+                for (const [fp, entry] of decoded) {
                   let match = classifyTranscriptFile(entry.provider, fp, attribution);
                   if (!match.matched) {
                     const firstSid = entry.records[0]?.sessionId ?? entry.tailRecords[0]?.sessionId;
@@ -2050,99 +2088,90 @@ const make = Effect.gen(function* () {
                   if (!match.matched) {
                     if (!match.needsCwdProbe) continue;
                     const cwd = await probeCodexRolloutCwd(fp);
-                    cwdCache.set(fp, { s: entry.size, m: entry.mtimeMs, cwd });
+                    activeStore.upsertCwdProbe(fp, entry.size, entry.mtimeMs, cwd, nowIso);
                     if (!matchWorkspaceRoot(cwd, attribution.workspaceRoots)) continue;
+                    cwds.set(fp, cwd);
                   }
+                  entries.push([fp, entry]);
                 }
-                fileCache.set(fp, entry);
-                added += 1;
-              }
-              const savedCwds = parsed["codexCwds"];
-              if (!filterToClient && savedCwds && typeof savedCwds === "object") {
-                for (const [fp, val] of Object.entries(savedCwds as Record<string, unknown>)) {
-                  if (!val || typeof val !== "object") continue;
-                  const rec = val as Partial<CwdCacheEntry>;
-                  if (
-                    typeof rec.s === "number" &&
-                    typeof rec.m === "number" &&
-                    (typeof rec.cwd === "string" || rec.cwd === null)
-                  ) {
-                    cwdCache.set(fp, { s: rec.s, m: rec.m, cwd: rec.cwd });
-                  }
+                if (entries.length > 0) {
+                  activeStore.seedFromCachedFiles(entries, cwds, nowIso);
                 }
+                removeObsoleteUpstreamUsageCaches(config.stateDir);
+              } catch {
+                // Best-effort one-time warm seed.
               }
-              return added;
-            } catch {
-              return -1;
-            }
-          });
-
-        const scoped = yield* loadFrom(scopedCachePath, false);
-        if (scoped === -1) {
-          // One-time warm seed from T3's existing usage-scan-cache-v17.json if present (keeping ONLY this client's files).
-          const seeded = yield* loadFrom(sharedUpstreamCachePath, true);
-          if (seeded > 0) cacheDirty = true;
+            });
+          }
         }
+        return usageStore;
       }),
     );
 
-  const persistCache = persistLock.withPermit(
-    Effect.gen(function* () {
-      if (!cacheDirty) return;
-      cacheDirty = false;
-      const cwds = Object.fromEntries(cwdCache);
-      const chunks = writeScanCache(fileCache, { codexCwds: cwds });
-      yield* writeAtomic(scopedCachePath, chunks).pipe(
-        Effect.catchCause(() =>
-          Effect.sync(() => {
-            cacheDirty = true;
-          }),
-        ),
-      );
-    }),
-  );
-
-  const readFileIncremental = async (
+  const syncFileIncremental = async (
+    activeStore: T4UsageStore,
+    existing: UsageFileMeta | undefined,
     filePath: string,
     size: number,
     mtimeMs: number,
     provider: UsageProviderKind,
     format: TranscriptUsageFormat<unknown>,
-  ): Promise<readonly UsageRecord[]> => {
-    const cached = fileCache.get(filePath);
+    codexCwd: string | null | undefined,
+    nowIso: string,
+  ): Promise<void> => {
     if (
-      cached &&
-      cached.size === size &&
-      cached.mtimeMs === mtimeMs &&
-      cached.provider === provider
+      existing &&
+      existing.origin === "local-scan" &&
+      existing.size === size &&
+      existing.mtimeMs === mtimeMs &&
+      existing.provider === provider
     ) {
-      return cached.tailRecords.length === 0
-        ? cached.records
-        : [...cached.records, ...cached.tailRecords];
+      return;
     }
     const resumeFrom =
-      cached && cached.provider === provider && size > cached.size ? cached.position : undefined;
+      existing &&
+      existing.origin === "local-scan" &&
+      existing.provider === provider &&
+      existing.size >= 0 &&
+      size > existing.size
+        ? {
+            ...(existing.fileId === undefined ? {} : { fileId: existing.fileId }),
+            resumeOffset: existing.byteOffset,
+            guardLength: existing.guardLen,
+            guardHash: existing.guardHash,
+            state: existing.parserState,
+          }
+        : undefined;
     const parsed = await readTranscriptRecords(filePath, format, resumeFrom);
-    if (parsed === null) {
-      return cached?.provider === provider ? [...cached.records, ...cached.tailRecords] : [];
+    if (parsed === null) return;
+    if (parsed.resumed && existing) {
+      activeStore.appendFileRecords({
+        path: filePath,
+        provider,
+        size,
+        mtimeMs,
+        position: parsed.position,
+        appendedRecords: parsed.records,
+        tailRecords: parsed.tailRecords,
+        malformedRecords: [...existing.malformedTimestamps, ...parsed.malformedRecords],
+        ...(codexCwd === undefined ? {} : { codexCwd }),
+        nowIso,
+      });
+    } else {
+      activeStore.replaceFileRecords({
+        path: filePath,
+        provider,
+        size,
+        mtimeMs,
+        position: parsed.position,
+        records: parsed.records,
+        tailRecords: parsed.tailRecords,
+        malformedRecords: parsed.malformedRecords,
+        ...(codexCwd === undefined ? {} : { codexCwd }),
+        origin: "local-scan",
+        nowIso,
+      });
     }
-    const nextEntry: CachedFile = {
-      size,
-      mtimeMs,
-      provider,
-      records: parsed.resumed && cached ? [...cached.records, ...parsed.records] : parsed.records,
-      tailRecords: parsed.tailRecords,
-      malformedRecords:
-        parsed.resumed && cached
-          ? [...cached.malformedRecords, ...parsed.malformedRecords]
-          : parsed.malformedRecords,
-      position: parsed.position,
-    };
-    fileCache.set(filePath, nextEntry);
-    cacheDirty = true;
-    return nextEntry.tailRecords.length === 0
-      ? nextEntry.records
-      : [...nextEntry.records, ...nextEntry.tailRecords];
   };
 
   const scanFresh = Effect.fn("T4Usage.scanFresh")(function* (
@@ -2150,8 +2179,11 @@ const make = Effect.gen(function* () {
     window: ResolvedWindow,
   ) {
     const startedMs = yield* Clock.currentTimeMillis;
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
     const attribution = yield* loadAttribution();
-    yield* Effect.all([ensureCacheLoaded(attribution), ensureRates(false)], { concurrency: 2 });
+    const [activeStore] = yield* Effect.all([ensureStoreOpen(attribution), ensureRates(false)], {
+      concurrency: 2,
+    });
 
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
     const windowStartMs =
@@ -2162,10 +2194,7 @@ const make = Effect.gen(function* () {
     const claudeDir = path.resolve(claudeHome, "projects");
     const codexDir = path.resolve(codexHome, "sessions");
 
-    const attributedFiles: AttributedFileRecords[] = [];
-    let legacyCwdMatches = 0;
-
-    // 1. Scan Claude + Codex transcript dirs filtered strictly to this client's files.
+    // 1. Incrementally scan live Claude + Codex transcripts into t4-usage.sqlite.
     const scanProviderDir = (
       provider: "claude" | "codex",
       dir: string,
@@ -2174,26 +2203,30 @@ const make = Effect.gen(function* () {
       Effect.promise(async () => {
         if (!NodeFS.existsSync(dir)) return;
         const listed = await listTranscriptFiles([dir], windowStartMs);
-        const livePaths = new Set<string>();
+        const existingByPath = new Map(
+          activeStore.listFiles(provider).map((entry) => [entry.path, entry] as const),
+        );
         const targets: Array<{
           path: string;
           size: number;
           mtimeMs: number;
-          match: Extract<FileMatch, { matched: true }>;
+          existing: UsageFileMeta | undefined;
+          codexCwd: string | null | undefined;
         }> = [];
 
         for (const file of listed.files) {
+          const existing = existingByPath.get(file.path);
+          let codexCwd: string | null | undefined = existing?.codexCwd;
           let match = classifyTranscriptFile(provider, file.path, attribution);
           if (!match.matched && match.needsCwdProbe) {
-            const prev = cwdCache.get(file.path);
             let cwd: string | null;
-            if (prev && prev.s === file.size && prev.m === file.mtimeMs) {
-              cwd = prev.cwd;
+            if (existing && existing.size === file.size && existing.mtimeMs === file.mtimeMs) {
+              cwd = existing.codexCwd;
             } else {
               cwd = await probeCodexRolloutCwd(file.path);
-              cwdCache.set(file.path, { s: file.size, m: file.mtimeMs, cwd });
-              cacheDirty = true;
+              activeStore.upsertCwdProbe(file.path, file.size, file.mtimeMs, cwd, nowIso);
             }
+            codexCwd = cwd;
             const rootHit = matchWorkspaceRoot(cwd, attribution.workspaceRoots);
             if (rootHit) {
               match = {
@@ -2204,84 +2237,49 @@ const make = Effect.gen(function* () {
             }
           }
           if (!match.matched) continue;
-          livePaths.add(file.path);
-          if (match.legacyCwd) legacyCwdMatches += 1;
-          targets.push({ path: file.path, size: file.size, mtimeMs: file.mtimeMs, match });
+          if (
+            existing &&
+            existing.origin === "local-scan" &&
+            existing.size === file.size &&
+            existing.mtimeMs === file.mtimeMs &&
+            existing.provider === provider
+          ) {
+            continue;
+          }
+          targets.push({
+            path: file.path,
+            size: file.size,
+            mtimeMs: file.mtimeMs,
+            existing,
+            codexCwd,
+          });
         }
 
-        const results: Array<AttributedFileRecords | undefined> = Array.from({
-          length: targets.length,
-        });
         let cursor = 0;
         const worker = async () => {
           while (cursor < targets.length) {
             const idx = cursor++;
             const t = targets[idx]!;
-            const recs = await readFileIncremental(t.path, t.size, t.mtimeMs, provider, format);
-            if (recs.length === 0) continue;
-            results[idx] = {
+            await syncFileIncremental(
+              activeStore,
+              t.existing,
+              t.path,
+              t.size,
+              t.mtimeMs,
               provider,
-              filePath: t.path,
-              records: recs,
-              ...(t.match.fallbackThreadId !== undefined
-                ? { fallbackThreadId: t.match.fallbackThreadId }
-                : {}),
-              ...(t.match.fallbackProject !== undefined
-                ? { fallbackProject: t.match.fallbackProject }
-                : {}),
-              ...(t.match.forceSubagentKind !== undefined
-                ? { forceSubagentKind: t.match.forceSubagentKind }
-                : {}),
-            };
+              format,
+              t.codexCwd,
+              nowIso,
+            );
           }
         };
         // oxlint-disable-next-line effecttsgo/promise-all-in-effect -- fixed worker pool capped at TRANSCRIPT_READ_CONCURRENCY inside Effect.promise.
         await Promise.all(
           Array.from({ length: Math.min(TRANSCRIPT_READ_CONCURRENCY, targets.length) }, worker),
         );
-        for (const item of results) {
-          if (item) attributedFiles.push(item);
-        }
-
-        // Retained deleted transcripts already in this client's scoped cache
-        for (const [fp, entry] of fileCache) {
-          if (entry.provider !== provider || entry.mtimeMs < windowStartMs || livePaths.has(fp)) {
-            continue;
-          }
-          let match = classifyTranscriptFile(provider, fp, attribution);
-          if (!match.matched && match.needsCwdProbe) {
-            const rootHit = matchWorkspaceRoot(cwdCache.get(fp)?.cwd, attribution.workspaceRoots);
-            if (rootHit) {
-              match = {
-                matched: true,
-                fallbackProject: { id: rootHit.projectId, title: rootHit.projectTitle },
-              };
-            }
-          }
-          if (!match.matched) continue;
-          const recs =
-            entry.tailRecords.length === 0
-              ? entry.records
-              : [...entry.records, ...entry.tailRecords];
-          if (recs.length === 0) continue;
-          attributedFiles.push({
-            provider,
-            filePath: fp,
-            records: recs,
-            ...(match.fallbackThreadId !== undefined
-              ? { fallbackThreadId: match.fallbackThreadId }
-              : {}),
-            ...(match.fallbackProject !== undefined
-              ? { fallbackProject: match.fallbackProject }
-              : {}),
-            ...(match.forceSubagentKind !== undefined
-              ? { forceSubagentKind: match.forceSubagentKind }
-              : {}),
-          });
-        }
       });
 
-    // 2. Scan THIS client's Antigravity profile conversation DBs (already isolated per client).
+    // 2. Scan THIS client's Antigravity profile conversation DBs and persist into t4-usage.sqlite.
     const scanAntigravity = Effect.gen(function* () {
       const profilesDir = path.join(config.stateDir, "providers", "antigravity");
       const profiles = yield* fileSystem
@@ -2302,20 +2300,43 @@ const make = Effect.gen(function* () {
         Effect.provideService(Path.Path, path),
         Effect.catchCause(() => Effect.succeed({ files: [], errors: [] })),
       );
-      for (const file of result.files) {
-        if (file.records.length === 0) continue;
-        const baseId = NodePath.basename(file.path, ".db");
-        const owner = attribution.sessions.get(baseId);
-        attributedFiles.push({
-          provider: "antigravity",
-          filePath: file.path,
-          records: file.records,
-          ...(owner ? { fallbackThreadId: owner.threadId } : {}),
-          ...(owner && owner.subagentKind !== "main"
-            ? { forceSubagentKind: owner.subagentKind }
-            : {}),
-        });
-      }
+      yield* Effect.sync(() => {
+        for (const file of result.files) {
+          if (file.records.length === 0) continue;
+          let size = 0;
+          let mtimeMs = 0;
+          try {
+            const st = NodeFS.statSync(file.path);
+            size = st.size;
+            mtimeMs = st.mtimeMs;
+          } catch {
+            for (const rec of file.records) {
+              if (rec.timestampMs > mtimeMs) mtimeMs = rec.timestampMs;
+            }
+          }
+          const existing = activeStore.getFile(file.path);
+          if (
+            existing &&
+            existing.origin === "local-scan" &&
+            existing.size === size &&
+            existing.mtimeMs === mtimeMs
+          ) {
+            continue;
+          }
+          activeStore.replaceFileRecords({
+            path: file.path,
+            provider: "antigravity",
+            size,
+            mtimeMs,
+            position: { resumeOffset: size, guardLength: 0, guardHash: 0, state: null },
+            records: file.records,
+            tailRecords: [],
+            malformedRecords: [],
+            origin: "local-scan",
+            nowIso,
+          });
+        }
+      });
     });
 
     yield* Effect.all(
@@ -2326,6 +2347,67 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: 3 },
     );
+
+    // 3. Read all local-scan + remote-ingest files in the window from t4-usage.sqlite.
+    const attributedFiles: AttributedFileRecords[] = [];
+    let legacyCwdMatches = 0;
+    const storedFiles = activeStore.readFilesWithRecordsSince(windowStartMs);
+    for (const stored of storedFiles) {
+      if (stored.records.length === 0) continue;
+      if (stored.origin === "remote-ingest") {
+        attributedFiles.push({
+          provider: stored.provider,
+          filePath: stored.path,
+          records: stored.records,
+        });
+        continue;
+      }
+      if (stored.provider === "antigravity") {
+        const baseId = NodePath.basename(stored.path, ".db");
+        const owner = attribution.sessions.get(baseId);
+        attributedFiles.push({
+          provider: "antigravity",
+          filePath: stored.path,
+          records: stored.records,
+          ...(owner ? { fallbackThreadId: owner.threadId } : {}),
+          ...(owner && owner.subagentKind !== "main"
+            ? { forceSubagentKind: owner.subagentKind }
+            : {}),
+        });
+        continue;
+      }
+      let match = classifyTranscriptFile(stored.provider, stored.path, attribution);
+      if (!match.matched && match.needsCwdProbe) {
+        const rootHit = matchWorkspaceRoot(stored.codexCwd, attribution.workspaceRoots);
+        if (rootHit) {
+          match = {
+            matched: true,
+            fallbackProject: { id: rootHit.projectId, title: rootHit.projectTitle },
+            legacyCwd: true,
+          };
+        }
+      }
+      if (!match.matched) {
+        const firstSid = stored.records[0]?.sessionId;
+        if (firstSid && attribution.sessions.has(firstSid)) {
+          match = { matched: true };
+        }
+      }
+      if (!match.matched) continue;
+      if (match.legacyCwd) legacyCwdMatches += 1;
+      attributedFiles.push({
+        provider: stored.provider,
+        filePath: stored.path,
+        records: stored.records,
+        ...(match.fallbackThreadId !== undefined
+          ? { fallbackThreadId: match.fallbackThreadId }
+          : {}),
+        ...(match.fallbackProject !== undefined ? { fallbackProject: match.fallbackProject } : {}),
+        ...(match.forceSubagentKind !== undefined
+          ? { forceSubagentKind: match.forceSubagentKind }
+          : {}),
+      });
+    }
 
     // Refresh LiteLLM rates once if an unlisted model appeared.
     const priceOverrides = settings
@@ -2353,7 +2435,7 @@ const make = Effect.gen(function* () {
 
     const finishedMs = yield* Clock.currentTimeMillis;
     const readAt = DateTime.formatIso(yield* DateTime.now);
-    const report = aggregateClientUsage({
+    return aggregateClientUsage({
       window,
       attribution,
       files: attributedFiles,
@@ -2367,11 +2449,6 @@ const make = Effect.gen(function* () {
       cached: false,
       legacyCwdMatches,
     });
-
-    if (cacheDirty) {
-      yield* Effect.forkDetach(persistCache);
-    }
-    return report;
   });
 
   const runSingleFlight = (key: string, input: UsageQueryInput, window: ResolvedWindow) =>
@@ -2431,7 +2508,22 @@ const make = Effect.gen(function* () {
     return yield* Deferred.await(deferred);
   });
 
-  return T4Usage.of({ readUsage });
+  const ingestUsage = Effect.fn("T4Usage.ingestUsage")(function* (input: IngestUsageInput) {
+    const activeStore = yield* ensureStoreOpen();
+    const nowMs = yield* Clock.currentTimeMillis;
+    const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+    const result = activeStore.ingestRemoteRecords({
+      sourceKey: input.sourceKey,
+      provider: input.provider,
+      records: input.records,
+      nowIso,
+      nowMs,
+    });
+    responseCache.clear();
+    return result;
+  });
+
+  return T4Usage.of({ readUsage, ingestUsage });
 });
 
 export const layer = Layer.effect(T4Usage, make);

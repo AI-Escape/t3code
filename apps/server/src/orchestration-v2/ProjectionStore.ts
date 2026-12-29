@@ -115,10 +115,13 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
+
+import * as T4ColdArchive from "../t4/T4ColdArchive.ts";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
@@ -721,6 +724,8 @@ export interface ActiveShellIndexEntry extends Pick<
 > {
   /** False only when no run, request, work item, or watch can make the shell live. */
   readonly mayBeLive: boolean;
+  /** t4 fork (AI-767): true when a usage-limit error item exists so failed subagents stay visible. */
+  readonly mayBeUsageLimited?: boolean;
   /** Whether it delegated a task to a linked environment, whose clients nest that task under it. */
   readonly hasRemoteTasks: boolean;
 }
@@ -13332,6 +13337,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         readonly pin_order_key: string | null;
         readonly snoozed_until: string | null;
         readonly may_be_live: number;
+        readonly may_be_usage_limited: number;
         readonly has_remote_tasks: number;
       }>`
         SELECT
@@ -13353,6 +13359,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           -- and pending background work. Each source is one list for the whole read, found
           -- through its partial index, so finished threads cost no lookups.
           (${mayBeLiveSql}) AS may_be_live,
+          -- t4 fork (AI-767): uses migration 099's partial index so failed usage-limit subagents
+          -- are never dropped before omitIdleSubagentShellsWith inspects their shell.
+          t.thread_id IN (
+            SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
+            WHERE failure.type = 'error' AND failure.status = 'failed'
+              AND CASE WHEN json_valid(failure.payload_json) THEN
+                json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
+                ELSE 0 END
+          ) AS may_be_usage_limited,
           -- One list for the whole read, found through the child_thread_id index. A lookup per
           -- thread would parse the payload of every subagent row.
           t.thread_id IN (
@@ -13388,6 +13403,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         pinOrderKey: row.pin_order_key,
         snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
         mayBeLive: row.may_be_live === 1,
+        mayBeUsageLimited: row.may_be_usage_limited === 1,
         hasRemoteTasks: row.has_remote_tasks === 1,
       }));
     }, Effect.mapError(shellSnapshotReadError));
@@ -13594,12 +13610,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(shellSnapshotReadError),
       );
 
+    const coldArchive = Option.getOrUndefined(
+      yield* Effect.serviceOption(T4ColdArchive.T4ColdArchive),
+    );
+    const hydrateIfCold = (threadId: ThreadId) =>
+      coldArchive === undefined
+        ? Effect.void
+        : coldArchive
+            .ensureHydrated(threadId)
+            .pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
+
     const readOnReader =
       <Args extends ReadonlyArray<unknown>, A, E, R>(
         method: (...args: Args) => Effect.Effect<A, E, R>,
       ) =>
       (...args: Args): Effect.Effect<A, E, R> =>
         method(...args).pipe(NodeSqliteClient.readOnly);
+
+    // t4 fork (AI-767): single-point transparent hydration for cold-archived threads BEFORE
+    // entering the read-only reader connection so INSERT OR IGNORE runs on the writer.
+    const readHydratedOnReader =
+      <Args extends readonly [ThreadId, ...ReadonlyArray<unknown>], A, E, R>(
+        method: (...args: Args) => Effect.Effect<A, E, R>,
+      ) =>
+      (...args: Args): Effect.Effect<A, E | ProjectionStoreReadError, R> =>
+        hydrateIfCold(args[0]).pipe(
+          Effect.andThen(method(...args).pipe(NodeSqliteClient.readOnly)),
+        );
 
     return {
       apply: (event) => apply(event),
@@ -13632,17 +13669,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
-      getThreadProjection: readOnReader(getThreadProjection),
-      getTurnStartContext: readOnReader(getTurnStartContext),
-      getHandoffItems: readOnReader(getHandoffItems),
-      sumTurnStartHistory: readOnReader(sumTurnStartHistory),
-      getTurnStartHistory: readOnReader(getTurnStartHistory),
-      getNodeErrorItems: readOnReader(getNodeErrorItems),
-      getProviderSwitchHistory: readOnReader(getProviderSwitchHistory),
-      getTurnItemTail: readOnReader(getTurnItemTail),
-      getInheritedBackgroundTurnItems: readOnReader(getInheritedBackgroundTurnItems),
-      getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
-      getRunningTurnContext: readOnReader(getRunningTurnContext),
+      getThreadProjection: readHydratedOnReader(getThreadProjection),
+      getTurnStartContext: readHydratedOnReader(getTurnStartContext),
+      getHandoffItems: readHydratedOnReader(getHandoffItems),
+      sumTurnStartHistory: readHydratedOnReader(sumTurnStartHistory),
+      getTurnStartHistory: readHydratedOnReader(getTurnStartHistory),
+      getNodeErrorItems: readHydratedOnReader(getNodeErrorItems),
+      getProviderSwitchHistory: readHydratedOnReader(getProviderSwitchHistory),
+      getTurnItemTail: readHydratedOnReader(getTurnItemTail),
+      getInheritedBackgroundTurnItems: (input) =>
+        hydrateIfCold(input.threadId).pipe(
+          Effect.andThen(getInheritedBackgroundTurnItems(input).pipe(NodeSqliteClient.readOnly)),
+        ),
+      getRuntimeRecoveryProjection: readHydratedOnReader(getRuntimeRecoveryProjection),
+      getRunningTurnContext: readHydratedOnReader(getRunningTurnContext),
       getThreadProviderContext: readOnReader(getThreadProviderContext),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),
@@ -13659,23 +13699,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getPendingMessageUserInputs: readOnReader(getPendingMessageUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),
-      getRunProviderRecords: readOnReader(getRunProviderRecords),
-      getRunCardRecords: readOnReader(getRunCardRecords),
-      isNodeStored: readOnReader(isNodeStored),
+      getRunProviderRecords: readHydratedOnReader(getRunProviderRecords),
+      getRunCardRecords: readHydratedOnReader(getRunCardRecords),
+      isNodeStored: (node) =>
+        hydrateIfCold(node.threadId).pipe(
+          Effect.andThen(isNodeStored(node).pipe(NodeSqliteClient.readOnly)),
+        ),
       getMessageCount: readOnReader(getMessageCount),
-      getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
+      getTranscriptByteFloor: readHydratedOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       findAppOwnedTaskThreadId: readOnReader(findAppOwnedTaskThreadId),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
-      getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
-      getTurnItem: readOnReader(getTurnItem),
+      getNextTurnItemOrdinal: readHydratedOnReader(getNextTurnItemOrdinal),
+      getTurnItem: (input) =>
+        hydrateIfCold(input.threadId).pipe(
+          Effect.andThen(getTurnItem(input).pipe(NodeSqliteClient.readOnly)),
+        ),
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),
-      getThreadRecords: (threadId, fields, filter) =>
-        getThreadRecords(threadId, fields, filter).pipe(NodeSqliteClient.readOnly),
+      getThreadRecords: (threadId, fields, filter) => {
+        const needsColdRows =
+          fields.some((field) => field === "nodes") ||
+          (fields.some((field) => field === "turnItems") &&
+            (filter?.turnItemTypes === undefined ||
+              filter.turnItemTypes.some((type) => type !== "user_input_request")));
+        return (needsColdRows ? hydrateIfCold(threadId) : Effect.void).pipe(
+          Effect.andThen(
+            getThreadRecords(threadId, fields, filter).pipe(NodeSqliteClient.readOnly),
+          ),
+        );
+      },
       getRuntimeRequest: readOnReader(getRuntimeRequest),
       getPlan: readOnReader(getPlan),
       getProviderControlContext: readOnReader(getProviderControlContext),
@@ -13683,10 +13739,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
-      getThreadSnapshot: readOnReader(getThreadSnapshot),
-      getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),
-      getTimelinePage: readOnReader(getTimelinePage),
-      getThreadHistoryPage: readOnReader(getThreadHistoryPage),
+      getThreadSnapshot: readHydratedOnReader(getThreadSnapshot),
+      getThreadSnapshotWindow: readHydratedOnReader(getThreadSnapshotWindow),
+      getTimelinePage: readHydratedOnReader(getTimelinePage),
+      getThreadHistoryPage: readHydratedOnReader(getThreadHistoryPage),
       searchThread: readOnReader(searchThread),
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),

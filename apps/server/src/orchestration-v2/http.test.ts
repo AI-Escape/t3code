@@ -1880,3 +1880,207 @@ it.effect(
       expect(start.items[0]?.sourceItemId).toBe("item:compat:u");
     }),
 );
+
+it.effect(
+  "GET /api/orchestration/shell supports ?activePullRequests=1 and keeps failed usage_limit subagents when ?omitIdleSubagents=1",
+  () =>
+    Effect.gen(function* () {
+      const { eventSink, handler } = yield* serveOrchestrationHttp(() => true);
+      const nowIso = "2026-09-29T00:00:00.000Z";
+      const watch = {
+        startedAt: nowIso,
+        headSha: "abc1234",
+        failedChecks: [] as Array<string>,
+        passed: false,
+        passedChecks: [] as Array<string>,
+        remarksThrough: nowIso,
+        remarkIds: [] as Array<string>,
+        conflicting: false,
+        wakes: 0,
+      };
+      const prBase = {
+        host: "github.com",
+        repository: "AI-Escape/t4",
+        url: "https://github.com/AI-Escape/t4/pull/1",
+        source: "agent" as const,
+        linkedAt: nowIso,
+        stack: null,
+      };
+      const parentThread = {
+        ...thread,
+        pullRequests: [
+          {
+            ...prBase,
+            number: 11,
+            snapshot: {
+              title: "Open PR",
+              state: "open" as const,
+              headBranch: "feat/open",
+              baseBranch: "main",
+              isDraft: false,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            },
+            endedWatch: watch,
+          },
+          {
+            ...prBase,
+            number: 12,
+            snapshot: {
+              title: "Merged unwatched PR",
+              state: "merged" as const,
+              headBranch: "feat/merged",
+              baseBranch: "main",
+              isDraft: false,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            },
+            endedWatch: watch,
+          },
+        ],
+      };
+      const limitedSubId = ThreadId.make("thread:subagent:usage-limited");
+      const idleSubId = ThreadId.make("thread:subagent:idle-done");
+      const limitedRunId = RunId.make("run:sub-limited");
+      const limitedNodeId = NodeId.make("node:sub-limited");
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("shell-ai767-parent-prs"),
+            type: "thread.pull-request-synced",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: parentThread,
+          },
+          {
+            id: EventId.make("shell-ai767-limited-sub"),
+            type: "thread.created",
+            threadId: limitedSubId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: limitedSubId,
+              title: "Usage Limited Subagent",
+              lineage: {
+                rootThreadId: thread.id,
+                parentThreadId: thread.id,
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+          {
+            id: EventId.make("shell-ai767-limited-run"),
+            type: "run.updated",
+            threadId: limitedSubId,
+            runId: limitedRunId,
+            occurredAt: now,
+            payload: {
+              id: limitedRunId,
+              threadId: limitedSubId,
+              ordinal: 1,
+              providerInstanceId: thread.providerInstanceId,
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:sub-limited"),
+              rootNodeId: limitedNodeId,
+              activeAttemptId: null,
+              status: "failed",
+              modelSelection: thread.modelSelection,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+              queuePosition: null,
+            },
+          },
+          {
+            id: EventId.make("shell-ai767-limited-err"),
+            type: "turn-item.updated",
+            threadId: limitedSubId,
+            runId: limitedRunId,
+            nodeId: limitedNodeId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:sub-limited:err"),
+              type: "error",
+              threadId: limitedSubId,
+              runId: limitedRunId,
+              nodeId: limitedNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: "Usage limit",
+              failure: {
+                class: "usage_limit",
+                message: "Rate limited",
+                code: null,
+                retryable: true,
+              },
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("shell-ai767-idle-sub"),
+            type: "thread.created",
+            threadId: idleSubId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: idleSubId,
+              title: "Idle Subagent",
+              lineage: {
+                rootThreadId: thread.id,
+                parentThreadId: thread.id,
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+        ],
+      });
+
+      const fetchShell = (query: string) =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://localhost/api/orchestration/shell${query}`, {
+              headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+            }),
+          ),
+        ).pipe(
+          Effect.flatMap((res) =>
+            Effect.promise(() => res.json()).pipe(
+              Effect.map(
+                (body) =>
+                  ({
+                    status: res.status,
+                    body: body as {
+                      threads: Array<{
+                        id: string;
+                        pullRequests?: Array<{ number: number; endedWatch?: unknown }>;
+                      }>;
+                    },
+                  }) as const,
+              ),
+            ),
+          ),
+        );
+
+      const unscoped = yield* fetchShell("");
+      expect(unscoped.status).toBe(200);
+      expect(
+        unscoped.body.threads.find((t) => t.id === thread.id)?.pullRequests?.map((p) => p.number),
+      ).toEqual([11, 12]);
+
+      const trimmed = yield* fetchShell("?omitIdleSubagents=1&activePullRequests=1");
+      expect(trimmed.status).toBe(200);
+      expect(trimmed.body.threads.map((t) => t.id)).toEqual([thread.id, limitedSubId]);
+      const trimmedParent = trimmed.body.threads.find((t) => t.id === thread.id);
+      expect(trimmedParent?.pullRequests?.map((p) => p.number)).toEqual([11]);
+      expect(trimmedParent?.pullRequests?.[0]?.endedWatch).toBeUndefined();
+    }),
+);

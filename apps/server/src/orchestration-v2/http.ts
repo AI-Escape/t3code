@@ -42,6 +42,7 @@ import {
   loadShellUnlessResumable,
   loadSubscriberShellSnapshot,
   projectIdentitiesDigest,
+  trimActivePullRequests,
 } from "./ShellStream.ts";
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
@@ -97,6 +98,7 @@ export const layer = HttpApiBuilder.group(
       function* (options: {
         readonly omitIdleSubagents: boolean;
         readonly omitOlderSettled: boolean;
+        readonly activePullRequests: boolean;
         readonly compactShell: boolean;
         readonly compactIds: boolean;
       }) {
@@ -113,8 +115,12 @@ export const layer = HttpApiBuilder.group(
           options,
         });
         const projects = yield* enrichProjectShells(snapshot.projects);
+        const threads = options.activePullRequests
+          ? trimActivePullRequests(snapshot.threads)
+          : snapshot.threads;
         return {
           ...snapshot,
+          threads,
           projects,
           projectIdentities: projectIdentitiesDigest(projects),
           ...(options.compactShell ? { compactShell: true as const } : {}),
@@ -127,6 +133,7 @@ export const layer = HttpApiBuilder.group(
     const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")((query: {
       readonly omitIdleSubagents?: string;
       readonly omitOlderSettled?: string;
+      readonly activePullRequests?: string;
       readonly resumeFrom?: string;
       readonly compactShell?: string;
       readonly compactIds?: string;
@@ -138,6 +145,7 @@ export const layer = HttpApiBuilder.group(
         loadSnapshot: loadShellSnapshot({
           omitIdleSubagents: query.omitIdleSubagents === "1",
           omitOlderSettled: query.omitOlderSettled === "1",
+          activePullRequests: query.activePullRequests === "1",
           compactShell: query.compactShell === "1",
           compactIds: query.compactIds === "1",
         }),

@@ -126,6 +126,7 @@ import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as T4 from "./t4/layer.ts";
+import * as T4ColdArchive from "./t4/T4ColdArchive.ts";
 import * as T4Http from "./t4/T4Http.ts";
 import * as T4Spawn from "./t4/T4Spawn.ts";
 import * as T4Usage from "./t4/T4Usage.ts";
@@ -902,7 +903,11 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(layerGit),
   Layer.provideMerge(layerVcs),
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
-  Layer.provideMerge(HistoryReads.layer.pipe(Layer.provideMerge(layerPersistence))),
+  Layer.provideMerge(
+    Layer.merge(HistoryReads.layer, T4ColdArchive.layer.pipe(Layer.provide(T4.layerStore))).pipe(
+      Layer.provideMerge(layerPersistence),
+    ),
+  ),
   Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
   Layer.provideMerge(ProviderRegistry.layer),
   Layer.provideMerge(

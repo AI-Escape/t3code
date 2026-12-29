@@ -311,17 +311,49 @@ function hiddenChildAncestorIds(
   return ancestorIds;
 }
 
+const isUsageLimitFailedSubagent = (
+  thread: Pick<OrchestrationV2ThreadShell, "status" | "lastErrorClass">,
+): boolean => thread.status === "failed" && thread.lastErrorClass === "usage_limit";
+
 function omitIdleSubagentShellsWith(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
   facts: Pick<ShellTrimFacts, "remoteTaskParentIds">,
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
   const kept = subagentChainIds(
     threads,
-    (thread) => isLiveSubagentShell(thread) || facts.remoteTaskParentIds.has(thread.id),
+    (thread) =>
+      isLiveSubagentShell(thread) ||
+      isUsageLimitFailedSubagent(thread) ||
+      facts.remoteTaskParentIds.has(thread.id),
   );
   return threads.filter(
     (thread) => thread.lineage.relationshipToParent !== "subagent" || kept.has(thread.id),
   );
+}
+
+/**
+ * t4 fork (AI-767): trims historical merged/closed unwatched PR links and `endedWatch` bulk from
+ * shell snapshots when the caller passes `?activePullRequests=1`.
+ */
+export function trimActivePullRequests(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  return threads.map((thread) => {
+    if (thread.pullRequests === undefined || thread.pullRequests.length === 0) return thread;
+    const active = thread.pullRequests.flatMap((link) => {
+      if (link.watch == null && link.snapshot?.state !== "open") return [];
+      if (link.endedWatch === undefined) return [link];
+      const { endedWatch: _ended, ...trimmed } = link;
+      return [trimmed];
+    });
+    if (
+      active.length === thread.pullRequests.length &&
+      active.every((link, index) => link === thread.pullRequests![index])
+    ) {
+      return thread;
+    }
+    return { ...thread, pullRequests: active };
+  });
 }
 
 function omitOlderSettledShellsWith(
@@ -426,7 +458,11 @@ function selectSubscriberThreads(
   const facts = shellTrimFacts(index);
   const keptSubagentIds = subagentChainIds(
     index,
-    (entry) => !options.omitIdleSubagents || entry.mayBeLive || entry.hasRemoteTasks,
+    (entry) =>
+      !options.omitIdleSubagents ||
+      entry.mayBeLive ||
+      entry.mayBeUsageLimited === true ||
+      entry.hasRemoteTasks,
   );
   const ancestorIds = hiddenChildAncestorIds(
     index.filter((entry) => keptSubagentIds.has(entry.id) || entry.lineage.sideChat === true),

@@ -19,6 +19,8 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "@t3tools/contracts";
+import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -27,6 +29,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -45,6 +48,7 @@ import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
 import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
 import { isThreadProviderBlocked } from "./limitCapacity.ts";
 import * as T4Config from "./T4Config.ts";
+import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import { factsFor } from "./T4Facts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -204,6 +208,132 @@ const KeepOpenBody = Schema.Struct({ keepOpen: Schema.Boolean });
 const ResumeBody = Schema.Struct({
   dryRun: Schema.optional(Schema.Boolean),
 });
+
+const ACTIVE_STATE_RECENT_CLOSED_MS = 48 * 3600_000;
+
+/**
+ * t4 fork (AI-767): filters `parents` to `activeIds` plus their full ancestor chain so open
+ * threads whose direct parent was archived >48h ago still resolve up to their PM.
+ */
+function scopeParentsWithAncestors(
+  allParents: ReadonlyMap<string, string>,
+  activeIds: ReadonlySet<string>,
+): Record<string, string> {
+  const scoped: Record<string, string> = {};
+  const walked = new Set<string>();
+  for (const seed of activeIds) {
+    let cur: string | undefined = seed;
+    while (cur !== undefined && !walked.has(cur)) {
+      walked.add(cur);
+      const parent = allParents.get(cur);
+      if (parent === undefined) break;
+      scoped[cur] = parent;
+      cur = parent;
+    }
+  }
+  return scoped;
+}
+
+const NonNegativeFiniteInt = Schema.Number.check(
+  Schema.isFinite(),
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(0),
+);
+const IngestUsageTotalsBody = Schema.Struct({
+  uncachedInputTokens: NonNegativeFiniteInt,
+  cachedInputTokens: NonNegativeFiniteInt,
+  cacheCreationTokens: NonNegativeFiniteInt,
+  outputTokens: NonNegativeFiniteInt,
+  reasoningTokens: NonNegativeFiniteInt,
+});
+const IngestUsageRecordBody = Schema.Struct({
+  sessionId: Schema.String,
+  timestampMs: Schema.Number.check(Schema.isFinite(), Schema.isInt()),
+  model: TrimmedNonEmptyString,
+  rateModel: Schema.optional(Schema.NullOr(Schema.String)),
+  totals: Schema.optional(IngestUsageTotalsBody),
+  uncachedInput: Schema.optional(NonNegativeFiniteInt),
+  cachedInput: Schema.optional(NonNegativeFiniteInt),
+  cacheCreation: Schema.optional(NonNegativeFiniteInt),
+  cacheCreation1hTokens: Schema.optional(NonNegativeFiniteInt),
+  cacheCreation1h: Schema.optional(NonNegativeFiniteInt),
+  outputTokens: Schema.optional(NonNegativeFiniteInt),
+  reasoningTokens: Schema.optional(NonNegativeFiniteInt),
+  dedupeKey: Schema.optional(Schema.NullOr(Schema.String)),
+  reportedCostUsd: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isFinite()))),
+  speed: Schema.optional(
+    Schema.Union([Schema.Literals(["standard", "fast", "ultrafast"]), Schema.Literals([0, 1, 2])]),
+  ),
+  unresolvedServiceTierTurnId: Schema.optional(Schema.NullOr(Schema.String)),
+  unresolvedTierTurnId: Schema.optional(Schema.NullOr(Schema.String)),
+  modelCalls: Schema.optional(NonNegativeFiniteInt),
+});
+const IngestUsageBody = Schema.Struct({
+  sourceKey: TrimmedNonEmptyString,
+  provider: Schema.Literals(["claude", "codex", "antigravity"]),
+  records: Schema.Array(IngestUsageRecordBody),
+});
+const decodeIngestUsageBody = Schema.decodeUnknownOption(IngestUsageBody);
+
+const INGEST_SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
+
+function normalizeIngestRecord(
+  provider: "claude" | "codex" | "antigravity",
+  raw: typeof IngestUsageRecordBody.Type,
+): UsageRecord {
+  const speed: UsageSpeed =
+    typeof raw.speed === "number"
+      ? (INGEST_SPEEDS[raw.speed] ?? "standard")
+      : (raw.speed ?? "standard");
+  const cacheCreation1hTokens = raw.cacheCreation1hTokens ?? raw.cacheCreation1h;
+  const unresolvedServiceTierTurnId =
+    raw.unresolvedServiceTierTurnId ?? raw.unresolvedTierTurnId ?? undefined;
+  return {
+    provider,
+    sessionId: raw.sessionId,
+    timestampMs: raw.timestampMs,
+    model: raw.model,
+    ...(raw.rateModel ? { rateModel: raw.rateModel } : {}),
+    totals: raw.totals ?? {
+      uncachedInputTokens: raw.uncachedInput ?? 0,
+      cachedInputTokens: raw.cachedInput ?? 0,
+      cacheCreationTokens: raw.cacheCreation ?? 0,
+      outputTokens: raw.outputTokens ?? 0,
+      reasoningTokens: raw.reasoningTokens ?? 0,
+    },
+    ...(cacheCreation1hTokens !== undefined && cacheCreation1hTokens > 0
+      ? { cacheCreation1hTokens }
+      : {}),
+    reportedCostUsd: raw.reportedCostUsd ?? null,
+    speed,
+    ...(raw.modelCalls !== undefined && raw.modelCalls > 1 ? { modelCalls: raw.modelCalls } : {}),
+    ...(unresolvedServiceTierTurnId ? { unresolvedServiceTierTurnId } : {}),
+    dedupeKey: raw.dedupeKey ?? null,
+  };
+}
+
+const ColdArchiveRehearseBody = Schema.Struct({
+  days: Schema.optional(
+    Schema.Number.check(Schema.isFinite(), Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
+  ),
+  limit: Schema.optional(
+    Schema.Number.check(
+      Schema.isFinite(),
+      Schema.isInt(),
+      Schema.isBetween({ minimum: 1, maximum: 500 }),
+    ),
+  ),
+  roundTripSample: Schema.optional(
+    Schema.Number.check(
+      Schema.isFinite(),
+      Schema.isInt(),
+      Schema.isBetween({ minimum: 0, maximum: 20 }),
+    ),
+  ),
+  archiveDir: Schema.optional(TrimmedNonEmptyString),
+  allowSameFs: Schema.optional(Schema.Boolean),
+});
+const decodeColdArchiveRehearseBody = Schema.decodeUnknownOption(ColdArchiveRehearseBody);
 
 const body = <S extends Schema.Top>(schema: S) =>
   HttpServerRequest.HttpServerRequest.pipe(
@@ -443,6 +573,64 @@ export const layer = Layer.mergeAll(
     }),
   ),
 
+  route("POST", "/api/t4/usage/ingest", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeIngestUsageBody);
+      if (Option.isNone(decoded)) {
+        return json({ error: "invalid usage ingest payload" }, 400);
+      }
+      const input = decoded.value;
+      const usage = yield* T4Usage.T4Usage;
+      const result = yield* usage.ingestUsage({
+        sourceKey: input.sourceKey,
+        provider: input.provider,
+        records: input.records.map((rec) => normalizeIngestRecord(input.provider, rec)),
+      });
+      return json({ ok: true, ...result });
+    }),
+  ),
+
+  route("POST", "/api/t4/cold-archive/rehearse", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const coldArchiveOpt = yield* Effect.serviceOption(T4ColdArchive.T4ColdArchive);
+      if (Option.isNone(coldArchiveOpt)) {
+        return json({ error: "cold archive service unavailable" }, 501);
+      }
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const rawBody = yield* Effect.option(request.json);
+      let input: typeof ColdArchiveRehearseBody.Type = {};
+      if (Option.isSome(rawBody) && rawBody.value !== null && rawBody.value !== undefined) {
+        const decoded = decodeColdArchiveRehearseBody(rawBody.value);
+        if (Option.isNone(decoded)) {
+          return json({ error: "invalid cold-archive rehearse payload" }, 400);
+        }
+        input = decoded.value;
+      }
+      const [runWatchOpt, replyWatchOpt] = yield* Effect.all([
+        Effect.serviceOption(T4RunWatch.T4RunWatch),
+        Effect.serviceOption(T4ReplyWatch.T4ReplyWatch),
+      ]);
+      const [runWatches, replyWatches] = yield* Effect.all([
+        Option.isSome(runWatchOpt)
+          ? runWatchOpt.value.watches.pipe(Effect.orElseSucceed(() => []))
+          : Effect.succeed([]),
+        Option.isSome(replyWatchOpt)
+          ? replyWatchOpt.value.watches.pipe(Effect.orElseSucceed(() => []))
+          : Effect.succeed([]),
+      ]);
+      const extraBlockedThreadIds = new Set<string>([
+        ...runWatches.map((w) => w.threadId),
+        ...replyWatches.map((w) => w.threadId),
+      ]);
+      const result = yield* coldArchiveOpt.value.rehearse({
+        ...input,
+        extraBlockedThreadIds,
+      });
+      return json(result);
+    }),
+  ),
+
   route("GET", "/api/t4/releases", AuthOrchestrationReadScope, () =>
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
@@ -469,10 +657,53 @@ export const layer = Layer.mergeAll(
       // them, and building them twice a call took ~1 s of T3's one database
       // reader, 12% of it (usa-rs, 2026-11-02).
       const request = yield* HttpServerRequest.HttpServerRequest;
-      const withThreads =
-        new URL(request.url, "http://t4.local").searchParams.get("threads") !== "0";
+      const searchParams = new URL(request.url, "http://t4.local").searchParams;
+      const withThreads = searchParams.get("threads") !== "0";
+      const scopeActive = searchParams.get("scope") === "active";
       const facts = withThreads ? yield* factsFor() : new Map<string, never>();
       const open = yield* store.openHandoffs();
+      const nowMs = yield* Clock.currentTimeMillis;
+      let activeScopeIds: ReadonlySet<string> | undefined;
+      if (scopeActive) {
+        const cutoffMs = nowMs - ACTIVE_STATE_RECENT_CLOSED_MS;
+        const cutoffIso = DateTime.formatIso(DateTime.makeUnsafe(cutoffMs));
+        const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+        const fromSql = Option.isSome(sqlOpt)
+          ? yield* sqlOpt.value<{ readonly thread_id: string }>`
+              SELECT thread_id
+              FROM orchestration_v2_projection_threads
+              WHERE deleted_at IS NULL
+                AND (archived_at IS NULL OR julianday(archived_at) >= julianday(${cutoffIso}))
+            `.pipe(NodeSqliteClient.readOnly, Effect.option)
+          : Option.none();
+        if (Option.isSome(fromSql)) {
+          activeScopeIds = new Set(fromSql.value.map((row) => row.thread_id));
+        } else {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const snapshot = yield* threads.getShellSnapshot();
+          const ids = new Set<string>();
+          for (const thread of [...snapshot.threads, ...snapshot.archivedThreads]) {
+            if (thread.deletedAt !== null) continue;
+            if (
+              thread.archivedAt === null ||
+              DateTime.toEpochMillis(thread.archivedAt) >= cutoffMs
+            ) {
+              ids.add(thread.id);
+            }
+          }
+          activeScopeIds = ids;
+        }
+      }
+      const allParents = yield* store.spawnParents();
+      const allIssueLinks = yield* store.issueLinks();
+      const parents =
+        activeScopeIds === undefined
+          ? Object.fromEntries(allParents)
+          : scopeParentsWithAncestors(allParents, activeScopeIds);
+      const issueLinks =
+        activeScopeIds === undefined
+          ? allIssueLinks
+          : allIssueLinks.filter((link) => activeScopeIds.has(link.threadId));
       // Wakes: scheduled tasks posted into a thread (V2 lists them only over WebSocket).
       const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
       const tasks =
@@ -497,19 +728,17 @@ export const layer = Layer.mergeAll(
         // Roles threads were given (AI-58) and who launched whom, for the
         // dashboard's roles and By PM view.
         roles: Object.fromEntries(yield* store.threadRoles()),
-        parents: Object.fromEntries(yield* store.spawnParents()),
+        parents,
         // Standing roles' threads (AI-140): badge and Roles group on the dashboard.
         standingRoles: yield* T4Roles.standingRolesForState,
-        issueLinks: yield* store.issueLinks(),
+        issueLinks,
         settleRequests: Object.fromEntries(yield* store.settleRequests()),
         // Threads the user kept open (AI-167): no agent settles or archives them.
         keepOpen: Object.fromEntries(yield* store.keepOpen()),
         // Release managers' queues (AI-71): the dashboard's "on staging" list,
         // with what shipped in the last three days.
         releaseQueue: yield* store.releaseQueue({
-          shippedSince: DateTime.formatIso(
-            DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 3 * 86_400_000),
-          ),
+          shippedSince: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 3 * 86_400_000)),
         }),
         threads: Object.fromEntries(facts.entries()),
         // Runs a thread waits on (watch_workflow_run): it is working, not idle.
@@ -761,10 +990,18 @@ export const layer = Layer.mergeAll(
   // V2's HTTP shell lists active threads only; the dashboard's Archived tab needs these too.
   route("GET", "/api/t4/archived", AuthOrchestrationReadScope, () =>
     Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const includeSubagents =
+        new URL(request.url, "http://t4.local").searchParams.get("includeSubagents") === "1";
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const snapshot = yield* threads.getShellSnapshot({ location: "archive" });
       const archived = [...snapshot.archivedThreads, ...snapshot.threads]
-        .filter((thread) => thread.archivedAt !== null && thread.deletedAt === null)
+        .filter(
+          (thread) =>
+            thread.archivedAt !== null &&
+            thread.deletedAt === null &&
+            (includeSubagents || thread.lineage.relationshipToParent !== "subagent"),
+        )
         .toSorted(
           (left, right) =>
             DateTime.toEpochMillis(right.archivedAt ?? right.updatedAt) -
@@ -1029,12 +1266,20 @@ export const layer = Layer.mergeAll(
         return json({ error: "thread not found" }, 404);
       }
       if (thread.archivedAt !== null) {
-        return json(
-          {
-            error: `"${thread.title}" is archived - its work is closed; start a new thread instead`,
-          },
-          409,
-        );
+        const parentId =
+          thread.lineage.relationshipToParent === "subagent" ? thread.lineage.parentThreadId : null;
+        const parent =
+          parentId === null
+            ? null
+            : yield* threads.getThreadShell(parentId).pipe(Effect.orElseSucceed(() => null));
+        if (parent === null || parent.deletedAt !== null || parent.archivedAt !== null) {
+          return json(
+            {
+              error: `"${thread.title}" is archived - its work is closed; start a new thread instead`,
+            },
+            409,
+          );
+        }
       }
       const isSystem = input.createdBy === "system";
       const idempotencyKey =

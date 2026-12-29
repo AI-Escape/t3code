@@ -36,6 +36,17 @@ export interface T4KeepOpen {
   readonly by: "user" | "agent";
 }
 
+export interface T4ColdArchiveRow {
+  readonly threadId: string;
+  readonly archivePath: string;
+  readonly sha256: string;
+  readonly turnItemCount: number;
+  readonly nodeCount: number;
+  readonly positionCount: number;
+  readonly archivedAt: string;
+  readonly restoredAt: string | null;
+}
+
 export interface T4IssueLink {
   readonly threadId: string;
   readonly provider: string;
@@ -457,6 +468,17 @@ export interface T4StoreShape {
   ) => Effect.Effect<ReadonlyArray<T4RoleRow>, StoreError>;
   readonly upsertRole: (row: T4RoleRow) => Effect.Effect<void, StoreError>;
   readonly deleteRole: (id: string) => Effect.Effect<void, StoreError>;
+
+  /** Cold-payload archive manifests for aged archived threads (AI-767). */
+  readonly coldArchive: (threadId: string) => Effect.Effect<T4ColdArchiveRow | null, StoreError>;
+  readonly activeColdArchiveThreadIds: () => Effect.Effect<ReadonlySet<string>, StoreError>;
+  readonly recordColdArchive: (
+    row: Omit<T4ColdArchiveRow, "restoredAt">,
+  ) => Effect.Effect<void, StoreError>;
+  readonly markColdArchiveRestored: (
+    threadId: string,
+    restoredAt: string,
+  ) => Effect.Effect<void, StoreError>;
 }
 
 export class T4Store extends Context.Service<T4Store, T4StoreShape>()("t3/t4/T4Store") {}
@@ -1414,6 +1436,65 @@ const make = Effect.gen(function* () {
   const deleteRole: T4StoreShape["deleteRole"] = (id) =>
     sql`DELETE FROM t4_roles WHERE id = ${id}`.pipe(Effect.asVoid);
 
+  const coldArchive: T4StoreShape["coldArchive"] = (threadId) =>
+    sql<{
+      readonly thread_id: string;
+      readonly archive_path: string;
+      readonly sha256: string;
+      readonly turn_item_count: number;
+      readonly node_count: number;
+      readonly position_count: number;
+      readonly archived_at: string;
+      readonly restored_at: string | null;
+    }>`SELECT * FROM t4_cold_archives WHERE thread_id = ${threadId} LIMIT 1`.pipe(
+      Effect.map((rows) => {
+        const row = rows[0];
+        if (row === undefined) return null;
+        return {
+          threadId: row.thread_id,
+          archivePath: row.archive_path,
+          sha256: row.sha256,
+          turnItemCount: row.turn_item_count,
+          nodeCount: row.node_count,
+          positionCount: row.position_count,
+          archivedAt: row.archived_at,
+          restoredAt: row.restored_at,
+        } satisfies T4ColdArchiveRow;
+      }),
+    );
+
+  const activeColdArchiveThreadIds: T4StoreShape["activeColdArchiveThreadIds"] = () =>
+    sql<{ readonly thread_id: string }>`
+      SELECT thread_id FROM t4_cold_archives WHERE restored_at IS NULL
+    `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.thread_id))));
+
+  const recordColdArchive: T4StoreShape["recordColdArchive"] = (row) =>
+    sql`
+      INSERT INTO t4_cold_archives (
+        thread_id, archive_path, sha256, turn_item_count,
+        node_count, position_count, archived_at, restored_at
+      )
+      VALUES (
+        ${row.threadId}, ${row.archivePath}, ${row.sha256}, ${row.turnItemCount},
+        ${row.nodeCount}, ${row.positionCount}, ${row.archivedAt}, NULL
+      )
+      ON CONFLICT (thread_id) DO UPDATE SET
+        archive_path = excluded.archive_path,
+        sha256 = excluded.sha256,
+        turn_item_count = excluded.turn_item_count,
+        node_count = excluded.node_count,
+        position_count = excluded.position_count,
+        archived_at = excluded.archived_at,
+        restored_at = NULL
+    `.pipe(Effect.asVoid);
+
+  const markColdArchiveRestored: T4StoreShape["markColdArchiveRestored"] = (threadId, restoredAt) =>
+    sql`
+      UPDATE t4_cold_archives
+      SET restored_at = ${restoredAt}
+      WHERE thread_id = ${threadId} AND restored_at IS NULL
+    `.pipe(Effect.asVoid);
+
   return T4Store.of({
     openHandoffs,
     allHandoffs,
@@ -1470,6 +1551,10 @@ const make = Effect.gen(function* () {
     roles,
     upsertRole,
     deleteRole,
+    coldArchive,
+    activeColdArchiveThreadIds,
+    recordColdArchive,
+    markColdArchiveRestored,
   });
 });
 
