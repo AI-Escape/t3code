@@ -25,7 +25,7 @@ import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 
 import { signSessionBoxToken } from "./sessionBoxAuth.ts";
 
-export const DEFAULT_SESSION_AGENT_PORT = 7051;
+const DEFAULT_SESSION_AGENT_PORT = 7051;
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
@@ -441,7 +441,7 @@ export interface RawHttpResponse {
   readonly body: Buffer;
 }
 
-export async function requestRaw(
+async function requestRaw(
   target: SessionBoxTarget,
   input: {
     readonly method: "GET" | "POST" | "PUT" | "DELETE";
@@ -531,7 +531,7 @@ export async function requestRaw(
   });
 }
 
-export async function requestJson<T>(
+async function requestJson<T>(
   target: SessionBoxTarget,
   input: {
     readonly method: "GET" | "POST" | "PUT" | "DELETE";

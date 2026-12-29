@@ -197,7 +197,7 @@ function attachedThreadsContains(raw: string | null, threadId: string): boolean 
  * Formats active Session Box index rows (`<worktreePath>\t<boxId>\t<state>\n`).
  * Only non-terminated boxes appear in `session-boxes.active`.
  */
-export function formatSessionBoxesActiveIndex(boxes: ReadonlyArray<T4SessionBoxRow>): string {
+function formatSessionBoxesActiveIndex(boxes: ReadonlyArray<T4SessionBoxRow>): string {
   const active = boxes
     .filter((box) => box.state !== "terminated")
     .toSorted(
@@ -266,7 +266,7 @@ export interface T4SessionBoxStoreOptions {
   readonly activeIndexPath?: string;
 }
 
-export const make = Effect.fn("T4SessionBoxStore.make")(function* (
+const make = Effect.fn("T4SessionBoxStore.make")(function* (
   options: T4SessionBoxStoreOptions = {},
 ) {
   const sql = yield* SqlClient.SqlClient;

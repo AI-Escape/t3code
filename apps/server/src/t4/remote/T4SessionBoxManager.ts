@@ -319,7 +319,7 @@ export type DevboxAwsCommand =
       };
     };
 
-export function buildDevboxAwsArgs(
+function buildDevboxAwsArgs(
   command: DevboxAwsCommand,
   cfg: SessionBoxConfig,
 ): ReadonlyArray<string> {
@@ -570,7 +570,7 @@ function normalizeSafeRelPath(relPath: string): string | null {
   return normalized;
 }
 
-export function isAllowedSharedHomePath(relPath: string): boolean {
+function isAllowedSharedHomePath(relPath: string): boolean {
   const norm = normalizeSafeRelPath(relPath);
   if (norm === null) return false;
   if (MERGEABLE_SHARED_HOME_PATHS.has(norm)) return true;
@@ -583,10 +583,7 @@ export function isAllowedSharedHomePath(relPath: string): boolean {
   return false;
 }
 
-export function parseLastRefreshMs(
-  authJson: string,
-  explicitLastRefresh?: string | null,
-): number | null {
+function parseLastRefreshMs(authJson: string, explicitLastRefresh?: string | null): number | null {
   const parseValue = (val: unknown): number | null => {
     if (typeof val === "number" && Number.isFinite(val)) return val;
     if (typeof val === "string" && val.trim().length > 0) {
@@ -795,7 +792,7 @@ export interface FlockLockHandle {
   readonly release: () => Promise<void>;
 }
 
-export async function acquireReservationFlockLocks(
+async function acquireReservationFlockLocks(
   lockPaths: ReadonlyArray<string>,
   timeoutMs = RESERVATION_LOCK_WAIT_MS,
 ): Promise<FlockLockHandle> {
@@ -1478,7 +1475,7 @@ export class T4SessionBoxManager extends Context.Service<
   }
 >()("t3/t4/remote/T4SessionBoxManager") {}
 
-export const make = Effect.fn("T4SessionBoxManager.make")(function* (
+const make = Effect.fn("T4SessionBoxManager.make")(function* (
   options: T4SessionBoxManagerOptions = {},
 ) {
   const store = yield* T4SessionBoxStore.T4SessionBoxStore;

@@ -19,7 +19,7 @@ import * as T4SessionBoxStore from "./remote/T4SessionBoxStore.ts";
 export const layerStore = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
 
 // t4 fork (AI-770): memoized Session Box persistence + manager sharing t4.sqlite.
-export const layerSessionBoxStore = T4SessionBoxStore.layer.pipe(Layer.provide(T4Sql.layer));
+const layerSessionBoxStore = T4SessionBoxStore.layer.pipe(Layer.provide(T4Sql.layer));
 export const layerSessionBoxes = T4SessionBoxManager.layer.pipe(
   Layer.provideMerge(layerSessionBoxStore),
 );
