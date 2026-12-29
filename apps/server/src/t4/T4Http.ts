@@ -335,6 +335,7 @@ function normalizeBoxEventDetail(detail: unknown): string | null {
 const decodeBoxActionBody = Schema.decodeUnknownOption(
   Schema.Struct({
     action: Schema.Literals(["stop", "hibernate", "terminate"]),
+    force: Schema.optional(Schema.Boolean),
   }),
 );
 
@@ -867,15 +868,15 @@ export const layer = Layer.mergeAll(
       const request = yield* HttpServerRequest.HttpServerRequest;
       const decoded = Option.flatMap(yield* Effect.option(request.json), decodeBoxActionBody);
       if (Option.isNone(decoded)) return json({ error: "invalid action payload" }, 400);
-      const { action } = decoded.value;
+      const { action, force } = decoded.value;
       const existing = yield* boxesOpt.value.getBoxById(boxId);
       if (existing === null) return json({ ok: false, reason: "not_found" }, 404);
       const effect =
         action === "stop"
-          ? boxesOpt.value.stopBox(boxId, { force: true })
+          ? boxesOpt.value.stopBox(boxId, { force: force ?? true })
           : action === "hibernate"
             ? boxesOpt.value.hibernateBox(boxId)
-            : boxesOpt.value.terminateBox(boxId);
+            : boxesOpt.value.terminateBox(boxId, { force: Boolean(force) });
       const result = yield* effect.pipe(
         Effect.catchTags({
           T4SessionBoxError: (err) => Effect.succeed({ ok: false, error: err.message }),

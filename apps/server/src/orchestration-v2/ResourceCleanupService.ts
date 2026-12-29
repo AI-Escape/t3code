@@ -105,7 +105,7 @@ export const layer = Layer.effect(
             yield* manager.detachThread(threadId);
             return;
           }
-          yield* manager.terminateBox(box.boxId).pipe(Effect.ignore);
+          yield* manager.terminateBox(box.boxId, { force: true }).pipe(Effect.ignore);
           return;
         }
       }
