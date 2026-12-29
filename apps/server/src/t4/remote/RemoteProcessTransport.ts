@@ -470,7 +470,7 @@ async function requestRaw(
         port: Number.parseInt(hostHeader.split(":")[1] ?? "7051", 10),
         method: input.method,
         path: input.path,
-        agent: false,
+        // Omit `agent`: `agent: false` constructs a fresh Agent that ignores `createConnection`.
         createConnection: () => socket,
         headers: {
           Host: hostHeader,
