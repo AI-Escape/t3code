@@ -22,9 +22,12 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -37,6 +40,7 @@ import {
 } from "./T4ColdArchive.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import { readThreadContext } from "./T4ThreadContext.ts";
 
 const PROJECT_ID = ProjectId.make("proj-cold");
 const INSTANCE_ID = ProviderInstanceId.make("claudeAgent");
@@ -570,5 +574,211 @@ describe("T4ColdArchive", () => {
         expect(bounded.projection.turnItems).toHaveLength(4);
         expect((yield* store.coldArchive(boundedId))?.restoredAt).not.toBeNull();
       }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "never deletes a row inserted during batched purge and skips recently hydrated threads on next sweep",
+    () =>
+      Effect.gen(function* () {
+        const archiveDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-cold-late-"));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(archiveDir, { recursive: true, force: true })),
+        );
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* T4Store.T4Store;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const cold = yield* T4ColdArchive;
+
+        const nowMs = Date.parse("2026-12-28T18:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const oldAt = DateTime.makeUnsafe(nowMs - 45 * 24 * 3600_000);
+        const threadId = ThreadId.make("t4-cold-late-write");
+        yield* seedThread({
+          threadId,
+          archivedAt: oldAt,
+          settledAt: oldAt,
+          updatedAt: oldAt,
+          turnItemCount: 160,
+        });
+
+        const manifestRecorded = yield* Deferred.make<void>();
+        const watchedStore = T4Store.T4Store.of({
+          ...store,
+          recordColdArchive: (row) =>
+            store
+              .recordColdArchive(row)
+              .pipe(Effect.tap(() => Deferred.succeed(manifestRecorded, undefined))),
+        });
+        const watchedColdLayer = Layer.fresh(coldArchiveLayer).pipe(
+          Layer.provide(Layer.succeed(T4Store.T4Store, watchedStore)),
+          Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+        );
+        const sweepCfg = { config: { days: 30, archiveDir, allowSameFs: true, dryRun: false } };
+        const swept = yield* Effect.gen(function* () {
+          const watchedCold = yield* T4ColdArchive;
+          const fiber = yield* Effect.forkChild(watchedCold.sweep(sweepCfg));
+          yield* Deferred.await(manifestRecorded);
+          // Inject a concurrent row after manifest recording while batched deletes are still yielding.
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+              parent_item_id, ordinal, type, status, updated_at, payload_json, inline_work_output
+            )
+            SELECT
+              'item:late', thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+              parent_item_id, 999999, type, status, updated_at,
+              json_set(payload_json, '$.id', 'item:late', '$.ordinal', 999999),
+              inline_work_output
+            FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${threadId}
+            LIMIT 1
+          `;
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(watchedColdLayer));
+        expect(swept.archivedThreads).toBe(1);
+        expect(swept.deletedTurnItems).toBe(160);
+
+        const snap = yield* projections.getThreadSnapshot(threadId);
+        expect(snap.projection.turnItems).toHaveLength(161);
+        expect(snap.projection.turnItems.some((item) => item.id === "item:late")).toBe(true);
+
+        // Next hourly sweep does not immediately re-archive a recently hydrated thread.
+        const secondSweep = yield* cold.sweep(sweepCfg);
+        expect(secondSweep.archivedThreads).toBe(0);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "fails closed when manifest index read fails at startup and hydrates once DB recovers",
+    () =>
+      Effect.gen(function* () {
+        const archiveDir = NodeFS.mkdtempSync(
+          NodePath.join(NodeOS.tmpdir(), "t4-cold-failclosed-"),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(archiveDir, { recursive: true, force: true })),
+        );
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* T4Store.T4Store;
+        const cold = yield* T4ColdArchive;
+
+        const nowMs = Date.parse("2026-12-28T18:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const oldAt = DateTime.makeUnsafe(nowMs - 45 * 24 * 3600_000);
+        const threadId = ThreadId.make("t4-cold-failclosed");
+        yield* seedThread({
+          threadId,
+          archivedAt: oldAt,
+          settledAt: oldAt,
+          updatedAt: oldAt,
+          turnItemCount: 5,
+        });
+
+        const swept = yield* cold.sweep({
+          config: { days: 30, archiveDir, allowSameFs: true, dryRun: false },
+        });
+        expect(swept.archivedThreads).toBe(1);
+
+        // Simulate a restarted process whose first manifest read fails transiently.
+        let calls = 0;
+        const flakyStore = T4Store.T4Store.of({
+          ...store,
+          activeColdArchiveThreadIds: () =>
+            calls++ === 0
+              ? Effect.fail(
+                  new SqlError.SqlError({
+                    reason: new SqlError.UnknownError({
+                      cause: "database is locked",
+                      message: "database is locked",
+                    }),
+                  }),
+                )
+              : store.activeColdArchiveThreadIds(),
+        });
+        const restartedCold = Layer.fresh(coldArchiveLayer).pipe(
+          Layer.provide(Layer.succeed(T4Store.T4Store, flakyStore)),
+          Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+        );
+        const restartedProjections = Layer.fresh(ProjectionStore.layer).pipe(
+          Layer.provideMerge(restartedCold),
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+        );
+
+        const [firstAttempt, secondAttempt] = yield* Effect.gen(function* () {
+          const restartedProj = yield* ProjectionStore.ProjectionStoreV2;
+          const firstErr = yield* Effect.flip(restartedProj.getThreadSnapshot(threadId));
+          const secondSnap = yield* restartedProj.getThreadSnapshot(threadId);
+          return [firstErr, secondSnap] as const;
+        }).pipe(Effect.provide(restartedProjections));
+
+        expect(firstAttempt._tag).toBe("ProjectionStoreReadError");
+        expect(secondAttempt.projection.turnItems).toHaveLength(5);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect("readThreadContext transparently hydrates cold-archived user messages", () =>
+    Effect.gen(function* () {
+      const archiveDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-cold-ctx-"));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(archiveDir, { recursive: true, force: true })),
+      );
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const store = yield* T4Store.T4Store;
+      const cold = yield* T4ColdArchive;
+
+      const nowMs = Date.parse("2026-12-28T18:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const oldAt = DateTime.makeUnsafe(nowMs - 45 * 24 * 3600_000);
+      const threadId = ThreadId.make("t4-cold-context");
+      yield* seedThread({
+        threadId,
+        archivedAt: oldAt,
+        settledAt: oldAt,
+        updatedAt: oldAt,
+        turnItemCount: 2,
+      });
+      yield* projections.apply({
+        id: EventId.make("evt:user-msg"),
+        type: "turn-item.updated",
+        threadId,
+        runId: RunId.make(`run:${threadId}`),
+        nodeId: NodeId.make(`node:${threadId}`),
+        occurredAt: oldAt,
+        payload: {
+          id: TurnItemId.make("item:user-msg"),
+          threadId,
+          runId: RunId.make(`run:${threadId}`),
+          nodeId: NodeId.make(`node:${threadId}`),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 10,
+          type: "user_message",
+          status: "completed",
+          title: "User",
+          messageId: MessageId.make("msg:human-note"),
+          text: "Remember to keep cards hot",
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          attachments: [],
+          startedAt: oldAt,
+          completedAt: oldAt,
+          updatedAt: oldAt,
+        },
+      });
+
+      const swept = yield* cold.sweep({
+        config: { days: 30, archiveDir, allowSameFs: true, dryRun: false },
+      });
+      expect(swept.archivedThreads).toBe(1);
+      expect((yield* store.coldArchive(threadId))?.restoredAt).toBeNull();
+
+      const ctx = yield* readThreadContext(threadId);
+      expect(ctx.notes.map((note) => note.text)).toContain("Remember to keep cards hot");
+      expect((yield* store.coldArchive(threadId))?.restoredAt).not.toBeNull();
+    }).pipe(Effect.provide(makeTestLayer())),
   );
 });

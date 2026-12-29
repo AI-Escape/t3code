@@ -49,7 +49,7 @@ import { decodeScanCache, SCAN_CACHE_FILE_NAME, type CachedFile } from "../usage
 import { listTranscriptFiles, readTranscriptRecords } from "../usage/usageTranscriptReader.ts";
 import * as T4Store from "./T4Store.ts";
 import {
-  migrateJsonUsageCacheIfNeeded,
+  migrateJsonUsageCacheInWorker,
   removeObsoleteUpstreamUsageCaches,
   T4UsageStore,
   USAGE_DB_FILE_NAME,
@@ -1654,7 +1654,7 @@ const FORMATS: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>> = 
   ["codex", codexUsageFormat],
 ]);
 
-class T4UsageMigrationError extends Schema.TaggedError<T4UsageMigrationError>()(
+export class T4UsageMigrationError extends Schema.TaggedError<T4UsageMigrationError>()(
   "T4UsageMigrationError",
   { cause: Schema.Defect() },
 ) {}
@@ -1668,8 +1668,12 @@ export interface IngestUsageInput {
 export class T4Usage extends Context.Service<
   T4Usage,
   {
-    readonly readUsage: (input: UsageQueryInput) => Effect.Effect<T4UsageReport>;
-    readonly ingestUsage: (input: IngestUsageInput) => Effect.Effect<IngestRemoteResult>;
+    readonly readUsage: (
+      input: UsageQueryInput,
+    ) => Effect.Effect<T4UsageReport, T4UsageMigrationError>;
+    readonly ingestUsage: (
+      input: IngestUsageInput,
+    ) => Effect.Effect<IngestRemoteResult, T4UsageMigrationError>;
   }
 >()("t3/t4/T4Usage") {}
 
@@ -1692,6 +1696,7 @@ const make = Effect.gen(function* () {
   let upstreamSeedChecked = false;
   const antigravityCache = makeAntigravityUsageCache();
   const storeLoadLock = yield* Semaphore.make(1);
+  const syncLock = yield* Semaphore.make(1);
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       usageStore?.close();
@@ -1711,7 +1716,7 @@ const make = Effect.gen(function* () {
     string,
     { readonly atMs: number; readonly report: T4UsageReport }
   >();
-  const inflight = new Map<string, Deferred.Deferred<T4UsageReport>>();
+  const inflight = new Map<string, Deferred.Deferred<T4UsageReport, T4UsageMigrationError>>();
 
   const writeAtomic = (filePath: string, contents: string | Iterable<string>) =>
     writeFileStringAtomically({ filePath, contents }).pipe(
@@ -2039,19 +2044,19 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         if (usageStore === null) {
-          const migration = yield* Effect.try({
+          // Fail closed on migration errors so an empty SQLite ledger never suppresses retry.
+          const migration = yield* Effect.tryPromise({
             try: () =>
-              migrateJsonUsageCacheIfNeeded({
+              migrateJsonUsageCacheInWorker({
                 stateDir: config.stateDir,
-                formats: FORMATS,
                 nowIso,
               }),
             catch: (cause) => new T4UsageMigrationError({ cause }),
           }).pipe(
-            Effect.catch((error) =>
+            Effect.tapError((error) =>
               Effect.logWarning("t4: failed to migrate legacy usage JSON cache", {
                 cause: error.cause,
-              }).pipe(Effect.as(null)),
+              }),
             ),
           );
           if (migration !== null) {
@@ -2154,6 +2159,7 @@ const make = Effect.gen(function* () {
         appendedRecords: parsed.records,
         tailRecords: parsed.tailRecords,
         malformedRecords: [...existing.malformedTimestamps, ...parsed.malformedRecords],
+        expectedByteOffset: existing.byteOffset,
         ...(codexCwd === undefined ? {} : { codexCwd }),
         nowIso,
       });
@@ -2280,6 +2286,33 @@ const make = Effect.gen(function* () {
       });
 
     // 2. Scan THIS client's Antigravity profile conversation DBs and persist into t4-usage.sqlite.
+    const statAntigravityDb = (filePath: string) => {
+      try {
+        const st = NodeFS.statSync(filePath);
+        const mainPart = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+        let walPart = "-";
+        let effectiveSize = st.size;
+        let effectiveMtimeMs = st.mtimeMs;
+        try {
+          const wal = NodeFS.statSync(`${filePath}-wal`);
+          if (wal.size > 0) {
+            walPart = `${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
+            effectiveSize += wal.size;
+            if (wal.mtimeMs > effectiveMtimeMs) effectiveMtimeMs = wal.mtimeMs;
+          }
+        } catch {
+          // No WAL sidecar yet.
+        }
+        return {
+          fingerprint: `${mainPart}/${walPart}`,
+          size: effectiveSize,
+          mtimeMs: effectiveMtimeMs,
+        };
+      } catch {
+        return null;
+      }
+    };
+
     const scanAntigravity = Effect.gen(function* () {
       const profilesDir = path.join(config.stateDir, "providers", "antigravity");
       const profiles = yield* fileSystem
@@ -2291,11 +2324,9 @@ const make = Effect.gen(function* () {
         if (NodeFS.existsSync(conv)) convDirs.add(conv);
       }
       if (convDirs.size === 0) return;
-      const result = yield* readAntigravityUsage(
-        [...convDirs],
-        windowStartMs,
-        antigravityCache,
-      ).pipe(
+      // Read full per-conversation DB history (sinceMs = 0) so a short window query never
+      // overwrites older rows in t4-usage.sqlite.
+      const result = yield* readAntigravityUsage([...convDirs], 0, antigravityCache).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.catchCause(() => Effect.succeed({ files: [], errors: [] })),
@@ -2303,23 +2334,21 @@ const make = Effect.gen(function* () {
       yield* Effect.sync(() => {
         for (const file of result.files) {
           if (file.records.length === 0) continue;
-          let size = 0;
-          let mtimeMs = 0;
-          try {
-            const st = NodeFS.statSync(file.path);
-            size = st.size;
-            mtimeMs = st.mtimeMs;
-          } catch {
+          const statted = statAntigravityDb(file.path);
+          let size = statted?.size ?? 0;
+          let mtimeMs = statted?.mtimeMs ?? 0;
+          if (statted === null) {
             for (const rec of file.records) {
               if (rec.timestampMs > mtimeMs) mtimeMs = rec.timestampMs;
             }
           }
           const existing = activeStore.getFile(file.path);
           if (
+            statted !== null &&
             existing &&
             existing.origin === "local-scan" &&
-            existing.size === size &&
-            existing.mtimeMs === mtimeMs
+            existing.provider === "antigravity" &&
+            existing.fileId === statted.fingerprint
           ) {
             continue;
           }
@@ -2328,7 +2357,13 @@ const make = Effect.gen(function* () {
             provider: "antigravity",
             size,
             mtimeMs,
-            position: { resumeOffset: size, guardLength: 0, guardHash: 0, state: null },
+            position: {
+              ...(statted !== null ? { fileId: statted.fingerprint } : {}),
+              resumeOffset: size,
+              guardLength: 0,
+              guardHash: 0,
+              state: null,
+            },
             records: file.records,
             tailRecords: [],
             malformedRecords: [],
@@ -2339,19 +2374,24 @@ const make = Effect.gen(function* () {
       });
     });
 
-    yield* Effect.all(
-      [
-        scanProviderDir("claude", claudeDir, claudeUsageFormat),
-        scanProviderDir("codex", codexDir, codexUsageFormat),
-        scanAntigravity,
-      ],
-      { concurrency: 3 },
+    // Serialize transcript/WAL ingestion across concurrent window reads to prevent duplicate appends.
+    yield* syncLock.withPermit(
+      Effect.all(
+        [
+          scanProviderDir("claude", claudeDir, claudeUsageFormat),
+          scanProviderDir("codex", codexDir, codexUsageFormat),
+          scanAntigravity,
+        ],
+        { concurrency: 3 },
+      ),
     );
 
-    // 3. Read all local-scan + remote-ingest files in the window from t4-usage.sqlite.
+    // 3. Read all local-scan + remote-ingest records in the window asynchronously in batches.
     const attributedFiles: AttributedFileRecords[] = [];
     let legacyCwdMatches = 0;
-    const storedFiles = activeStore.readFilesWithRecordsSince(windowStartMs);
+    const storedFiles = yield* Effect.promise(() =>
+      activeStore.readFilesWithRecordsSinceAsync(windowStartMs),
+    );
     for (const stored of storedFiles) {
       if (stored.records.length === 0) continue;
       if (stored.origin === "remote-ingest") {
@@ -2456,7 +2496,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const existing = inflight.get(key);
         if (existing) return existing;
-        const created = Deferred.makeUnsafe<T4UsageReport>();
+        const created = Deferred.makeUnsafe<T4UsageReport, T4UsageMigrationError>();
         inflight.set(key, created);
         yield* scanFresh(input, window).pipe(
           Effect.tap((report) =>

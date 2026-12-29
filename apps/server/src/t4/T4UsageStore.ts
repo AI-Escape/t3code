@@ -6,6 +6,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import type { UsageProviderKind } from "@t3tools/contracts";
 import type {
@@ -14,7 +15,13 @@ import type {
   UsageSpeed,
 } from "@t3tools/provider-core/server/usage";
 
-import { decodeScanCache, type CachedFile, type ScanCache } from "../usage/usageScanCache.ts";
+import {
+  decodeScanCache,
+  LEGACY_SCAN_CACHE_FILE_NAMES,
+  LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES,
+  type CachedFile,
+  type ScanCache,
+} from "../usage/usageScanCache.ts";
 import type { TranscriptParsePosition } from "../usage/usageTranscriptReader.ts";
 
 export const USAGE_DB_FILE_NAME = "t4-usage.sqlite";
@@ -23,7 +30,12 @@ export const USAGE_LEDGER_SCHEMA_VERSION = "1";
 export const USAGE_LEDGER_CACHE_VERSION = "21";
 
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
-const OBSOLETE_UPSTREAM_CACHE_RE = /^usage-scan-cache(?:-v\d+)?\.json(?:\.changes)?$/;
+// Never remove SCAN_CACHE_FILE_NAME (usage-scan-cache-v21.json), which UsageService still uses.
+const OBSOLETE_UPSTREAM_CACHE_NAMES = new Set<string>([
+  ...LEGACY_SCAN_CACHE_FILE_NAMES,
+  ...LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES.map((name) => `${name}.changes`),
+]);
+const READ_BATCH_SIZE = 4_000;
 
 export type UsageFileOrigin = "local-scan" | "remote-ingest" | "cwd-probe";
 
@@ -85,6 +97,7 @@ interface RawFileRow {
 }
 
 interface RawRecordRow {
+  readonly id?: number;
   readonly source_path: string;
   readonly is_tail: number;
   readonly provider: string;
@@ -104,6 +117,14 @@ interface RawRecordRow {
   readonly unresolved_tier_turn_id: string | null;
   readonly model_calls: number;
   readonly origin: string;
+}
+
+interface RawFileLightRow {
+  readonly path: string;
+  readonly provider: string;
+  readonly codex_cwd: string | null;
+  readonly origin: string;
+  readonly mtime_ms: number;
 }
 
 function speedToInt(speed: UsageSpeed): number {
@@ -236,11 +257,11 @@ function initSchema(db: NodeSqlite.DatabaseSync, options?: { readonly walMode?: 
     CREATE INDEX IF NOT EXISTS usage_records_session_idx
       ON usage_records (session_id);
   `);
-  const upsertMeta = db.prepare(
-    "INSERT INTO usage_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  const insertMetaIfMissing = db.prepare(
+    "INSERT OR IGNORE INTO usage_meta (key, value) VALUES (?, ?)",
   );
-  upsertMeta.run("schema_version", USAGE_LEDGER_SCHEMA_VERSION);
-  upsertMeta.run("cache_version", USAGE_LEDGER_CACHE_VERSION);
+  insertMetaIfMissing.run("schema_version", USAGE_LEDGER_SCHEMA_VERSION);
+  insertMetaIfMissing.run("cache_version", USAGE_LEDGER_CACHE_VERSION);
 }
 
 function fsyncPath(filePath: string): void {
@@ -284,7 +305,7 @@ export function removeObsoleteUpstreamUsageCaches(stateDir: string): string[] {
     return removed;
   }
   for (const name of entries) {
-    if (!OBSOLETE_UPSTREAM_CACHE_RE.test(name)) continue;
+    if (!OBSOLETE_UPSTREAM_CACHE_NAMES.has(name)) continue;
     const full = NodePath.join(stateDir, name);
     try {
       const st = NodeFS.lstatSync(full);
@@ -297,6 +318,29 @@ export function removeObsoleteUpstreamUsageCaches(stateDir: string): string[] {
     }
   }
   return removed;
+}
+
+function shouldMigrateLegacyJson(dbPath: string, legacyJsonPath: string): boolean {
+  if (!NodeFS.existsSync(legacyJsonPath)) return false;
+  if (!NodeFS.existsSync(dbPath)) return true;
+  // Retry migration if an empty DB was left behind without migrated_from_json_at.
+  try {
+    const db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const meta = db
+        .prepare("SELECT value FROM usage_meta WHERE key = 'migrated_from_json_at'")
+        .get() as { readonly value: string } | undefined;
+      if (meta !== undefined) return false;
+      const files = db.prepare("SELECT COUNT(*) AS count FROM usage_files").get() as
+        | { readonly count: number }
+        | undefined;
+      return (files?.count ?? 0) === 0;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
 }
 
 function parseJsonObject(raw: string): Record<string, unknown> | null {
@@ -394,7 +438,7 @@ export function migrateJsonUsageCacheIfNeeded(input: {
 }): UsageMigrationSummary | null {
   const dbPath = NodePath.join(input.stateDir, USAGE_DB_FILE_NAME);
   const legacyJsonPath = NodePath.join(input.stateDir, LEGACY_SCOPED_CACHE_FILE_NAME);
-  if (NodeFS.existsSync(dbPath) || !NodeFS.existsSync(legacyJsonPath)) {
+  if (!shouldMigrateLegacyJson(dbPath, legacyJsonPath)) {
     return null;
   }
 
@@ -572,11 +616,11 @@ export function migrateJsonUsageCacheIfNeeded(input: {
     tmpDb = null;
 
     fsyncPath(tmpPath);
-    for (const sidecar of [`${tmpPath}-wal`, `${tmpPath}-shm`]) {
+    for (const sidecar of [`${tmpPath}-wal`, `${tmpPath}-shm`, `${dbPath}-wal`, `${dbPath}-shm`]) {
       try {
         NodeFS.unlinkSync(sidecar);
       } catch {
-        // No sidecars expected in DELETE journal mode.
+        // Ignore missing sidecars.
       }
     }
     NodeFS.renameSync(tmpPath, dbPath);
@@ -604,18 +648,456 @@ export function migrateJsonUsageCacheIfNeeded(input: {
   }
 }
 
+// Mirrors initializeV2Database's inline worker so migrating a 300+ MB legacy JSON cache never
+// blocks the server event loop.
+const MIGRATION_WORKER_SOURCE = `
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parentPort, workerData } from "node:worker_threads";
+
+const SPEEDS = ["standard", "fast", "ultrafast"];
+const GUARD_LENGTH = 256;
+const CLAUDE_SYNTHETIC_MODEL = "<synthetic>";
+
+function cleanupTempFiles(tmpPath) {
+  for (const candidate of [tmpPath, tmpPath + "-wal", tmpPath + "-shm"]) {
+    try { fs.unlinkSync(candidate); } catch {}
+  }
+}
+
+function isValidCodexTokenUsage(u) {
+  return (
+    u === null ||
+    (typeof u === "object" &&
+      typeof u.input_tokens === "number" && Number.isFinite(u.input_tokens) && u.input_tokens >= 0 &&
+      typeof u.cached_input_tokens === "number" && Number.isFinite(u.cached_input_tokens) && u.cached_input_tokens >= 0 &&
+      typeof u.cache_write_input_tokens === "number" && Number.isFinite(u.cache_write_input_tokens) && u.cache_write_input_tokens >= 0 &&
+      typeof u.output_tokens === "number" && Number.isFinite(u.output_tokens) && u.output_tokens >= 0 &&
+      typeof u.reasoning_output_tokens === "number" && Number.isFinite(u.reasoning_output_tokens) && u.reasoning_output_tokens >= 0)
+  );
+}
+
+function isValidCodexState(cs) {
+  if (typeof cs !== "object" || cs === null) return false;
+  return (
+    typeof cs.model === "string" &&
+    SPEEDS.includes(cs.speed) &&
+    typeof cs.sessionId === "string" &&
+    (cs.lastUsageSignature === null || typeof cs.lastUsageSignature === "string") &&
+    isValidCodexTokenUsage(cs.lastCumulativeUsage) &&
+    typeof cs.malformedRecords === "number" && Number.isFinite(cs.malformedRecords) && cs.malformedRecords >= 0 &&
+    typeof cs.sawSessionMeta === "boolean" &&
+    typeof cs.modelProvider === "string" &&
+    typeof cs.turnId === "string" &&
+    typeof cs.sawThreadSettings === "boolean" &&
+    typeof cs.suppressingForkCopies === "boolean" &&
+    typeof cs.forkCopyAnchorMs === "number" && Number.isFinite(cs.forkCopyAnchorMs)
+  );
+}
+
+function decodeEntries(parsed) {
+  const result = new Map();
+  const version = parsed.version;
+  if (typeof version !== "number" || version < 4 || version > 21) return result;
+  if (!Array.isArray(parsed.models) || !Array.isArray(parsed.sessions)) return result;
+  if (typeof parsed.files !== "object" || parsed.files === null) return result;
+  if (!parsed.models.every((v) => typeof v === "string")) return result;
+  if (!parsed.sessions.every((v) => typeof v === "string")) return result;
+  const models = parsed.models;
+  const sessions = parsed.sessions;
+
+  const decodeRecords = (rows, provider) => {
+    const out = [];
+    const isClaude = provider === "claude";
+    const supportsUnresolvedTier = version >= 7;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row) || row.length < 11) return null;
+      const timestampMs = row[0];
+      const model = typeof row[1] === "number" ? models[row[1]] : undefined;
+      const sessionIndex = row[2];
+      const uncached = row[3];
+      const cached = row[4];
+      const cacheCreation = row[5];
+      const output = row[6];
+      const reasoning = row[7];
+      const dedupeKey = row[8];
+      const reportedCostUsd = row[9];
+      const speedIndex = row[10];
+      const rateModelIndex = row[11];
+      const rateModel = typeof rateModelIndex === "number" ? models[rateModelIndex] : undefined;
+      const unresolvedTier = row[12];
+      const cacheCreation1h = row.length > 13 && row[13] !== undefined ? row[13] : 0;
+      const modelCalls = row.length > 14 && row[14] !== undefined ? row[14] : 1;
+      const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
+      if (
+        typeof timestampMs !== "number" || !Number.isFinite(timestampMs) ||
+        model === undefined ||
+        (unresolvedTier != null && typeof unresolvedTier !== "string") ||
+        typeof cacheCreation1h !== "number" || !Number.isFinite(cacheCreation1h) ||
+        typeof modelCalls !== "number" || !Number.isFinite(modelCalls) || modelCalls < 0 ||
+        (rateModelIndex != null && rateModel === undefined) ||
+        typeof uncached !== "number" || !Number.isFinite(uncached) ||
+        typeof cached !== "number" || !Number.isFinite(cached) ||
+        typeof cacheCreation !== "number" || !Number.isFinite(cacheCreation) ||
+        typeof output !== "number" || !Number.isFinite(output) ||
+        typeof reasoning !== "number" || !Number.isFinite(reasoning) ||
+        speed === undefined
+      ) {
+        return null;
+      }
+      if (isClaude && model === CLAUDE_SYNTHETIC_MODEL) continue;
+      out.push({
+        provider,
+        timestampMs: Math.trunc(timestampMs),
+        model,
+        rateModel: rateModel ?? null,
+        sessionId: (typeof sessionIndex === "number" ? sessions[sessionIndex] : undefined) ?? "",
+        uncached: Math.trunc(uncached),
+        cached: Math.trunc(cached),
+        cacheCreation: Math.trunc(cacheCreation),
+        cacheCreation1h: Math.trunc(cacheCreation1h),
+        output: Math.trunc(output),
+        reasoning: Math.trunc(reasoning),
+        dedupeKey: typeof dedupeKey === "string" ? dedupeKey : null,
+        reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
+        speedIndex,
+        unresolvedTier: supportsUnresolvedTier && typeof unresolvedTier === "string" ? unresolvedTier : null,
+        modelCalls: Math.max(1, Math.trunc(modelCalls)),
+      });
+    }
+    return out;
+  };
+
+  for (const [fp, entry] of Object.entries(parsed.files)) {
+    if (typeof entry !== "object" || entry === null) continue;
+    if (typeof entry.s !== "number" || typeof entry.m !== "number") continue;
+    if (entry.p !== "claude" && entry.p !== "codex") continue;
+    if (!Array.isArray(entry.r) || !Array.isArray(entry.t)) continue;
+    const malformedCount = entry.mr === undefined ? 0 : entry.mr;
+    if (!Number.isSafeInteger(malformedCount) || malformedCount < 0) continue;
+    const malformedRecords = entry.mt ?? (malformedCount === 0 ? [] : undefined);
+    if (
+      malformedRecords !== undefined &&
+      (!Array.isArray(malformedRecords) ||
+        malformedRecords.length !== malformedCount ||
+        !malformedRecords.every(Number.isFinite))
+    ) continue;
+    const undated = malformedRecords === undefined;
+    if (
+      typeof entry.o !== "number" || !Number.isSafeInteger(entry.o) || entry.o < 0 ||
+      typeof entry.gl !== "number" || !Number.isSafeInteger(entry.gl) || entry.gl < 0 ||
+      entry.gl > GUARD_LENGTH || entry.gl > entry.o ||
+      typeof entry.gh !== "number" || !Number.isFinite(entry.gh)
+    ) continue;
+    const legacy =
+      (entry.p === "claude" && version < 19) ||
+      (entry.p === "codex" && (version < 14 || (version < 15 && malformedCount > 0)));
+    if (!legacy && entry.p === "codex" && !isValidCodexState(entry.cs)) continue;
+    const resumable = !legacy && !undated && !(entry.p === "codex" && version < 16);
+    const records = decodeRecords(entry.r, entry.p);
+    const tailRecords = decodeRecords(entry.t, entry.p);
+    if (records === null || tailRecords === null) continue;
+    result.set(fp, {
+      size: legacy || undated ? -1 : entry.s,
+      mtimeMs: entry.m,
+      provider: entry.p,
+      records,
+      tailRecords,
+      malformedRecords: malformedRecords ?? [],
+      fileId: resumable && typeof entry.fi === "string" ? entry.fi : null,
+      resumeOffset: resumable ? entry.o : 0,
+      guardLength: resumable ? entry.gl : 0,
+      guardHash: resumable ? entry.gh : 0,
+      stateJson: resumable && entry.cs !== null && entry.cs !== undefined ? JSON.stringify(entry.cs) : null,
+    });
+  }
+  return result;
+}
+
+const { stateDir, dbPath, legacyJsonPath, nowIso, obsoleteCacheNames, schemaVersion, cacheVersion } = workerData;
+const obsoleteSet = new Set(obsoleteCacheNames);
+const raw = fs.readFileSync(legacyJsonPath, "utf8");
+const parsed = JSON.parse(raw);
+if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  throw new Error("Legacy usage cache is not a JSON object: " + legacyJsonPath);
+}
+const decoded = decodeEntries(parsed);
+const rawCwds = parsed.codexCwds && typeof parsed.codexCwds === "object" ? parsed.codexCwds : {};
+const codexCwds = new Map();
+for (const [fp, val] of Object.entries(rawCwds)) {
+  if (!val || typeof val !== "object") continue;
+  if (typeof val.s === "number" && typeof val.m === "number" && (typeof val.cwd === "string" || val.cwd === null)) {
+    codexCwds.set(fp, { s: val.s, m: val.m, cwd: val.cwd });
+  }
+}
+
+const tmpPath = dbPath + ".tmp";
+cleanupTempFiles(tmpPath);
+let tmpDb = null;
+try {
+  tmpDb = new DatabaseSync(tmpPath);
+  tmpDb.exec("PRAGMA auto_vacuum = INCREMENTAL");
+  tmpDb.exec("PRAGMA journal_mode = DELETE");
+  tmpDb.exec("PRAGMA synchronous = NORMAL");
+  tmpDb.exec("PRAGMA busy_timeout = 5000");
+  tmpDb.exec(\`
+    CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS usage_files (
+      path TEXT PRIMARY KEY, provider TEXT NOT NULL, size INTEGER NOT NULL, mtime_ms REAL NOT NULL,
+      byte_offset INTEGER NOT NULL, guard_len INTEGER NOT NULL DEFAULT 0, guard_hash INTEGER NOT NULL DEFAULT 0,
+      parser_state_json TEXT, malformed_count INTEGER NOT NULL DEFAULT 0, malformed_timestamps_json TEXT,
+      file_id TEXT, codex_cwd TEXT, origin TEXT NOT NULL DEFAULT 'local-scan', updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS usage_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source_path TEXT NOT NULL, is_tail INTEGER NOT NULL DEFAULT 0,
+      provider TEXT NOT NULL, session_id TEXT NOT NULL, timestamp_ms INTEGER NOT NULL, model TEXT NOT NULL,
+      rate_model TEXT, uncached_input INTEGER NOT NULL, cached_input INTEGER NOT NULL,
+      cache_creation INTEGER NOT NULL, cache_creation_1h INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, dedupe_key TEXT,
+      reported_cost_usd REAL, speed INTEGER NOT NULL DEFAULT 0, unresolved_tier_turn_id TEXT,
+      model_calls INTEGER NOT NULL DEFAULT 1, origin TEXT NOT NULL DEFAULT 'local-scan'
+    );
+    CREATE INDEX IF NOT EXISTS usage_records_source_idx ON usage_records (source_path, is_tail);
+    CREATE INDEX IF NOT EXISTS usage_records_ts_provider_idx ON usage_records (timestamp_ms, provider);
+    CREATE INDEX IF NOT EXISTS usage_records_session_idx ON usage_records (session_id);
+  \`);
+  const upsertMeta = tmpDb.prepare(
+    "INSERT INTO usage_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  );
+  const insertFile = tmpDb.prepare(\`
+    INSERT INTO usage_files (
+      path, provider, size, mtime_ms, byte_offset, guard_len, guard_hash,
+      parser_state_json, malformed_count, malformed_timestamps_json,
+      file_id, codex_cwd, origin, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(path) DO UPDATE SET
+      provider = excluded.provider, size = excluded.size, mtime_ms = excluded.mtime_ms,
+      byte_offset = excluded.byte_offset, guard_len = excluded.guard_len, guard_hash = excluded.guard_hash,
+      parser_state_json = excluded.parser_state_json, malformed_count = excluded.malformed_count,
+      malformed_timestamps_json = excluded.malformed_timestamps_json, file_id = excluded.file_id,
+      codex_cwd = COALESCE(excluded.codex_cwd, usage_files.codex_cwd),
+      origin = excluded.origin, updated_at = excluded.updated_at
+  \`);
+  const insertRecord = tmpDb.prepare(\`
+    INSERT INTO usage_records (
+      source_path, is_tail, provider, session_id, timestamp_ms,
+      model, rate_model, uncached_input, cached_input, cache_creation,
+      cache_creation_1h, output_tokens, reasoning_tokens, dedupe_key,
+      reported_cost_usd, speed, unresolved_tier_turn_id, model_calls, origin
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  \`);
+
+  let expectedFiles = 0;
+  let expectedRecords = 0;
+  let expectedUncached = 0n;
+  let expectedCached = 0n;
+  let expectedCacheCreation = 0n;
+  let expectedOutput = 0n;
+  let expectedReasoning = 0n;
+
+  tmpDb.exec("BEGIN IMMEDIATE");
+  try {
+    upsertMeta.run("schema_version", schemaVersion);
+    upsertMeta.run("cache_version", cacheVersion);
+    upsertMeta.run("migrated_from_json_at", nowIso);
+
+    for (const [filePath, entry] of decoded) {
+      expectedFiles += 1;
+      const cwdEntry = codexCwds.get(filePath);
+      insertFile.run(
+        filePath, entry.provider, entry.size, entry.mtimeMs,
+        entry.resumeOffset, entry.guardLength, entry.guardHash,
+        entry.stateJson, entry.malformedRecords.length,
+        entry.malformedRecords.length === 0 ? null : JSON.stringify(entry.malformedRecords),
+        entry.fileId, cwdEntry ? cwdEntry.cwd : null, "local-scan", nowIso,
+      );
+      for (const rec of entry.records) {
+        insertRecord.run(
+          filePath, 0, rec.provider, rec.sessionId, rec.timestampMs,
+          rec.model, rec.rateModel, rec.uncached, rec.cached, rec.cacheCreation,
+          rec.cacheCreation1h, rec.output, rec.reasoning, rec.dedupeKey,
+          rec.reportedCostUsd, rec.speedIndex, rec.unresolvedTier, rec.modelCalls, "local-scan",
+        );
+        expectedRecords += 1;
+        expectedUncached += BigInt(rec.uncached);
+        expectedCached += BigInt(rec.cached);
+        expectedCacheCreation += BigInt(rec.cacheCreation);
+        expectedOutput += BigInt(rec.output);
+        expectedReasoning += BigInt(rec.reasoning);
+      }
+      for (const rec of entry.tailRecords) {
+        insertRecord.run(
+          filePath, 1, rec.provider, rec.sessionId, rec.timestampMs,
+          rec.model, rec.rateModel, rec.uncached, rec.cached, rec.cacheCreation,
+          rec.cacheCreation1h, rec.output, rec.reasoning, rec.dedupeKey,
+          rec.reportedCostUsd, rec.speedIndex, rec.unresolvedTier, rec.modelCalls, "local-scan",
+        );
+        expectedRecords += 1;
+        expectedUncached += BigInt(rec.uncached);
+        expectedCached += BigInt(rec.cached);
+        expectedCacheCreation += BigInt(rec.cacheCreation);
+        expectedOutput += BigInt(rec.output);
+        expectedReasoning += BigInt(rec.reasoning);
+      }
+    }
+    for (const [filePath, cwdEntry] of codexCwds) {
+      if (decoded.has(filePath)) continue;
+      insertFile.run(
+        filePath, "codex", cwdEntry.s, cwdEntry.m, 0, 0, 0, null, 0, null, null,
+        cwdEntry.cwd, "cwd-probe", nowIso,
+      );
+    }
+    tmpDb.exec("COMMIT");
+  } catch (err) {
+    try { tmpDb.exec("ROLLBACK"); } catch {}
+    throw err;
+  }
+
+  const actualFiles = Number(tmpDb.prepare("SELECT COUNT(*) AS count FROM usage_files WHERE origin = 'local-scan'").get().count);
+  const verifyStmt = tmpDb.prepare(\`
+    SELECT
+      COUNT(*) AS record_count,
+      COALESCE(SUM(uncached_input), 0) AS uncached_sum,
+      COALESCE(SUM(cached_input), 0) AS cached_sum,
+      COALESCE(SUM(cache_creation), 0) AS cache_creation_sum,
+      COALESCE(SUM(output_tokens), 0) AS output_sum,
+      COALESCE(SUM(reasoning_tokens), 0) AS reasoning_sum
+    FROM usage_records
+  \`);
+  verifyStmt.setReadBigInts(true);
+  const actual = verifyStmt.get();
+  const expectedTotal = expectedUncached + expectedCached + expectedCacheCreation + expectedOutput + expectedReasoning;
+  const actualTotal = actual.uncached_sum + actual.cached_sum + actual.cache_creation_sum + actual.output_sum + actual.reasoning_sum;
+  if (
+    actualFiles !== expectedFiles ||
+    actual.record_count !== BigInt(expectedRecords) ||
+    actual.uncached_sum !== expectedUncached ||
+    actual.cached_sum !== expectedCached ||
+    actual.cache_creation_sum !== expectedCacheCreation ||
+    actual.output_sum !== expectedOutput ||
+    actual.reasoning_sum !== expectedReasoning ||
+    actualTotal !== expectedTotal
+  ) {
+    throw new Error("Usage migration verification failed");
+  }
+  tmpDb.close();
+  tmpDb = null;
+
+  const fd = fs.openSync(tmpPath, "r+");
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  for (const sidecar of [tmpPath + "-wal", tmpPath + "-shm", dbPath + "-wal", dbPath + "-shm"]) {
+    try { fs.unlinkSync(sidecar); } catch {}
+  }
+  fs.renameSync(tmpPath, dbPath);
+  fs.renameSync(legacyJsonPath, legacyJsonPath + ".migrated");
+
+  const removedObsoleteCaches = [];
+  try {
+    for (const name of fs.readdirSync(stateDir)) {
+      if (!obsoleteSet.has(name)) continue;
+      const full = path.join(stateDir, name);
+      try {
+        if (fs.lstatSync(full).isFile()) {
+          fs.unlinkSync(full);
+          removedObsoleteCaches.push(name);
+        }
+      } catch {}
+    }
+  } catch {}
+  try {
+    const dirFd = fs.openSync(stateDir, "r");
+    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+  } catch {}
+
+  parentPort.postMessage({
+    migrated: true,
+    fileCount: expectedFiles,
+    recordCount: expectedRecords,
+    totalTokens: expectedTotal.toString(),
+    removedObsoleteCaches,
+  });
+} catch (err) {
+  if (tmpDb !== null) {
+    try { tmpDb.close(); } catch {}
+  }
+  cleanupTempFiles(tmpPath);
+  throw err;
+}
+`;
+
+export async function migrateJsonUsageCacheInWorker(input: {
+  readonly stateDir: string;
+  readonly nowIso: string;
+}): Promise<UsageMigrationSummary | null> {
+  const dbPath = NodePath.join(input.stateDir, USAGE_DB_FILE_NAME);
+  const legacyJsonPath = NodePath.join(input.stateDir, LEGACY_SCOPED_CACHE_FILE_NAME);
+  if (!shouldMigrateLegacyJson(dbPath, legacyJsonPath)) {
+    return null;
+  }
+  return await new Promise<UsageMigrationSummary>((resolve, reject) => {
+    let settled = false;
+    const worker = new NodeWorkerThreads.Worker(MIGRATION_WORKER_SOURCE, {
+      eval: true,
+      workerData: {
+        stateDir: input.stateDir,
+        dbPath,
+        legacyJsonPath,
+        nowIso: input.nowIso,
+        obsoleteCacheNames: [...OBSOLETE_UPSTREAM_CACHE_NAMES],
+        schemaVersion: USAGE_LEDGER_SCHEMA_VERSION,
+        cacheVersion: USAGE_LEDGER_CACHE_VERSION,
+      },
+    });
+    worker.once(
+      "message",
+      (msg: {
+        readonly migrated: boolean;
+        readonly fileCount: number;
+        readonly recordCount: number;
+        readonly totalTokens: string;
+        readonly removedObsoleteCaches: readonly string[];
+      }) => {
+        if (settled) return;
+        settled = true;
+        resolve({
+          migrated: msg.migrated,
+          fileCount: msg.fileCount,
+          recordCount: msg.recordCount,
+          totalTokens: BigInt(msg.totalTokens),
+          removedObsoleteCaches: msg.removedObsoleteCaches,
+        });
+      },
+    );
+    worker.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    worker.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`Usage migration worker exited with code ${code}`));
+    });
+  });
+}
+
 export class T4UsageStore {
   private readonly db: NodeSqlite.DatabaseSync;
   private readonly stmtGetFile: NodeSqlite.StatementSync;
+  private readonly stmtGetFileOffset: NodeSqlite.StatementSync;
   private readonly stmtListFiles: NodeSqlite.StatementSync;
   private readonly stmtListFilesByProvider: NodeSqlite.StatementSync;
+  private readonly stmtListFileMetaBatch: NodeSqlite.StatementSync;
   private readonly stmtUpsertFile: NodeSqlite.StatementSync;
   private readonly stmtUpsertCwdProbe: NodeSqlite.StatementSync;
   private readonly stmtDeleteRecordsBySource: NodeSqlite.StatementSync;
   private readonly stmtDeleteTailRecordsBySource: NodeSqlite.StatementSync;
   private readonly stmtInsertRecord: NodeSqlite.StatementSync;
   private readonly stmtReadRecordsBySource: NodeSqlite.StatementSync;
-  private readonly stmtWindowSources: NodeSqlite.StatementSync;
+  private readonly stmtWindowRecordsFirst: NodeSqlite.StatementSync;
+  private readonly stmtWindowRecordsNext: NodeSqlite.StatementSync;
   private readonly stmtGetMeta: NodeSqlite.StatementSync;
   private closed = false;
 
@@ -630,8 +1112,16 @@ export class T4UsageStore {
     initSchema(this.db, { walMode: dbPath !== ":memory:" });
 
     this.stmtGetFile = this.db.prepare("SELECT * FROM usage_files WHERE path = ?");
+    this.stmtGetFileOffset = this.db.prepare("SELECT byte_offset FROM usage_files WHERE path = ?");
     this.stmtListFiles = this.db.prepare("SELECT * FROM usage_files");
     this.stmtListFilesByProvider = this.db.prepare("SELECT * FROM usage_files WHERE provider = ?");
+    this.stmtListFileMetaBatch = this.db.prepare(`
+      SELECT path, provider, codex_cwd, origin, mtime_ms
+      FROM usage_files
+      WHERE origin IN ('local-scan', 'remote-ingest') AND path > ?
+      ORDER BY path ASC
+      LIMIT ?
+    `);
     this.stmtUpsertFile = this.db.prepare(INSERT_FILE_SQL);
     this.stmtUpsertCwdProbe = this.db.prepare(`
       INSERT INTO usage_files (
@@ -655,14 +1145,27 @@ export class T4UsageStore {
     this.stmtReadRecordsBySource = this.db.prepare(
       "SELECT * FROM usage_records WHERE source_path = ? ORDER BY is_tail ASC, id ASC",
     );
-    this.stmtWindowSources = this.db.prepare(`
-      SELECT DISTINCT path FROM (
-        SELECT path FROM usage_files
-        WHERE origin IN ('local-scan', 'remote-ingest') AND mtime_ms >= ?
-        UNION
-        SELECT source_path AS path FROM usage_records
-        WHERE timestamp_ms >= ?
-      )
+    this.stmtWindowRecordsFirst = this.db.prepare(`
+      SELECT
+        id, source_path, is_tail, provider, session_id, timestamp_ms,
+        model, rate_model, uncached_input, cached_input, cache_creation,
+        cache_creation_1h, output_tokens, reasoning_tokens, dedupe_key,
+        reported_cost_usd, speed, unresolved_tier_turn_id, model_calls, origin
+      FROM usage_records
+      WHERE timestamp_ms >= ?
+      ORDER BY timestamp_ms ASC, provider ASC, id ASC
+      LIMIT ?
+    `);
+    this.stmtWindowRecordsNext = this.db.prepare(`
+      SELECT
+        id, source_path, is_tail, provider, session_id, timestamp_ms,
+        model, rate_model, uncached_input, cached_input, cache_creation,
+        cache_creation_1h, output_tokens, reasoning_tokens, dedupe_key,
+        reported_cost_usd, speed, unresolved_tier_turn_id, model_calls, origin
+      FROM usage_records
+      WHERE (timestamp_ms, provider, id) > (?, ?, ?)
+      ORDER BY timestamp_ms ASC, provider ASC, id ASC
+      LIMIT ?
     `);
     this.stmtGetMeta = this.db.prepare("SELECT value FROM usage_meta WHERE key = ?");
   }
@@ -763,9 +1266,18 @@ export class T4UsageStore {
     readonly tailRecords: readonly UsageRecord[];
     readonly malformedRecords: readonly number[];
     readonly codexCwd?: string | null;
+    readonly expectedByteOffset?: number;
     readonly nowIso: string;
-  }): void {
-    this.withTransaction(() => {
+  }): boolean {
+    return this.withTransaction(() => {
+      if (input.expectedByteOffset !== undefined) {
+        const current = this.stmtGetFileOffset.get(input.path) as
+          | { readonly byte_offset: number }
+          | undefined;
+        if (current === undefined || current.byte_offset !== input.expectedByteOffset) {
+          return false;
+        }
+      }
       this.stmtDeleteTailRecordsBySource.run(input.path);
       for (const rec of input.appendedRecords) {
         runInsertRecord(this.stmtInsertRecord, input.path, 0, rec, "local-scan");
@@ -791,6 +1303,7 @@ export class T4UsageStore {
         "local-scan",
         input.nowIso,
       );
+      return true;
     });
   }
 
@@ -895,28 +1408,142 @@ export class T4UsageStore {
     return { records, tailRecords };
   }
 
-  readFilesWithRecordsSince(windowStartMs: number): StoredUsageFileWithRecords[] {
-    const sourceRows = this.stmtWindowSources.all(windowStartMs, windowStartMs) as unknown as {
-      readonly path: string;
-    }[];
-    const results: StoredUsageFileWithRecords[] = [];
-    for (const { path: sourcePath } of sourceRows) {
-      const rows = this.stmtReadRecordsBySource.all(sourcePath) as unknown as RawRecordRow[];
-      if (rows.length === 0) continue;
-      const meta = this.getFile(sourcePath);
-      const firstRow = rows[0]!;
-      const origin: UsageFileOrigin =
-        meta?.origin ?? (firstRow.origin === "remote-ingest" ? "remote-ingest" : "local-scan");
-      results.push({
-        path: sourcePath,
-        provider: meta?.provider ?? (firstRow.provider as UsageProviderKind),
-        codexCwd: meta?.codexCwd ?? null,
-        origin,
-        mtimeMs: meta?.mtimeMs ?? firstRow.timestamp_ms,
-        records: rows.map(decodeRecordRow),
-      });
+  private appendWindowBatch(
+    rows: readonly RawRecordRow[],
+    fileMetaByPath: ReadonlyMap<string, RawFileLightRow>,
+    grouped: Map<
+      string,
+      {
+        readonly path: string;
+        readonly provider: UsageProviderKind;
+        readonly codexCwd: string | null;
+        readonly origin: UsageFileOrigin;
+        readonly mtimeMs: number;
+        readonly records: UsageRecord[];
+      }
+    >,
+  ): void {
+    for (const row of rows) {
+      let bucket = grouped.get(row.source_path);
+      if (bucket === undefined) {
+        const meta = fileMetaByPath.get(row.source_path);
+        const origin: UsageFileOrigin =
+          meta !== undefined
+            ? meta.origin === "remote-ingest"
+              ? "remote-ingest"
+              : "local-scan"
+            : row.origin === "remote-ingest"
+              ? "remote-ingest"
+              : "local-scan";
+        bucket = {
+          path: row.source_path,
+          provider: (meta?.provider ?? row.provider) as UsageProviderKind,
+          codexCwd: meta?.codex_cwd ?? null,
+          origin,
+          mtimeMs: meta?.mtime_ms ?? row.timestamp_ms,
+          records: [],
+        };
+        grouped.set(row.source_path, bucket);
+      }
+      bucket.records.push(decodeRecordRow(row));
     }
-    return results;
+  }
+
+  readFilesWithRecordsSince(
+    windowStartMs: number,
+    batchSize = READ_BATCH_SIZE,
+  ): StoredUsageFileWithRecords[] {
+    const fileMetaByPath = new Map<string, RawFileLightRow>();
+    let lastPath = "";
+    for (;;) {
+      const batch = this.stmtListFileMetaBatch.all(
+        lastPath,
+        batchSize,
+      ) as unknown as RawFileLightRow[];
+      for (const row of batch) fileMetaByPath.set(row.path, row);
+      if (batch.length < batchSize) break;
+      lastPath = batch[batch.length - 1]!.path;
+    }
+
+    const grouped = new Map<
+      string,
+      {
+        readonly path: string;
+        readonly provider: UsageProviderKind;
+        readonly codexCwd: string | null;
+        readonly origin: UsageFileOrigin;
+        readonly mtimeMs: number;
+        readonly records: UsageRecord[];
+      }
+    >();
+    let rows = this.stmtWindowRecordsFirst.all(
+      Math.trunc(windowStartMs),
+      batchSize,
+    ) as unknown as RawRecordRow[];
+    while (rows.length > 0) {
+      this.appendWindowBatch(rows, fileMetaByPath, grouped);
+      if (rows.length < batchSize) break;
+      const last = rows[rows.length - 1]!;
+      rows = this.stmtWindowRecordsNext.all(
+        last.timestamp_ms,
+        last.provider,
+        last.id ?? 0,
+        batchSize,
+      ) as unknown as RawRecordRow[];
+    }
+    return [...grouped.values()];
+  }
+
+  /** Keyset-paginated read yielding between batches so large windows never freeze the event loop. */
+  async readFilesWithRecordsSinceAsync(
+    windowStartMs: number,
+    batchSize = READ_BATCH_SIZE,
+  ): Promise<StoredUsageFileWithRecords[]> {
+    const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const fileMetaByPath = new Map<string, RawFileLightRow>();
+    let lastPath = "";
+    for (;;) {
+      if (this.closed) return [];
+      const batch = this.stmtListFileMetaBatch.all(
+        lastPath,
+        batchSize,
+      ) as unknown as RawFileLightRow[];
+      for (const row of batch) fileMetaByPath.set(row.path, row);
+      if (batch.length < batchSize) break;
+      lastPath = batch[batch.length - 1]!.path;
+      await yieldTick();
+    }
+
+    const grouped = new Map<
+      string,
+      {
+        readonly path: string;
+        readonly provider: UsageProviderKind;
+        readonly codexCwd: string | null;
+        readonly origin: UsageFileOrigin;
+        readonly mtimeMs: number;
+        readonly records: UsageRecord[];
+      }
+    >();
+    if (this.closed) return [];
+    let rows = this.stmtWindowRecordsFirst.all(
+      Math.trunc(windowStartMs),
+      batchSize,
+    ) as unknown as RawRecordRow[];
+    while (rows.length > 0) {
+      this.appendWindowBatch(rows, fileMetaByPath, grouped);
+      if (rows.length < batchSize) break;
+      const last = rows[rows.length - 1]!;
+      await yieldTick();
+      if (this.closed) return [];
+      rows = this.stmtWindowRecordsNext.all(
+        last.timestamp_ms,
+        last.provider,
+        last.id ?? 0,
+        batchSize,
+      ) as unknown as RawRecordRow[];
+    }
+    return [...grouped.values()];
   }
 
   close(): void {

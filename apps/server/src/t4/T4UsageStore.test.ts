@@ -14,6 +14,7 @@ import { makeScanCacheWriter, type ScanCache } from "../usage/usageScanCache.ts"
 import {
   LEGACY_SCOPED_CACHE_FILE_NAME,
   migrateJsonUsageCacheIfNeeded,
+  migrateJsonUsageCacheInWorker,
   T4UsageStore,
   USAGE_DB_FILE_NAME,
   USAGE_LEDGER_CACHE_VERSION,
@@ -247,10 +248,12 @@ describe("T4UsageStore", () => {
 
       const legacyPath = NodePath.join(dir, LEGACY_SCOPED_CACHE_FILE_NAME);
       NodeFS.writeFileSync(legacyPath, jsonContent, "utf8");
-      // Obsolete upstream cache files that migration should clean up.
+      // Obsolete upstream cache files are removed, while current v21 (used by UsageService) stays.
       NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v20.json"), "{}", "utf8");
       NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v20.json.changes"), "{}", "utf8");
+      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v19.json"), "{}", "utf8");
       NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v21.json"), "{}", "utf8");
+      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v21.json.changes"), "{}", "utf8");
 
       const migratedAt = "2026-12-28T20:00:00.000Z";
       const summary = migrateJsonUsageCacheIfNeeded({
@@ -267,10 +270,12 @@ describe("T4UsageStore", () => {
         BigInt(1200 + 50000 + 3400 + 800 + 200 + 500 + 10000 + 300 + 4000 + 20000 + 1500 + 700),
       );
       expect(summary!.removedObsoleteCaches.toSorted()).toEqual([
+        "usage-scan-cache-v19.json",
         "usage-scan-cache-v20.json",
         "usage-scan-cache-v20.json.changes",
-        "usage-scan-cache-v21.json",
       ]);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v21.json"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v21.json.changes"))).toBe(true);
       expect(NodeFS.existsSync(legacyPath)).toBe(false);
       expect(NodeFS.existsSync(`${legacyPath}.migrated`)).toBe(true);
       expect(NodeFS.existsSync(NodePath.join(dir, `${USAGE_DB_FILE_NAME}.tmp`))).toBe(false);
@@ -370,7 +375,7 @@ describe("T4UsageStore", () => {
           dedupeKey: "t2",
           timestampMs: Date.parse("2026-12-25T10:03:00Z"),
         });
-        store.appendFileRecords({
+        const appended = store.appendFileRecords({
           path: localPath,
           provider: "claude",
           size: 900,
@@ -379,8 +384,24 @@ describe("T4UsageStore", () => {
           appendedRecords: [r2],
           tailRecords: [tail2],
           malformedRecords: [],
+          expectedByteOffset: 400,
           nowIso: "2026-12-25T10:03:00.000Z",
         });
+        expect(appended).toBe(true);
+        // Stale expectedByteOffset is rejected so concurrent readers cannot duplicate rows.
+        const staleAppend = store.appendFileRecords({
+          path: localPath,
+          provider: "claude",
+          size: 900,
+          mtimeMs: Date.parse("2026-12-25T10:03:00Z"),
+          position: { resumeOffset: 800, guardLength: 16, guardHash: 99, state: null },
+          appendedRecords: [r2],
+          tailRecords: [tail2],
+          malformedRecords: [],
+          expectedByteOffset: 400,
+          nowIso: "2026-12-25T10:03:00.000Z",
+        });
+        expect(staleAppend).toBe(false);
         const afterAppend = store.readFileRecords(localPath);
         expect(afterAppend.records.map((r) => r.dedupeKey)).toEqual(["r1", "r2"]);
         expect(afterAppend.tailRecords.map((r) => r.dedupeKey)).toEqual(["t2"]);
@@ -418,10 +439,74 @@ describe("T4UsageStore", () => {
           store.readFileRecords("remote:box-1/sess-1").records.map((r) => r.dedupeKey),
         ).toEqual(["rem-3"]);
 
-        const inWindow = store.readFilesWithRecordsSince(Date.parse("2026-12-26T00:00:00Z"));
+        const inWindow = store.readFilesWithRecordsSince(Date.parse("2026-12-26T00:00:00Z"), 2);
         expect(inWindow.map((f) => [f.path, f.origin, f.records.length])).toEqual([
           ["remote:box-1/sess-1", "remote-ingest", 1],
         ]);
+      } finally {
+        store.close();
+      }
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates off-main-thread via migrateJsonUsageCacheInWorker and paginates async reads identically", async () => {
+    const dir = makeTempDir();
+    try {
+      const claudePath = "/home/max/.claude/projects/p/11111111-1111-4111-8111-111111111111.jsonl";
+      const rec1 = sampleRecord({
+        dedupeKey: "w1",
+        timestampMs: Date.parse("2026-12-20T18:00:00Z"),
+      });
+      const rec2 = sampleRecord({
+        dedupeKey: "w2",
+        timestampMs: Date.parse("2026-12-21T18:00:00Z"),
+      });
+      const rec3 = sampleRecord({
+        dedupeKey: "w3",
+        timestampMs: Date.parse("2026-12-22T18:00:00Z"),
+      });
+      const cache: ScanCache = new Map([
+        [
+          claudePath,
+          {
+            size: 1234,
+            mtimeMs: Date.parse("2026-12-22T18:00:00Z"),
+            provider: "claude",
+            records: [rec1, rec2],
+            tailRecords: [rec3],
+            malformedRecords: [],
+            position: { resumeOffset: 1000, guardLength: 32, guardHash: 7, state: null },
+          },
+        ],
+      ]);
+      const jsonContent = [...makeScanCacheWriter()(cache, { codexCwds: {} })].join("");
+      NodeFS.writeFileSync(NodePath.join(dir, LEGACY_SCOPED_CACHE_FILE_NAME), jsonContent, "utf8");
+      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v21.json"), "{}", "utf8");
+      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v20.json"), "{}", "utf8");
+
+      const migrated = await migrateJsonUsageCacheInWorker({
+        stateDir: dir,
+        nowIso: "2026-12-28T20:00:00.000Z",
+      });
+      expect(migrated).not.toBeNull();
+      expect(migrated!.fileCount).toBe(1);
+      expect(migrated!.recordCount).toBe(3);
+      expect(migrated!.removedObsoleteCaches).toEqual(["usage-scan-cache-v20.json"]);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v21.json"))).toBe(true);
+
+      const store = new T4UsageStore(NodePath.join(dir, USAGE_DB_FILE_NAME));
+      try {
+        // Use batchSize=1 to force multiple keyset iterations and yields.
+        const syncRows = store.readFilesWithRecordsSince(Date.parse("2026-12-21T00:00:00Z"), 1);
+        const asyncRows = await store.readFilesWithRecordsSinceAsync(
+          Date.parse("2026-12-21T00:00:00Z"),
+          1,
+        );
+        expect(asyncRows).toEqual(syncRows);
+        expect(asyncRows).toHaveLength(1);
+        expect(asyncRows[0]!.records.map((r) => r.dedupeKey)).toEqual(["w2", "w3"]);
       } finally {
         store.close();
       }

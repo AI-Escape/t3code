@@ -472,6 +472,9 @@ export interface T4StoreShape {
   /** Cold-payload archive manifests for aged archived threads (AI-767). */
   readonly coldArchive: (threadId: string) => Effect.Effect<T4ColdArchiveRow | null, StoreError>;
   readonly activeColdArchiveThreadIds: () => Effect.Effect<ReadonlySet<string>, StoreError>;
+  readonly recentlyRestoredColdArchiveThreadIds: (
+    cutoffIso: string,
+  ) => Effect.Effect<ReadonlySet<string>, StoreError>;
   readonly recordColdArchive: (
     row: Omit<T4ColdArchiveRow, "restoredAt">,
   ) => Effect.Effect<void, StoreError>;
@@ -1468,6 +1471,15 @@ const make = Effect.gen(function* () {
       SELECT thread_id FROM t4_cold_archives WHERE restored_at IS NULL
     `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.thread_id))));
 
+  const recentlyRestoredColdArchiveThreadIds: T4StoreShape["recentlyRestoredColdArchiveThreadIds"] =
+    (cutoffIso) =>
+      sql<{ readonly thread_id: string }>`
+      SELECT thread_id
+      FROM t4_cold_archives
+      WHERE restored_at IS NOT NULL
+        AND julianday(restored_at) > julianday(${cutoffIso})
+    `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.thread_id))));
+
   const recordColdArchive: T4StoreShape["recordColdArchive"] = (row) =>
     sql`
       INSERT INTO t4_cold_archives (
@@ -1553,6 +1565,7 @@ const make = Effect.gen(function* () {
     deleteRole,
     coldArchive,
     activeColdArchiveThreadIds,
+    recentlyRestoredColdArchiveThreadIds,
     recordColdArchive,
     markColdArchiveRestored,
   });

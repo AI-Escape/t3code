@@ -995,6 +995,7 @@ const make = Effect.gen(function* () {
             runStatuses: ["running"],
             runningProviderTurnsOnly: true,
           });
+    let shouldUnarchiveSubagent = false;
     if (target.thread.archivedAt !== null) {
       const parentThreadId = target.thread.lineage.parentThreadId;
       const canUnarchiveSubagent =
@@ -1009,8 +1010,29 @@ const make = Effect.gen(function* () {
           threadId: input.threadId,
         });
       }
+      shouldUnarchiveSubagent = true;
+    }
+    const schemaProblem =
+      input.outputSchema === undefined ? null : outputRequestProblem(input.outputSchema, input);
+    if (schemaProblem !== null) {
+      return yield* new ThreadManagementRunOutputRejectedError({
+        threadId: input.threadId,
+        problem: schemaProblem,
+      });
+    }
+    const steerableRun = mode === "queue" ? undefined : latestSteerableRun(target);
+    const explicitSteer = mode === "steer" || mode === "restart";
+    const missingSteeringTarget = explicitSteer && steerableRun === undefined;
+    // A command receipt outlives its target turn. Dispatch validates and replays it.
+    if (missingSteeringTarget && !(yield* hasReceipt(input.commandId))) {
+      return yield* new ThreadManagementNoSteerableRunError({
+        threadId: input.threadId,
+        mode,
+      });
+    }
+    if (shouldUnarchiveSubagent) {
       // t4 fork (AI-767): aged settled subagents auto-archive while their parent stays open;
-      // unarchive transparently if a follow-up targets them while the parent is still active.
+      // unarchive transparently only after send validation passes so rejected sends stay archived.
       yield* dispatch({
         type: "thread.unarchive",
         commandId: CommandId.make(`${input.commandId}:unarchive-subagent`),
@@ -1039,24 +1061,6 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    }
-    const schemaProblem =
-      input.outputSchema === undefined ? null : outputRequestProblem(input.outputSchema, input);
-    if (schemaProblem !== null) {
-      return yield* new ThreadManagementRunOutputRejectedError({
-        threadId: input.threadId,
-        problem: schemaProblem,
-      });
-    }
-    const steerableRun = mode === "queue" ? undefined : latestSteerableRun(target);
-    const explicitSteer = mode === "steer" || mode === "restart";
-    const missingSteeringTarget = explicitSteer && steerableRun === undefined;
-    // A command receipt outlives its target turn. Dispatch validates and replays it.
-    if (missingSteeringTarget && !(yield* hasReceipt(input.commandId))) {
-      return yield* new ThreadManagementNoSteerableRunError({
-        threadId: input.threadId,
-        mode,
-      });
     }
 
     let dispatchMode: Extract<

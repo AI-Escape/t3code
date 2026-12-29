@@ -569,43 +569,63 @@ const make = Effect.gen(function* () {
     return lock;
   };
 
+  const buildForkAncestorIndex = Effect.fn("T4ColdArchive.buildForkAncestorIndex")(function* (
+    archivedIds: ReadonlySet<string>,
+  ) {
+    const next = new Map<string, ReadonlyArray<string>>();
+    if (archivedIds.size === 0) return next;
+    const rows = yield* sql<{
+      readonly thread_id: string;
+      readonly source_thread_id: string | null;
+    }>`
+      SELECT
+        thread_id,
+        CASE WHEN json_valid(payload_json)
+          AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+          THEN json_extract(payload_json, '$.forkedFrom.threadId')
+          ELSE NULL END AS source_thread_id
+      FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL
+        AND json_valid(payload_json)
+        AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.mapError(
+        (cause) =>
+          new T4ColdArchiveError({
+            operation: "hydrate",
+            reason: "failed to load cold-archive fork ancestor index",
+            cause,
+          }),
+      ),
+    );
+    const sourceByThread = new Map<string, string>();
+    for (const row of rows) {
+      if (row.source_thread_id) sourceByThread.set(row.thread_id, row.source_thread_id);
+    }
+    for (const threadId of sourceByThread.keys()) {
+      const ancestors: string[] = [];
+      const seen = new Set<string>([threadId]);
+      let cur = sourceByThread.get(threadId);
+      while (cur !== undefined && !seen.has(cur)) {
+        seen.add(cur);
+        if (archivedIds.has(cur)) ancestors.push(cur);
+        cur = sourceByThread.get(cur);
+      }
+      if (ancestors.length > 0) next.set(threadId, ancestors);
+    }
+    return next;
+  });
+
+  const swapForkAncestorIndex = (next: ReadonlyMap<string, ReadonlyArray<string>>) => {
+    archivedForkAncestors.clear();
+    for (const [k, v] of next) archivedForkAncestors.set(k, v);
+  };
+
   const refreshForkAncestorIndex = Effect.fn("T4ColdArchive.refreshForkAncestorIndex")(
     function* () {
-      archivedForkAncestors.clear();
-      if (activeArchivedIds.size === 0) return;
-      const rows = yield* sql<{
-        readonly thread_id: string;
-        readonly source_thread_id: string | null;
-      }>`
-        SELECT
-          thread_id,
-          CASE WHEN json_valid(payload_json)
-            AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
-            THEN json_extract(payload_json, '$.forkedFrom.threadId')
-            ELSE NULL END AS source_thread_id
-        FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL
-          AND json_valid(payload_json)
-          AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
-      `.pipe(
-        NodeSqliteClient.readOnly,
-        Effect.orElseSucceed(() => []),
-      );
-      const sourceByThread = new Map<string, string>();
-      for (const row of rows) {
-        if (row.source_thread_id) sourceByThread.set(row.thread_id, row.source_thread_id);
-      }
-      for (const threadId of sourceByThread.keys()) {
-        const ancestors: string[] = [];
-        const seen = new Set<string>([threadId]);
-        let cur = sourceByThread.get(threadId);
-        while (cur !== undefined && !seen.has(cur)) {
-          seen.add(cur);
-          if (activeArchivedIds.has(cur)) ancestors.push(cur);
-          cur = sourceByThread.get(cur);
-        }
-        if (ancestors.length > 0) archivedForkAncestors.set(threadId, ancestors);
-      }
+      const next = yield* buildForkAncestorIndex(activeArchivedIds);
+      swapForkAncestorIndex(next);
     },
   );
 
@@ -614,12 +634,21 @@ const make = Effect.gen(function* () {
     yield* initLock.withPermit(
       Effect.gen(function* () {
         if (activeLoaded) return;
-        const active = yield* store
-          .activeColdArchiveThreadIds()
-          .pipe(Effect.orElseSucceed(() => new Set<string>()));
+        // Fail closed on transient SQLite errors; leave activeLoaded false so later reads retry.
+        const active = yield* store.activeColdArchiveThreadIds().pipe(
+          Effect.mapError(
+            (cause) =>
+              new T4ColdArchiveError({
+                operation: "hydrate",
+                reason: "failed to load cold-archive manifest index",
+                cause,
+              }),
+          ),
+        );
+        const nextAncestors = yield* buildForkAncestorIndex(active);
         activeArchivedIds.clear();
         for (const id of active) activeArchivedIds.add(id);
-        yield* refreshForkAncestorIndex();
+        swapForkAncestorIndex(nextAncestors);
         activeLoaded = true;
       }),
     );
@@ -881,10 +910,11 @@ const make = Effect.gen(function* () {
     );
     if (sqlCandidates.length === 0) return [];
 
-    // Filter out anything held by t4.sqlite (active cold archive, keep_open, roles, release managers,
-    // open handoffs, release waiters, unfired wakes, or live run/reply watches).
+    // Filter out anything held by t4.sqlite (active/recently-restored cold archive, keep_open,
+    // roles, release managers, open handoffs, release waiters, unfired wakes, or live watches).
     const [
       alreadyArchived,
+      recentlyRestored,
       keepOpen,
       releaseManagers,
       roles,
@@ -895,6 +925,7 @@ const make = Effect.gen(function* () {
       replyWatches,
     ] = yield* Effect.all([
       store.activeColdArchiveThreadIds(),
+      store.recentlyRestoredColdArchiveThreadIds(cutoffIso),
       store.keepOpen(),
       store.releaseManagers(),
       store.roles(),
@@ -919,6 +950,7 @@ const make = Effect.gen(function* () {
     );
 
     const blocked = new Set<string>(alreadyArchived);
+    for (const id of recentlyRestored) blocked.add(id);
     if (extraBlockedThreadIds !== undefined) {
       for (const id of extraBlockedThreadIds) blocked.add(id);
     }
@@ -949,6 +981,24 @@ const make = Effect.gen(function* () {
     return yield* sql
       .withTransaction(
         Effect.gen(function* () {
+          const threadRows = yield* sql<{
+            readonly archived_at: string | null;
+            readonly deleted_at: string | null;
+            readonly updated_at: string;
+          }>`
+            SELECT archived_at, deleted_at, updated_at
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id = ${threadId}
+            LIMIT 1
+          `;
+          const threadState = threadRows[0];
+          if (
+            threadState === undefined ||
+            threadState.archived_at === null ||
+            threadState.deleted_at !== null
+          ) {
+            return null;
+          }
           const turnItems = yield* sql<ExportedTurnItemRow>`
             SELECT
               turn_item_id, thread_id, run_id, node_id, provider_thread_id,
@@ -981,13 +1031,16 @@ const make = Effect.gen(function* () {
             ORDER BY pos.ordinal ASC, pos.turn_item_id ASC
           `;
           return {
-            threadId,
-            archivedAt,
-            exportedAt,
-            turnItems,
-            nodes,
-            positions,
-          } satisfies ExportedBundle;
+            expectedUpdatedAt: threadState.updated_at,
+            bundle: {
+              threadId,
+              archivedAt,
+              exportedAt,
+              turnItems,
+              nodes,
+              positions,
+            } satisfies ExportedBundle,
+          };
         }),
       )
       .pipe(
@@ -1016,35 +1069,12 @@ const make = Effect.gen(function* () {
         if (activeArchivedIds.has(threadId)) {
           return { deletedTurnItems: 0, deletedNodes: 0, deletedPositions: 0, archived: false };
         }
-        // Re-check thread state under the per-thread lock before writing an archive file.
-        const current = yield* sql<{
-          readonly archived_at: string | null;
-          readonly deleted_at: string | null;
-        }>`
-          SELECT archived_at, deleted_at
-          FROM orchestration_v2_projection_threads
-          WHERE thread_id = ${threadId}
-          LIMIT 1
-        `.pipe(
-          NodeSqliteClient.readOnly,
-          Effect.mapError(
-            (cause) =>
-              new T4ColdArchiveError({
-                operation: "export",
-                threadId,
-                reason: "failed to verify thread state before archival",
-                cause,
-              }),
-          ),
-        );
-        if (
-          current[0] === undefined ||
-          current[0].archived_at === null ||
-          current[0].deleted_at !== null
-        ) {
+        // Snapshot thread state and exported rows together in one readOnly transaction.
+        const exported = yield* readExportBundle(threadId, archivedAt, nowIso);
+        if (exported === null) {
           return { deletedTurnItems: 0, deletedNodes: 0, deletedPositions: 0, archived: false };
         }
-        const bundle = yield* readExportBundle(threadId, archivedAt, nowIso);
+        const { bundle, expectedUpdatedAt } = exported;
         if (
           bundle.turnItems.length === 0 &&
           bundle.nodes.length === 0 &&
@@ -1092,75 +1122,85 @@ const make = Effect.gen(function* () {
         activeArchivedIds.add(threadId);
         yield* refreshForkAncestorIndex();
 
-        // 3. Delete exported rows in 50-row yielding batches, re-verifying archived_at each batch.
-        const stillArchived = sql`EXISTS (
+        // 3. Delete ONLY exact exported rows (matching PK + content) in 50-row yielding batches
+        // while verifying the thread stayed archived and untouched, so concurrent writes survive.
+        const stillUnchanged = sql`EXISTS (
           SELECT 1 FROM orchestration_v2_projection_threads
           WHERE thread_id = ${threadId}
             AND archived_at IS NOT NULL
             AND deleted_at IS NULL
+            AND updated_at = ${expectedUpdatedAt}
         )`;
-        const drainBatch = Effect.fnUntraced(function* (
-          deleteBatch: Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
+        const deleteChunks = Effect.fnUntraced(function* <Row>(
+          rows: readonly Row[],
+          deleteOne: (row: Row) => Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
         ) {
           let total = 0;
-          for (;;) {
-            const rows = yield* deleteBatch.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new T4ColdArchiveError({
-                    operation: "delete",
-                    threadId,
-                    reason: "failed deleting cold-archived rows",
-                    cause,
-                  }),
-              ),
-            );
-            total += rows.length;
+          for (let i = 0; i < rows.length; i += PURGE_BATCH_SIZE) {
+            const slice = rows.slice(i, i + PURGE_BATCH_SIZE);
+            const batchDeleted = yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  let count = 0;
+                  for (const row of slice) {
+                    const res = yield* deleteOne(row);
+                    count += res.length;
+                  }
+                  return count;
+                }),
+              )
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new T4ColdArchiveError({
+                      operation: "delete",
+                      threadId,
+                      reason: "failed deleting cold-archived rows",
+                      cause,
+                    }),
+                ),
+              );
+            total += batchDeleted;
             yield* Effect.yieldNow;
-            if (rows.length < PURGE_BATCH_SIZE) return total;
           }
+          return total;
         });
 
-        const deletedPositions = yield* drainBatch(sql`
-          DELETE FROM orchestration_v2_turn_item_positions
-          WHERE rowid IN (
-            SELECT pos.rowid
-            FROM orchestration_v2_turn_item_positions AS pos
-            WHERE pos.thread_id = ${threadId}
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_turn_items AS hot
-                WHERE hot.thread_id = pos.thread_id
-                  AND hot.turn_item_id = pos.turn_item_id
-                  AND hot.type = 'user_input_request'
-              )
-            LIMIT ${PURGE_BATCH_SIZE}
-          )
-            AND ${stillArchived}
-          RETURNING 1 AS deleted
-        `);
-        const deletedTurnItems = yield* drainBatch(sql`
-          DELETE FROM orchestration_v2_projection_turn_items
-          WHERE rowid IN (
-            SELECT rowid
-            FROM orchestration_v2_projection_turn_items
-            WHERE thread_id = ${threadId}
+        const deletedPositions = yield* deleteChunks(
+          bundle.positions,
+          (pos) => sql`
+            DELETE FROM orchestration_v2_turn_item_positions
+            WHERE thread_id = ${pos.thread_id}
+              AND turn_item_id = ${pos.turn_item_id}
+              AND ordinal = ${pos.ordinal}
+              AND ${stillUnchanged}
+            RETURNING 1 AS deleted
+          `,
+        );
+        const deletedTurnItems = yield* deleteChunks(
+          bundle.turnItems,
+          (item) => sql`
+            DELETE FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${item.thread_id}
+              AND turn_item_id = ${item.turn_item_id}
               AND type <> 'user_input_request'
-            LIMIT ${PURGE_BATCH_SIZE}
-          )
-            AND ${stillArchived}
-          RETURNING 1 AS deleted
-        `);
-        const deletedNodes = yield* drainBatch(sql`
-          DELETE FROM orchestration_v2_projection_nodes
-          WHERE rowid IN (
-            SELECT rowid
-            FROM orchestration_v2_projection_nodes
-            WHERE thread_id = ${threadId}
-            LIMIT ${PURGE_BATCH_SIZE}
-          )
-            AND ${stillArchived}
-          RETURNING 1 AS deleted
-        `);
+              AND updated_at = ${item.updated_at}
+              AND payload_json = ${item.payload_json}
+              AND ${stillUnchanged}
+            RETURNING 1 AS deleted
+          `,
+        );
+        const deletedNodes = yield* deleteChunks(
+          bundle.nodes,
+          (node) => sql`
+            DELETE FROM orchestration_v2_projection_nodes
+            WHERE thread_id = ${node.thread_id}
+              AND node_id = ${node.node_id}
+              AND payload_json = ${node.payload_json}
+              AND ${stillUnchanged}
+            RETURNING 1 AS deleted
+          `,
+        );
 
         return {
           deletedTurnItems,
@@ -1246,7 +1286,9 @@ const make = Effect.gen(function* () {
 
     const roundTripSamples: Array<ColdArchiveRehearseResult["roundTripSamples"][number]> = [];
     for (const candidate of sample.slice(0, roundTripSample)) {
-      const bundle = yield* readExportBundle(candidate.thread_id, candidate.archived_at, nowIso);
+      const exported = yield* readExportBundle(candidate.thread_id, candidate.archived_at, nowIso);
+      if (exported === null) continue;
+      const { bundle } = exported;
       const verified = yield* Effect.try({
         try: () => {
           const serialized = serializeColdArchive(bundle);
