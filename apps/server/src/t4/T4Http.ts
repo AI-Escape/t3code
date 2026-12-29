@@ -319,9 +319,19 @@ const decodeBoxEventBody = Schema.decodeUnknownOption(
   Schema.Struct({
     boxId: TrimmedNonEmptyString,
     event: Schema.Literals(["spot_reclaim", "heartbeat", "idle_poweroff"]),
-    detail: Schema.optional(Schema.NullOr(Schema.String)),
+    detail: Schema.optional(Schema.Unknown),
   }),
 );
+
+function normalizeBoxEventDetail(detail: unknown): string | null {
+  if (detail === null || detail === undefined) return null;
+  if (typeof detail === "string") return detail;
+  try {
+    return JSON.stringify(detail) ?? String(detail);
+  } catch {
+    return String(detail);
+  }
+}
 const decodeBoxActionBody = Schema.decodeUnknownOption(
   Schema.Struct({
     action: Schema.Literals(["stop", "hibernate", "terminate"]),
@@ -773,11 +783,12 @@ export const layer = Layer.mergeAll(
       const decoded = Option.flatMap(yield* Effect.option(request.json), decodeBoxEventBody);
       if (Option.isNone(decoded)) return json({ error: "invalid box-event payload" }, 400);
       const body = decoded.value;
+      const detail = normalizeBoxEventDetail(body.detail);
       const result = yield* boxesOpt.value
         .recordBoxEvent({
           boxId: body.boxId,
           event: body.event,
-          ...(body.detail !== undefined ? { detail: body.detail } : {}),
+          ...(detail !== null ? { detail } : {}),
         })
         .pipe(
           Effect.catchTags({

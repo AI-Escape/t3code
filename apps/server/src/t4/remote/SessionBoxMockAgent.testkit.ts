@@ -20,6 +20,7 @@ import {
   StdioFrameDecoder,
   type RemoteBootstrapRequest,
   type RemoteSecretsSyncRequest,
+  type RemoteSnapshotExportRequest,
 } from "./RemoteProcessTransport.ts";
 import { verifySessionBoxToken } from "./sessionBoxAuth.ts";
 
@@ -30,6 +31,7 @@ export interface MockAgentState {
   readonly fsRoot: string;
   readonly bootstraps: Array<RemoteBootstrapRequest>;
   readonly secretSyncs: Array<RemoteSecretsSyncRequest>;
+  readonly snapshotExports: Array<RemoteSnapshotExportRequest>;
   readonly spawns: Array<{
     readonly procId: string;
     readonly command: string;
@@ -93,13 +95,18 @@ function mapPath(fsRoot: string, requestedPath: string): string {
   return NodePath.join(normRoot, stripped);
 }
 
-export async function startMockSessionAgent(input: {
+export interface MockSessionAgentOptions {
   readonly boxId: string;
   readonly client: string;
   readonly publicKey: NodeCrypto.KeyObject;
   readonly fsRoot: string;
   readonly sendPingOnUpgrade?: boolean;
-}): Promise<StartedMockSessionAgent> {
+  readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
+}
+
+export async function startMockSessionAgent(
+  input: MockSessionAgentOptions,
+): Promise<StartedMockSessionAgent> {
   NodeFS.mkdirSync(input.fsRoot, { recursive: true });
   const state: MockAgentState = {
     boxId: input.boxId,
@@ -108,6 +115,7 @@ export async function startMockSessionAgent(input: {
     fsRoot: input.fsRoot,
     bootstraps: [],
     secretSyncs: [],
+    snapshotExports: [],
     spawns: [],
     resizes: [],
     signals: [],
@@ -401,7 +409,11 @@ export async function startMockSessionAgent(input: {
 
       if (req.method === "POST" && pathname === "/snapshot/export") {
         const raw = await readRequestBody(req);
-        const body = JSON.parse(raw.toString("utf8")) as { maxBytes?: number };
+        const body = JSON.parse(raw.toString("utf8")) as RemoteSnapshotExportRequest;
+        state.snapshotExports.push(body);
+        if (input.onBeforeSnapshotExport !== undefined) {
+          await input.onBeforeSnapshotExport(body);
+        }
         if (state.snapshotTooLarge) {
           sendJson(413, {
             error: "snapshot_too_large",

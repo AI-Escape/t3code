@@ -1065,29 +1065,56 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
       PlatformError.PlatformError
     >();
 
+    const MAX_UNSUBSCRIBED_ALL_BYTES = 256 * 1024;
     let running = true;
     let stdoutEnded = false;
     let stderrEnded = false;
     const stdoutBuf: Array<Uint8Array> = [];
     const stderrBuf: Array<Uint8Array> = [];
     const allBuf: Array<Uint8Array> = [];
+    let allBufBytes = 0;
+    let allDropped = false;
+    let stdoutSubscribed = false;
+    let stderrSubscribed = false;
+    let allSubscribed = false;
     let stdoutEmit: ((chunk: Uint8Array | null) => void) | null = null;
     let stderrEmit: ((chunk: Uint8Array | null) => void) | null = null;
     let allEmit: ((chunk: Uint8Array | null) => void) | null = null;
 
+    const dropAllBacklog = () => {
+      if (allBuf.length > 0) allBuf.length = 0;
+      allBufBytes = 0;
+      allDropped = true;
+    };
+
+    const pushAll = (copy: Uint8Array) => {
+      if (allEmit !== null) {
+        allEmit(copy);
+        return;
+      }
+      if (allDropped || allSubscribed || stdoutEmit !== null || stderrEmit !== null) {
+        dropAllBacklog();
+        return;
+      }
+      if (allBufBytes + copy.byteLength > MAX_UNSUBSCRIBED_ALL_BYTES) {
+        dropAllBacklog();
+        return;
+      }
+      allBuf.push(copy);
+      allBufBytes += copy.byteLength;
+    };
+
     const pushStdout = (chunk: Buffer) => {
       const copy = new Uint8Array(chunk);
       if (stdoutEmit !== null) stdoutEmit(copy);
-      else stdoutBuf.push(copy);
-      if (allEmit !== null) allEmit(copy);
-      else allBuf.push(copy);
+      else if (!stdoutSubscribed && !allSubscribed) stdoutBuf.push(copy);
+      pushAll(copy);
     };
     const pushStderr = (chunk: Buffer) => {
       const copy = new Uint8Array(chunk);
       if (stderrEmit !== null) stderrEmit(copy);
-      else stderrBuf.push(copy);
-      if (allEmit !== null) allEmit(copy);
-      else allBuf.push(copy);
+      else if (!stderrSubscribed && !allSubscribed) stderrBuf.push(copy);
+      pushAll(copy);
     };
     const endStreams = () => {
       if (!stdoutEnded) {
@@ -1098,7 +1125,13 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
         stderrEnded = true;
         stderrEmit?.(null);
       }
-      allEmit?.(null);
+      if (allEmit !== null) {
+        allEmit(null);
+        allBuf.length = 0;
+        allBufBytes = 0;
+      } else if (allDropped || allSubscribed || stdoutSubscribed || stderrSubscribed) {
+        dropAllBacklog();
+      }
     };
 
     const conn = new RemoteStdioConnection(target, request, {
@@ -1157,6 +1190,9 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
           conn.sendSignal("SIGTERM");
           conn.close();
         }
+        stdoutBuf.length = 0;
+        stderrBuf.length = 0;
+        dropAllBacklog();
       }),
     );
 
@@ -1173,6 +1209,17 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
                 Queue.offerUnsafe(queue, chunk);
               }
             };
+            if (kind === "stdout") {
+              stdoutSubscribed = true;
+              if (allEmit === null && !allSubscribed) dropAllBacklog();
+            } else if (kind === "stderr") {
+              stderrSubscribed = true;
+              if (allEmit === null && !allSubscribed) dropAllBacklog();
+            } else {
+              allSubscribed = true;
+              if (stdoutEmit === null && !stdoutSubscribed) stdoutBuf.length = 0;
+              if (stderrEmit === null && !stderrSubscribed) stderrBuf.length = 0;
+            }
             const backlog = kind === "stdout" ? stdoutBuf : kind === "stderr" ? stderrBuf : allBuf;
             const ended =
               kind === "stdout"
@@ -1182,6 +1229,9 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
                   : stdoutEnded && stderrEnded;
             for (const item of backlog.splice(0, backlog.length)) {
               Queue.offerUnsafe(queue, item);
+            }
+            if (kind === "all") {
+              allBufBytes = 0;
             }
             if (ended) {
               Queue.endUnsafe(queue);

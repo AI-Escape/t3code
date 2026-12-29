@@ -9,15 +9,20 @@ import {
   AuthOrchestrationReadScope,
   ProjectId,
   ProviderSessionId,
+  type VcsStatusLocalResult,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCryptoLayer from "@effect/platform-node/NodeCrypto";
@@ -25,8 +30,10 @@ import { describe, expect, it } from "@effect/vitest";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
+import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
@@ -49,8 +56,10 @@ import * as T4ReplyStreams from "../T4ReplyStreams.ts";
 import * as T4ReplyWatch from "../T4ReplyWatch.ts";
 import * as T4Store from "../T4Store.ts";
 import * as ProcessRunner from "../../processRunner.ts";
+import * as VcsAutomaticFetchInterval from "../../vcs/VcsAutomaticFetchInterval.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as VcsStatusBroadcaster from "../../vcs/VcsStatusBroadcaster.ts";
 import * as T4Sql from "../T4Sql.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
@@ -607,6 +616,18 @@ exit 0
           ),
           (started) => Effect.promise(() => started.close()),
         );
+        const agentReclaimFail = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-http-reclaim-413",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "http-box-reclaim-fail-root"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        agentReclaimFail.state.snapshotTooLarge = true;
         const cfg: SessionBoxConfig = {
           enabled: true,
           client: "usa-rs",
@@ -739,18 +760,144 @@ exit 0
         expect(listed.boxes.map((b) => b.boxId)).toEqual(["box-http-1"]);
         expect(listed.ports.map((p) => p.portLo)).toEqual([10420]);
 
-        // 3. Spot reclaim flips pricing_mode to on-demand, snapshots, releases ports, and transitions out of running.
+        // 3. Spot reclaim & idle_poweroff accept object `detail` payloads (matching t4-session-agent).
         const evRes = yield* call("POST", "/api/t4/internal/box-event", {
           boxId: "box-http-1",
           event: "spot_reclaim",
-          detail: "imds-2m-warning",
+          detail: { action: "stop", time: "2026-12-29T12:02:00Z" },
         });
         expect(evRes.status).toBe(200);
         const reclaimed = yield* store.getByBoxId("box-http-1");
         expect(reclaimed?.pricingMode).toBe("on-demand");
         expect(reclaimed?.state).toBe("hibernated");
         expect(reclaimed?.instanceId).toBeNull();
+        expect(reclaimed?.error).toContain('"action":"stop"');
         expect(yield* store.listPreviewPorts()).toEqual([]);
+
+        yield* store.upsertBox({
+          boxId: "box-http-idle",
+          threadId: "t-http-idle",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/http-idle",
+          branch: "main",
+          instanceId: "i-idle",
+          privateIp: "127.0.0.1",
+          directEndpoint: null,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: now,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const idleRes = yield* call("POST", "/api/t4/internal/box-event", {
+          boxId: "box-http-idle",
+          event: "idle_poweroff",
+          detail: { idleMs: 600000, thresholdMs: 600000 },
+        });
+        expect(idleRes.status).toBe(200);
+        const poweredOff = yield* store.getByBoxId("box-http-idle");
+        expect(poweredOff?.state).toBe("stopped");
+        expect(poweredOff?.stoppedAt).not.toBeNull();
+
+        // 3b. When spot_reclaim emergency snapshot export fails (413 or agent error), even if a valid
+        // older snapshot existed on disk, the box transitions to "stopped" (never "hibernated").
+        NodeFS.mkdirSync(cfg.snapshotDir, { recursive: true });
+        const olderSnapBytes = Buffer.from("older-valid-snapshot-archive", "utf8");
+        const olderSnapSha = NodeCrypto.createHash("sha256").update(olderSnapBytes).digest("hex");
+        const olderSnap413Path = NodePath.join(cfg.snapshotDir, "box-http-reclaim-413.tar.zst");
+        const olderSnapErrPath = NodePath.join(cfg.snapshotDir, "box-http-reclaim-err.tar.zst");
+        NodeFS.writeFileSync(olderSnap413Path, olderSnapBytes);
+        NodeFS.writeFileSync(olderSnapErrPath, olderSnapBytes);
+        const olderSnapCreatedAt = "2026-12-29T11:30:00.000Z";
+
+        yield* store.upsertBox({
+          boxId: "box-http-reclaim-413",
+          threadId: "t-http-reclaim-413",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/http-reclaim-413",
+          branch: "main",
+          instanceId: "i-reclaim-413",
+          privateIp: "127.0.0.1",
+          directEndpoint: agentReclaimFail.url,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: now,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: olderSnap413Path,
+          snapshotSha256: olderSnapSha,
+          snapshotCreatedAt: olderSnapCreatedAt,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const reclaim413Res = yield* call("POST", "/api/t4/internal/box-event", {
+          boxId: "box-http-reclaim-413",
+          event: "spot_reclaim",
+          detail: { action: "stop", time: "2026-12-29T12:02:00Z" },
+        });
+        expect(reclaim413Res.status).toBe(200);
+        const reclaimed413 = yield* store.getByBoxId("box-http-reclaim-413");
+        expect(reclaimed413?.state).toBe("stopped");
+        expect(reclaimed413?.instanceId).toBeNull();
+        expect(reclaimed413?.pricingMode).toBe("on-demand");
+        expect(reclaimed413?.error).toBe("spot_reclaim_snapshot_failed");
+
+        // Mismatched boxId causes an immediate 401 transport failure without writing snapshot_too_large,
+        // proving fail-closed behavior does not hibernate using the older valid snapshot on disk.
+        yield* store.upsertBox({
+          boxId: "box-http-reclaim-err",
+          threadId: "t-http-reclaim-err",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/http-reclaim-err",
+          branch: "main",
+          instanceId: "i-reclaim-err",
+          privateIp: "127.0.0.1",
+          directEndpoint: agentReclaimFail.url,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: now,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: olderSnapErrPath,
+          snapshotSha256: olderSnapSha,
+          snapshotCreatedAt: olderSnapCreatedAt,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const reclaimErrRes = yield* call("POST", "/api/t4/internal/box-event", {
+          boxId: "box-http-reclaim-err",
+          event: "spot_reclaim",
+          detail: { action: "stop", time: "2026-12-29T12:02:00Z" },
+        });
+        expect(reclaimErrRes.status).toBe(200);
+        const reclaimedErr = yield* store.getByBoxId("box-http-reclaim-err");
+        expect(reclaimedErr?.state).toBe("stopped");
+        expect(reclaimedErr?.instanceId).toBeNull();
+        expect(reclaimedErr?.pricingMode).toBe("on-demand");
+        expect(reclaimedErr?.error).toBe("spot_reclaim_snapshot_failed");
 
         // 4. POST /api/t4/internal/codex-auth-sync rejects path-traversal accountKey.
         const badKeyRes = yield* call("POST", "/api/t4/internal/codex-auth-sync", {
@@ -788,6 +935,579 @@ exit 0
         expect(termRes.status).toBe(200);
         expect((yield* store.getByBoxId("box-http-1"))?.state).toBe("terminated");
         expect(yield* store.listPreviewPorts()).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "keeps lastActiveAt unchanged during background VCS polls on a running Session Box and advances it on foreground VCS",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-b9-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-int",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-root"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: agent.url,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 10430, hi: 10435 },
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (i) => ({
+            instanceId: `i-${i.boxId}`,
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+          }),
+          start: async (i) => ({
+            instanceId: i.instanceId,
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+          }),
+          stop: async () => {},
+          terminate: async () => {},
+          describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+        };
+
+        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          awsDriver,
+          homeDir,
+          healthPollIntervalMs: 20,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const vcs = yield* VcsProcess.VcsProcess;
+          const git = yield* GitVcsDriver.GitVcsDriver;
+          const t0 = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox({
+            boxId: "box-int",
+            threadId: "thread-int",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/int-1",
+            branch: "feat/int-1",
+            instanceId: "i-box-int",
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: t0,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: t0,
+            updatedAt: t0,
+          });
+
+          // Initialize the remote worktree at T0 so statusDetailsLocal runs real git commands on the box.
+          const initRes = yield* vcs.run({
+            operation: "test.gitInit",
+            command: "git",
+            args: ["init", "-b", "feat/int-1"],
+            cwd: "/t3/worktrees/int-1",
+          });
+          expect(initRes.exitCode).toBe(0);
+          expect((yield* store.getByBoxId("box-int"))?.lastActiveAt).toBe(t0);
+
+          yield* TestClock.adjust(Duration.minutes(5));
+          const spawnsBeforeBg = agent.state.spawns.length;
+
+          const bgProcRes = yield* vcs
+            .run({
+              operation: "test.bgVcsRun",
+              command: "git",
+              args: ["status", "--porcelain"],
+              cwd: "/t3/worktrees/int-1",
+            })
+            .pipe(Effect.provideService(VcsProcess.Background, true));
+          expect(bgProcRes.exitCode).toBe(0);
+          expect(agent.state.spawns.length).toBeGreaterThan(spawnsBeforeBg);
+          expect((yield* store.getByBoxId("box-int"))?.lastActiveAt).toBe(t0);
+
+          const spawnsAfterBgProc = agent.state.spawns.length;
+          const bgStatus = yield* git
+            .statusDetailsLocal("/t3/worktrees/int-1")
+            .pipe(Effect.provideService(GitVcsDriver.BackgroundGitWork, true));
+          expect(bgStatus.isRepo).toBe(true);
+          expect(bgStatus.branch).toBe("feat/int-1");
+          expect(agent.state.spawns.length).toBeGreaterThan(spawnsAfterBgProc);
+          expect((yield* store.getByBoxId("box-int"))?.lastActiveAt).toBe(t0);
+
+          const fgRes = yield* vcs.run({
+            operation: "test.fgVcsRun",
+            command: "echo",
+            args: ["fg-touched"],
+            cwd: "/t3/worktrees/int-1",
+          });
+          expect(fgRes.stdout.trim()).toBe("fg-touched");
+          const expectedT5 = DateTime.formatIso(
+            DateTime.makeUnsafe(BASE_TIME_MS + Duration.toMillis(Duration.minutes(5))),
+          );
+          expect((yield* store.getByBoxId("box-int"))?.lastActiveAt).toBe(expectedT5);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              managerLayer,
+              VcsProcess.layer.pipe(
+                Layer.provide(ProcessRunner.layer),
+                Layer.provide(NodeServices.layer),
+              ),
+              GitVcsDriver.layer.pipe(
+                Layer.provide(ServerConfig.layerTest(tmp, { prefix: "t4-sb-b9-git-" })),
+                Layer.provide(layerNode),
+              ),
+              NodeServices.layer,
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "resolves a parent Session Box for Codex child threads via path fallback and persists attachedThreadsJson across restarts",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-b10-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: null,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 10440, hi: 10445 },
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (i) => ({ instanceId: `i-${i.boxId}`, privateIp: "127.0.0.1" }),
+          start: async (i) => ({ instanceId: i.instanceId, privateIp: "127.0.0.1" }),
+          stop: async () => {},
+          terminate: async () => {},
+          describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+        };
+
+        // Share one SQLite connection across two freshly built managers to simulate a server restart.
+        const sqlServices = yield* Layer.build(T4Sql.layerMemory);
+        const sharedSqlLayer = Layer.succeed(
+          SqlClient.SqlClient,
+          Context.get(sqlServices, SqlClient.SqlClient),
+        );
+        const makeFreshManagerLayer = () =>
+          T4SessionBoxManager.layerWithOptions({
+            config: () => cfg,
+            awsDriver,
+            homeDir,
+          }).pipe(
+            Layer.provideMerge(
+              T4SessionBoxStore.layerWithOptions({ activeIndexPath: cfg.activeIndexPath }),
+            ),
+            Layer.provide(sharedSqlLayer),
+          );
+
+        const oldIso = DateTime.formatIso(
+          DateTime.makeUnsafe(BASE_TIME_MS - Duration.toMillis(Duration.minutes(30))),
+        );
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          yield* store.upsertBox({
+            boxId: "box-parent-codex",
+            threadId: "thread-parent-codex",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/codex-shared",
+            branch: "feat/codex-shared",
+            instanceId: "i-parent-codex",
+            privateIp: "172.31.1.30",
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: oldIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: oldIso,
+            updatedAt: oldIso,
+          });
+
+          // Unregistered, unattached Codex child thread falls back to parent box via worktreePath.
+          expect(yield* mgr.getBoxForThread("thread-child-codex")).toBeNull();
+          const byExactPath = yield* mgr.getBoxForPath("/t3/worktrees/codex-shared");
+          const bySubPath = yield* mgr.getBoxForPath("/t3/worktrees/codex-shared/packages/app");
+          expect(byExactPath?.boxId).toBe("box-parent-codex");
+          expect(bySubPath?.boxId).toBe("box-parent-codex");
+          expect(
+            resolveCodexReusableSessionId(
+              ProviderSessionId.make("provider-session:codex"),
+              1_000,
+              {},
+              byExactPath?.boxId ?? null,
+            ),
+          ).toBe("provider-session:codex:t4-acct:main:box:box-parent-codex");
+
+          // Attach another child thread and verify attachedThreadsJson is persisted in SQLite.
+          const attached = yield* mgr.attachThreadToWorktree({
+            threadId: "thread-child-attached",
+            worktreePath: "/t3/worktrees/codex-shared",
+          });
+          expect(attached?.boxId).toBe("box-parent-codex");
+          expect((yield* store.getByBoxId("box-parent-codex"))?.attachedThreadsJson).toBe(
+            JSON.stringify(["thread-child-attached"]),
+          );
+        }).pipe(Effect.provide(makeFreshManagerLayer()));
+
+        // Fresh manager with empty in-memory maps resolves persisted attachment over the same DB.
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const resolvedAfterRestart = yield* mgr.getBoxForThread("thread-child-attached");
+          expect(resolvedAfterRestart?.boxId).toBe("box-parent-codex");
+
+          expect(yield* mgr.getBoxForThread("thread-child-codex")).toBeNull();
+          expect((yield* mgr.getBoxForPath("/t3/worktrees/codex-shared"))?.boxId).toBe(
+            "box-parent-codex",
+          );
+
+          const reapRes = yield* mgr.reap({
+            isThreadActive: (tid) => Effect.succeed(tid === "thread-child-attached"),
+          });
+          expect(reapRes.stopped).toEqual([]);
+          expect(reapRes.skipped).toContainEqual({
+            boxId: "box-parent-codex",
+            reason: "child_thread_active",
+          });
+        }).pipe(Effect.provide(makeFreshManagerLayer()));
+      }),
+  );
+
+  it.effect(
+    "keeps VcsStatusBroadcaster local non-Session-Box paths off BackgroundGitWork while tagging Session Box paths",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-b12-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: null,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 10450, hi: 10455 },
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (i) => ({ instanceId: `i-${i.boxId}`, privateIp: "127.0.0.1" }),
+          start: async (i) => ({ instanceId: i.instanceId, privateIp: "127.0.0.1" }),
+          stop: async () => {},
+          terminate: async () => {},
+          describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+        };
+
+        const observed: Array<{
+          readonly op: "localStatus" | "headPath";
+          readonly cwd: string;
+          readonly backgroundGitWork: boolean;
+        }> = [];
+        const baseLocalStatus: VcsStatusLocalResult = {
+          isRepo: true,
+          hasPrimaryRemote: true,
+          isDefaultRef: false,
+          refName: "feat/b12",
+          hasWorkingTreeChanges: false,
+          workingTree: { files: [], insertions: 0, deletions: 0 },
+        };
+        const unimplemented = (method: string) =>
+          Effect.die(`unexpected GitWorkflowService.${method}`);
+        const workflowLayer = Layer.succeed(
+          GitWorkflowService.GitWorkflowService,
+          GitWorkflowService.GitWorkflowService.of({
+            repositoryRoot: () => Effect.succeed("/repo"),
+            hasCommit: () => unimplemented("hasCommit"),
+            hasRefNamed: () => unimplemented("hasRefNamed"),
+            status: () => unimplemented("status"),
+            localStatus: (input) =>
+              Effect.map(GitVcsDriver.BackgroundGitWork, (backgroundGitWork) => {
+                observed.push({ op: "localStatus", cwd: input.cwd, backgroundGitWork });
+                return baseLocalStatus;
+              }),
+            currentBranch: () => Effect.succeed(baseLocalStatus.refName),
+            upstreamDivergence: () => Effect.succeed(null),
+            remoteStatus: () => Effect.succeed(null),
+            invalidateLocalStatus: () => Effect.void,
+            invalidateRemoteStatus: () => Effect.void,
+            readStatusRefreshRefs: () => Effect.succeed(null),
+            readStatusPoll: () => Effect.succeed(null),
+            readRefSnapshot: () => Effect.succeed(null),
+            invalidateStatus: () => Effect.void,
+            headPath: (cwd) =>
+              Effect.map(GitVcsDriver.BackgroundGitWork, (backgroundGitWork) => {
+                observed.push({ op: "headPath", cwd, backgroundGitWork });
+                return null;
+              }),
+            pullCurrentBranch: () => unimplemented("pullCurrentBranch"),
+            autoPullDefaultBranch: () => unimplemented("autoPullDefaultBranch"),
+            runStackedAction: () => unimplemented("runStackedAction"),
+            resolvePullRequest: () => unimplemented("resolvePullRequest"),
+            preparePullRequestThread: () => unimplemented("preparePullRequestThread"),
+            listRefs: () => unimplemented("listRefs"),
+            isUnusedAncestorBranch: () => Effect.succeed(false),
+            createWorktree: () => unimplemented("createWorktree"),
+            updateWorktreeSubmodules: () => unimplemented("updateWorktreeSubmodules"),
+            listLocalBranchNames: () => unimplemented("listLocalBranchNames"),
+            fetchRemote: () => unimplemented("fetchRemote"),
+            remoteExists: () => unimplemented("remoteExists"),
+            remoteBranchExists: () => unimplemented("remoteBranchExists"),
+            resolvePrimaryRemoteName: () => unimplemented("resolvePrimaryRemoteName"),
+            resolvePublishedBranchRef: () => unimplemented("resolvePublishedBranchRef"),
+            resolveRemoteTrackingCommit: () => unimplemented("resolveRemoteTrackingCommit"),
+            resolveWorktreeBaseRemote: () => unimplemented("resolveWorktreeBaseRemote"),
+            fetchWorktreeBaseCommit: () => unimplemented("fetchWorktreeBaseCommit"),
+            resolveDefaultBranchName: () => unimplemented("resolveDefaultBranchName"),
+            removeWorktree: () => unimplemented("removeWorktree"),
+            pruneWorktrees: () => unimplemented("pruneWorktrees"),
+            deleteLocalBranch: () => unimplemented("deleteLocalBranch"),
+            createRef: () => unimplemented("createRef"),
+            switchRef: () => unimplemented("switchRef"),
+            renameBranch: () => unimplemented("renameBranch"),
+          }),
+        );
+        const testTime = DateTime.makeUnsafe(BASE_TIME_MS);
+        const backgroundPolicyLayer = Layer.succeed(
+          BackgroundPolicy.BackgroundPolicy,
+          BackgroundPolicy.BackgroundPolicy.of({
+            reportClientActivity: () => Effect.void,
+            removeRpcClient: () => Effect.void,
+            snapshot: Effect.succeed({
+              hostPower: {
+                source: "unknown",
+                idle: "unknown",
+                idleSeconds: null,
+                locked: "unknown",
+                suspended: false,
+                onBattery: "unknown",
+                lowPowerMode: "unknown",
+                thermalState: "unknown",
+                stale: true,
+                updatedAt: testTime,
+              },
+              leases: [],
+              activeForegroundLeaseCount: 0,
+              activeScopeKeys: [],
+              shouldRunOpportunisticWork: false,
+              updatedAt: testTime,
+            }),
+            shouldRunScopeWork: () => Effect.succeed(true),
+            shouldRunOpportunisticWork: Effect.succeed(true),
+            shouldRunHostWork: Effect.succeed(true),
+          }),
+        );
+
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          awsDriver,
+          homeDir,
+        }).pipe(Layer.provideMerge(storeLayer));
+        const appLayer = VcsStatusBroadcaster.layer.pipe(
+          Layer.provideMerge(managerLayer),
+          Layer.provide(workflowLayer),
+          Layer.provide(backgroundPolicyLayer),
+          Layer.provide(
+            Layer.succeed(
+              VcsAutomaticFetchInterval.VcsAutomaticFetchInterval,
+              Effect.succeed(Duration.zero),
+            ),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const now = DateTime.formatIso(testTime);
+          const sessionBoxPath = "/t3/worktrees/sb-b12";
+          const terminatedBoxPath = "/t3/worktrees/sb-b12-term";
+          const localPath = NodePath.join(tmp, "local-b12");
+          const localStreamPath = NodePath.join(tmp, "local-b12-stream");
+
+          yield* store.upsertBox({
+            boxId: "box-b12",
+            threadId: "t-b12",
+            projectId: "p-1",
+            worktreePath: sessionBoxPath,
+            branch: "feat/b12",
+            instanceId: "i-b12",
+            privateIp: "172.31.1.40",
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+          yield* store.upsertBox({
+            boxId: "box-b12-term",
+            threadId: "t-b12-term",
+            projectId: "p-1",
+            worktreePath: terminatedBoxPath,
+            branch: "feat/b12-term",
+            instanceId: null,
+            privateIp: null,
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "terminated",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: now,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          // 1. refreshLocalStatus keeps local & terminated paths off BackgroundGitWork (false),
+          //    and routes active Session Box paths onto BackgroundGitWork (true).
+          yield* broadcaster.refreshLocalStatus(localPath);
+          yield* broadcaster.refreshLocalStatus(sessionBoxPath);
+          yield* broadcaster.refreshLocalStatus(terminatedBoxPath);
+          expect(observed).toEqual([
+            { op: "localStatus", cwd: localPath, backgroundGitWork: false },
+            { op: "localStatus", cwd: sessionBoxPath, backgroundGitWork: true },
+            { op: "localStatus", cwd: terminatedBoxPath, backgroundGitWork: false },
+          ]);
+
+          // 2. streamStatus preserves the same BackgroundGitWork split for both headPath and localStatus.
+          observed.length = 0;
+          yield* Effect.scoped(
+            Stream.runHead(
+              broadcaster.streamStatus({ cwd: localStreamPath, includeRemote: false }),
+            ),
+          );
+          yield* Effect.scoped(
+            Stream.runHead(broadcaster.streamStatus({ cwd: sessionBoxPath, includeRemote: false })),
+          );
+          expect(observed).toEqual([
+            { op: "headPath", cwd: localStreamPath, backgroundGitWork: false },
+            { op: "localStatus", cwd: localStreamPath, backgroundGitWork: false },
+            { op: "headPath", cwd: sessionBoxPath, backgroundGitWork: true },
+            { op: "localStatus", cwd: sessionBoxPath, backgroundGitWork: true },
+          ]);
+        }).pipe(Effect.provide(appLayer));
       }),
   );
 });

@@ -46,6 +46,8 @@ export interface T4SessionBoxRow {
   readonly snapshotCreatedAt: string | null;
   readonly cachedGitStatusJson: string | null;
   readonly preferredPortLo: number | null;
+  readonly sessionMetadataJson?: string | null;
+  readonly attachedThreadsJson?: string | null;
   readonly error: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -72,6 +74,8 @@ export interface T4SessionBoxPatch {
   readonly snapshotCreatedAt?: string | null;
   readonly cachedGitStatusJson?: string | null;
   readonly preferredPortLo?: number | null;
+  readonly sessionMetadataJson?: string | null;
+  readonly attachedThreadsJson?: string | null;
   readonly error?: string | null;
   readonly updatedAt: string;
 }
@@ -107,6 +111,8 @@ interface RawSessionBoxRow {
   readonly snapshot_created_at: string | null;
   readonly cached_git_status_json: string | null;
   readonly preferred_port_lo: number | null;
+  readonly session_metadata_json: string | null;
+  readonly attached_threads_json: string | null;
   readonly error: string | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -158,6 +164,8 @@ function mapBoxRow(row: RawSessionBoxRow): T4SessionBoxRow {
     snapshotCreatedAt: row.snapshot_created_at,
     cachedGitStatusJson: row.cached_git_status_json,
     preferredPortLo: row.preferred_port_lo,
+    sessionMetadataJson: row.session_metadata_json ?? null,
+    attachedThreadsJson: row.attached_threads_json ?? null,
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -173,6 +181,16 @@ function mapPreviewPortRow(row: RawPreviewPortRow): T4PreviewPortRow {
     privateIp: row.private_ip,
     leasedAt: row.leased_at,
   };
+}
+
+function attachedThreadsContains(raw: string | null, threadId: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) && parsed.some((entry) => entry === threadId);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -208,6 +226,9 @@ export class T4SessionBoxStore extends Context.Service<
       boxId: string,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
     readonly getByThreadId: (
+      threadId: string,
+    ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
+    readonly findByAttachedThread: (
       threadId: string,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
     readonly getByWorktreePath: (
@@ -284,6 +305,22 @@ export const make = Effect.fn("T4SessionBoxStore.make")(function* (
     return rows[0] ? mapBoxRow(rows[0]) : null;
   });
 
+  const findByAttachedThread: T4SessionBoxStore["Service"]["findByAttachedThread"] = Effect.fn(
+    "T4SessionBoxStore.findByAttachedThread",
+  )(function* (threadId) {
+    const rows = yield* sql<RawSessionBoxRow>`
+        SELECT * FROM t4_session_boxes
+        WHERE state != 'terminated' AND attached_threads_json IS NOT NULL
+        ORDER BY updated_at DESC, box_id ASC
+      `;
+    for (const row of rows) {
+      if (attachedThreadsContains(row.attached_threads_json, threadId)) {
+        return mapBoxRow(row);
+      }
+    }
+    return null;
+  });
+
   const getByThreadId: T4SessionBoxStore["Service"]["getByThreadId"] = Effect.fn(
     "T4SessionBoxStore.getByThreadId",
   )(function* (threadId) {
@@ -293,7 +330,10 @@ export const make = Effect.fn("T4SessionBoxStore.make")(function* (
         ORDER BY CASE WHEN state != 'terminated' THEN 0 ELSE 1 END ASC, updated_at DESC
         LIMIT 1
       `;
-    return rows[0] ? mapBoxRow(rows[0]) : null;
+    const primary = rows[0] ? mapBoxRow(rows[0]) : null;
+    if (primary !== null && primary.state !== "terminated") return primary;
+    const attached = yield* findByAttachedThread(threadId);
+    return attached ?? primary;
   });
 
   const getByWorktreePath: T4SessionBoxStore["Service"]["getByWorktreePath"] = Effect.fn(
@@ -345,20 +385,24 @@ export const make = Effect.fn("T4SessionBoxStore.make")(function* (
     "T4SessionBoxStore.upsertBox",
   )(function* (row) {
     const normalizedWorktree = normalizePath(row.worktreePath);
+    const sessionMetadataJson = row.sessionMetadataJson ?? null;
+    const attachedThreadsJson = row.attachedThreadsJson ?? null;
     yield* sql`
         INSERT INTO t4_session_boxes (
           box_id, thread_id, project_id, worktree_path, branch,
           instance_id, private_ip, direct_endpoint, az, instance_type,
           pricing_mode, state, last_active_at, stopped_at, hibernated_at,
           terminated_at, snapshot_path, snapshot_sha256, snapshot_created_at,
-          cached_git_status_json, preferred_port_lo, error, created_at, updated_at
+          cached_git_status_json, preferred_port_lo, session_metadata_json,
+          attached_threads_json, error, created_at, updated_at
         )
         VALUES (
           ${row.boxId}, ${row.threadId}, ${row.projectId}, ${normalizedWorktree}, ${row.branch},
           ${row.instanceId}, ${row.privateIp}, ${row.directEndpoint}, ${row.az}, ${row.instanceType},
           ${row.pricingMode}, ${row.state}, ${row.lastActiveAt}, ${row.stoppedAt}, ${row.hibernatedAt},
           ${row.terminatedAt}, ${row.snapshotPath}, ${row.snapshotSha256}, ${row.snapshotCreatedAt},
-          ${row.cachedGitStatusJson}, ${row.preferredPortLo}, ${row.error}, ${row.createdAt}, ${row.updatedAt}
+          ${row.cachedGitStatusJson}, ${row.preferredPortLo}, ${sessionMetadataJson},
+          ${attachedThreadsJson}, ${row.error}, ${row.createdAt}, ${row.updatedAt}
         )
         ON CONFLICT (box_id) DO UPDATE SET
           thread_id = excluded.thread_id,
@@ -381,6 +425,8 @@ export const make = Effect.fn("T4SessionBoxStore.make")(function* (
           snapshot_created_at = excluded.snapshot_created_at,
           cached_git_status_json = excluded.cached_git_status_json,
           preferred_port_lo = excluded.preferred_port_lo,
+          session_metadata_json = excluded.session_metadata_json,
+          attached_threads_json = excluded.attached_threads_json,
           error = excluded.error,
           updated_at = excluded.updated_at
       `;
@@ -426,6 +472,14 @@ export const make = Effect.fn("T4SessionBoxStore.make")(function* (
           : existing.cachedGitStatusJson,
       preferredPortLo:
         patch.preferredPortLo !== undefined ? patch.preferredPortLo : existing.preferredPortLo,
+      sessionMetadataJson:
+        patch.sessionMetadataJson !== undefined
+          ? patch.sessionMetadataJson
+          : (existing.sessionMetadataJson ?? null),
+      attachedThreadsJson:
+        patch.attachedThreadsJson !== undefined
+          ? patch.attachedThreadsJson
+          : (existing.attachedThreadsJson ?? null),
       error: patch.error !== undefined ? patch.error : existing.error,
       updatedAt: patch.updatedAt,
     };
@@ -475,6 +529,7 @@ export const make = Effect.fn("T4SessionBoxStore.make")(function* (
   return T4SessionBoxStore.of({
     getByBoxId,
     getByThreadId,
+    findByAttachedThread,
     getByWorktreePath,
     findOwningBoxByPath,
     listAll,

@@ -937,6 +937,7 @@ const make = Effect.gen(function* () {
             slug: chosenSlug,
             branch,
             worktreePath: chosenWorktreePath,
+            repoName: path.basename(project.workspaceRoot),
           })
           .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
         createdSessionBoxId = ready.box.boxId;

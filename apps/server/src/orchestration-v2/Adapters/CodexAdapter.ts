@@ -2296,6 +2296,25 @@ function isSensitiveCodexProtocolKey(key: string): boolean {
   );
 }
 
+const resolveCodexSessionBox = Effect.fn("CodexAdapter.resolveCodexSessionBox")(function* (
+  boxes: T4SessionBoxManager.T4SessionBoxManager["Service"],
+  input: {
+    readonly providerSessionId: string;
+    readonly threadId: string;
+    readonly cwd?: string | null | undefined;
+  },
+) {
+  const explicitBoxId = codexBoxIdFromSessionId(input.providerSessionId);
+  const directBox =
+    explicitBoxId !== null
+      ? yield* boxes.getBoxById(explicitBoxId)
+      : yield* boxes.getBoxForThread(input.threadId);
+  if (directBox !== null && directBox.state !== "terminated") return directBox;
+  if (!input.cwd) return null;
+  const byPath = yield* boxes.getBoxForPath(input.cwd);
+  return byPath !== null && byPath.state !== "terminated" ? byPath : null;
+});
+
 export const openCodexAppServerClient: (
   input: CodexAppServerClientOpenInput,
 ) => Effect.Effect<
@@ -2319,12 +2338,12 @@ export const openCodexAppServerClient: (
   // t4 fork (AI-770): spawn dedicated `codex app-server` on the Session Box when pinned to a box.
   const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
   if (Option.isSome(sessionBoxesOpt)) {
-    const explicitBoxId = codexBoxIdFromSessionId(input.providerSessionId);
-    const matchedBox =
-      explicitBoxId !== null
-        ? yield* sessionBoxesOpt.value.getBoxById(explicitBoxId)
-        : yield* sessionBoxesOpt.value.getBoxForThread(input.threadId);
-    if (matchedBox !== null && matchedBox.state !== "terminated") {
+    const matchedBox = yield* resolveCodexSessionBox(sessionBoxesOpt.value, {
+      providerSessionId: input.providerSessionId,
+      threadId: input.threadId,
+      cwd: input.runtimePolicy.cwd,
+    });
+    if (matchedBox !== null) {
       const ready = yield* sessionBoxesOpt.value.ensureBoxReady(matchedBox.boxId).pipe(
         Effect.mapError(
           (cause) =>
@@ -2621,7 +2640,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         let t4Account: CodexAccount | null = null;
         let sessionSettings = baseSettings;
         let sessionEnvironment = baseEnvironment;
-        const t4SessionBoxId = codexBoxIdFromSessionId(input.providerSessionId);
+        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const resolvedSessionBox = Option.isSome(boxesOpt)
+          ? yield* resolveCodexSessionBox(boxesOpt.value, {
+              providerSessionId: input.providerSessionId,
+              threadId: input.threadId,
+              cwd: input.runtimePolicy.cwd,
+            })
+          : null;
+        const t4SessionBoxId =
+          codexBoxIdFromSessionId(input.providerSessionId) ?? resolvedSessionBox?.boxId ?? null;
         if (
           adapterOptions.instanceId === CODEX_INSTANCE_ID &&
           adapterOptions.resolveRuntime === undefined &&
@@ -2648,7 +2676,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ...baseEnvironment,
               CODEX_HOME: remoteCodexHome,
             };
-            const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
             if (Option.isSome(boxesOpt)) {
               yield* boxesOpt.value.setSessionMetadata(input.threadId, { provider: "codex" });
             }

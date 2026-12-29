@@ -299,6 +299,8 @@ const Migration0013 = Effect.gen(function* () {
       snapshot_created_at TEXT,
       cached_git_status_json TEXT,
       preferred_port_lo INTEGER,
+      session_metadata_json TEXT,
+      attached_threads_json TEXT,
       error TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL

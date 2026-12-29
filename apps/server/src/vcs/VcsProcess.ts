@@ -360,6 +360,7 @@ export const make = Effect.gen(function* () {
             ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
             ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
             wakeIfStopped: !isBackground,
+            ...(isBackground ? { touchActivity: false } : {}),
           })
           .pipe(
             Effect.mapError(

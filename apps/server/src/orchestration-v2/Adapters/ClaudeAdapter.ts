@@ -2093,7 +2093,7 @@ export const makeClaudeQueryRunner = (
             .ensureBoxReady(matchedBox.boxId)
             .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
           yield* sessionBoxesOpt.value.setSessionMetadata(input.threadId, {
-            provider: "claudeAgent",
+            provider: "claude",
             ...(sdkOptions.resume !== undefined ? { nativeSessionId: sdkOptions.resume } : {}),
             ...(queryOptions.cwd !== undefined
               ? { claudeProjectSlug: queryOptions.cwd.replace(/[^A-Za-z0-9]/g, "-") }

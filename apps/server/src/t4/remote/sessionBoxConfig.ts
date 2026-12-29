@@ -22,6 +22,9 @@ export interface SessionBoxConfig {
   readonly relayProxyUrl: string | null;
   readonly previewProxyUrl: string | null;
   readonly relayIp: string | null;
+  readonly sgId?: string | null;
+  readonly relayAz?: string | null;
+  readonly relayAzId?: string | null;
   readonly idleMinutes: number;
   readonly deleteStoppedAfterHours: number;
   readonly snapshotRetentionDays: number;
@@ -55,6 +58,10 @@ interface RawDevboxSessionBoxesJson {
   readonly relayProxyUrl?: unknown;
   readonly previewProxyUrl?: unknown;
   readonly relayIp?: unknown;
+  readonly sgId?: unknown;
+  readonly securityGroupId?: unknown;
+  readonly relayAz?: unknown;
+  readonly relayAzId?: unknown;
   readonly idleMinutes?: unknown;
   readonly deleteStoppedAfterHours?: unknown;
   readonly snapshotRetentionDays?: unknown;
@@ -196,6 +203,13 @@ export function loadSessionBoxConfig(env: NodeJS.ProcessEnv = process.env): Sess
     nonEmptyString(json?.previewProxyUrl) ??
     derivePreviewProxyUrl(relayProxyUrl);
   const relayIp = nonEmptyString(env.T4_SESSION_BOX_RELAY_IP) ?? nonEmptyString(json?.relayIp);
+  const sgId =
+    nonEmptyString(env.T4_SESSION_BOX_SG_ID) ??
+    nonEmptyString(json?.sgId) ??
+    nonEmptyString(json?.securityGroupId);
+  const relayAz = nonEmptyString(env.T4_SESSION_BOX_RELAY_AZ) ?? nonEmptyString(json?.relayAz);
+  const relayAzId =
+    nonEmptyString(env.T4_SESSION_BOX_RELAY_AZ_ID) ?? nonEmptyString(json?.relayAzId);
   const idleMinutes = parseNonNegativeNumber(
     env.T4_SESSION_BOX_IDLE_MINUTES ?? json?.idleMinutes,
     DEFAULT_IDLE_MINUTES,
@@ -248,6 +262,9 @@ export function loadSessionBoxConfig(env: NodeJS.ProcessEnv = process.env): Sess
     relayProxyUrl,
     previewProxyUrl,
     relayIp,
+    sgId,
+    relayAz,
+    relayAzId,
     idleMinutes,
     deleteStoppedAfterHours,
     snapshotRetentionDays,

@@ -331,4 +331,96 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
       expect(agent.state.resizes.some((r) => r.cols === 160 && r.rows === 50)).toBe(true);
     }),
   );
+
+  it.effect(
+    "drops unsubscribed handle.all backlog when streaming 2 MiB stdout and still delivers stdout+stderr to direct handle.all subscribers",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-all-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-tr-all",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-root"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const directTarget: SessionBoxTarget = {
+          boxId: "box-tr-all",
+          client: "usa-rs",
+          privateIp: "127.0.0.1",
+          directEndpoint: agent.url,
+          relayProxyUrl: null,
+          privateKey: pair.privateKey,
+        };
+
+        const expectedBytes = 2 * 1024 * 1024;
+        const stdoutOnlyRes = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* spawnRemoteEffectHandle(directTarget, {
+              command: process.execPath,
+              args: [
+                "-e",
+                "const chunk = Buffer.alloc(65536, 0x61); for (let i = 0; i < 32; i++) process.stdout.write(chunk);",
+              ],
+              cwd: "/t3/worktrees/w1",
+              cgroup: "work",
+            });
+            const stdoutChunks = yield* Stream.runCollect(handle.stdout);
+            const code = yield* handle.exitCode;
+            const lateAllChunks = yield* Stream.runCollect(handle.all);
+            const stdoutBuf = Buffer.concat([...stdoutChunks]);
+            const lateAllBuf = Buffer.concat([...lateAllChunks]);
+            return {
+              code,
+              stdoutByteLength: stdoutBuf.byteLength,
+              firstByte: stdoutBuf[0],
+              lastByte: stdoutBuf[stdoutBuf.byteLength - 1],
+              lateAllByteLength: lateAllBuf.byteLength,
+            };
+          }),
+        );
+        expect(stdoutOnlyRes).toEqual({
+          code: 0,
+          stdoutByteLength: expectedBytes,
+          firstByte: 0x61,
+          lastByte: 0x61,
+          lateAllByteLength: 0,
+        });
+
+        const directAllRes = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* spawnRemoteEffectHandle(directTarget, {
+              command: process.execPath,
+              args: [
+                "-e",
+                "process.stdout.write('stdout-line\\n'); process.stderr.write('stderr-line\\n');",
+              ],
+              cwd: "/t3/worktrees/w1",
+              cgroup: "work",
+            });
+            const allChunks = yield* Stream.runCollect(handle.all);
+            const code = yield* handle.exitCode;
+            return {
+              code,
+              text: Buffer.concat([...allChunks]).toString("utf8"),
+            };
+          }),
+        );
+        expect(directAllRes.code).toBe(0);
+        expect(directAllRes.text).toContain("stdout-line\n");
+        expect(directAllRes.text).toContain("stderr-line\n");
+        expect(Buffer.byteLength(directAllRes.text, "utf8")).toBe(
+          Buffer.byteLength("stdout-line\nstderr-line\n", "utf8"),
+        );
+      }),
+  );
 });

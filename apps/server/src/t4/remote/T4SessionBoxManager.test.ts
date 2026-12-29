@@ -1,13 +1,18 @@
 // oxlint-disable effecttsgo/node-builtin-import -- temp dirs & files for live Session Box manager tests.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -142,11 +147,47 @@ function makeFixture() {
   };
 }
 
+function makeBoxRow(
+  overrides: Partial<T4SessionBoxStore.T4SessionBoxRow> & {
+    readonly boxId: string;
+    readonly threadId: string;
+    readonly worktreePath: string;
+    readonly state: T4SessionBoxStore.SessionBoxState;
+    readonly lastActiveAt: string;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  },
+): T4SessionBoxStore.T4SessionBoxRow {
+  return {
+    projectId: "p-1",
+    branch: "main",
+    instanceId: null,
+    privateIp: null,
+    directEndpoint: null,
+    az: null,
+    instanceType: null,
+    pricingMode: "spot-first",
+    stoppedAt: null,
+    hibernatedAt: null,
+    terminatedAt: null,
+    snapshotPath: null,
+    snapshotSha256: null,
+    snapshotCreatedAt: null,
+    cachedGitStatusJson: null,
+    preferredPortLo: null,
+    sessionMetadataJson: null,
+    attachedThreadsJson: null,
+    error: null,
+    ...overrides,
+  };
+}
+
 function buildManagerLayer(
   fixture: ReturnType<typeof makeFixture>,
   overrides: {
     readonly config?: Partial<SessionBoxConfig>;
     readonly env?: NodeJS.ProcessEnv;
+    readonly awsDriver?: T4SessionBoxManager.SessionBoxAwsDriver;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -156,7 +197,7 @@ function buildManagerLayer(
   return T4SessionBoxManager.layerWithOptions({
     config: () => cfg,
     env: overrides.env ?? {},
-    awsDriver: fixture.awsDriver,
+    awsDriver: overrides.awsDriver ?? fixture.awsDriver,
     previewProxyDriver: fixture.previewProxyDriver,
     homeDir: fixture.homeDir,
     healthPollIntervalMs: 25,
@@ -988,6 +1029,880 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           );
           expect(ready.box.state).toBe("running");
           expect((yield* store.getByBoxId("box-parent"))?.state).toBe("stopped");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "wakes a hibernation-eligible stopped box at maxRunning cap without deadlocking reap",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentIdle = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-idle",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-idle"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentStopped = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-old-stopped",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-old-stopped"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-idle", agentIdle);
+        f.agentByBoxId.set("box-old-stopped", agentStopped);
+
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        const snapPath = NodePath.join(f.snapshotDir, "box-old-stopped.tar.zst");
+        const snapBytes = Buffer.from("fresh-valid-snapshot", "utf8");
+        NodeFS.writeFileSync(snapPath, snapBytes);
+        const snapSha = NodeCrypto.createHash("sha256").update(snapBytes).digest("hex");
+
+        const layer = buildManagerLayer(f, {
+          config: { maxRunning: 1, idleMinutes: 10, deleteStoppedAfterHours: 4 },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowMs = yield* Clock.currentTimeMillis;
+          const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-idle",
+              threadId: "t-idle",
+              worktreePath: "/t3/worktrees/idle",
+              instanceId: "i-idle",
+              privateIp: "172.31.1.10",
+              directEndpoint: agentIdle.url,
+              state: "running",
+              lastActiveAt: iso(nowMs - 20 * 60_000),
+              createdAt: iso(nowMs - 60 * 60_000),
+              updatedAt: iso(nowMs - 20 * 60_000),
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-old-stopped",
+              threadId: "t-old-stopped",
+              worktreePath: "/t3/worktrees/old-stopped",
+              instanceId: "i-old-stopped",
+              privateIp: "172.31.1.11",
+              directEndpoint: agentStopped.url,
+              state: "stopped",
+              lastActiveAt: iso(nowMs - 6 * 3_600_000),
+              stoppedAt: iso(nowMs - 5 * 3_600_000),
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: iso(nowMs - 5 * 3_600_000),
+              createdAt: iso(nowMs - 7 * 3_600_000),
+              updatedAt: iso(nowMs - 5 * 3_600_000),
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-old-stopped");
+          expect(ready.box.boxId).toBe("box-old-stopped");
+          expect(ready.box.state).toBe("running");
+          expect((yield* store.getByBoxId("box-old-stopped"))?.state).toBe("running");
+          expect((yield* store.getByBoxId("box-idle"))?.state).toBe("stopped");
+          expect(f.awsCalls.filter((c) => c.op === "stop").map((c) => c.boxId)).toEqual([
+            "box-idle",
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "start").map((c) => c.boxId)).toEqual([
+            "box-old-stopped",
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+
+          const followUpReap = yield* mgr.reap();
+          expect(followUpReap.ok).toBe(true);
+          expect(followUpReap.stopped).toEqual([]);
+          expect(followUpReap.hibernated).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "aborts non-forced stopBox on activity during snapshot export and blocks ensureBoxReady until stopping clears",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        let markExportEntered!: () => void;
+        const exportEntered = new Promise<void>((resolve) => {
+          markExportEntered = resolve;
+        });
+        let releaseExport!: () => void;
+        const exportGate = new Promise<void>((resolve) => {
+          releaseExport = resolve;
+        });
+
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-race",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-race"),
+              onBeforeSnapshotExport: async () => {
+                markExportEntered();
+                await exportGate;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseExport()));
+        f.agentByBoxId.set("box-race", agent);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowMs = yield* Clock.currentTimeMillis;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-race",
+              threadId: "t-race",
+              worktreePath: "/t3/worktrees/race",
+              instanceId: "i-race",
+              privateIp: "172.31.1.22",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const stopFiber = yield* Effect.forkChild(mgr.stopBox("box-race"));
+          yield* Effect.promise(() => exportEntered);
+
+          const ensureFiber = yield* Effect.forkChild(mgr.ensureBoxReady("box-race"), {
+            startImmediately: true,
+          });
+          for (let i = 0; i < 5; i++) {
+            yield* Effect.yieldNow;
+          }
+          expect(ensureFiber.pollUnsafe()).toBeUndefined();
+
+          const stopOutcome = yield* mgr.withActiveRef(
+            "box-race",
+            Effect.gen(function* () {
+              yield* TestClock.adjust("1 minute");
+              yield* mgr.touchActivity("box-race");
+              releaseExport();
+              return yield* Fiber.join(stopFiber);
+            }),
+          );
+
+          expect(stopOutcome).toEqual({ ok: false, reason: "activity_during_export" });
+          expect(f.awsCalls.filter((c) => c.op === "stop")).toEqual([]);
+
+          const ready = yield* Fiber.join(ensureFiber);
+          expect(ready.box.boxId).toBe("box-race");
+          expect(ready.box.state).toBe("running");
+          expect((yield* store.getByBoxId("box-race"))?.state).toBe("running");
+          expect(agent.state.snapshotExports).toHaveLength(1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "recovers provisioning boxes fail-closed across pending, stopping, unknown, and throwing describe states",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentPending = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov-pending",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov-pending"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentStopping = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov-stopping",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov-stopping"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-prov-pending", agentPending);
+        f.agentByBoxId.set("box-prov-stopping", agentStopping);
+
+        const describeStates = new Map<string, string | Error>([
+          ["box-prov-pending", "pending"],
+          ["box-prov-stopping", "stopping"],
+          ["box-prov-unknown", "unknown"],
+          ["box-prov-throw", new Error("ec2 describe throttled")],
+        ]);
+
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            const outcome = describeStates.get(input.boxId);
+            if (outcome instanceof Error) throw outcome;
+            return { state: outcome ?? "unknown", privateIp: "172.31.10.20" };
+          },
+        };
+
+        const layer = buildManagerLayer(f, { awsDriver: customAwsDriver });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          for (const [boxId, endpoint] of [
+            ["box-prov-pending", agentPending.url],
+            ["box-prov-stopping", agentStopping.url],
+            ["box-prov-unknown", null],
+            ["box-prov-throw", null],
+          ] as const) {
+            yield* store.upsertBox(
+              makeBoxRow({
+                boxId,
+                threadId: `t-${boxId}`,
+                worktreePath: `/t3/worktrees/${boxId}`,
+                instanceId: "i-existing",
+                privateIp: "172.31.10.20",
+                directEndpoint: endpoint,
+                state: "provisioning",
+                lastActiveAt: nowIso,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+            );
+          }
+
+          const readyPending = yield* mgr.ensureBoxReady("box-prov-pending");
+          expect(readyPending.box.state).toBe("running");
+          expect(readyPending.box.instanceId).toBe("i-existing");
+          const pendingCalls = f.awsCalls.filter((c) => c.boxId === "box-prov-pending");
+          expect(pendingCalls.filter((c) => c.op === "start")).toEqual([
+            { op: "start", boxId: "box-prov-pending", instanceId: "i-existing" },
+          ]);
+          expect(pendingCalls.filter((c) => c.op === "terminate" || c.op === "launch")).toEqual([]);
+
+          const readyStopping = yield* mgr.ensureBoxReady("box-prov-stopping");
+          expect(readyStopping.box.state).toBe("running");
+          expect(readyStopping.box.instanceId).toBe("i-existing");
+          const stoppingCalls = f.awsCalls.filter((c) => c.boxId === "box-prov-stopping");
+          expect(stoppingCalls.filter((c) => c.op === "start")).toEqual([
+            { op: "start", boxId: "box-prov-stopping", instanceId: "i-existing" },
+          ]);
+          expect(stoppingCalls.filter((c) => c.op === "terminate" || c.op === "launch")).toEqual(
+            [],
+          );
+
+          const unknownRes = yield* Effect.result(mgr.ensureBoxReady("box-prov-unknown"));
+          expect(unknownRes._tag).toBe("Failure");
+          if (unknownRes._tag === "Failure") {
+            expect(unknownRes.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
+            expect(unknownRes.failure.operation).toBe("describe");
+          }
+          const unknownRow = yield* store.getByBoxId("box-prov-unknown");
+          expect(unknownRow?.instanceId).toBe("i-existing");
+          expect(unknownRow?.state).toBe("provisioning");
+          expect(
+            f.awsCalls.filter(
+              (c) =>
+                c.boxId === "box-prov-unknown" &&
+                (c.op === "terminate" || c.op === "launch" || c.op === "start"),
+            ),
+          ).toEqual([]);
+
+          const throwRes = yield* Effect.result(mgr.ensureBoxReady("box-prov-throw"));
+          expect(throwRes._tag).toBe("Failure");
+          if (throwRes._tag === "Failure") {
+            expect(throwRes.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
+            expect(throwRes.failure.operation).toBe("describe");
+            expect(throwRes.failure.reason).toContain("ec2 describe throttled");
+          }
+          const throwRow = yield* store.getByBoxId("box-prov-throw");
+          expect(throwRow?.instanceId).toBe("i-existing");
+          expect(throwRow?.state).toBe("provisioning");
+          expect(
+            f.awsCalls.filter(
+              (c) =>
+                c.boxId === "box-prov-throw" &&
+                (c.op === "terminate" || c.op === "launch" || c.op === "start"),
+            ),
+          ).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "refuses terminateBox EBS deletion on 413 snapshot_too_large, stops box, releases ports, and stays fail-closed on retry",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-413",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-413"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        agent.state.snapshotTooLarge = true;
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-413",
+              threadId: "t-413",
+              worktreePath: "/t3/worktrees/box-413",
+              instanceId: "i-413",
+              privateIp: "172.31.1.41",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const leased = yield* mgr.leasePreviewPorts({ boxId: "box-413", threadId: "t-413" });
+          expect(leased.ok).toBe(true);
+          expect(yield* store.listPreviewPorts()).toHaveLength(1);
+
+          const first = yield* mgr.terminateBox("box-413");
+          expect(first).toEqual({ ok: false, reason: "snapshot_too_large" });
+          expect(f.awsCalls.filter((c) => c.op === "stop")).toEqual([
+            { op: "stop", boxId: "box-413", instanceId: "i-413" },
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect(yield* store.listPreviewPorts()).toEqual([]);
+          expect(f.proxyUnregisters).toEqual(["box-413"]);
+
+          const afterFirst = yield* store.getByBoxId("box-413");
+          expect(afterFirst?.state).toBe("stopped");
+          expect(afterFirst?.instanceId).toBe("i-413");
+          expect(afterFirst?.error).toContain("snapshot_too_large");
+
+          const second = yield* mgr.terminateBox("box-413");
+          expect(second).toEqual({ ok: false, reason: "snapshot_too_large" });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect((yield* store.getByBoxId("box-413"))?.state).toBe("stopped");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "persists session metadata in SQLite across manager restart and forwards normalized fields to /snapshot/export",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-meta",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-meta"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: f.baseConfig.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+
+        const makeMgrLayer = () =>
+          T4SessionBoxManager.layerWithOptions({
+            config: () => f.baseConfig,
+            env: {},
+            awsDriver: f.awsDriver,
+            previewProxyDriver: f.previewProxyDriver,
+            homeDir: f.homeDir,
+            healthPollIntervalMs: 25,
+            healthTimeoutMs: 5_000,
+          });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-meta",
+              threadId: "thread-meta",
+              worktreePath: "/t3/worktrees/usa-7700",
+              instanceId: "i-meta",
+              privateIp: "172.31.1.55",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* Effect.gen(function* () {
+            const mgr1 = yield* T4SessionBoxManager.T4SessionBoxManager;
+            yield* mgr1.setSessionMetadata("thread-meta", {
+              provider: "claudeAgent",
+              nativeSessionId: "sess-persist-1",
+              antigravityProfileDir: "/agy/prof",
+            });
+          }).pipe(Effect.provide(makeMgrLayer()));
+
+          // Fresh manager instance over the same SQLite store starts with empty in-memory maps.
+          yield* Effect.gen(function* () {
+            const mgr2 = yield* T4SessionBoxManager.T4SessionBoxManager;
+            const res = yield* mgr2.stopBox("box-meta", { force: true });
+            expect(res).toEqual({ ok: true });
+          }).pipe(Effect.provide(makeMgrLayer()));
+
+          expect(agent.state.snapshotExports).toEqual([
+            {
+              worktreePath: "/t3/worktrees/usa-7700",
+              threadId: "thread-meta",
+              provider: "claude",
+              nativeSessionId: "sess-persist-1",
+              claudeProjectSlug: "-t3-worktrees-usa-7700",
+              antigravityProfileDir: "/agy/prof",
+              maxBytes: f.baseConfig.maxSnapshotBytes,
+            },
+          ]);
+        }).pipe(Effect.provide(storeLayer));
+      }),
+  );
+
+  it.effect(
+    "invokes exact devbox CLI flags for all 6 AWS commands without --json and registers per-port preview-proxy routes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const logPath = NodePath.join(f.tmp, "devbox-argv.jsonl");
+        const mockDevboxBin = NodePath.join(f.tmp, "mock-devbox.cjs");
+        const mockScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n", "utf8");
+const op = args[1];
+if (op === "launch") {
+  process.stdout.write(JSON.stringify({ instanceId: "i-cli-1", privateIp: "172.31.22.33", az: "us-west-2a", instanceType: "r8i.large" }));
+} else if (op === "start") {
+  process.stdout.write(JSON.stringify({ instanceId: "i-cli-1", privateIp: "172.31.22.34", az: "us-west-2a" }));
+} else if (op === "describe") {
+  process.stdout.write(JSON.stringify({ state: "running", privateIp: "172.31.22.34" }));
+} else if (op === "gc") {
+  process.stdout.write(JSON.stringify({ cleaned: 2 }));
+} else {
+  process.stdout.write(JSON.stringify({ ok: true }));
+}
+`;
+        NodeFS.writeFileSync(mockDevboxBin, mockScript, { mode: 0o755 });
+        NodeFS.chmodSync(mockDevboxBin, 0o755);
+
+        const cfg: SessionBoxConfig = {
+          ...f.baseConfig,
+          mockEndpoint: null,
+          devboxBin: mockDevboxBin,
+          sgId: "sg-0123456789abcdef0",
+        };
+        const driver = T4SessionBoxManager.createDefaultAwsDriver(() => cfg);
+
+        const launched = yield* Effect.promise(() =>
+          driver.launch({
+            boxId: "box-cli",
+            threadId: "t-cli",
+            repo: "usa-rs",
+            client: "usa-rs",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/cli",
+            branch: "main",
+            pricingMode: "spot-first",
+            instanceType: "r8i.large",
+            relayIp: "172.31.0.5",
+            publicKeyB64: f.pair.publicKeyB64,
+            ed25519PubFile: f.pair.publicKeyPath,
+          }),
+        );
+        expect(launched).toEqual({
+          instanceId: "i-cli-1",
+          privateIp: "172.31.22.33",
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          directEndpoint: null,
+        });
+
+        const started = yield* Effect.promise(() =>
+          driver.start({ boxId: "box-cli", instanceId: "i-cli-1" }),
+        );
+        expect(started).toEqual({
+          instanceId: "i-cli-1",
+          privateIp: "172.31.22.34",
+          az: "us-west-2a",
+          directEndpoint: null,
+        });
+
+        yield* Effect.promise(() => driver.stop({ boxId: "box-cli", instanceId: "i-cli-1" }));
+        yield* Effect.promise(() => driver.terminate({ boxId: "box-cli", instanceId: "i-cli-1" }));
+
+        const described = yield* Effect.promise(() =>
+          driver.describe({ boxId: "box-cli", instanceId: "i-cli-1" }),
+        );
+        expect(described).toEqual({ state: "running", privateIp: "172.31.22.34" });
+
+        const gcRes = yield* Effect.promise(() =>
+          driver.gc!({ knownInstanceIds: ["i-cli-1", "i-cli-2"], ttlHours: 6 }),
+        );
+        expect(gcRes).toEqual({ cleaned: 2 });
+
+        const loggedArgvs = NodeFS.readFileSync(logPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Array<string>);
+        expect(loggedArgvs).toHaveLength(6);
+        for (const argv of loggedArgvs) {
+          expect(argv).not.toContain("--json");
+        }
+        expect(loggedArgvs[0]).toEqual([
+          "session-box-aws",
+          "launch",
+          "--box-id",
+          "box-cli",
+          "--thread-id",
+          "t-cli",
+          "--repo",
+          "usa-rs",
+          "--relay-ip",
+          "172.31.0.5",
+          "--ed25519-pub-file",
+          f.pair.publicKeyPath,
+          "--sg-id",
+          "sg-0123456789abcdef0",
+          "--pricing",
+          "spot-first",
+          "--instance-type",
+          "r8i.large",
+          "--mope-public-host",
+          "100.115.75.17",
+        ]);
+        expect(loggedArgvs[1]).toEqual(["session-box-aws", "start", "--instance-id", "i-cli-1"]);
+        expect(loggedArgvs[2]).toEqual(["session-box-aws", "stop", "--instance-id", "i-cli-1"]);
+        expect(loggedArgvs[3]).toEqual([
+          "session-box-aws",
+          "terminate",
+          "--instance-id",
+          "i-cli-1",
+        ]);
+        expect(loggedArgvs[4]).toEqual(["session-box-aws", "describe", "--instance-id", "i-cli-1"]);
+        expect(loggedArgvs[5]).toEqual([
+          "session-box-aws",
+          "gc",
+          "--known-ids",
+          JSON.stringify(["i-cli-1", "i-cli-2"]),
+          "--ttl-hours",
+          "6",
+        ]);
+
+        const proxyRequests: Array<{
+          readonly method: string | undefined;
+          readonly path: string | undefined;
+          readonly body: unknown;
+        }> = [];
+        const proxyServer = yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const server = NodeHttp.createServer((req, res) => {
+              const chunks: Array<Buffer> = [];
+              req.on("data", (chunk: Buffer) => chunks.push(chunk));
+              req.on("end", () => {
+                proxyRequests.push({
+                  method: req.method,
+                  path: req.url,
+                  body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+                });
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: true }));
+              });
+            });
+            await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const addr = server.address() as NodeNet.AddressInfo;
+            return {
+              url: `http://127.0.0.1:${addr.port}`,
+              close: async () => {
+                server.closeAllConnections();
+                await new Promise<void>((resolve) => server.close(() => resolve()));
+              },
+            };
+          }),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        yield* Effect.promise(() =>
+          T4SessionBoxManager.defaultPreviewProxyDriver.register({
+            previewProxyUrl: proxyServer.url,
+            boxId: "box-cli",
+            privateIp: "172.31.22.34",
+            ports: [10400, 10401],
+          }),
+        );
+        expect(proxyRequests).toEqual([
+          {
+            method: "POST",
+            path: "/routes/register",
+            body: {
+              port: 10400,
+              targetHost: "172.31.22.34",
+              targetPort: 10400,
+              boxId: "box-cli",
+            },
+          },
+          {
+            method: "POST",
+            path: "/routes/register",
+            body: {
+              port: 10401,
+              targetHost: "172.31.22.34",
+              targetPort: 10401,
+              boxId: "box-cli",
+            },
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "keeps lastActiveAt unchanged on background non-waking/no-touch calls until foreground ensureBoxReady",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-bg",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-bg"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0Ms = yield* Clock.currentTimeMillis;
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(t0Ms));
+          const t5Iso = DateTime.formatIso(DateTime.makeUnsafe(t0Ms + 5 * 60_000));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-bg",
+              threadId: "t-bg",
+              worktreePath: "/t3/worktrees/bg",
+              instanceId: "i-bg",
+              privateIp: "172.31.1.90",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+
+          yield* TestClock.adjust("5 minutes");
+
+          const bgCmd = yield* mgr.runCommand("box-bg", {
+            command: "sh",
+            args: ["-c", "echo bg-ok"],
+            cwd: "/t3/worktrees/bg",
+            cgroup: "work",
+            wakeIfStopped: false,
+          });
+          expect(bgCmd?.code).toBe(0);
+          expect(bgCmd?.stdout.trim()).toBe("bg-ok");
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t0Iso);
+
+          const readyNoTouch = yield* mgr.ensureBoxReady("box-bg", { touchActivity: false });
+          expect(readyNoTouch.box.boxId).toBe("box-bg");
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t0Iso);
+
+          const handleOut = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* mgr.spawnEffectHandle(readyNoTouch, {
+                command: "sh",
+                args: ["-c", "echo handle-bg"],
+                cwd: "/t3/worktrees/bg",
+                cgroup: "work",
+                touchActivity: false,
+              });
+              const chunks = yield* Stream.runCollect(handle.stdout);
+              const code = yield* handle.exitCode;
+              return {
+                text: Buffer.concat([...chunks])
+                  .toString("utf8")
+                  .trim(),
+                code,
+              };
+            }),
+          );
+          expect(handleOut).toEqual({ text: "handle-bg", code: 0 });
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t0Iso);
+
+          yield* mgr.ensureBoxReady("box-bg");
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t5Iso);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "waits for kernel flock on reservations.lock before leasing preview ports and preserves the lock file",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const lockPath = NodePath.join(f.tmp, "reservations.lock");
+        const markerPath = NodePath.join(f.tmp, "flock.marker");
+        const reservationsFile = NodePath.join(f.tmp, "reservations.json");
+
+        const holderScript = [
+          "import fcntl, json, sys, time",
+          "lock_path, marker_path, res_path = sys.argv[1], sys.argv[2], sys.argv[3]",
+          "with open(lock_path, 'a+') as f:",
+          "  fcntl.flock(f, fcntl.LOCK_EX)",
+          "  with open(marker_path, 'w') as m:",
+          "    m.write('locked\\n')",
+          "  sys.stdout.write('LOCKED\\n')",
+          "  sys.stdout.flush()",
+          "  time.sleep(0.15)",
+          "  with open(res_path, 'w') as r:",
+          "    json.dump({'version': 1, 'reservations': {'local-wt': {'base': 10400, 'count': 2}}}, r)",
+          "  fcntl.flock(f, fcntl.LOCK_UN)",
+        ].join("\n");
+
+        const holder = yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const child = NodeChildProcess.spawn(
+              "python3",
+              ["-u", "-c", holderScript, lockPath, markerPath, reservationsFile],
+              { stdio: ["ignore", "pipe", "pipe"] },
+            );
+            const locked = new Promise<void>((resolve, reject) => {
+              let out = "";
+              let err = "";
+              child.stdout.on("data", (chunk: Buffer) => {
+                out += chunk.toString("utf8");
+                if (out.includes("LOCKED\n")) resolve();
+              });
+              child.stderr.on("data", (chunk: Buffer) => {
+                err += chunk.toString("utf8");
+              });
+              child.once("error", reject);
+              child.once("close", (code) => {
+                if (!out.includes("LOCKED\n")) {
+                  reject(new Error(`flock holder exited early (code=${code ?? "null"}): ${err}`));
+                }
+              });
+            });
+            const exited = new Promise<number | null>((resolve, reject) => {
+              child.once("error", reject);
+              child.once("close", (code) => resolve(code));
+            });
+            return { child, locked, exited };
+          }),
+          ({ child }) =>
+            Effect.sync(() => {
+              if (child.exitCode === null && child.signalCode === null) {
+                child.kill("SIGKILL");
+              }
+            }),
+        );
+
+        const layer = buildManagerLayer(f, {
+          env: { T4_PREVIEW_PORTS_RESERVATIONS_FILE: reservationsFile },
+        });
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+
+          yield* Effect.promise(() => holder.locked);
+          expect(NodeFS.existsSync(markerPath)).toBe(true);
+          expect(NodeFS.existsSync(reservationsFile)).toBe(false);
+
+          const lease = yield* mgr.leasePreviewPorts({
+            boxId: "box-flock",
+            threadId: "t-flock",
+          });
+          expect(yield* Effect.promise(() => holder.exited)).toBe(0);
+          expect(lease).toEqual({ ok: true, lo: 10402, hi: 10403, range: "10402-10403" });
+          expect(NodeFS.existsSync(lockPath)).toBe(true);
+
+          const saved = JSON.parse(NodeFS.readFileSync(reservationsFile, "utf8")) as {
+            readonly version: number;
+            readonly reservations: Record<string, unknown>;
+          };
+          expect(saved.reservations["local-wt"]).toEqual({ base: 10400, count: 2 });
+          expect(saved.reservations["session-box:box-flock"]).toMatchObject({
+            boxId: "box-flock",
+            threadId: "t-flock",
+            ports: { lo: 10402, hi: 10403 },
+          });
         }).pipe(Effect.provide(layer));
       }),
   );

@@ -1769,7 +1769,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   "Session box is not running; skipped background git command without waking.",
               });
             }
-            const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+            const ready = yield* (
+              isBackground
+                ? boxesOpt.value.ensureBoxReady(remoteBox.boxId, { touchActivity: false })
+                : boxesOpt.value.ensureBoxReady(remoteBox.boxId)
+            ).pipe(
               Effect.mapError(
                 (cause) =>
                   new GitCommandError({
@@ -1796,6 +1800,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 cwd: commandInput.cwd,
                 env: remoteEnv,
                 cgroup: "work",
+                ...(isBackground ? { touchActivity: false } : {}),
               })
               .pipe(
                 Effect.mapError(
