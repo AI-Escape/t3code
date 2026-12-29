@@ -5,29 +5,18 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { describe, expect, it } from "@effect/vitest";
-import type { UsageProviderKind } from "@t3tools/contracts";
-import type { TranscriptUsageFormat, UsageRecord } from "@t3tools/provider-core/server/usage";
+import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 
-import { claudeUsageFormat } from "../provider/Drivers/claudeUsage.ts";
-import { codexUsageFormat } from "../provider/Drivers/codexUsage.ts";
+import { initialCodexScanState } from "../provider/Drivers/codexUsage.ts";
 import { makeScanCacheWriter, type ScanCache } from "../usage/usageScanCache.ts";
 import {
   LEGACY_SCOPED_CACHE_FILE_NAME,
-  migrateJsonUsageCacheIfNeeded,
   migrateJsonUsageCacheInWorker,
   T4UsageStore,
   USAGE_DB_FILE_NAME,
   USAGE_LEDGER_CACHE_VERSION,
   USAGE_LEDGER_SCHEMA_VERSION,
 } from "./T4UsageStore.ts";
-
-const FORMATS: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>> = new Map<
-  UsageProviderKind,
-  TranscriptUsageFormat<unknown>
->([
-  ["claude", claudeUsageFormat],
-  ["codex", codexUsageFormat],
-]);
 
 const makeTempDir = () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-store-"));
 
@@ -152,12 +141,14 @@ describe("T4UsageStore", () => {
     }
   });
 
-  it("atomically migrates legacy t4-usage-scan-cache-v1.json with full per-file + token parity and cleans obsolete caches", () => {
+  it("atomically migrates legacy t4-usage-scan-cache-v1.json in the worker with full per-file + token parity (including null-state Codex entries) without deleting upstream caches", async () => {
     const dir = makeTempDir();
     try {
       const claudePath = "/home/max/.claude/projects/p/11111111-1111-4111-8111-111111111111.jsonl";
-      const codexPath =
+      const codexNullStatePath =
         "/home/max/.codex/sessions/2026/12/rollout-22222222-2222-4222-8222-222222222222.jsonl";
+      const codexStatefulPath =
+        "/home/max/.codex/sessions/2026/12/rollout-33333333-3333-4333-8333-333333333333.jsonl";
       const foreignCodexPath =
         "/home/max/.codex/sessions/2026/12/rollout-99999999-9999-4999-8999-999999999999.jsonl";
 
@@ -177,7 +168,7 @@ describe("T4UsageStore", () => {
         unresolvedServiceTierTurnId: undefined,
         speed: "standard",
       });
-      const codexRec = sampleRecord({
+      const codexNullStateRec = sampleRecord({
         provider: "codex",
         model: "gpt-6.3-astra",
         rateModel: "gpt-6.3-astra",
@@ -197,6 +188,33 @@ describe("T4UsageStore", () => {
           reasoningTokens: 700,
         },
       });
+      const codexStatefulRec = sampleRecord({
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        rateModel: "gpt-6.3-astra",
+        sessionId: "33333333-3333-4333-8333-333333333333",
+        timestampMs: Date.parse("2026-12-22T10:00:00Z"),
+        dedupeKey: null,
+        reportedCostUsd: null,
+        speed: "standard",
+        cacheCreation1hTokens: undefined,
+        modelCalls: undefined,
+        unresolvedServiceTierTurnId: undefined,
+        totals: {
+          uncachedInputTokens: 2_000,
+          cachedInputTokens: 1_000,
+          cacheCreationTokens: 0,
+          outputTokens: 500,
+          reasoningTokens: 100,
+        },
+      });
+      const validCodexState = {
+        ...initialCodexScanState(),
+        model: "gpt-6.3-astra",
+        sessionId: "33333333-3333-4333-8333-333333333333",
+        sawSessionMeta: true,
+        modelProvider: "openai",
+      };
 
       const cache: ScanCache = new Map([
         [
@@ -218,12 +236,12 @@ describe("T4UsageStore", () => {
           },
         ],
         [
-          codexPath,
+          codexNullStatePath,
           {
             size: 6789,
             mtimeMs: 1797847200000,
             provider: "codex",
-            records: [codexRec],
+            records: [codexNullStateRec],
             tailRecords: [],
             malformedRecords: [],
             position: {
@@ -234,13 +252,32 @@ describe("T4UsageStore", () => {
             },
           },
         ],
+        [
+          codexStatefulPath,
+          {
+            size: 4321,
+            mtimeMs: 1797933600000,
+            provider: "codex",
+            records: [codexStatefulRec],
+            tailRecords: [],
+            malformedRecords: [],
+            position: {
+              fileId: "ino-codex",
+              resumeOffset: 4321,
+              guardLength: 16,
+              guardHash: 445566,
+              state: validCodexState,
+            },
+          },
+        ],
       ]);
 
       const writer = makeScanCacheWriter();
       const jsonContent = [
         ...writer(cache, {
           codexCwds: {
-            [codexPath]: { s: 6789, m: 1797847200000, cwd: "/srv/Code/usa-rs" },
+            [codexNullStatePath]: { s: 6789, m: 1797847200000, cwd: "/srv/Code/usa-rs" },
+            [codexStatefulPath]: { s: 4321, m: 1797933600000, cwd: "/srv/Code/usa-rs" },
             [foreignCodexPath]: { s: 555, m: 1797847100000, cwd: "/srv/Code/other" },
           },
         }),
@@ -248,42 +285,53 @@ describe("T4UsageStore", () => {
 
       const legacyPath = NodePath.join(dir, LEGACY_SCOPED_CACHE_FILE_NAME);
       NodeFS.writeFileSync(legacyPath, jsonContent, "utf8");
-      // Obsolete upstream cache files are removed, while current v21 (used by UsageService) stays.
+      // Older upstream caches exist WITHOUT v21 (mirrors live servers where UsageService imports them).
+      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v9.json"), "{}", "utf8");
+      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v11.json"), "{}", "utf8");
       NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v20.json"), "{}", "utf8");
       NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v20.json.changes"), "{}", "utf8");
-      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v19.json"), "{}", "utf8");
-      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v21.json"), "{}", "utf8");
-      NodeFS.writeFileSync(NodePath.join(dir, "usage-scan-cache-v21.json.changes"), "{}", "utf8");
 
       const migratedAt = "2026-12-28T20:00:00.000Z";
-      const summary = migrateJsonUsageCacheIfNeeded({
+      const summary = await migrateJsonUsageCacheInWorker({
         stateDir: dir,
-        formats: FORMATS,
         nowIso: migratedAt,
       });
 
       expect(summary).not.toBeNull();
       expect(summary!.migrated).toBe(true);
-      expect(summary!.fileCount).toBe(2);
-      expect(summary!.recordCount).toBe(3);
+      expect(summary!.fileCount).toBe(3);
+      expect(summary!.recordCount).toBe(4);
       expect(summary!.totalTokens).toBe(
-        BigInt(1200 + 50000 + 3400 + 800 + 200 + 500 + 10000 + 300 + 4000 + 20000 + 1500 + 700),
+        BigInt(
+          1200 +
+            50000 +
+            3400 +
+            800 +
+            200 +
+            500 +
+            10000 +
+            300 +
+            4000 +
+            20000 +
+            1500 +
+            700 +
+            2000 +
+            1000 +
+            500 +
+            100,
+        ),
       );
-      expect(summary!.removedObsoleteCaches.toSorted()).toEqual([
-        "usage-scan-cache-v19.json",
-        "usage-scan-cache-v20.json",
-        "usage-scan-cache-v20.json.changes",
-      ]);
-      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v21.json"))).toBe(true);
-      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v21.json.changes"))).toBe(true);
+      // Upstream UsageService caches must never be deleted by T4 migration.
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v9.json"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v11.json"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v20.json"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v20.json.changes"))).toBe(true);
       expect(NodeFS.existsSync(legacyPath)).toBe(false);
       expect(NodeFS.existsSync(`${legacyPath}.migrated`)).toBe(true);
       expect(NodeFS.existsSync(NodePath.join(dir, `${USAGE_DB_FILE_NAME}.tmp`))).toBe(false);
 
       // Re-running migration when t4-usage.sqlite already exists is a no-op.
-      expect(
-        migrateJsonUsageCacheIfNeeded({ stateDir: dir, formats: FORMATS, nowIso: migratedAt }),
-      ).toBeNull();
+      expect(await migrateJsonUsageCacheInWorker({ stateDir: dir, nowIso: migratedAt })).toBeNull();
 
       const store = new T4UsageStore(NodePath.join(dir, USAGE_DB_FILE_NAME));
       try {
@@ -300,7 +348,17 @@ describe("T4UsageStore", () => {
           fileId: "ino-1",
           origin: "local-scan",
         });
-        expect(store.getFile(codexPath)?.codexCwd).toBe("/srv/Code/usa-rs");
+        expect(store.getFile(codexNullStatePath)).toMatchObject({
+          provider: "codex",
+          codexCwd: "/srv/Code/usa-rs",
+          parserState: null,
+        });
+        expect(store.getFile(codexStatefulPath)).toMatchObject({
+          provider: "codex",
+          codexCwd: "/srv/Code/usa-rs",
+          fileId: "ino-codex",
+          parserState: validCodexState,
+        });
         expect(store.getFile(foreignCodexPath)).toMatchObject({
           origin: "cwd-probe",
           codexCwd: "/srv/Code/other",
@@ -310,9 +368,13 @@ describe("T4UsageStore", () => {
         expect(claudeRows.records).toEqual([claudeMain]);
         expect(claudeRows.tailRecords).toEqual([claudeTail]);
 
-        const codexRows = store.readFileRecords(codexPath);
-        expect(codexRows.records).toEqual([codexRec]);
-        expect(codexRows.tailRecords).toEqual([]);
+        const codexNullRows = store.readFileRecords(codexNullStatePath);
+        expect(codexNullRows.records).toEqual([codexNullStateRec]);
+        expect(codexNullRows.tailRecords).toEqual([]);
+
+        const codexStatefulRows = store.readFileRecords(codexStatefulPath);
+        expect(codexStatefulRows.records).toEqual([codexStatefulRec]);
+        expect(codexStatefulRows.tailRecords).toEqual([]);
       } finally {
         store.close();
       }
@@ -321,18 +383,17 @@ describe("T4UsageStore", () => {
     }
   });
 
-  it("leaves legacy JSON untouched and cleans .tmp if migration fails on corrupt JSON", () => {
+  it("leaves legacy JSON untouched and cleans .tmp if migration fails on corrupt JSON", async () => {
     const dir = makeTempDir();
     try {
       const legacyPath = NodePath.join(dir, LEGACY_SCOPED_CACHE_FILE_NAME);
       NodeFS.writeFileSync(legacyPath, "{not-valid-json", "utf8");
-      expect(() =>
-        migrateJsonUsageCacheIfNeeded({
+      await expect(
+        migrateJsonUsageCacheInWorker({
           stateDir: dir,
-          formats: FORMATS,
           nowIso: "2026-12-28T20:00:00.000Z",
         }),
-      ).toThrow();
+      ).rejects.toThrow();
       expect(NodeFS.existsSync(legacyPath)).toBe(true);
       expect(NodeFS.existsSync(NodePath.join(dir, USAGE_DB_FILE_NAME))).toBe(false);
       expect(NodeFS.existsSync(NodePath.join(dir, `${USAGE_DB_FILE_NAME}.tmp`))).toBe(false);
@@ -493,8 +554,8 @@ describe("T4UsageStore", () => {
       expect(migrated).not.toBeNull();
       expect(migrated!.fileCount).toBe(1);
       expect(migrated!.recordCount).toBe(3);
-      expect(migrated!.removedObsoleteCaches).toEqual(["usage-scan-cache-v20.json"]);
       expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v21.json"))).toBe(true);
+      expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v20.json"))).toBe(true);
 
       const store = new T4UsageStore(NodePath.join(dir, USAGE_DB_FILE_NAME));
       try {

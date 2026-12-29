@@ -50,7 +50,6 @@ import { listTranscriptFiles, readTranscriptRecords } from "../usage/usageTransc
 import * as T4Store from "./T4Store.ts";
 import {
   migrateJsonUsageCacheInWorker,
-  removeObsoleteUpstreamUsageCaches,
   T4UsageStore,
   USAGE_DB_FILE_NAME,
   type IngestRemoteResult,
@@ -2046,10 +2045,11 @@ const make = Effect.gen(function* () {
         if (usageStore === null) {
           // Fail closed on migration errors so an empty SQLite ledger never suppresses retry.
           const migration = yield* Effect.tryPromise({
-            try: () =>
+            try: (signal) =>
               migrateJsonUsageCacheInWorker({
                 stateDir: config.stateDir,
                 nowIso,
+                signal,
               }),
             catch: (cause) => new T4UsageMigrationError({ cause }),
           }).pipe(
@@ -2064,7 +2064,6 @@ const make = Effect.gen(function* () {
               files: migration.fileCount,
               records: migration.recordCount,
               totalTokens: migration.totalTokens.toString(),
-              removedObsoleteCaches: migration.removedObsoleteCaches.length,
             });
           }
           usageStore = new T4UsageStore(usageDbPath);
@@ -2102,7 +2101,6 @@ const make = Effect.gen(function* () {
                 if (entries.length > 0) {
                   activeStore.seedFromCachedFiles(entries, cwds, nowIso);
                 }
-                removeObsoleteUpstreamUsageCaches(config.stateDir);
               } catch {
                 // Best-effort one-time warm seed.
               }

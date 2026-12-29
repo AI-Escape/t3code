@@ -9,19 +9,9 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeWorkerThreads from "node:worker_threads";
 
 import type { UsageProviderKind } from "@t3tools/contracts";
-import type {
-  TranscriptUsageFormat,
-  UsageRecord,
-  UsageSpeed,
-} from "@t3tools/provider-core/server/usage";
+import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
 
-import {
-  decodeScanCache,
-  LEGACY_SCAN_CACHE_FILE_NAMES,
-  LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES,
-  type CachedFile,
-  type ScanCache,
-} from "../usage/usageScanCache.ts";
+import type { CachedFile } from "../usage/usageScanCache.ts";
 import type { TranscriptParsePosition } from "../usage/usageTranscriptReader.ts";
 
 export const USAGE_DB_FILE_NAME = "t4-usage.sqlite";
@@ -30,11 +20,6 @@ export const USAGE_LEDGER_SCHEMA_VERSION = "1";
 export const USAGE_LEDGER_CACHE_VERSION = "21";
 
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
-// Never remove SCAN_CACHE_FILE_NAME (usage-scan-cache-v21.json), which UsageService still uses.
-const OBSOLETE_UPSTREAM_CACHE_NAMES = new Set<string>([
-  ...LEGACY_SCAN_CACHE_FILE_NAMES,
-  ...LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES.map((name) => `${name}.changes`),
-]);
 const READ_BATCH_SIZE = 4_000;
 
 export type UsageFileOrigin = "local-scan" | "remote-ingest" | "cwd-probe";
@@ -70,7 +55,6 @@ export interface UsageMigrationSummary {
   readonly fileCount: number;
   readonly recordCount: number;
   readonly totalTokens: bigint;
-  readonly removedObsoleteCaches: readonly string[];
 }
 
 export interface IngestRemoteResult {
@@ -264,62 +248,6 @@ function initSchema(db: NodeSqlite.DatabaseSync, options?: { readonly walMode?: 
   insertMetaIfMissing.run("cache_version", USAGE_LEDGER_CACHE_VERSION);
 }
 
-function fsyncPath(filePath: string): void {
-  const fd = NodeFS.openSync(filePath, "r+");
-  try {
-    NodeFS.fsyncSync(fd);
-  } finally {
-    NodeFS.closeSync(fd);
-  }
-}
-
-function fsyncDirBestEffort(dirPath: string): void {
-  try {
-    const fd = NodeFS.openSync(dirPath, "r");
-    try {
-      NodeFS.fsyncSync(fd);
-    } finally {
-      NodeFS.closeSync(fd);
-    }
-  } catch {
-    // Some filesystems disallow fsync on directory handles.
-  }
-}
-
-function cleanupTempFiles(tmpPath: string): void {
-  for (const candidate of [tmpPath, `${tmpPath}-wal`, `${tmpPath}-shm`]) {
-    try {
-      NodeFS.unlinkSync(candidate);
-    } catch {
-      // Ignore missing temp files.
-    }
-  }
-}
-
-export function removeObsoleteUpstreamUsageCaches(stateDir: string): string[] {
-  const removed: string[] = [];
-  let entries: string[];
-  try {
-    entries = NodeFS.readdirSync(stateDir);
-  } catch {
-    return removed;
-  }
-  for (const name of entries) {
-    if (!OBSOLETE_UPSTREAM_CACHE_NAMES.has(name)) continue;
-    const full = NodePath.join(stateDir, name);
-    try {
-      const st = NodeFS.lstatSync(full);
-      if (st.isFile()) {
-        NodeFS.unlinkSync(full);
-        removed.push(name);
-      }
-    } catch {
-      // Best-effort cleanup.
-    }
-  }
-  return removed;
-}
-
 function shouldMigrateLegacyJson(dbPath: string, legacyJsonPath: string): boolean {
   if (!NodeFS.existsSync(legacyJsonPath)) return false;
   if (!NodeFS.existsSync(dbPath)) return true;
@@ -340,17 +268,6 @@ function shouldMigrateLegacyJson(dbPath: string, legacyJsonPath: string): boolea
     }
   } catch {
     return false;
-  }
-}
-
-function parseJsonObject(raw: string): Record<string, unknown> | null {
-  try {
-    const val: unknown = JSON.parse(raw);
-    return val && typeof val === "object" && !Array.isArray(val)
-      ? (val as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
   }
 }
 
@@ -415,244 +332,11 @@ const INSERT_RECORD_SQL = `
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
-function recordTokenSum(record: UsageRecord): bigint {
-  return (
-    BigInt(Math.trunc(record.totals.uncachedInputTokens)) +
-    BigInt(Math.trunc(record.totals.cachedInputTokens)) +
-    BigInt(Math.trunc(record.totals.cacheCreationTokens)) +
-    BigInt(Math.trunc(record.totals.outputTokens)) +
-    BigInt(Math.trunc(record.totals.reasoningTokens))
-  );
-}
-
-/**
- * Atomic one-time migration from `<stateDir>/t4-usage-scan-cache-v1.json` into
- * `<stateDir>/t4-usage.sqlite`: imports in a single transaction into `.tmp`, verifies exact file
- * count, record count, and token sums, atomically renames into place, renames the JSON cache to
- * `.migrated`, and cleans up obsolete `usage-scan-cache-v*.json` files.
- */
-export function migrateJsonUsageCacheIfNeeded(input: {
-  readonly stateDir: string;
-  readonly formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>;
-  readonly nowIso: string;
-}): UsageMigrationSummary | null {
-  const dbPath = NodePath.join(input.stateDir, USAGE_DB_FILE_NAME);
-  const legacyJsonPath = NodePath.join(input.stateDir, LEGACY_SCOPED_CACHE_FILE_NAME);
-  if (!shouldMigrateLegacyJson(dbPath, legacyJsonPath)) {
-    return null;
-  }
-
-  const raw = NodeFS.readFileSync(legacyJsonPath, "utf8");
-  const parsed = parseJsonObject(raw);
-  if (parsed === null) {
-    throw new Error(`Legacy usage cache is not a JSON object: ${legacyJsonPath}`);
-  }
-  const decoded: ScanCache = decodeScanCache(parsed, input.formats);
-  const rawCwds =
-    parsed["codexCwds"] && typeof parsed["codexCwds"] === "object"
-      ? (parsed["codexCwds"] as Record<string, unknown>)
-      : {};
-  const codexCwds = new Map<
-    string,
-    { readonly s: number; readonly m: number; readonly cwd: string | null }
-  >();
-  for (const [fp, val] of Object.entries(rawCwds)) {
-    if (!val || typeof val !== "object") continue;
-    const rec = val as { s?: unknown; m?: unknown; cwd?: unknown };
-    if (
-      typeof rec.s === "number" &&
-      typeof rec.m === "number" &&
-      (typeof rec.cwd === "string" || rec.cwd === null)
-    ) {
-      codexCwds.set(fp, { s: rec.s, m: rec.m, cwd: rec.cwd });
-    }
-  }
-
-  const tmpPath = `${dbPath}.tmp`;
-  cleanupTempFiles(tmpPath);
-  let tmpDb: NodeSqlite.DatabaseSync | null = null;
-  try {
-    tmpDb = new NodeSqlite.DatabaseSync(tmpPath);
-    initSchema(tmpDb, { walMode: false });
-
-    const insertMeta = tmpDb.prepare(
-      "INSERT INTO usage_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    );
-    const insertFile = tmpDb.prepare(INSERT_FILE_SQL);
-    const insertRecord = tmpDb.prepare(INSERT_RECORD_SQL);
-
-    let expectedFiles = 0;
-    let expectedRecords = 0;
-    let expectedUncached = 0n;
-    let expectedCached = 0n;
-    let expectedCacheCreation = 0n;
-    let expectedOutput = 0n;
-    let expectedReasoning = 0n;
-    let expectedTotalTokens = 0n;
-
-    tmpDb.exec("BEGIN IMMEDIATE");
-    try {
-      insertMeta.run("migrated_from_json_at", input.nowIso);
-
-      for (const [filePath, entry] of decoded) {
-        expectedFiles += 1;
-        const cwdEntry = codexCwds.get(filePath);
-        insertFile.run(
-          filePath,
-          entry.provider,
-          entry.size,
-          entry.mtimeMs,
-          entry.position.resumeOffset,
-          entry.position.guardLength,
-          entry.position.guardHash,
-          entry.position.state === null || entry.position.state === undefined
-            ? null
-            : JSON.stringify(entry.position.state),
-          entry.malformedRecords.length,
-          entry.malformedRecords.length === 0 ? null : JSON.stringify(entry.malformedRecords),
-          entry.position.fileId ?? null,
-          cwdEntry?.cwd ?? null,
-          "local-scan",
-          input.nowIso,
-        );
-        for (const rec of entry.records) {
-          runInsertRecord(insertRecord, filePath, 0, rec, "local-scan");
-          expectedRecords += 1;
-          expectedUncached += BigInt(Math.trunc(rec.totals.uncachedInputTokens));
-          expectedCached += BigInt(Math.trunc(rec.totals.cachedInputTokens));
-          expectedCacheCreation += BigInt(Math.trunc(rec.totals.cacheCreationTokens));
-          expectedOutput += BigInt(Math.trunc(rec.totals.outputTokens));
-          expectedReasoning += BigInt(Math.trunc(rec.totals.reasoningTokens));
-          expectedTotalTokens += recordTokenSum(rec);
-        }
-        for (const rec of entry.tailRecords) {
-          runInsertRecord(insertRecord, filePath, 1, rec, "local-scan");
-          expectedRecords += 1;
-          expectedUncached += BigInt(Math.trunc(rec.totals.uncachedInputTokens));
-          expectedCached += BigInt(Math.trunc(rec.totals.cachedInputTokens));
-          expectedCacheCreation += BigInt(Math.trunc(rec.totals.cacheCreationTokens));
-          expectedOutput += BigInt(Math.trunc(rec.totals.outputTokens));
-          expectedReasoning += BigInt(Math.trunc(rec.totals.reasoningTokens));
-          expectedTotalTokens += recordTokenSum(rec);
-        }
-      }
-
-      // Preserve unmatched Codex cwd probes so subsequent scans do not re-open foreign rollouts.
-      for (const [filePath, cwdEntry] of codexCwds) {
-        if (decoded.has(filePath)) continue;
-        insertFile.run(
-          filePath,
-          "codex",
-          cwdEntry.s,
-          cwdEntry.m,
-          0,
-          0,
-          0,
-          null,
-          0,
-          null,
-          null,
-          cwdEntry.cwd,
-          "cwd-probe",
-          input.nowIso,
-        );
-      }
-
-      tmpDb.exec("COMMIT");
-    } catch (error) {
-      try {
-        tmpDb.exec("ROLLBACK");
-      } catch {
-        // Ignore rollback failure.
-      }
-      throw error;
-    }
-
-    const fileCountStmt = tmpDb.prepare(
-      "SELECT COUNT(*) AS count FROM usage_files WHERE origin = 'local-scan'",
-    );
-    const actualFiles = Number((fileCountStmt.get() as { readonly count: number }).count);
-    const verifyStmt = tmpDb.prepare(`
-      SELECT
-        COUNT(*) AS record_count,
-        COALESCE(SUM(uncached_input), 0) AS uncached_sum,
-        COALESCE(SUM(cached_input), 0) AS cached_sum,
-        COALESCE(SUM(cache_creation), 0) AS cache_creation_sum,
-        COALESCE(SUM(output_tokens), 0) AS output_sum,
-        COALESCE(SUM(reasoning_tokens), 0) AS reasoning_sum
-      FROM usage_records
-    `);
-    verifyStmt.setReadBigInts(true);
-    const actual = verifyStmt.get() as {
-      readonly record_count: bigint;
-      readonly uncached_sum: bigint;
-      readonly cached_sum: bigint;
-      readonly cache_creation_sum: bigint;
-      readonly output_sum: bigint;
-      readonly reasoning_sum: bigint;
-    };
-    const actualTotalTokens =
-      actual.uncached_sum +
-      actual.cached_sum +
-      actual.cache_creation_sum +
-      actual.output_sum +
-      actual.reasoning_sum;
-    if (
-      actualFiles !== expectedFiles ||
-      actual.record_count !== BigInt(expectedRecords) ||
-      actual.uncached_sum !== expectedUncached ||
-      actual.cached_sum !== expectedCached ||
-      actual.cache_creation_sum !== expectedCacheCreation ||
-      actual.output_sum !== expectedOutput ||
-      actual.reasoning_sum !== expectedReasoning ||
-      actualTotalTokens !== expectedTotalTokens
-    ) {
-      throw new Error(
-        `Usage migration verification failed: files ${actualFiles}/${expectedFiles}, records ${actual.record_count}/${expectedRecords}, tokens ${actualTotalTokens}/${expectedTotalTokens}`,
-      );
-    }
-
-    tmpDb.close();
-    tmpDb = null;
-
-    fsyncPath(tmpPath);
-    for (const sidecar of [`${tmpPath}-wal`, `${tmpPath}-shm`, `${dbPath}-wal`, `${dbPath}-shm`]) {
-      try {
-        NodeFS.unlinkSync(sidecar);
-      } catch {
-        // Ignore missing sidecars.
-      }
-    }
-    NodeFS.renameSync(tmpPath, dbPath);
-    NodeFS.renameSync(legacyJsonPath, `${legacyJsonPath}.migrated`);
-    const removedObsoleteCaches = removeObsoleteUpstreamUsageCaches(input.stateDir);
-    fsyncDirBestEffort(input.stateDir);
-
-    return {
-      migrated: true,
-      fileCount: expectedFiles,
-      recordCount: expectedRecords,
-      totalTokens: expectedTotalTokens,
-      removedObsoleteCaches,
-    };
-  } catch (error) {
-    if (tmpDb !== null) {
-      try {
-        tmpDb.close();
-      } catch {
-        // Ignore close failure.
-      }
-    }
-    cleanupTempFiles(tmpPath);
-    throw error;
-  }
-}
-
 // Mirrors initializeV2Database's inline worker so migrating a 300+ MB legacy JSON cache never
-// blocks the server event loop.
+// blocks the server event loop. Upstream usage-scan-cache*.json files are never touched here;
+// UsageService still imports older versions on demand and cleans them up safely after saving.
 const MIGRATION_WORKER_SOURCE = `
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 
@@ -679,7 +363,10 @@ function isValidCodexTokenUsage(u) {
 }
 
 function isValidCodexState(cs) {
-  if (typeof cs !== "object" || cs === null) return false;
+  // Matches usageScanCache.ts makeStateValidators: null parser state is valid for carried-over
+  // deleted rollouts (which are non-resumable but retain their historical records).
+  if (cs === null) return true;
+  if (typeof cs !== "object") return false;
   return (
     typeof cs.model === "string" &&
     SPEEDS.includes(cs.speed) &&
@@ -816,8 +503,7 @@ function decodeEntries(parsed) {
   return result;
 }
 
-const { stateDir, dbPath, legacyJsonPath, nowIso, obsoleteCacheNames, schemaVersion, cacheVersion } = workerData;
-const obsoleteSet = new Set(obsoleteCacheNames);
+const { stateDir, dbPath, legacyJsonPath, nowIso, schemaVersion, cacheVersion } = workerData;
 const raw = fs.readFileSync(legacyJsonPath, "utf8");
 const parsed = JSON.parse(raw);
 if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -993,19 +679,6 @@ try {
   fs.renameSync(tmpPath, dbPath);
   fs.renameSync(legacyJsonPath, legacyJsonPath + ".migrated");
 
-  const removedObsoleteCaches = [];
-  try {
-    for (const name of fs.readdirSync(stateDir)) {
-      if (!obsoleteSet.has(name)) continue;
-      const full = path.join(stateDir, name);
-      try {
-        if (fs.lstatSync(full).isFile()) {
-          fs.unlinkSync(full);
-          removedObsoleteCaches.push(name);
-        }
-      } catch {}
-    }
-  } catch {}
   try {
     const dirFd = fs.openSync(stateDir, "r");
     try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
@@ -1016,7 +689,6 @@ try {
     fileCount: expectedFiles,
     recordCount: expectedRecords,
     totalTokens: expectedTotal.toString(),
-    removedObsoleteCaches,
   });
 } catch (err) {
   if (tmpDb !== null) {
@@ -1027,14 +699,24 @@ try {
 }
 `;
 
+/**
+ * Atomic one-time migration from `<stateDir>/t4-usage-scan-cache-v1.json` into
+ * `<stateDir>/t4-usage.sqlite` inside a worker thread: imports in one transaction into `.tmp`,
+ * verifies exact file count, record count, and BigInt token sums, fsyncs, and atomically renames
+ * into place. Leaves upstream `usage-scan-cache*.json` files untouched for `UsageService`.
+ */
 export async function migrateJsonUsageCacheInWorker(input: {
   readonly stateDir: string;
   readonly nowIso: string;
+  readonly signal?: AbortSignal;
 }): Promise<UsageMigrationSummary | null> {
   const dbPath = NodePath.join(input.stateDir, USAGE_DB_FILE_NAME);
   const legacyJsonPath = NodePath.join(input.stateDir, LEGACY_SCOPED_CACHE_FILE_NAME);
   if (!shouldMigrateLegacyJson(dbPath, legacyJsonPath)) {
     return null;
+  }
+  if (input.signal?.aborted) {
+    throw new Error("Usage migration aborted before starting");
   }
   return await new Promise<UsageMigrationSummary>((resolve, reject) => {
     let settled = false;
@@ -1045,11 +727,21 @@ export async function migrateJsonUsageCacheInWorker(input: {
         dbPath,
         legacyJsonPath,
         nowIso: input.nowIso,
-        obsoleteCacheNames: [...OBSOLETE_UPSTREAM_CACHE_NAMES],
         schemaVersion: USAGE_LEDGER_SCHEMA_VERSION,
         cacheVersion: USAGE_LEDGER_CACHE_VERSION,
       },
     });
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate().finally(() => {
+        reject(new Error("Usage migration aborted"));
+      });
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanupListener = () => {
+      input.signal?.removeEventListener("abort", onAbort);
+    };
     worker.once(
       "message",
       (msg: {
@@ -1057,27 +749,28 @@ export async function migrateJsonUsageCacheInWorker(input: {
         readonly fileCount: number;
         readonly recordCount: number;
         readonly totalTokens: string;
-        readonly removedObsoleteCaches: readonly string[];
       }) => {
         if (settled) return;
         settled = true;
+        cleanupListener();
         resolve({
           migrated: msg.migrated,
           fileCount: msg.fileCount,
           recordCount: msg.recordCount,
           totalTokens: BigInt(msg.totalTokens),
-          removedObsoleteCaches: msg.removedObsoleteCaches,
         });
       },
     );
     worker.once("error", (err) => {
       if (settled) return;
       settled = true;
+      cleanupListener();
       reject(err);
     });
     worker.once("exit", (code) => {
       if (settled) return;
       settled = true;
+      cleanupListener();
       reject(new Error(`Usage migration worker exited with code ${code}`));
     });
   });
