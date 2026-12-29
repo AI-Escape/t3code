@@ -3129,7 +3129,12 @@ export const make = Effect.fn("T4SessionBoxManager.make")(function* (
               return { ok: false, reason: failure.returnReason } as const;
             }
           }
-        } else if (box.state === "running" && !opts?.force && box.instanceId !== null) {
+        } else if (
+          (box.state === "running" || box.state === "provisioning") &&
+          !opts?.force &&
+          box.instanceId !== null
+        ) {
+          // Fail-closed (N2/P1): never delete EBS on a running/provisioning box without a verified snapshot.
           const safety = verifySnapshotSafeForHibernation(box);
           if (!safety.safe) {
             yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);

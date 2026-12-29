@@ -2183,7 +2183,36 @@ if (op === "launch") {
           expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
           expect((yield* store.getByBoxId("box-stopped-nosnap"))?.state).toBe("stopped");
 
-          // (c) Explicit force: true overrides fail-closed guard and terminates EC2.
+          // (c) Provisioning box left by an interrupted wake (error cleared, no verified snapshot) -> stops EC2, refuses delete.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-prov-nosnap",
+              threadId: "t-prov-nosnap",
+              worktreePath: "/t3/worktrees/prov-nosnap",
+              instanceId: "i-prov-nosnap",
+              privateIp: "172.31.1.51",
+              directEndpoint: null,
+              state: "provisioning",
+              stoppedAt: null,
+              snapshotPath: null,
+              error: null,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const provRes = yield* mgr.terminateBox("box-prov-nosnap");
+          expect(provRes).toEqual({ ok: false, reason: "missing_snapshot" });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect(
+            f.awsCalls.filter((c) => c.op === "stop" && c.boxId === "box-prov-nosnap"),
+          ).toEqual([{ op: "stop", boxId: "box-prov-nosnap", instanceId: "i-prov-nosnap" }]);
+          const afterProv = yield* store.getByBoxId("box-prov-nosnap");
+          expect(afterProv?.state).toBe("stopped");
+          expect(afterProv?.instanceId).toBe("i-prov-nosnap");
+          expect(afterProv?.error).toBe("missing_snapshot");
+
+          // (d) Explicit force: true overrides fail-closed guard and terminates EC2.
           const forcedRes = yield* mgr.terminateBox("box-stopped-nosnap", { force: true });
           expect(forcedRes).toEqual({ ok: true });
           expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([
