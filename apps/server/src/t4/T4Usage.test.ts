@@ -1,20 +1,41 @@
 // oxlint-disable effecttsgo/node-builtin-import -- t4 runtime helper
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as HttpClient from "effect/http/HttpClient";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { parseRateTable } from "../usage/usagePricing.ts";
+import { makeScanCacheWriter, type ScanCache } from "../usage/usageScanCache.ts";
+import * as T4Sql from "./T4Sql.ts";
+import * as T4Store from "./T4Store.ts";
 import {
   aggregateClientUsage,
   classifyTranscriptFile,
+  layer as usageLayer,
   matchWorkspaceRoot,
   probeCodexRolloutCwd,
   resolveUsageWindow,
+  T4Usage,
   type ClientAttribution,
+  type T4UsageReport,
 } from "./T4Usage.ts";
+import { LEGACY_SCOPED_CACHE_FILE_NAME, USAGE_DB_FILE_NAME } from "./T4UsageStore.ts";
 
 const RATES = parseRateTable({
   "claude-opus-5-5": {
@@ -450,4 +471,330 @@ describe("T4Usage", () => {
     expect(win.untilTime).toBe("2026-12-06T16:00:00.000Z");
     expect(win.sinceTime).toBe("2026-12-05T16:00:00.000Z");
   });
+});
+
+describe("T4Usage service (SQLite ledger end-to-end)", () => {
+  const makeUsageServiceLayer = (home: string) =>
+    usageLayer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory)),
+          ServerSettings.layerTest(),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("T4Usage tests do not make outbound HTTP requests")),
+          ),
+        ),
+      ),
+      Layer.provideMerge(ServerConfig.layerTest(home, NodePath.join(home, "base"))),
+      Layer.provideMerge(SqlitePersistence.layerMemory),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.provideMerge(Layer.succeed(HostProcess.HomeDirectory, home)),
+      Layer.provideMerge(Layer.succeed(HostProcess.Environment, {})),
+    );
+
+  const seedProject = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('p1', 'repo', '/srv/Code/repo', '[]', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `;
+  });
+
+  const totalTokens = (report: T4UsageReport) =>
+    report.providers.reduce((sum, provider) => sum + provider.totalTokens, 0);
+
+  const codexTokenLine = (isoTs: string, input: number, output: number) =>
+    `${JSON.stringify({
+      type: "event_msg",
+      timestamp: isoTs,
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: {
+            input_tokens: input,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            output_tokens: output,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    })}\n`;
+
+  const encodeVarint = (field: number, value: number): number[] => {
+    const encode = (n: number) => {
+      const out: number[] = [];
+      let cur = n;
+      do {
+        const chunk = cur % 128;
+        cur = Math.floor(cur / 128);
+        out.push(chunk + (cur > 0 ? 128 : 0));
+      } while (cur > 0);
+      return out;
+    };
+    return [...encode(field * 8), ...encode(value)];
+  };
+
+  const encodeBytes = (field: number, bytes: readonly number[]): number[] => {
+    const header = encodeVarint(field, bytes.length);
+    header[0] = header[0]! + 2;
+    return [...header, ...bytes];
+  };
+
+  const encodeText = (field: number, value: string): number[] =>
+    encodeBytes(field, [...Buffer.from(value)]);
+
+  const encodeAntigravityGen = (requestId: string, inputTokens: number, epochSeconds: number) =>
+    new Uint8Array(
+      encodeBytes(1, [
+        ...encodeBytes(4, [...encodeVarint(2, inputTokens), ...encodeText(11, requestId)]),
+        ...encodeText(19, "Gemini 3 Pro"),
+        ...encodeBytes(9, encodeBytes(4, encodeVarint(1, epochSeconds))),
+      ]),
+    );
+
+  it.live("concurrent multi-window reads after a Codex append never double-count tokens", () => {
+    const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-concurrent-"));
+    const sid = "22222222-2222-4222-8222-222222222222";
+    const dir = NodePath.join(home, ".codex", "sessions", "2026", "12", "28");
+    NodeFS.mkdirSync(dir, { recursive: true });
+    const file = NodePath.join(dir, `rollout-2026-12-28T00-00-00-${sid}.jsonl`);
+
+    return Effect.gen(function* () {
+      yield* seedProject;
+      const nowMs = yield* Clock.currentTimeMillis;
+      const iso = (minsAgo: number) =>
+        DateTime.formatIso(DateTime.makeUnsafe(nowMs - minsAgo * 60_000));
+      NodeFS.writeFileSync(
+        file,
+        `${JSON.stringify({
+          type: "session_meta",
+          timestamp: iso(60),
+          payload: { id: sid, cwd: "/srv/Code/repo", model_provider: "openai" },
+        })}\n${JSON.stringify({
+          type: "turn_context",
+          timestamp: iso(59),
+          payload: { model: "gpt-6.3-astra", turn_id: "t1", cwd: "/srv/Code/repo" },
+        })}\n${codexTokenLine(iso(50), 1_000, 0)}`,
+      );
+
+      const usage = yield* T4Usage;
+      const first = totalTokens(yield* usage.readUsage({ days: 7, fresh: true }));
+      expect(first).toBe(1_000);
+
+      NodeFS.appendFileSync(file, codexTokenLine(iso(40), 500, 0));
+      const [sevenDay, thirtyDay] = yield* Effect.all(
+        [usage.readUsage({ days: 7, fresh: true }), usage.readUsage({ days: 30, fresh: true })],
+        { concurrency: 2 },
+      );
+      expect(totalTokens(sevenDay)).toBe(1_500);
+      expect(totalTokens(thirtyDay)).toBe(1_500);
+
+      const settled = totalTokens(yield* usage.readUsage({ days: 90, fresh: true }));
+      expect(settled).toBe(1_500);
+    }).pipe(
+      Effect.provide(makeUsageServiceLayer(home)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(home, { recursive: true, force: true }))),
+    );
+  });
+
+  it.live(
+    "reads Antigravity usage committed only to -wal and preserves older window history",
+    () => {
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-agy-wal-"));
+      return Effect.gen(function* () {
+        yield* seedProject;
+        const config = yield* ServerConfig.ServerConfig;
+        const nowMs = yield* Clock.currentTimeMillis;
+        const nowSec = Math.floor(nowMs / 1_000);
+        const conv = NodePath.join(
+          config.stateDir,
+          "providers",
+          "antigravity",
+          "default",
+          "antigravity-acp",
+          "conversations",
+        );
+        NodeFS.mkdirSync(conv, { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(
+          NodePath.join(conv, "33333333-3333-4333-8333-333333333333.db"),
+        );
+        try {
+          db.exec(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE gen_metadata (idx INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER, metadata BLOB)",
+          );
+          // One older row (15 days ago) + one recent row (10 min ago).
+          db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(
+            0,
+            encodeAntigravityGen("r-old", 2_000, nowSec - 15 * 86_400),
+          );
+          db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(
+            1,
+            encodeAntigravityGen("r1", 1_000, nowSec - 600),
+          );
+
+          const usage = yield* T4Usage;
+          expect(totalTokens(yield* usage.readUsage({ days: 7, fresh: true }))).toBe(1_000);
+
+          // Append into WAL without checkpointing: main .db mtime/size stays unchanged.
+          db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(
+            2,
+            encodeAntigravityGen("r2", 500, nowSec - 300),
+          );
+          expect(totalTokens(yield* usage.readUsage({ days: 7, fresh: true }))).toBe(1_500);
+          // Expanding to 30d still includes the 15-day-old row synced during the 7d pass.
+          expect(totalTokens(yield* usage.readUsage({ days: 30, fresh: true }))).toBe(3_500);
+        } finally {
+          db.close();
+        }
+      }).pipe(
+        Effect.provide(makeUsageServiceLayer(home)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(home, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.live(
+    "fails closed on migration error so a later healthy boot imports legacy JSON history",
+    () => {
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-mig-retry-"));
+      return Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const gone = `${home}/.claude/projects/-srv-Code-repo/11111111-1111-4111-8111-111111111111.jsonl`;
+        const cache: ScanCache = new Map([
+          [
+            gone,
+            {
+              size: 10,
+              mtimeMs: nowMs - 3_600_000,
+              provider: "claude",
+              tailRecords: [],
+              malformedRecords: [],
+              position: { resumeOffset: 10, guardLength: 0, guardHash: 0, state: null },
+              records: [
+                {
+                  provider: "claude",
+                  timestampMs: nowMs - 3_600_000,
+                  model: "claude-opus-5-5",
+                  sessionId: "11111111-1111-4111-8111-111111111111",
+                  totals: {
+                    uncachedInputTokens: 7_777,
+                    cachedInputTokens: 0,
+                    cacheCreationTokens: 0,
+                    outputTokens: 0,
+                    reasoningTokens: 0,
+                  },
+                  reportedCostUsd: null,
+                  speed: "standard",
+                  dedupeKey: "k1",
+                },
+              ],
+            },
+          ],
+        ]);
+        const jsonText = [...makeScanCacheWriter()(cache, { codexCwds: {} })].join("");
+
+        const runBoot = (prepare: (stateDir: string) => void) =>
+          Effect.gen(function* () {
+            yield* seedProject;
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_provider_threads (
+                provider_thread_id, thread_id, provider, status, updated_at, payload_json
+              ) VALUES (
+                '11111111-1111-4111-8111-111111111111',
+                'thread:deleted-claude',
+                'claudeAgent',
+                'idle',
+                '2026-12-01T00:00:00Z',
+                '{"nativeThreadRef":{"nativeId":"11111111-1111-4111-8111-111111111111"}}'
+              )
+            `;
+            const config = yield* ServerConfig.ServerConfig;
+            prepare(config.stateDir);
+            const usage = yield* T4Usage;
+            const result = yield* Effect.result(usage.readUsage({ days: 7, fresh: true }));
+            return {
+              stateDir: config.stateDir,
+              result,
+            };
+          }).pipe(Effect.provide(makeUsageServiceLayer(home)));
+
+        // First boot: simulate migration failure by blocking t4-usage.sqlite.tmp with a directory.
+        const first = yield* runBoot((dir) => {
+          NodeFS.mkdirSync(dir, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(dir, LEGACY_SCOPED_CACHE_FILE_NAME), jsonText, "utf8");
+          NodeFS.mkdirSync(NodePath.join(dir, `${USAGE_DB_FILE_NAME}.tmp`));
+        });
+        expect(first.result._tag).toBe("Failure");
+        expect(NodeFS.existsSync(NodePath.join(first.stateDir, USAGE_DB_FILE_NAME))).toBe(false);
+        expect(
+          NodeFS.existsSync(NodePath.join(first.stateDir, LEGACY_SCOPED_CACHE_FILE_NAME)),
+        ).toBe(true);
+
+        // Second healthy boot imports the saved history cleanly.
+        const second = yield* runBoot((dir) => {
+          NodeFS.rmSync(NodePath.join(dir, `${USAGE_DB_FILE_NAME}.tmp`), {
+            recursive: true,
+            force: true,
+          });
+        });
+        expect(second.result._tag).toBe("Success");
+        if (second.result._tag === "Success") {
+          expect(totalTokens(second.result.success)).toBe(7_777);
+        }
+        expect(NodeFS.existsSync(NodePath.join(second.stateDir, USAGE_DB_FILE_NAME))).toBe(true);
+        expect(
+          NodeFS.existsSync(
+            NodePath.join(second.stateDir, `${LEGACY_SCOPED_CACHE_FILE_NAME}.migrated`),
+          ),
+        ).toBe(true);
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(home, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.live(
+    "ingestUsage persists remote records into t4-usage.sqlite and invalidates response cache",
+    () => {
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-ingest-"));
+      return Effect.gen(function* () {
+        yield* seedProject;
+        const nowMs = yield* Clock.currentTimeMillis;
+        const usage = yield* T4Usage;
+        expect(totalTokens(yield* usage.readUsage({ days: 7 }))).toBe(0);
+
+        const ingested = yield* usage.ingestUsage({
+          sourceKey: "box-9/session-abc",
+          provider: "claude",
+          records: [
+            {
+              provider: "claude",
+              timestampMs: nowMs - 60_000,
+              model: "claude-opus-5-5",
+              sessionId: "remote-session-1",
+              totals: {
+                uncachedInputTokens: 4_200,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 300,
+                reasoningTokens: 0,
+              },
+              reportedCostUsd: null,
+              speed: "standard",
+              dedupeKey: "remote-k1",
+            },
+          ],
+        });
+        expect(ingested.inserted).toBe(1);
+        // Even without fresh=true, ingestUsage cleared responseCache so readUsage sees the new tokens.
+        expect(totalTokens(yield* usage.readUsage({ days: 7 }))).toBe(4_500);
+      }).pipe(
+        Effect.provide(makeUsageServiceLayer(home)),
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(home, { recursive: true, force: true }))),
+      );
+    },
+  );
 });

@@ -5,7 +5,10 @@ import {
   mcpToolResultOutput,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
-import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import {
+  makeProviderTextDeltaCoalescer,
+  resolveTextDeltaFlushIntervalMs,
+} from "./ProviderTextDeltaCoalescer.ts";
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
@@ -11054,7 +11057,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
         });
         const reasoningDeltas = yield* makeProviderTextDeltaCoalescer({
-          flushIntervalMs: 50,
+          flushIntervalMs: resolveTextDeltaFlushIntervalMs(50),
           emit:
             /* Provider events include streaming deltas; avoid a span for each update. */
             Effect.fnUntraced(function* (update) {
@@ -11148,7 +11151,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
 
         const assistantDeltas = yield* makeProviderTextDeltaCoalescer({
-          flushIntervalMs: 50,
+          flushIntervalMs: resolveTextDeltaFlushIntervalMs(50),
           emit:
             /* Provider events include streaming deltas; avoid a span for each update. */
             Effect.fnUntraced(function* (update) {

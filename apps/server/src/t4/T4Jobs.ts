@@ -6,6 +6,7 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -13,6 +14,7 @@ import * as FyiDigest from "./fyiDigest.ts";
 import * as T4ArchivedHandoffs from "./T4ArchivedHandoffs.ts";
 import * as T4LegacyImport from "./T4LegacyImport.ts";
 import * as T4AutoArchive from "./T4AutoArchive.ts";
+import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Comms from "./T4Comms.ts";
 import * as T4OwedGuard from "./T4OwedGuard.ts";
 import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
@@ -59,6 +61,21 @@ export const layer = Layer.effectDiscard(
     yield* scheduler.register("t4-release-watch", yield* throttled(120_000, T4ReleaseWatch.sweep));
     yield* scheduler.register("t4-comms-guard", yield* throttled(120_000, T4Comms.sweep));
     yield* scheduler.register("t4-auto-archive", yield* throttled(600_000, T4AutoArchive.sweep));
+    const coldArchiveOpt = yield* Effect.serviceOption(T4ColdArchive.T4ColdArchive);
+    if (Option.isSome(coldArchiveOpt)) {
+      const coldArchiveSweep = Effect.gen(function* () {
+        const [activeRunWatches, activeReplyWatches] = yield* Effect.all([
+          runWatch.watches.pipe(Effect.orElseSucceed(() => [])),
+          replyWatch.watches.pipe(Effect.orElseSucceed(() => [])),
+        ]);
+        const extraBlockedThreadIds = new Set<string>([
+          ...activeRunWatches.map((w) => w.threadId),
+          ...activeReplyWatches.map((w) => w.threadId),
+        ]);
+        yield* coldArchiveOpt.value.sweep({ extraBlockedThreadIds });
+      }).pipe(Effect.ignoreCause({ log: true }));
+      yield* scheduler.register("t4-cold-archive", yield* throttled(3_600_000, coldArchiveSweep));
+    }
     yield* T4ArchivedHandoffs.start();
     yield* scheduler.register(
       "t4-archived-handoffs",

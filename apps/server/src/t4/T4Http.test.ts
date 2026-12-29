@@ -11,6 +11,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   CommandId,
+  EventId,
   MessageId,
   NodeId,
   ProjectId,
@@ -50,6 +51,7 @@ import {
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -69,6 +71,7 @@ import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAcc
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
 import { resetCodexAccountState } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
+import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Http from "./T4Http.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -77,6 +80,7 @@ import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import * as T4Usage from "./T4Usage.ts";
 
 it.effect(
   "requires read access and returns just the registered tool names and original descriptions",
@@ -2048,6 +2052,426 @@ it.effect(
       expect(archivedRes.body).toEqual({
         error: '"Thread B" is archived - its work is closed; start a new thread instead',
       });
+
+      // 6. Archived delegated subagent whose parent is still open transparently unarchives on follow-up send.
+      const eventSink = Context.get(services, EventSinkV2);
+      const subId = ThreadId.make("thread:delegated-task:follow-up-sub");
+      const subNow = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("create:sub"),
+            type: "thread.created",
+            threadId: subId,
+            occurredAt: subNow,
+            payload: {
+              id: subId,
+              projectId,
+              title: "Delegated Subagent",
+              providerInstanceId: codexId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: threadA,
+                parentThreadId: threadA,
+                relationshipToParent: "subagent",
+              },
+              forkedFrom: null,
+              createdBy: "agent",
+              creationSource: "mcp",
+              createdAt: subNow,
+              updatedAt: subNow,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive:sub"),
+        threadId: subId,
+      });
+      expect((yield* orchestrator.getThreadShell(subId))?.archivedAt).not.toBeNull();
+      const subFollowUp = yield* postMessage(subId, {
+        text: "Resume delegated task",
+        submissionId: "sub-follow-up-001",
+      });
+      expect(subFollowUp.status).toBe(200);
+      expect((yield* orchestrator.getThreadShell(subId))?.archivedAt).toBeNull();
     });
   },
+);
+
+it.effect(
+  "GET /api/t4/archived filters subagents before sorting and slicing to 500 unless ?includeSubagents=1",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const baseMs = Date.parse("2026-12-28T00:00:00.000Z");
+      const realOld = {
+        ...liveThreadShell(ThreadId.make("real-archived")),
+        title: "Real Archived Session",
+        archivedAt: DateTime.makeUnsafe(baseMs),
+        updatedAt: DateTime.makeUnsafe(baseMs),
+      };
+      // 505 newer archived subagents would crowd out realOld if filtering ran after slice(0, 500).
+      const subagents = Array.from({ length: 505 }, (_, i) => ({
+        ...liveThreadShell(ThreadId.make(`sub-${i}`)),
+        title: `Subagent ${i}`,
+        archivedAt: DateTime.makeUnsafe(baseMs + (i + 1) * 1_000),
+        updatedAt: DateTime.makeUnsafe(baseMs + (i + 1) * 1_000),
+        lineage: {
+          rootThreadId: ThreadId.make("real-archived"),
+          parentThreadId: ThreadId.make("real-archived"),
+          relationshipToParent: "subagent" as const,
+        },
+      }));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getShellSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 1,
+                threads: [],
+                archivedThreads: [realOld, ...subagents],
+              }),
+          }),
+        ),
+      );
+      const get = (path: string) =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://t4.local${path}`, {
+              headers: { authorization: "Bearer fixture" },
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      const defaultRes = yield* get("/api/t4/archived");
+      expect(defaultRes.status).toBe(200);
+      const defaultBody = (yield* Effect.promise(() => defaultRes.json())) as {
+        threads: Array<{ id: string }>;
+      };
+      expect(defaultBody.threads.map((t) => t.id)).toEqual(["real-archived"]);
+
+      const withSubsRes = yield* get("/api/t4/archived?includeSubagents=1");
+      expect(withSubsRes.status).toBe(200);
+      const withSubsBody = (yield* Effect.promise(() => withSubsRes.json())) as {
+        threads: Array<{ id: string }>;
+      };
+      expect(withSubsBody.threads).toHaveLength(500);
+      expect(withSubsBody.threads[0]?.id).toBe("sub-504");
+    }),
+);
+
+it.effect(
+  "GET /api/t4/state?threads=0&scope=active scopes issueLinks to active+48h threads while preserving full ancestor parent chains",
+  () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse("2026-12-28T18:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const pmId = ThreadId.make("t4-pm-root");
+      const archivedMidId = ThreadId.make("t4-archived-mid");
+      const activeLeafId = ThreadId.make("t4-active-leaf");
+      const recentClosedId = ThreadId.make("t4-recent-closed");
+      const oldUnrelatedRoot = ThreadId.make("t4-old-root");
+      const oldUnrelatedLeaf = ThreadId.make("t4-old-leaf");
+
+      const shells = [
+        { ...liveThreadShell(pmId), archivedAt: null },
+        { ...liveThreadShell(activeLeafId), archivedAt: null },
+        {
+          ...liveThreadShell(recentClosedId),
+          archivedAt: DateTime.makeUnsafe(nowMs - 12 * 3600_000),
+        },
+        {
+          ...liveThreadShell(archivedMidId),
+          archivedAt: DateTime.makeUnsafe(nowMs - 120 * 3600_000),
+        },
+        {
+          ...liveThreadShell(oldUnrelatedRoot),
+          archivedAt: DateTime.makeUnsafe(nowMs - 120 * 3600_000),
+        },
+        {
+          ...liveThreadShell(oldUnrelatedLeaf),
+          archivedAt: DateTime.makeUnsafe(nowMs - 120 * 3600_000),
+        },
+      ];
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          T4Store.layer.pipe(
+            Layer.provide(T4Sql.layerMemory),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getShellSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 1,
+                threads: shells.filter((s) => s.archivedAt === null),
+                archivedThreads: shells.filter((s) => s.archivedAt !== null),
+              }),
+          }),
+        ),
+      );
+      const store = Context.get(services, T4Store.T4Store);
+      const linkedAt = "2026-12-20T00:00:00.000Z";
+      // Spawn chains: pmId -> archivedMidId (>48h archived) -> activeLeafId (active);
+      //               oldUnrelatedRoot -> oldUnrelatedLeaf (both >48h archived).
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: pmId,
+        fromTitle: "PM",
+        toThreadId: archivedMidId,
+        projectId: "p1",
+        summary: "mid",
+      });
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: archivedMidId,
+        fromTitle: "Mid",
+        toThreadId: activeLeafId,
+        projectId: "p1",
+        summary: "leaf",
+      });
+      yield* store.recordHandoff({
+        kind: "spawn",
+        fromThreadId: oldUnrelatedRoot,
+        fromTitle: "Old Root",
+        toThreadId: oldUnrelatedLeaf,
+        projectId: "p1",
+        summary: "old leaf",
+      });
+
+      for (const [threadId, identifier] of [
+        [pmId, "AI-1"],
+        [activeLeafId, "AI-2"],
+        [recentClosedId, "AI-3"],
+        [archivedMidId, "AI-4"],
+        [oldUnrelatedLeaf, "AI-5"],
+      ] as const) {
+        yield* store.linkIssue({
+          threadId,
+          provider: "linear",
+          identifier,
+          url: null,
+          title: identifier,
+          linkedAt,
+        });
+      }
+
+      const get = (path: string) =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://t4.local${path}`, {
+              headers: { authorization: "Bearer fixture" },
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        ).pipe(
+          Effect.flatMap((res) =>
+            Effect.promise(() => res.json()).pipe(
+              Effect.map((json) => ({ status: res.status, json })),
+            ),
+          ),
+        );
+
+      // Unscoped stays 100% unchanged.
+      const unscoped = yield* get("/api/t4/state?threads=0");
+      expect(unscoped.status).toBe(200);
+      const unscopedBody = unscoped.json as {
+        parents: Record<string, string>;
+        issueLinks: Array<{ identifier: string }>;
+      };
+      expect(unscopedBody.parents).toEqual({
+        [archivedMidId]: pmId,
+        [activeLeafId]: archivedMidId,
+        [oldUnrelatedLeaf]: oldUnrelatedRoot,
+      });
+      expect(unscopedBody.issueLinks.map((l) => l.identifier).toSorted()).toEqual([
+        "AI-1",
+        "AI-2",
+        "AI-3",
+        "AI-4",
+        "AI-5",
+      ]);
+
+      // Scoped keeps active + 48h-recently-closed issueLinks, and walks parents up through archivedMidId -> pmId!
+      const scoped = yield* get("/api/t4/state?threads=0&scope=active");
+      expect(scoped.status).toBe(200);
+      const scopedBody = scoped.json as {
+        parents: Record<string, string>;
+        issueLinks: Array<{ identifier: string }>;
+      };
+      expect(scopedBody.issueLinks.map((l) => l.identifier).toSorted()).toEqual([
+        "AI-1",
+        "AI-2",
+        "AI-3",
+      ]);
+      expect(scopedBody.parents).toEqual({
+        [activeLeafId]: archivedMidId,
+        [archivedMidId]: pmId,
+      });
+    }),
+);
+
+it.effect(
+  "POST /api/t4/usage/ingest and POST /api/t4/cold-archive/rehearse enforce operate scope and validate payloads",
+  () =>
+    Effect.gen(function* () {
+      const ingested: Array<T4Usage.IngestUsageInput> = [];
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: (req) =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes:
+                  req.headers.authorization === "Bearer operate"
+                    ? [AuthOrchestrationOperateScope]
+                    : [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(T4Usage.T4Usage)({
+            ingestUsage: (input) =>
+              Effect.sync(() => {
+                ingested.push(input);
+                return {
+                  sourcePath: `remote:${input.sourceKey}`,
+                  provider: input.provider,
+                  inserted: input.records.length,
+                };
+              }),
+          }),
+          Layer.mock(T4ColdArchive.T4ColdArchive)({
+            rehearse: (input) =>
+              Effect.succeed({
+                days: input?.days ?? 30,
+                cutoffIso: "2026-11-28T00:00:00.000Z",
+                fsCheck: {
+                  ok: true,
+                  dir: "/cold-archive",
+                  exists: true,
+                  writable: true,
+                  sameFs: false,
+                  allowSameFs: false,
+                },
+                eligibleThreads: 2,
+                sampledThreads: 2,
+                turnItemCount: 100,
+                nodeCount: 4,
+                positionCount: 100,
+                userInputRequestsKeptHot: 3,
+                estimatedPayloadBytes: 500_000,
+                roundTripSamples: [],
+              }),
+          }),
+        ),
+      );
+
+      const post = (path: string, body: unknown, token = "operate") =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://t4.local${path}`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${token}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      // Read-only token is rejected with 403.
+      expect((yield* post("/api/t4/usage/ingest", {}, "read")).status).toBe(403);
+      expect((yield* post("/api/t4/cold-archive/rehearse", {}, "read")).status).toBe(403);
+
+      // Invalid ingest payload returns 400.
+      expect(
+        (yield* post("/api/t4/usage/ingest", { sourceKey: "", provider: "claude", records: [] }))
+          .status,
+      ).toBe(400);
+
+      // Valid ingest payload forwards normalized UsageRecord[] to T4Usage.ingestUsage.
+      const okIngest = yield* post("/api/t4/usage/ingest", {
+        sourceKey: "box-7/session-1",
+        provider: "claude",
+        records: [
+          {
+            sessionId: "sess-1",
+            timestampMs: 1797789900000,
+            model: "claude-opus-5-5",
+            totals: {
+              uncachedInputTokens: 100,
+              cachedInputTokens: 200,
+              cacheCreationTokens: 0,
+              outputTokens: 50,
+              reasoningTokens: 10,
+            },
+            speed: "standard",
+            dedupeKey: "k1",
+          },
+        ],
+      });
+      expect(okIngest.status).toBe(200);
+      expect(yield* Effect.promise(() => okIngest.json())).toEqual({
+        ok: true,
+        sourcePath: "remote:box-7/session-1",
+        provider: "claude",
+        inserted: 1,
+      });
+      expect(ingested).toHaveLength(1);
+      expect(ingested[0]?.records[0]?.totals.uncachedInputTokens).toBe(100);
+
+      // Cold archive rehearse returns structured summary.
+      const okRehearse = yield* post("/api/t4/cold-archive/rehearse", { days: 14, limit: 10 });
+      expect(okRehearse.status).toBe(200);
+      expect(yield* Effect.promise(() => okRehearse.json())).toMatchObject({
+        days: 14,
+        eligibleThreads: 2,
+        userInputRequestsKeptHot: 3,
+      });
+    }),
 );

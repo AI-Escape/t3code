@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { isHostVerifiedSystemMessage } from "./systemMessages.ts";
+import * as T4ColdArchive from "./T4ColdArchive.ts";
 import { sharedKeywords } from "./T4Spawn.ts";
 
 /** The fields of a turn item this reads; `OrchestrationV2TurnItem` fits it. */
@@ -288,6 +289,12 @@ export const readSecretBrief = Effect.fn("t4.readSecretBrief")(function* (
  * tens of MB on a long thread (docs/t3-facts.md, "One slow read").
  */
 export const readThreadContext = Effect.fn("t4.readThreadContext")(function* (threadId: ThreadId) {
+  const coldArchive = Option.getOrUndefined(
+    yield* Effect.serviceOption(T4ColdArchive.T4ColdArchive),
+  );
+  if (coldArchive !== undefined) {
+    yield* coldArchive.ensureHydrated(threadId);
+  }
   const sql = yield* SqlClient.SqlClient;
   const table = sql`orchestration_v2_projection_turn_items`;
   const human = sql`thread_id = ${threadId} AND type = 'user_message'

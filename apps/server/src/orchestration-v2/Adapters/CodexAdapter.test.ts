@@ -6,6 +6,7 @@ import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudge
 import { recordCodexSteers } from "./CodexSteerReceipts.ts";
 import {
   makeProviderTextDeltaCoalescer,
+  resolveTextDeltaFlushIntervalMs,
   type ProviderTextDeltaUpdate,
 } from "./ProviderTextDeltaCoalescer.ts";
 import {
@@ -179,6 +180,21 @@ describe("CodexAdapter assistant message streaming", () => {
       assert.equal((yield* Ref.get(updates)).length, 2);
     }),
   );
+
+  it("parses and clamps T4_TEXT_DELTA_FLUSH_MS to 10..2000 with a 50 ms default", () => {
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, undefined), 50);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, ""), 50);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "   "), 50);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "abc"), 50);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "50.5"), 50);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "0"), 10);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "-25"), 10);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "5"), 10);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "10"), 10);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "250"), 250);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "2000"), 2000);
+    assert.equal(resolveTextDeltaFlushIntervalMs(50, "9999"), 2000);
+  });
 });
 
 describe("CodexAdapter runtime policy", () => {

@@ -133,7 +133,9 @@ const CLIENT_SHELL_OPT_INS = {
   omitOlderSettled: "1",
   compactShell: "1",
   compactIds: "1",
-} satisfies Required<Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom">>;
+} satisfies Required<
+  Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom" | "activePullRequests">
+>;
 const CLIENT_THREAD_SUBSCRIPTION = {
   requestCompletionMarker: true,
   acceptBoundedSnapshot: true,
@@ -165,7 +167,9 @@ const clientShellResumeQuery = (resumeFrom: number) =>
   query({
     ...CLIENT_SHELL_OPT_INS,
     resumeFrom: String(resumeFrom),
-  } satisfies Required<typeof EnvironmentOrchestrationShellSnapshotQuery.Type>);
+  } satisfies Required<
+    Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "activePullRequests">
+  >);
 
 const decodeThreadSnapshot = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot)),

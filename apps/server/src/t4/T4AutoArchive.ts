@@ -46,13 +46,37 @@ export const toArchive = (
     nowMs - DateTime.toEpochMillis(thread.updatedAt) >= afterMs &&
     !busy(thread) &&
     !stays(thread);
+  // Never archive an aged settled subagent while a live descendant subagent is still busy.
+  const ancestorsOfBusySubagent = new Set<string>();
+  for (const thread of threads) {
+    if (
+      thread.lineage.relationshipToParent !== "subagent" ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      !busy(thread)
+    ) {
+      continue;
+    }
+    let parentId: string | null = thread.lineage.parentThreadId;
+    const seen = new Set<string>();
+    while (parentId !== null && !seen.has(parentId)) {
+      seen.add(parentId);
+      ancestorsOfBusySubagent.add(parentId);
+      const parent = byId.get(parentId);
+      parentId =
+        parent?.lineage.relationshipToParent === "subagent" ? parent.lineage.parentThreadId : null;
+    }
+  }
+
   const settled = threads.filter(
     (thread) => thread.lineage.relationshipToParent !== "subagent" && longSettled(thread),
   );
   const archived = new Set(settled.map((thread) => thread.id as string));
   const helpers = threads.filter((thread) => {
     if (thread.lineage.relationshipToParent !== "subagent") return false;
-    if (thread.archivedAt !== null || thread.deletedAt !== null || busy(thread)) return false;
+    if (thread.archivedAt !== null || thread.deletedAt !== null || busy(thread) || stays(thread)) {
+      return false;
+    }
     const parentId = thread.lineage.parentThreadId;
     if (parentId === null) return false;
     const parent = byId.get(parentId);
@@ -63,7 +87,17 @@ export const toArchive = (
       archived.has(parentId)
     );
   });
-  return [...settled, ...helpers].slice(0, PER_PASS);
+  for (const thread of helpers) archived.add(thread.id);
+  // t4 fork (AI-767): also archive settled subagents on their own age even while their parent
+  // (e.g. a long-lived PM or standing role) stays open.
+  const agedSubagents = threads.filter(
+    (thread) =>
+      thread.lineage.relationshipToParent === "subagent" &&
+      !archived.has(thread.id) &&
+      !ancestorsOfBusySubagent.has(thread.id) &&
+      longSettled(thread),
+  );
+  return [...settled, ...helpers, ...agedSubagents].slice(0, PER_PASS);
 };
 
 export const sweep = Effect.gen(function* () {

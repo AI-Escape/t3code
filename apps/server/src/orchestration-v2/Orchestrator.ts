@@ -153,6 +153,7 @@ import * as Stream from "effect/Stream";
 import * as ProjectStore from "./ProjectStore.ts";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as T4Store from "../t4/T4Store.ts";
+import * as T4ColdArchive from "../t4/T4ColdArchive.ts";
 // t4 fork: planBriefGate, questionBrief.
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
@@ -1988,6 +1989,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.map((policy) => policy.cwd));
   const threadForkService = yield* ThreadForkServiceV2;
   const t4Store = Option.getOrUndefined(yield* Effect.serviceOption(T4Store.T4Store));
+  const t4ColdArchive = Option.getOrUndefined(
+    yield* Effect.serviceOption(T4ColdArchive.T4ColdArchive),
+  );
   const planBriefHold = Option.getOrUndefined(
     yield* Effect.serviceOption(T4PlanBriefGate.T4PlanBriefHold),
   );
@@ -19119,6 +19123,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       case "thread.archive":
       case "thread.unarchive": {
+        if (command.type === "thread.unarchive" && t4ColdArchive !== undefined) {
+          yield* t4ColdArchive.ensureHydrated(command.threadId).pipe(mapDispatchError(command));
+        }
         const parentArchivedAt = (yield* findThread(command.threadId))?.archivedAt ?? null;
         yield* dispatchThreadMutation(command, events, effects);
         // Unarchive restores the side chats this parent's archive took, not ones archived before it.

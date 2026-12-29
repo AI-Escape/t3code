@@ -252,6 +252,27 @@ const Migration0011 = Effect.gen(function* () {
   yield* sql`ALTER TABLE t4_release_queue ADD COLUMN user_pause INTEGER NOT NULL DEFAULT 0`;
 });
 
+// Cold-payload archival manifests for aged archived threads (AI-767).
+const Migration0012 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS t4_cold_archives (
+      thread_id TEXT PRIMARY KEY,
+      archive_path TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      turn_item_count INTEGER NOT NULL,
+      node_count INTEGER NOT NULL,
+      position_count INTEGER NOT NULL,
+      archived_at TEXT NOT NULL,
+      restored_at TEXT
+    )
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS t4_cold_archives_active
+      ON t4_cold_archives (thread_id) WHERE restored_at IS NULL
+  `;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -264,6 +285,7 @@ const t4MigrationEntries = [
   [9, "ResetUnnormalizedCompletionBaselines", Migration0009],
   [10, "ReleaseDependencies", Migration0010],
   [11, "T4ReleaseUserPause", Migration0011],
+  [12, "T4ColdArchives", Migration0012],
 ] as const;
 
 const run = Migrator.make({});

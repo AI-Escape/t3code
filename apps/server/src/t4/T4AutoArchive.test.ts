@@ -57,4 +57,74 @@ describe("t4 auto-archive", () => {
     );
     expect(ids).toEqual(["old", "helper-of-old", "helper-of-archived", "helper-of-gone"]);
   });
+
+  it("archives aged settled subagents under open parents while protecting recent, busy, kept-open, and ancestors of busy subagents", () => {
+    const threads = [
+      thread("open-pm"),
+      thread("aged-settled-sub", {
+        ...settledAgo(60),
+        lineage: {
+          parentThreadId: "open-pm",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+      thread("recent-settled-sub", {
+        ...settledAgo(12),
+        lineage: {
+          parentThreadId: "open-pm",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+      thread("unsettled-sub", {
+        lineage: {
+          parentThreadId: "open-pm",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+      thread("busy-settled-sub", {
+        ...settledAgo(60),
+        pendingBackgroundTasks: [{ taskId: "bg-1" }],
+        lineage: {
+          parentThreadId: "open-pm",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+      thread("kept-settled-sub", {
+        ...settledAgo(60),
+        lineage: {
+          parentThreadId: "open-pm",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+      thread("parent-of-busy-nested-sub", {
+        ...settledAgo(60),
+        lineage: {
+          parentThreadId: "open-pm",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+      thread("busy-nested-sub", {
+        status: "running",
+        activeRunId: "run-1",
+        lineage: {
+          parentThreadId: "parent-of-busy-nested-sub",
+          relationshipToParent: "subagent",
+          rootThreadId: "open-pm",
+        },
+      }),
+    ];
+    const ids = toArchive(
+      threads,
+      (t) => (t as { id: string }).id === "kept-settled-sub",
+      NOW,
+      48 * HOUR,
+    ).map((t) => (t as { id: string }).id);
+    expect(ids).toEqual(["aged-settled-sub"]);
+  });
 });

@@ -17,6 +17,7 @@ import {
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
   MessageId,
   type OrchestrationV2ProjectedTurnItem,
   OrchestrationV2StopWorkflowError,
@@ -994,10 +995,22 @@ const make = Effect.gen(function* () {
             runStatuses: ["running"],
             runningProviderTurnsOnly: true,
           });
+    let shouldUnarchiveSubagent = false;
     if (target.thread.archivedAt !== null) {
-      return yield* new ThreadManagementThreadArchivedError({
-        threadId: input.threadId,
-      });
+      const parentThreadId = target.thread.lineage.parentThreadId;
+      const canUnarchiveSubagent =
+        target.thread.lineage.relationshipToParent === "subagent" &&
+        parentThreadId !== null &&
+        !isProviderNativeSubagentThread(target.thread);
+      const parent = canUnarchiveSubagent
+        ? yield* orchestrator.getThreadShell(parentThreadId).pipe(Effect.orElseSucceed(() => null))
+        : null;
+      if (parent === null || parent.deletedAt !== null || parent.archivedAt !== null) {
+        return yield* new ThreadManagementThreadArchivedError({
+          threadId: input.threadId,
+        });
+      }
+      shouldUnarchiveSubagent = true;
     }
     const schemaProblem =
       input.outputSchema === undefined ? null : outputRequestProblem(input.outputSchema, input);
@@ -1016,6 +1029,38 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         mode,
       });
+    }
+    if (shouldUnarchiveSubagent) {
+      // t4 fork (AI-767): aged settled subagents auto-archive while their parent stays open;
+      // unarchive transparently only after send validation passes so rejected sends stay archived.
+      yield* dispatch({
+        type: "thread.unarchive",
+        commandId: CommandId.make(`${input.commandId}:unarchive-subagent`),
+        threadId: input.threadId,
+      }).pipe(
+        Effect.catch((error) =>
+          orchestrator.getThreadShell(input.threadId).pipe(
+            Effect.orElseSucceed(() => null),
+            Effect.flatMap((fresh) =>
+              fresh !== null && fresh.deletedAt === null && fresh.archivedAt === null
+                ? Effect.void
+                : Effect.fail(error),
+            ),
+          ),
+        ),
+        Effect.tapError((cause) =>
+          Effect.logWarning("t4: failed to auto-unarchive subagent before follow-up send", {
+            threadId: input.threadId,
+            cause,
+          }),
+        ),
+        Effect.mapError(
+          () =>
+            new ThreadManagementThreadArchivedError({
+              threadId: input.threadId,
+            }),
+        ),
+      );
     }
 
     let dispatchMode: Extract<

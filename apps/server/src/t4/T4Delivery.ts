@@ -189,14 +189,40 @@ const make = Effect.gen(function* () {
       : `${notes.map((note) => `(Thread tools: ${note})`).join("\n\n")}\n\n${text}`;
   });
 
+  const refuseIfClosed = (target: OrchestrationV2ThreadShell) => {
+    if (target.archivedAt === null) return Effect.void;
+    const parentId =
+      target.lineage.relationshipToParent === "subagent" ? target.lineage.parentThreadId : null;
+    return (
+      parentId === null
+        ? Effect.succeed(false)
+        : threadManagement.getThreadShell(parentId).pipe(
+            Effect.map(
+              (parent) =>
+                parent !== null && parent.deletedAt === null && parent.archivedAt === null,
+            ),
+            Effect.orElseSucceed(() => false),
+          )
+    ).pipe(
+      Effect.flatMap((reopenableSubagent) =>
+        reopenableSubagent
+          ? Effect.void
+          : Effect.fail(
+              new T4DeliveryError({
+                message: `"${target.title}" is archived - its work is closed; start a new thread instead`,
+                cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
+                  threadId: target.id,
+                }),
+              }),
+            ),
+      ),
+    );
+  };
+
   const decorate: T4DeliveryShape["decorate"] = Effect.fn("t4.T4Delivery.decorate")(function* (
     input: Parameters<T4DeliveryShape["decorate"]>[0],
   ) {
-    if (input.target.archivedAt !== null) {
-      return yield* new T4DeliveryError({
-        message: `"${input.target.title}" is archived - its work is closed; start a new thread instead`,
-      });
-    }
+    yield* refuseIfClosed(input.target);
     const header = `Message from thread "${input.sender.title}" (${shortId(input.sender.id)}):\n\n`;
     return yield* withNotes(input.target, header + input.text, input.queued === true);
   });
@@ -204,14 +230,7 @@ const make = Effect.gen(function* () {
   const deliver: T4DeliveryShape["deliver"] = Effect.fn("t4.T4Delivery.deliver")(function* (
     input: Parameters<T4DeliveryShape["deliver"]>[0],
   ) {
-    if (input.target.archivedAt !== null) {
-      return yield* new T4DeliveryError({
-        message: `"${input.target.title}" is archived - its work is closed; start a new thread instead`,
-        cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
-          threadId: input.target.id,
-        }),
-      });
-    }
+    yield* refuseIfClosed(input.target);
     // The freshest view of the target decides the notes and the mode.
     const current = yield* threadManagement
       .getThreadShell(input.target.id)
@@ -227,14 +246,7 @@ const make = Effect.gen(function* () {
       return yield* new T4DeliveryError({ message: "Recipient no longer available" });
     }
     const target = current ?? input.target;
-    if (target.archivedAt !== null) {
-      return yield* new T4DeliveryError({
-        message: `"${target.title}" is archived - its work is closed; start a new thread instead`,
-        cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
-          threadId: target.id,
-        }),
-      });
-    }
+    yield* refuseIfClosed(target);
     const running = isRunning(target);
     const restart = input.interrupt === true && running;
     const queued = !restart && input.patient === true;
@@ -316,12 +328,7 @@ const make = Effect.gen(function* () {
             );
           }
           if (latest.archivedAt !== null) {
-            return yield* new T4DeliveryError({
-              message: `"${latest.title}" is archived - its work is closed; start a new thread instead`,
-              cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
-                threadId: latest.id,
-              }),
-            });
+            yield* refuseIfClosed(latest);
           }
           if (input.stillCurrent && !(yield* input.stillCurrent)) {
             return yield* new T4DeliveryError({ message: "Release changed before delivery" });
