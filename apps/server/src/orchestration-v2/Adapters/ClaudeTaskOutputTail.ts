@@ -98,6 +98,7 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
   readonly stop: Deferred.Deferred<void>;
   readonly onChunk: (chunk: string) => Effect.Effect<void>;
   readonly threadId?: string;
+  readonly cwd?: string;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   // t4 fork (AI-770): read Claude task output files via `/fs/read` when thread runs on a Session Box.
@@ -108,8 +109,10 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
         readonly box: T4SessionBoxRow;
       }
     | undefined;
-  if (Option.isSome(boxesOpt) && input.threadId) {
-    const box = yield* boxesOpt.value.getBoxForThread(input.threadId);
+  if (Option.isSome(boxesOpt) && (input.threadId || input.cwd)) {
+    const box =
+      (input.threadId ? yield* boxesOpt.value.getBoxForThread(input.threadId) : null) ??
+      (input.cwd ? yield* boxesOpt.value.getBoxForPath(input.cwd) : null);
     if (box !== null && box.state === "running") {
       remote = { manager: boxesOpt.value, box };
     }

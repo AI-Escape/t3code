@@ -14,6 +14,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -36,6 +37,7 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { tailClaudeTaskOutput } from "../../orchestration-v2/Adapters/ClaudeTaskOutputTail.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -48,6 +50,7 @@ import {
   resolveCodexReusableSessionId,
 } from "../codexAccounts.ts";
 import { codexAskGuard } from "../codexAskGuard.ts";
+import { persistAssistantImages } from "../durableImages.ts";
 import { handoffGuard } from "../handoffGuard.ts";
 import { planBriefGuard } from "../planBriefGate.ts";
 import * as T4Delivery from "../T4Delivery.ts";
@@ -855,7 +858,7 @@ exit 0
         expect(reclaim413Res.status).toBe(200);
         const reclaimed413 = yield* store.getByBoxId("box-http-reclaim-413");
         expect(reclaimed413?.state).toBe("stopped");
-        expect(reclaimed413?.instanceId).toBeNull();
+        expect(reclaimed413?.instanceId).toBe("i-reclaim-413");
         expect(reclaimed413?.pricingMode).toBe("on-demand");
         expect(reclaimed413?.error).toBe("spot_reclaim_snapshot_failed");
 
@@ -895,7 +898,7 @@ exit 0
         expect(reclaimErrRes.status).toBe(200);
         const reclaimedErr = yield* store.getByBoxId("box-http-reclaim-err");
         expect(reclaimedErr?.state).toBe("stopped");
-        expect(reclaimedErr?.instanceId).toBeNull();
+        expect(reclaimedErr?.instanceId).toBe("i-reclaim-err");
         expect(reclaimedErr?.pricingMode).toBe("on-demand");
         expect(reclaimedErr?.error).toBe("spot_reclaim_snapshot_failed");
 
@@ -1507,6 +1510,167 @@ exit 0
             { op: "headPath", cwd: sessionBoxPath, backgroundGitWork: true },
             { op: "localStatus", cwd: sessionBoxPath, backgroundGitWork: true },
           ]);
+        }).pipe(Effect.provide(appLayer));
+      }),
+  );
+
+  it.effect(
+    "routes unattached child thread media collection and Claude task output tail via shared worktreePath fallback",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-n5-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const boxFsRoot = NodePath.join(tmp, "box-root");
+        const worktreePath = "/t3/worktrees/n5-shared";
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-n5-parent",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: boxFsRoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const remoteChildPng = NodePath.join(boxFsRoot, "tmp", "child.png");
+        NodeFS.mkdirSync(NodePath.dirname(remoteChildPng), { recursive: true });
+        NodeFS.writeFileSync(remoteChildPng, Buffer.from("fake-png-bytes-from-box", "utf8"));
+
+        const remoteTaskFile = NodePath.join(
+          boxFsRoot,
+          "tmp",
+          "claude-tasks",
+          "proj-n5",
+          "s1",
+          "tasks",
+          "t1.output",
+        );
+        NodeFS.mkdirSync(NodePath.dirname(remoteTaskFile), { recursive: true });
+        NodeFS.writeFileSync(remoteTaskFile, "remote-child-task-output\n", "utf8");
+
+        const durableImagesDir = NodePath.join(homeDir, "artifacts", "images");
+        const env: NodeJS.ProcessEnv = { T4_DURABLE_IMAGES_DIR: durableImagesDir };
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: agent.url,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 10460, hi: 10470 },
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (i) => ({
+            instanceId: `i-${i.boxId}`,
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+          }),
+          start: async (i) => ({
+            instanceId: i.instanceId,
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+          }),
+          stop: async () => {},
+          terminate: async () => {},
+          describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+        };
+
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          awsDriver,
+          homeDir,
+          env,
+        }).pipe(Layer.provideMerge(storeLayer));
+        const appLayer = managerLayer.pipe(Layer.provideMerge(NodeServices.layer));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const manager = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = "2026-12-29T10:00:00.000Z";
+          yield* store.upsertBox({
+            boxId: "box-n5-parent",
+            threadId: "thread-parent",
+            projectId: "p-1",
+            worktreePath,
+            branch: "feat/n5",
+            instanceId: "i-box-n5-parent",
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          // Confirm the child thread was never passed to attachThreadToWorktree.
+          expect(yield* manager.getBoxForThread("thread-create-child")).toBeNull();
+
+          const rewritten = yield* persistAssistantImages(
+            "thread-create-child",
+            "![shot](/tmp/child.png)",
+            env,
+            worktreePath,
+          );
+          const persistedPath = /!\[shot\]\(([^)]+)\)/.exec(rewritten)?.[1];
+          expect(persistedPath).toBeDefined();
+          expect(persistedPath!.startsWith(`${durableImagesDir}${NodePath.sep}`)).toBe(true);
+          expect(persistedPath!.endsWith("-child.png")).toBe(true);
+          expect(NodeFS.readFileSync(persistedPath!, "utf8")).toBe("fake-png-bytes-from-box");
+
+          const stop = yield* Deferred.make<void>();
+          yield* Deferred.succeed(stop, undefined);
+          const chunks: Array<string> = [];
+          yield* tailClaudeTaskOutput({
+            root: "/tmp/claude-tasks",
+            sessionId: "s1",
+            taskId: "t1",
+            threadId: "thread-create-child",
+            cwd: worktreePath,
+            stop,
+            onChunk: (chunk) =>
+              Effect.sync(() => {
+                chunks.push(chunk);
+              }),
+          });
+          expect(chunks.join("")).toBe("remote-child-task-output\n");
         }).pipe(Effect.provide(appLayer));
       }),
   );

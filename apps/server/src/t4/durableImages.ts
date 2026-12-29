@@ -52,13 +52,18 @@ export function persistTmpImages(text: string, env: NodeJS.ProcessEnv = process.
  * `POST /media/collect` into `~/artifacts/images/` on `mserv`, then applies local `persistTmpImages`.
  */
 export const persistAssistantImages = Effect.fn("t4.durableImages.persistAssistantImages")(
-  function* (threadId: string, text: string, env: NodeJS.ProcessEnv = process.env) {
+  function* (
+    threadId: string,
+    text: string,
+    env: NodeJS.ProcessEnv = process.env,
+    worktreePath?: string | null,
+  ) {
     let resolved = text;
     if (text.includes("![")) {
       const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
       if (Option.isSome(boxesOpt)) {
         resolved = yield* boxesOpt.value
-          .collectAndPersistRemoteMedia(threadId, resolved)
+          .collectAndPersistRemoteMedia(threadId, resolved, worktreePath)
           .pipe(Effect.orElseSucceed(() => resolved));
       }
     }

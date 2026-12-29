@@ -1065,12 +1065,14 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
       PlatformError.PlatformError
     >();
 
-    const MAX_UNSUBSCRIBED_ALL_BYTES = 256 * 1024;
+    const MAX_UNSUBSCRIBED_BUFFER_BYTES = 256 * 1024;
     let running = true;
     let stdoutEnded = false;
     let stderrEnded = false;
     const stdoutBuf: Array<Uint8Array> = [];
     const stderrBuf: Array<Uint8Array> = [];
+    let stderrBufBytes = 0;
+    let stderrDropped = false;
     const allBuf: Array<Uint8Array> = [];
     let allBufBytes = 0;
     let allDropped = false;
@@ -1080,6 +1082,12 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
     let stdoutEmit: ((chunk: Uint8Array | null) => void) | null = null;
     let stderrEmit: ((chunk: Uint8Array | null) => void) | null = null;
     let allEmit: ((chunk: Uint8Array | null) => void) | null = null;
+
+    const dropStderrBacklog = () => {
+      if (stderrBuf.length > 0) stderrBuf.length = 0;
+      stderrBufBytes = 0;
+      stderrDropped = true;
+    };
 
     const dropAllBacklog = () => {
       if (allBuf.length > 0) allBuf.length = 0;
@@ -1096,7 +1104,7 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
         dropAllBacklog();
         return;
       }
-      if (allBufBytes + copy.byteLength > MAX_UNSUBSCRIBED_ALL_BYTES) {
+      if (allBufBytes + copy.byteLength > MAX_UNSUBSCRIBED_BUFFER_BYTES) {
         dropAllBacklog();
         return;
       }
@@ -1112,8 +1120,16 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
     };
     const pushStderr = (chunk: Buffer) => {
       const copy = new Uint8Array(chunk);
-      if (stderrEmit !== null) stderrEmit(copy);
-      else if (!stderrSubscribed && !allSubscribed) stderrBuf.push(copy);
+      if (stderrEmit !== null) {
+        stderrEmit(copy);
+      } else if (!stderrDropped && !stderrSubscribed && !allSubscribed) {
+        if (stderrBufBytes + copy.byteLength > MAX_UNSUBSCRIBED_BUFFER_BYTES) {
+          dropStderrBacklog();
+        } else {
+          stderrBuf.push(copy);
+          stderrBufBytes += copy.byteLength;
+        }
+      }
       pushAll(copy);
     };
     const endStreams = () => {
@@ -1123,7 +1139,13 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
       }
       if (!stderrEnded) {
         stderrEnded = true;
-        stderrEmit?.(null);
+        if (stderrEmit !== null) {
+          stderrEmit(null);
+          stderrBuf.length = 0;
+          stderrBufBytes = 0;
+        } else if (stderrDropped || stderrSubscribed || allSubscribed) {
+          dropStderrBacklog();
+        }
       }
       if (allEmit !== null) {
         allEmit(null);
@@ -1191,7 +1213,7 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
           conn.close();
         }
         stdoutBuf.length = 0;
-        stderrBuf.length = 0;
+        dropStderrBacklog();
         dropAllBacklog();
       }),
     );
@@ -1218,7 +1240,7 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
             } else {
               allSubscribed = true;
               if (stdoutEmit === null && !stdoutSubscribed) stdoutBuf.length = 0;
-              if (stderrEmit === null && !stderrSubscribed) stderrBuf.length = 0;
+              if (stderrEmit === null && !stderrSubscribed) dropStderrBacklog();
             }
             const backlog = kind === "stdout" ? stdoutBuf : kind === "stderr" ? stderrBuf : allBuf;
             const ended =
@@ -1230,7 +1252,9 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
             for (const item of backlog.splice(0, backlog.length)) {
               Queue.offerUnsafe(queue, item);
             }
-            if (kind === "all") {
+            if (kind === "stderr") {
+              stderrBufBytes = 0;
+            } else if (kind === "all") {
               allBufBytes = 0;
             }
             if (ended) {

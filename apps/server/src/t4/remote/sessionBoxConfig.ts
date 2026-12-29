@@ -57,6 +57,7 @@ interface RawDevboxSessionBoxesJson {
   readonly projects?: unknown;
   readonly relayProxyUrl?: unknown;
   readonly previewProxyUrl?: unknown;
+  readonly relayPrivateIp?: unknown;
   readonly relayIp?: unknown;
   readonly sgId?: unknown;
   readonly securityGroupId?: unknown;
@@ -202,7 +203,10 @@ export function loadSessionBoxConfig(env: NodeJS.ProcessEnv = process.env): Sess
     nonEmptyString(env.T4_SESSION_BOX_PREVIEW_PROXY) ??
     nonEmptyString(json?.previewProxyUrl) ??
     derivePreviewProxyUrl(relayProxyUrl);
-  const relayIp = nonEmptyString(env.T4_SESSION_BOX_RELAY_IP) ?? nonEmptyString(json?.relayIp);
+  const relayIp =
+    nonEmptyString(env.T4_SESSION_BOX_RELAY_IP) ??
+    nonEmptyString(json?.relayPrivateIp) ??
+    nonEmptyString(json?.relayIp);
   const sgId =
     nonEmptyString(env.T4_SESSION_BOX_SG_ID) ??
     nonEmptyString(json?.sgId) ??

@@ -992,7 +992,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.tapError(() =>
-              manager.terminateBox(ready.box.boxId).pipe(
+              manager.terminateBox(ready.box.boxId, { force: true }).pipe(
                 Effect.ensuring(
                   Effect.sync(() => {
                     createdSessionBoxId = null;
@@ -1004,7 +1004,7 @@ const make = Effect.gen(function* () {
             Effect.mapError(mapError(input, "provision-worktree", threadId)),
           );
         if (checkoutResult === null || checkoutResult.timedOut || checkoutResult.code !== 0) {
-          yield* manager.terminateBox(ready.box.boxId).pipe(Effect.ignore);
+          yield* manager.terminateBox(ready.box.boxId, { force: true }).pipe(Effect.ignore);
           createdSessionBoxId = null;
           return yield* mapError(
             input,
@@ -1638,7 +1638,7 @@ const make = Effect.gen(function* () {
                   yield* rollbackBoxesOpt.value.detachThread(threadId);
                   return;
                 }
-                yield* rollbackBoxesOpt.value.terminateBox(rollbackBoxId);
+                yield* rollbackBoxesOpt.value.terminateBox(rollbackBoxId, { force: true });
                 if (removedPath !== null) {
                   yield* threads
                     .dispatch({

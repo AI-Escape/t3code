@@ -493,6 +493,9 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     // Optional so the orchestration core keeps running without the provider registry in tests.
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -3180,7 +3183,8 @@ export const layer: Layer.Layer<
         ),
       ];
       if (attachmentsToStage.length > 0) {
-        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
         const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
         if (Option.isSome(boxesOpt) && Option.isSome(serverConfigOpt)) {
           const attachmentsDir = serverConfigOpt.value.attachmentsDir;
@@ -3203,7 +3207,11 @@ export const layer: Layer.Layer<
           }
           if (localPaths.length > 0) {
             const stagedPaths = yield* boxesOpt.value
-              .stageInboundAttachments(input.threadId, localPaths)
+              .stageInboundAttachments(
+                input.threadId,
+                localPaths,
+                projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd,
+              )
               .pipe(Effect.orElseSucceed((): ReadonlyMap<string, string> => new Map()));
             if (stagedPaths.size > 0) {
               for (const [localPath, remotePath] of stagedPaths) {

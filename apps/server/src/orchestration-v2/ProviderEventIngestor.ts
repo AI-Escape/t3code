@@ -46,9 +46,10 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
-// t4 fork: persistAssistantImages (durableImages.ts), planBriefGate.
+// t4 fork: persistAssistantImages (durableImages.ts), planBriefGate, Session Box media fallback.
 import { persistAssistantImages } from "../t4/durableImages.ts";
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -305,8 +306,25 @@ export const layer: Layer.Layer<
     const planBriefHold = Option.getOrUndefined(
       yield* Effect.serviceOption(T4PlanBriefGate.T4PlanBriefHold),
     );
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
+
+    const persistReplyImages = Effect.fnUntraced(function* (threadId: ThreadId, text: string) {
+      if (!text.includes("![")) return text;
+      const thread = yield* projections.findThread(threadId).pipe(Effect.orElseSucceed(() => null));
+      const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const effect = persistAssistantImages(threadId, text, process.env, thread?.worktreePath);
+      return yield* Option.isNone(liveBoxesOpt) && Option.isSome(capturedSessionBoxes)
+        ? Effect.provideService(
+            effect,
+            T4SessionBoxManager.T4SessionBoxManager,
+            capturedSessionBoxes.value,
+          )
+        : effect;
+    });
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -837,7 +855,7 @@ export const layer: Layer.Layer<
                     input.event.message.role === "assistant" && !input.event.message.streaming
                       ? {
                           ...input.event.message,
-                          text: yield* persistAssistantImages(
+                          text: yield* persistReplyImages(
                             input.event.message.threadId,
                             input.event.message.text,
                           ),
@@ -859,7 +877,7 @@ export const layer: Layer.Layer<
                         !input.event.turnItem.streaming
                         ? {
                             ...input.event.turnItem,
-                            text: yield* persistAssistantImages(
+                            text: yield* persistReplyImages(
                               input.event.turnItem.threadId,
                               input.event.turnItem.text,
                             ),

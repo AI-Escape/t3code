@@ -2094,7 +2094,7 @@ export const makeClaudeQueryRunner = (
             .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
           yield* sessionBoxesOpt.value.setSessionMetadata(input.threadId, {
             provider: "claude",
-            ...(sdkOptions.resume !== undefined ? { nativeSessionId: sdkOptions.resume } : {}),
+            nativeSessionId: sdkOptions.resume ?? null,
             ...(queryOptions.cwd !== undefined
               ? { claudeProjectSlug: queryOptions.cwd.replace(/[^A-Za-z0-9]/g, "-") }
               : {}),
@@ -6951,6 +6951,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const planBriefHold = Option.getOrUndefined(
     yield* Effect.serviceOption(T4PlanBriefGate.T4PlanBriefHold),
+  );
+  const adapterSessionBoxes = Option.getOrUndefined(
+    yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
   );
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
@@ -14048,12 +14051,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   nativeItemId: tailedCall.nativeItemId,
                 });
                 const stop = yield* Deferred.make<void>();
-                const fiber = yield* tailClaudeTaskOutput({
+                const taskCwd = liveQuery.options.cwd ?? liveQuery.settingsCwd ?? undefined;
+                const tail = tailClaudeTaskOutput({
                   root: liveQuery.taskOutputRoot,
                   sessionId: message.session_id,
                   taskId: message.task_id,
                   stop,
                   threadId: tailedCall.threadId,
+                  ...(taskCwd !== undefined ? { cwd: taskCwd } : {}),
                   onChunk: (chunk) =>
                     emitProviderEvent({
                       type: "command_output.delta",
@@ -14065,6 +14070,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }).pipe(
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
                   Effect.provideService(Path.Path, path),
+                );
+                const fiber = yield* Effect.serviceOption(
+                  T4SessionBoxManager.T4SessionBoxManager,
+                ).pipe(
+                  Effect.flatMap((liveSessionBoxes) =>
+                    Option.isSome(liveSessionBoxes) || adapterSessionBoxes === undefined
+                      ? tail
+                      : Effect.provideService(
+                          tail,
+                          T4SessionBoxManager.T4SessionBoxManager,
+                          adapterSessionBoxes,
+                        ),
+                  ),
                   Effect.forkIn(sessionScope),
                 );
                 taskOutputTails.set(tailedCall.nativeItemId, { fiber, stop });
