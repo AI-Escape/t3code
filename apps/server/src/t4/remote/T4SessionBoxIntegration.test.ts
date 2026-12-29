@@ -7,8 +7,10 @@ import * as NodePath from "node:path";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  CommandId,
   ProjectId,
   ProviderSessionId,
+  ThreadId,
   type VcsStatusLocalResult,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -34,14 +36,35 @@ import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as DeviceService from "../../device/DeviceService.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as PendingSettleScripts from "../../orchestration-v2/PendingSettleScripts.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ResourceCleanupService from "../../orchestration-v2/ResourceCleanupService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSettlementService from "../../orchestration-v2/ThreadSettlementService.ts";
 import { tailClaudeTaskOutput } from "../../orchestration-v2/Adapters/ClaudeTaskOutputTail.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
+import * as PreviewManager from "../../preview/Manager.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../../project/ProjectSetupScriptRunner.ts";
+import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as TerminalManager from "../../terminal/Manager.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import { makeThread, threadCreatedEvent } from "../../../testkit/PersistenceFixtures.ts";
+import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
+import {
+  gitManagerTestLayer,
+  pullRequestServiceTestLayer,
+  repositoryIdentityResolverTestLayer,
+} from "../../../testkit/PullRequestFixtures.ts";
 import {
   codexAccountFromSessionId,
   codexAccountSessionBoxId,
@@ -659,6 +682,7 @@ exit 0
         const storeLayer = T4SessionBoxStore.layerWithOptions({
           activeIndexPath: cfg.activeIndexPath,
         }).pipe(Layer.provide(T4Sql.layerMemory));
+        const awsTerminated: Array<{ readonly boxId: string; readonly instanceId: string }> = [];
         const managerLayer = T4SessionBoxManager.layerWithOptions({
           config: () => cfg,
           homeDir,
@@ -666,7 +690,9 @@ exit 0
             launch: async () => ({ instanceId: "i-h", privateIp: "172.31.1.8" }),
             start: async () => ({ instanceId: "i-h", privateIp: "172.31.1.8" }),
             stop: async () => {},
-            terminate: async () => {},
+            terminate: async (input) => {
+              awsTerminated.push(input);
+            },
             describe: async () => ({ state: "running" }),
           },
         }).pipe(Layer.provideMerge(storeLayer));
@@ -927,7 +953,8 @@ exit 0
         });
         expect(artBad.status).toBe(400);
 
-        // 6. POST /api/t4/session-boxes/:boxId/action returns 404 for unknown box and terminates known box.
+        // 6. POST /api/t4/session-boxes/:boxId/action returns 404 for unknown box, terminates known box,
+        //    and respects force for both terminate (stale_snapshot override) and stop.
         const missingRes = yield* call("POST", "/api/t4/session-boxes/box-missing/action", {
           action: "terminate",
         });
@@ -938,6 +965,110 @@ exit 0
         expect(termRes.status).toBe(200);
         expect((yield* store.getByBoxId("box-http-1"))?.state).toBe("terminated");
         expect(yield* store.listPreviewPorts()).toEqual([]);
+
+        const staleSnapPath = NodePath.join(cfg.snapshotDir, "box-http-stale.tar.zst");
+        NodeFS.writeFileSync(staleSnapPath, olderSnapBytes);
+        yield* store.upsertBox({
+          boxId: "box-http-stale",
+          threadId: "t-http-stale",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/http-stale",
+          branch: "main",
+          instanceId: "i-http-stale",
+          privateIp: null,
+          directEndpoint: null,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "stopped",
+          lastActiveAt: "2026-12-29T11:50:00.000Z",
+          stoppedAt: "2026-12-29T11:55:00.000Z",
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: staleSnapPath,
+          snapshotSha256: olderSnapSha,
+          snapshotCreatedAt: "2026-12-29T11:40:00.000Z",
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: "stale_snapshot",
+          createdAt: now,
+          updatedAt: "2026-12-29T11:55:00.000Z",
+        });
+        const unforcedStaleRes = yield* call(
+          "POST",
+          "/api/t4/session-boxes/box-http-stale/action",
+          { action: "terminate" },
+        );
+        expect(unforcedStaleRes.status).toBe(409);
+        expect(yield* Effect.promise(() => unforcedStaleRes.json())).toEqual({
+          ok: false,
+          reason: "stale_snapshot",
+        });
+        expect((yield* store.getByBoxId("box-http-stale"))?.state).toBe("stopped");
+        expect(awsTerminated.some((c) => c.boxId === "box-http-stale")).toBe(false);
+
+        const forcedStaleRes = yield* call("POST", "/api/t4/session-boxes/box-http-stale/action", {
+          action: "terminate",
+          force: true,
+        });
+        expect(forcedStaleRes.status).toBe(200);
+        expect(yield* Effect.promise(() => forcedStaleRes.json())).toEqual({ ok: true });
+        const afterForcedStale = yield* store.getByBoxId("box-http-stale");
+        expect(afterForcedStale?.state).toBe("terminated");
+        expect(afterForcedStale?.instanceId).toBeNull();
+        expect(awsTerminated).toContainEqual({
+          boxId: "box-http-stale",
+          instanceId: "i-http-stale",
+        });
+
+        const mgr = Context.get(services, T4SessionBoxManager.T4SessionBoxManager);
+        yield* store.upsertBox({
+          boxId: "box-http-stop",
+          threadId: "t-http-stop",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/http-stop",
+          branch: "main",
+          instanceId: "i-http-stop",
+          privateIp: null,
+          directEndpoint: null,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: now,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        yield* mgr.withActiveRef(
+          "box-http-stop",
+          Effect.gen(function* () {
+            const safeStopRes = yield* call("POST", "/api/t4/session-boxes/box-http-stop/action", {
+              action: "stop",
+              force: false,
+            });
+            expect(safeStopRes.status).toBe(409);
+            expect(yield* Effect.promise(() => safeStopRes.json())).toEqual({
+              ok: false,
+              reason: "active_refs:1",
+            });
+            const forcedStopRes = yield* call(
+              "POST",
+              "/api/t4/session-boxes/box-http-stop/action",
+              { action: "stop", force: true },
+            );
+            expect(forcedStopRes.status).toBe(200);
+            expect((yield* store.getByBoxId("box-http-stop"))?.state).toBe("stopped");
+          }),
+        );
       }),
   );
 
@@ -1671,6 +1802,350 @@ exit 0
               }),
           });
           expect(chunks.join("")).toBe("remote-child-task-output\n");
+        }).pipe(Effect.provide(appLayer));
+      }),
+  );
+
+  it.effect(
+    "force-terminates Session Boxes on permanent thread deletion while keeping thread settlement fail-closed",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-del-settle-")),
+          ),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const awsTerminates: Array<{ readonly boxId: string; readonly instanceId: string }> = [];
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: null,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 10470, hi: 10475 },
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+
+        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          homeDir,
+          awsDriver: {
+            launch: async (i) => ({ instanceId: `i-${i.boxId}`, privateIp: "127.0.0.1" }),
+            start: async (i) => ({ instanceId: i.instanceId, privateIp: "127.0.0.1" }),
+            stop: async () => {},
+            terminate: async (i) => {
+              awsTerminates.push(i);
+            },
+            describe: async () => ({ state: "stopped", privateIp: null }),
+          },
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        const databaseLayer = SqlitePersistence.layerMemory;
+        const serverConfigLayer = ServerConfig.layerTest(tmp, {
+          prefix: "t4-sb-del-settle-cfg-",
+        }).pipe(Layer.provide(layerNode));
+        const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "t4-sb-del-settle" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { databaseLayer, runEffectWorker: false },
+        );
+        const terminalLayer = Layer.effect(
+          TerminalManager.TerminalManager,
+          Effect.flatMap(ServerConfig.ServerConfig, (config) =>
+            TerminalManager.makeWithOptions({
+              logsDir: config.terminalLogsDir,
+              ptyAdapter: { spawn: () => Effect.die("unused pty") },
+            }),
+          ),
+        ).pipe(Layer.provide(Layer.mergeAll(serverConfigLayer, layerNode)));
+        const unimplementedTask = (name: string) =>
+          Effect.die(`unused ScheduledTaskService.${name}`);
+        const scheduledTasksLayer = Layer.succeed(
+          ScheduledTaskService.ScheduledTaskService,
+          ScheduledTaskService.ScheduledTaskService.of({
+            list: () => unimplementedTask("list"),
+            find: () => unimplementedTask("find"),
+            findSettled: () => unimplementedTask("findSettled"),
+            subscribeList: () => Stream.empty,
+            upsert: () => unimplementedTask("upsert"),
+            setEnabled: () => unimplementedTask("setEnabled"),
+            delete: () => unimplementedTask("delete"),
+            deleteForThread: () => Effect.void,
+            moveThreadTasks: () => unimplementedTask("moveThreadTasks"),
+            runNow: () => unimplementedTask("runNow"),
+            rotateWebhookToken: () => unimplementedTask("rotateWebhookToken"),
+            listWebhookDeliveries: () => unimplementedTask("listWebhookDeliveries"),
+            getWebhookDelivery: () => unimplementedTask("getWebhookDelivery"),
+            triggerWebhook: () => unimplementedTask("triggerWebhook"),
+          }),
+        );
+        const baseServices = Layer.mergeAll(
+          ProcessRunner.layer,
+          serverConfigLayer,
+          ServerSettings.layerTest(),
+        ).pipe(Layer.provideMerge(layerNode));
+        const resourceCleanupLayer = ResourceCleanupService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              terminalLayer,
+              PreviewManager.layer,
+              Layer.effect(DeviceService.DeviceService, DeviceService.makeWithHosts(new Map())),
+              scheduledTasksLayer,
+              managerLayer,
+              baseRuntime,
+            ).pipe(Layer.provideMerge(baseServices)),
+          ),
+        );
+        const vcsLayer = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
+        const appLayer = Layer.mergeAll(
+          baseRuntime,
+          managerLayer,
+          resourceCleanupLayer,
+          ProjectStore.layer.pipe(Layer.provide(databaseLayer)),
+          PendingSettleScripts.layer.pipe(Layer.provide(databaseLayer)),
+          gitManagerTestLayer(),
+          pullRequestServiceTestLayer(),
+          repositoryIdentityResolverTestLayer(),
+          vcsLayer,
+          Layer.succeed(
+            ProjectSetupScriptRunner.ProjectSetupScriptRunner,
+            ProjectSetupScriptRunner.ProjectSetupScriptRunner.of({
+              runForThread: () => Effect.succeed({ status: "no-script" as const }),
+            }),
+          ),
+          terminalLayer,
+        ).pipe(Layer.provideMerge(baseServices));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const cleanup = yield* ResourceCleanupService.ResourceCleanupService;
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const now = DateTime.makeUnsafe(BASE_TIME_MS);
+          const nowIso = DateTime.formatIso(now);
+
+          // 1. Permanent thread deletion force-terminates a stopped box with stale_snapshot.
+          const deletedThreadId = ThreadId.make("t-del-force");
+          yield* store.upsertBox({
+            boxId: "box-del-force",
+            threadId: deletedThreadId,
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/del-force",
+            branch: "feat/del-force",
+            instanceId: "i-del-force",
+            privateIp: null,
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: nowIso,
+            stoppedAt: nowIso,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: "stale_snapshot",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          yield* cleanup.cleanupPreviews(deletedThreadId);
+          const afterDelete = yield* store.getByBoxId("box-del-force");
+          expect(afterDelete?.state).toBe("terminated");
+          expect(afterDelete?.instanceId).toBeNull();
+          expect(awsTerminates).toContainEqual({
+            boxId: "box-del-force",
+            instanceId: "i-del-force",
+          });
+
+          // 2. Permanent deletion detaches instead of terminating when another live thread shares the worktree.
+          const sharedDeletedId = ThreadId.make("t-del-shared-1");
+          const sharedLiveId = ThreadId.make("t-del-shared-2");
+          yield* sink.write({
+            events: [
+              threadCreatedEvent(
+                "event:create:shared-live",
+                makeThread(sharedLiveId, now, { worktreePath: "/t3/worktrees/del-shared" }),
+                now,
+              ),
+            ],
+          });
+          yield* store.upsertBox({
+            boxId: "box-del-shared",
+            threadId: sharedDeletedId,
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/del-shared",
+            branch: "feat/del-shared",
+            instanceId: "i-del-shared",
+            privateIp: null,
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: nowIso,
+            stoppedAt: nowIso,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: "stale_snapshot",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          yield* cleanup.cleanupPreviews(sharedDeletedId);
+          expect((yield* store.getByBoxId("box-del-shared"))?.state).toBe("stopped");
+          expect(awsTerminates.some((c) => c.boxId === "box-del-shared")).toBe(false);
+
+          // 3. Thread settlement stays fail-closed (does NOT pass force: true) and preserves stopped box with stale_snapshot.
+          const settleThreadId = ThreadId.make("t-settle-fail-closed");
+          yield* sink.write({
+            events: [
+              threadCreatedEvent(
+                "event:create:settle-fail-closed",
+                makeThread(settleThreadId, now, { worktreePath: "/t3/worktrees/settle-fc" }),
+                now,
+              ),
+            ],
+          });
+          yield* store.upsertBox({
+            boxId: "box-settle-fc",
+            threadId: settleThreadId,
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/settle-fc",
+            branch: "feat/settle-fc",
+            instanceId: "i-settle-fc",
+            privateIp: null,
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: nowIso,
+            stoppedAt: nowIso,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: "stale_snapshot",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          const settlement = yield* ThreadSettlementService.make;
+          yield* settlement.start();
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("cmd:settle:fail-closed"),
+            threadId: settleThreadId,
+          });
+          yield* TestClock.adjust(0);
+          yield* settlement.drain;
+
+          const afterSettle = yield* store.getByBoxId("box-settle-fc");
+          expect(afterSettle?.state).toBe("stopped");
+          expect(afterSettle?.instanceId).toBe("i-settle-fc");
+          expect(awsTerminates.some((c) => c.boxId === "box-settle-fc")).toBe(false);
+
+          // 4. Failed worktree-bindings lookup during deletion stays fail-closed (no force: true).
+          const failedLookupThreadId = ThreadId.make("t-del-lookup-fail");
+          yield* store.upsertBox({
+            boxId: "box-del-lookup-fail",
+            threadId: failedLookupThreadId,
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/del-lookup-fail",
+            branch: "feat/del-lookup-fail",
+            instanceId: "i-del-lookup-fail",
+            privateIp: null,
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: nowIso,
+            stoppedAt: nowIso,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: "stale_snapshot",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          const realProjections = yield* ProjectionStore.ProjectionStoreV2;
+          const failingProjectionsLayer = Layer.succeed(
+            ProjectionStore.ProjectionStoreV2,
+            ProjectionStore.ProjectionStoreV2.of({
+              ...realProjections,
+              getThreadWorktreePaths: () =>
+                Effect.fail(
+                  new ProjectionStore.ProjectionStoreReadError({
+                    threadId: failedLookupThreadId,
+                    cause: new Error("simulated projection read failure"),
+                  }),
+                ),
+            }),
+          );
+          const failingCleanupLayer = ResourceCleanupService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                terminalLayer,
+                PreviewManager.layer,
+                Layer.effect(DeviceService.DeviceService, DeviceService.makeWithHosts(new Map())),
+                scheduledTasksLayer,
+                Layer.succeed(
+                  T4SessionBoxManager.T4SessionBoxManager,
+                  yield* T4SessionBoxManager.T4SessionBoxManager,
+                ),
+                failingProjectionsLayer,
+              ).pipe(Layer.provideMerge(baseServices)),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const failingCleanup = yield* ResourceCleanupService.ResourceCleanupService;
+            yield* failingCleanup.cleanupPreviews(failedLookupThreadId);
+          }).pipe(Effect.provide(Layer.mergeAll(failingCleanupLayer, failingProjectionsLayer)));
+
+          const afterFailedLookup = yield* store.getByBoxId("box-del-lookup-fail");
+          expect(afterFailedLookup?.state).toBe("stopped");
+          expect(afterFailedLookup?.instanceId).toBe("i-del-lookup-fail");
+          expect(awsTerminates.some((c) => c.boxId === "box-del-lookup-fail")).toBe(false);
         }).pipe(Effect.provide(appLayer));
       }),
   );

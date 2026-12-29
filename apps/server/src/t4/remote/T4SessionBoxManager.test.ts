@@ -2564,4 +2564,564 @@ if (op === "launch") {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "ignores exiting process onDone and touchActivity during snapshot export so terminateBox and hibernateBox avoid stale_snapshot",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        let markTermEntered!: () => void;
+        const termExportEntered = new Promise<void>((resolve) => {
+          markTermEntered = resolve;
+        });
+        let releaseTermExport!: () => void;
+        const termExportGate = new Promise<void>((resolve) => {
+          releaseTermExport = resolve;
+        });
+
+        let markHibEntered!: () => void;
+        const hibExportEntered = new Promise<void>((resolve) => {
+          markHibEntered = resolve;
+        });
+        let releaseHibExport!: () => void;
+        const hibExportGate = new Promise<void>((resolve) => {
+          releaseHibExport = resolve;
+        });
+
+        const agentTerm = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ondone-term",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-ondone-term"),
+              onBeforeSnapshotExport: async () => {
+                markTermEntered();
+                await termExportGate;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentHib = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ondone-hib",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-ondone-hib"),
+              onBeforeSnapshotExport: async () => {
+                markHibEntered();
+                await hibExportGate;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            releaseTermExport();
+            releaseHibExport();
+          }),
+        );
+        NodeFS.mkdirSync(NodePath.join(agentTerm.state.fsRoot, "t3", "worktrees", "ondone-term"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(agentHib.state.fsRoot, "t3", "worktrees", "ondone-hib"), {
+          recursive: true,
+        });
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          mgr.setThreadActivityChecker(() => Effect.succeed(false));
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // 1. terminateBox: exiting child process fires onDone -> touchActivityFireAndForget during snapshot export.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-ondone-term",
+              threadId: "t-ondone-term",
+              worktreePath: "/t3/worktrees/ondone-term",
+              instanceId: "i-ondone-term",
+              privateIp: "172.31.1.81",
+              directEndpoint: agentTerm.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+          const readyTerm = yield* mgr.ensureBoxReady("box-ondone-term");
+          const termChild = mgr.spawnNodeChildProcess(readyTerm, {
+            command: "sh",
+            args: ["-c", "echo ready; cat >/dev/null"],
+            cwd: "/t3/worktrees/ondone-term",
+            cgroup: "ai-cli",
+          });
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                termChild.stdout.on("data", (chunk: Buffer) => {
+                  if (chunk.toString("utf8").includes("ready")) resolve();
+                });
+                termChild.once("error", reject);
+                termChild.once("close", () => resolve());
+              }),
+          );
+
+          const termFiber = yield* Effect.forkChild(mgr.terminateBox("box-ondone-term"));
+          yield* Effect.promise(() => termExportEntered);
+
+          yield* TestClock.adjust("10 seconds");
+          const t10Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 10_000));
+          const termChildClosed = new Promise<void>((resolve) => {
+            termChild.once("close", () => resolve());
+          });
+          termChild.stdin.end();
+          yield* Effect.promise(() => termChildClosed);
+          yield* mgr.touchActivity("box-ondone-term");
+
+          releaseTermExport();
+          const termRes = yield* Fiber.join(termFiber);
+          expect(termRes).toEqual({ ok: true });
+
+          const afterTerm = yield* store.getByBoxId("box-ondone-term");
+          expect(afterTerm?.state).toBe("terminated");
+          expect(afterTerm?.error).toBeNull();
+          expect(afterTerm?.lastActiveAt).toBe(t0Iso);
+          expect(afterTerm?.snapshotCreatedAt).toBe(t10Iso);
+          expect(f.awsCalls).toContainEqual({
+            op: "terminate",
+            boxId: "box-ondone-term",
+            instanceId: "i-ondone-term",
+          });
+
+          // 2. hibernateBox: exiting child process + direct touchActivity during export & after stop never cause stale_snapshot.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-ondone-hib",
+              threadId: "t-ondone-hib",
+              worktreePath: "/t3/worktrees/ondone-hib",
+              instanceId: "i-ondone-hib",
+              privateIp: "172.31.1.82",
+              directEndpoint: agentHib.url,
+              state: "running",
+              lastActiveAt: t10Iso,
+              createdAt: t10Iso,
+              updatedAt: t10Iso,
+            }),
+          );
+          const readyHib = yield* mgr.ensureBoxReady("box-ondone-hib");
+          const hibChild = mgr.spawnNodeChildProcess(readyHib, {
+            command: "sh",
+            args: ["-c", "echo ready; cat >/dev/null"],
+            cwd: "/t3/worktrees/ondone-hib",
+            cgroup: "ai-cli",
+          });
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                hibChild.stdout.on("data", (chunk: Buffer) => {
+                  if (chunk.toString("utf8").includes("ready")) resolve();
+                });
+                hibChild.once("error", reject);
+                hibChild.once("close", () => resolve());
+              }),
+          );
+
+          const hibFiber = yield* Effect.forkChild(mgr.hibernateBox("box-ondone-hib"));
+          yield* Effect.promise(() => hibExportEntered);
+
+          yield* TestClock.adjust("10 seconds");
+          const t20Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 20_000));
+          const hibChildClosed = new Promise<void>((resolve) => {
+            hibChild.once("close", () => resolve());
+          });
+          hibChild.stdin.end();
+          yield* Effect.promise(() => hibChildClosed);
+          yield* mgr.touchActivity("box-ondone-hib");
+
+          releaseHibExport();
+          const hibRes = yield* Fiber.join(hibFiber);
+          expect(hibRes).toEqual({ ok: true });
+
+          const afterHib = yield* store.getByBoxId("box-ondone-hib");
+          expect(afterHib?.state).toBe("hibernated");
+          expect(afterHib?.error).toBeNull();
+          expect(afterHib?.lastActiveAt).toBe(t10Iso);
+          expect(afterHib?.snapshotCreatedAt).toBe(t20Iso);
+
+          // 3. touchActivity on a stopped box is a no-op.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-stopped-notouch",
+              threadId: "t-stopped-notouch",
+              worktreePath: "/t3/worktrees/stopped-notouch",
+              instanceId: "i-stopped-notouch",
+              privateIp: null,
+              directEndpoint: null,
+              state: "stopped",
+              stoppedAt: t20Iso,
+              lastActiveAt: t10Iso,
+              createdAt: t10Iso,
+              updatedAt: t20Iso,
+            }),
+          );
+          yield* TestClock.adjust("1 minute");
+          yield* mgr.touchActivity("box-stopped-notouch");
+          expect((yield* store.getByBoxId("box-stopped-notouch"))?.lastActiveAt).toBe(t10Iso);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "keeps lastActiveAt unchanged on heartbeat events so idle reap still stops the box",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-hb",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-hb"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          mgr.setThreadActivityChecker(() => Effect.succeed(false));
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-hb",
+              threadId: "t-hb",
+              worktreePath: "/t3/worktrees/box-hb",
+              instanceId: "i-hb",
+              privateIp: "172.31.1.85",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+
+          yield* TestClock.adjust("5 minutes");
+          const t5Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 5 * 60_000));
+          const ev1 = yield* mgr.recordBoxEvent({ boxId: "box-hb", event: "heartbeat" });
+          expect(ev1.ok).toBe(true);
+          expect(ev1.box?.lastActiveAt).toBe(t0Iso);
+          expect(ev1.box?.updatedAt).toBe(t5Iso);
+
+          yield* TestClock.adjust("10 minutes");
+          const t15Ms = BASE_TIME_MS + 15 * 60_000;
+          const t15Iso = DateTime.formatIso(DateTime.makeUnsafe(t15Ms));
+          const ev2 = yield* mgr.recordBoxEvent({ boxId: "box-hb", event: "heartbeat" });
+          expect(ev2.box?.lastActiveAt).toBe(t0Iso);
+          expect(ev2.box?.updatedAt).toBe(t15Iso);
+
+          const reaped = yield* mgr.reap({ nowMs: t15Ms });
+          expect(reaped.stopped).toContain("box-hb");
+          expect((yield* store.getByBoxId("box-hb"))?.state).toBe("stopped");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "marks snapshots stale when a turn is active during export and aborts idle stop if a new process spawns during export",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        let currentGate: { readonly entered: () => void; readonly wait: Promise<void> } | null =
+          null;
+        const armGate = () => {
+          let entered!: () => void;
+          let release!: () => void;
+          const enteredP = new Promise<void>((resolve) => {
+            entered = resolve;
+          });
+          const wait = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          currentGate = { entered, wait };
+          return { enteredP, release };
+        };
+
+        const makeAgent = (boxId: string, dirName: string) =>
+          startMockSessionAgent({
+            boxId,
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, dirName),
+            onBeforeSnapshotExport: async () => {
+              const g = currentGate;
+              if (g !== null) {
+                g.entered();
+                await g.wait;
+              }
+            },
+          });
+
+        const agentStop = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-active-stop", "agent-active-stop")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentTerm = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-active-term", "agent-active-term")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentSpawn = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-spawn-race", "agent-spawn-race")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        NodeFS.mkdirSync(NodePath.join(agentStop.state.fsRoot, "t3", "worktrees", "active-stop"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(agentTerm.state.fsRoot, "t3", "worktrees", "active-term"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(agentSpawn.state.fsRoot, "t3", "worktrees", "spawn-race"), {
+          recursive: true,
+        });
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          const activeThreads = new Set<string>(["t-active-stop", "t-active-term"]);
+          mgr.setThreadActivityChecker((tid) => Effect.sync(() => activeThreads.has(tid)));
+
+          const spawnCat = (ready: T4SessionBoxManager.ReadySessionBox, cwd: string) =>
+            Effect.promise(
+              () =>
+                new Promise<ReturnType<typeof mgr.spawnNodeChildProcess>>((resolve, reject) => {
+                  const child = mgr.spawnNodeChildProcess(ready, {
+                    command: "sh",
+                    args: ["-c", "echo ready; cat >/dev/null"],
+                    cwd,
+                    cgroup: "ai-cli",
+                  });
+                  child.stdout.on("data", (chunk: Buffer) => {
+                    if (chunk.toString("utf8").includes("ready")) resolve(child);
+                  });
+                  child.once("error", reject);
+                }),
+            );
+
+          // 1. Forced stop while turn is active -> snapshot marked stale, so 5h reap preserves EBS.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-active-stop",
+              threadId: "t-active-stop",
+              worktreePath: "/t3/worktrees/active-stop",
+              instanceId: "i-active-stop",
+              privateIp: "172.31.1.91",
+              directEndpoint: agentStop.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+          const readyStop = yield* mgr.ensureBoxReady("box-active-stop");
+          const stopChild = yield* spawnCat(readyStop, "/t3/worktrees/active-stop");
+          const g1 = armGate();
+          yield* Effect.addFinalizer(() => Effect.sync(() => g1.release()));
+          const stopFiber = yield* Effect.forkChild(
+            mgr.stopBox("box-active-stop", { force: true }),
+          );
+          yield* Effect.promise(() => g1.enteredP);
+          yield* TestClock.adjust("8 seconds");
+          g1.release();
+          expect(yield* Fiber.join(stopFiber)).toEqual({ ok: true });
+          const stopChildClosed = new Promise<void>((resolve) => {
+            stopChild.once("close", () => resolve());
+          });
+          stopChild.stdin.end();
+          yield* Effect.promise(() => stopChildClosed);
+          currentGate = null;
+
+          activeThreads.delete("t-active-stop");
+          yield* TestClock.adjust("5 hours");
+          const reapAfterActiveStop = yield* mgr.reap();
+          expect(reapAfterActiveStop.hibernated).not.toContain("box-active-stop");
+          expect(reapAfterActiveStop.skipped).toContainEqual({
+            boxId: "box-active-stop",
+            reason: "stale_snapshot",
+          });
+          expect((yield* store.getByBoxId("box-active-stop"))?.state).toBe("stopped");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-active-stop"),
+          ).toBe(false);
+
+          // 2. Unforced terminate while turn is active (even if CLI exits mid-export) -> refuses EBS delete.
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-active-term",
+              threadId: "t-active-term",
+              worktreePath: "/t3/worktrees/active-term",
+              instanceId: "i-active-term",
+              privateIp: "172.31.1.92",
+              directEndpoint: agentTerm.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyTerm = yield* mgr.ensureBoxReady("box-active-term");
+          const termChild = yield* spawnCat(readyTerm, "/t3/worktrees/active-term");
+          const g2 = armGate();
+          yield* Effect.addFinalizer(() => Effect.sync(() => g2.release()));
+          const termFiber = yield* Effect.forkChild(mgr.terminateBox("box-active-term"));
+          yield* Effect.promise(() => g2.enteredP);
+          yield* TestClock.adjust("8 seconds");
+          const termChildClosed = new Promise<void>((resolve) => {
+            termChild.once("close", () => resolve());
+          });
+          termChild.stdin.end();
+          yield* Effect.promise(() => termChildClosed);
+          g2.release();
+          expect(yield* Fiber.join(termFiber)).toEqual({ ok: false, reason: "stale_snapshot" });
+          const afterActiveTerm = yield* store.getByBoxId("box-active-term");
+          expect(afterActiveTerm?.state).toBe("stopped");
+          expect(afterActiveTerm?.instanceId).toBe("i-active-term");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-active-term"),
+          ).toBe(false);
+
+          // 3. Idle non-forced stop aborts if a pre-held handle spawns and exits a process during export.
+          const nowIso2 = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spawn-race",
+              threadId: "t-spawn-race",
+              worktreePath: "/t3/worktrees/spawn-race",
+              instanceId: "i-spawn-race",
+              privateIp: "172.31.1.93",
+              directEndpoint: agentSpawn.url,
+              state: "running",
+              lastActiveAt: nowIso2,
+              createdAt: nowIso2,
+              updatedAt: nowIso2,
+            }),
+          );
+          const readySpawn = yield* mgr.ensureBoxReady("box-spawn-race");
+          const g3 = armGate();
+          yield* Effect.addFinalizer(() => Effect.sync(() => g3.release()));
+          const idleStopFiber = yield* Effect.forkChild(mgr.stopBox("box-spawn-race"));
+          yield* Effect.promise(() => g3.enteredP);
+          yield* TestClock.adjust("8 seconds");
+          const lateChild = yield* spawnCat(readySpawn, "/t3/worktrees/spawn-race");
+          const lateChildClosed = new Promise<void>((resolve) => {
+            lateChild.once("close", () => resolve());
+          });
+          lateChild.stdin.end();
+          yield* Effect.promise(() => lateChildClosed);
+          g3.release();
+          expect(yield* Fiber.join(idleStopFiber)).toEqual({
+            ok: false,
+            reason: "activity_during_export",
+          });
+          expect((yield* store.getByBoxId("box-spawn-race"))?.state).toBe("running");
+          expect(f.awsCalls.some((c) => c.op === "stop" && c.boxId === "box-spawn-race")).toBe(
+            false,
+          );
+
+          // 4. spot_reclaim while a turn is active still hibernates on a verified emergency snapshot
+          //    and wakes onto a fresh on-demand instance instead of stranding on the reclaimed spot id.
+          const agentSpotActive = yield* Effect.acquireRelease(
+            Effect.promise(() => makeAgent("box-spot-active", "agent-spot-active")),
+            (started) => Effect.promise(() => started.close()),
+          );
+          NodeFS.mkdirSync(
+            NodePath.join(agentSpotActive.state.fsRoot, "t3", "worktrees", "spot-active"),
+            { recursive: true },
+          );
+          f.agentByBoxId.set("box-spot-active", agentSpotActive);
+          activeThreads.add("t-spot-active");
+          const nowIso3 = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-active",
+              threadId: "t-spot-active",
+              worktreePath: "/t3/worktrees/spot-active",
+              instanceId: "i-spot-active",
+              privateIp: "172.31.1.94",
+              directEndpoint: agentSpotActive.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso3,
+              createdAt: nowIso3,
+              updatedAt: nowIso3,
+            }),
+          );
+          const readySpot = yield* mgr.ensureBoxReady("box-spot-active");
+          const spotChild = yield* spawnCat(readySpot, "/t3/worktrees/spot-active");
+          const g4 = armGate();
+          yield* Effect.addFinalizer(() => Effect.sync(() => g4.release()));
+          const reclaimFiber = yield* Effect.forkChild(
+            mgr.recordBoxEvent({
+              boxId: "box-spot-active",
+              event: "spot_reclaim",
+              detail: "2m spot interruption",
+            }),
+          );
+          yield* Effect.promise(() => g4.enteredP);
+          yield* TestClock.adjust("5 seconds");
+          const spotChildClosed = new Promise<void>((resolve) => {
+            spotChild.once("close", () => resolve());
+          });
+          spotChild.stdin.end();
+          yield* Effect.promise(() => spotChildClosed);
+          g4.release();
+          const reclaimRes = yield* Fiber.join(reclaimFiber);
+          currentGate = null;
+
+          expect(reclaimRes.ok).toBe(true);
+          expect(reclaimRes.box?.state).toBe("hibernated");
+          expect(reclaimRes.box?.pricingMode).toBe("on-demand");
+          expect(reclaimRes.box?.instanceId).toBeNull();
+          expect(reclaimRes.box?.error).toBe("spot_reclaim: 2m spot interruption");
+
+          const wokenSpot = yield* mgr.ensureBoxReady("box-spot-active");
+          expect(wokenSpot.box.state).toBe("running");
+          expect(wokenSpot.box.pricingMode).toBe("on-demand");
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "launch" && c.boxId === "box-spot-active" && c.pricingMode === "on-demand",
+            ),
+          ).toBe(true);
+          expect(f.awsCalls.some((c) => c.op === "start" && c.boxId === "box-spot-active")).toBe(
+            false,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

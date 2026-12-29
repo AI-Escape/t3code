@@ -1537,6 +1537,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   // Refcounts, in-flight lifecycle barriers, and child-thread attachments.
   const activeRefCounts = new Map<string, number>();
+  const activeRefGenerations = new Map<string, number>();
   const stoppingBoxes = new Set<string>();
   const wakingBoxCounts = new Map<string, number>();
   const activityWakingBoxCounts = new Map<string, number>();
@@ -1639,6 +1640,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const touchActivity: T4SessionBoxManager["Service"]["touchActivity"] = Effect.fn(
     "T4SessionBoxManager.touchActivity",
   )(function* (boxId) {
+    if (stoppingBoxes.has(boxId)) return;
+    const box = yield* getBoxById(boxId);
+    if (box === null || box.state !== "running" || stoppingBoxes.has(boxId)) return;
     const now = yield* nowIso;
     yield* store.updateBox(boxId, { lastActiveAt: now, updatedAt: now }).pipe(Effect.ignore);
   });
@@ -1738,6 +1742,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const acquireActiveRefSync = (boxId: string): (() => void) => {
     activeRefCounts.set(boxId, (activeRefCounts.get(boxId) ?? 0) + 1);
+    activeRefGenerations.set(boxId, (activeRefGenerations.get(boxId) ?? 0) + 1);
     let released = false;
     return () => {
       if (released) return;
@@ -1792,6 +1797,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     Effect.acquireUseRelease(
       Effect.sync(() => {
         activeRefCounts.set(boxId, (activeRefCounts.get(boxId) ?? 0) + 1);
+        activeRefGenerations.set(boxId, (activeRefGenerations.get(boxId) ?? 0) + 1);
       }),
       () => effect,
       () =>
@@ -2691,13 +2697,36 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
   });
 
+  const isAnyBoxThreadActive = Effect.fn("T4SessionBoxManager.isAnyBoxThreadActive")(function* (
+    currentBox: T4SessionBoxRow,
+    checkerOverride?: ((threadId: string) => Effect.Effect<boolean>) | null,
+  ) {
+    const checkThreadActive = checkerOverride ?? defaultThreadActivityChecker;
+    if (checkThreadActive === null) return false;
+    const mainActive = yield* checkThreadActive(currentBox.threadId).pipe(
+      Effect.orElseSucceed(() => true),
+    );
+    if (mainActive) return true;
+    for (const childId of getAttachedThreadsForBox(currentBox)) {
+      if (yield* checkThreadActive(childId).pipe(Effect.orElseSucceed(() => true))) {
+        return true;
+      }
+    }
+    return false;
+  });
+
   const exportAndVerifySnapshot = Effect.fn("T4SessionBoxManager.exportAndVerifySnapshot")(
     function* (
       box: T4SessionBoxRow,
       target: SessionBoxTarget,
-      opts?: { readonly timeoutMs?: number },
+      opts?: {
+        readonly timeoutMs?: number;
+        readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
+        readonly markStaleIfActive?: boolean;
+      },
     ) {
       const cfg = getConfig();
+      const markStaleIfActive = opts?.markStaleIfActive !== false;
       const freshBox = (yield* getBoxById(box.boxId)) ?? box;
       const persistedMeta = parseSessionMetadataJson(freshBox.sessionMetadataJson);
       const cachedMeta = sessionMetadataByThread.get(freshBox.threadId);
@@ -2710,7 +2739,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ? rawClaudeSlug.trim()
           : freshBox.worktreePath.replace(/[^A-Za-z0-9]/g, "-");
       const antigravityProfileDir = effectiveMeta.antigravityProfileDir ?? null;
-      const exportStartedAt = yield* nowIso;
+      const preExportRefGen = activeRefGenerations.get(box.boxId) ?? 0;
+      const activeBefore = markStaleIfActive
+        ? yield* isAnyBoxThreadActive(freshBox, opts?.isThreadActive)
+        : false;
       const result = yield* Effect.tryPromise({
         try: () =>
           agentSnapshotExport(
@@ -2735,8 +2767,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }),
       });
 
-      const now = yield* nowIso;
       if (!result.ok) {
+        const now = yield* nowIso;
         const offenders = result.offenders
           .slice(0, 5)
           .map((o) => `${o.path} (${Math.round(o.sizeBytes / (1024 * 1024))}MB)`)
@@ -2774,13 +2806,36 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }),
       });
 
+      const latestAfterExport = (yield* getBoxById(box.boxId)) ?? freshBox;
+      const activeAfter = markStaleIfActive
+        ? yield* isAnyBoxThreadActive(latestAfterExport, opts?.isThreadActive)
+        : false;
+      const spawnedDuringExport =
+        markStaleIfActive && (activeRefGenerations.get(box.boxId) ?? 0) !== preExportRefGen;
+      const activeDuringExport = activeBefore || activeAfter || spawnedDuringExport;
+
+      const completedMs = yield* Clock.currentTimeMillis;
+      const completedAt = DateTime.formatIso(DateTime.makeUnsafe(completedMs));
+      const existingActiveMs = Date.parse(latestAfterExport.lastActiveAt);
+      const staleActiveMs =
+        Number.isFinite(existingActiveMs) && existingActiveMs > completedMs
+          ? existingActiveMs
+          : completedMs;
+      // If a thread was active or a new process spawned during export, mark the snapshot stale so
+      // hibernation and unforced termination keep the EBS volume rather than dropping concurrent writes.
+      const snapshotCreatedAt = activeDuringExport
+        ? DateTime.formatIso(DateTime.makeUnsafe(staleActiveMs - 1))
+        : completedAt;
       yield* store
         .updateBox(box.boxId, {
           snapshotPath,
           snapshotSha256: result.sha256,
-          snapshotCreatedAt: exportStartedAt,
+          snapshotCreatedAt,
+          ...(activeDuringExport
+            ? { lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(staleActiveMs)) }
+            : {}),
           error: null,
-          updatedAt: now,
+          updatedAt: completedAt,
         })
         .pipe(Effect.ignore);
       return { ok: true, snapshotPath, sha256: result.sha256 } as const;
@@ -2833,25 +2888,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       return { ok: true } as const;
     }
 
-    const checkThreadActive = opts?.isThreadActive ?? defaultThreadActivityChecker;
-    const isAnyBoxThreadActive = Effect.fn("T4SessionBoxManager.isAnyBoxThreadActive")(function* (
-      currentBox: T4SessionBoxRow,
-    ) {
-      if (checkThreadActive === null) return false;
-      const mainActive = yield* checkThreadActive(currentBox.threadId).pipe(
-        Effect.orElseSucceed(() => true),
-      );
-      if (mainActive) return true;
-      for (const childId of getAttachedThreadsForBox(currentBox)) {
-        if (yield* checkThreadActive(childId).pipe(Effect.orElseSucceed(() => true))) {
-          return true;
-        }
-      }
-      return false;
-    });
-
     stoppingBoxes.add(box.boxId);
     const preExportLastActiveAt = box.lastActiveAt;
+    const preExportRefGen = activeRefGenerations.get(box.boxId) ?? 0;
 
     return yield* Effect.gen(function* () {
       if (!opts?.force) {
@@ -2859,7 +2898,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (refs > 0) {
           return { ok: false, reason: `active_refs:${refs}` } as const;
         }
-        if (yield* isAnyBoxThreadActive(box)) {
+        if (yield* isAnyBoxThreadActive(box, opts?.isThreadActive)) {
           return { ok: false, reason: "thread_active" } as const;
         }
       }
@@ -2883,7 +2922,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
 
         // Export fail-closed snapshot BEFORE stopping EC2.
-        yield* exportAndVerifySnapshot(box, target).pipe(
+        yield* exportAndVerifySnapshot(
+          box,
+          target,
+          opts?.isThreadActive !== undefined ? { isThreadActive: opts.isThreadActive } : undefined,
+        ).pipe(
           Effect.tapError((cause) =>
             Effect.logWarning("t4 session box pre-stop snapshot failed", {
               boxId: box.boxId,
@@ -2898,7 +2941,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (!opts?.force) {
         if (
           (activeRefCounts.get(box.boxId) ?? 0) > 0 ||
-          (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0
+          (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0 ||
+          (activeRefGenerations.get(box.boxId) ?? 0) !== preExportRefGen
         ) {
           return { ok: false, reason: "activity_during_export" } as const;
         }
@@ -2906,7 +2950,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (isTimestampNewer(fresh.lastActiveAt, preExportLastActiveAt)) {
           return { ok: false, reason: "activity_during_export" } as const;
         }
-        if (yield* isAnyBoxThreadActive(fresh)) {
+        if (yield* isAnyBoxThreadActive(fresh, opts?.isThreadActive)) {
           return { ok: false, reason: "activity_during_export" } as const;
         }
         if (target !== null) {
@@ -3033,188 +3077,198 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         const box = yield* getBoxById(boxId);
         if (box === null) return { ok: true } as const;
 
-        // Fail-closed (B4/N2): never delete EBS on a stopped box without a verified snapshot unless force=true.
-        if (box.state === "stopped" && !opts?.force && box.instanceId !== null) {
-          const safety = verifySnapshotSafeForHibernation(box);
-          if (!safety.safe) {
-            return { ok: false, reason: safety.reason } as const;
+        stoppingBoxes.add(box.boxId);
+        return yield* Effect.gen(function* () {
+          // Fail-closed (B4/N2): never delete EBS on a stopped box without a verified snapshot unless force=true.
+          if (box.state === "stopped" && !opts?.force && box.instanceId !== null) {
+            const safety = verifySnapshotSafeForHibernation(box);
+            if (!safety.safe) {
+              return { ok: false, reason: safety.reason } as const;
+            }
           }
-        }
 
-        const target = buildTarget(box);
-        if (box.state === "running" && target !== null) {
-          if (opts?.retireCommand) {
-            yield* Effect.tryPromise({
-              try: () =>
-                runRemoteCommand(target, {
-                  command: opts.retireCommand!,
-                  args: [],
-                  cwd: box.worktreePath,
-                  cgroup: "work",
-                  timeoutMs: 300_000,
-                }),
-              catch: (cause) =>
-                new T4SessionBoxError({
-                  operation: "retire-command",
-                  boxId: box.boxId,
-                  reason: cause instanceof Error ? cause.message : String(cause),
-                  cause,
-                }),
-            }).pipe(Effect.ignore);
-          }
-          if (!opts?.force) {
-            // Export final snapshot before permanent termination (retained 30d); any failure refuses EBS delete.
-            const exported = yield* exportAndVerifySnapshot(box, target).pipe(
-              Effect.tapError((cause) =>
-                Effect.logWarning("t4 session box pre-terminate snapshot failed", {
-                  boxId: box.boxId,
-                  cause,
-                }),
-              ),
-              Effect.orElseSucceed(
-                () => ({ ok: false, tooLarge: false, reason: "snapshot_export_failed" }) as const,
-              ),
-            );
-            const latest = (yield* getBoxById(box.boxId)) ?? box;
-            const safety = verifySnapshotSafeForHibernation(latest);
-            const failure = !exported.ok
-              ? {
-                  errorText: exported.tooLarge
-                    ? (exported.reason ?? "snapshot_too_large")
-                    : (exported.reason ?? "snapshot_export_failed"),
-                  returnReason: exported.tooLarge
-                    ? "snapshot_too_large"
-                    : (exported.reason ?? "snapshot_export_failed"),
-                }
-              : !safety.safe
-                ? { errorText: safety.reason, returnReason: safety.reason }
-                : null;
-            if (failure !== null) {
-              yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
-              if (box.instanceId) {
-                yield* Effect.tryPromise({
-                  try: () => awsDriver.stop({ boxId: box.boxId, instanceId: box.instanceId! }),
-                  catch: (cause) =>
-                    new T4SessionBoxError({
-                      operation: "stop",
-                      boxId: box.boxId,
-                      reason: cause instanceof Error ? cause.message : String(cause),
-                      cause,
-                    }),
-                }).pipe(
-                  Effect.tapError((cause) =>
-                    Effect.logWarning(
-                      "t4 session box stop after terminate snapshot refusal failed",
-                      {
+          const target = buildTarget(box);
+          if (box.state === "running" && target !== null) {
+            if (opts?.retireCommand) {
+              yield* Effect.tryPromise({
+                try: () =>
+                  runRemoteCommand(target, {
+                    command: opts.retireCommand!,
+                    args: [],
+                    cwd: box.worktreePath,
+                    cgroup: "work",
+                    timeoutMs: 300_000,
+                  }),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "retire-command",
+                    boxId: box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(Effect.ignore);
+            }
+            if (!opts?.force) {
+              // Export final snapshot before permanent termination (retained 30d); any failure refuses EBS delete.
+              const exported = yield* exportAndVerifySnapshot(box, target).pipe(
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4 session box pre-terminate snapshot failed", {
+                    boxId: box.boxId,
+                    cause,
+                  }),
+                ),
+                Effect.orElseSucceed(
+                  () => ({ ok: false, tooLarge: false, reason: "snapshot_export_failed" }) as const,
+                ),
+              );
+              const latest = (yield* getBoxById(box.boxId)) ?? box;
+              const safety = verifySnapshotSafeForHibernation(latest);
+              const failure = !exported.ok
+                ? {
+                    errorText: exported.tooLarge
+                      ? (exported.reason ?? "snapshot_too_large")
+                      : (exported.reason ?? "snapshot_export_failed"),
+                    returnReason: exported.tooLarge
+                      ? "snapshot_too_large"
+                      : (exported.reason ?? "snapshot_export_failed"),
+                  }
+                : !safety.safe
+                  ? { errorText: safety.reason, returnReason: safety.reason }
+                  : null;
+              if (failure !== null) {
+                yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+                if (box.instanceId) {
+                  yield* Effect.tryPromise({
+                    try: () => awsDriver.stop({ boxId: box.boxId, instanceId: box.instanceId! }),
+                    catch: (cause) =>
+                      new T4SessionBoxError({
+                        operation: "stop",
                         boxId: box.boxId,
+                        reason: cause instanceof Error ? cause.message : String(cause),
                         cause,
-                      },
+                      }),
+                  }).pipe(
+                    Effect.tapError((cause) =>
+                      Effect.logWarning(
+                        "t4 session box stop after terminate snapshot refusal failed",
+                        {
+                          boxId: box.boxId,
+                          cause,
+                        },
+                      ),
                     ),
-                  ),
-                  Effect.ignore,
-                );
+                    Effect.ignore,
+                  );
+                }
+                const now = yield* nowIso;
+                yield* store
+                  .updateBox(box.boxId, {
+                    state: "stopped",
+                    stoppedAt: now,
+                    error: failure.errorText,
+                    updatedAt: now,
+                  })
+                  .pipe(Effect.ignore);
+                return { ok: false, reason: failure.returnReason } as const;
               }
+            }
+          } else if (
+            (box.state === "running" || box.state === "provisioning") &&
+            !opts?.force &&
+            box.instanceId !== null
+          ) {
+            // Fail-closed (N2/P1): never delete EBS on a running/provisioning box without a verified snapshot.
+            const safety = verifySnapshotSafeForHibernation(box);
+            if (!safety.safe) {
+              yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+              yield* Effect.tryPromise({
+                try: () => awsDriver.stop({ boxId: box.boxId, instanceId: box.instanceId! }),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "stop",
+                    boxId: box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(Effect.ignore);
               const now = yield* nowIso;
               yield* store
                 .updateBox(box.boxId, {
                   state: "stopped",
                   stoppedAt: now,
-                  error: failure.errorText,
+                  error: safety.reason,
                   updatedAt: now,
                 })
                 .pipe(Effect.ignore);
-              return { ok: false, reason: failure.returnReason } as const;
+              return { ok: false, reason: safety.reason } as const;
             }
           }
-        } else if (
-          (box.state === "running" || box.state === "provisioning") &&
-          !opts?.force &&
-          box.instanceId !== null
-        ) {
-          // Fail-closed (N2/P1): never delete EBS on a running/provisioning box without a verified snapshot.
-          const safety = verifySnapshotSafeForHibernation(box);
-          if (!safety.safe) {
-            yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
-            yield* Effect.tryPromise({
-              try: () => awsDriver.stop({ boxId: box.boxId, instanceId: box.instanceId! }),
+
+          yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+
+          if (box.instanceId) {
+            const termResult = yield* Effect.tryPromise({
+              try: () => awsDriver.terminate({ boxId: box.boxId, instanceId: box.instanceId! }),
               catch: (cause) =>
                 new T4SessionBoxError({
-                  operation: "stop",
+                  operation: "terminate",
                   boxId: box.boxId,
                   reason: cause instanceof Error ? cause.message : String(cause),
                   cause,
                 }),
-            }).pipe(Effect.ignore);
-            const now = yield* nowIso;
-            yield* store
-              .updateBox(box.boxId, {
-                state: "stopped",
-                stoppedAt: now,
-                error: safety.reason,
-                updatedAt: now,
-              })
-              .pipe(Effect.ignore);
-            return { ok: false, reason: safety.reason } as const;
+            }).pipe(
+              Effect.as({ ok: true as const }),
+              Effect.catch((err) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning("t4 session box terminate aws call failed", {
+                    boxId: box.boxId,
+                    instanceId: box.instanceId,
+                    cause: err,
+                  });
+                  const errNow = yield* nowIso;
+                  yield* store
+                    .updateBox(box.boxId, {
+                      error: err.message,
+                      updatedAt: errNow,
+                    })
+                    .pipe(Effect.ignore);
+                  return { ok: false as const, reason: "terminate_failed" as const };
+                }),
+              ),
+            );
+            if (!termResult.ok) {
+              return termResult;
+            }
           }
-        }
 
-        yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+          const now = yield* nowIso;
+          yield* store
+            .updateBox(box.boxId, {
+              state: "terminated",
+              terminatedAt: now,
+              instanceId: null,
+              privateIp: null,
+              attachedThreadsJson: null,
+              updatedAt: now,
+            })
+            .pipe(Effect.ignore);
 
-        if (box.instanceId) {
-          const termResult = yield* Effect.tryPromise({
-            try: () => awsDriver.terminate({ boxId: box.boxId, instanceId: box.instanceId! }),
-            catch: (cause) =>
-              new T4SessionBoxError({
-                operation: "terminate",
-                boxId: box.boxId,
-                reason: cause instanceof Error ? cause.message : String(cause),
-                cause,
-              }),
-          }).pipe(
-            Effect.as({ ok: true as const }),
-            Effect.catch((err) =>
-              Effect.gen(function* () {
-                yield* Effect.logWarning("t4 session box terminate aws call failed", {
-                  boxId: box.boxId,
-                  instanceId: box.instanceId,
-                  cause: err,
-                });
-                const errNow = yield* nowIso;
-                yield* store
-                  .updateBox(box.boxId, {
-                    error: err.message,
-                    updatedAt: errNow,
-                  })
-                  .pipe(Effect.ignore);
-                return { ok: false as const, reason: "terminate_failed" as const };
-              }),
-            ),
-          );
-          if (!termResult.ok) {
-            return termResult;
+          // Clean up any child thread attachments & cached provider metadata.
+          activeRefGenerations.delete(box.boxId);
+          sessionMetadataByThread.delete(box.threadId);
+          const members = attachedThreadsByBox.get(box.boxId);
+          if (members) {
+            for (const tid of members) attachedThreadToBox.delete(tid);
+            attachedThreadsByBox.delete(box.boxId);
           }
-        }
-
-        const now = yield* nowIso;
-        yield* store
-          .updateBox(box.boxId, {
-            state: "terminated",
-            terminatedAt: now,
-            instanceId: null,
-            privateIp: null,
-            attachedThreadsJson: null,
-            updatedAt: now,
-          })
-          .pipe(Effect.ignore);
-
-        // Clean up any child thread attachments & cached provider metadata.
-        sessionMetadataByThread.delete(box.threadId);
-        const members = attachedThreadsByBox.get(box.boxId);
-        if (members) {
-          for (const tid of members) attachedThreadToBox.delete(tid);
-          attachedThreadsByBox.delete(box.boxId);
-        }
-        return { ok: true } as const;
+          return { ok: true } as const;
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              stoppingBoxes.delete(box.boxId);
+            }),
+          ),
+        );
       }),
     );
 
@@ -4107,7 +4161,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (box === null) return { ok: true, box: null } as const;
       const now = yield* nowIso;
       const updated = yield* store
-        .updateBox(box.boxId, { lastActiveAt: now, updatedAt: now })
+        .updateBox(box.boxId, { updatedAt: now })
         .pipe(Effect.orElseSucceed(() => box));
       return { ok: true, box: updated } as const;
     }
@@ -4132,51 +4186,62 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             return { ok: true, box: updated } as const;
           }
 
-          yield* store
-            .updateBox(box.boxId, { pricingMode: "on-demand", updatedAt: now })
-            .pipe(Effect.ignore);
+          stoppingBoxes.add(box.boxId);
+          return yield* Effect.gen(function* () {
+            yield* store
+              .updateBox(box.boxId, { pricingMode: "on-demand", updatedAt: now })
+              .pipe(Effect.ignore);
 
-          let emergencyExportOk = false;
-          if (box.state === "running") {
-            const target = buildTarget(box);
-            if (target !== null) {
-              const exported = yield* exportAndVerifySnapshot(box, target, {
-                timeoutMs: SPOT_RECLAIM_SNAPSHOT_TIMEOUT_MS,
-              }).pipe(
-                Effect.tapError((cause) =>
-                  Effect.logWarning("t4 session box spot_reclaim snapshot failed", {
-                    boxId: box.boxId,
-                    cause,
-                  }),
-                ),
-                Effect.orElseSucceed(() => ({ ok: false as const })),
-              );
-              emergencyExportOk = exported.ok;
+            let emergencyExportOk = false;
+            if (box.state === "running") {
+              const target = buildTarget(box);
+              if (target !== null) {
+                // AWS reclaims the spot box regardless of turn activity, so keep the emergency snapshot fresh.
+                const exported = yield* exportAndVerifySnapshot(box, target, {
+                  timeoutMs: SPOT_RECLAIM_SNAPSHOT_TIMEOUT_MS,
+                  markStaleIfActive: false,
+                }).pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("t4 session box spot_reclaim snapshot failed", {
+                      boxId: box.boxId,
+                      cause,
+                    }),
+                  ),
+                  Effect.orElseSucceed(() => ({ ok: false as const })),
+                );
+                emergencyExportOk = exported.ok;
+              }
             }
-          }
 
-          yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+            yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
 
-          const latest = (yield* getBoxById(box.boxId)) ?? box;
-          // Hibernate only if this emergency export succeeded fresh and passes fail-closed check;
-          // on failure preserve instanceId so GC keeps the stopped spot EBS volume and wake restarts it.
-          const canHibernate = emergencyExportOk && verifySnapshotSafeForHibernation(latest).safe;
-          const nextState: SessionBoxState = canHibernate ? "hibernated" : "stopped";
-          const finalError = canHibernate ? errorDetail : "spot_reclaim_snapshot_failed";
-          const finalNow = yield* nowIso;
-          const updated = yield* store
-            .updateBox(box.boxId, {
-              pricingMode: "on-demand",
-              state: nextState,
-              instanceId: canHibernate ? null : latest.instanceId,
-              privateIp: null,
-              directEndpoint: null,
-              ...(canHibernate ? { hibernatedAt: finalNow } : { stoppedAt: finalNow }),
-              error: finalError,
-              updatedAt: finalNow,
-            })
-            .pipe(Effect.orElseSucceed(() => latest));
-          return { ok: true, box: updated } as const;
+            const latest = (yield* getBoxById(box.boxId)) ?? box;
+            // Hibernate only if this emergency export succeeded fresh and passes fail-closed check;
+            // on failure preserve instanceId so GC keeps the stopped spot EBS volume and wake restarts it.
+            const canHibernate = emergencyExportOk && verifySnapshotSafeForHibernation(latest).safe;
+            const nextState: SessionBoxState = canHibernate ? "hibernated" : "stopped";
+            const finalError = canHibernate ? errorDetail : "spot_reclaim_snapshot_failed";
+            const finalNow = yield* nowIso;
+            const updated = yield* store
+              .updateBox(box.boxId, {
+                pricingMode: "on-demand",
+                state: nextState,
+                instanceId: canHibernate ? null : latest.instanceId,
+                privateIp: null,
+                directEndpoint: null,
+                ...(canHibernate ? { hibernatedAt: finalNow } : { stoppedAt: finalNow }),
+                error: finalError,
+                updatedAt: finalNow,
+              })
+              .pipe(Effect.orElseSucceed(() => latest));
+            return { ok: true, box: updated } as const;
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                stoppingBoxes.delete(box.boxId);
+              }),
+            ),
+          );
         }
 
         // idle_poweroff: box powered itself down safely.
