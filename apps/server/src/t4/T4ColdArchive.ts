@@ -21,8 +21,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../config.ts";
-import * as T4ReplyWatch from "./T4ReplyWatch.ts";
-import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Store from "./T4Store.ts";
 import { shortId } from "./T4Threads.ts";
 
@@ -547,8 +545,6 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const store = yield* T4Store.T4Store;
   const configOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-  const runWatchOpt = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
-  const replyWatchOpt = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
 
   const dbPath = Option.isSome(configOpt) ? configOpt.value.dbPath : ":memory:";
 
@@ -911,7 +907,8 @@ const make = Effect.gen(function* () {
     if (sqlCandidates.length === 0) return [];
 
     // Filter out anything held by t4.sqlite (active/recently-restored cold archive, keep_open,
-    // roles, release managers, open handoffs, release waiters, unfired wakes, or live watches).
+    // roles, release managers, open handoffs, release waiters, unfired wakes; callers pass active
+    // run/reply watch thread IDs via extraBlockedThreadIds to avoid circular module imports).
     const [
       alreadyArchived,
       recentlyRestored,
@@ -921,8 +918,6 @@ const make = Effect.gen(function* () {
       openHandoffs,
       releaseWaiters,
       wakes,
-      runWatches,
-      replyWatches,
     ] = yield* Effect.all([
       store.activeColdArchiveThreadIds(),
       store.recentlyRestoredColdArchiveThreadIds(cutoffIso),
@@ -932,12 +927,6 @@ const make = Effect.gen(function* () {
       store.openHandoffs(),
       store.releaseWaiters({}),
       store.wakes(),
-      Option.isSome(runWatchOpt)
-        ? runWatchOpt.value.watches.pipe(Effect.orElseSucceed(() => []))
-        : Effect.succeed([] as ReadonlyArray<{ readonly threadId: string }>),
-      Option.isSome(replyWatchOpt)
-        ? replyWatchOpt.value.watches.pipe(Effect.orElseSucceed(() => []))
-        : Effect.succeed([] as ReadonlyArray<{ readonly threadId: string }>),
     ]).pipe(
       Effect.mapError(
         (cause) =>
@@ -967,8 +956,6 @@ const make = Effect.gen(function* () {
     for (const wake of wakes) {
       if (wake.fired === 0) blocked.add(wake.threadId);
     }
-    for (const rw of runWatches) blocked.add(rw.threadId);
-    for (const rw of replyWatches) blocked.add(rw.threadId);
 
     return sqlCandidates.filter((row) => !blocked.has(row.thread_id));
   });
