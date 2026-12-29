@@ -33,6 +33,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
@@ -70,6 +71,7 @@ import {
   hasOwnWords,
   RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE,
   RUNTIME_REQUEST_REPLACED_MESSAGE,
+  SUBMISSION_ID,
 } from "./answerReceipts.ts";
 import {
   answerRequiresReadyBrief,
@@ -186,7 +188,17 @@ const MessageBody = Schema.Struct({
   text: Schema.String,
   interrupt: Schema.optional(Schema.Boolean),
   createdBy: Schema.optional(Schema.Literals(["user", "system"])),
+  submissionId: Schema.optional(Schema.String),
 });
+const isThreadArchivedError = Schema.is(
+  ThreadManagementService.ThreadManagementThreadArchivedError,
+);
+const isThreadNotFoundError = Schema.is(
+  ThreadManagementService.ThreadManagementThreadNotFoundError,
+);
+const isCommandPreviouslyRejectedError = Schema.is(
+  Orchestrator.OrchestratorCommandPreviouslyRejectedError,
+);
 const RoleBody = Schema.Struct({ role: Schema.Literals(["owner", "pm"]) });
 const KeepOpenBody = Schema.Struct({ keepOpen: Schema.Boolean });
 const ResumeBody = Schema.Struct({
@@ -469,6 +481,7 @@ export const layer = Layer.mergeAll(
               .tasks
           : [];
       return json({
+        messageSubmissionId: true,
         wakes: tasks
           .filter((task) => task.threadId !== null && task.enabled && task.nextRunAt !== null)
           .map((task) => ({
@@ -1012,16 +1025,59 @@ export const layer = Layer.mergeAll(
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const delivery = yield* T4Delivery.T4Delivery;
       const thread = yield* threads.getThreadShell(ThreadId.make(params.threadId ?? ""));
-      if (thread === null) return json({ error: "thread not found" }, 404);
+      if (thread === null || thread.deletedAt !== null) {
+        return json({ error: "thread not found" }, 404);
+      }
+      if (thread.archivedAt !== null) {
+        return json(
+          {
+            error: `"${thread.title}" is archived - its work is closed; start a new thread instead`,
+          },
+          409,
+        );
+      }
       const isSystem = input.createdBy === "system";
-      const result = yield* delivery.deliver({
-        target: thread,
-        text: input.text,
-        interrupt: input.interrupt === true,
-        createdBy: isSystem ? "system" : "user",
-        creationSource: isSystem ? "server" : "web",
-      });
-      return json({ threadId: thread.id, messageId: result.messageId, delivery: result.delivery });
+      const idempotencyKey =
+        input.submissionId !== undefined && SUBMISSION_ID.test(input.submissionId)
+          ? input.submissionId
+          : undefined;
+      return yield* delivery
+        .deliver({
+          target: thread,
+          text: input.text,
+          ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+          interrupt: input.interrupt === true,
+          createdBy: isSystem ? "system" : "user",
+          creationSource: isSystem ? "server" : "web",
+        })
+        .pipe(
+          Effect.map((result) =>
+            json({ threadId: thread.id, messageId: result.messageId, delivery: result.delivery }),
+          ),
+          Effect.catchTags({
+            T4DeliveryError: (failure) => {
+              if (isThreadArchivedError(failure.cause)) {
+                return Effect.succeed(
+                  json(
+                    {
+                      error: `"${thread.title}" is archived - its work is closed; start a new thread instead`,
+                    },
+                    409,
+                  ),
+                );
+              }
+              if (isThreadNotFoundError(failure.cause)) {
+                return Effect.succeed(json({ error: "thread not found" }, 404));
+              }
+              if (isCommandPreviouslyRejectedError(failure.cause)) {
+                return Effect.succeed(
+                  json({ error: failure.cause.detail || failure.message }, 409),
+                );
+              }
+              return Effect.fail(failure);
+            },
+          }),
+        );
     }),
   ),
 

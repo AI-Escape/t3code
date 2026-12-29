@@ -38,6 +38,11 @@ export interface T4DeliverInput {
   readonly text: string;
   /** Retried jobs reuse the orchestrator's command and message IDs across restarts. */
   readonly deliveryKey?: string;
+  /**
+   * Dashboard message idempotency key: deterministic command/message IDs without the job-only
+   * availability guard (`deliveryKey`) so user follow-ups still reach settled/snoozed/waiting threads.
+   */
+  readonly idempotencyKey?: string;
   readonly stillCurrent?: Effect.Effect<boolean>;
   readonly senderThreadId?: ThreadId;
   readonly interrupt?: boolean;
@@ -111,6 +116,8 @@ export const deliveryNotes = (input: {
   ...(input.questions.length > 0 ? [UNANSWERED_QUESTION_NOTE(input.questions)] : []),
   ...(input.cutsApproval ? [CANCELLED_TOOL_NOTE] : []),
 ];
+
+const MAX_IDEMPOTENT_SLOTS = 5;
 
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -200,6 +207,9 @@ const make = Effect.gen(function* () {
     if (input.target.archivedAt !== null) {
       return yield* new T4DeliveryError({
         message: `"${input.target.title}" is archived - its work is closed; start a new thread instead`,
+        cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
+          threadId: input.target.id,
+        }),
       });
     }
     // The freshest view of the target decides the notes and the mode.
@@ -217,11 +227,115 @@ const make = Effect.gen(function* () {
       return yield* new T4DeliveryError({ message: "Recipient no longer available" });
     }
     const target = current ?? input.target;
+    if (target.archivedAt !== null) {
+      return yield* new T4DeliveryError({
+        message: `"${target.title}" is archived - its work is closed; start a new thread instead`,
+        cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
+          threadId: target.id,
+        }),
+      });
+    }
     const running = isRunning(target);
     const restart = input.interrupt === true && running;
     const queued = !restart && input.patient === true;
     const text =
       input.force === true ? input.text : yield* withNotes(target, input.text, queued && running);
+    const describeHow = (
+      delivery: ThreadManagementService.ThreadManagementSendResult["delivery"],
+      queuedWhileRunning: boolean,
+    ) =>
+      delivery === "restarted"
+        ? "its turn was interrupted and restarted with your message"
+        : delivery === "steered"
+          ? "it was mid-turn; the message went straight into the running turn"
+          : delivery === "queued"
+            ? queuedWhileRunning
+              ? "it is mid-turn; the message waits until that turn ends, so nothing it runs is cut (pass interrupt to cut in)"
+              : "it was starting a turn; the message is queued right behind it"
+            : "delivered";
+
+    if (input.deliveryKey === undefined && input.idempotencyKey !== undefined) {
+      const baseKey =
+        "t4:dashboard-message:" +
+        (yield* hashes
+          .digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(target.id + ":" + input.idempotencyKey),
+          )
+          .pipe(Effect.mapError(fail("could not identify delivery"))));
+      if (input.stillCurrent && !(yield* input.stillCurrent)) {
+        return yield* new T4DeliveryError({ message: "Release changed before delivery" });
+      }
+      let slotTarget = target;
+      let slotRunning = running;
+      let slotRestart = restart;
+      let slotQueued = queued;
+      for (let slot = 0; slot < MAX_IDEMPOTENT_SLOTS; slot += 1) {
+        const commandId = CommandId.make(slot === 0 ? baseKey : `${baseKey}:retry:${slot}`);
+        const messageId = input.messageId ?? MessageId.make(`message:${commandId}`);
+        if (input.notice === true) {
+          yield* store.addNotice(messageId).pipe(Effect.mapError(fail("t4 store unavailable")));
+        }
+        const attempt = yield* threadManagement
+          .sendToThread({
+            projectId: slotTarget.projectId,
+            commandId,
+            threadId: slotTarget.id,
+            messageId,
+            ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+            text,
+            attachments: [],
+            mode: slotRestart ? "restart" : slotQueued ? "queue" : "auto",
+            createdBy: input.createdBy ?? "agent",
+            creationSource: input.creationSource ?? "mcp",
+          })
+          .pipe(Effect.result);
+        if (attempt._tag === "Success") {
+          return {
+            messageId,
+            delivery: attempt.success.delivery,
+            how: describeHow(attempt.success.delivery, slotQueued && slotRunning),
+          };
+        }
+        const failure = attempt.failure;
+        // A rejected receipt proved slot N never committed; deterministic retry slots let a later
+        // client retry replay the accepted slot instead of double-posting under a random UUID.
+        if (
+          failure._tag === "OrchestratorCommandPreviouslyRejectedError" &&
+          slot + 1 < MAX_IDEMPOTENT_SLOTS
+        ) {
+          const latest = yield* threadManagement
+            .getThreadShell(slotTarget.id)
+            .pipe(Effect.mapError(fail(`could not deliver to "${slotTarget.title}"`)));
+          if (latest === null || latest.deletedAt !== null) {
+            return yield* fail(`could not deliver to "${slotTarget.title}"`)(
+              new ThreadManagementService.ThreadManagementThreadNotFoundError({
+                projectId: slotTarget.projectId,
+                threadId: slotTarget.id,
+              }),
+            );
+          }
+          if (latest.archivedAt !== null) {
+            return yield* new T4DeliveryError({
+              message: `"${latest.title}" is archived - its work is closed; start a new thread instead`,
+              cause: new ThreadManagementService.ThreadManagementThreadArchivedError({
+                threadId: latest.id,
+              }),
+            });
+          }
+          if (input.stillCurrent && !(yield* input.stillCurrent)) {
+            return yield* new T4DeliveryError({ message: "Release changed before delivery" });
+          }
+          slotTarget = latest;
+          slotRunning = isRunning(slotTarget);
+          slotRestart = input.interrupt === true && slotRunning;
+          slotQueued = !slotRestart && input.patient === true;
+          continue;
+        }
+        return yield* fail(`could not deliver to "${slotTarget.title}"`)(failure);
+      }
+      return yield* new T4DeliveryError({ message: `could not deliver to "${slotTarget.title}"` });
+    }
 
     const key =
       input.deliveryKey === undefined
@@ -252,17 +366,11 @@ const make = Effect.gen(function* () {
         creationSource: input.creationSource ?? "mcp",
       })
       .pipe(Effect.mapError(fail(`could not deliver to "${target.title}"`)));
-    const how =
-      result.delivery === "restarted"
-        ? "its turn was interrupted and restarted with your message"
-        : result.delivery === "steered"
-          ? "it was mid-turn; the message went straight into the running turn"
-          : result.delivery === "queued"
-            ? queued && running
-              ? "it is mid-turn; the message waits until that turn ends, so nothing it runs is cut (pass interrupt to cut in)"
-              : "it was starting a turn; the message is queued right behind it"
-            : "delivered";
-    return { messageId, delivery: result.delivery, how };
+    return {
+      messageId,
+      delivery: result.delivery,
+      how: describeHow(result.delivery, queued && running),
+    };
   });
 
   return T4Delivery.of({ deliver, decorate });
