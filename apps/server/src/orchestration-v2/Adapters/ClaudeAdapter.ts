@@ -11,6 +11,8 @@ import {
 } from "./ProviderTextDeltaCoalescer.ts";
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
+// t4 fork (AI-770): remote Session Box execution for ClaudeAdapter.
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
   commandDescription,
   dynamicToolTitle,
@@ -1598,6 +1600,108 @@ const sharesServerClaudeHome = Effect.fnUntraced(function* (
   );
 });
 
+const REMOTE_CLAUDE_HISTORY_SCRIPT = [
+  'import * as fs from "node:fs";',
+  'import { createRequire } from "node:module";',
+  'import * as os from "node:os";',
+  'import * as path from "node:path";',
+  'import { pathToFileURL } from "node:url";',
+  "const [method, sid, raw] = process.argv.slice(1);",
+  'const { agentId, ...opts } = JSON.parse(raw || "{}");',
+  'if (!sid) throw new Error("Claude history session id is required.");',
+  "async function loadSdk() {",
+  '  try { return await import("@anthropic-ai/claude-agent-sdk"); } catch {}',
+  "  const candidates = [];",
+  "  if (process.env.T4_CLAUDE_SDK_PATH) candidates.push(process.env.T4_CLAUDE_SDK_PATH);",
+  '  for (const dir of (process.env.NODE_PATH || "").split(path.delimiter)) {',
+  "    if (dir) candidates.push(dir);",
+  "  }",
+  "  const home = process.env.HOME || os.homedir();",
+  "  candidates.push(",
+  '    path.resolve(path.dirname(process.execPath), "..", "lib", "node_modules"),',
+  '    "/usr/local/lib/node_modules",',
+  '    "/usr/lib/node_modules",',
+  '    "/opt/t4/node_modules",',
+  '    path.join(home, ".npm-global", "lib", "node_modules"),',
+  '    path.join(home, ".local", "lib", "node_modules"),',
+  '    path.join(home, ".local", "share", "pnpm", "global", "5", "node_modules"),',
+  "  );",
+  '  for (const binDir of (process.env.PATH || "").split(path.delimiter)) {',
+  "    if (!binDir) continue;",
+  '    const claudeBin = path.join(binDir, "claude");',
+  "    try {",
+  "      let cur = path.dirname(fs.realpathSync(claudeBin));",
+  "      for (let i = 0; i < 6; i++) {",
+  '        candidates.push(cur, path.join(cur, "node_modules"));',
+  "        const parent = path.dirname(cur);",
+  "        if (parent === cur) break;",
+  "        cur = parent;",
+  "      }",
+  "    } catch {}",
+  "  }",
+  "  const seen = new Set();",
+  "  for (const base of candidates) {",
+  "    if (!base || seen.has(base)) continue;",
+  "    seen.add(base);",
+  "    try {",
+  "      if (fs.existsSync(base) && fs.statSync(base).isFile()) {",
+  "        return await import(pathToFileURL(base).href);",
+  "      }",
+  "    } catch {}",
+  "    for (const direct of [",
+  '      path.join(base, "sdk.mjs"),',
+  '      path.join(base, "@anthropic-ai", "claude-agent-sdk", "sdk.mjs"),',
+  '      path.join(base, "node_modules", "@anthropic-ai", "claude-agent-sdk", "sdk.mjs"),',
+  "    ]) {",
+  "      if (fs.existsSync(direct)) {",
+  "        return await import(pathToFileURL(direct).href);",
+  "      }",
+  "    }",
+  "    try {",
+  '      const resolved = createRequire(path.join(base, "_")).resolve("@anthropic-ai/claude-agent-sdk");',
+  "      return await import(pathToFileURL(resolved).href);",
+  "    } catch {}",
+  "  }",
+  '  throw new Error("Could not resolve @anthropic-ai/claude-agent-sdk on Session Box. Install it globally or set NODE_PATH / T4_CLAUDE_SDK_PATH.");',
+  "}",
+  "const sdk = await loadSdk();",
+  'const res = method === "getSessionMessages"',
+  "  ? await sdk.getSessionMessages(sid, opts)",
+  '  : method === "forkSession"',
+  "    ? await sdk.forkSession(sid, opts).then(async (forked) => {",
+  "        const headMessageId = await sdk.getSessionMessages(forked.sessionId, opts)",
+  "          .then((messages) => messages.at(-1)?.uuid)",
+  "          .catch(() => undefined);",
+  "        return headMessageId === undefined ? forked : { ...forked, headMessageId };",
+  "      })",
+  '    : method === "getSubagentMessages" && agentId !== undefined',
+  "      ? await sdk.getSubagentMessages(sid, agentId, opts)",
+  '      : (() => { throw new Error("Unknown Claude history operation."); })();',
+  "process.stdout.write(JSON.stringify(res));",
+].join("\n");
+
+function resolveRemoteClaudeSpawn(spawnOptions: ClaudeSpawnOptions): {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+} {
+  const cmd = spawnOptions.command;
+  const isNode = cmd === "node" || cmd.endsWith("/node") || cmd === "bun" || cmd.endsWith("/bun");
+  if (isNode) {
+    const firstArg = spawnOptions.args[0];
+    if (
+      firstArg !== undefined &&
+      (CLAUDE_SCRIPT_EXTENSIONS.some((ext) => firstArg.endsWith(ext)) || firstArg.endsWith(".cjs"))
+    ) {
+      return { command: "claude", args: spawnOptions.args.slice(1) };
+    }
+    const cliIndex = spawnOptions.args.findIndex((arg) => /(?:^|[\\/])cli\.[cm]?js$/u.test(arg));
+    if (cliIndex !== -1) {
+      return { command: "claude", args: spawnOptions.args.slice(cliIndex + 1) };
+    }
+  }
+  return { command: "claude", args: spawnOptions.args };
+}
+
 const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
   readonly method: "forkSession" | "getSessionMessages" | "getSubagentMessages";
   readonly sessionId: string;
@@ -1605,9 +1709,78 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
     | ForkSessionOptions
     | (GetSubagentMessagesOptions & { readonly agentId: string });
   readonly environment: NodeJS.ProcessEnv;
+  readonly threadId?: ThreadId;
+  readonly sessionBoxes?: T4SessionBoxManager.T4SessionBoxManager["Service"];
 }) {
   const path = yield* Path.Path;
   const fromSource = import.meta.url.endsWith(".ts");
+  // t4 fork (AI-770): run Claude history worker on the Session Box when the thread or `dir` belongs to one.
+  const boxesOpt =
+    input.sessionBoxes !== undefined
+      ? Option.some(input.sessionBoxes)
+      : yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+  const remoteDir =
+    input.options !== undefined && "dir" in input.options && typeof input.options.dir === "string"
+      ? input.options.dir
+      : undefined;
+  if (Option.isSome(boxesOpt) && (input.threadId !== undefined || remoteDir !== undefined)) {
+    const remoteBox =
+      (input.threadId !== undefined
+        ? yield* boxesOpt.value.getBoxForThread(input.threadId)
+        : null) ??
+      (remoteDir !== undefined ? yield* boxesOpt.value.getBoxForPath(remoteDir) : null);
+    if (remoteBox !== null && remoteBox.state !== "terminated") {
+      const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ClaudeAgentSdkQueryRunnerError({
+              method: input.method,
+              cause,
+            }),
+        ),
+      );
+      const remoteEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(input.environment)) {
+        if (typeof v === "string") remoteEnv[k] = v;
+      }
+      const remoteResult = yield* boxesOpt.value
+        .runCommand(ready.box.boxId, {
+          command: "node",
+          args: [
+            "--input-type=module",
+            "-e",
+            REMOTE_CLAUDE_HISTORY_SCRIPT,
+            "--",
+            input.method,
+            input.sessionId,
+            encodeClaudeJson(input.options ?? {}),
+          ],
+          cwd: remoteDir ?? ready.box.worktreePath,
+          env: remoteEnv,
+          cgroup: "work",
+          timeoutMs: 30_000,
+          maxOutputBytes: input.method === "forkSession" ? 4 * 1024 * 1024 : 32 * 1024 * 1024,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ClaudeAgentSdkQueryRunnerError({
+                method: input.method,
+                cause,
+              }),
+          ),
+        );
+      if (remoteResult === null || remoteResult.timedOut || remoteResult.code !== 0) {
+        return yield* new ClaudeAgentSdkQueryRunnerError({
+          method: input.method,
+          cause:
+            remoteResult?.stderr.trim() ||
+            `Remote Claude history worker exited with code ${remoteResult?.code ?? "unknown"}.`,
+        });
+      }
+      return remoteResult.stdout;
+    }
+  }
   // A single executable hosts the worker itself; it has no sibling script.
   const workerArguments = (yield* HostProcess.IsExecutable)
     ? ["__claude-history"]
@@ -1646,7 +1819,9 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
 });
 
 const forkClaudeSessionInWorker = Effect.fn("forkClaudeSessionInWorker")(function* (
-  input: ClaudeAgentSdkSessionForkInput,
+  input: ClaudeAgentSdkSessionForkInput & {
+    readonly sessionBoxes?: T4SessionBoxManager.T4SessionBoxManager["Service"];
+  },
 ) {
   return yield* runClaudeWorker({ ...input, method: "forkSession" }).pipe(
     Effect.flatMap(decodeClaudeHistoryFork),
@@ -1699,6 +1874,25 @@ export const makeClaudeQueryRunner = (
     const launchChild = platform === "linux" ? LaunchedChild.makeLaunch(spawner) : undefined;
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    // t4 fork (AI-770): capture optional Session Box manager for remote Claude CLI spawning.
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
+    const resolveSessionBoxes = () =>
+      Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager).pipe(
+        Effect.map((live) => (Option.isSome(live) ? live : capturedSessionBoxes)),
+      );
+    const hasRemoteSessionBox = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      dir: string | null | undefined,
+    ) {
+      const boxesOpt = yield* resolveSessionBoxes();
+      if (Option.isNone(boxesOpt)) return false;
+      const matched =
+        (yield* boxesOpt.value.getBoxForThread(threadId)) ??
+        (dir ? yield* boxesOpt.value.getBoxForPath(dir) : null);
+      return matched !== null && matched.state !== "terminated";
+    });
     const processRunner = yield* ProcessRunner.make();
     const psProcessTable = processRunner
       .run({
@@ -1840,11 +2034,14 @@ export const makeClaudeQueryRunner = (
       let resumeSessionAt = sdkOptions.resumeSessionAt;
       let endsOnFailedRequest = false;
       if (input.resume && sdkOptions.resume !== undefined) {
+        const sessionBoxes = Option.getOrUndefined(yield* resolveSessionBoxes());
         const messages = yield* runClaudeWorker({
           method: "getSessionMessages",
           sessionId: sdkOptions.resume,
           options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
           environment: sdkOptions.env ?? hostEnvironment,
+          threadId: input.threadId,
+          ...(sessionBoxes !== undefined ? { sessionBoxes } : {}),
         }).pipe(
           Effect.flatMap(decodeClaudeHistoryMessages),
           Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
@@ -1879,10 +2076,39 @@ export const makeClaudeQueryRunner = (
           ),
         },
       };
+      // t4 fork (AI-770): resolve Session Box for remote Claude spawning (`cgroup: "ai-cli"`).
+      const sessionBoxesOpt = yield* resolveSessionBoxes();
+      let remoteReadyBox:
+        | {
+            readonly manager: T4SessionBoxManager.T4SessionBoxManager["Service"];
+            readonly ready: T4SessionBoxManager.ReadySessionBox;
+          }
+        | undefined;
+      if (Option.isSome(sessionBoxesOpt)) {
+        const matchedBox =
+          (yield* sessionBoxesOpt.value.getBoxForThread(input.threadId)) ??
+          (queryOptions.cwd ? yield* sessionBoxesOpt.value.getBoxForPath(queryOptions.cwd) : null);
+        if (matchedBox !== null && matchedBox.state !== "terminated") {
+          const ready = yield* sessionBoxesOpt.value
+            .ensureBoxReady(matchedBox.boxId)
+            .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
+          yield* sessionBoxesOpt.value.setSessionMetadata(input.threadId, {
+            provider: "claudeAgent",
+            ...(sdkOptions.resume !== undefined ? { nativeSessionId: sdkOptions.resume } : {}),
+            ...(queryOptions.cwd !== undefined
+              ? { claudeProjectSlug: queryOptions.cwd.replace(/[^A-Za-z0-9]/g, "-") }
+              : {}),
+          });
+          remoteReadyBox = { manager: sessionBoxesOpt.value, ready };
+        }
+      }
+
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
       const launch =
-        binaryPath === undefined || CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
+        remoteReadyBox !== undefined ||
+        binaryPath === undefined ||
+        CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
           ? undefined
           : yield* agentScope.wrap({
               command: binaryPath,
@@ -1915,58 +2141,90 @@ export const makeClaudeQueryRunner = (
       let descendants: ReturnType<typeof trackDescendants> | undefined;
       const spawnProcess =
         options.spawnClaudeCodeProcess ??
-        ((spawnOptions: ClaudeSpawnOptions) => {
-          if (platform !== "win32") {
-            // Node can report "exit" before it has read the stderr the CLI wrote.
-            let stderrDone = () => {};
-            stderrClosed = new Promise((resolve) => (stderrDone = resolve));
-            const cliId = NodeCrypto.randomUUID();
-            const child = spawnClaudeProcessGroup(
-              unit === undefined
-                ? {
-                    ...spawnOptions,
-                    env: { ...spawnOptions.env, [CLAUDE_CLI_MARKER_ENV]: cliId },
-                  }
-                : spawnOptions,
-              stopScope,
-              appendStderr,
-              stderrDone,
-              providerProcesses.register,
-              launchChild,
-            );
-            if (unit === undefined) {
-              const track = (pid: number) => {
-                const unregister = agentScope.processes?.register(
-                  pid,
-                  "claude",
-                  input.untracked ? undefined : input.threadId,
-                );
-                if (unregister) child.once("exit", unregister);
-                const tracker = trackDescendants(pid, `${CLAUDE_CLI_MARKER_ENV}=${cliId}`);
-                child.once("exit", () => runFork(tracker.stop));
-                descendants = tracker;
-              };
-              if (child.pid !== undefined) track(child.pid);
-              else child.once("spawn", () => child.pid !== undefined && track(child.pid));
+        (remoteReadyBox !== undefined
+          ? (spawnOptions: ClaudeSpawnOptions) => {
+              let stderrDone = () => {};
+              stderrClosed = new Promise((resolve) => (stderrDone = resolve));
+              const remoteEnv: Record<string, string> = {};
+              for (const [k, v] of Object.entries(spawnOptions.env ?? {})) {
+                if (typeof v === "string") remoteEnv[k] = v;
+              }
+              const remoteSpawn = resolveRemoteClaudeSpawn(spawnOptions);
+              const child = remoteReadyBox.manager.spawnNodeChildProcess(
+                remoteReadyBox.ready,
+                {
+                  command: remoteSpawn.command,
+                  args: remoteSpawn.args,
+                  cwd: spawnOptions.cwd ?? remoteReadyBox.ready.box.worktreePath,
+                  env: remoteEnv,
+                  cgroup: "ai-cli",
+                },
+                spawnOptions.signal,
+              );
+              child.stderr
+                .setEncoding("utf8")
+                .on("data", (chunk: string) => {
+                  appendStderr(chunk);
+                  options.stderr?.(chunk);
+                })
+                .once("close", stderrDone);
+              return child as unknown as ClaudeSpawnedProcess &
+                Pick<NodeChildProcess.ChildProcess, "pid" | "once">;
             }
-            return child;
-          }
-          const child = SpawnWorker.spawnPiped(spawnOptions.command, spawnOptions.args, {
-            cwd: spawnOptions.cwd,
-            env: spawnOptions.env,
-            signal: spawnOptions.signal,
-            windowsHide: true,
-          });
-          if (unit !== undefined && stopScope !== undefined) {
-            // The job holds what the CLI starts, including work whose shell has exited.
-            const hold = (pid: number) => runFork(agentScope.hold(unit, pid));
-            if (child.pid !== undefined) hold(child.pid);
-            else child.once("spawn", () => child.pid !== undefined && hold(child.pid));
-            child.once("exit", stopScope);
-          }
-          child.stderr.setEncoding("utf8").on("data", (chunk: string) => options.stderr?.(chunk));
-          return child;
-        });
+          : (spawnOptions: ClaudeSpawnOptions) => {
+              if (platform !== "win32") {
+                // Node can report "exit" before it has read the stderr the CLI wrote.
+                let stderrDone = () => {};
+                stderrClosed = new Promise((resolve) => (stderrDone = resolve));
+                const cliId = NodeCrypto.randomUUID();
+                const child = spawnClaudeProcessGroup(
+                  unit === undefined
+                    ? {
+                        ...spawnOptions,
+                        env: { ...spawnOptions.env, [CLAUDE_CLI_MARKER_ENV]: cliId },
+                      }
+                    : spawnOptions,
+                  stopScope,
+                  appendStderr,
+                  stderrDone,
+                  providerProcesses.register,
+                  launchChild,
+                );
+                if (unit === undefined) {
+                  const track = (pid: number) => {
+                    const unregister = agentScope.processes?.register(
+                      pid,
+                      "claude",
+                      input.untracked ? undefined : input.threadId,
+                    );
+                    if (unregister) child.once("exit", unregister);
+                    const tracker = trackDescendants(pid, `${CLAUDE_CLI_MARKER_ENV}=${cliId}`);
+                    child.once("exit", () => runFork(tracker.stop));
+                    descendants = tracker;
+                  };
+                  if (child.pid !== undefined) track(child.pid);
+                  else child.once("spawn", () => child.pid !== undefined && track(child.pid));
+                }
+                return child;
+              }
+              const child = SpawnWorker.spawnPiped(spawnOptions.command, spawnOptions.args, {
+                cwd: spawnOptions.cwd,
+                env: spawnOptions.env,
+                signal: spawnOptions.signal,
+                windowsHide: true,
+              });
+              if (unit !== undefined && stopScope !== undefined) {
+                // The job holds what the CLI starts, including work whose shell has exited.
+                const hold = (pid: number) => runFork(agentScope.hold(unit, pid));
+                if (child.pid !== undefined) hold(child.pid);
+                else child.once("spawn", () => child.pid !== undefined && hold(child.pid));
+                child.once("exit", stopScope);
+              }
+              child.stderr
+                .setEncoding("utf8")
+                .on("data", (chunk: string) => options.stderr?.(chunk));
+              return child;
+            });
       let spawnedProcess: ClaudeSpawnedProcess | undefined;
       let processExited = false;
       let processExit: Promise<void> | undefined;
@@ -2415,17 +2673,21 @@ export const makeClaudeQueryRunner = (
         ...(input.dir === null ? {} : { dir: input.dir }),
         ...(limit === undefined ? {} : { limit }),
       };
-      if (yield* sharesServerClaudeHome(path, input.environment)) {
+      const isRemoteBox = yield* hasRemoteSessionBox(input.threadId, input.dir);
+      if (!isRemoteBox && (yield* sharesServerClaudeHome(path, input.environment))) {
         return yield* Effect.tryPromise({
           try: () => getSubagentMessages(input.sessionId, input.agentId, options),
           catch: (cause) => queryRunnerError(cause, "getSubagentMessages"),
         });
       }
+      const sessionBoxes = Option.getOrUndefined(yield* resolveSessionBoxes());
       return yield* runClaudeWorker({
         method: "getSubagentMessages",
         sessionId: input.sessionId,
         options: { ...options, agentId: input.agentId },
         environment: input.environment,
+        threadId: input.threadId,
+        ...(sessionBoxes !== undefined ? { sessionBoxes } : {}),
       }).pipe(
         Effect.flatMap(decodeClaudeSubagentMessages),
         Effect.mapError((cause) => queryRunnerError(cause, "getSubagentMessages")),
@@ -2500,13 +2762,19 @@ export const makeClaudeQueryRunner = (
             options: input.options,
           },
         });
-        const usesHostConfig = yield* sharesServerClaudeHome(path, input.environment);
+        const isRemoteBox = yield* hasRemoteSessionBox(input.threadId, input.options.dir);
+        const usesHostConfig =
+          !isRemoteBox && (yield* sharesServerClaudeHome(path, input.environment));
+        const sessionBoxes = Option.getOrUndefined(yield* resolveSessionBoxes());
         const result: ForkSessionResult & { readonly headMessageId?: string } = usesHostConfig
           ? yield* Effect.tryPromise({
               try: () => sdkForkSession(input.sessionId, input.options),
               catch: (cause) => queryRunnerError(cause, "forkSession"),
             })
-          : yield* forkClaudeSessionInWorker(input).pipe(
+          : yield* forkClaudeSessionInWorker({
+              ...input,
+              ...(sessionBoxes !== undefined ? { sessionBoxes } : {}),
+            }).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(Path.Path, path),
               Effect.mapError((cause) => queryRunnerError(cause, "forkSession")),
@@ -13785,6 +14053,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   sessionId: message.session_id,
                   taskId: message.task_id,
                   stop,
+                  threadId: tailedCall.threadId,
                   onChunk: (chunk) =>
                     emitProviderEvent({
                       type: "command_output.delta",

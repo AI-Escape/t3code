@@ -24,6 +24,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectService from "./ProjectService.ts";
 import { cutGraphemes } from "./WorktreeSetupTracker.ts";
+// t4 fork (AI-770): ensure Session Box is ready before running setup/settle project scripts.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export interface ProjectSetupScriptRunnerResultNoScript {
   readonly status: "no-script";
@@ -555,6 +557,25 @@ export const make = Effect.gen(function* () {
       );
     }
     const cwd = input.worktreePath;
+    // t4 fork (AI-770): ensure Session Box ready before opening setup/settle terminal.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox =
+        (yield* boxesOpt.value.getBoxForThread(input.threadId)) ??
+        (yield* boxesOpt.value.getBoxForPath(cwd));
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectSetupScriptOperationError({
+                ...errorContext,
+                operation: "openTerminal",
+                cause,
+              }),
+          ),
+        );
+      }
+    }
     const env = {
       ...projectScriptRuntimeEnv({
         project: { cwd: project.workspaceRoot },

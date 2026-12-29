@@ -26,6 +26,8 @@ import type { SourceControlProcessInput } from "@t3tools/source-control-core/ser
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+// t4 fork (AI-770): route git commands on Session Box worktrees over `/proc/spawn` (`cgroup: "work"`).
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -318,6 +320,87 @@ export const make = Effect.gen(function* () {
     input: VcsProcessInput,
     baseError: VcsProcessErrorContext,
   ) {
+    // t4 fork (AI-770): route Session Box commands remotely; NEVER wake stopped/hibernated boxes on background polls!
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox = yield* boxesOpt.value.getBoxForPath(input.cwd);
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        const isBackground = (yield* Background) || (yield* BackgroundGitWork);
+        if (remoteBox.state !== "running" && isBackground) {
+          return {
+            code: ChildProcessSpawner.ExitCode(0),
+            stdout: "",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+            timedOut: false,
+          };
+        }
+        const remoteEnv: Record<string, string> = {};
+        const mergedEnv = {
+          ...(input.command === "git" ? { LANGUAGE: "C" } : {}),
+          ...input.env,
+          ...serverGitConfigEnv({ ...process.env, ...input.env }, hostPlatform),
+        };
+        for (const [k, v] of Object.entries(mergedEnv)) {
+          if (typeof v === "string") remoteEnv[k] = v;
+        }
+        const runRes = yield* boxesOpt.value
+          .runCommand(remoteBox.boxId, {
+            command: input.command,
+            args: input.args,
+            cwd: input.cwd,
+            env: remoteEnv,
+            cgroup: "work",
+            ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
+            timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+            maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+            ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
+            ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
+            wakeIfStopped: !isBackground,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new VcsProcessSpawnError({
+                  ...baseError,
+                  cause,
+                }),
+            ),
+          );
+        if (runRes === null) {
+          return {
+            code: ChildProcessSpawner.ExitCode(0),
+            stdout: "",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+            timedOut: false,
+          };
+        }
+        if (runRes.timedOut) {
+          return yield* new VcsProcessTimeoutError({
+            ...baseError,
+            timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          });
+        }
+        return {
+          code: runRes.code === null ? null : ChildProcessSpawner.ExitCode(runRes.code),
+          stdout: runRes.stdout,
+          stderr: runRes.stderr,
+          stdoutTruncated: runRes.stdoutTruncated,
+          stderrTruncated: runRes.stderrTruncated,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+          timedOut: false,
+        };
+      }
+    }
+
     let failedExit = false;
     const execution = processRunner
       .run({

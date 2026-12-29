@@ -11,6 +11,11 @@ import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- small synchronous copies, once per finished reply.
 import * as NodePath from "node:path";
 
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
+
 const TMP_IMAGE = /(!\[[^\]]*\]\(<?)(\/tmp\/[^)\s>]+?\.(?:png|jpe?g|gif|webp|svg))(>?\))/gi;
 
 const imagesDir = (env: NodeJS.ProcessEnv) =>
@@ -41,3 +46,22 @@ export function persistTmpImages(text: string, env: NodeJS.ProcessEnv = process.
     }
   });
 }
+
+/**
+ * t4 fork (AI-770): pulls remote Session Box `/tmp/*` AND worktree-embedded card images via
+ * `POST /media/collect` into `~/artifacts/images/` on `mserv`, then applies local `persistTmpImages`.
+ */
+export const persistAssistantImages = Effect.fn("t4.durableImages.persistAssistantImages")(
+  function* (threadId: string, text: string, env: NodeJS.ProcessEnv = process.env) {
+    let resolved = text;
+    if (text.includes("![")) {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isSome(boxesOpt)) {
+        resolved = yield* boxesOpt.value
+          .collectAndPersistRemoteMedia(threadId, resolved)
+          .pipe(Effect.orElseSucceed(() => resolved));
+      }
+    }
+    return persistTmpImages(resolved, env);
+  },
+);

@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as FyiDigest from "./fyiDigest.ts";
 import * as T4ArchivedHandoffs from "./T4ArchivedHandoffs.ts";
@@ -25,6 +26,8 @@ import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Settle from "./T4Settle.ts";
 import * as T4Stalls from "./T4Stalls.ts";
+import { isRunning } from "./T4Threads.ts";
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 /** Runs `job` at most once per `everyMs`. */
 const throttled = Effect.fn("t4.T4Jobs.throttled")(function* <E, R>(
@@ -87,5 +90,39 @@ export const layer = Layer.effectDiscard(
       "t4-schedule-models",
       yield* throttled(60_000, T4Schedules.syncDefaultModels),
     );
+    // t4 fork (AI-770, AI-771): Session Box 4-state lifecycle reaper and live credential broadcast.
+    const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(sessionBoxesOpt)) {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const isThreadActive = (threadId: string) =>
+        threads.getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0]).pipe(
+          Effect.map(
+            (thread) =>
+              thread !== null &&
+              thread.deletedAt === null &&
+              (isRunning(thread) || thread.pendingRuntimeRequest !== null),
+          ),
+          Effect.orElseSucceed(() => true),
+        );
+      sessionBoxesOpt.value.setThreadActivityChecker(isThreadActive);
+      yield* scheduler.register(
+        "t4-session-box-reap",
+        yield* throttled(
+          60_000,
+          sessionBoxesOpt.value
+            .reap({ isThreadActive })
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
+      yield* scheduler.register(
+        "t4-session-box-cred-sync",
+        yield* throttled(
+          15_000,
+          sessionBoxesOpt.value
+            .pollCredentialChangesAndBroadcast()
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
+    }
   }),
 );

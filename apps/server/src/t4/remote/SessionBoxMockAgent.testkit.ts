@@ -1,0 +1,606 @@
+// oxlint-disable effecttsgo/node-builtin-import -- real local HTTP + Upgrade t4-stdio/1 mock server for Session Box tests.
+/**
+ * t4 fork (AI-770): Real local HTTP + `Upgrade: t4-stdio/1` mock implementation of
+ * `t4-session-agent` (`:7051`) plus a real HTTP `CONNECT` mock relay proxy (`:7050`)
+ * for end-to-end Session Box unit & integration tests.
+ */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import type * as NodeStream from "node:stream";
+
+import * as DateTime from "effect/DateTime";
+
+import {
+  encodeStdioFrame,
+  STDIO_FRAME_TYPE,
+  StdioFrameDecoder,
+  type RemoteBootstrapRequest,
+  type RemoteSecretsSyncRequest,
+} from "./RemoteProcessTransport.ts";
+import { verifySessionBoxToken } from "./sessionBoxAuth.ts";
+
+export interface MockAgentState {
+  readonly boxId: string;
+  readonly client: string;
+  readonly publicKey: NodeCrypto.KeyObject;
+  readonly fsRoot: string;
+  readonly bootstraps: Array<RemoteBootstrapRequest>;
+  readonly secretSyncs: Array<RemoteSecretsSyncRequest>;
+  readonly spawns: Array<{
+    readonly procId: string;
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly cwd: string;
+    readonly cgroup: string;
+    readonly env?: Record<string, string>;
+    readonly pty?: boolean;
+  }>;
+  readonly resizes: Array<{
+    readonly procId: string;
+    readonly cols: number;
+    readonly rows: number;
+  }>;
+  readonly signals: Array<{ readonly procId: string; readonly signal: string }>;
+  readonly probes: Array<{
+    readonly profileDirectory: string;
+    readonly paths: ReadonlyArray<unknown>;
+  }>;
+  activeProcs: number;
+  snapshotTooLarge: boolean;
+  snapshotPayloadText: string;
+  failAuth: boolean;
+  sendPingOnUpgrade: boolean;
+  pongReceived: Array<string>;
+}
+
+export interface StartedMockSessionAgent {
+  readonly url: string;
+  readonly port: number;
+  readonly state: MockAgentState;
+  readonly close: () => Promise<void>;
+}
+
+interface TrackedProc {
+  readonly procId: string;
+  readonly child: NodeChildProcess.ChildProcessWithoutNullStreams;
+  readonly stdoutBacklog: Array<Buffer>;
+  readonly stderrBacklog: Array<Buffer>;
+  exited: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null;
+  socket: NodeNet.Socket | null;
+}
+
+function readRequestBody(req: NodeHttp.IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Array<Buffer> = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function mapPath(fsRoot: string, requestedPath: string): string {
+  // If path already lies inside fsRoot (tests pass tmp paths), keep it directly; otherwise map under fsRoot.
+  const normRoot = NodePath.resolve(fsRoot);
+  const normReq = NodePath.resolve(requestedPath);
+  if (normReq === normRoot || normReq.startsWith(`${normRoot}${NodePath.sep}`)) {
+    return normReq;
+  }
+  const stripped = normReq.replace(/^\/+/, "");
+  return NodePath.join(normRoot, stripped);
+}
+
+export async function startMockSessionAgent(input: {
+  readonly boxId: string;
+  readonly client: string;
+  readonly publicKey: NodeCrypto.KeyObject;
+  readonly fsRoot: string;
+  readonly sendPingOnUpgrade?: boolean;
+}): Promise<StartedMockSessionAgent> {
+  NodeFS.mkdirSync(input.fsRoot, { recursive: true });
+  const state: MockAgentState = {
+    boxId: input.boxId,
+    client: input.client,
+    publicKey: input.publicKey,
+    fsRoot: input.fsRoot,
+    bootstraps: [],
+    secretSyncs: [],
+    spawns: [],
+    resizes: [],
+    signals: [],
+    probes: [],
+    activeProcs: 0,
+    snapshotTooLarge: false,
+    snapshotPayloadText: "mock-tar-zst-snapshot-contents",
+    failAuth: false,
+    sendPingOnUpgrade: input.sendPingOnUpgrade ?? false,
+    pongReceived: [],
+  };
+
+  const procs = new Map<string, TrackedProc>();
+  const openSockets = new Set<NodeNet.Socket>();
+
+  const checkAuth = (authHeader: string | undefined): boolean => {
+    if (state.failAuth) return false;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+    const token = authHeader.slice("Bearer ".length).trim();
+    const res = verifySessionBoxToken(token, {
+      client: state.client,
+      boxId: state.boxId,
+      publicKey: state.publicKey,
+    });
+    return res.ok;
+  };
+
+  const server = NodeHttp.createServer(async (req, res) => {
+    const sendJson = (status: number, body: unknown) => {
+      const text = JSON.stringify(body);
+      res.writeHead(status, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(text),
+      });
+      res.end(text);
+    };
+
+    if (!checkAuth(req.headers.authorization)) {
+      sendJson(401, { error: "unauthorized" });
+      return;
+    }
+
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
+
+    try {
+      if (req.method === "GET" && pathname === "/health") {
+        sendJson(200, {
+          ok: true,
+          boxId: state.boxId,
+          client: state.client,
+          uptimeMs: 1_000,
+          activeProcs: state.activeProcs,
+          splitProxyUp: true,
+          spotReclaimAt: null,
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/bootstrap") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as RemoteBootstrapRequest;
+        state.bootstraps.push(body);
+        sendJson(200, {
+          ok: true,
+          secretsApplied: Object.keys(body.secrets ?? {}).length,
+          hydratedSnapshot: Boolean(body.snapshotB64),
+          restoredArtifacts: Boolean(body.artifactsBundleB64),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/secrets/sync") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as RemoteSecretsSyncRequest;
+        state.secretSyncs.push(body);
+        sendJson(200, { ok: true, updated: 1, removed: 0 });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/proc/spawn") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as {
+          command: string;
+          args?: ReadonlyArray<string>;
+          cwd?: string;
+          env?: Record<string, string>;
+          cgroup?: string;
+          pty?: boolean;
+        };
+        const procId = `proc-${NodeCrypto.randomBytes(6).toString("hex")}`;
+        const mappedCwd = body.cwd ? mapPath(state.fsRoot, body.cwd) : state.fsRoot;
+        NodeFS.mkdirSync(mappedCwd, { recursive: true });
+        state.spawns.push({
+          procId,
+          command: body.command,
+          args: body.args ?? [],
+          cwd: body.cwd ?? state.fsRoot,
+          cgroup: body.cgroup ?? "work",
+          ...(body.env ? { env: body.env } : {}),
+          ...(body.pty !== undefined ? { pty: body.pty } : {}),
+        });
+        const child = NodeChildProcess.spawn(body.command, [...(body.args ?? [])], {
+          cwd: mappedCwd,
+          env: { ...process.env, ...body.env },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        const tracked: TrackedProc = {
+          procId,
+          child,
+          stdoutBacklog: [],
+          stderrBacklog: [],
+          exited: null,
+          socket: null,
+        };
+        procs.set(procId, tracked);
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          if (tracked.socket && !tracked.socket.destroyed) {
+            tracked.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDOUT, chunk));
+          } else {
+            tracked.stdoutBacklog.push(chunk);
+          }
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          if (tracked.socket && !tracked.socket.destroyed) {
+            tracked.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDERR, chunk));
+          } else {
+            tracked.stderrBacklog.push(chunk);
+          }
+        });
+        child.on("close", (code, signal) => {
+          tracked.exited = { code, signal };
+          if (tracked.socket && !tracked.socket.destroyed) {
+            tracked.socket.write(
+              encodeStdioFrame(STDIO_FRAME_TYPE.EXIT, JSON.stringify({ code, signal })),
+            );
+            tracked.socket.end();
+          }
+        });
+        child.on("error", (err) => {
+          tracked.exited = { code: 127, signal: null };
+          const msg = Buffer.from(err.message, "utf8");
+          if (tracked.socket && !tracked.socket.destroyed) {
+            tracked.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDERR, msg));
+            tracked.socket.write(
+              encodeStdioFrame(STDIO_FRAME_TYPE.EXIT, JSON.stringify({ code: 127, signal: null })),
+            );
+            tracked.socket.end();
+          } else {
+            tracked.stderrBacklog.push(msg);
+          }
+        });
+
+        sendJson(200, { procId, pid: child.pid ?? 99999 });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/proc/signal") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as { procId: string; signal: string };
+        state.signals.push(body);
+        const tracked = procs.get(body.procId);
+        let delivered = false;
+        if (tracked && tracked.exited === null) {
+          delivered = tracked.child.kill(body.signal as NodeJS.Signals);
+        }
+        sendJson(200, { ok: true, delivered });
+        return;
+      }
+
+      if (pathname.startsWith("/fs/")) {
+        const target = parsedUrl.searchParams.get("path") ?? "";
+        if (!target || target.startsWith("/run/t4-secrets")) {
+          sendJson(403, { error: "forbidden_path" });
+          return;
+        }
+        const localPath = mapPath(state.fsRoot, target);
+        if (req.method === "GET" && pathname === "/fs/stat") {
+          if (!NodeFS.existsSync(localPath)) {
+            sendJson(200, { exists: false });
+            return;
+          }
+          const st = NodeFS.statSync(localPath);
+          sendJson(200, {
+            exists: true,
+            type: st.isDirectory() ? "dir" : st.isFile() ? "file" : "other",
+            size: st.size,
+            mtimeMs: Math.trunc(st.mtimeMs),
+            mode: st.mode & 0o777,
+            realPath: target,
+          });
+          return;
+        }
+        if (req.method === "GET" && pathname === "/fs/list") {
+          if (!NodeFS.existsSync(localPath)) {
+            sendJson(200, { entries: [] });
+            return;
+          }
+          const entries = NodeFS.readdirSync(localPath, { withFileTypes: true }).map((entry) => {
+            const full = NodePath.join(localPath, entry.name);
+            const st = NodeFS.lstatSync(full);
+            return {
+              name: entry.name,
+              type: entry.isDirectory()
+                ? "dir"
+                : entry.isFile()
+                  ? "file"
+                  : entry.isSymbolicLink()
+                    ? "symlink"
+                    : "other",
+              size: st.size,
+              mtimeMs: Math.trunc(st.mtimeMs),
+            };
+          });
+          sendJson(200, { entries });
+          return;
+        }
+        if (req.method === "GET" && pathname === "/fs/read") {
+          if (!NodeFS.existsSync(localPath)) {
+            sendJson(404, { error: "not_found" });
+            return;
+          }
+          const fullBytes = NodeFS.readFileSync(localPath);
+          const st = NodeFS.statSync(localPath);
+          const offset = Number.parseInt(parsedUrl.searchParams.get("offset") ?? "0", 10) || 0;
+          const maxBytes =
+            Number.parseInt(parsedUrl.searchParams.get("maxBytes") ?? "1048576", 10) || 1048576;
+          const slice = fullBytes.subarray(offset, offset + maxBytes);
+          const truncated = offset + slice.byteLength < fullBytes.byteLength;
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": slice.byteLength,
+            "X-File-Size": String(fullBytes.byteLength),
+            "X-Mtime-Ms": String(Math.trunc(st.mtimeMs)),
+            "X-Real-Path": target,
+            "X-Truncated": truncated ? "1" : "0",
+          });
+          res.end(slice);
+          return;
+        }
+        if (req.method === "PUT" && pathname === "/fs/write") {
+          const body = await readRequestBody(req);
+          NodeFS.mkdirSync(NodePath.dirname(localPath), { recursive: true });
+          NodeFS.writeFileSync(localPath, body);
+          sendJson(200, { ok: true, size: body.byteLength });
+          return;
+        }
+        if (req.method === "DELETE" && pathname === "/fs/rm") {
+          const existed = NodeFS.existsSync(localPath);
+          if (existed) {
+            const recursive = parsedUrl.searchParams.get("recursive") === "1";
+            NodeFS.rmSync(localPath, { recursive, force: true });
+          }
+          sendJson(200, { ok: true, existed });
+          return;
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/antigravity/probe") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as {
+          profileDirectory: string;
+          paths: ReadonlyArray<{ kind: string; rel: ReadonlyArray<string>; tailBytes?: number }>;
+        };
+        state.probes.push(body);
+        const base = mapPath(state.fsRoot, body.profileDirectory);
+        const results = body.paths.map((item) => {
+          const full = NodePath.join(base, ...item.rel);
+          if (!NodeFS.existsSync(full)) return { ok: false, error: "not_found" };
+          if (item.kind === "readdir") {
+            return { ok: true, entries: NodeFS.readdirSync(full) };
+          }
+          if (item.kind === "readFile") {
+            const rawBytes = NodeFS.readFileSync(full);
+            const tail = item.tailBytes ?? rawBytes.byteLength;
+            const sliced =
+              rawBytes.byteLength > tail ? rawBytes.subarray(rawBytes.byteLength - tail) : rawBytes;
+            return {
+              ok: true,
+              content: sliced.toString("utf8"),
+              size: rawBytes.byteLength,
+              truncated: rawBytes.byteLength > tail,
+            };
+          }
+          return { ok: true, exists: true };
+        });
+        sendJson(200, { results });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/snapshot/export") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as { maxBytes?: number };
+        if (state.snapshotTooLarge) {
+          sendJson(413, {
+            error: "snapshot_too_large",
+            totalBytes: (body.maxBytes ?? 524_288_000) + 100_000_000,
+            maxBytes: body.maxBytes ?? 524_288_000,
+            offenders: [{ path: "huge-dump.bin", sizeBytes: 600_000_000 }],
+          });
+          return;
+        }
+        const archive = Buffer.from(state.snapshotPayloadText, "utf8");
+        const sha256 = NodeCrypto.createHash("sha256").update(archive).digest("hex");
+        sendJson(200, {
+          ok: true,
+          sha256,
+          sizeBytes: archive.byteLength,
+          createdAt: DateTime.formatIso(DateTime.nowUnsafe()),
+          archiveB64: archive.toString("base64"),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/media/collect") {
+        const raw = await readRequestBody(req);
+        const body = JSON.parse(raw.toString("utf8")) as { paths: ReadonlyArray<string> };
+        const files = [];
+        for (const p of body.paths) {
+          const base = NodePath.basename(p);
+          if (/secret|token|\.env|auth\.json/i.test(base)) continue;
+          const localPath = mapPath(state.fsRoot, p);
+          if (!NodeFS.existsSync(localPath)) continue;
+          const bytes = NodeFS.readFileSync(localPath);
+          files.push({
+            sourcePath: p,
+            fileName: base,
+            sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+            size: bytes.byteLength,
+            contentB64: bytes.toString("base64"),
+          });
+        }
+        sendJson(200, { files });
+        return;
+      }
+
+      sendJson(404, { error: "not_found" });
+    } catch (err) {
+      sendJson(500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  server.on("upgrade", (req, socket: NodeNet.Socket, head) => {
+    openSockets.add(socket);
+    socket.on("close", () => openSockets.delete(socket));
+
+    if (!checkAuth(req.headers.authorization)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const procId = parsedUrl.searchParams.get("id") ?? "";
+    const tracked = procs.get(procId);
+    if (
+      parsedUrl.pathname !== "/proc/stdio" ||
+      String(req.headers.upgrade ?? "").toLowerCase() !== "t4-stdio/1" ||
+      !tracked
+    ) {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: t4-stdio/1\r\nConnection: Upgrade\r\n\r\n",
+    );
+    tracked.socket = socket;
+
+    if (state.sendPingOnUpgrade) {
+      socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.PING, "hb-1"));
+    }
+
+    for (const chunk of tracked.stdoutBacklog.splice(0, tracked.stdoutBacklog.length)) {
+      socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDOUT, chunk));
+    }
+    for (const chunk of tracked.stderrBacklog.splice(0, tracked.stderrBacklog.length)) {
+      socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDERR, chunk));
+    }
+    if (tracked.exited !== null) {
+      socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.EXIT, JSON.stringify(tracked.exited)));
+      socket.end();
+      return;
+    }
+
+    const decoder = new StdioFrameDecoder();
+    const handleBytes = (buf: Buffer) => {
+      for (const frame of decoder.push(buf)) {
+        switch (frame.type) {
+          case STDIO_FRAME_TYPE.STDIN:
+            if (!tracked.child.stdin.destroyed) tracked.child.stdin.write(frame.payload);
+            break;
+          case STDIO_FRAME_TYPE.STDIN_EOF:
+            if (!tracked.child.stdin.destroyed) tracked.child.stdin.end();
+            break;
+          case STDIO_FRAME_TYPE.SIGNAL: {
+            const sig = frame.payload.toString("utf8").trim() || "SIGTERM";
+            state.signals.push({ procId, signal: sig });
+            if (tracked.exited === null) tracked.child.kill(sig as NodeJS.Signals);
+            break;
+          }
+          case STDIO_FRAME_TYPE.RESIZE: {
+            try {
+              const parsed = JSON.parse(frame.payload.toString("utf8")) as {
+                cols: number;
+                rows: number;
+              };
+              state.resizes.push({ procId, cols: parsed.cols, rows: parsed.rows });
+            } catch {
+              // Ignore malformed resize.
+            }
+            break;
+          }
+          case STDIO_FRAME_TYPE.PONG:
+            state.pongReceived.push(frame.payload.toString("utf8"));
+            break;
+          default:
+            break;
+        }
+      }
+    };
+
+    socket.on("data", handleBytes);
+    if (head.byteLength > 0) handleBytes(head);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as NodeNet.AddressInfo;
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    port: address.port,
+    state,
+    close: async () => {
+      for (const tracked of procs.values()) {
+        if (tracked.exited === null) {
+          try {
+            tracked.child.kill("SIGKILL");
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+      for (const sock of openSockets) sock.destroy();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/** Real local HTTP `CONNECT` proxy for testing relay tunnel transport (`t4-relay-link-<c>:7050`). */
+export async function startMockRelayConnectProxy(): Promise<{
+  readonly url: string;
+  readonly connectCount: () => number;
+  readonly close: () => Promise<void>;
+}> {
+  let connects = 0;
+  const openSockets = new Set<NodeStream.Duplex>();
+  const server = NodeHttp.createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  server.on("connect", (req, clientSocket, head) => {
+    connects += 1;
+    openSockets.add(clientSocket);
+    clientSocket.on("close", () => openSockets.delete(clientSocket));
+    const [host, portStr] = (req.url ?? "").split(":");
+    const port = Number.parseInt(portStr ?? "7051", 10);
+    const upstream = NodeNet.connect(port, host || "127.0.0.1", () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.byteLength > 0) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    openSockets.add(upstream);
+    upstream.on("close", () => {
+      openSockets.delete(upstream);
+      clientSocket.destroy();
+    });
+    clientSocket.on("close", () => upstream.destroy());
+    upstream.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as NodeNet.AddressInfo;
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    connectCount: () => connects,
+    close: async () => {
+      for (const sock of openSockets) sock.destroy();
+      openSockets.clear();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}

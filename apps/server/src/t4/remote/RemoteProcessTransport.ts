@@ -1,0 +1,1749 @@
+// oxlint-disable effecttsgo/node-builtin-import -- low-level TCP/HTTP CONNECT/Upgrade t4-stdio/1 binary framing transport.
+// oxlint-disable effecttsgo/global-timers -- socket handshake and remote command kill deadlines.
+/**
+ * t4 fork (AI-770): Remote Session Box transport (`t4-session-agent` `:7051`) over direct TCP
+ * or HTTP `CONNECT` relay with Ed25519 JWT auth and `Upgrade: t4-stdio/1` framed streaming.
+ */
+import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import * as NodeStream from "node:stream";
+
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
+
+import { signSessionBoxToken } from "./sessionBoxAuth.ts";
+
+export const DEFAULT_SESSION_AGENT_PORT = 7051;
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
+
+export const STDIO_FRAME_TYPE = {
+  STDIN: 0x01,
+  STDOUT: 0x02,
+  STDERR: 0x03,
+  SIGNAL: 0x04,
+  RESIZE: 0x05,
+  STDIN_EOF: 0x06,
+  EXIT: 0x07,
+  PING: 0x08,
+  PONG: 0x09,
+} as const;
+
+export type StdioFrameType = (typeof STDIO_FRAME_TYPE)[keyof typeof STDIO_FRAME_TYPE];
+
+export interface StdioFrame {
+  readonly type: number;
+  readonly payload: Buffer;
+}
+
+export function encodeStdioFrame(type: number, payload?: Buffer | Uint8Array | string): Buffer {
+  const body =
+    payload === undefined
+      ? Buffer.alloc(0)
+      : typeof payload === "string"
+        ? Buffer.from(payload, "utf8")
+        : Buffer.isBuffer(payload)
+          ? payload
+          : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+  const frame = Buffer.allocUnsafe(5 + body.byteLength);
+  frame[0] = type & 0xff;
+  frame.writeUInt32BE(body.byteLength, 1);
+  if (body.byteLength > 0) {
+    body.copy(frame, 5);
+  }
+  return frame;
+}
+
+/** Incremental 5-byte length-prefixed binary frame decoder for `Upgrade: t4-stdio/1`. */
+export class StdioFrameDecoder {
+  private buffer: Buffer = Buffer.alloc(0);
+
+  push(chunk: Buffer | Uint8Array): Array<StdioFrame> {
+    if (chunk.byteLength === 0) return [];
+    const incoming = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    this.buffer = this.buffer.byteLength === 0 ? incoming : Buffer.concat([this.buffer, incoming]);
+    const frames: Array<StdioFrame> = [];
+    let offset = 0;
+    while (this.buffer.byteLength - offset >= 5) {
+      const type = this.buffer[offset]!;
+      const length = this.buffer.readUInt32BE(offset + 1);
+      if (length > MAX_FRAME_BYTES) {
+        throw new Error(`t4-stdio/1 frame length ${length} exceeds limit ${MAX_FRAME_BYTES}`);
+      }
+      if (this.buffer.byteLength - offset < 5 + length) {
+        break;
+      }
+      const payload = Buffer.from(this.buffer.subarray(offset + 5, offset + 5 + length));
+      frames.push({ type, payload });
+      offset += 5 + length;
+    }
+    if (offset > 0) {
+      this.buffer =
+        offset === this.buffer.byteLength
+          ? Buffer.alloc(0)
+          : Buffer.from(this.buffer.subarray(offset));
+    }
+    return frames;
+  }
+}
+
+export class RemoteSessionTransportError extends Schema.TaggedError<RemoteSessionTransportError>()(
+  "RemoteSessionTransportError",
+  {
+    operation: Schema.String,
+    boxId: Schema.String,
+    status: Schema.optional(Schema.Number),
+    reason: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    const statusSuffix = this.status !== undefined ? ` (HTTP ${this.status})` : "";
+    return `Session box '${this.boxId}' ${this.operation} failed${statusSuffix}: ${this.reason}`;
+  }
+}
+
+export interface SessionBoxTarget {
+  readonly boxId: string;
+  readonly client: string;
+  readonly privateIp: string | null;
+  readonly directEndpoint: string | null;
+  readonly relayProxyUrl: string | null;
+  readonly privateKey: NodeCrypto.KeyLike;
+  readonly agentPort?: number;
+}
+
+export type RemoteCgroup = "ai-cli" | "work";
+
+export interface RemoteProcSpawnRequest {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly env?: Record<string, string>;
+  readonly cgroup: RemoteCgroup;
+  readonly timeoutMs?: number;
+  readonly pty?: boolean;
+  readonly cols?: number;
+  readonly rows?: number;
+  readonly startSuspended?: boolean;
+}
+
+export interface RemoteProcSpawnResponse {
+  readonly procId: string;
+  readonly pid: number;
+}
+
+export interface RemoteHealthResponse {
+  readonly ok: boolean;
+  readonly boxId: string;
+  readonly client: string;
+  readonly uptimeMs: number;
+  readonly load1?: number;
+  readonly memAvailMb?: number;
+  readonly diskAvailGb?: number;
+  readonly activeProcs: number;
+  readonly aiCliDrops?: number;
+  readonly splitProxyUp?: boolean;
+  readonly codexLoginEqualAt?: string | null;
+  readonly lastActiveAt?: string | null;
+  readonly spotReclaimAt?: string | null;
+}
+
+export interface RemoteBootstrapRequest {
+  readonly secrets?: Readonly<Record<string, string | null>>;
+  readonly defaultsBundleB64?: string;
+  readonly defaultsHash?: string;
+  readonly snapshotB64?: string;
+  readonly artifactsBundleB64?: string;
+  readonly sharedHome?: Readonly<
+    Record<string, { readonly contentB64: string; readonly sha256: string }>
+  >;
+  readonly devPortRange?: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface RemoteBootstrapResponse {
+  readonly ok: boolean;
+  readonly secretsApplied?: number;
+  readonly defaultsHash?: string;
+  readonly hydratedSnapshot?: boolean;
+  readonly restoredArtifacts?: boolean;
+}
+
+export interface RemoteSecretsSyncRequest {
+  readonly codexAccounts?: Readonly<
+    Record<
+      string,
+      {
+        readonly authJson: string | null;
+        readonly lastRefresh?: string | null;
+      }
+    >
+  >;
+  readonly claudeAccounts?: Readonly<Record<string, string | null>>;
+  readonly antigravityToken?: string | null;
+  readonly envFiles?: Readonly<Record<string, string | null>>;
+  readonly sharedHome?: Readonly<
+    Record<string, { readonly contentB64: string; readonly sha256: string } | null>
+  >;
+}
+
+export interface RemoteSecretsSyncResponse {
+  readonly ok: boolean;
+  readonly updated?: number;
+  readonly removed?: number;
+  readonly codexLoginEqualAt?: string | null;
+}
+
+export interface RemoteFsStatResponse {
+  readonly exists: boolean;
+  readonly type?: "file" | "dir" | "other";
+  readonly size?: number;
+  readonly mtimeMs?: number;
+  readonly mode?: number;
+  readonly realPath?: string;
+}
+
+export interface RemoteFsListEntry {
+  readonly name: string;
+  readonly type: "file" | "dir" | "symlink" | "other";
+  readonly size?: number;
+  readonly mtimeMs?: number;
+}
+
+export interface RemoteFsReadResult {
+  readonly bytes: Buffer;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly realPath: string;
+  readonly truncated: boolean;
+}
+
+export type RemoteAntigravityProbePath =
+  | { readonly kind: "readdir"; readonly rel: ReadonlyArray<string> }
+  | { readonly kind: "readFile"; readonly rel: ReadonlyArray<string>; readonly tailBytes?: number }
+  | { readonly kind: "stat"; readonly rel: ReadonlyArray<string> };
+
+export interface RemoteAntigravityProbeResultItem {
+  readonly ok: boolean;
+  readonly entries?: ReadonlyArray<string>;
+  readonly content?: string;
+  readonly size?: number;
+  readonly truncated?: boolean;
+  readonly exists?: boolean;
+  readonly type?: string;
+  readonly error?: string;
+}
+
+export interface RemoteSnapshotExportRequest {
+  readonly worktreePath: string;
+  readonly threadId: string;
+  readonly provider: "claude" | "codex" | "antigravity" | null;
+  readonly nativeSessionId?: string | null;
+  readonly claudeProjectSlug?: string | null;
+  readonly antigravityProfileDir?: string | null;
+  readonly maxBytes: number;
+}
+
+export type RemoteSnapshotExportResult =
+  | {
+      readonly ok: true;
+      readonly sha256: string;
+      readonly sizeBytes: number;
+      readonly createdAt: string;
+      readonly archiveB64: string;
+    }
+  | {
+      readonly ok: false;
+      readonly tooLarge: true;
+      readonly totalBytes: number;
+      readonly maxBytes: number;
+      readonly offenders: ReadonlyArray<{ readonly path: string; readonly sizeBytes: number }>;
+    };
+
+export interface RemoteMediaCollectFile {
+  readonly sourcePath: string;
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly contentB64: string;
+}
+
+interface ResolvedEndpoint {
+  readonly targetHost: string;
+  readonly targetPort: number;
+  readonly viaRelay: { readonly host: string; readonly port: number } | null;
+}
+
+function resolveEndpoint(target: SessionBoxTarget): ResolvedEndpoint {
+  if (target.directEndpoint) {
+    const parsed = new URL(target.directEndpoint);
+    const port = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    return {
+      targetHost: parsed.hostname,
+      targetPort: port,
+      viaRelay: null,
+    };
+  }
+  if (!target.privateIp) {
+    throw new RemoteSessionTransportError({
+      operation: "connect",
+      boxId: target.boxId,
+      reason: "box has neither directEndpoint nor privateIp",
+    });
+  }
+  const agentPort = target.agentPort ?? DEFAULT_SESSION_AGENT_PORT;
+  if (!target.relayProxyUrl) {
+    return {
+      targetHost: target.privateIp,
+      targetPort: agentPort,
+      viaRelay: null,
+    };
+  }
+  const relay = new URL(target.relayProxyUrl);
+  const relayPort = relay.port ? Number.parseInt(relay.port, 10) : 7050;
+  return {
+    targetHost: target.privateIp,
+    targetPort: agentPort,
+    viaRelay: { host: relay.hostname, port: relayPort },
+  };
+}
+
+function authHeader(target: SessionBoxTarget): string {
+  const token = signSessionBoxToken({
+    client: target.client,
+    boxId: target.boxId,
+    privateKey: target.privateKey,
+  });
+  return `Bearer ${token}`;
+}
+
+/**
+ * Opens a raw TCP socket to `t4-session-agent`, tunneling via HTTP `CONNECT` through
+ * `t4-relay-link-<c>:7050` when `viaRelay` is configured.
+ */
+function openAgentSocket(
+  target: SessionBoxTarget,
+  timeoutMs: number,
+): Promise<{ readonly socket: NodeNet.Socket; readonly hostHeader: string }> {
+  const endpoint = resolveEndpoint(target);
+  const hostHeader = `${endpoint.targetHost}:${endpoint.targetPort}`;
+  if (endpoint.viaRelay === null) {
+    return new Promise((resolve, reject) => {
+      const socket = NodeNet.createConnection({
+        host: endpoint.targetHost,
+        port: endpoint.targetPort,
+      });
+      const timer = setTimeout(() => {
+        socket.destroy(new Error(`Connect timeout to ${hostHeader}`));
+      }, timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.off("error", onError);
+        socket.off("connect", onConnect);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onConnect = () => {
+        cleanup();
+        socket.setNoDelay(true);
+        resolve({ socket, hostHeader });
+      };
+      socket.once("error", onError);
+      socket.once("connect", onConnect);
+    });
+  }
+
+  const relay = endpoint.viaRelay;
+  return new Promise((resolve, reject) => {
+    const socket = NodeNet.createConnection({ host: relay.host, port: relay.port });
+    let headerBuf: Buffer = Buffer.alloc(0);
+    let settled = false;
+    const timer = setTimeout(() => {
+      fail(new Error(`Relay CONNECT timeout via ${relay.host}:${relay.port} to ${hostHeader}`));
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+      socket.off("data", onData);
+      socket.off("connect", onConnect);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(err);
+    };
+    const onError = (err: Error) => fail(err);
+    const onClose = () => fail(new Error("Relay socket closed before CONNECT completed"));
+    const onConnect = () => {
+      socket.setNoDelay(true);
+      socket.write(`CONNECT ${hostHeader} HTTP/1.1\r\nHost: ${hostHeader}\r\n\r\n`);
+    };
+    const onData = (chunk: Buffer) => {
+      headerBuf = headerBuf.byteLength === 0 ? chunk : Buffer.concat([headerBuf, chunk]);
+      const idx = headerBuf.indexOf("\r\n\r\n");
+      if (idx === -1) {
+        if (headerBuf.byteLength > MAX_UPGRADE_HEADER_BYTES) {
+          fail(new Error("Relay CONNECT response headers too large"));
+        }
+        return;
+      }
+      const head = headerBuf.subarray(0, idx).toString("latin1");
+      const statusLine = head.split("\r\n")[0] ?? "";
+      const match = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine);
+      const status = match ? Number.parseInt(match[1]!, 10) : 0;
+      if (status !== 200) {
+        fail(new Error(`Relay CONNECT rejected with '${statusLine}'`));
+        return;
+      }
+      settled = true;
+      cleanup();
+      const extra = headerBuf.subarray(idx + 4);
+      if (extra.byteLength > 0) {
+        socket.unshift(extra);
+      }
+      resolve({ socket, hostHeader });
+    };
+    socket.on("error", onError);
+    socket.on("close", onClose);
+    socket.on("data", onData);
+    socket.once("connect", onConnect);
+  });
+}
+
+export interface RawHttpResponse {
+  readonly status: number;
+  readonly headers: NodeHttp.IncomingHttpHeaders;
+  readonly body: Buffer;
+}
+
+export async function requestRaw(
+  target: SessionBoxTarget,
+  input: {
+    readonly method: "GET" | "POST" | "PUT" | "DELETE";
+    readonly path: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: Buffer | Uint8Array | string;
+    readonly timeoutMs?: number;
+  },
+): Promise<RawHttpResponse> {
+  const timeoutMs = input.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const { socket, hostHeader } = await openAgentSocket(target, timeoutMs);
+  const bodyBuf =
+    input.body === undefined
+      ? undefined
+      : typeof input.body === "string"
+        ? Buffer.from(input.body, "utf8")
+        : Buffer.isBuffer(input.body)
+          ? input.body
+          : Buffer.from(input.body.buffer, input.body.byteOffset, input.body.byteLength);
+
+  return await new Promise<RawHttpResponse>((resolve, reject) => {
+    let settled = false;
+    const req = NodeHttp.request(
+      {
+        host: hostHeader.split(":")[0],
+        port: Number.parseInt(hostHeader.split(":")[1] ?? "7051", 10),
+        method: input.method,
+        path: input.path,
+        agent: false,
+        createConnection: () => socket,
+        headers: {
+          Host: hostHeader,
+          Authorization: authHeader(target),
+          Connection: "close",
+          ...(bodyBuf !== undefined ? { "Content-Length": String(bodyBuf.byteLength) } : {}),
+          ...input.headers,
+        },
+      },
+      (res) => {
+        const chunks: Array<Buffer> = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          reject(err);
+        });
+      },
+    );
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      req.destroy(new Error(`HTTP ${input.method} ${input.path} timed out after ${timeoutMs}ms`));
+      socket.destroy();
+      reject(new Error(`HTTP ${input.method} ${input.path} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      reject(err);
+    });
+    req.on("socket", (s) => {
+      if (s.isPaused()) s.resume();
+    });
+    if (req.socket && req.socket.isPaused()) {
+      req.socket.resume();
+    }
+    if (bodyBuf !== undefined) {
+      req.end(bodyBuf);
+    } else {
+      req.end();
+    }
+  });
+}
+
+export async function requestJson<T>(
+  target: SessionBoxTarget,
+  input: {
+    readonly method: "GET" | "POST" | "PUT" | "DELETE";
+    readonly path: string;
+    readonly body?: unknown;
+    readonly timeoutMs?: number;
+    readonly allowErrorStatus?: boolean;
+  },
+): Promise<{ readonly status: number; readonly data: T }> {
+  const payload = input.body === undefined ? undefined : JSON.stringify(input.body);
+  let res: RawHttpResponse;
+  try {
+    res = await requestRaw(target, {
+      method: input.method,
+      path: input.path,
+      ...(payload !== undefined
+        ? { headers: { "Content-Type": "application/json" }, body: payload }
+        : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    });
+  } catch (cause) {
+    throw new RemoteSessionTransportError({
+      operation: `${input.method} ${input.path}`,
+      boxId: target.boxId,
+      reason: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
+  }
+  let parsed: unknown = null;
+  if (res.body.byteLength > 0) {
+    try {
+      parsed = JSON.parse(res.body.toString("utf8"));
+    } catch {
+      if (!input.allowErrorStatus || res.status < 400) {
+        throw new RemoteSessionTransportError({
+          operation: `${input.method} ${input.path}`,
+          boxId: target.boxId,
+          status: res.status,
+          reason: "invalid JSON response",
+        });
+      }
+    }
+  }
+  if (!input.allowErrorStatus && (res.status < 200 || res.status >= 300)) {
+    const errText =
+      typeof parsed === "object" && parsed !== null && "error" in parsed
+        ? String((parsed as { error?: unknown }).error)
+        : res.body.toString("utf8").slice(0, 200) || `status ${res.status}`;
+    throw new RemoteSessionTransportError({
+      operation: `${input.method} ${input.path}`,
+      boxId: target.boxId,
+      status: res.status,
+      reason: errText,
+    });
+  }
+  return { status: res.status, data: parsed as T };
+}
+
+/**
+ * Connects to `GET /proc/stdio?id=<procId>` with `Upgrade: t4-stdio/1`.
+ * Returns the upgraded raw TCP socket plus any bytes already received past `\r\n\r\n`.
+ */
+async function upgradeProcStdio(
+  target: SessionBoxTarget,
+  procId: string,
+  timeoutMs: number,
+): Promise<{ readonly socket: NodeNet.Socket; readonly initialBytes: Buffer }> {
+  const { socket, hostHeader } = await openAgentSocket(target, timeoutMs);
+  const path = `/proc/stdio?id=${encodeURIComponent(procId)}`;
+  return await new Promise((resolve, reject) => {
+    let headerBuf: Buffer = Buffer.alloc(0);
+    let settled = false;
+    const timer = setTimeout(() => {
+      fail(new Error(`Upgrade timeout for ${path}`));
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(err);
+    };
+    const onError = (err: Error) => fail(err);
+    const onClose = () => fail(new Error(`Socket closed before 101 Upgrade on ${path}`));
+    const onData = (chunk: Buffer) => {
+      headerBuf = headerBuf.byteLength === 0 ? chunk : Buffer.concat([headerBuf, chunk]);
+      const idx = headerBuf.indexOf("\r\n\r\n");
+      if (idx === -1) {
+        if (headerBuf.byteLength > MAX_UPGRADE_HEADER_BYTES) {
+          fail(new Error("Upgrade response headers too large"));
+        }
+        return;
+      }
+      const head = headerBuf.subarray(0, idx).toString("latin1");
+      const lines = head.split("\r\n");
+      const statusLine = lines[0] ?? "";
+      const match = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine);
+      const status = match ? Number.parseInt(match[1]!, 10) : 0;
+      const upgradeHeader = lines
+        .slice(1)
+        .find((line) => line.toLowerCase().startsWith("upgrade:"))
+        ?.slice("upgrade:".length)
+        .trim()
+        .toLowerCase();
+      if (status !== 101 || upgradeHeader !== "t4-stdio/1") {
+        fail(
+          new Error(
+            `Expected 101 t4-stdio/1, got '${statusLine}' (upgrade=${upgradeHeader ?? "none"})`,
+          ),
+        );
+        return;
+      }
+      settled = true;
+      cleanup();
+      const initialBytes = Buffer.from(headerBuf.subarray(idx + 4));
+      resolve({ socket, initialBytes });
+    };
+    socket.on("data", onData);
+    socket.on("error", onError);
+    socket.on("close", onClose);
+    if (socket.isPaused()) socket.resume();
+    socket.write(
+      `GET ${path} HTTP/1.1\r\n` +
+        `Host: ${hostHeader}\r\n` +
+        `Authorization: ${authHeader(target)}\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Upgrade: t4-stdio/1\r\n\r\n`,
+    );
+  });
+}
+
+export interface RemoteStdioCallbacks {
+  readonly onSpawn?: (info: RemoteProcSpawnResponse) => void;
+  readonly onStdout: (chunk: Buffer) => void;
+  readonly onStderr: (chunk: Buffer) => void;
+  readonly onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
+  readonly onError: (error: Error) => void;
+}
+
+/**
+ * Low-level multiplexed process connection over `/proc/spawn` + `Upgrade: t4-stdio/1`.
+ * Buffers stdin/resize/signal calls made before the upgrade completes so callers can
+ * write synchronously immediately after creating the handle.
+ */
+export class RemoteStdioConnection {
+  private procId: string | null = null;
+  private pidValue: number | undefined;
+  private socket: NodeNet.Socket | null = null;
+  private pendingFrames: Array<Buffer> = [];
+  private stdinClosed = false;
+  private exited = false;
+  private sigkillSent = false;
+  private intentionallyClosed = false;
+  private unrefed = false;
+  private readonly decoder = new StdioFrameDecoder();
+  private readonly target: SessionBoxTarget;
+  private readonly spawnRequest: RemoteProcSpawnRequest;
+  private readonly callbacks: RemoteStdioCallbacks;
+
+  constructor(
+    target: SessionBoxTarget,
+    spawnRequest: RemoteProcSpawnRequest,
+    callbacks: RemoteStdioCallbacks,
+  ) {
+    this.target = target;
+    this.spawnRequest = spawnRequest;
+    this.callbacks = callbacks;
+  }
+
+  get pid(): number | undefined {
+    return this.pidValue;
+  }
+
+  get id(): string | null {
+    return this.procId;
+  }
+
+  start(): void {
+    void this.connect();
+  }
+
+  ref(): void {
+    this.unrefed = false;
+    this.socket?.ref();
+  }
+
+  unref(): void {
+    this.unrefed = true;
+    this.socket?.unref();
+  }
+
+  close(): void {
+    this.intentionallyClosed = true;
+    const sock = this.socket;
+    if (sock !== null && !sock.destroyed) {
+      sock.end();
+    }
+  }
+
+  private async connect(): Promise<void> {
+    try {
+      const { data } = await requestJson<RemoteProcSpawnResponse>(this.target, {
+        method: "POST",
+        path: "/proc/spawn",
+        body: this.spawnRequest,
+      });
+      this.procId = data.procId;
+      this.pidValue = data.pid;
+
+      const { socket, initialBytes } = await upgradeProcStdio(
+        this.target,
+        data.procId,
+        DEFAULT_HTTP_TIMEOUT_MS,
+      );
+      if (this.exited || this.intentionallyClosed) {
+        socket.destroy();
+        if (!this.exited) {
+          this.finishExit(null, this.sigkillSent ? "SIGKILL" : "SIGTERM");
+        }
+        return;
+      }
+      this.socket = socket;
+      if (this.unrefed) {
+        socket.unref();
+      }
+
+      socket.on("error", (err) => {
+        if (!this.exited) this.fail(err);
+      });
+      socket.on("close", () => {
+        if (!this.exited) {
+          if (this.sigkillSent || this.intentionallyClosed) {
+            this.finishExit(null, this.sigkillSent ? "SIGKILL" : "SIGTERM");
+          } else {
+            this.fail(new Error("Remote stdio stream closed unexpectedly without EXIT frame"));
+          }
+        }
+      });
+
+      for (const frame of this.pendingFrames) {
+        if (!socket.destroyed) socket.write(frame);
+      }
+      this.pendingFrames = [];
+
+      // Fire onSpawn only after Upgrade: t4-stdio/1 succeeds so upgrade errors surface as spawn errors.
+      this.callbacks.onSpawn?.(data);
+      if (this.exited) {
+        if (!socket.destroyed) socket.destroy();
+        return;
+      }
+
+      const processBytes = (chunk: Buffer) => {
+        try {
+          const frames = this.decoder.push(chunk);
+          for (const frame of frames) {
+            this.handleFrame(frame);
+          }
+        } catch (err) {
+          this.fail(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+
+      if (initialBytes.byteLength > 0) {
+        processBytes(initialBytes);
+      }
+      if (!this.exited && !socket.destroyed) {
+        socket.on("data", processBytes);
+        if (socket.isPaused()) socket.resume();
+      }
+    } catch (err) {
+      this.fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private handleFrame(frame: StdioFrame): void {
+    switch (frame.type) {
+      case STDIO_FRAME_TYPE.STDOUT:
+        this.callbacks.onStdout(frame.payload);
+        break;
+      case STDIO_FRAME_TYPE.STDERR:
+        this.callbacks.onStderr(frame.payload);
+        break;
+      case STDIO_FRAME_TYPE.EXIT: {
+        let code: number | null = null;
+        let signal: NodeJS.Signals | null = null;
+        try {
+          const parsed = JSON.parse(frame.payload.toString("utf8")) as {
+            code?: number | null;
+            signal?: NodeJS.Signals | null;
+          };
+          code = typeof parsed.code === "number" ? parsed.code : null;
+          signal = typeof parsed.signal === "string" ? parsed.signal : null;
+        } catch {
+          code = null;
+        }
+        this.finishExit(code, signal);
+        break;
+      }
+      case STDIO_FRAME_TYPE.PING:
+        this.writeFrame(encodeStdioFrame(STDIO_FRAME_TYPE.PONG, frame.payload));
+        break;
+      default:
+        break;
+    }
+  }
+
+  private writeFrame(frame: Buffer): void {
+    if (this.exited) return;
+    if (this.socket !== null && !this.socket.destroyed) {
+      this.socket.write(frame);
+    } else {
+      this.pendingFrames.push(frame);
+    }
+  }
+
+  sendStdin(chunk: Buffer | Uint8Array): void {
+    if (this.stdinClosed || this.exited) return;
+    this.writeFrame(encodeStdioFrame(STDIO_FRAME_TYPE.STDIN, chunk));
+  }
+
+  sendStdinEof(): void {
+    if (this.stdinClosed || this.exited) return;
+    this.stdinClosed = true;
+    this.writeFrame(encodeStdioFrame(STDIO_FRAME_TYPE.STDIN_EOF));
+  }
+
+  sendResize(cols: number, rows: number): void {
+    if (this.exited) return;
+    this.writeFrame(encodeStdioFrame(STDIO_FRAME_TYPE.RESIZE, JSON.stringify({ cols, rows })));
+  }
+
+  sendSignal(signal: string = "SIGTERM"): void {
+    if (this.exited) return;
+    if (signal === "SIGKILL" || signal === "9") {
+      this.sigkillSent = true;
+    }
+    if (this.socket !== null && !this.socket.destroyed) {
+      this.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.SIGNAL, signal));
+      return;
+    }
+    if (this.procId !== null) {
+      void requestJson(this.target, {
+        method: "POST",
+        path: "/proc/signal",
+        body: { procId: this.procId, signal },
+        timeoutMs: 5_000,
+        allowErrorStatus: true,
+      }).catch(() => undefined);
+      return;
+    }
+    this.pendingFrames.push(encodeStdioFrame(STDIO_FRAME_TYPE.SIGNAL, signal));
+  }
+
+  private finishExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.exited) return;
+    this.exited = true;
+    this.pendingFrames = [];
+    const sock = this.socket;
+    this.socket = null;
+    if (sock !== null && !sock.destroyed) {
+      sock.end();
+    }
+    this.callbacks.onExit(code, signal);
+  }
+
+  private fail(error: Error): void {
+    if (this.exited) return;
+    this.exited = true;
+    this.pendingFrames = [];
+    const sock = this.socket;
+    this.socket = null;
+    if (sock !== null && !sock.destroyed) {
+      sock.destroy();
+    }
+    this.callbacks.onError(error);
+  }
+}
+
+/**
+ * Node `ChildProcess`-compatible handle backed by `t4-session-agent` `Upgrade: t4-stdio/1`.
+ * Satisfies `@anthropic-ai/claude-agent-sdk`'s `SpawnedProcess` and `ClaudeAdapter`'s expectations.
+ */
+export class RemoteNodeChildProcess extends NodeEvents.EventEmitter {
+  readonly stdin: NodeStream.Writable;
+  readonly stdout: NodeStream.PassThrough;
+  readonly stderr: NodeStream.PassThrough;
+  readonly stdio: readonly [NodeStream.Writable, NodeStream.PassThrough, NodeStream.PassThrough];
+  pid: number | undefined = undefined;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  killed = false;
+
+  private readonly connection: RemoteStdioConnection;
+  private abortCleanup: (() => void) | undefined;
+
+  constructor(target: SessionBoxTarget, request: RemoteProcSpawnRequest, signal?: AbortSignal) {
+    super();
+    this.stdout = new NodeStream.PassThrough();
+    this.stderr = new NodeStream.PassThrough();
+    const self = this;
+    this.stdin = new NodeStream.Writable({
+      write(chunk, encoding, callback) {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(String(chunk), String(encoding) === "buffer" ? "utf8" : encoding);
+        self.connection.sendStdin(buf);
+        callback();
+      },
+      final(callback) {
+        self.connection.sendStdinEof();
+        callback();
+      },
+    });
+    this.stdio = [this.stdin, this.stdout, this.stderr] as const;
+
+    this.connection = new RemoteStdioConnection(target, request, {
+      onSpawn: ({ pid }) => {
+        this.pid = pid;
+        this.emit("spawn");
+      },
+      onStdout: (chunk) => {
+        this.stdout.write(chunk);
+      },
+      onStderr: (chunk) => {
+        this.stderr.write(chunk);
+      },
+      onExit: (code, exitSignal) => {
+        this.abortCleanup?.();
+        this.exitCode = code;
+        this.signalCode = exitSignal;
+        this.stdout.end();
+        this.stderr.end();
+        this.emit("exit", code, exitSignal);
+        this.emit("close", code, exitSignal);
+      },
+      onError: (err) => {
+        this.abortCleanup?.();
+        if (this.exitCode === null && this.signalCode === null) {
+          this.exitCode = 1;
+        }
+        this.stdout.end();
+        this.stderr.end();
+        if (this.listenerCount("error") > 0) {
+          this.emit("error", err);
+        }
+        this.emit("exit", this.exitCode, this.signalCode);
+        this.emit("close", this.exitCode, this.signalCode);
+      },
+    });
+
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        this.killed = true;
+        queueMicrotask(() => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          this.signalCode = "SIGTERM";
+          this.stdout.end();
+          this.stderr.end();
+          if (this.listenerCount("error") > 0) {
+            this.emit("error", err);
+          }
+          this.emit("exit", null, "SIGTERM");
+          this.emit("close", null, "SIGTERM");
+        });
+        return;
+      }
+      const onAbort = () => {
+        this.kill("SIGTERM");
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.abortCleanup = () => signal.removeEventListener("abort", onAbort);
+    }
+
+    this.connection.start();
+  }
+
+  kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
+    this.killed = true;
+    const sig = typeof signal === "number" ? "SIGKILL" : signal;
+    this.connection.sendSignal(sig);
+    return true;
+  }
+
+  ref(): this {
+    this.connection.ref();
+    return this;
+  }
+
+  unref(): this {
+    this.connection.unref();
+    return this;
+  }
+}
+
+export function spawnRemoteNodeChildProcess(
+  target: SessionBoxTarget,
+  request: RemoteProcSpawnRequest,
+  signal?: AbortSignal,
+): RemoteNodeChildProcess {
+  return new RemoteNodeChildProcess(target, request, signal);
+}
+
+/**
+ * Spawns a remote process and wraps it as an Effect `ChildProcessSpawner.ChildProcessHandle`,
+ * usable anywhere T3 accepts a `ChildProcessSpawner` (`CodexAdapter`, `AntigravityAdapter`,
+ * `VcsProcess`, `GitVcsDriverCore`, `ClaudeAdapter` history worker).
+ */
+export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEffectHandle")(
+  function* (
+    target: SessionBoxTarget,
+    request: RemoteProcSpawnRequest,
+  ): Effect.fn.Return<
+    ChildProcessSpawner.ChildProcessHandle,
+    PlatformError.PlatformError,
+    Scope.Scope
+  > {
+    const scope = yield* Scope.Scope;
+    const spawnedDeferred = yield* Deferred.make<RemoteProcSpawnResponse, Error>();
+    const exitDeferred = yield* Deferred.make<
+      {
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      },
+      PlatformError.PlatformError
+    >();
+
+    let running = true;
+    let stdoutEnded = false;
+    let stderrEnded = false;
+    const stdoutBuf: Array<Uint8Array> = [];
+    const stderrBuf: Array<Uint8Array> = [];
+    const allBuf: Array<Uint8Array> = [];
+    let stdoutEmit: ((chunk: Uint8Array | null) => void) | null = null;
+    let stderrEmit: ((chunk: Uint8Array | null) => void) | null = null;
+    let allEmit: ((chunk: Uint8Array | null) => void) | null = null;
+
+    const pushStdout = (chunk: Buffer) => {
+      const copy = new Uint8Array(chunk);
+      if (stdoutEmit !== null) stdoutEmit(copy);
+      else stdoutBuf.push(copy);
+      if (allEmit !== null) allEmit(copy);
+      else allBuf.push(copy);
+    };
+    const pushStderr = (chunk: Buffer) => {
+      const copy = new Uint8Array(chunk);
+      if (stderrEmit !== null) stderrEmit(copy);
+      else stderrBuf.push(copy);
+      if (allEmit !== null) allEmit(copy);
+      else allBuf.push(copy);
+    };
+    const endStreams = () => {
+      if (!stdoutEnded) {
+        stdoutEnded = true;
+        stdoutEmit?.(null);
+      }
+      if (!stderrEnded) {
+        stderrEnded = true;
+        stderrEmit?.(null);
+      }
+      allEmit?.(null);
+    };
+
+    const conn = new RemoteStdioConnection(target, request, {
+      onSpawn: (info) => {
+        Deferred.doneUnsafe(spawnedDeferred, Exit.succeed(info));
+      },
+      onStdout: pushStdout,
+      onStderr: pushStderr,
+      onExit: (code, signal) => {
+        running = false;
+        endStreams();
+        Deferred.doneUnsafe(exitDeferred, Exit.succeed({ code, signal }));
+      },
+      onError: (err) => {
+        running = false;
+        endStreams();
+        Deferred.doneUnsafe(spawnedDeferred, Exit.fail(err));
+        Deferred.doneUnsafe(
+          exitDeferred,
+          Exit.fail(
+            PlatformError.systemError({
+              _tag: "Unknown",
+              module: "ChildProcess",
+              method: "exitCode",
+              pathOrDescriptor: request.command,
+              cause: err,
+            }),
+          ),
+        );
+      },
+    });
+    conn.start();
+
+    const spawned = yield* Deferred.await(spawnedDeferred).pipe(
+      Effect.onInterrupt(() =>
+        Effect.sync(() => {
+          conn.sendSignal("SIGTERM");
+          conn.close();
+        }),
+      ),
+      Effect.mapError((cause) =>
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "ChildProcess",
+          method: "spawn",
+          pathOrDescriptor: request.command,
+          cause,
+        }),
+      ),
+    );
+
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        if (running) {
+          conn.sendSignal("SIGTERM");
+          conn.close();
+        }
+      }),
+    );
+
+    const makeByteStream = (
+      kind: "stdout" | "stderr" | "all",
+    ): Stream.Stream<Uint8Array, PlatformError.PlatformError> =>
+      Stream.callback<Uint8Array, PlatformError.PlatformError>((queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            const push = (chunk: Uint8Array | null) => {
+              if (chunk === null) {
+                Queue.endUnsafe(queue);
+              } else {
+                Queue.offerUnsafe(queue, chunk);
+              }
+            };
+            const backlog = kind === "stdout" ? stdoutBuf : kind === "stderr" ? stderrBuf : allBuf;
+            const ended =
+              kind === "stdout"
+                ? stdoutEnded
+                : kind === "stderr"
+                  ? stderrEnded
+                  : stdoutEnded && stderrEnded;
+            for (const item of backlog.splice(0, backlog.length)) {
+              Queue.offerUnsafe(queue, item);
+            }
+            if (ended) {
+              Queue.endUnsafe(queue);
+              return null;
+            }
+            if (kind === "stdout") stdoutEmit = push;
+            else if (kind === "stderr") stderrEmit = push;
+            else allEmit = push;
+            return push;
+          }),
+          (push) =>
+            Effect.sync(() => {
+              if (push === null) return;
+              if (kind === "stdout" && stdoutEmit === push) stdoutEmit = null;
+              else if (kind === "stderr" && stderrEmit === push) stderrEmit = null;
+              else if (kind === "all" && allEmit === push) allEmit = null;
+            }),
+        ),
+      );
+
+    const stdinSink: Sink.Sink<void, Uint8Array, never, PlatformError.PlatformError> = Sink.forEach<
+      Uint8Array,
+      void,
+      PlatformError.PlatformError,
+      never
+    >((chunk) =>
+      Effect.sync(() => {
+        conn.sendStdin(chunk);
+      }),
+    ).pipe(
+      Sink.mapEffect(() =>
+        Effect.sync(() => {
+          conn.sendStdinEof();
+        }),
+      ),
+    );
+
+    const exitCodeEffect = Deferred.await(exitDeferred).pipe(
+      Effect.map(({ code }) => ChildProcessSpawner.ExitCode(code ?? 1)),
+    );
+
+    const exitStatusEffect: ChildProcessSpawner.ChildProcessHandle["exitStatus"] = Deferred.await(
+      exitDeferred,
+    ).pipe(
+      Effect.map(({ code, signal }) =>
+        code !== null
+          ? ({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(code) } as const)
+          : ({
+              _tag: "Signaled",
+              signal: (signal ?? "SIGTERM") as NodeJS.Signals,
+            } as const),
+      ),
+    );
+
+    return ChildProcessSpawner.makeHandle({
+      pid: ChildProcessSpawner.ProcessId(spawned.pid),
+      exitCode: exitCodeEffect,
+      exitStatus: exitStatusEffect,
+      isRunning: Effect.sync(() => running),
+      kill: (options) =>
+        Effect.sync(() => {
+          const sig = options?.killSignal ?? "SIGTERM";
+          conn.sendSignal(String(sig));
+        }),
+      unref: Effect.sync(() => {
+        conn.unref();
+        return Effect.sync(() => {
+          conn.ref();
+        }) satisfies ChildProcessSpawner.Reref;
+      }),
+      stdin: stdinSink,
+      stdout: makeByteStream("stdout"),
+      stderr: makeByteStream("stderr"),
+      all: makeByteStream("all"),
+      getInputFd: () => stdinSink,
+      getOutputFd: () => Stream.empty,
+    });
+  },
+);
+
+/**
+ * Spawns a remote interactive PTY process over `/proc/spawn` (`pty: true`) + `Upgrade: t4-stdio/1`,
+ * returning a `PtyAdapter.PtyProcess` for `TerminalManager` and `ProjectSetupScriptRunner`.
+ */
+export const spawnRemotePtyProcess = Effect.fn("RemoteProcessTransport.spawnPtyProcess")(function* (
+  target: SessionBoxTarget,
+  input: PtyAdapter.PtySpawnInput,
+): Effect.fn.Return<PtyAdapter.PtyProcess, PtyAdapter.PtySpawnError> {
+  const spawnedDeferred = yield* Deferred.make<RemoteProcSpawnResponse, Error>();
+  const dataListeners = new Set<(data: string) => void>();
+  const exitListeners = new Set<(event: PtyAdapter.PtyExitEvent) => void>();
+  const pendingOutput: Array<string> = [];
+  let exitedEvent: PtyAdapter.PtyExitEvent | null = null;
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+
+  const emitData = (chunk: Buffer) => {
+    const text = decoder.decode(chunk, { stream: true });
+    if (text.length === 0) return;
+    if (dataListeners.size === 0) {
+      pendingOutput.push(text);
+    } else {
+      for (const listener of dataListeners) listener(text);
+    }
+  };
+
+  const envRecord: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input.env)) {
+    if (typeof v === "string") envRecord[k] = v;
+  }
+
+  const conn = new RemoteStdioConnection(
+    target,
+    {
+      command: input.shell,
+      args: input.args ?? [],
+      cwd: input.cwd,
+      env: envRecord,
+      cgroup: "work",
+      pty: true,
+      cols: input.cols,
+      rows: input.rows,
+    },
+    {
+      onSpawn: (info) => {
+        Deferred.doneUnsafe(spawnedDeferred, Exit.succeed(info));
+      },
+      onStdout: emitData,
+      onStderr: emitData,
+      onExit: (code, signal) => {
+        const tail = decoder.decode();
+        if (tail.length > 0) {
+          for (const listener of dataListeners) listener(tail);
+        }
+        const event: PtyAdapter.PtyExitEvent = {
+          exitCode: code ?? (signal ? 128 : 0),
+          signal: null,
+        };
+        exitedEvent = event;
+        for (const listener of exitListeners) listener(event);
+      },
+      onError: (err) => {
+        const tail = decoder.decode();
+        if (tail.length > 0) {
+          for (const listener of dataListeners) listener(tail);
+        }
+        Deferred.doneUnsafe(spawnedDeferred, Exit.fail(err));
+        if (exitedEvent === null) {
+          const event: PtyAdapter.PtyExitEvent = { exitCode: 1, signal: null };
+          exitedEvent = event;
+          for (const listener of exitListeners) listener(event);
+        }
+      },
+    },
+  );
+  conn.start();
+
+  const spawned = yield* Deferred.await(spawnedDeferred).pipe(
+    Effect.mapError(
+      (cause) =>
+        new PtyAdapter.PtySpawnError({
+          adapter: "t4-session-box",
+          shell: input.shell,
+          cause,
+        }),
+    ),
+  );
+
+  return {
+    pid: spawned.pid,
+    write(data: string | Buffer) {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+      conn.sendStdin(buf);
+    },
+    resize(cols: number, rows: number) {
+      conn.sendResize(cols, rows);
+    },
+    kill(signal?: string) {
+      conn.sendSignal(signal ?? "SIGTERM");
+    },
+    onData(callback: (data: string) => void) {
+      dataListeners.add(callback);
+      if (pendingOutput.length > 0) {
+        for (const chunk of pendingOutput.splice(0, pendingOutput.length)) {
+          callback(chunk);
+        }
+      }
+      return () => {
+        dataListeners.delete(callback);
+      };
+    },
+    onExit(callback: (event: PtyAdapter.PtyExitEvent) => void) {
+      if (exitedEvent !== null) {
+        callback(exitedEvent);
+        return () => {};
+      }
+      exitListeners.add(callback);
+      return () => {
+        exitListeners.delete(callback);
+      };
+    },
+  } satisfies PtyAdapter.PtyProcess;
+});
+
+export interface RemoteCommandRunResult {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly stdoutTruncated: boolean;
+  readonly stderrTruncated: boolean;
+  readonly timedOut: boolean;
+}
+
+/**
+ * Runs a single remote command to completion over `/proc/spawn` + `Upgrade: t4-stdio/1`.
+ * Used by server-side hooks, settle scripts, VCS commands, and Claude history worker.
+ */
+export async function runRemoteCommand(
+  target: SessionBoxTarget,
+  input: {
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly cwd: string;
+    readonly env?: Record<string, string>;
+    readonly cgroup: RemoteCgroup;
+    readonly stdin?: string | Uint8Array;
+    readonly timeoutMs?: number;
+    readonly maxOutputBytes?: number;
+    readonly onStdoutChunk?: (chunk: Uint8Array) => void;
+    readonly onSpawn?: () => void;
+  },
+): Promise<RemoteCommandRunResult> {
+  const maxBytes = input.maxOutputBytes ?? 4 * 1024 * 1024;
+  return await new Promise<RemoteCommandRunResult>((resolve, reject) => {
+    const stdoutChunks: Array<Buffer> = [];
+    const stderrChunks: Array<Buffer> = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let timedOut = false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve({
+        code,
+        signal,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        stdoutTruncated,
+        stderrTruncated,
+        timedOut,
+      });
+    };
+
+    const conn = new RemoteStdioConnection(
+      target,
+      {
+        command: input.command,
+        args: input.args,
+        cwd: input.cwd,
+        ...(input.env !== undefined ? { env: input.env } : {}),
+        cgroup: input.cgroup,
+        timeoutMs: input.timeoutMs ?? 0,
+      },
+      {
+        onSpawn: () => {
+          input.onSpawn?.();
+        },
+        onStdout: (chunk) => {
+          input.onStdoutChunk?.(chunk);
+          if (stdoutBytes < maxBytes) {
+            const take = Math.min(chunk.byteLength, maxBytes - stdoutBytes);
+            stdoutChunks.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
+            stdoutBytes += take;
+            if (take < chunk.byteLength) stdoutTruncated = true;
+          } else {
+            stdoutTruncated = true;
+          }
+        },
+        onStderr: (chunk) => {
+          if (stderrBytes < maxBytes) {
+            const take = Math.min(chunk.byteLength, maxBytes - stderrBytes);
+            stderrChunks.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
+            stderrBytes += take;
+            if (take < chunk.byteLength) stderrTruncated = true;
+          } else {
+            stderrTruncated = true;
+          }
+        },
+        onExit: (code, signal) => finish(code, signal),
+        onError: (err) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          reject(err);
+        },
+      },
+    );
+
+    if (input.timeoutMs !== undefined && input.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        conn.sendSignal("SIGKILL");
+        finish(null, "SIGKILL");
+      }, input.timeoutMs);
+    }
+
+    conn.start();
+    if (input.stdin !== undefined) {
+      const buf =
+        typeof input.stdin === "string"
+          ? Buffer.from(input.stdin, "utf8")
+          : Buffer.from(input.stdin.buffer, input.stdin.byteOffset, input.stdin.byteLength);
+      if (buf.byteLength > 0) {
+        conn.sendStdin(buf);
+      }
+      conn.sendStdinEof();
+    } else {
+      conn.sendStdinEof();
+    }
+  });
+}
+
+export async function agentHealth(
+  target: SessionBoxTarget,
+  timeoutMs = 5_000,
+): Promise<RemoteHealthResponse> {
+  const { data } = await requestJson<RemoteHealthResponse>(target, {
+    method: "GET",
+    path: "/health",
+    timeoutMs,
+  });
+  return data;
+}
+
+export async function agentBootstrap(
+  target: SessionBoxTarget,
+  payload: RemoteBootstrapRequest,
+  timeoutMs = 120_000,
+): Promise<RemoteBootstrapResponse> {
+  const { data } = await requestJson<RemoteBootstrapResponse>(target, {
+    method: "POST",
+    path: "/bootstrap",
+    body: payload,
+    timeoutMs,
+  });
+  return data;
+}
+
+export async function agentSyncSecrets(
+  target: SessionBoxTarget,
+  payload: RemoteSecretsSyncRequest,
+  timeoutMs = 15_000,
+): Promise<RemoteSecretsSyncResponse> {
+  const { data } = await requestJson<RemoteSecretsSyncResponse>(target, {
+    method: "POST",
+    path: "/secrets/sync",
+    body: payload,
+    timeoutMs,
+  });
+  return data;
+}
+
+export async function agentFsStat(
+  target: SessionBoxTarget,
+  absPath: string,
+  timeoutMs = 10_000,
+): Promise<RemoteFsStatResponse> {
+  const { data } = await requestJson<RemoteFsStatResponse>(target, {
+    method: "GET",
+    path: `/fs/stat?path=${encodeURIComponent(absPath)}`,
+    timeoutMs,
+  });
+  return data;
+}
+
+export async function agentFsList(
+  target: SessionBoxTarget,
+  absPath: string,
+  timeoutMs = 10_000,
+): Promise<ReadonlyArray<RemoteFsListEntry>> {
+  const { data } = await requestJson<{ readonly entries: ReadonlyArray<RemoteFsListEntry> }>(
+    target,
+    {
+      method: "GET",
+      path: `/fs/list?path=${encodeURIComponent(absPath)}`,
+      timeoutMs,
+    },
+  );
+  return data.entries ?? [];
+}
+
+export async function agentFsRead(
+  target: SessionBoxTarget,
+  input: { readonly path: string; readonly offset?: number; readonly maxBytes?: number },
+  timeoutMs = 15_000,
+): Promise<RemoteFsReadResult> {
+  const params = new URLSearchParams({ path: input.path });
+  if (input.offset !== undefined) params.set("offset", String(input.offset));
+  if (input.maxBytes !== undefined) params.set("maxBytes", String(input.maxBytes));
+  let res: RawHttpResponse;
+  try {
+    res = await requestRaw(target, {
+      method: "GET",
+      path: `/fs/read?${params.toString()}`,
+      timeoutMs,
+    });
+  } catch (cause) {
+    throw new RemoteSessionTransportError({
+      operation: "GET /fs/read",
+      boxId: target.boxId,
+      reason: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
+  }
+  if (res.status < 200 || res.status >= 300) {
+    throw new RemoteSessionTransportError({
+      operation: "GET /fs/read",
+      boxId: target.boxId,
+      status: res.status,
+      reason: res.body.toString("utf8").slice(0, 200) || `status ${res.status}`,
+    });
+  }
+  const size = Number.parseInt(String(res.headers["x-file-size"] ?? res.body.byteLength), 10);
+  const mtimeMs = Number.parseInt(String(res.headers["x-mtime-ms"] ?? "0"), 10);
+  const realPath = String(res.headers["x-real-path"] ?? input.path);
+  const truncated = String(res.headers["x-truncated"] ?? "0") === "1";
+  return {
+    bytes: res.body,
+    size: Number.isFinite(size) ? size : res.body.byteLength,
+    mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
+    realPath,
+    truncated,
+  };
+}
+
+export async function agentFsWrite(
+  target: SessionBoxTarget,
+  input: {
+    readonly path: string;
+    readonly content: Buffer | Uint8Array | string;
+    readonly mode?: number;
+  },
+  timeoutMs = 15_000,
+): Promise<{ readonly ok: boolean; readonly size: number }> {
+  const params = new URLSearchParams({ path: input.path });
+  if (input.mode !== undefined) {
+    params.set("mode", input.mode.toString(8));
+  }
+  const res = await requestRaw(target, {
+    method: "PUT",
+    path: `/fs/write?${params.toString()}`,
+    headers: { "Content-Type": "application/octet-stream" },
+    body: input.content,
+    timeoutMs,
+  });
+  if (res.status < 200 || res.status >= 300) {
+    throw new RemoteSessionTransportError({
+      operation: "PUT /fs/write",
+      boxId: target.boxId,
+      status: res.status,
+      reason: res.body.toString("utf8").slice(0, 200) || `status ${res.status}`,
+    });
+  }
+  return JSON.parse(res.body.toString("utf8")) as { readonly ok: boolean; readonly size: number };
+}
+
+export async function agentFsRm(
+  target: SessionBoxTarget,
+  input: { readonly path: string; readonly recursive?: boolean },
+  timeoutMs = 10_000,
+): Promise<{ readonly ok: boolean; readonly existed: boolean }> {
+  const params = new URLSearchParams({
+    path: input.path,
+    recursive: input.recursive ? "1" : "0",
+  });
+  const { data } = await requestJson<{ readonly ok: boolean; readonly existed: boolean }>(target, {
+    method: "DELETE",
+    path: `/fs/rm?${params.toString()}`,
+    timeoutMs,
+  });
+  return data;
+}
+
+export async function agentAntigravityProbe(
+  target: SessionBoxTarget,
+  payload: {
+    readonly profileDirectory: string;
+    readonly paths: ReadonlyArray<RemoteAntigravityProbePath>;
+  },
+  timeoutMs = 15_000,
+): Promise<ReadonlyArray<RemoteAntigravityProbeResultItem>> {
+  const { data } = await requestJson<{
+    readonly results: ReadonlyArray<RemoteAntigravityProbeResultItem>;
+  }>(target, {
+    method: "POST",
+    path: "/antigravity/probe",
+    body: payload,
+    timeoutMs,
+  });
+  return data.results ?? [];
+}
+
+export async function agentSnapshotExport(
+  target: SessionBoxTarget,
+  payload: RemoteSnapshotExportRequest,
+  timeoutMs = 180_000,
+): Promise<RemoteSnapshotExportResult> {
+  const { status, data } = await requestJson<Record<string, unknown>>(target, {
+    method: "POST",
+    path: "/snapshot/export",
+    body: payload,
+    timeoutMs,
+    allowErrorStatus: true,
+  });
+  if (status === 413 && data?.error === "snapshot_too_large") {
+    return {
+      ok: false,
+      tooLarge: true,
+      totalBytes: Number(data.totalBytes ?? 0),
+      maxBytes: Number(data.maxBytes ?? payload.maxBytes),
+      offenders: Array.isArray(data.offenders)
+        ? (data.offenders as ReadonlyArray<{ readonly path: string; readonly sizeBytes: number }>)
+        : [],
+    };
+  }
+  if (status < 200 || status >= 300 || data?.ok !== true) {
+    throw new RemoteSessionTransportError({
+      operation: "POST /snapshot/export",
+      boxId: target.boxId,
+      status,
+      reason: typeof data?.error === "string" ? data.error : `status ${status}`,
+    });
+  }
+  return {
+    ok: true,
+    sha256: String(data.sha256),
+    sizeBytes: Number(data.sizeBytes ?? 0),
+    createdAt: String(data.createdAt ?? DateTime.formatIso(DateTime.nowUnsafe())),
+    archiveB64: String(data.archiveB64 ?? ""),
+  };
+}
+
+export async function agentMediaCollect(
+  target: SessionBoxTarget,
+  paths: ReadonlyArray<string>,
+  timeoutMs = 30_000,
+): Promise<ReadonlyArray<RemoteMediaCollectFile>> {
+  if (paths.length === 0) return [];
+  const { data } = await requestJson<{ readonly files: ReadonlyArray<RemoteMediaCollectFile> }>(
+    target,
+    {
+      method: "POST",
+      path: "/media/collect",
+      body: { paths },
+      timeoutMs,
+    },
+  );
+  return data.files ?? [];
+}

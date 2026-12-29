@@ -48,6 +48,8 @@ import {
 import { createLegacyTextEncodingDetector } from "@t3tools/shared/filePreview";
 import { dedupeRemoteBranchesWithLocalMatches, refSearchMatches } from "@t3tools/shared/git";
 import { RAISE_OOM_SCORE_LINE } from "@t3tools/shared/AgentScope";
+// t4 fork (AI-770): route Session Box git commands remotely and keep background polls non-waking.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
@@ -63,6 +65,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { CHECKPOINT_REFS_PREFIX } from "./VcsDriver.ts";
 import {
+  Background as VcsProcessBackground,
   gitConfigEnv,
   serverGitConfigEnv,
   unsetInheritedRepositoryEnv,
@@ -105,6 +108,27 @@ function filterPrivateCheckpointRefs(stdout: string): string {
     return "";
   }
   return hasTrailingNewline ? `${kept.join("\n")}\n` : kept.join("\n");
+}
+
+// t4 fork (AI-770): pure JSON helpers for cached Session Box git status outside Effect.gen.
+function parseCachedGitStatus(raw: string): GitVcsDriver.GitStatusDetails | null {
+  try {
+    const parsed = JSON.parse(raw) as GitVcsDriver.GitStatusDetails;
+    if (typeof parsed === "object" && parsed !== null && typeof parsed.isRepo === "boolean") {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function serializeCachedGitStatus(details: GitVcsDriver.GitStatusDetails): string | null {
+  try {
+    return JSON.stringify(details);
+  } catch {
+    return null;
+  }
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -1730,6 +1754,158 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const appendTruncationMarker = input.appendTruncationMarker ?? false;
 
       const runGitCommand = Effect.fn("runGitCommand")(function* () {
+        // t4 fork (AI-770): route Session Box git commands over `/proc/spawn` (`cgroup: "work"`).
+        // Background git polls on stopped/hibernated boxes NEVER wake the EC2 instance.
+        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        if (Option.isSome(boxesOpt)) {
+          const remoteBox = yield* boxesOpt.value.getBoxForPath(commandInput.cwd);
+          if (remoteBox !== null && remoteBox.state !== "terminated") {
+            const isBackground =
+              (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
+            if (remoteBox.state !== "running" && isBackground) {
+              return yield* new GitCommandError({
+                ...gitCommandContext(commandInput),
+                detail:
+                  "Session box is not running; skipped background git command without waking.",
+              });
+            }
+            const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new GitCommandError({
+                    ...gitCommandContext(commandInput),
+                    detail: "Failed to wake Session Box for Git command.",
+                    cause,
+                  }),
+              ),
+            );
+            const remoteEnv: Record<string, string> = {
+              GIT_OPTIONAL_LOCKS: "0",
+            };
+            const merged = {
+              ...input.env,
+              ...serverGitConfigEnv({ ...input.env }, hostPlatform),
+            };
+            for (const [k, v] of Object.entries(merged)) {
+              if (typeof v === "string") remoteEnv[k] = v;
+            }
+            const remoteChild = yield* boxesOpt.value
+              .spawnEffectHandle(ready, {
+                command: "git",
+                args: commandInput.args,
+                cwd: commandInput.cwd,
+                env: remoteEnv,
+                cgroup: "work",
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new GitCommandError({
+                      ...gitCommandContext(commandInput),
+                      detail: "Failed to spawn remote Git process on Session Box.",
+                      cause,
+                    }),
+                ),
+              );
+            const endRemoteGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
+              effect.pipe(
+                Effect.onError(() =>
+                  Effect.forkScoped(
+                    Effect.ignore(remoteChild.kill({ forceKillAfter: "1 second" })),
+                  ),
+                ),
+              );
+            let remoteStoppedAtLimit = false;
+            const remoteStopAtLimit =
+              appendTruncationMarker && input.stopAtOutputLimit === true
+                ? Effect.suspend(() => {
+                    remoteStoppedAtLimit = true;
+                    return Effect.ignore(remoteChild.kill({ forceKillAfter: "1 second" }));
+                  })
+                : undefined;
+            const [stdout, stderr, exitCode] = yield* Effect.all(
+              [
+                endRemoteGitOnError(
+                  collectOutput(
+                    commandInput,
+                    remoteChild.stdout,
+                    maxOutputBytes,
+                    appendTruncationMarker,
+                    input.progress?.onStdoutLine,
+                    input.keepLineCallbacksAfterTruncation,
+                    remoteStopAtLimit,
+                  ),
+                ),
+                endRemoteGitOnError(
+                  collectOutput(
+                    commandInput,
+                    remoteChild.stderr,
+                    maxOutputBytes,
+                    appendTruncationMarker,
+                    input.progress?.onStderrLine,
+                    input.keepLineCallbacksAfterTruncation,
+                  ),
+                ),
+                remoteChild.exitCode.pipe(
+                  Effect.matchEffect({
+                    onSuccess: (code) =>
+                      Effect.succeed(remoteStoppedAtLimit ? ChildProcessSpawner.ExitCode(0) : code),
+                    onFailure: (cause) =>
+                      remoteStoppedAtLimit
+                        ? Effect.succeed(ChildProcessSpawner.ExitCode(0))
+                        : Effect.fail(
+                            new GitCommandError({
+                              ...gitCommandContext(commandInput),
+                              detail: "Failed to read remote Git process exit code.",
+                              cause,
+                            }),
+                          ),
+                  }),
+                ),
+                input.stdin === undefined
+                  ? Effect.void
+                  : endRemoteGitOnError(
+                      Stream.run(
+                        typeof input.stdin === "string"
+                          ? Stream.encodeText(Stream.make(input.stdin))
+                          : Stream.make(input.stdin),
+                        remoteChild.stdin,
+                      ).pipe(
+                        Effect.mapError(
+                          (cause) =>
+                            new GitCommandError({
+                              ...gitCommandContext(commandInput),
+                              detail: "Failed to write remote Git process input.",
+                              cause,
+                            }),
+                        ),
+                      ),
+                    ),
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(Effect.map(([out, err, code]) => [out, err, code] as const));
+
+            if (!input.allowNonZeroExit && exitCode !== 0) {
+              const reason = classifyGitFailure(stderr.text);
+              return yield* new GitCommandError({
+                ...gitCommandContext(commandInput),
+                ...(reason === null ? {} : { reason }),
+                detail: gitFailureDetail(reason),
+                exitCode,
+                stdoutLength: stdout.text.length,
+                stderrLength: stderr.text.length,
+              });
+            }
+            return {
+              exitCode,
+              stdout: stdout.text,
+              stderr: stderr.text,
+              stdoutTruncated: stdout.truncated,
+              stderrTruncated: stderr.truncated,
+            } satisfies GitVcsDriver.ExecuteGitResult;
+          }
+        }
+
         // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
         const prePush =
           input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
@@ -2961,13 +3137,39 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return result.exitCode === 0 ? normalizeWorktreeRootOutput(cwd, output) : null;
   });
 
-  const readCurrentBranch = (operation: string, cwd: string) =>
-    executeGit(operation, cwd, ["symbolic-ref", "--quiet", "HEAD"], {
+  // t4 fork (AI-770): non-waking lookup for stopped/hibernated Session Boxes.
+  const getNonRunningRemoteBox = Effect.fn("GitVcsDriver.getNonRunningRemoteBox")(function* (
+    cwd: string,
+  ) {
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isNone(boxesOpt)) return null;
+    const box = yield* boxesOpt.value.getBoxForPath(cwd);
+    if (box === null || box.state === "running") return null;
+    return box;
+  });
+
+  const cachedRemoteBranch = (box: {
+    readonly branch: string | null;
+    readonly cachedGitStatusJson: string | null;
+  }): string | null =>
+    (box.cachedGitStatusJson ? parseCachedGitStatus(box.cachedGitStatusJson)?.branch : null) ??
+    box.branch;
+
+  const readCurrentBranch = Effect.fn("GitVcsDriver.readCurrentBranch")(function* (
+    operation: string,
+    cwd: string,
+  ) {
+    const isBackground = (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
+    if (isBackground) {
+      const box = yield* getNonRunningRemoteBox(cwd);
+      if (box !== null) return cachedRemoteBranch(box);
+    }
+    const result = yield* executeGit(operation, cwd, ["symbolic-ref", "--quiet", "HEAD"], {
       timeoutMs: 5_000,
       allowNonZeroExit: true,
-    }).pipe(
-      Effect.map((result) => (result.exitCode === 0 ? branchNameFromHeadRef(result.stdout) : null)),
-    );
+    });
+    return result.exitCode === 0 ? branchNameFromHeadRef(result.stdout) : null;
+  });
 
   const resolveRepositoryPathsUncached = Effect.fn("resolveRepositoryPathsUncached")(function* (
     cwd: string,
@@ -3207,6 +3409,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const readBranchPickerRefs = Effect.fn("GitVcsDriver.readBranchPickerRefs")(
     function* (cwd: string) {
+      if ((yield* getNonRunningRemoteBox(cwd)) !== null) return null;
       // show-ref checks that every object exists, even for private checkpoints we discard.
       // Git 2.45+ can enumerate HEAD and refs together without opening their objects.
       const includeRootRefs = yield* gitAtLeast(cwd, 45);
@@ -3279,6 +3482,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     "GitVcsDriver.readRefSnapshot",
   )(
     function* (cwd, refs) {
+      if ((yield* getNonRunningRemoteBox(cwd)) !== null) return null;
       const gitCommonDir = yield* resolveGitCommonDir(cwd);
       const localRefs = refs ?? (yield* readBranchPickerRefs(cwd));
       const worktrees =
@@ -4471,6 +4675,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     "GitVcsDriver.readStatusPoll",
   )(
     function* (cwd, branch, refreshUpstream) {
+      if ((yield* getNonRunningRemoteBox(cwd)) !== null) return null;
       if (refreshUpstream) {
         yield* refreshStatusUpstreamIfStale(
           cwd,
@@ -5064,10 +5269,61 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
+  // t4 fork (AI-770): non-waking cached status fallback for stopped/hibernated Session Boxes.
+  const cachedOrEmptyRemoteStatus = Effect.fn("GitVcsDriver.cachedOrEmptyRemoteStatus")(function* (
+    cwd: string,
+  ) {
+    const box = yield* getNonRunningRemoteBox(cwd);
+    if (box === null) return null;
+    if (box.cachedGitStatusJson) {
+      const parsed = parseCachedGitStatus(box.cachedGitStatusJson);
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+    return {
+      isRepo: true,
+      hasOriginRemote: true,
+      isDefaultBranch: false,
+      branch: box.branch,
+      upstreamRef: null,
+      hasWorkingTreeChanges: false,
+      workingTree: {
+        rootPath: box.worktreePath,
+        files: [],
+        insertions: 0,
+        deletions: 0,
+      },
+      hasUpstream: false,
+      aheadCount: 0,
+      behindCount: 0,
+      aheadOfDefaultCount: 0,
+    } satisfies GitVcsDriver.GitStatusDetails;
+  });
+
+  const persistRemoteGitStatus = Effect.fn("GitVcsDriver.persistRemoteGitStatus")(function* (
+    cwd: string,
+    details: GitVcsDriver.GitStatusDetails,
+  ) {
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isNone(boxesOpt)) return;
+    const box = yield* boxesOpt.value.getBoxForPath(cwd);
+    if (box !== null && box.state === "running") {
+      const serialized = serializeCachedGitStatus(details);
+      if (serialized !== null) {
+        yield* boxesOpt.value.updateCachedGitStatus(box.boxId, serialized);
+      }
+    }
+  });
+
   const statusDetailsLocal: GitVcsDriver.GitVcsDriver["Service"]["statusDetailsLocal"] = Effect.fn(
     "statusDetailsLocal",
   )(function* (cwd, options) {
-    return yield* readStatusDetailsLocal(cwd, options);
+    const cached = yield* cachedOrEmptyRemoteStatus(cwd);
+    if (cached !== null) return cached;
+    const details = yield* readStatusDetailsLocal(cwd, options);
+    yield* persistRemoteGitStatus(cwd, details);
+    return details;
   });
 
   const refreshStatusUpstream = (cwd: string) =>
@@ -5082,12 +5338,31 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const statusDetails: GitVcsDriver.GitVcsDriver["Service"]["statusDetails"] = Effect.fn(
     "statusDetails",
   )(function* (cwd, options) {
+    const cached = yield* cachedOrEmptyRemoteStatus(cwd);
+    if (cached !== null) return cached;
     yield* refreshStatusUpstream(cwd);
-    return yield* readStatusDetailsLocal(cwd, options);
+    const details = yield* readStatusDetailsLocal(cwd, options);
+    yield* persistRemoteGitStatus(cwd, details);
+    return details;
   });
 
   const statusDetailsRemote: GitVcsDriver.GitVcsDriver["Service"]["statusDetailsRemote"] =
     Effect.fn("statusDetailsRemote")(function* (cwd, options) {
+      const cached = yield* cachedOrEmptyRemoteStatus(cwd);
+      if (cached !== null) {
+        return {
+          isRepo: cached.isRepo,
+          hasPrimaryRemote: cached.hasOriginRemote,
+          defaultBranch: null,
+          isDefaultBranch: cached.isDefaultBranch,
+          branch: cached.branch,
+          upstreamRef: cached.upstreamRef,
+          hasUpstream: cached.hasUpstream,
+          aheadCount: cached.aheadCount,
+          behindCount: cached.behindCount,
+          aheadOfDefaultCount: cached.aheadOfDefaultCount,
+        } satisfies GitVcsDriver.GitRemoteStatusDetails;
+      }
       return yield* readStatusDetailsRemote(
         cwd,
         options?.refreshUpstream !== false,
@@ -11344,6 +11619,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     execute,
     status,
     readCurrentBranch: Effect.fnUntraced(function* (cwd) {
+      const box = yield* getNonRunningRemoteBox(cwd);
+      if (box !== null) return cachedRemoteBranch(box);
       return yield* readCurrentBranch("GitVcsDriver.readCurrentBranch", cwd);
     }),
     statusDetails,
@@ -11351,6 +11628,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     statusDetailsRemote,
     readStatusPoll,
     readStatusRefreshRefs: Effect.fnUntraced(function* (cwd) {
+      if ((yield* getNonRunningRemoteBox(cwd)) !== null) return null;
       const refs = yield* readBranchPickerRefs(cwd);
       // A full refresh skips readRefSnapshot on failure, but the client still reloads the list.
       if (refs === null) {

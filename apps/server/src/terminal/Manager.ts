@@ -63,6 +63,8 @@ import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+// t4 fork (AI-770): route Session Box terminals via remote PTY (`/proc/spawn` + `t4-stdio/1`).
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Latch from "effect/Latch";
@@ -3126,6 +3128,26 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   });
 
   const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (cwd: string) {
+    // t4 fork (AI-770): validate Session Box cwd via remote `/fs/stat` instead of local mserv fs.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox = yield* boxesOpt.value.getBoxForPath(cwd);
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        yield* boxesOpt.value
+          .ensureBoxReady(remoteBox.boxId)
+          .pipe(Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })));
+        const remoteStat = yield* boxesOpt.value
+          .fsStat(remoteBox, cwd, { wakeIfStopped: true })
+          .pipe(Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })));
+        if (remoteStat === null || !remoteStat.exists) {
+          return yield* new TerminalCwdNotFoundError({ cwd });
+        }
+        if (remoteStat.type !== "dir") {
+          return yield* new TerminalCwdNotDirectoryError({ cwd });
+        }
+        return;
+      }
+    }
     const stat = fileSystem.stat(cwd).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
@@ -3447,6 +3469,39 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         survivesRestart: true,
       })
       .pipe(withShellPreparationTimeout);
+
+    // t4 fork (AI-770): spawn interactive PTY on Session Box when terminal cwd belongs to one.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox =
+        (yield* boxesOpt.value.getBoxForPath(session.cwd)) ??
+        (yield* boxesOpt.value.getBoxForThread(session.threadId));
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new PtyAdapter.PtySpawnError({
+                adapter: "t4-session-box",
+                shell: "/bin/bash",
+                cause,
+              }),
+          ),
+        );
+        const remoteProcess = yield* boxesOpt.value.spawnPtyProcess(ready, {
+          shell: "/bin/bash",
+          args: ["-l"],
+          cwd: session.cwd,
+          cols: session.cols,
+          rows: session.rows,
+          env: spawnEnv,
+        });
+        return {
+          process: remoteProcess,
+          shell: "/bin/bash",
+          shellLabel: "bash (session-box)",
+        };
+      }
+    }
 
     const attempt = yield* Effect.result(
       options.ptyAdapter.spawn({

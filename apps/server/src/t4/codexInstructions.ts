@@ -137,6 +137,17 @@ function readModelsCacheTemplates(cachePath: string): ReadonlyMap<string, string
   }
 }
 
+const DEFAULT_REMOTE_SECRETS_DIR = "/run/t4-secrets";
+
+function isRemoteSessionBoxCodexHome(resolvedCodexHome: string, env: NodeJS.ProcessEnv): boolean {
+  const roots = [DEFAULT_REMOTE_SECRETS_DIR];
+  const configured = env.T4_SECRETS_DIR?.trim();
+  if (configured) roots.push(NodePath.resolve(configured));
+  return roots.some(
+    (root) => resolvedCodexHome === root || resolvedCodexHome.startsWith(`${root}${NodePath.sep}`),
+  );
+}
+
 export function loadCleanedCodexBaseInstructions(input: {
   readonly model?: string | null | undefined;
   readonly codexHome?: string | null | undefined;
@@ -147,9 +158,14 @@ export function loadCleanedCodexBaseInstructions(input: {
   const env = input.env ?? process.env;
   const defaultHome = NodePath.join(env.HOME?.trim() || NodeOS.homedir(), ".codex");
   const codexHome = input.codexHome?.trim() || env.CODEX_HOME?.trim() || defaultHome;
+  const resolvedCodexHome = NodePath.resolve(codexHome);
+  const resolvedDefaultHome = NodePath.resolve(defaultHome);
+  const canFallbackToDefault =
+    resolvedCodexHome !== resolvedDefaultHome &&
+    (NodeFS.existsSync(codexHome) || isRemoteSessionBoxCodexHome(resolvedCodexHome, env));
   const templates =
     readModelsCacheTemplates(NodePath.join(codexHome, "models_cache.json")) ??
-    (NodePath.resolve(codexHome) !== NodePath.resolve(defaultHome) && NodeFS.existsSync(codexHome)
+    (canFallbackToDefault
       ? readModelsCacheTemplates(NodePath.join(defaultHome, "models_cache.json"))
       : undefined);
   const template = templates?.get(model);

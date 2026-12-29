@@ -14,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -82,6 +83,14 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
+// t4 fork (AI-770): batched remote `/antigravity/probe` support for Session Boxes.
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
+import {
+  probeAntigravityBackgroundActivity,
+  probeAntigravityChildrenAtWork,
+  probeAntigravityExecutedModel,
+  probeAntigravityPendingReply,
+} from "../../t4/remote/antigravityRemoteProbe.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
@@ -164,12 +173,28 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly sessionBoxes?: T4SessionBoxManager.T4SessionBoxManager["Service"];
 }
 
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
+  // t4 fork (AI-770): remember which cwd owns each native Antigravity sessionId for remote probes.
+  const sessionCwdByNativeId = new Map<string, string>();
+  const resolveRemoteSessionBox = Effect.fn("AntigravityAdapter.resolveRemoteSessionBox")(
+    function* (sessionId: string) {
+      const boxesOpt =
+        options.sessionBoxes !== undefined
+          ? Option.some(options.sessionBoxes)
+          : yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return null;
+      const cwd = sessionCwdByNativeId.get(sessionId);
+      if (!cwd) return null;
+      const box = yield* boxesOpt.value.getBoxForPath(cwd);
+      return box !== null && box.state === "running" ? { manager: boxesOpt.value, box } : null;
+    },
+  );
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -364,14 +389,29 @@ export function makeAntigravityAcpAdapterFlavor(
             }
             return yield* runtime.start();
           },
-          Effect.tap(
-            (started) =>
-              options.onSessionStarted?.(started, input.cwd, {
-                resumed:
-                  input.resumeSessionId !== undefined &&
-                  started.sessionId === input.resumeSessionId,
-              }) ?? Effect.void,
-          ),
+          Effect.tap((started) => {
+            // t4 fork (AI-770): track native sessionId -> cwd & snapshot metadata for Session Boxes.
+            sessionCwdByNativeId.set(started.sessionId, input.cwd);
+            const recordMeta =
+              options.sessionBoxes !== undefined && threadId !== undefined
+                ? options.sessionBoxes.setSessionMetadata(threadId, {
+                    provider: "antigravity",
+                    nativeSessionId: started.sessionId,
+                    ...(profileDirectory !== undefined
+                      ? { antigravityProfileDir: profileDirectory }
+                      : {}),
+                  })
+                : Effect.void;
+            return recordMeta.pipe(
+              Effect.andThen(
+                options.onSessionStarted?.(started, input.cwd, {
+                  resumed:
+                    input.resumeSessionId !== undefined &&
+                    started.sessionId === input.resumeSessionId,
+                }) ?? Effect.void,
+              ),
+            );
+          }),
         ),
       } satisfies typeof runtime;
     },
@@ -459,14 +499,20 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
     sessionModeForPolicy: (policy) => antigravityPermissionMode(policy.runtimeMode),
     runtimeModeForSessionMode: antigravityRuntimeModeForSessionMode,
     clientFileSystem: {
-      readTextFile: (request, cwd, extraRoots) =>
-        readAntigravityClientTextFile({
+      readTextFile: (request, cwd, extraRoots) => {
+        const read = readAntigravityClientTextFile({
           fileSystem: options.fileSystem,
           path: options.path,
           cwd,
           allowedRoots: antigravityClientFileRoots(cwd, extraRoots),
           request,
-        }),
+        });
+        return options.sessionBoxes === undefined
+          ? read
+          : read.pipe(
+              Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, options.sessionBoxes),
+            );
+      },
     },
     permissionDisposition: antigravityPermissionDisposition,
     approvalOptions: antigravityApprovalOptions,
@@ -498,7 +544,19 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
           // Verify silent prompts shortly after usage_update closes a reply instead of waiting 15m.
           unsettledReplyVerifyGrace: "10 seconds",
           watchPromptOutcome: (sessionId, turnStart) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? Effect.succeed(
+                      (
+                        _result: Parameters<
+                          Effect.Success<ReturnType<typeof watchAntigravityPromptOutcome>>
+                        >[0],
+                      ) => Effect.undefined,
+                    )
+                  : watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
+              ),
+            ),
           subagentsOutlivingPrompt: ({
             sessionId,
             nativeTaskIds,
@@ -506,17 +564,38 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
             parkedChildrenOnly,
             parkedTaskIds,
           }) =>
-            readAntigravityChildrenAtWork({
-              profileDirectory,
-              rootSessionId: sessionId,
-              toolCallIds: nativeTaskIds,
-              ...(childSessionIds === undefined ? {} : { childSessionIds }),
-              ...(parkedChildrenOnly === undefined ? {} : { parkedChildrenOnly }),
-              ...(parkedTaskIds === undefined ? {} : { parkedTaskIds }),
-            }),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? probeAntigravityChildrenAtWork(
+                      remote.manager,
+                      remote.box,
+                      profileDirectory,
+                      sessionId,
+                      nativeTaskIds,
+                    )
+                  : readAntigravityChildrenAtWork({
+                      profileDirectory,
+                      rootSessionId: sessionId,
+                      toolCallIds: nativeTaskIds,
+                      ...(childSessionIds === undefined ? {} : { childSessionIds }),
+                      ...(parkedChildrenOnly === undefined ? {} : { parkedChildrenOnly }),
+                      ...(parkedTaskIds === undefined ? {} : { parkedTaskIds }),
+                    }),
+              ),
+            ),
           toolMayChangeOutlivingSubagents: antigravityToolMayChangeOutlivingSubagents,
           outlivingSubagentsAtWork: ({ sessionId }) =>
-            readAntigravityDetachedChildrenAtWork({ profileDirectory, rootSessionId: sessionId }),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? Effect.succeed([])
+                  : readAntigravityDetachedChildrenAtWork({
+                      profileDirectory,
+                      rootSessionId: sessionId,
+                    }),
+              ),
+            ),
           readSubagentTranscript: ({
             sessionId,
             nativeTaskId,
@@ -525,28 +604,67 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
             siblings,
             finalize,
           }) =>
-            readAntigravitySubagentTranscript({
-              profileDirectory,
-              rootSessionId: sessionId,
-              nativeTaskId,
-              childSessionId,
-              launch,
-              siblings,
-              finalize,
-            }),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? Effect.succeed({ entries: [] })
+                  : readAntigravitySubagentTranscript({
+                      profileDirectory,
+                      rootSessionId: sessionId,
+                      nativeTaskId,
+                      childSessionId,
+                      launch,
+                      siblings,
+                      finalize,
+                    }),
+              ),
+            ),
           hasPendingReply: (sessionId: string) =>
-            readAntigravityPendingReply({
-              profileDirectory,
-              sessionId,
-            }),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? probeAntigravityPendingReply(
+                      remote.manager,
+                      remote.box,
+                      profileDirectory,
+                      sessionId,
+                    )
+                  : readAntigravityPendingReply({
+                      profileDirectory,
+                      sessionId,
+                    }),
+              ),
+            ),
           readPromptBackgroundActivity: (sessionId: string, agentStartedAt: number) =>
-            readAntigravityPromptBackgroundActivity({
-              profileDirectory,
-              rootSessionId: sessionId,
-              agentStartedAt,
-            }),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? probeAntigravityBackgroundActivity(
+                      remote.manager,
+                      remote.box,
+                      profileDirectory,
+                      sessionId,
+                    )
+                  : readAntigravityPromptBackgroundActivity({
+                      profileDirectory,
+                      rootSessionId: sessionId,
+                      agentStartedAt,
+                    }),
+              ),
+            ),
           executedModel: (sessionId: string) =>
-            readAntigravityExecutedModel({ profileDirectory, sessionId }),
+            resolveRemoteSessionBox(sessionId).pipe(
+              Effect.flatMap((remote) =>
+                remote !== null
+                  ? probeAntigravityExecutedModel(
+                      remote.manager,
+                      remote.box,
+                      profileDirectory,
+                      sessionId,
+                    )
+                  : readAntigravityExecutedModel({ profileDirectory, sessionId }),
+              ),
+            ),
         }),
   };
 }
@@ -554,11 +672,15 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
 export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(function* (
   options: AntigravityAdapterOptions,
 ) {
+  const sessionBoxes = Option.getOrUndefined(
+    yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
+  );
   const services: AntigravityFlavorServices = {
     random: yield* SecureRandom.SecureRandom,
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    ...(sessionBoxes !== undefined ? { sessionBoxes } : {}),
   };
   return yield* makeAcpAdapter({
     instanceId: options.instanceId,

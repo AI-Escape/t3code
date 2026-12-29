@@ -68,6 +68,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
+// t4 fork (AI-770): provision/attach remote Session Boxes on opted-in worktree launches.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -761,6 +763,7 @@ const make = Effect.gen(function* () {
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
     let createdTaskFolder: string | null = null;
+    let createdSessionBoxId: string | null = null;
     let setupTerminalId: string | null = null;
     let workspaceRecorded = false;
     let workspaceReleased = false;
@@ -851,6 +854,17 @@ const make = Effect.gen(function* () {
         input.workspaceStrategy.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
           : null;
+      // t4 fork (AI-770): attach existing_worktree / child thread to owning Session Box (refcounted).
+      const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (
+        Option.isSome(sessionBoxesOpt) &&
+        input.workspaceStrategy.type === "existing_worktree" &&
+        worktreePath !== null
+      ) {
+        yield* sessionBoxesOpt.value
+          .attachThreadToWorktree({ threadId, worktreePath })
+          .pipe(Effect.ignore);
+      }
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
       const branchName =
         reused === undefined &&
@@ -864,7 +878,154 @@ const make = Effect.gen(function* () {
             ).pipe(Effect.forkIn(preparationScope))
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
-      if (input.workspaceStrategy.type === "worktree") {
+      // t4 fork (AI-770): provision remote Session Box for opted-in `worktree` launches (never creating
+      // a local /t3/worktrees/<slug> folder on mserv). `root` launches always stay local.
+      const useRemoteSessionBox =
+        input.workspaceStrategy.type === "worktree" &&
+        Option.isSome(sessionBoxesOpt) &&
+        sessionBoxesOpt.value.isProjectOptedIn(project);
+      if (useRemoteSessionBox && input.workspaceStrategy.type === "worktree") {
+        const manager = sessionBoxesOpt.value;
+        if (runId !== null) {
+          yield* threads
+            .dispatch({
+              type: "prepared-run.progress",
+              commandId: CommandId.make(`${input.commandId}:progress:worktree`),
+              threadId,
+              runId,
+              phase: "worktree",
+            })
+            .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+        }
+        const worktreesDir = manager.getConfig().worktreesDir;
+        const rawSlug = (branch ?? threadId)
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 60);
+        const baseSlug = rawSlug.length > 0 ? rawSlug : `session-${threadId.slice(0, 8)}`;
+        let chosenSlug = baseSlug;
+        let chosenWorktreePath = path.join(worktreesDir, chosenSlug);
+        const existingAtBase = yield* manager.getBoxForPath(chosenWorktreePath);
+        if (existingAtBase !== null && existingAtBase.state !== "terminated") {
+          let found = false;
+          for (let attempt = 2; attempt <= 20; attempt += 1) {
+            const candidateSlug = `${baseSlug.slice(0, 54)}-${attempt}`;
+            const candidatePath = path.join(worktreesDir, candidateSlug);
+            const occupied = yield* manager.getBoxForPath(candidatePath);
+            if (occupied === null || occupied.state === "terminated") {
+              chosenSlug = candidateSlug;
+              chosenWorktreePath = candidatePath;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            const shortSuffix =
+              threadId
+                .replace(/[^a-z0-9]/gi, "")
+                .slice(-8)
+                .toLowerCase() || "alt";
+            chosenSlug = `${baseSlug.slice(0, 50)}-${shortSuffix}`;
+            chosenWorktreePath = path.join(worktreesDir, chosenSlug);
+          }
+        }
+        const ready = yield* manager
+          .provisionBoxForThread({
+            threadId,
+            projectId: project.id,
+            slug: chosenSlug,
+            branch,
+            worktreePath: chosenWorktreePath,
+          })
+          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        createdSessionBoxId = ready.box.boxId;
+        const baseRef = input.workspaceStrategy.baseRef;
+        let startRef = baseRef;
+        if (input.workspaceStrategy.startFromOrigin === true) {
+          yield* setupTracker.stageStatus(threadId, "fetch", "running");
+          const fetchResult = yield* manager
+            .runCommand(ready.box.boxId, {
+              command: "git",
+              args: ["fetch", "--prune", "origin"],
+              cwd: project.workspaceRoot,
+              cgroup: "work",
+              timeoutMs: 60_000,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          const fetchOk = fetchResult !== null && !fetchResult.timedOut && fetchResult.code === 0;
+          yield* setupTracker.stageStatus(threadId, "fetch", fetchOk ? "done" : "skipped");
+          if (baseRef !== "HEAD" && !/^[0-9a-f]{7,40}$/i.test(baseRef)) {
+            const originCandidate =
+              baseRef.startsWith("origin/") || baseRef.startsWith("refs/remotes/origin/")
+                ? baseRef
+                : `origin/${baseRef.replace(/^refs\/heads\//, "")}`;
+            const verifiedOrigin = yield* manager
+              .runCommand(ready.box.boxId, {
+                command: "git",
+                args: ["rev-parse", "--verify", "--quiet", `${originCandidate}^{commit}`],
+                cwd: project.workspaceRoot,
+                cgroup: "work",
+                timeoutMs: 15_000,
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (verifiedOrigin !== null && !verifiedOrigin.timedOut && verifiedOrigin.code === 0) {
+              startRef = originCandidate;
+            }
+          }
+        } else {
+          yield* setupTracker.stageStatus(threadId, "fetch", "skipped");
+        }
+        yield* setupTracker.stageStatus(threadId, "checkout", "running");
+        const addArgs =
+          branch !== null
+            ? ["worktree", "add", "-B", branch, ready.box.worktreePath, startRef]
+            : ["worktree", "add", "--detach", ready.box.worktreePath, startRef];
+        const checkoutResult = yield* manager
+          .runCommand(ready.box.boxId, {
+            command: "git",
+            args: addArgs,
+            cwd: project.workspaceRoot,
+            cgroup: "work",
+            timeoutMs: 120_000,
+          })
+          .pipe(
+            Effect.tapError(() =>
+              manager.terminateBox(ready.box.boxId).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    createdSessionBoxId = null;
+                  }),
+                ),
+                Effect.ignore,
+              ),
+            ),
+            Effect.mapError(mapError(input, "provision-worktree", threadId)),
+          );
+        if (checkoutResult === null || checkoutResult.timedOut || checkoutResult.code !== 0) {
+          yield* manager.terminateBox(ready.box.boxId).pipe(Effect.ignore);
+          createdSessionBoxId = null;
+          return yield* mapError(
+            input,
+            "provision-worktree",
+            threadId,
+          )(checkoutResult?.stderr.trim() || "Failed to create git worktree on Session Box.");
+        }
+        worktreePath = ready.box.worktreePath;
+        createdWorktreePath = worktreePath;
+        createdBranch = branch;
+        yield* setupTracker.update(threadId, (snapshot) => ({
+          ...snapshot,
+          worktreePath,
+          branch,
+          stages: snapshot.stages.map((stage) =>
+            stage.id === "submodules" && stage.status === "pending"
+              ? { ...stage, status: "skipped", detail: "none" }
+              : stage,
+          ),
+        }));
+        yield* setupTracker.stageStatus(threadId, "checkout", "done");
+      } else if (input.workspaceStrategy.type === "worktree") {
         const taskPlan = yield* taskFolders
           .plan({
             projectId: project.id,
@@ -1456,12 +1617,53 @@ const make = Effect.gen(function* () {
               .pipe(Effect.ignore);
           if (
             tracked &&
-            createdWorktreePath &&
+            (createdWorktreePath || createdSessionBoxId) &&
             ((cancelled && !workspaceReleased) || !workspaceRecorded)
           ) {
             if (branchRename !== null) yield* Fiber.interrupt(branchRename);
             yield* stopBranchName;
+            const rollbackBoxesOpt = yield* Effect.serviceOption(
+              T4SessionBoxManager.T4SessionBoxManager,
+            );
             const removedPath = createdWorktreePath;
+            const rollbackBoxId =
+              createdSessionBoxId ??
+              (Option.isSome(rollbackBoxesOpt) && removedPath !== null
+                ? ((yield* rollbackBoxesOpt.value.getBoxForPath(removedPath))?.boxId ?? null)
+                : null);
+            if (rollbackBoxId !== null && Option.isSome(rollbackBoxesOpt)) {
+              yield* Effect.gen(function* () {
+                if (removedPath !== null && (yield* worktreeIsShared(removedPath, threadId))) {
+                  yield* rollbackBoxesOpt.value.detachThread(threadId);
+                  return;
+                }
+                yield* rollbackBoxesOpt.value.terminateBox(rollbackBoxId);
+                if (removedPath !== null) {
+                  yield* threads
+                    .dispatch({
+                      type: "thread.metadata.update",
+                      commandId: CommandId.make(`${input.commandId}:cancel-workspace`),
+                      threadId,
+                      expectedWorktreePath: workspaceRecorded ? removedPath : null,
+                      worktreePath: null,
+                      branch: null,
+                    })
+                    .pipe(Effect.ignore);
+                }
+              }).pipe(
+                Effect.catchCause((removeCause) =>
+                  Effect.logWarning("Failed to terminate an abandoned Session Box", {
+                    commandId: input.commandId,
+                    threadId,
+                    boxId: rollbackBoxId,
+                    path: removedPath,
+                    cause: removeCause,
+                  }),
+                ),
+              );
+              return;
+            }
+            if (removedPath === null) return;
             const removedBranch = createdBranch;
             const removedTaskFolder = createdTaskFolder;
             const remove = Effect.suspend(

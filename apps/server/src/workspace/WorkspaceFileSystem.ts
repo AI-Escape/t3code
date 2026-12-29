@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
@@ -30,6 +31,8 @@ import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
+// t4 fork (AI-770): remote Session Box `/fs/*` routing for WorkspaceFileSystem.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
 // Reading a file whose bytes never arrive (macOS evicted it to iCloud and the sync is stalled) holds a
@@ -214,6 +217,23 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
+    // t4 fork (AI-770): check Session Box metadata without waking stopped boxes.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox = yield* boxesOpt.value.getBoxForPath(expandedPath);
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        const remoteStat = yield* boxesOpt.value
+          .fsStat(remoteBox, expandedPath, { wakeIfStopped: false })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (remoteStat === null || !remoteStat.exists) return null;
+        if (remoteStat.type === "dir") return { kind: "directory" } as const;
+        if (remoteStat.type !== "file") return { kind: "other" } as const;
+        return {
+          kind: "file",
+          byteLength: Number(remoteStat.size ?? 0),
+        } satisfies FilesystemEntryMetadata;
+      }
+    }
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
@@ -424,6 +444,106 @@ export const make = Effect.gen(function* () {
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
   )(function* (input) {
+    // t4 fork (AI-770): read files on remote Session Box via `/fs/stat` + `/fs/read`.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox =
+        (yield* boxesOpt.value.getBoxForPath(input.cwd)) ??
+        (path.isAbsolute(input.relativePath)
+          ? yield* boxesOpt.value.getBoxForPath(input.relativePath)
+          : null);
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        const resolved = path.isAbsolute(input.relativePath)
+          ? path.resolve(input.relativePath)
+          : (yield* workspacePaths.resolveRelativePathWithinRoot({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+            })).absolutePath;
+        const stat = yield* boxesOpt.value.fsStat(remoteBox, resolved).pipe(
+          Effect.mapError(
+            (cause) =>
+              new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: resolved,
+                operationPath: resolved,
+                operation: "stat",
+                cause,
+              }),
+          ),
+        );
+        if (stat === null || !stat.exists) {
+          if (input.allowMissing === true) {
+            return {
+              relativePath: input.relativePath,
+              contents: "",
+              byteLength: 0,
+              truncated: false,
+              exists: false,
+            };
+          }
+          return yield* new WorkspaceFileSystemOperationError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: resolved,
+            operationPath: resolved,
+            operation: "open",
+            cause: Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
+          });
+        }
+        if (stat.type !== "file") {
+          return yield* new WorkspacePathNotFileError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: resolved,
+          });
+        }
+        const readRes = yield* boxesOpt.value
+          .fsRead(remoteBox, { path: resolved, offset: 0, maxBytes: PROJECT_READ_FILE_MAX_BYTES })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new WorkspaceFileSystemOperationError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                  resolvedPath: resolved,
+                  operationPath: resolved,
+                  operation: "read",
+                  cause,
+                }),
+            ),
+          );
+        if (readRes === null) {
+          return {
+            relativePath: input.relativePath,
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          };
+        }
+        const binaryFileError = () =>
+          new WorkspaceBinaryFileError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: resolved,
+          });
+        if (readRes.bytes.includes(0)) return yield* binaryFileError();
+        const truncated = readRes.truncated || readRes.size > PROJECT_READ_FILE_MAX_BYTES;
+        const contents = yield* Effect.try({
+          try: () =>
+            new TextDecoder("utf-8", { fatal: true }).decode(readRes.bytes, { stream: truncated }),
+          catch: binaryFileError,
+        });
+        return {
+          relativePath: input.relativePath,
+          contents,
+          byteLength: truncated ? readRes.size : readRes.bytes.byteLength,
+          truncated,
+        };
+      }
+    }
+
     const target = yield* resolveReadTarget(input);
     const absentResult = {
       relativePath: target.relativePath,
@@ -649,6 +769,42 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
+    // t4 fork (AI-770): write files on remote Session Box via `/fs/write`.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox = yield* boxesOpt.value.getBoxForPath(input.cwd);
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        const target = yield* workspacePaths.resolveRelativePathWithinRoot({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+        });
+        if (target.absolutePath.split(path.sep).some(isGitMetadataName)) {
+          return yield* new WorkspaceFilePathEscapeError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedWorkspaceRoot: input.cwd,
+            resolvedPath: target.absolutePath,
+          });
+        }
+        yield* boxesOpt.value
+          .fsWrite(remoteBox, { path: target.absolutePath, content: input.contents })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new WorkspaceFileSystemOperationError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                  resolvedPath: target.absolutePath,
+                  operationPath: target.absolutePath,
+                  operation: "write-file",
+                  cause,
+                }),
+            ),
+          );
+        return { relativePath: target.relativePath };
+      }
+    }
+
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;

@@ -27,6 +27,8 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
+// t4 fork (AI-770): remote Session Box worktrees live on EC2, not on mserv local disk.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
   "WorktreeRecreateError",
@@ -113,6 +115,12 @@ export const makeFindRemovedWorktree = Effect.fn("makeFindRemovedWorktree")(func
   ) {
     const { worktreePath } = thread;
     if (worktreePath === null || thread.branch === null) return Option.none<string>();
+    // t4 fork (AI-770): Session Box worktrees live remotely; never treat them as removed local folders.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const box = yield* boxesOpt.value.getBoxForPath(worktreePath);
+      if (box !== null && box.state !== "terminated") return Option.none<string>();
+    }
     const taskFolder = yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null));
     if (taskFolder === null) {
       return (yield* isRemoved(worktreePath)) ? Option.some(worktreePath) : Option.none<string>();
@@ -313,6 +321,26 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   return Effect.fn("restoreMissingWorktree")(function* (thread: WorktreeThread) {
     const { worktreePath, branch } = thread;
     if (worktreePath === null) return;
+    // t4 fork (AI-770): wake/hydrate Session Box instead of recreating a local worktree on mserv.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const remoteBox =
+        (yield* boxesOpt.value.getBoxForThread(thread.id)) ??
+        (yield* boxesOpt.value.getBoxForPath(worktreePath));
+      if (remoteBox !== null && remoteBox.state !== "terminated") {
+        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new WorktreeRecreateError({
+                worktreePath,
+                branch: branch ?? remoteBox.branch ?? "HEAD",
+                cause,
+              }),
+          ),
+        );
+        return;
+      }
+    }
     if (branch === null) return yield* recreateScratchFolder(thread, worktreePath);
     // A task folder can miss one repository's worktree while the thread's own folder is there.
     const taskFolder = yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null));

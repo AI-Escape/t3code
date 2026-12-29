@@ -58,6 +58,8 @@ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 // t4 fork (AI-698): classify unrecognized finite commands for delegated child settlement grace.
 import { isNonDaemonBackgroundTask } from "../t4/autoAwait.ts";
+// t4 fork (AI-770, AI-771): Session Box aware settle script & termination.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt">;
 
@@ -940,20 +942,28 @@ export const make = Effect.gen(function* () {
       if (heldIn !== undefined && heldIn !== worktreePath) return yield* dequeue;
       // A move drops the queued row in its own write; a waiting run still finds it in memory.
       if (!(yield* pendingSettleScripts.isPersisted(threadId))) return yield* dequeue;
-      if (!(yield* fileSystem.exists(worktreePath))) {
-        yield* dequeue;
-        // A settle script that tears something down would otherwise be skipped with no trace.
-        const project = Option.getOrUndefined(yield* projectStore.getShell(queued.projectId));
-        if (
-          project !== undefined &&
-          settleProjectScript(resolveProjectScripts(yield* settingsService.getSettings, project))
-        ) {
-          yield* Effect.logWarning(
-            "settle script skipped: the thread's worktree no longer exists",
-            { threadId, worktreePath },
-          );
+      // t4 fork (AI-770, AI-771): recognize Session Box worktrees instead of treating missing local folder as absent.
+      const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const remoteBox = Option.isSome(sessionBoxesOpt)
+        ? ((yield* sessionBoxesOpt.value.getBoxForThread(threadId)) ??
+          (yield* sessionBoxesOpt.value.getBoxForPath(worktreePath)))
+        : null;
+      if (!(Option.isSome(sessionBoxesOpt) && remoteBox !== null)) {
+        if (!(yield* fileSystem.exists(worktreePath))) {
+          yield* dequeue;
+          // A settle script that tears something down would otherwise be skipped with no trace.
+          const project = Option.getOrUndefined(yield* projectStore.getShell(queued.projectId));
+          if (
+            project !== undefined &&
+            settleProjectScript(resolveProjectScripts(yield* settingsService.getSettings, project))
+          ) {
+            yield* Effect.logWarning(
+              "settle script skipped: the thread's worktree no longer exists",
+              { threadId, worktreePath },
+            );
+          }
+          return;
         }
-        return;
       }
       // Recheck after worktree I/O; only live, settled threads may run scripts.
       const thread = yield* projections.getThread(threadId);
@@ -972,12 +982,60 @@ export const make = Effect.gen(function* () {
             ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
           }),
         );
-        if (parent?.worktreePath === worktreePath) return yield* dequeue;
+        if (parent?.worktreePath === worktreePath) {
+          if (Option.isSome(sessionBoxesOpt) && remoteBox !== null && parent.deletedAt !== null) {
+            const sharedCheck = yield* projections.getShellSnapshot({ worktreePath });
+            if (worktreeUsedByOtherThread(threadId, sharedCheck)) {
+              yield* sessionBoxesOpt.value.detachThread(threadId);
+              return yield* dequeue;
+            }
+          } else {
+            if (Option.isSome(sessionBoxesOpt) && remoteBox !== null) {
+              yield* sessionBoxesOpt.value.detachThread(threadId);
+            }
+            return yield* dequeue;
+          }
+        }
       }
       const worktree = yield* projections.getShellSnapshot({ worktreePath });
       // Stays queued: the last thread to leave the worktree retries it.
       if (worktreeUsedByOtherThread(threadId, worktree)) {
+        if (Option.isSome(sessionBoxesOpt) && remoteBox !== null) {
+          yield* sessionBoxesOpt.value.detachThread(threadId);
+        }
         heldSettleScripts.set(threadId, { worktreePath, settledAt: queuedAt });
+        return;
+      }
+      // t4 fork (AI-771): after verifying no other active thread shares the worktree,
+      // terminate hibernated boxes without spawning remote settle terminals.
+      if (
+        Option.isSome(sessionBoxesOpt) &&
+        remoteBox !== null &&
+        (remoteBox.state === "hibernated" || remoteBox.state === "terminated")
+      ) {
+        if (remoteBox.state === "hibernated") {
+          yield* sessionBoxesOpt.value.terminateBox(remoteBox.boxId).pipe(Effect.ignore);
+        } else {
+          yield* sessionBoxesOpt.value.detachThread(threadId);
+        }
+        settleActionRunAt.set(threadId, settledAtMs);
+        yield* pendingSettleScripts.settle(threadId, settledAt);
+        yield* Effect.forEach(
+          [...worktree.threads, ...worktree.archivedThreads],
+          (other) => {
+            if (
+              other.id === threadId ||
+              other.settledAt === null ||
+              !pendingSettleScripts.isQueued(other.id, other.settledAt)
+            ) {
+              return Effect.void;
+            }
+            settleActionRunAt.set(other.id, DateTime.toEpochMillis(other.settledAt));
+            heldSettleScripts.delete(other.id);
+            return pendingSettleScripts.settle(other.id, other.settledAt);
+          },
+          { discard: true },
+        );
         return;
       }
       const run = yield* projectScripts.runForThread({
@@ -1040,6 +1098,14 @@ export const make = Effect.gen(function* () {
             terminalId: run.terminalId,
           });
         }
+      }
+      // t4 fork (AI-771): after settle script finishes on the last thread in a Session Box, terminate it.
+      if (
+        Option.isSome(sessionBoxesOpt) &&
+        remoteBox !== null &&
+        remoteBox.state !== "terminated"
+      ) {
+        yield* sessionBoxesOpt.value.terminateBox(remoteBox.boxId).pipe(Effect.ignore);
       }
     },
     (effect, threadId, queuedAt) =>

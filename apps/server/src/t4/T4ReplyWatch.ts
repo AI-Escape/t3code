@@ -25,11 +25,14 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as Project from "../project/ProjectService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4Store from "./T4Store.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
+// t4 fork (AI-770): never execute local reply watch commands inside a remote Session Box worktreePath.
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 const META_KEY = "reply-watches";
 const MAX_PER_THREAD = 5;
@@ -636,17 +639,43 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const runCheck = (w: WatchWithId, trigger: CheckTrigger) => {
+  const runCheck = Effect.fn("T4ReplyWatch.runCheck")(function* (
+    w: WatchWithId,
+    trigger: CheckTrigger,
+  ) {
     const eventsFile = NodePath.join(
       NodeOS.tmpdir(),
       `t4-watch-events-${w.id}-${NodeCrypto.randomBytes(8).toString("hex")}.json`,
     );
-    return processes
+    // t4 fork (AI-770): if w.cwd belongs to a remote Session Box, resolve mserv's project
+    // workspaceRoot (or omit cwd) so minute-level watch checks never fail or wake the box.
+    let effectiveCwd = w.cwd;
+    if (effectiveCwd !== null) {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isSome(boxesOpt)) {
+        const remoteBox = yield* boxesOpt.value.getBoxForPath(effectiveCwd);
+        if (remoteBox !== null) {
+          const projectsOpt = yield* Effect.serviceOption(Project.ProjectService);
+          if (Option.isSome(projectsOpt)) {
+            const proj = yield* projectsOpt.value
+              .getById(remoteBox.projectId as Parameters<typeof projectsOpt.value.getById>[0])
+              .pipe(
+                Effect.map(Option.getOrUndefined),
+                Effect.orElseSucceed(() => undefined),
+              );
+            effectiveCwd = proj?.workspaceRoot ?? null;
+          } else {
+            effectiveCwd = null;
+          }
+        }
+      }
+    }
+    return yield* processes
       .run({
         command: "bash",
         // BASH_ENV (/etc/t4-env.sh) loads the client's keys and t4's helpers.
         args: ["-c", w.check],
-        ...(w.cwd === null ? {} : { cwd: w.cwd }),
+        ...(effectiveCwd === null ? {} : { cwd: effectiveCwd }),
         // Added to the server's environment, not in place of it.
         env: {
           T4_WATCH_SINCE: DateTime.formatIso(DateTime.makeUnsafe(w.cursor ?? w.since)),
@@ -700,7 +729,7 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
-  };
+  });
 
   /** Gone, archived or settled: nobody to wake, and a message would reopen a settled thread. */
   const liveTarget = (threadId: string) =>

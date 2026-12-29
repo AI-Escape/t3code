@@ -88,8 +88,10 @@ import {
   type QuestionMessage,
 } from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
-import { isRetired, isSettled, isSnoozed, shortId } from "./T4Threads.ts";
+import { isRetired, isRunning, isSettled, isSnoozed, shortId } from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
+// t4 fork (AI-770): Session Box control-plane manager.
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
@@ -274,6 +276,57 @@ const IngestUsageBody = Schema.Struct({
   records: Schema.Array(IngestUsageRecordBody),
 });
 const decodeIngestUsageBody = Schema.decodeUnknownOption(IngestUsageBody);
+
+// t4 fork (AI-770): Session Box internal & operator route schemas (session-box-contract.md §4).
+const decodeCodexAuthSyncBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    accountKey: TrimmedNonEmptyString,
+    authJson: Schema.String,
+    lastRefresh: Schema.optional(Schema.NullOr(Schema.String)),
+    boxId: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+const decodeSharedHomeSyncBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+    relPath: TrimmedNonEmptyString,
+    baseSha256: Schema.optional(Schema.NullOr(Schema.String)),
+    contentB64: Schema.optional(Schema.NullOr(Schema.String)),
+    deleted: Schema.optional(Schema.Boolean),
+  }),
+);
+const decodeArtifactSyncBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+    relPath: TrimmedNonEmptyString,
+    sha256: TrimmedNonEmptyString,
+    contentB64: Schema.String,
+  }),
+);
+const decodePreviewPortLeaseBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+    threadId: TrimmedNonEmptyString,
+    preferredLo: Schema.optional(Schema.NullOr(NonNegativeFiniteInt)),
+  }),
+);
+const decodePreviewPortReleaseBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+  }),
+);
+const decodeBoxEventBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+    event: Schema.Literals(["spot_reclaim", "heartbeat", "idle_poweroff"]),
+    detail: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+const decodeBoxActionBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    action: Schema.Literals(["stop", "hibernate", "terminate"]),
+  }),
+);
 
 const INGEST_SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 
@@ -588,6 +641,240 @@ export const layer = Layer.mergeAll(
         records: input.records.map((rec) => normalizeIngestRecord(input.provider, rec)),
       });
       return json({ ok: true, ...result });
+    }),
+  ),
+
+  // t4 fork (AI-770): Session Box internal & operator routes (session-box-contract.md §4).
+  route("POST", "/api/t4/internal/codex-auth-sync", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeCodexAuthSyncBody);
+      if (Option.isNone(decoded)) return json({ error: "invalid codex-auth-sync payload" }, 400);
+      const body = decoded.value;
+      const result = yield* boxesOpt.value
+        .syncCodexAuthFromBox({
+          accountKey: body.accountKey,
+          authJson: body.authJson,
+          ...(body.lastRefresh !== undefined ? { lastRefresh: body.lastRefresh } : {}),
+          ...(body.boxId !== undefined ? { boxId: body.boxId } : {}),
+        })
+        .pipe(
+          Effect.catchTags({
+            T4SessionBoxError: (err) =>
+              Effect.succeed({ error: err.message, status: 400 as const }),
+          }),
+        );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/internal/shared-home-sync", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeSharedHomeSyncBody);
+      if (Option.isNone(decoded)) return json({ error: "invalid shared-home-sync payload" }, 400);
+      const body = decoded.value;
+      const result = yield* boxesOpt.value
+        .syncSharedHomeFromBox({
+          boxId: body.boxId,
+          relPath: body.relPath,
+          ...(body.baseSha256 !== undefined ? { baseSha256: body.baseSha256 } : {}),
+          ...(body.contentB64 !== undefined ? { contentB64: body.contentB64 } : {}),
+          ...(body.deleted !== undefined ? { deleted: body.deleted } : {}),
+        })
+        .pipe(
+          Effect.catchTags({
+            T4SessionBoxError: (err) =>
+              Effect.succeed({ error: err.message, status: 400 as const }),
+          }),
+        );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/internal/artifact-sync", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeArtifactSyncBody);
+      if (Option.isNone(decoded)) return json({ error: "invalid artifact-sync payload" }, 400);
+      const result = yield* boxesOpt.value.syncArtifactFromBox(decoded.value).pipe(
+        Effect.catchTags({
+          T4SessionBoxError: (err) => Effect.succeed({ error: err.message, status: 400 as const }),
+        }),
+      );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/internal/preview-ports/lease", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(
+        yield* Effect.option(request.json),
+        decodePreviewPortLeaseBody,
+      );
+      if (Option.isNone(decoded))
+        return json({ error: "invalid preview-ports/lease payload" }, 400);
+      const body = decoded.value;
+      const result = yield* boxesOpt.value
+        .leasePreviewPorts({
+          boxId: body.boxId,
+          threadId: body.threadId,
+          ...(body.preferredLo !== undefined ? { preferredLo: body.preferredLo } : {}),
+        })
+        .pipe(
+          Effect.catchTags({
+            T4SessionBoxError: (err) =>
+              Effect.succeed({ error: err.message, status: 409 as const }),
+          }),
+        );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/internal/preview-ports/release", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(
+        yield* Effect.option(request.json),
+        decodePreviewPortReleaseBody,
+      );
+      if (Option.isNone(decoded))
+        return json({ error: "invalid preview-ports/release payload" }, 400);
+      const result = yield* boxesOpt.value.releasePreviewPorts(decoded.value.boxId).pipe(
+        Effect.catchTags({
+          T4SessionBoxError: (err) => Effect.succeed({ error: err.message, status: 500 as const }),
+        }),
+      );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/internal/box-event", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeBoxEventBody);
+      if (Option.isNone(decoded)) return json({ error: "invalid box-event payload" }, 400);
+      const body = decoded.value;
+      const result = yield* boxesOpt.value
+        .recordBoxEvent({
+          boxId: body.boxId,
+          event: body.event,
+          ...(body.detail !== undefined ? { detail: body.detail } : {}),
+        })
+        .pipe(
+          Effect.catchTags({
+            T4SessionBoxError: (err) =>
+              Effect.succeed({ error: err.message, status: 500 as const }),
+          }),
+        );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("GET", "/api/t4/session-boxes", AuthOrchestrationReadScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const includeTerminated =
+        new URL(request.url, "http://t4.local").searchParams.get("all") === "1";
+      const [boxes, ports] = yield* Effect.all([
+        boxesOpt.value.listBoxes({ includeTerminated }),
+        boxesOpt.value.listPreviewPorts(),
+      ]);
+      const cfg = boxesOpt.value.getConfig();
+      return json({
+        boxes,
+        ports,
+        config: {
+          enabled: cfg.enabled,
+          client: cfg.client,
+          projects: cfg.projects,
+          idleMinutes: cfg.idleMinutes,
+          deleteStoppedAfterHours: cfg.deleteStoppedAfterHours,
+          snapshotRetentionDays: cfg.snapshotRetentionDays,
+          maxRunning: cfg.maxRunning,
+          pricingMode: cfg.pricingMode,
+        },
+      });
+    }),
+  ),
+
+  route("POST", "/api/t4/session-boxes/reap", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const threadsOpt = yield* Effect.serviceOption(
+        ThreadManagementService.ThreadManagementService,
+      );
+      const isThreadActive = Option.isSome(threadsOpt)
+        ? (threadId: string) =>
+            threadsOpt.value
+              .getThreadShell(threadId as Parameters<typeof threadsOpt.value.getThreadShell>[0])
+              .pipe(
+                Effect.map(
+                  (thread) =>
+                    thread !== null &&
+                    thread.deletedAt === null &&
+                    (isRunning(thread) || thread.pendingRuntimeRequest !== null),
+                ),
+                Effect.orElseSucceed(() => true),
+              )
+        : undefined;
+      const result = yield* boxesOpt.value.reap(
+        isThreadActive !== undefined ? { isThreadActive } : undefined,
+      );
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/session-boxes/:boxId/action", AuthOrchestrationOperateScope, (params) =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const boxId = params.boxId?.trim();
+      if (!boxId) return json({ error: "missing boxId" }, 400);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeBoxActionBody);
+      if (Option.isNone(decoded)) return json({ error: "invalid action payload" }, 400);
+      const { action } = decoded.value;
+      const existing = yield* boxesOpt.value.getBoxById(boxId);
+      if (existing === null) return json({ ok: false, reason: "not_found" }, 404);
+      const effect =
+        action === "stop"
+          ? boxesOpt.value.stopBox(boxId, { force: true })
+          : action === "hibernate"
+            ? boxesOpt.value.hibernateBox(boxId)
+            : boxesOpt.value.terminateBox(boxId);
+      const result = yield* effect.pipe(
+        Effect.catchTags({
+          T4SessionBoxError: (err) => Effect.succeed({ ok: false, error: err.message }),
+        }),
+      );
+      if ("error" in result) return json(result, 409);
+      if (!result.ok && "reason" in result && result.reason === "not_found") {
+        return json(result, 404);
+      }
+      return json(result, result.ok ? 200 : 409);
     }),
   ),
 

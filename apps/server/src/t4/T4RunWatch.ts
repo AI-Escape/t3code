@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as Project from "../project/ProjectService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -23,6 +24,8 @@ import { deployedSha, isProductionRun } from "./T4ReleaseWatch.ts";
 import { hasBlockingRuntimeRequest, isRetired, stateOf } from "./T4Threads.ts";
 import * as T4Releases from "./T4Releases.ts";
 import * as T4Store from "./T4Store.ts";
+// t4 fork (AI-770): never execute local gh run-watch checks inside a remote Session Box worktreePath.
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 const META_KEY = "workflow-run-watches";
 const MAX_AGE_MS = 6 * 3600_000;
@@ -316,6 +319,26 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
+  // t4 fork (AI-770): resolve Session Box worktree paths to mserv's project workspaceRoot.
+  const resolveLocalGhCwd = Effect.fn("t4.T4RunWatch.resolveLocalGhCwd")(function* (
+    cwd: string | null,
+  ) {
+    if (cwd === null) return null;
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isNone(boxesOpt)) return cwd;
+    const remoteBox = yield* boxesOpt.value.getBoxForPath(cwd);
+    if (remoteBox === null) return cwd;
+    const projectsOpt = yield* Effect.serviceOption(Project.ProjectService);
+    if (Option.isNone(projectsOpt)) return null;
+    const proj = yield* projectsOpt.value
+      .getById(remoteBox.projectId as Parameters<typeof projectsOpt.value.getById>[0])
+      .pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+    return proj?.workspaceRoot ?? null;
+  });
+
   /** `gh api` with one REST call; its output after `--jq`, or the error it printed. */
   const ghApi = Effect.fn("t4.T4RunWatch.ghApi")(function* (
     path: string,
@@ -323,11 +346,12 @@ const make = Effect.gen(function* () {
     repository: string | null,
     cwd: string | null,
   ) {
+    const effectiveCwd = yield* resolveLocalGhCwd(cwd);
     const result = yield* processes
       .run({
         command: "gh",
         args: ["api", `repos/${repository ?? "{owner}/{repo}"}/${path}`, "--jq", jq],
-        ...(cwd === null ? {} : { cwd }),
+        ...(effectiveCwd === null ? {} : { cwd: effectiveCwd }),
         timeout: "30 seconds",
         timeoutBehavior: "timedOutResult",
       })
@@ -479,11 +503,12 @@ const make = Effect.gen(function* () {
     repository: string | null,
     cwd: string | null,
   ) {
+    const effectiveCwd = yield* resolveLocalGhCwd(cwd);
     const result = yield* processes
       .run({
         command: "gh",
         args: ["api", `repos/${repository ?? "{owner}/{repo}"}/commits/${commit}`, "--jq", ".sha"],
-        ...(cwd === null ? {} : { cwd }),
+        ...(effectiveCwd === null ? {} : { cwd: effectiveCwd }),
         timeout: "30 seconds",
         timeoutBehavior: "timedOutResult",
       })

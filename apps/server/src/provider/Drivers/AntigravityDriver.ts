@@ -39,6 +39,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -112,6 +113,8 @@ import { DeferringFailedCheck } from "@t3tools/provider-core/server/managedProvi
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
+// t4 fork (AI-770): remote Session Box spawning for `agy acp`.
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -780,6 +783,65 @@ export const AntigravityDriver: ProviderDriver<
       | { readonly identity: ExternalExecutableIdentity; readonly version: string }
       | undefined;
 
+    function isTargetAntigravityBinary(candidate: string, expectedCommand: string): boolean {
+      if (candidate === "agy" || candidate.endsWith("/agy") || candidate === expectedCommand) {
+        return true;
+      }
+      const expectedBase = expectedCommand.slice(expectedCommand.lastIndexOf("/") + 1);
+      return (
+        expectedBase.length > 0 &&
+        (candidate === expectedBase || candidate.endsWith(`/${expectedBase}`))
+      );
+    }
+
+    // AcpSessionRuntime wraps Linux spawns in a cgroup shell or systemd-run scope; strip local wrappers
+    // before spawning `agy` on the remote Session Box.
+    function unwrapAntigravityRemoteArgs(
+      commandName: string,
+      rawArgs: ReadonlyArray<string>,
+      expectedCommand: string,
+      fallbackArgs: ReadonlyArray<string>,
+    ): { readonly args: ReadonlyArray<string>; readonly unwrappedCgroup: boolean } {
+      if (rawArgs[0] === "-c" && rawArgs[2] === "t3-acp-cgroup-wrapper" && rawArgs.length >= 6) {
+        return { args: rawArgs.slice(6), unwrappedCgroup: true };
+      }
+      if (rawArgs[0] === "-c" && rawArgs[2] === "t3-agent" && rawArgs.length >= 4) {
+        const inner = rawArgs.slice(3);
+        const maybeSystemd = inner[1];
+        if (
+          maybeSystemd !== undefined &&
+          (maybeSystemd === "systemd-run" || maybeSystemd.endsWith("/systemd-run"))
+        ) {
+          const sep = inner.indexOf("--", 2);
+          if (sep !== -1 && sep + 1 < inner.length) {
+            return { args: inner.slice(sep + 2), unwrappedCgroup: false };
+          }
+        }
+        return { args: inner.slice(1), unwrappedCgroup: false };
+      }
+      if (commandName === "systemd-run" || commandName.endsWith("/systemd-run")) {
+        const sep = rawArgs.indexOf("--");
+        if (sep !== -1 && sep + 1 < rawArgs.length) {
+          return { args: rawArgs.slice(sep + 2), unwrappedCgroup: false };
+        }
+      }
+      if (isTargetAntigravityBinary(commandName, expectedCommand)) {
+        return { args: rawArgs, unwrappedCgroup: false };
+      }
+      const sep = rawArgs.indexOf("--");
+      if (sep !== -1 && sep + 1 < rawArgs.length) {
+        const afterSep = rawArgs[sep + 1];
+        if (afterSep !== undefined && isTargetAntigravityBinary(afterSep, expectedCommand)) {
+          return { args: rawArgs.slice(sep + 2), unwrappedCgroup: false };
+        }
+      }
+      const agyIndex = rawArgs.findIndex((arg) => isTargetAntigravityBinary(arg, expectedCommand));
+      if (agyIndex !== -1) {
+        return { args: rawArgs.slice(agyIndex + 1), unwrappedCgroup: false };
+      }
+      return { args: fallbackArgs, unwrappedCgroup: false };
+    }
+
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterRuntimeInput,
     ): Effect.fn.Return<
@@ -797,11 +859,66 @@ export const AntigravityDriver: ProviderDriver<
           : { ...processEnvironment, ...threadEnvironment },
         profileMcpLogFile,
       );
+      // t4 fork (AI-770): spawn `agy acp` on the Session Box when cwd belongs to a Session Box.
+      let effectiveSpawner = spawner;
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isSome(boxesOpt) && runtimeInput.cwd) {
+        const remoteBox = yield* boxesOpt.value.getBoxForPath(runtimeInput.cwd);
+        if (remoteBox !== null && remoteBox.state !== "terminated") {
+          const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderSetupError({
+                  instanceId,
+                  operation: "start",
+                  detail: `Failed to wake Session Box '${remoteBox.boxId}' for Antigravity.`,
+                  cause,
+                }),
+            ),
+          );
+          const manager = boxesOpt.value;
+          effectiveSpawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (command._tag !== "StandardCommand") {
+                return yield* Effect.die(
+                  "Unexpected process pipeline for Antigravity remote spawn.",
+                );
+              }
+              const rawEnv = command.options.env ?? {};
+              const remoteEnv: Record<string, string> = {};
+              for (const [k, v] of Object.entries(rawEnv)) {
+                const val = Redacted.isRedacted(v) ? Redacted.value(v) : v;
+                if (typeof val === "string") remoteEnv[k] = val;
+              }
+              const { args: remoteArgs, unwrappedCgroup } = unwrapAntigravityRemoteArgs(
+                command.command,
+                command.args.map(String),
+                spawn.command,
+                spawn.args,
+              );
+              if (unwrappedCgroup) {
+                delete remoteEnv.ELECTRON_RUN_AS_NODE;
+                delete remoteEnv.T3_ACP_CGROUP_WRAPPER;
+              }
+              remoteEnv.AGY_ACP_FORCE_FILE_STORAGE = "1";
+              remoteEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+              remoteEnv.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
+              return yield* manager.spawnEffectHandle(ready, {
+                command: "agy",
+                args: remoteArgs,
+                cwd: command.options.cwd ?? runtimeInput.cwd,
+                env: remoteEnv,
+                cgroup: "ai-cli",
+              });
+            }),
+          );
+        }
+      }
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
-        childProcessSpawner: spawner,
+        childProcessSpawner: effectiveSpawner,
         spawn,
         profileMcpNames,
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));

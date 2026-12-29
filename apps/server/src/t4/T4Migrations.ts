@@ -273,6 +273,65 @@ const Migration0012 = Effect.gen(function* () {
   `;
 });
 
+// t4 fork (AI-770): Ephemeral per-session EC2 Session Boxes & authoritative preview port leases.
+const Migration0013 = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS t4_session_boxes (
+      box_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      worktree_path TEXT NOT NULL,
+      branch TEXT,
+      instance_id TEXT,
+      private_ip TEXT,
+      direct_endpoint TEXT,
+      az TEXT,
+      instance_type TEXT,
+      pricing_mode TEXT NOT NULL DEFAULT 'spot-first',
+      state TEXT NOT NULL DEFAULT 'provisioning',
+      last_active_at TEXT NOT NULL,
+      stopped_at TEXT,
+      hibernated_at TEXT,
+      terminated_at TEXT,
+      snapshot_path TEXT,
+      snapshot_sha256 TEXT,
+      snapshot_created_at TEXT,
+      cached_git_status_json TEXT,
+      preferred_port_lo INTEGER,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS t4_session_boxes_thread_idx
+      ON t4_session_boxes (thread_id)
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS t4_session_boxes_worktree_idx
+      ON t4_session_boxes (worktree_path)
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS t4_session_boxes_state_idx
+      ON t4_session_boxes (state)
+  `;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS t4_preview_ports (
+      port_lo INTEGER PRIMARY KEY,
+      port_hi INTEGER NOT NULL,
+      box_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      private_ip TEXT NOT NULL,
+      leased_at TEXT NOT NULL
+    )
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS t4_preview_ports_box_idx
+      ON t4_preview_ports (box_id)
+  `;
+});
+
 const t4MigrationEntries = [
   [1, "T4SessionTooling", Migration0001],
   [2, "T4ThreadRoles", Migration0002],
@@ -286,6 +345,7 @@ const t4MigrationEntries = [
   [10, "ReleaseDependencies", Migration0010],
   [11, "T4ReleaseUserPause", Migration0011],
   [12, "T4ColdArchives", Migration0012],
+  [13, "T4SessionBoxes", Migration0013],
 ] as const;
 
 const run = Migrator.make({});

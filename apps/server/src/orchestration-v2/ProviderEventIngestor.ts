@@ -46,8 +46,8 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
-// t4 fork: persistTmpImages, planBriefGate.
-import { persistTmpImages } from "../t4/durableImages.ts";
+// t4 fork: persistAssistantImages (durableImages.ts), planBriefGate.
+import { persistAssistantImages } from "../t4/durableImages.ts";
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -832,10 +832,16 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "message.updated",
                   threadId: input.event.message.threadId,
-                  // t4 fork: a final reply's /tmp images are kept (t4/durableImages.ts).
+                  // t4 fork (AI-770): a final reply's /tmp & Session Box worktree images are persisted on mserv.
                   payload:
                     input.event.message.role === "assistant" && !input.event.message.streaming
-                      ? { ...input.event.message, text: persistTmpImages(input.event.message.text) }
+                      ? {
+                          ...input.event.message,
+                          text: yield* persistAssistantImages(
+                            input.event.message.threadId,
+                            input.event.message.text,
+                          ),
+                        }
                       : input.event.message,
                   runId: input.event.message.runId,
                   nodeId: input.event.message.nodeId,
@@ -848,12 +854,15 @@ export const layer: Layer.Layer<
                   threadId: input.event.turnItem.threadId,
                   payload: boundFileChangeForStorage(
                     stripUnservedToolOutputImageBytes(
-                      // t4 fork: a final reply's /tmp images are kept (t4/durableImages.ts).
+                      // t4 fork (AI-770): a final reply's /tmp & Session Box worktree images are persisted on mserv.
                       input.event.turnItem.type === "assistant_message" &&
                         !input.event.turnItem.streaming
                         ? {
                             ...input.event.turnItem,
-                            text: persistTmpImages(input.event.turnItem.text),
+                            text: yield* persistAssistantImages(
+                              input.event.turnItem.threadId,
+                              input.event.turnItem.text,
+                            ),
                           }
                         : input.event.turnItem,
                     ),
