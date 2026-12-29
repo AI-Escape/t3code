@@ -18,6 +18,7 @@ import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
@@ -25,6 +26,8 @@ import type * as Scope from "effect/Scope";
 import type * as ServerSettings from "../../serverSettings.ts";
 import type { ServerConfig } from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+// t4 fork (AI-770): optional Session Box manager for remote codex app-server spawning.
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 
 export const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
 export const CODEX_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CODEX_DRIVER_KIND);
@@ -179,6 +182,10 @@ export const layerAppServerClientFactory: Layer.Layer<
     const eventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    // t4 fork (AI-770): capture optional Session Box manager so openCodexAppServerClient sees it.
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
 
     return CodexAppServerClientFactory.of({
       // `openCodexAppServerClient` owns the `CodexAdapter.open` span.
@@ -192,12 +199,23 @@ export const layerAppServerClientFactory: Layer.Layer<
               cause,
             }),
         });
-        return yield* openCodexAppServerClient(input).pipe(
+        const liveSessionBoxes = yield* Effect.serviceOption(
+          T4SessionBoxManager.T4SessionBoxManager,
+        );
+        const sessionBoxesOpt = Option.isSome(liveSessionBoxes)
+          ? liveSessionBoxes
+          : capturedSessionBoxes;
+        const opened = openCodexAppServerClient(input).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(ProviderEventLoggers.ProviderEventLoggers, eventLoggers),
           Effect.provideService(AgentScope, agentScope),
           Effect.provideService(PortScanner.PortDiscovery, portDiscovery),
         );
+        return yield* Option.isSome(sessionBoxesOpt)
+          ? opened.pipe(
+              Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, sessionBoxesOpt.value),
+            )
+          : opened;
       }),
     });
   }),

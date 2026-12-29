@@ -40,7 +40,9 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import type * as GitVcsDriver from "./GitVcsDriver.ts";
+// t4 fork (AI-770): keep background status polls non-waking for stopped/hibernated Session Boxes.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
@@ -383,6 +385,79 @@ export const make = Effect.gen(function* () {
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const layerSessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+  const resolveSessionBoxes = () =>
+    Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager).pipe(
+      Effect.map((opt) => Option.orElse(opt, () => layerSessionBoxesOpt)),
+    );
+  const getNonRunningRemoteBox = Effect.fn("VcsStatusBroadcaster.getNonRunningRemoteBox")(
+    function* (cwd: string) {
+      const boxesOpt = yield* resolveSessionBoxes();
+      if (Option.isNone(boxesOpt)) return null;
+      const box = yield* boxesOpt.value.getBoxForPath(cwd);
+      if (box === null || box.state === "running" || box.state === "terminated") return null;
+      return box;
+    },
+  );
+  const cachedLocalStatusForRemoteBox = (box: {
+    readonly branch: string | null;
+    readonly worktreePath: string;
+    readonly cachedGitStatusJson: string | null;
+  }): VcsStatusLocalResult => {
+    if (box.cachedGitStatusJson) {
+      try {
+        const parsed = JSON.parse(
+          box.cachedGitStatusJson,
+        ) as Partial<GitVcsDriver.GitStatusDetails>;
+        if (typeof parsed === "object" && parsed !== null && typeof parsed.isRepo === "boolean") {
+          return {
+            isRepo: parsed.isRepo,
+            hasPrimaryRemote: parsed.hasOriginRemote ?? true,
+            isDefaultRef: parsed.isDefaultBranch ?? false,
+            refName: parsed.branch ?? box.branch,
+            hasWorkingTreeChanges: parsed.hasWorkingTreeChanges ?? false,
+            workingTree: parsed.workingTree ?? {
+              rootPath: box.worktreePath,
+              files: [],
+              insertions: 0,
+              deletions: 0,
+            },
+            ...(parsed.branchChanges ? { branchChanges: parsed.branchChanges } : {}),
+          };
+        }
+      } catch {
+        // Fall back to empty repo status below.
+      }
+    }
+    return {
+      isRepo: true,
+      hasPrimaryRemote: true,
+      isDefaultRef: false,
+      refName: box.branch,
+      hasWorkingTreeChanges: false,
+      workingTree: {
+        rootPath: box.worktreePath,
+        files: [],
+        insertions: 0,
+        deletions: 0,
+      },
+    };
+  };
+  const isSessionBoxPath = Effect.fn("VcsStatusBroadcaster.isSessionBoxPath")(function* (
+    cwd: string,
+  ) {
+    const boxesOpt = yield* resolveSessionBoxes();
+    if (Option.isNone(boxesOpt)) return false;
+    const box = yield* boxesOpt.value.getBoxForPath(cwd);
+    return box !== null && box.state !== "terminated";
+  });
+  const withSessionBoxBackgroundGit = <A, E, R>(
+    cwd: string,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.flatMap(isSessionBoxPath(cwd), (isSessionBox) =>
+      isSessionBox ? Effect.provideService(effect, GitVcsDriver.BackgroundGitWork, true) : effect,
+    );
   const changesPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<VcsStatusChange>(),
     (pubsub) => PubSub.shutdown(pubsub),
@@ -535,6 +610,15 @@ export const make = Effect.gen(function* () {
     cwd: string,
   ) {
     const includeBranchChanges = wantsBranchChanges(cwd);
+    if (yield* GitVcsDriver.BackgroundGitWork) {
+      const remoteBox = yield* getNonRunningRemoteBox(cwd);
+      if (remoteBox !== null) {
+        return {
+          local: cachedLocalStatusForRemoteBox(remoteBox),
+          includesBranchChanges: includeBranchChanges,
+        };
+      }
+    }
     const local = yield* workflow.localStatus({ cwd }, { includeBranchChanges });
     // A subscriber that shows totals arrived during the read and must not receive it without them.
     if (!includeBranchChanges && wantsBranchChanges(cwd)) {
@@ -637,7 +721,13 @@ export const make = Effect.gen(function* () {
           if (watch !== undefined && branchConfirmedUnder.get(cwd) === watch) {
             return cached.local.value;
           }
-          const branch = yield* workflow.currentBranch(cwd);
+          const nonRunningBox = (yield* GitVcsDriver.BackgroundGitWork)
+            ? yield* getNonRunningRemoteBox(cwd)
+            : null;
+          const branch =
+            nonRunningBox !== null
+              ? cachedLocalStatusForRemoteBox(nonRunningBox).refName
+              : yield* workflow.currentBranch(cwd);
           if (branch === cached.local.value.refName) return confirm(cached.local.value);
         }
         yield* workflow.invalidateLocalStatus(cwd);
@@ -716,31 +806,36 @@ export const make = Effect.gen(function* () {
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     upstreamReads.delete(cwd);
-    const local = yield* refreshLocalStatusCore(cwd);
-    const cached = yield* getCachedStatus(cwd);
-    // Divergence is local Git data; a slow forge lookup must not delay turn-end updates.
-    if (cached?.remote?.value?.hasUpstream) {
-      const divergence = yield* workflow.upstreamDivergence(cwd);
-      const latest = yield* getCachedStatus(cwd);
-      if (divergence && latest?.remote?.value && latest.remote.branch === divergence.refName) {
-        const value = {
-          ...latest.remote.value,
-          aheadCount: divergence.aheadCount,
-          behindCount: divergence.behindCount,
-        };
-        yield* updateCachedRemoteStatus(
-          cwd,
-          {
-            branch: divergence.refName,
-            value,
-            fingerprint: fingerprintStatusPart(value),
-          },
-          { publish: true },
-        );
-        upstreamReads.set(cwd, divergence.details);
-      }
-    }
-    return local;
+    return yield* withSessionBoxBackgroundGit(
+      cwd,
+      Effect.gen(function* () {
+        const local = yield* refreshLocalStatusCore(cwd);
+        const cached = yield* getCachedStatus(cwd);
+        // Divergence is local Git data; a slow forge lookup must not delay turn-end updates.
+        if (cached?.remote?.value?.hasUpstream) {
+          const divergence = yield* workflow.upstreamDivergence(cwd);
+          const latest = yield* getCachedStatus(cwd);
+          if (divergence && latest?.remote?.value && latest.remote.branch === divergence.refName) {
+            const value = {
+              ...latest.remote.value,
+              aheadCount: divergence.aheadCount,
+              behindCount: divergence.behindCount,
+            };
+            yield* updateCachedRemoteStatus(
+              cwd,
+              {
+                branch: divergence.refName,
+                value,
+                fingerprint: fingerprintStatusPart(value),
+              },
+              { publish: true },
+            );
+            upstreamReads.set(cwd, divergence.details);
+          }
+        }
+        return local;
+      }),
+    );
   });
 
   const readRemoteStatus = Effect.fn("VcsStatusBroadcaster.readRemoteStatus")(function* (
@@ -748,6 +843,17 @@ export const make = Effect.gen(function* () {
     options?: Parameters<GitWorkflowService.GitWorkflowService["Service"]["remoteStatus"]>[1],
     readPollInputs = false,
   ) {
+    if (
+      ((yield* GitVcsDriver.BackgroundGitWork) || readPollInputs) &&
+      (yield* getNonRunningRemoteBox(cwd)) !== null
+    ) {
+      const previousRemote = (yield* getCachedStatus(cwd))?.remote ?? null;
+      return {
+        remote: previousRemote,
+        inputStamp: null,
+        refreshedLocal: false,
+      };
+    }
     const branch = yield* workflow.currentBranch(cwd);
     // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
     yield* workflow.invalidateRemoteStatus(cwd);
@@ -858,33 +964,36 @@ export const make = Effect.gen(function* () {
       readonly inputsAtLocalRead?: Ref.Ref<string | null>;
     },
   ) {
-    return yield* withRemoteWriteLock(
+    return yield* withSessionBoxBackgroundGit(
       cwd,
-      Effect.gen(function* () {
-        const inputsAtLocalRead = options?.inputsAtLocalRead;
-        const {
-          remote: remoteRead,
-          inputStamp,
-          refreshedLocal,
-        } = yield* readRemoteStatus(cwd, options, inputsAtLocalRead !== undefined);
-        const refreshedStatus =
-          options?.refreshUpstream === false
-            ? null
-            : yield* maybeAutoPull(cwd, remoteRead, options?.policyCwds ?? [cwd]);
-        if (refreshedStatus !== null) {
-          if (inputsAtLocalRead !== undefined) yield* Ref.set(inputsAtLocalRead, null);
-          return refreshedStatus.remote;
-        }
-        // Base refs and merge bases can move without changing divergence counts.
-        if (inputsAtLocalRead === undefined) {
-          if (!refreshedLocal) yield* refreshLocalStatusCore(cwd);
-        } else if (inputStamp === null || inputStamp !== (yield* Ref.get(inputsAtLocalRead))) {
-          yield* Ref.set(inputsAtLocalRead, null);
-          if (!refreshedLocal) yield* refreshLocalStatusCore(cwd);
-          yield* Ref.set(inputsAtLocalRead, inputStamp);
-        }
-        return yield* updateCachedRemoteStatus(cwd, remoteRead, { publish: true });
-      }),
+      withRemoteWriteLock(
+        cwd,
+        Effect.gen(function* () {
+          const inputsAtLocalRead = options?.inputsAtLocalRead;
+          const {
+            remote: remoteRead,
+            inputStamp,
+            refreshedLocal,
+          } = yield* readRemoteStatus(cwd, options, inputsAtLocalRead !== undefined);
+          const refreshedStatus =
+            options?.refreshUpstream === false
+              ? null
+              : yield* maybeAutoPull(cwd, remoteRead, options?.policyCwds ?? [cwd]);
+          if (refreshedStatus !== null) {
+            if (inputsAtLocalRead !== undefined) yield* Ref.set(inputsAtLocalRead, null);
+            return refreshedStatus.remote;
+          }
+          // Base refs and merge bases can move without changing divergence counts.
+          if (inputsAtLocalRead === undefined) {
+            if (!refreshedLocal) yield* refreshLocalStatusCore(cwd);
+          } else if (inputStamp === null || inputStamp !== (yield* Ref.get(inputsAtLocalRead))) {
+            yield* Ref.set(inputsAtLocalRead, null);
+            if (!refreshedLocal) yield* refreshLocalStatusCore(cwd);
+            yield* Ref.set(inputsAtLocalRead, inputStamp);
+          }
+          return yield* updateCachedRemoteStatus(cwd, remoteRead, { publish: true });
+        }),
+      ),
     );
   });
 
@@ -960,7 +1069,9 @@ export const make = Effect.gen(function* () {
     // Owned by the broadcaster so a client disconnecting mid-switch still leaves status correct.
     yield* refreshLocalStatusCore(cwd).pipe(
       Effect.ensuring(Deferred.succeed(localDone, undefined)),
-      Effect.andThen(refreshRemoteAndLocalTotals(cwd, rawCwd, null)),
+      Effect.andThen(
+        withSessionBoxBackgroundGit(cwd, refreshRemoteAndLocalTotals(cwd, rawCwd, null)),
+      ),
       Effect.ignoreCause({ log: true }),
       Effect.forkIn(broadcasterScope),
     );
@@ -970,21 +1081,24 @@ export const make = Effect.gen(function* () {
   const refreshPullRequestStatus: VcsStatusBroadcaster["Service"]["refreshPullRequestStatus"] =
     Effect.fn("VcsStatusBroadcaster.refreshPullRequestStatus")(function* (rawCwd) {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
-      return yield* withRemoteWriteLock(
+      return yield* withSessionBoxBackgroundGit(
         cwd,
-        Effect.gen(function* () {
-          const cached = yield* getCachedStatus(cwd);
-          if (!cached || cached.remote?.value === null) return null;
-          // Turn completion must update divergence even when background polling is paused.
-          const statusDetails = upstreamReads.get(cwd);
-          upstreamReads.delete(cwd);
-          const { remote: remoteRead } = yield* readRemoteStatus(cwd, {
-            refreshUpstream: false,
-            refreshMissingPullRequest: true,
-            ...(statusDetails ? { statusDetails } : {}),
-          });
-          return yield* updateCachedRemoteStatus(cwd, remoteRead, { publish: true });
-        }),
+        withRemoteWriteLock(
+          cwd,
+          Effect.gen(function* () {
+            const cached = yield* getCachedStatus(cwd);
+            if (!cached || cached.remote?.value === null) return null;
+            // Turn completion must update divergence even when background polling is paused.
+            const statusDetails = upstreamReads.get(cwd);
+            upstreamReads.delete(cwd);
+            const { remote: remoteRead } = yield* readRemoteStatus(cwd, {
+              refreshUpstream: false,
+              refreshMissingPullRequest: true,
+              ...(statusDetails ? { statusDetails } : {}),
+            });
+            return yield* updateCachedRemoteStatus(cwd, remoteRead, { publish: true });
+          }),
+        ),
       );
     });
 
@@ -1041,6 +1155,9 @@ export const make = Effect.gen(function* () {
           { concurrency: "unbounded" },
         )).some(Boolean);
       if (!shouldRun) {
+        return activeInterval;
+      }
+      if ((yield* getNonRunningRemoteBox(cwd)) !== null) {
         return activeInterval;
       }
 
@@ -1249,6 +1366,16 @@ export const make = Effect.gen(function* () {
 
   const readHeadBranch = Effect.fn("VcsStatusBroadcaster.readHeadBranch")(function* (cwd: string) {
     const observation = ++branchObservation;
+    if (yield* GitVcsDriver.BackgroundGitWork) {
+      const remoteBox = yield* getNonRunningRemoteBox(cwd);
+      if (remoteBox !== null) {
+        return {
+          observation,
+          refName: cachedLocalStatusForRemoteBox(remoteBox).refName,
+          isRepo: true,
+        };
+      }
+    }
     const refName = yield* workflow.currentBranch(cwd);
     // A null branch is a detached HEAD or a checkout that is gone, such as a removed worktree.
     const isRepo = refName !== null || (yield* workflow.repositoryRoot(cwd)) !== null;
@@ -1498,7 +1625,7 @@ export const make = Effect.gen(function* () {
       return Effect.gen(function* () {
         const ready = yield* Deferred.make<void>();
         const watching = yield* Deferred.make<void>();
-        const fiber = yield* watchHead(cwd, ready, watching).pipe(
+        const fiber = yield* withSessionBoxBackgroundGit(cwd, watchHead(cwd, ready, watching)).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("VCS HEAD watch failed", {
               cwdLength: cwd.length,
@@ -1566,7 +1693,10 @@ export const make = Effect.gen(function* () {
         yield* Effect.acquireRelease(retainHeadWatcher(cwd), () => releaseHeadWatcher(cwd));
         // Nothing reconciled index or worktree edits while no subscriber was open, so totals
         // cached here or in GitManager may predate them.
-        const loadedLocal = yield* getOrLoadLocalStatus(cwd, { reload: firstSubscriber });
+        const loadedLocal = yield* withSessionBoxBackgroundGit(
+          cwd,
+          getOrLoadLocalStatus(cwd, { reload: firstSubscriber }),
+        );
         // Read the snapshot and the last published revision together: every earlier change is
         // already in this cache, so replaying it could only roll the snapshot back.
         const [snapshotRevision, cachedStatus] = yield* Ref.modify(cacheRef, (cache) => {
@@ -1650,7 +1780,7 @@ export const make = Effect.gen(function* () {
         const cwd = yield* withFileSystem(normalizeCwd(input.cwd));
         const subscription = yield* PubSub.subscribe(branchChangesPubSub);
         yield* Effect.acquireRelease(retainHeadWatcher(cwd), () => releaseHeadWatcher(cwd));
-        const branch = yield* refreshBranchStatusCore(cwd);
+        const branch = yield* withSessionBoxBackgroundGit(cwd, refreshBranchStatusCore(cwd));
         const initial = { refName: branch.refName, isRepo: branch.isRepo };
         return withBoundedBacklog(
           Stream.fromSubscription(subscription).pipe(

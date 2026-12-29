@@ -153,13 +153,14 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { codexAudioExtensions, isCodexAudio } from "../../provider/CodexAudio.ts";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import { T4_ALWAYS_LOAD } from "../../t4/alwaysLoad.ts";
-// t4 fork: codexAccounts.
+// t4 fork: codexAccounts, Session Box remote app-server (AI-770).
 import {
   anotherCodexAccountFree,
   CODEX_INSTANCE_ID,
   codexAccountByKey,
   codexAccountEnvironment,
   codexAccountFromSessionId,
+  codexBoxIdFromSessionId,
   codexRolloutMatchesAccount,
   codexShadowLaunchArgs,
   ensureCodexShadowHome,
@@ -168,6 +169,7 @@ import {
   pickCodexAccount,
   type CodexAccount,
 } from "../../t4/codexAccounts.ts";
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
   describeMcpElicitation,
   persistableCodexMcpTool,
@@ -183,7 +185,7 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import { resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
+import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
 import {
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
@@ -2294,6 +2296,25 @@ function isSensitiveCodexProtocolKey(key: string): boolean {
   );
 }
 
+const resolveCodexSessionBox = Effect.fn("CodexAdapter.resolveCodexSessionBox")(function* (
+  boxes: T4SessionBoxManager.T4SessionBoxManager["Service"],
+  input: {
+    readonly providerSessionId: string;
+    readonly threadId: string;
+    readonly cwd?: string | null | undefined;
+  },
+) {
+  const explicitBoxId = codexBoxIdFromSessionId(input.providerSessionId);
+  const directBox =
+    explicitBoxId !== null
+      ? yield* boxes.getBoxById(explicitBoxId)
+      : yield* boxes.getBoxForThread(input.threadId);
+  if (directBox !== null && directBox.state !== "terminated") return directBox;
+  if (!input.cwd) return null;
+  const byPath = yield* boxes.getBoxForPath(input.cwd);
+  return byPath !== null && byPath.state !== "terminated" ? byPath : null;
+});
+
 export const openCodexAppServerClient: (
   input: CodexAppServerClientOpenInput,
 ) => Effect.Effect<
@@ -2313,6 +2334,79 @@ export const openCodexAppServerClient: (
     ...codexAppServerEnvironment(input.environment),
     ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
   };
+
+  // t4 fork (AI-770): spawn dedicated `codex app-server` on the Session Box when pinned to a box.
+  const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+  if (Option.isSome(sessionBoxesOpt)) {
+    const matchedBox = yield* resolveCodexSessionBox(sessionBoxesOpt.value, {
+      providerSessionId: input.providerSessionId,
+      threadId: input.threadId,
+      cwd: input.runtimePolicy.cwd,
+    });
+    if (matchedBox !== null) {
+      const ready = yield* sessionBoxesOpt.value.ensureBoxReady(matchedBox.boxId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver: CODEX_PROVIDER,
+              providerSessionId: input.providerSessionId,
+              cause,
+            }),
+        ),
+      );
+      const acctKey = codexAccountFromSessionId(input.providerSessionId);
+      const remoteCodexHome = input.settings.homePath?.startsWith("/run/t4-secrets/")
+        ? input.settings.homePath
+        : acctKey && acctKey !== "main"
+          ? `/run/t4-secrets/codex/homes/${acctKey}`
+          : "/run/t4-secrets/codex/main";
+      const remoteEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(environment)) {
+        if (typeof v === "string") remoteEnv[k] = v;
+      }
+      remoteEnv.CODEX_HOME = remoteCodexHome;
+      remoteEnv.T3CODE_THREAD_ID = input.threadId;
+      const remoteArgs = codexAppServerArgs(
+        resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+      );
+      const remoteHandle = yield* sessionBoxesOpt.value
+        .spawnEffectHandle(ready, {
+          command: "codex",
+          args: remoteArgs,
+          cwd: input.runtimePolicy.cwd ?? ready.box.worktreePath,
+          env: remoteEnv,
+          cgroup: "ai-cli",
+        })
+        .pipe(
+          Effect.provideService(Scope.Scope, scope),
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: CODEX_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
+      const protocolLogger = makeCodexAppServerProtocolLogger({
+        nativeEventLogger,
+        providerSessionId: input.providerSessionId,
+      });
+      const clientOptions: CodexClient.CodexAppServerClientOptions =
+        protocolLogger === undefined
+          ? {}
+          : {
+              logIncoming: true,
+              logOutgoing: true,
+              logger: protocolLogger,
+            };
+      const context = yield* Layer.build(
+        CodexClient.layerChildProcess(remoteHandle, clientOptions),
+      );
+      return yield* Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context));
+    }
+  }
+
   const binaryPath = input.settings.binaryPath || "codex";
   const args = yield* resolveCodexAppServerArgs({
     binaryPath,
@@ -2542,22 +2636,50 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
         const baseSettings = resolvedRuntime?.config ?? adapterOptions.settings;
         const baseEnvironment = resolvedRuntime?.environment ?? adapterOptions.environment;
-        // t4 fork: pin this Codex app-server to its account's shadow CODEX_HOME.
+        // t4 fork: pin this Codex app-server to its account's shadow CODEX_HOME (or RAM home on Session Box).
         let t4Account: CodexAccount | null = null;
         let sessionSettings = baseSettings;
         let sessionEnvironment = baseEnvironment;
+        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const resolvedSessionBox = Option.isSome(boxesOpt)
+          ? yield* resolveCodexSessionBox(boxesOpt.value, {
+              providerSessionId: input.providerSessionId,
+              threadId: input.threadId,
+              cwd: input.runtimePolicy.cwd,
+            })
+          : null;
+        const t4SessionBoxId =
+          codexBoxIdFromSessionId(input.providerSessionId) ?? resolvedSessionBox?.boxId ?? null;
         if (
           adapterOptions.instanceId === CODEX_INSTANCE_ID &&
           adapterOptions.resolveRuntime === undefined &&
-          hasCodexAccounts(process.env)
+          (t4SessionBoxId !== null || hasCodexAccounts(process.env))
         ) {
           const requestedKey = codexAccountFromSessionId(input.providerSessionId);
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          const resolved =
-            (requestedKey !== null ? codexAccountByKey(requestedKey, process.env) : null) ??
-            pickCodexAccount(nowMs, process.env);
+          const resolved = hasCodexAccounts(process.env)
+            ? ((requestedKey !== null ? codexAccountByKey(requestedKey, process.env) : null) ??
+              pickCodexAccount(nowMs, process.env))
+            : { key: requestedKey ?? "main" };
           t4Account = resolved;
-          if (resolved.home !== undefined) {
+          if (t4SessionBoxId !== null) {
+            // t4 fork (AI-770): keep CodexHomeLayout away from remote paths; use Session Box RAM CODEX_HOME.
+            const remoteCodexHome =
+              resolved.key === "main"
+                ? "/run/t4-secrets/codex/main"
+                : `/run/t4-secrets/codex/homes/${resolved.key}`;
+            sessionSettings = {
+              ...baseSettings,
+              homePath: remoteCodexHome,
+            };
+            sessionEnvironment = {
+              ...baseEnvironment,
+              CODEX_HOME: remoteCodexHome,
+            };
+            if (Option.isSome(boxesOpt)) {
+              yield* boxesOpt.value.setSessionMetadata(input.threadId, { provider: "codex" });
+            }
+          } else if (resolved.home !== undefined) {
             ensureCodexShadowHome(resolved.home, process.env);
             sessionSettings = {
               ...baseSettings,
@@ -2569,6 +2691,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           yield* Effect.logInfo("t4.codex-account", {
             providerSessionId: input.providerSessionId,
             account: resolved.key,
+            ...(t4SessionBoxId !== null ? { boxId: t4SessionBoxId } : {}),
           });
         }
         const codexHome =

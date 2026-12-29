@@ -174,6 +174,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as T4Facts from "../t4/T4Facts.ts";
 // t4 fork: agents delegate only on models the user chose.
 import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 /**
  * t4 fork (AI-163): what a wait on a top-level thread says when it runs out. Upstream's tool
@@ -1706,6 +1707,7 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const capturedSessionBoxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3991,6 +3993,23 @@ const make = Effect.gen(function* () {
                     ),
                   ),
                 );
+              if (parent.thread.worktreePath !== null) {
+                const liveBoxesOpt = yield* Effect.serviceOption(
+                  T4SessionBoxManager.T4SessionBoxManager,
+                );
+                const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+                if (Option.isSome(boxesOpt)) {
+                  const owningBox = yield* boxesOpt.value.getBoxForPath(parent.thread.worktreePath);
+                  if (owningBox !== null && owningBox.state !== "terminated") {
+                    yield* boxesOpt.value
+                      .attachThreadToWorktree({
+                        threadId,
+                        worktreePath: parent.thread.worktreePath,
+                      })
+                      .pipe(Effect.ignore);
+                  }
+                }
+              }
               // A receipt can appear after target resolution; use the committed thread's selection.
               const resolvedModelSelection = (yield* threadManagement
                 .getThreadRecords(threadId, [])

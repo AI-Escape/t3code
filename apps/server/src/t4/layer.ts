@@ -12,14 +12,23 @@ import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Settle from "./T4Settle.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
+import * as T4SessionBoxStore from "./remote/T4SessionBoxStore.ts";
 
-// T4Store gets t4's own database; nothing else sees that SqlClient.
+// T4Store and T4SessionBoxStore share t4's own database; nothing else sees that SqlClient.
 export const layerStore = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
+
+// t4 fork (AI-770): memoized Session Box persistence + manager sharing t4.sqlite.
+const layerSessionBoxStore = T4SessionBoxStore.layer.pipe(Layer.provide(T4Sql.layer));
+export const layerSessionBoxes = T4SessionBoxManager.layer.pipe(
+  Layer.provideMerge(layerSessionBoxStore),
+);
 
 export const layer = Layer.mergeAll(T4Settle.layer, T4RunWatch.layer, T4ReplyWatch.layer).pipe(
   Layer.provideMerge(T4ReplyStreams.layer),
   Layer.provideMerge(T4Delivery.layer),
   Layer.provideMerge(T4Ledger.layer),
   Layer.provideMerge(layerStore),
+  Layer.provideMerge(layerSessionBoxes),
   Layer.provideMerge(T4Config.layer),
 );

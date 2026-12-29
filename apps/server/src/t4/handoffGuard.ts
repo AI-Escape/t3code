@@ -7,8 +7,10 @@
 import * as NodeChildProcess from "node:child_process";
 
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import { refusalOf } from "./codexAskGuard.ts";
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 const HANDOFF_GUARD_TIMEOUT_MS = 15_000;
 
@@ -45,9 +47,12 @@ export const handoffGuardPayload = (input: HandoffGuardInput) => ({
   },
 });
 
+const serializeHandoffGuardPayload = (input: HandoffGuardInput): string =>
+  JSON.stringify(handoffGuardPayload(input));
+
 const runHook = (command: string, input: HandoffGuardInput) =>
   new Promise<string>((resolve) => {
-    const payload = JSON.stringify(handoffGuardPayload(input));
+    const payload = serializeHandoffGuardPayload(input);
     let out = "";
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -83,6 +88,39 @@ const runHook = (command: string, input: HandoffGuardInput) =>
 export const handoffGuard = Effect.fn("t4.handoffGuard")(function* (input: HandoffGuardInput) {
   const commands = handoffGuardCommands();
   if (commands.length === 0 || input.threadId.trim().length === 0) return undefined;
+
+  // t4 fork (AI-770): run handoff guard hooks on the thread's Session Box, waking BEFORE timeout.
+  const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+  if (Option.isSome(boxesOpt)) {
+    const box =
+      (yield* boxesOpt.value.getBoxForThread(input.threadId)) ??
+      (input.cwd ? yield* boxesOpt.value.getBoxForPath(input.cwd) : null);
+    if (box !== null && box.state !== "terminated") {
+      const ready = yield* boxesOpt.value
+        .ensureBoxReady(box.boxId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (ready === null) return undefined;
+      const payload = serializeHandoffGuardPayload(input);
+      for (const command of commands) {
+        const result = yield* boxesOpt.value
+          .runCommand(ready.box.boxId, {
+            command,
+            args: [],
+            cwd: input.cwd || ready.box.worktreePath,
+            env: { T3CODE_THREAD_ID: input.threadId },
+            cgroup: "work",
+            stdin: payload,
+            timeoutMs: HANDOFF_GUARD_TIMEOUT_MS,
+            wakeIfStopped: false,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        const refused = result !== null && !result.timedOut ? refusalOf(result.stdout) : undefined;
+        if (typeof refused === "string" && refused.trim().length > 0) return refused;
+      }
+      return undefined;
+    }
+  }
+
   for (const command of commands) {
     const stdout = yield* Effect.promise(() => runHook(command, input));
     const refused = refusalOf(stdout);

@@ -25,9 +25,11 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
 import { formatGuardQuestions, type GuardQuestion, refusalOf } from "./codexAskGuard.ts";
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 const DEFAULT_PLAN_BRIEF_GATE_COMMAND = "/defaults/lib/claude-ui-gate";
 const DEFAULT_PLAN_BRIEF_TIMEOUT_MS = 30_000;
@@ -103,6 +105,13 @@ const planBriefHookPayload = (input: {
   },
 });
 
+const serializePlanBriefHookPayload = (input: {
+  readonly threadId: string;
+  readonly cwd: string;
+  readonly questions: ReadonlyArray<GuardQuestion>;
+  readonly brief: string;
+}): string => JSON.stringify(planBriefHookPayload(input));
+
 const interpretHookResult = (input: {
   readonly stdout: string;
   readonly code: number | null;
@@ -176,7 +185,7 @@ const runPlanBriefHook = (input: {
   readonly timeoutMs: number;
 }): Promise<PlanBriefGateDecision> =>
   new Promise((resolve) => {
-    const payload = JSON.stringify(planBriefHookPayload(input));
+    const payload = serializePlanBriefHookPayload(input);
     let out = "";
     let settled = false;
     const done = (decision: PlanBriefGateDecision) => {
@@ -246,6 +255,70 @@ export const planBriefGuard = Effect.fn("t4.planBriefGuard")(function* (input: {
 }) {
   const env = input.env ?? process.env;
   const command = planBriefGateCommand(env);
+  const timeoutMs = input.timeoutMs ?? DEFAULT_PLAN_BRIEF_TIMEOUT_MS;
+
+  // t4 fork (AI-770): run Plan brief hook on the thread's Session Box, waking BEFORE starting timeout.
+  const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+  if (Option.isSome(boxesOpt)) {
+    const box =
+      (yield* boxesOpt.value.getBoxForThread(input.threadId)) ??
+      (input.cwd ? yield* boxesOpt.value.getBoxForPath(input.cwd) : null);
+    if (box !== null && box.state !== "terminated") {
+      const ready = yield* boxesOpt.value
+        .ensureBoxReady(box.boxId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (ready === null) {
+        return interpretHookResult({
+          stdout: "",
+          code: null,
+          signal: null,
+          timedOut: false,
+          spawnErrorCode: "session_box_unavailable",
+        });
+      }
+      const payload = serializePlanBriefHookPayload(input);
+      const runResult = yield* boxesOpt.value
+        .runCommand(ready.box.boxId, {
+          command,
+          args: [],
+          cwd: input.cwd || ready.box.worktreePath,
+          env: { T3CODE_THREAD_ID: input.threadId },
+          cgroup: "work",
+          stdin: payload,
+          timeoutMs,
+          wakeIfStopped: false,
+        })
+        .pipe(
+          Effect.map((res) =>
+            res === null
+              ? interpretHookResult({
+                  stdout: "",
+                  code: null,
+                  signal: null,
+                  timedOut: false,
+                  spawnErrorCode: "session_box_unavailable",
+                })
+              : interpretHookResult({
+                  stdout: res.stdout,
+                  code: res.code,
+                  signal: res.signal,
+                  timedOut: res.timedOut,
+                }),
+          ),
+          Effect.orElseSucceed(() =>
+            interpretHookResult({
+              stdout: "",
+              code: null,
+              signal: null,
+              timedOut: false,
+              spawnErrorCode: "remote_spawn_error",
+            }),
+          ),
+        );
+      return runResult;
+    }
+  }
+
   return yield* Effect.promise(() =>
     runPlanBriefHook({
       command,
@@ -254,7 +327,7 @@ export const planBriefGuard = Effect.fn("t4.planBriefGuard")(function* (input: {
       questions: input.questions,
       brief: input.brief,
       env,
-      timeoutMs: input.timeoutMs ?? DEFAULT_PLAN_BRIEF_TIMEOUT_MS,
+      timeoutMs,
     }),
   );
 });

@@ -157,14 +157,16 @@ import * as T4ColdArchive from "../t4/T4ColdArchive.ts";
 // t4 fork: planBriefGate, questionBrief.
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
-// t4 fork: codexAccounts.
+// t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
 import {
   CODEX_INSTANCE_ID,
+  codexAccountSessionBoxId,
   codexAccountSessionId,
   hasCodexAccounts,
   pickCodexAccount,
   resolveCodexReusableSessionId,
 } from "../t4/codexAccounts.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -2085,31 +2087,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const CODEX_ACCOUNT_SWITCH_DETACH_REASON =
     "Codex account changed; moving this conversation to another account.";
 
-  const providerSessionIdFor = (input: {
-    readonly adapter: ProviderAdapter.ProviderAdapter["Service"];
-    readonly providerInstanceId: ProviderInstanceId;
-    readonly threadId: ThreadId;
-  }) =>
-    input.adapter.getCapabilities().pipe(
-      Effect.flatMap((capabilities) =>
-        capabilities.sessions.supportsMultipleProviderThreadsPerSession
-          ? input.providerInstanceId === CODEX_INSTANCE_ID && hasCodexAccounts(process.env)
-            ? DateTime.now.pipe(
-                Effect.map((now) =>
-                  codexAccountSessionId(pickCodexAccount(DateTime.toEpochMillis(now)).key),
-                ),
-              )
-            : Effect.succeed(
-                idAllocator.derive.providerSession({
-                  providerInstanceId: input.providerInstanceId,
-                }),
-              )
-          : idAllocator.allocate.providerSession({
-              providerInstanceId: input.providerInstanceId,
-              threadId: input.threadId,
+  // t4 fork (AI-770): look up owning Session Box id for per-box Codex session routing.
+  const sessionBoxIdForThread = (threadId: ThreadId, worktreePath?: string | null) =>
+    Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager).pipe(
+      Effect.flatMap((boxesOpt) =>
+        Option.isNone(boxesOpt)
+          ? Effect.succeed<string | null>(null)
+          : Effect.gen(function* () {
+              const direct = yield* boxesOpt.value.getBoxForThread(threadId);
+              if (direct !== null && direct.state !== "terminated") return direct.boxId;
+              if (!worktreePath) return null;
+              const byPath = yield* boxesOpt.value.getBoxForPath(worktreePath);
+              return byPath !== null && byPath.state !== "terminated" ? byPath.boxId : null;
             }),
       ),
     );
+
+  const providerSessionIdFor = Effect.fn("Orchestrator.providerSessionIdFor")(function* (input: {
+    readonly adapter: ProviderAdapter.ProviderAdapter["Service"];
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly threadId: ThreadId;
+    readonly worktreePath?: string | null | undefined;
+  }) {
+    const capabilities = yield* input.adapter.getCapabilities();
+    if (!capabilities.sessions.supportsMultipleProviderThreadsPerSession) {
+      return yield* idAllocator.allocate.providerSession({
+        providerInstanceId: input.providerInstanceId,
+        threadId: input.threadId,
+      });
+    }
+    if (input.providerInstanceId === CODEX_INSTANCE_ID) {
+      const boxId = yield* sessionBoxIdForThread(input.threadId, input.worktreePath);
+      if (boxId !== null) {
+        const accountKey = hasCodexAccounts(process.env)
+          ? pickCodexAccount(DateTime.toEpochMillis(yield* DateTime.now)).key
+          : "main";
+        return codexAccountSessionBoxId(accountKey, boxId);
+      }
+      if (hasCodexAccounts(process.env)) {
+        return codexAccountSessionId(
+          pickCodexAccount(DateTime.toEpochMillis(yield* DateTime.now)).key,
+        );
+      }
+    }
+    return idAllocator.derive.providerSession({
+      providerInstanceId: input.providerInstanceId,
+    });
+  });
 
   const makeEvent =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -3525,6 +3549,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             createdAt: now,
           })
           .pipe(mapQueuedStartError));
+      const queuedWorktreePath = projection.thread.worktreePath ?? executionCwd;
+      const queuedBoxId =
+        queuedRun.providerInstanceId === CODEX_INSTANCE_ID
+          ? yield* sessionBoxIdForThread(threadId, queuedWorktreePath)
+          : null;
       const reusableQueuedSessionId =
         !canResumeAcrossInstances &&
         queuedProviderThread.providerSessionId !== null &&
@@ -3533,6 +3562,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? resolveCodexReusableSessionId(
                 queuedProviderThread.providerSessionId,
                 DateTime.toEpochMillis(now),
+                process.env,
+                queuedBoxId,
               )
             : queuedProviderThread.providerSessionId
           : null;
@@ -3544,6 +3575,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               adapter,
               providerInstanceId: queuedRun.providerInstanceId,
               threadId,
+              worktreePath: queuedWorktreePath,
             }),
           ),
           Effect.mapError(
@@ -8042,6 +8074,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.modelSelection.instanceId,
         yield* readProviderThreadsRetiredByCompaction(input.projection),
       ).find((candidate) => candidate.id !== providerThread.id);
+      const targetBoxId =
+        input.modelSelection.instanceId === CODEX_INSTANCE_ID
+          ? yield* sessionBoxIdForThread(
+              input.command.threadId,
+              input.projection.thread.worktreePath,
+            )
+          : null;
       const targetProviderSessionId =
         (existingTargetProviderThread?.providerSessionId == null
           ? null
@@ -8049,6 +8088,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? resolveCodexReusableSessionId(
                 existingTargetProviderThread.providerSessionId,
                 DateTime.toEpochMillis(now),
+                process.env,
+                targetBoxId,
               )
             : existingTargetProviderThread.providerSessionId) ??
         (yield* mapDispatchError(input.command)(
@@ -8056,6 +8097,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             adapter: targetAdapter,
             providerInstanceId: input.modelSelection.instanceId,
             threadId: input.command.threadId,
+            worktreePath: input.projection.thread.worktreePath,
           }),
         ));
       const targetProviderThreadBase: OrchestrationV2ProviderThread =
@@ -9955,6 +9997,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+      const sameProviderBoxId =
+        modelSelection.instanceId === CODEX_INSTANCE_ID
+          ? yield* sessionBoxIdForThread(command.threadId, projection.thread.worktreePath)
+          : null;
       const reusableSameProviderSessionId =
         reusableProviderThread?.providerSessionId == null
           ? null
@@ -9962,6 +10008,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? resolveCodexReusableSessionId(
                 reusableProviderThread.providerSessionId,
                 DateTime.toEpochMillis(now),
+                process.env,
+                sameProviderBoxId,
               )
             : reusableProviderThread.providerSessionId;
       const providerSessionId =
@@ -9971,6 +10019,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             adapter,
             providerInstanceId: modelSelection.instanceId,
             threadId: command.threadId,
+            worktreePath: projection.thread.worktreePath,
           }),
         ));
       const codexSwitchedSessionId =
@@ -10438,6 +10487,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* readProviderThreadsRetiredByCompaction(projection),
           )[0]
         : activeProviderThread;
+    const targetReusableBoxId =
+      modelSelection.instanceId === CODEX_INSTANCE_ID
+        ? yield* sessionBoxIdForThread(command.threadId, projection.thread.worktreePath)
+        : null;
     const reusableTargetSessionId =
       canResumeAcrossInstances || targetProviderThread?.providerSessionId == null
         ? null
@@ -10445,6 +10498,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? resolveCodexReusableSessionId(
               targetProviderThread.providerSessionId,
               DateTime.toEpochMillis(now),
+              process.env,
+              targetReusableBoxId,
             )
           : targetProviderThread.providerSessionId;
     const providerSessionId =
@@ -10454,6 +10509,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           adapter,
           providerInstanceId: modelSelection.instanceId,
           threadId: command.threadId,
+          worktreePath: projection.thread.worktreePath,
         }),
       ));
     const codexTargetSwitchedSessionId =

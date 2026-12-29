@@ -68,6 +68,8 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpGateway from "../mcp/McpGateway.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+// t4 fork (AI-770): bypass local cwd stat and ensure Session Box ready when opening remote sessions.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import {
   environmentReferenceNames,
   expandEnvironmentReferences,
@@ -3735,7 +3737,30 @@ export const layerWithOptions = (
             input.providerSessionId,
             Effect.gen(function* () {
               const cwd = input.runtimePolicy.cwd;
-              if (cwd !== null) {
+              // t4 fork (AI-770): wake/ensure Session Box ready and skip local stat(cwd) for remote threads.
+              let isRemoteSessionBox = false;
+              const sessionBoxesOpt = yield* Effect.serviceOption(
+                T4SessionBoxManager.T4SessionBoxManager,
+              );
+              if (Option.isSome(sessionBoxesOpt)) {
+                const remoteBox =
+                  (yield* sessionBoxesOpt.value.getBoxForThread(input.threadId)) ??
+                  (cwd !== null ? yield* sessionBoxesOpt.value.getBoxForPath(cwd) : null);
+                if (remoteBox !== null && remoteBox.state !== "terminated") {
+                  isRemoteSessionBox = true;
+                  yield* sessionBoxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
+                    ),
+                  );
+                }
+              }
+              if (cwd !== null && !isRemoteSessionBox) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
                   Effect.map((stat) => stat.type === "Directory"),
                   Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),

@@ -11,6 +11,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -21,6 +22,8 @@ import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { isRunning, isSettled, shortId } from "./T4Threads.ts";
+// t4 fork (AI-770, AI-771): Session Box retire script execution & State 4 termination on settle.
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
@@ -136,29 +139,101 @@ const make = Effect.gen(function* () {
     // footprint (ports, DB fork, compose stack). Best-effort - the reaper
     // covers any failure.
     if (thread.worktreePath !== null) {
-      const script = yield* retireScript(thread.worktreePath);
-      if (script !== undefined) {
-        if ((yield* devFootprint(thread.worktreePath)) === undefined) {
-          notes.push("no dev environment to retire");
+      // t4 fork (AI-770, AI-771): recognize Session Box threads instead of misreading a missing local dir.
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const remoteBox = Option.isSome(boxesOpt)
+        ? ((yield* boxesOpt.value.getBoxForThread(thread.id)) ??
+          (yield* boxesOpt.value.getBoxForPath(thread.worktreePath)))
+        : null;
+      if (Option.isSome(boxesOpt) && remoteBox !== null && remoteBox.state !== "terminated") {
+        const manager = boxesOpt.value;
+        if (remoteBox.threadId !== thread.id) {
+          // Shared-worktree child: detach refcount only, never retire parent's Session Box.
+          yield* manager.detachThread(thread.id);
+        } else if (remoteBox.state === "hibernated") {
+          yield* manager.releasePreviewPorts(remoteBox.boxId).pipe(Effect.ignore);
+          notes.push("session box hibernated; preview ports released");
         } else {
-          const result = yield* processes
-            .run({
-              command: script,
-              args: [],
-              cwd: thread.worktreePath,
-              timeout: "300 seconds",
-              timeoutBehavior: "timedOutResult",
-            })
-            .pipe(Effect.orElseSucceed(() => undefined));
-          notes.push(
-            result === undefined
-              ? "settle: retire failed - the reaper will clean up later"
-              : result.timedOut
-                ? "settle: retire timed out - the reaper will clean up later"
-                : result.code === 0
-                  ? "dev footprint retired"
-                  : "settle: retire failed - the reaper will clean up later",
-          );
+          const glob = config.devRetireGlob;
+          if (glob === null) {
+            yield* manager.releasePreviewPorts(remoteBox.boxId).pipe(Effect.ignore);
+            notes.push("no remote dev retire script found; preview ports released");
+          } else {
+            const ready =
+              remoteBox.state === "running"
+                ? { box: remoteBox }
+                : yield* manager
+                    .ensureBoxReady(remoteBox.boxId)
+                    .pipe(Effect.orElseSucceed(() => null));
+            if (ready === null) {
+              yield* manager.releasePreviewPorts(remoteBox.boxId).pipe(Effect.ignore);
+              notes.push(
+                "settle: could not wake session box for retire - preview ports released; the reaper will clean up later",
+              );
+            } else {
+              const dir = path.join(thread.worktreePath, path.dirname(glob));
+              const pattern = path.basename(glob);
+              const suffix = pattern.startsWith("*") ? pattern.slice(1) : pattern;
+              const entries = yield* manager
+                .fsList(ready.box, dir, { wakeIfStopped: false })
+                .pipe(Effect.orElseSucceed(() => null));
+              const match = entries
+                ?.map((e) => e.name)
+                .toSorted()
+                .find((entry) => entry.endsWith(suffix));
+              const remoteRetireScript = match !== undefined ? path.join(dir, match) : undefined;
+              if (remoteRetireScript !== undefined) {
+                const result = yield* manager
+                  .runCommand(ready.box.boxId, {
+                    command: remoteRetireScript,
+                    args: [],
+                    cwd: thread.worktreePath,
+                    cgroup: "work",
+                    timeoutMs: 300_000,
+                    wakeIfStopped: false,
+                  })
+                  .pipe(Effect.orElseSucceed(() => null));
+                notes.push(
+                  result === null
+                    ? "settle: remote retire failed - the reaper will clean up later"
+                    : result.timedOut
+                      ? "settle: remote retire timed out - the reaper will clean up later"
+                      : result.code === 0
+                        ? "remote dev footprint retired"
+                        : "settle: remote retire failed - the reaper will clean up later",
+                );
+              } else {
+                yield* manager.releasePreviewPorts(ready.box.boxId).pipe(Effect.ignore);
+                notes.push("no remote dev retire script found; preview ports released");
+              }
+            }
+          }
+        }
+      } else {
+        const script = yield* retireScript(thread.worktreePath);
+        if (script !== undefined) {
+          if ((yield* devFootprint(thread.worktreePath)) === undefined) {
+            notes.push("no dev environment to retire");
+          } else {
+            const result = yield* processes
+              .run({
+                command: script,
+                args: [],
+                cwd: thread.worktreePath,
+                timeout: "300 seconds",
+                timeoutBehavior: "timedOutResult",
+              })
+              .pipe(Effect.orElseSucceed(() => undefined));
+            notes.push(
+              result === undefined
+                ? "settle: retire failed - the reaper will clean up later"
+                : result.timedOut
+                  ? "settle: retire timed out - the reaper will clean up later"
+                  : result.code === 0
+                    ? "dev footprint retired"
+                    : "settle: retire failed - the reaper will clean up later",
+            );
+          }
         }
       }
     }
@@ -250,6 +325,21 @@ const make = Effect.gen(function* () {
         );
       if (settled) {
         yield* store.clearSettleRequest(threadId);
+        // t4 fork (AI-771): when a worktree is bound, ThreadSettlementService checks shared
+        // worktree ownership, runs settle scripts, and terminates the Session Box without racing.
+        if (thread.worktreePath === null) {
+          const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+          if (Option.isSome(boxesOpt)) {
+            const box = yield* boxesOpt.value.getBoxForThread(thread.id);
+            if (box !== null && box.state !== "terminated") {
+              if (box.threadId === thread.id) {
+                yield* boxesOpt.value.terminateBox(box.boxId).pipe(Effect.ignore);
+              } else {
+                yield* boxesOpt.value.detachThread(thread.id);
+              }
+            }
+          }
+        }
         yield* Effect.logInfo("t4 settled", { threadId });
       }
     }

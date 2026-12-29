@@ -56,6 +56,8 @@ import * as CheckpointCaptureIndex from "./checkpointCaptureIndex.ts";
 import { indexHasFlaggedEntries } from "./gitIndexStat.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+// t4 fork (AI-770): recognize Session Box paths during probeWorkTree without local fs.exists.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -797,13 +799,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     if (result.exitCode === 0) return result.stdout;
     // Git before 2.38 answers "false" for a bare repo, then fails on --show-toplevel.
     // Match line prefixes only: a path inside a diagnostic may contain the same words.
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    const isRemoteBox =
+      Option.isSome(boxesOpt) && (yield* boxesOpt.value.getBoxForPath(cwd)) !== null;
     if (
       result.stdout.startsWith("false") ||
       hasStderrLine(result.stderr, [
         "fatal: not a git repository",
         "fatal: cannot use bare repository",
       ]) ||
-      !(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true)))
+      (!isRemoteBox && !(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true))))
     ) {
       return null;
     }

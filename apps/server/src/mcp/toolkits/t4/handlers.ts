@@ -36,6 +36,8 @@ import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
 import { handoffGuard } from "../../../t4/handoffGuard.ts";
+// t4 fork (AI-770): resolve Session Box watch cwd to main checkout on mserv.
+import * as T4SessionBoxManager from "../../../t4/remote/T4SessionBoxManager.ts";
 import {
   registerActiveThreadRole,
   unregisterActiveThreadRole,
@@ -1004,8 +1006,15 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
     Effect.gen(function* () {
       const me = yield* callerThread;
       const runWatch = yield* T4RunWatch.T4RunWatch;
+      // t4 fork (AI-770): Session Box watches ALWAYS run in project.workspaceRoot on mserv.
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const isRemoteBox =
+        Option.isSome(boxesOpt) &&
+        ((yield* boxesOpt.value.getBoxForThread(me.id)) !== null ||
+          (me.worktreePath !== null &&
+            (yield* boxesOpt.value.getBoxForPath(me.worktreePath)) !== null));
       const project =
-        me.worktreePath === null
+        me.worktreePath === null || isRemoteBox
           ? yield* Project.ProjectService.pipe(
               Effect.flatMap((projects) => projects.getById(me.projectId)),
               Effect.map(Option.getOrUndefined),
@@ -1015,7 +1024,9 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const where = {
         threadId: me.id,
         repository: input.repository?.trim() || null,
-        cwd: me.worktreePath ?? project?.workspaceRoot ?? null,
+        cwd: isRemoteBox
+          ? (project?.workspaceRoot ?? null)
+          : (me.worktreePath ?? project?.workspaceRoot ?? null),
         note: input.note?.trim() || null,
       };
       const commit = input.commit?.trim();
@@ -1136,8 +1147,15 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         everyMs > T4ReplyWatch.MAX_EVERY_MS
       )
         return yield* invalid("`every` is 1m to 60m");
+      // t4 fork (AI-770): Session Box reply watches ALWAYS run in project.workspaceRoot on mserv.
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const isRemoteBox =
+        Option.isSome(boxesOpt) &&
+        ((yield* boxesOpt.value.getBoxForThread(me.id)) !== null ||
+          (me.worktreePath !== null &&
+            (yield* boxesOpt.value.getBoxForPath(me.worktreePath)) !== null));
       const project =
-        me.worktreePath === null
+        me.worktreePath === null || isRemoteBox
           ? yield* Project.ProjectService.pipe(
               Effect.flatMap((projects) => projects.getById(me.projectId)),
               Effect.map(Option.getOrUndefined),
@@ -1151,7 +1169,9 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           about: input.about?.trim() || null,
           check,
           via,
-          cwd: me.worktreePath ?? project?.workspaceRoot ?? null,
+          cwd: isRemoteBox
+            ? (project?.workspaceRoot ?? null)
+            : (me.worktreePath ?? project?.workspaceRoot ?? null),
           deadlineMs,
           everyMs,
           follow,

@@ -1,0 +1,2567 @@
+// oxlint-disable effecttsgo/node-builtin-import -- temp dirs & files for live Session Box manager tests.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import { describe, expect, it } from "@effect/vitest";
+
+import * as T4Sql from "../T4Sql.ts";
+import {
+  ensureSessionBoxKeyPair,
+  isProjectOptedIn,
+  loadSessionBoxConfig,
+  type SessionBoxConfig,
+} from "./sessionBoxConfig.ts";
+import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
+import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
+import {
+  startMockSessionAgent,
+  type StartedMockSessionAgent,
+} from "./SessionBoxMockAgent.testkit.ts";
+
+interface RecordedAwsCall {
+  readonly op: "launch" | "start" | "stop" | "terminate" | "describe";
+  readonly boxId: string;
+  readonly instanceId?: string;
+  readonly pricingMode?: string;
+}
+
+const BASE_TIME_MS = Date.parse("2026-12-29T12:00:00.000Z");
+
+function makeFixture() {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-mgr-"));
+  const homeDir = NodePath.join(tmp, "home");
+  const keyPath = NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem");
+  const activeIndexPath = NodePath.join(homeDir, ".cache", "t4-devbox", "session-boxes.active");
+  const legacyActivePath = NodePath.join(homeDir, ".cache", "t4-devbox", "active");
+  const snapshotDir = NodePath.join(homeDir, ".cache", "t4-session-boxes", "snapshots");
+  NodeFS.mkdirSync(NodePath.dirname(legacyActivePath), { recursive: true });
+  NodeFS.writeFileSync(legacyActivePath, "legacy-devbox-line\n", "utf8");
+
+  const pair = ensureSessionBoxKeyPair(keyPath);
+  const awsCalls: Array<RecordedAwsCall> = [];
+  const proxyRegisters: Array<{ readonly boxId: string; readonly ports: ReadonlyArray<number> }> =
+    [];
+  const proxyUnregisters: Array<string> = [];
+  const agentByBoxId = new Map<string, StartedMockSessionAgent>();
+  let defaultAgent: StartedMockSessionAgent | null = null;
+  let instanceCounter = 0;
+
+  const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+    launch: async (input) => {
+      awsCalls.push({ op: "launch", boxId: input.boxId, pricingMode: input.pricingMode });
+      instanceCounter += 1;
+      const agent = agentByBoxId.get(input.boxId) ?? defaultAgent;
+      return {
+        instanceId: `i-launch-${instanceCounter}`,
+        privateIp: "172.31.10.20",
+        az: "us-west-2a",
+        instanceType: "r8i.large",
+        directEndpoint: agent?.url ?? null,
+      };
+    },
+    start: async (input) => {
+      awsCalls.push({ op: "start", boxId: input.boxId, instanceId: input.instanceId });
+      const agent = agentByBoxId.get(input.boxId) ?? defaultAgent;
+      return {
+        instanceId: input.instanceId,
+        privateIp: "172.31.10.20",
+        directEndpoint: agent?.url ?? null,
+      };
+    },
+    stop: async (input) => {
+      awsCalls.push({ op: "stop", boxId: input.boxId, instanceId: input.instanceId });
+    },
+    terminate: async (input) => {
+      awsCalls.push({ op: "terminate", boxId: input.boxId, instanceId: input.instanceId });
+    },
+    describe: async (input) => {
+      awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+      return { state: "running", privateIp: "172.31.10.20" };
+    },
+  };
+
+  const previewProxyDriver: T4SessionBoxManager.PreviewProxyDriver = {
+    register: async (input) => {
+      proxyRegisters.push({ boxId: input.boxId, ports: input.ports });
+    },
+    unregister: async (input) => {
+      proxyUnregisters.push(input.boxId);
+    },
+  };
+
+  const baseConfig: SessionBoxConfig = {
+    enabled: true,
+    client: "usa-rs",
+    projects: ["usa-rs"],
+    relayProxyUrl: null,
+    previewProxyUrl: "http://t4-relay-link-usa-rs:7052",
+    relayIp: "172.31.0.5",
+    idleMinutes: 10,
+    deleteStoppedAfterHours: 4,
+    snapshotRetentionDays: 30,
+    maxRunning: 150,
+    maxSnapshotBytes: 524_288_000,
+    instanceType: "r8i.large",
+    pricingMode: "spot-first",
+    ed25519KeyPath: keyPath,
+    snapshotDir,
+    activeIndexPath,
+    mockEndpoint: null,
+    devboxBin: "/defaults/bin/devbox",
+    devPortRange: { lo: 10400, hi: 10409 },
+    mopePublicHost: "100.115.75.17",
+    worktreesDir: "/t3/worktrees",
+  };
+
+  return {
+    tmp,
+    homeDir,
+    keyPath,
+    activeIndexPath,
+    legacyActivePath,
+    snapshotDir,
+    pair,
+    awsCalls,
+    proxyRegisters,
+    proxyUnregisters,
+    agentByBoxId,
+    setDefaultAgent: (agent: StartedMockSessionAgent) => {
+      defaultAgent = agent;
+    },
+    awsDriver,
+    previewProxyDriver,
+    baseConfig,
+    cleanup: () => NodeFS.rmSync(tmp, { recursive: true, force: true }),
+  };
+}
+
+function makeBoxRow(
+  overrides: Partial<T4SessionBoxStore.T4SessionBoxRow> & {
+    readonly boxId: string;
+    readonly threadId: string;
+    readonly worktreePath: string;
+    readonly state: T4SessionBoxStore.SessionBoxState;
+    readonly lastActiveAt: string;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  },
+): T4SessionBoxStore.T4SessionBoxRow {
+  return {
+    projectId: "p-1",
+    branch: "main",
+    instanceId: null,
+    privateIp: null,
+    directEndpoint: null,
+    az: null,
+    instanceType: null,
+    pricingMode: "spot-first",
+    stoppedAt: null,
+    hibernatedAt: null,
+    terminatedAt: null,
+    snapshotPath: null,
+    snapshotSha256: null,
+    snapshotCreatedAt: null,
+    cachedGitStatusJson: null,
+    preferredPortLo: null,
+    sessionMetadataJson: null,
+    attachedThreadsJson: null,
+    error: null,
+    ...overrides,
+  };
+}
+
+function buildManagerLayer(
+  fixture: ReturnType<typeof makeFixture>,
+  overrides: {
+    readonly config?: Partial<SessionBoxConfig>;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly awsDriver?: T4SessionBoxManager.SessionBoxAwsDriver;
+  } = {},
+) {
+  const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
+  const storeLayer = T4SessionBoxStore.layerWithOptions({
+    activeIndexPath: cfg.activeIndexPath,
+  }).pipe(Layer.provide(T4Sql.layerMemory));
+  return T4SessionBoxManager.layerWithOptions({
+    config: () => cfg,
+    env: overrides.env ?? {},
+    awsDriver: overrides.awsDriver ?? fixture.awsDriver,
+    previewProxyDriver: fixture.previewProxyDriver,
+    homeDir: fixture.homeDir,
+    healthPollIntervalMs: 25,
+    healthTimeoutMs: 5_000,
+    slotPollIntervalMs: 25,
+    slotWaitTimeoutMs: 2_000,
+  }).pipe(Layer.provideMerge(storeLayer));
+}
+
+describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", () => {
+  it("loads devbox.json sessionBoxes config + env overrides and keeps opt-in off by default", () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-cfg-"));
+    try {
+      const devboxJson = NodePath.join(tmp, "devbox.json");
+      NodeFS.writeFileSync(
+        devboxJson,
+        JSON.stringify({
+          sessionBoxes: {
+            projects: ["usa-rs"],
+            idleMinutes: 12,
+            deleteStoppedAfterHours: 6,
+            relayProxyUrl: "http://t4-relay-link-usa-rs:7050",
+          },
+        }),
+      );
+
+      // Default (no devbox.json, no env): opt-in is OFF.
+      const offCfg = loadSessionBoxConfig({
+        HOME: tmp,
+        T4_SESSION_BOX_DEVBOX_CONFIG: NodePath.join(tmp, "missing.json"),
+      });
+      expect(offCfg.enabled).toBe(false);
+      expect(
+        isProjectOptedIn(offCfg, { id: "p1", title: "usa-rs", workspaceRoot: "/srv/Code/usa-rs" }),
+      ).toBe(false);
+
+      // devbox.json + env override (including T4_SESSION_PREVIEW_PORT_RANGE precedence over DEV_PORT_RANGE).
+      const cfg = loadSessionBoxConfig({
+        HOME: tmp,
+        T4_SESSION_BOX_DEVBOX_CONFIG: devboxJson,
+        T4_SESSION_BOX_IDLE_MINUTES: "10",
+        T4_CLIENT: "usa-rs",
+        DEV_PORT_RANGE: "10400-10599",
+        T4_SESSION_PREVIEW_PORT_RANGE: "12000-12199",
+      });
+      expect(cfg.enabled).toBe(true);
+      expect(cfg.idleMinutes).toBe(10);
+      expect(cfg.deleteStoppedAfterHours).toBe(6);
+      expect(cfg.previewProxyUrl).toBe("http://t4-relay-link-usa-rs:7052");
+      expect(cfg.devPortRange).toEqual({ lo: 12000, hi: 12199 });
+      expect(
+        isProjectOptedIn(cfg, { id: "p1", title: "USA-RS", workspaceRoot: "/srv/Code/usa-rs" }),
+      ).toBe(true);
+      expect(
+        isProjectOptedIn(cfg, { id: "p2", title: "other", workspaceRoot: "/srv/Code/other" }),
+      ).toBe(false);
+
+      // Falls back to DEV_PORT_RANGE when T4_SESSION_PREVIEW_PORT_RANGE is unset.
+      const fallbackCfg = loadSessionBoxConfig({
+        HOME: tmp,
+        T4_SESSION_BOX_DEVBOX_CONFIG: devboxJson,
+        DEV_PORT_RANGE: "10400-10599",
+      });
+      expect(fallbackCfg.devPortRange).toEqual({ lo: 10400, hi: 10599 });
+    } finally {
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "mirrors active boxes to session-boxes.active atomically without touching legacy active",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-idx",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-idx"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const now = "2026-12-29T10:00:00.000Z";
+          yield* store.upsertBox({
+            boxId: "box-idx",
+            threadId: "t-1",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/usa-6001",
+            branch: "feat/usa-6001",
+            instanceId: "i-1",
+            privateIp: "172.31.1.1",
+            directEndpoint: agent.url,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+          expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).toBe(
+            "/t3/worktrees/usa-6001\tbox-idx\trunning\n",
+          );
+          // Legacy `active` file MUST NEVER be modified!
+          expect(NodeFS.readFileSync(f.legacyActivePath, "utf8")).toBe("legacy-devbox-line\n");
+
+          // Path lookup resolves both exact worktree and subdirectories inside it.
+          const sub = yield* store.findOwningBoxByPath("/t3/worktrees/usa-6001/backend/app");
+          expect(sub?.boxId).toBe("box-idx");
+
+          // Terminating removes the box from session-boxes.active.
+          yield* store.updateBox("box-idx", {
+            state: "terminated",
+            terminatedAt: now,
+            updatedAt: now,
+          });
+          expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).toBe("");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "broadcasts newer Codex auth.json monotonically across running boxes and detects mserv sign-outs",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentA = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-a",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-a"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentB = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-b",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-b"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const codexRoot = NodePath.join(f.homeDir, ".codex");
+        const fleetHome = NodePath.join(codexRoot, "t4-accounts", "homes", "fleet-1");
+        const fleetFile = NodePath.join(codexRoot, "t4-accounts", "fleet.json");
+        NodeFS.mkdirSync(fleetHome, { recursive: true });
+        NodeFS.writeFileSync(
+          fleetFile,
+          JSON.stringify({ accounts: [{ key: "fleet-1", home: fleetHome }] }),
+        );
+        const initialAuth = JSON.stringify({
+          tokens: { access_token: "tok-v1" },
+          last_refresh: "2026-12-29T10:00:00.000Z",
+        });
+        NodeFS.writeFileSync(NodePath.join(fleetHome, "auth.json"), initialAuth, { mode: 0o600 });
+
+        const layer = buildManagerLayer(f, {
+          env: {
+            T4_CODEX_SHARED_HOME: codexRoot,
+            T4_CODEX_ACCOUNTS_FILE: fleetFile,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = "2026-12-29T10:00:00.000Z";
+          for (const [id, tid, agent] of [
+            ["box-a", "thread-a", agentA],
+            ["box-b", "thread-b", agentB],
+          ] as const) {
+            yield* store.upsertBox({
+              boxId: id,
+              threadId: tid,
+              projectId: "p-1",
+              worktreePath: `/t3/worktrees/${id}`,
+              branch: "main",
+              instanceId: `i-${id}`,
+              privateIp: "172.31.1.2",
+              directEndpoint: agent.url,
+              az: null,
+              instanceType: null,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: now,
+              stoppedAt: null,
+              hibernatedAt: null,
+              terminatedAt: null,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              error: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+
+          // Initialize credential watcher baseline.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+
+          // Box A sends strictly newer auth.json -> accepted and broadcast ONLY to Box B.
+          const newerAuth = JSON.stringify({
+            tokens: { access_token: "tok-v2" },
+            last_refresh: "2026-12-29T10:05:00.000Z",
+          });
+          const resNewer = yield* mgr.syncCodexAuthFromBox({
+            accountKey: "fleet-1",
+            authJson: newerAuth,
+            lastRefresh: "2026-12-29T10:05:00.000Z",
+            boxId: "box-a",
+          });
+          expect(resNewer).toEqual({ ok: true, accepted: true, broadcastCount: 1 });
+          expect(NodeFS.readFileSync(NodePath.join(fleetHome, "auth.json"), "utf8")).toBe(
+            newerAuth,
+          );
+          expect(agentA.state.secretSyncs).toHaveLength(0);
+          expect(agentB.state.secretSyncs).toHaveLength(1);
+          expect(agentB.state.secretSyncs[0]?.codexAccounts?.["fleet-1"]?.authJson).toBe(newerAuth);
+
+          // Box B sends older auth.json -> rejected monotonically, zero broadcasts.
+          const olderAuth = JSON.stringify({
+            tokens: { access_token: "tok-stale" },
+            last_refresh: "2026-12-29T10:01:00.000Z",
+          });
+          const resOlder = yield* mgr.syncCodexAuthFromBox({
+            accountKey: "fleet-1",
+            authJson: olderAuth,
+            lastRefresh: "2026-12-29T10:01:00.000Z",
+            boxId: "box-b",
+          });
+          expect(resOlder).toEqual({ ok: true, accepted: false, broadcastCount: 0 });
+          expect(NodeFS.readFileSync(NodePath.join(fleetHome, "auth.json"), "utf8")).toBe(
+            newerAuth,
+          );
+
+          // Sign-out on mserv removes auth.json -> credential watcher broadcasts `authJson: null` to BOTH running boxes.
+          NodeFS.unlinkSync(NodePath.join(fleetHome, "auth.json"));
+          const signoutCount = yield* mgr.pollCredentialChangesAndBroadcast();
+          expect(signoutCount).toBe(2);
+          expect(agentA.state.secretSyncs.at(-1)?.codexAccounts?.["fleet-1"]?.authJson).toBeNull();
+          expect(agentB.state.secretSyncs.at(-1)?.codexAccounts?.["fleet-1"]?.authJson).toBeNull();
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "performs concurrent-safe 3-way git merge-file & conflict append fallback on design-preferences.md",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentA = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-a",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-ma"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentB = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-b",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-mb"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const prefRel = ".config/t4/design-preferences.md";
+        const prefFull = NodePath.join(f.homeDir, prefRel);
+        NodeFS.mkdirSync(NodePath.dirname(prefFull), { recursive: true });
+        const baseText = "# Preferences\n\n## Colors\n- Neutral slate\n\n## Spacing\n- Compact\n";
+        NodeFS.writeFileSync(prefFull, baseText, "utf8");
+        const baseSha = NodeCrypto.createHash("sha256").update(baseText).digest("hex");
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = "2026-12-29T10:00:00.000Z";
+          // Register Box A + Box B as running.
+          for (const [id, agent] of [
+            ["box-a", agentA],
+            ["box-b", agentB],
+          ] as const) {
+            yield* store.upsertBox({
+              boxId: id,
+              threadId: `t-${id}`,
+              projectId: "p-1",
+              worktreePath: `/t3/worktrees/${id}`,
+              branch: "main",
+              instanceId: `i-${id}`,
+              privateIp: "172.31.1.2",
+              directEndpoint: agent.url,
+              az: null,
+              instanceType: null,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: now,
+              stoppedAt: null,
+              hibernatedAt: null,
+              terminatedAt: null,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              error: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+
+          // Seed base revision cache by writing initial revision from box-a matching baseSha.
+          const editA =
+            "# Preferences\n\n## Colors\n- Neutral slate\n- Dark accent\n\n## Spacing\n- Compact\n";
+          const resA = yield* mgr.syncSharedHomeFromBox({
+            boxId: "box-a",
+            relPath: prefRel,
+            baseSha256: baseSha,
+            contentB64: Buffer.from(editA, "utf8").toString("base64"),
+          });
+          expect(resA.ok).toBe(true);
+          expect(resA.merged).toBe(false);
+
+          // Box B edits Spacing section based on baseSha (concurrent!) -> merges cleanly with Box A's Colors edit!
+          const editB =
+            "# Preferences\n\n## Colors\n- Neutral slate\n\n## Spacing\n- Compact\n- 8px grid\n";
+          const resB = yield* mgr.syncSharedHomeFromBox({
+            boxId: "box-b",
+            relPath: prefRel,
+            baseSha256: baseSha,
+            contentB64: Buffer.from(editB, "utf8").toString("base64"),
+          });
+          expect(resB.ok).toBe(true);
+          expect(resB.merged).toBe(true);
+          const merged = NodeFS.readFileSync(prefFull, "utf8");
+          expect(merged).toContain("Dark accent");
+          expect(merged).toContain("8px grid");
+
+          // Rejects disallowed paths outside the 4 allowlisted shared-home paths.
+          const refused = yield* Effect.result(
+            mgr.syncSharedHomeFromBox({
+              boxId: "box-a",
+              relPath: ".ssh/authorized_keys",
+              contentB64: Buffer.from("bad", "utf8").toString("base64"),
+            }),
+          );
+          expect(refused._tag).toBe("Failure");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "leases and releases authoritative contiguous preview ports, reusing preferredLo and avoiding local reservations",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const reservationsFile = NodePath.join(f.tmp, "reservations.json");
+        // Local worktree already holds 10400-10401.
+        NodeFS.writeFileSync(reservationsFile, JSON.stringify({ wt1: [10400, 10401] }));
+
+        const layer = buildManagerLayer(f, {
+          env: { T4_PREVIEW_PORTS_RESERVATIONS_FILE: reservationsFile },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = "2026-12-29T10:00:00.000Z";
+          yield* store.upsertBox({
+            boxId: "box-p1",
+            threadId: "t-p1",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/p1",
+            branch: "main",
+            instanceId: "i-p1",
+            privateIp: "172.31.1.11",
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          // Skips locally reserved 10400-10401 and leases 10402-10403.
+          const lease1 = yield* mgr.leasePreviewPorts({ boxId: "box-p1", threadId: "t-p1" });
+          expect(lease1).toEqual({ ok: true, lo: 10402, hi: 10403, range: "10402-10403" });
+          expect(f.proxyRegisters).toEqual([{ boxId: "box-p1", ports: [10402, 10403] }]);
+
+          // Second box gets next contiguous pair 10404-10405.
+          const lease2 = yield* mgr.leasePreviewPorts({ boxId: "box-p2", threadId: "t-p2" });
+          expect(lease2).toEqual({ ok: true, lo: 10404, hi: 10405, range: "10404-10405" });
+
+          // Releasing box-p1 frees 10402-10403 and unregisters with preview-proxy.
+          const rel = yield* mgr.releasePreviewPorts("box-p1");
+          expect(rel).toEqual({ ok: true, released: 1 });
+          expect(f.proxyUnregisters).toEqual(["box-p1"]);
+
+          // On wake, box-p1 re-leases its remembered preferred_port_lo (10402-10403)!
+          const leaseAgain = yield* mgr.leasePreviewPorts({ boxId: "box-p1", threadId: "t-p1" });
+          expect(leaseAgain).toEqual({ ok: true, lo: 10402, hi: 10403, range: "10402-10403" });
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "enforces fail-closed 4-state reap: 413 snapshot_too_large & stale/corrupt snapshots NEVER delete EBS",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentOk = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ok",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-ok"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentHuge = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-huge",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-huge"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        agentHuge.state.snapshotTooLarge = true;
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0 = Date.parse("2026-12-29T10:00:00.000Z");
+          const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+          for (const [id, agent] of [
+            ["box-ok", agentOk],
+            ["box-huge", agentHuge],
+          ] as const) {
+            yield* store.upsertBox({
+              boxId: id,
+              threadId: `thread-${id}`,
+              projectId: "p-1",
+              worktreePath: `/t3/worktrees/${id}`,
+              branch: "main",
+              instanceId: `i-${id}`,
+              privateIp: "172.31.1.5",
+              directEndpoint: agent.url,
+              az: null,
+              instanceType: null,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: iso(t0),
+              stoppedAt: null,
+              hibernatedAt: null,
+              terminatedAt: null,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              error: null,
+              createdAt: iso(t0),
+              updatedAt: iso(t0),
+            });
+          }
+
+          // State 1 -> State 2 after +15m idle (> 10m).
+          const r1 = yield* mgr.reap({ nowMs: t0 + 15 * 60_000 });
+          expect(r1.stopped).toContain("box-ok");
+          expect(r1.stopped).toContain("box-huge");
+
+          const okAfterStop = yield* store.getByBoxId("box-ok");
+          const hugeAfterStop = yield* store.getByBoxId("box-huge");
+          expect(okAfterStop?.state).toBe("stopped");
+          expect(okAfterStop?.snapshotPath).not.toBeNull();
+          expect(okAfterStop?.snapshotSha256).not.toBeNull();
+          expect(hugeAfterStop?.state).toBe("stopped");
+          expect(hugeAfterStop?.error).toContain("snapshot_too_large");
+
+          // Also insert a stopped box with a STALE snapshot (snapshotCreatedAt < lastActiveAt).
+          const staleSnapPath = NodePath.join(f.snapshotDir, "box-stale.tar.zst");
+          NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+          NodeFS.writeFileSync(staleSnapPath, "old-bytes");
+          yield* store.upsertBox({
+            boxId: "box-stale",
+            threadId: "thread-stale",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/box-stale",
+            branch: "main",
+            instanceId: "i-stale",
+            privateIp: "172.31.1.9",
+            directEndpoint: null,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: iso(t0 + 10 * 60_000),
+            stoppedAt: iso(t0 + 15 * 60_000),
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: staleSnapPath,
+            snapshotSha256: NodeCrypto.createHash("sha256").update("old-bytes").digest("hex"),
+            snapshotCreatedAt: iso(t0 + 5 * 60_000), // STALE!
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: iso(t0),
+            updatedAt: iso(t0 + 15 * 60_000),
+          });
+
+          // Force stoppedAt on box-ok & box-huge to 5h ago so State 2 -> State 3 triggers.
+          const fiveHoursAgo = iso(t0 - 5 * 3_600_000);
+          const nowT2 = t0 + 5 * 3_600_000;
+          yield* store.updateBox("box-ok", {
+            stoppedAt: fiveHoursAgo,
+            snapshotCreatedAt: iso(t0 + 15 * 60_000),
+            updatedAt: fiveHoursAgo,
+          });
+          yield* store.updateBox("box-huge", { stoppedAt: fiveHoursAgo, updatedAt: fiveHoursAgo });
+
+          const r2 = yield* mgr.reap({ nowMs: nowT2 });
+          // box-ok verified snapshot -> Hibernated (EBS terminated).
+          expect(r2.hibernated).toEqual(["box-ok"]);
+          // box-huge (413) & box-stale (stale snapshot) -> REFUSED! Stay Stopped!
+          expect(r2.skipped).toEqual(
+            expect.arrayContaining([
+              { boxId: "box-huge", reason: "snapshot_too_large" },
+              { boxId: "box-stale", reason: "stale_snapshot" },
+            ]),
+          );
+          expect((yield* store.getByBoxId("box-ok"))?.state).toBe("hibernated");
+          expect((yield* store.getByBoxId("box-huge"))?.state).toBe("stopped");
+          expect((yield* store.getByBoxId("box-stale"))?.state).toBe("stopped");
+          expect(f.awsCalls.filter((c) => c.op === "terminate").map((c) => c.boxId)).toEqual([
+            "box-ok",
+          ]);
+
+          // State 4 terminate + 30-day snapshot pruning.
+          yield* mgr.terminateBox("box-ok");
+          const okSnapPath = (yield* store.getByBoxId("box-ok"))?.snapshotPath;
+          expect(okSnapPath).not.toBeNull();
+          expect(NodeFS.existsSync(okSnapPath!)).toBe(true);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const r3 = yield* mgr.reap({ nowMs: nowMs + 31 * 24 * 3_600_000 });
+          expect(r3.prunedSnapshots).toBe(1);
+          expect(NodeFS.existsSync(okSnapPath!)).toBe(false);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "collects remote /tmp and worktree-embedded card images via /media/collect and stages inbound attachments",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-media",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-media"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const durableDir = NodePath.join(f.tmp, "durable-images");
+        const layer = buildManagerLayer(f, {
+          env: { T4_DURABLE_IMAGES_DIR: durableDir },
+        });
+
+        // Seed remote /tmp and worktree images on the mock box.
+        const tmpShot = NodePath.join(agent.state.fsRoot, "tmp", "shot.png");
+        const wtChart = NodePath.join(agent.state.fsRoot, "t3", "worktrees", "m1", "out.png");
+        NodeFS.mkdirSync(NodePath.dirname(tmpShot), { recursive: true });
+        NodeFS.mkdirSync(NodePath.dirname(wtChart), { recursive: true });
+        NodeFS.writeFileSync(tmpShot, Buffer.from("png-bytes-tmp"));
+        NodeFS.writeFileSync(wtChart, Buffer.from("png-bytes-worktree"));
+
+        // Seed inbound local attachment on mserv.
+        const localAttach = NodePath.join(f.tmp, "inbound-spec.pdf");
+        NodeFS.writeFileSync(localAttach, "pdf-payload");
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = "2026-12-29T10:00:00.000Z";
+          yield* store.upsertBox({
+            boxId: "box-media",
+            threadId: "thread-media",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/m1",
+            branch: "main",
+            instanceId: "i-m",
+            privateIp: "172.31.1.7",
+            directEndpoint: agent.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          // Inbound attachment staging.
+          const staged = yield* mgr.stageInboundAttachments("thread-media", [localAttach]);
+          const remotePath = staged.get(localAttach);
+          expect(remotePath).toBe("/tmp/t3-attachments/box-media/inbound-spec.pdf");
+          const readBack = yield* mgr.fsRead((yield* store.getByBoxId("box-media"))!, {
+            path: remotePath!,
+          });
+          expect(readBack?.bytes.toString("utf8")).toBe("pdf-payload");
+
+          // Outbound card media collect (/tmp + worktree-embedded image rewritten into durableDir).
+          const markdown =
+            "Check ![tmp](/tmp/shot.png) and ![chart](/t3/worktrees/m1/out.png) done.";
+          const rewritten = yield* mgr.collectAndPersistRemoteMedia("thread-media", markdown);
+          expect(rewritten).not.toContain("/tmp/shot.png");
+          expect(rewritten).not.toContain("/t3/worktrees/m1/out.png");
+          expect(rewritten).toContain(durableDir);
+          const files = NodeFS.readdirSync(durableDir);
+          expect(files.some((n) => n.endsWith("-shot.png"))).toBe(true);
+          expect(files.some((n) => n.endsWith("-out.png"))).toBe(true);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "refcounts attached child threads on shared worktrees and enforces maxRunning via idle sweep",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent1 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-parent",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-p"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agent2 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-new",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-n"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-parent", agent1);
+        f.agentByBoxId.set("box-new", agent2);
+        f.setDefaultAgent(agent2);
+
+        const layer = buildManagerLayer(f, { config: { maxRunning: 1, idleMinutes: 10 } });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowMs = yield* Clock.currentTimeMillis;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+          const oldIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs - 30 * 60_000));
+          yield* store.upsertBox({
+            boxId: "box-parent",
+            threadId: "t-parent",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/shared-wt",
+            branch: "feat/shared",
+            instanceId: "i-parent",
+            privateIp: "172.31.1.20",
+            directEndpoint: agent1.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: oldIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: oldIso,
+            updatedAt: oldIso,
+          });
+
+          // Child thread attaches to parent's worktree -> resolves parent box & prevents idle stop while active!
+          const attached = yield* mgr.attachThreadToWorktree({
+            threadId: "t-child",
+            worktreePath: "/t3/worktrees/shared-wt",
+          });
+          expect(attached?.boxId).toBe("box-parent");
+          expect((yield* mgr.getBoxForThread("t-child"))?.boxId).toBe("box-parent");
+
+          const reapWhileChildBusy = yield* mgr.reap({
+            isThreadActive: (tid) => Effect.succeed(tid === "t-child"),
+          });
+          expect(reapWhileChildBusy.stopped).toEqual([]);
+          expect(reapWhileChildBusy.skipped).toContainEqual({
+            boxId: "box-parent",
+            reason: "child_thread_active",
+          });
+
+          // Detach child -> now box-parent is idle; provisioning a new box at maxRunning=1 triggers
+          // an idle sweep that stops box-parent and lets the new box boot cleanly!
+          yield* mgr.detachThread("t-child");
+          const ready = yield* mgr.ensureBoxReady("box-new").pipe(
+            Effect.catch(() =>
+              store
+                .upsertBox({
+                  boxId: "box-new",
+                  threadId: "t-new",
+                  projectId: "p-1",
+                  worktreePath: "/t3/worktrees/new-wt",
+                  branch: "feat/new",
+                  instanceId: null,
+                  privateIp: null,
+                  directEndpoint: agent2.url,
+                  az: null,
+                  instanceType: null,
+                  pricingMode: "spot-first",
+                  state: "provisioning",
+                  lastActiveAt: nowIso,
+                  stoppedAt: null,
+                  hibernatedAt: null,
+                  terminatedAt: null,
+                  snapshotPath: null,
+                  snapshotSha256: null,
+                  snapshotCreatedAt: null,
+                  cachedGitStatusJson: null,
+                  preferredPortLo: null,
+                  error: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                })
+                .pipe(Effect.andThen(mgr.ensureBoxReady("box-new"))),
+            ),
+          );
+          expect(ready.box.state).toBe("running");
+          expect((yield* store.getByBoxId("box-parent"))?.state).toBe("stopped");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "wakes a hibernation-eligible stopped box at maxRunning cap without deadlocking reap",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentIdle = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-idle",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-idle"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentStopped = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-old-stopped",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-old-stopped"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-idle", agentIdle);
+        f.agentByBoxId.set("box-old-stopped", agentStopped);
+
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        const snapPath = NodePath.join(f.snapshotDir, "box-old-stopped.tar.zst");
+        const snapBytes = Buffer.from("fresh-valid-snapshot", "utf8");
+        NodeFS.writeFileSync(snapPath, snapBytes);
+        const snapSha = NodeCrypto.createHash("sha256").update(snapBytes).digest("hex");
+
+        const layer = buildManagerLayer(f, {
+          config: { maxRunning: 1, idleMinutes: 10, deleteStoppedAfterHours: 4 },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowMs = yield* Clock.currentTimeMillis;
+          const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-idle",
+              threadId: "t-idle",
+              worktreePath: "/t3/worktrees/idle",
+              instanceId: "i-idle",
+              privateIp: "172.31.1.10",
+              directEndpoint: agentIdle.url,
+              state: "running",
+              lastActiveAt: iso(nowMs - 20 * 60_000),
+              createdAt: iso(nowMs - 60 * 60_000),
+              updatedAt: iso(nowMs - 20 * 60_000),
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-old-stopped",
+              threadId: "t-old-stopped",
+              worktreePath: "/t3/worktrees/old-stopped",
+              instanceId: "i-old-stopped",
+              privateIp: "172.31.1.11",
+              directEndpoint: agentStopped.url,
+              state: "stopped",
+              lastActiveAt: iso(nowMs - 6 * 3_600_000),
+              stoppedAt: iso(nowMs - 5 * 3_600_000),
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: iso(nowMs - 5 * 3_600_000),
+              createdAt: iso(nowMs - 7 * 3_600_000),
+              updatedAt: iso(nowMs - 5 * 3_600_000),
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-old-stopped");
+          expect(ready.box.boxId).toBe("box-old-stopped");
+          expect(ready.box.state).toBe("running");
+          expect((yield* store.getByBoxId("box-old-stopped"))?.state).toBe("running");
+          expect((yield* store.getByBoxId("box-idle"))?.state).toBe("stopped");
+          expect(f.awsCalls.filter((c) => c.op === "stop").map((c) => c.boxId)).toEqual([
+            "box-idle",
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "start").map((c) => c.boxId)).toEqual([
+            "box-old-stopped",
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+
+          const followUpReap = yield* mgr.reap();
+          expect(followUpReap.ok).toBe(true);
+          expect(followUpReap.stopped).toEqual([]);
+          expect(followUpReap.hibernated).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "aborts non-forced stopBox on activity during snapshot export and blocks ensureBoxReady until stopping clears",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        let markExportEntered!: () => void;
+        const exportEntered = new Promise<void>((resolve) => {
+          markExportEntered = resolve;
+        });
+        let releaseExport!: () => void;
+        const exportGate = new Promise<void>((resolve) => {
+          releaseExport = resolve;
+        });
+
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-race",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-race"),
+              onBeforeSnapshotExport: async () => {
+                markExportEntered();
+                await exportGate;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseExport()));
+        f.agentByBoxId.set("box-race", agent);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowMs = yield* Clock.currentTimeMillis;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-race",
+              threadId: "t-race",
+              worktreePath: "/t3/worktrees/race",
+              instanceId: "i-race",
+              privateIp: "172.31.1.22",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const stopFiber = yield* Effect.forkChild(mgr.stopBox("box-race"));
+          yield* Effect.promise(() => exportEntered);
+
+          const ensureFiber = yield* Effect.forkChild(mgr.ensureBoxReady("box-race"), {
+            startImmediately: true,
+          });
+          for (let i = 0; i < 5; i++) {
+            yield* Effect.yieldNow;
+          }
+          expect(ensureFiber.pollUnsafe()).toBeUndefined();
+
+          const stopOutcome = yield* mgr.withActiveRef(
+            "box-race",
+            Effect.gen(function* () {
+              yield* TestClock.adjust("1 minute");
+              yield* mgr.touchActivity("box-race");
+              releaseExport();
+              return yield* Fiber.join(stopFiber);
+            }),
+          );
+
+          expect(stopOutcome).toEqual({ ok: false, reason: "activity_during_export" });
+          expect(f.awsCalls.filter((c) => c.op === "stop")).toEqual([]);
+
+          const ready = yield* Fiber.join(ensureFiber);
+          expect(ready.box.boxId).toBe("box-race");
+          expect(ready.box.state).toBe("running");
+          expect((yield* store.getByBoxId("box-race"))?.state).toBe("running");
+          expect(agent.state.snapshotExports).toHaveLength(1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "recovers provisioning boxes fail-closed across pending, stopping, unknown, and throwing describe states",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentPending = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov-pending",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov-pending"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentStopping = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov-stopping",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov-stopping"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-prov-pending", agentPending);
+        f.agentByBoxId.set("box-prov-stopping", agentStopping);
+
+        const describeStates = new Map<string, string | Error>([
+          ["box-prov-pending", "pending"],
+          ["box-prov-stopping", "stopping"],
+          ["box-prov-unknown", "unknown"],
+          ["box-prov-throw", new Error("ec2 describe throttled")],
+        ]);
+
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            const outcome = describeStates.get(input.boxId);
+            if (outcome instanceof Error) throw outcome;
+            return { state: outcome ?? "unknown", privateIp: "172.31.10.20" };
+          },
+        };
+
+        const layer = buildManagerLayer(f, { awsDriver: customAwsDriver });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          for (const [boxId, endpoint] of [
+            ["box-prov-pending", agentPending.url],
+            ["box-prov-stopping", agentStopping.url],
+            ["box-prov-unknown", null],
+            ["box-prov-throw", null],
+          ] as const) {
+            yield* store.upsertBox(
+              makeBoxRow({
+                boxId,
+                threadId: `t-${boxId}`,
+                worktreePath: `/t3/worktrees/${boxId}`,
+                instanceId: "i-existing",
+                privateIp: "172.31.10.20",
+                directEndpoint: endpoint,
+                state: "provisioning",
+                lastActiveAt: nowIso,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+            );
+          }
+
+          const readyPending = yield* mgr.ensureBoxReady("box-prov-pending");
+          expect(readyPending.box.state).toBe("running");
+          expect(readyPending.box.instanceId).toBe("i-existing");
+          const pendingCalls = f.awsCalls.filter((c) => c.boxId === "box-prov-pending");
+          expect(pendingCalls.filter((c) => c.op === "start")).toEqual([
+            { op: "start", boxId: "box-prov-pending", instanceId: "i-existing" },
+          ]);
+          expect(pendingCalls.filter((c) => c.op === "terminate" || c.op === "launch")).toEqual([]);
+
+          const readyStopping = yield* mgr.ensureBoxReady("box-prov-stopping");
+          expect(readyStopping.box.state).toBe("running");
+          expect(readyStopping.box.instanceId).toBe("i-existing");
+          const stoppingCalls = f.awsCalls.filter((c) => c.boxId === "box-prov-stopping");
+          expect(stoppingCalls.filter((c) => c.op === "start")).toEqual([
+            { op: "start", boxId: "box-prov-stopping", instanceId: "i-existing" },
+          ]);
+          expect(stoppingCalls.filter((c) => c.op === "terminate" || c.op === "launch")).toEqual(
+            [],
+          );
+
+          const unknownRes = yield* Effect.result(mgr.ensureBoxReady("box-prov-unknown"));
+          expect(unknownRes._tag).toBe("Failure");
+          if (unknownRes._tag === "Failure") {
+            expect(unknownRes.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
+            expect(unknownRes.failure.operation).toBe("describe");
+          }
+          const unknownRow = yield* store.getByBoxId("box-prov-unknown");
+          expect(unknownRow?.instanceId).toBe("i-existing");
+          expect(unknownRow?.state).toBe("provisioning");
+          expect(
+            f.awsCalls.filter(
+              (c) =>
+                c.boxId === "box-prov-unknown" &&
+                (c.op === "terminate" || c.op === "launch" || c.op === "start"),
+            ),
+          ).toEqual([]);
+
+          const throwRes = yield* Effect.result(mgr.ensureBoxReady("box-prov-throw"));
+          expect(throwRes._tag).toBe("Failure");
+          if (throwRes._tag === "Failure") {
+            expect(throwRes.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
+            expect(throwRes.failure.operation).toBe("describe");
+            expect(throwRes.failure.reason).toContain("ec2 describe throttled");
+          }
+          const throwRow = yield* store.getByBoxId("box-prov-throw");
+          expect(throwRow?.instanceId).toBe("i-existing");
+          expect(throwRow?.state).toBe("provisioning");
+          expect(
+            f.awsCalls.filter(
+              (c) =>
+                c.boxId === "box-prov-throw" &&
+                (c.op === "terminate" || c.op === "launch" || c.op === "start"),
+            ),
+          ).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "refuses terminateBox EBS deletion on 413 snapshot_too_large, stops box, releases ports, and stays fail-closed on retry",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-413",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-413"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        agent.state.snapshotTooLarge = true;
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-413",
+              threadId: "t-413",
+              worktreePath: "/t3/worktrees/box-413",
+              instanceId: "i-413",
+              privateIp: "172.31.1.41",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const leased = yield* mgr.leasePreviewPorts({ boxId: "box-413", threadId: "t-413" });
+          expect(leased.ok).toBe(true);
+          expect(yield* store.listPreviewPorts()).toHaveLength(1);
+
+          const first = yield* mgr.terminateBox("box-413");
+          expect(first).toEqual({ ok: false, reason: "snapshot_too_large" });
+          expect(f.awsCalls.filter((c) => c.op === "stop")).toEqual([
+            { op: "stop", boxId: "box-413", instanceId: "i-413" },
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect(yield* store.listPreviewPorts()).toEqual([]);
+          expect(f.proxyUnregisters).toEqual(["box-413"]);
+
+          const afterFirst = yield* store.getByBoxId("box-413");
+          expect(afterFirst?.state).toBe("stopped");
+          expect(afterFirst?.instanceId).toBe("i-413");
+          expect(afterFirst?.error).toContain("snapshot_too_large");
+
+          const second = yield* mgr.terminateBox("box-413");
+          expect(second).toEqual({ ok: false, reason: "snapshot_too_large" });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect((yield* store.getByBoxId("box-413"))?.state).toBe("stopped");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "persists session metadata in SQLite across manager restart and forwards normalized fields to /snapshot/export",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-meta",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-meta"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: f.baseConfig.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+
+        const makeMgrLayer = () =>
+          T4SessionBoxManager.layerWithOptions({
+            config: () => f.baseConfig,
+            env: {},
+            awsDriver: f.awsDriver,
+            previewProxyDriver: f.previewProxyDriver,
+            homeDir: f.homeDir,
+            healthPollIntervalMs: 25,
+            healthTimeoutMs: 5_000,
+          });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-meta",
+              threadId: "thread-meta",
+              worktreePath: "/t3/worktrees/usa-7700",
+              instanceId: "i-meta",
+              privateIp: "172.31.1.55",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* Effect.gen(function* () {
+            const mgr1 = yield* T4SessionBoxManager.T4SessionBoxManager;
+            yield* mgr1.setSessionMetadata("thread-meta", {
+              provider: "claudeAgent",
+              nativeSessionId: "sess-persist-1",
+              antigravityProfileDir: "/agy/prof",
+            });
+          }).pipe(Effect.provide(makeMgrLayer()));
+
+          // Fresh manager instance over the same SQLite store starts with empty in-memory maps.
+          yield* Effect.gen(function* () {
+            const mgr2 = yield* T4SessionBoxManager.T4SessionBoxManager;
+            const res = yield* mgr2.stopBox("box-meta", { force: true });
+            expect(res).toEqual({ ok: true });
+          }).pipe(Effect.provide(makeMgrLayer()));
+
+          expect(agent.state.snapshotExports).toEqual([
+            {
+              worktreePath: "/t3/worktrees/usa-7700",
+              threadId: "thread-meta",
+              provider: "claude",
+              nativeSessionId: "sess-persist-1",
+              claudeProjectSlug: "-t3-worktrees-usa-7700",
+              antigravityProfileDir: "/agy/prof",
+              maxBytes: f.baseConfig.maxSnapshotBytes,
+            },
+          ]);
+        }).pipe(Effect.provide(storeLayer));
+      }),
+  );
+
+  it.effect(
+    "invokes exact devbox CLI flags for all 6 AWS commands without --json and registers per-port preview-proxy routes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const logPath = NodePath.join(f.tmp, "devbox-argv.jsonl");
+        const mockDevboxBin = NodePath.join(f.tmp, "mock-devbox.cjs");
+        const mockScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n", "utf8");
+const op = args[1];
+if (op === "launch") {
+  process.stdout.write(JSON.stringify({ instanceId: "i-cli-1", privateIp: "172.31.22.33", az: "us-west-2a", instanceType: "r8i.large" }));
+} else if (op === "start") {
+  process.stdout.write(JSON.stringify({ instanceId: "i-cli-1", privateIp: "172.31.22.34", az: "us-west-2a" }));
+} else if (op === "describe") {
+  process.stdout.write(JSON.stringify({ state: "running", privateIp: "172.31.22.34" }));
+} else if (op === "gc") {
+  process.stdout.write(JSON.stringify({ cleaned: 2 }));
+} else {
+  process.stdout.write(JSON.stringify({ ok: true }));
+}
+`;
+        NodeFS.writeFileSync(mockDevboxBin, mockScript, { mode: 0o755 });
+        NodeFS.chmodSync(mockDevboxBin, 0o755);
+
+        const cfg: SessionBoxConfig = {
+          ...f.baseConfig,
+          mockEndpoint: null,
+          devboxBin: mockDevboxBin,
+          sgId: "sg-0123456789abcdef0",
+        };
+        const driver = T4SessionBoxManager.createDefaultAwsDriver(() => cfg);
+
+        const launched = yield* Effect.promise(() =>
+          driver.launch({
+            boxId: "box-cli",
+            threadId: "t-cli",
+            repo: "usa-rs",
+            client: "usa-rs",
+            projectId: "p-1",
+            worktreePath: "/t3/worktrees/cli",
+            branch: "main",
+            pricingMode: "spot-first",
+            instanceType: "r8i.large",
+            relayIp: "172.31.0.5",
+            publicKeyB64: f.pair.publicKeyB64,
+            ed25519PubFile: f.pair.publicKeyPath,
+          }),
+        );
+        expect(launched).toEqual({
+          instanceId: "i-cli-1",
+          privateIp: "172.31.22.33",
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          directEndpoint: null,
+        });
+
+        const started = yield* Effect.promise(() =>
+          driver.start({ boxId: "box-cli", instanceId: "i-cli-1" }),
+        );
+        expect(started).toEqual({
+          instanceId: "i-cli-1",
+          privateIp: "172.31.22.34",
+          az: "us-west-2a",
+          directEndpoint: null,
+        });
+
+        yield* Effect.promise(() => driver.stop({ boxId: "box-cli", instanceId: "i-cli-1" }));
+        yield* Effect.promise(() => driver.terminate({ boxId: "box-cli", instanceId: "i-cli-1" }));
+
+        const described = yield* Effect.promise(() =>
+          driver.describe({ boxId: "box-cli", instanceId: "i-cli-1" }),
+        );
+        expect(described).toEqual({ state: "running", privateIp: "172.31.22.34" });
+
+        const gcRes = yield* Effect.promise(() =>
+          driver.gc!({ knownInstanceIds: ["i-cli-1", "i-cli-2"], ttlHours: 6 }),
+        );
+        expect(gcRes).toEqual({ cleaned: 2 });
+
+        const loggedArgvs = NodeFS.readFileSync(logPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Array<string>);
+        expect(loggedArgvs).toHaveLength(6);
+        for (const argv of loggedArgvs) {
+          expect(argv).not.toContain("--json");
+        }
+        expect(loggedArgvs[0]).toEqual([
+          "session-box-aws",
+          "launch",
+          "--box-id",
+          "box-cli",
+          "--thread-id",
+          "t-cli",
+          "--repo",
+          "usa-rs",
+          "--relay-ip",
+          "172.31.0.5",
+          "--ed25519-pub-file",
+          f.pair.publicKeyPath,
+          "--sg-id",
+          "sg-0123456789abcdef0",
+          "--pricing",
+          "spot-first",
+          "--instance-type",
+          "r8i.large",
+          "--mope-public-host",
+          "100.115.75.17",
+        ]);
+        expect(loggedArgvs[1]).toEqual(["session-box-aws", "start", "--instance-id", "i-cli-1"]);
+        expect(loggedArgvs[2]).toEqual(["session-box-aws", "stop", "--instance-id", "i-cli-1"]);
+        expect(loggedArgvs[3]).toEqual([
+          "session-box-aws",
+          "terminate",
+          "--instance-id",
+          "i-cli-1",
+        ]);
+        expect(loggedArgvs[4]).toEqual(["session-box-aws", "describe", "--instance-id", "i-cli-1"]);
+        expect(loggedArgvs[5]).toEqual([
+          "session-box-aws",
+          "gc",
+          "--known-ids",
+          JSON.stringify(["i-cli-1", "i-cli-2"]),
+          "--ttl-hours",
+          "6",
+        ]);
+
+        const proxyRequests: Array<{
+          readonly method: string | undefined;
+          readonly path: string | undefined;
+          readonly body: unknown;
+        }> = [];
+        const proxyServer = yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const server = NodeHttp.createServer((req, res) => {
+              const chunks: Array<Buffer> = [];
+              req.on("data", (chunk: Buffer) => chunks.push(chunk));
+              req.on("end", () => {
+                proxyRequests.push({
+                  method: req.method,
+                  path: req.url,
+                  body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+                });
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: true }));
+              });
+            });
+            await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const addr = server.address() as NodeNet.AddressInfo;
+            return {
+              url: `http://127.0.0.1:${addr.port}`,
+              close: async () => {
+                server.closeAllConnections();
+                await new Promise<void>((resolve) => server.close(() => resolve()));
+              },
+            };
+          }),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        yield* Effect.promise(() =>
+          T4SessionBoxManager.defaultPreviewProxyDriver.register({
+            previewProxyUrl: proxyServer.url,
+            boxId: "box-cli",
+            privateIp: "172.31.22.34",
+            ports: [10400, 10401],
+          }),
+        );
+        expect(proxyRequests).toEqual([
+          {
+            method: "POST",
+            path: "/routes/register",
+            body: {
+              port: 10400,
+              targetHost: "172.31.22.34",
+              targetPort: 10400,
+              boxId: "box-cli",
+            },
+          },
+          {
+            method: "POST",
+            path: "/routes/register",
+            body: {
+              port: 10401,
+              targetHost: "172.31.22.34",
+              targetPort: 10401,
+              boxId: "box-cli",
+            },
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "keeps lastActiveAt unchanged on background non-waking/no-touch calls until foreground ensureBoxReady",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-bg",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-bg"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0Ms = yield* Clock.currentTimeMillis;
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(t0Ms));
+          const t5Iso = DateTime.formatIso(DateTime.makeUnsafe(t0Ms + 5 * 60_000));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-bg",
+              threadId: "t-bg",
+              worktreePath: "/t3/worktrees/bg",
+              instanceId: "i-bg",
+              privateIp: "172.31.1.90",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+
+          yield* TestClock.adjust("5 minutes");
+
+          const bgCmd = yield* mgr.runCommand("box-bg", {
+            command: "sh",
+            args: ["-c", "echo bg-ok"],
+            cwd: "/t3/worktrees/bg",
+            cgroup: "work",
+            wakeIfStopped: false,
+          });
+          expect(bgCmd?.code).toBe(0);
+          expect(bgCmd?.stdout.trim()).toBe("bg-ok");
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t0Iso);
+
+          const readyNoTouch = yield* mgr.ensureBoxReady("box-bg", { touchActivity: false });
+          expect(readyNoTouch.box.boxId).toBe("box-bg");
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t0Iso);
+
+          const handleOut = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* mgr.spawnEffectHandle(readyNoTouch, {
+                command: "sh",
+                args: ["-c", "echo handle-bg"],
+                cwd: "/t3/worktrees/bg",
+                cgroup: "work",
+                touchActivity: false,
+              });
+              const chunks = yield* Stream.runCollect(handle.stdout);
+              const code = yield* handle.exitCode;
+              return {
+                text: Buffer.concat([...chunks])
+                  .toString("utf8")
+                  .trim(),
+                code,
+              };
+            }),
+          );
+          expect(handleOut).toEqual({ text: "handle-bg", code: 0 });
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t0Iso);
+
+          yield* mgr.ensureBoxReady("box-bg");
+          expect((yield* store.getByBoxId("box-bg"))?.lastActiveAt).toBe(t5Iso);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "waits for kernel flock on reservations.lock before leasing preview ports and preserves the lock file",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const lockPath = NodePath.join(f.tmp, "reservations.lock");
+        const markerPath = NodePath.join(f.tmp, "flock.marker");
+        const reservationsFile = NodePath.join(f.tmp, "reservations.json");
+
+        const holderScript = [
+          "import fcntl, json, sys, time",
+          "lock_path, marker_path, res_path = sys.argv[1], sys.argv[2], sys.argv[3]",
+          "with open(lock_path, 'a+') as f:",
+          "  fcntl.flock(f, fcntl.LOCK_EX)",
+          "  with open(marker_path, 'w') as m:",
+          "    m.write('locked\\n')",
+          "  sys.stdout.write('LOCKED\\n')",
+          "  sys.stdout.flush()",
+          "  time.sleep(0.15)",
+          "  with open(res_path, 'w') as r:",
+          "    json.dump({'version': 1, 'reservations': {'local-wt': {'base': 10400, 'count': 2}}}, r)",
+          "  fcntl.flock(f, fcntl.LOCK_UN)",
+        ].join("\n");
+
+        const holder = yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const child = NodeChildProcess.spawn(
+              "python3",
+              ["-u", "-c", holderScript, lockPath, markerPath, reservationsFile],
+              { stdio: ["ignore", "pipe", "pipe"] },
+            );
+            const locked = new Promise<void>((resolve, reject) => {
+              let out = "";
+              let err = "";
+              child.stdout.on("data", (chunk: Buffer) => {
+                out += chunk.toString("utf8");
+                if (out.includes("LOCKED\n")) resolve();
+              });
+              child.stderr.on("data", (chunk: Buffer) => {
+                err += chunk.toString("utf8");
+              });
+              child.once("error", reject);
+              child.once("close", (code) => {
+                if (!out.includes("LOCKED\n")) {
+                  reject(new Error(`flock holder exited early (code=${code ?? "null"}): ${err}`));
+                }
+              });
+            });
+            const exited = new Promise<number | null>((resolve, reject) => {
+              child.once("error", reject);
+              child.once("close", (code) => resolve(code));
+            });
+            return { child, locked, exited };
+          }),
+          ({ child }) =>
+            Effect.sync(() => {
+              if (child.exitCode === null && child.signalCode === null) {
+                child.kill("SIGKILL");
+              }
+            }),
+        );
+
+        const layer = buildManagerLayer(f, {
+          env: { T4_PREVIEW_PORTS_RESERVATIONS_FILE: reservationsFile },
+        });
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+
+          yield* Effect.promise(() => holder.locked);
+          expect(NodeFS.existsSync(markerPath)).toBe(true);
+          expect(NodeFS.existsSync(reservationsFile)).toBe(false);
+
+          const lease = yield* mgr.leasePreviewPorts({
+            boxId: "box-flock",
+            threadId: "t-flock",
+          });
+          expect(yield* Effect.promise(() => holder.exited)).toBe(0);
+          expect(lease).toEqual({ ok: true, lo: 10402, hi: 10403, range: "10402-10403" });
+          expect(NodeFS.existsSync(lockPath)).toBe(true);
+
+          const saved = JSON.parse(NodeFS.readFileSync(reservationsFile, "utf8")) as {
+            readonly version: number;
+            readonly reservations: Record<string, unknown>;
+          };
+          expect(saved.reservations["local-wt"]).toEqual({ base: 10400, count: 2 });
+          expect(saved.reservations["session-box:box-flock"]).toMatchObject({
+            boxId: "box-flock",
+            threadId: "t-flock",
+            ports: { lo: 10402, hi: 10403 },
+          });
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "re-hydrates snapshot on interrupted hibernated wake across pending and running recovery and clears pendingSnapshotHydration after running",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentPending = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-n1-pending",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-n1-pending"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentRunning = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-n1-running",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-n1-running"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentHib = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-n1-hib",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-n1-hib"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-n1-pending", agentPending);
+        f.agentByBoxId.set("box-n1-running", agentRunning);
+        f.agentByBoxId.set("box-n1-hib", agentHib);
+
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        const snapBytes = Buffer.from("n1-verified-hibernated-snapshot", "utf8");
+        const snapB64 = snapBytes.toString("base64");
+        const snapSha = NodeCrypto.createHash("sha256").update(snapBytes).digest("hex");
+        const snapPath = NodePath.join(f.snapshotDir, "box-n1.tar.zst");
+        NodeFS.writeFileSync(snapPath, snapBytes);
+
+        const describeStates = new Map<string, string>([
+          ["box-n1-pending", "pending"],
+          ["box-n1-running", "running"],
+        ]);
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            return {
+              state: describeStates.get(input.boxId) ?? "running",
+              privateIp: "172.31.10.20",
+            };
+          },
+        };
+
+        const layer = buildManagerLayer(f, { awsDriver: customAwsDriver });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // Interrupted wake left in provisioning with pendingSnapshotHydration=true (describe -> pending).
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-n1-pending",
+              threadId: "t-n1-pending",
+              worktreePath: "/t3/worktrees/n1-pending",
+              instanceId: "i-interrupted-pending",
+              privateIp: "172.31.10.20",
+              directEndpoint: agentPending.url,
+              state: "provisioning",
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              sessionMetadataJson: JSON.stringify({
+                provider: "claude",
+                repoName: "usa-rs",
+                pendingSnapshotHydration: true,
+              }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // Calling setSessionMetadata while pendingSnapshotHydration is true must preserve it.
+          yield* mgr.setSessionMetadata("t-n1-pending", { nativeSessionId: "sess-keep" });
+          const metaBeforeWake = JSON.parse(
+            (yield* store.getByBoxId("box-n1-pending"))?.sessionMetadataJson ?? "{}",
+          ) as { pendingSnapshotHydration?: boolean; repoName?: string };
+          expect(metaBeforeWake.pendingSnapshotHydration).toBe(true);
+          expect(metaBeforeWake.repoName).toBe("usa-rs");
+
+          const readyPending = yield* mgr.ensureBoxReady("box-n1-pending");
+          expect(readyPending.box.state).toBe("running");
+          expect(agentPending.state.bootstraps).toHaveLength(1);
+          expect(agentPending.state.bootstraps[0]?.snapshotB64).toBe(snapB64);
+          const pendingMetaAfter = JSON.parse(
+            (yield* store.getByBoxId("box-n1-pending"))?.sessionMetadataJson ?? "{}",
+          ) as { pendingSnapshotHydration?: boolean; repoName?: string; provider?: string };
+          expect(pendingMetaAfter.pendingSnapshotHydration).toBe(false);
+          expect(pendingMetaAfter.repoName).toBe("usa-rs");
+          expect(pendingMetaAfter.provider).toBe("claude");
+
+          // Interrupted wake left in provisioning with pendingSnapshotHydration=true (describe -> running).
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-n1-running",
+              threadId: "t-n1-running",
+              worktreePath: "/t3/worktrees/n1-running",
+              instanceId: "i-interrupted-running",
+              privateIp: "172.31.10.20",
+              directEndpoint: agentRunning.url,
+              state: "provisioning",
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              sessionMetadataJson: JSON.stringify({
+                provider: "codex",
+                repoName: "usa-rs",
+                pendingSnapshotHydration: true,
+              }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const readyRunning = yield* mgr.ensureBoxReady("box-n1-running");
+          expect(readyRunning.box.state).toBe("running");
+          expect(agentRunning.state.bootstraps).toHaveLength(1);
+          expect(agentRunning.state.bootstraps[0]?.snapshotB64).toBe(snapB64);
+          expect(
+            f.awsCalls.filter(
+              (c) => c.boxId === "box-n1-running" && (c.op === "launch" || c.op === "start"),
+            ),
+          ).toEqual([]);
+          const runningMetaAfter = JSON.parse(
+            (yield* store.getByBoxId("box-n1-running"))?.sessionMetadataJson ?? "{}",
+          ) as { pendingSnapshotHydration?: boolean };
+          expect(runningMetaAfter.pendingSnapshotHydration).toBe(false);
+
+          // Fresh hibernated wake writes pendingSnapshotHydration=true while launching and clears it once running.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-n1-hib",
+              threadId: "t-n1-hib",
+              worktreePath: "/t3/worktrees/n1-hib",
+              instanceId: null,
+              privateIp: null,
+              directEndpoint: null,
+              state: "hibernated",
+              hibernatedAt: nowIso,
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const readyHib = yield* mgr.ensureBoxReady("box-n1-hib");
+          expect(readyHib.box.state).toBe("running");
+          expect(agentHib.state.bootstraps).toHaveLength(1);
+          expect(agentHib.state.bootstraps[0]?.snapshotB64).toBe(snapB64);
+          const hibMetaAfter = JSON.parse(
+            (yield* store.getByBoxId("box-n1-hib"))?.sessionMetadataJson ?? "{}",
+          ) as { pendingSnapshotHydration?: boolean };
+          expect(hibMetaAfter.pendingSnapshotHydration).toBe(false);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "refuses terminateBox on non-413 snapshot export failure and on stopped boxes without a verified snapshot unless forced",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent500 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-500",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-500"),
+              onBeforeSnapshotExport: async () => {
+                throw new Error("internal export failure");
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // (a) Running box whose snapshot export returns HTTP 500 -> refuses termination, stops EC2, keeps EBS.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-500",
+              threadId: "t-500",
+              worktreePath: "/t3/worktrees/box-500",
+              instanceId: "i-500",
+              privateIp: "172.31.1.50",
+              directEndpoint: agent500.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* mgr.leasePreviewPorts({ boxId: "box-500", threadId: "t-500" });
+
+          const fail500 = yield* mgr.terminateBox("box-500");
+          expect(fail500).toEqual({ ok: false, reason: "snapshot_export_failed" });
+          expect(f.awsCalls.filter((c) => c.op === "stop")).toEqual([
+            { op: "stop", boxId: "box-500", instanceId: "i-500" },
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect(yield* store.listPreviewPorts()).toEqual([]);
+          expect(f.proxyUnregisters).toEqual(["box-500"]);
+
+          const after500 = yield* store.getByBoxId("box-500");
+          expect(after500?.state).toBe("stopped");
+          expect(after500?.instanceId).toBe("i-500");
+          expect(after500?.error).toBe("snapshot_export_failed");
+
+          // Retry without force stays fail-closed.
+          const retry500 = yield* mgr.terminateBox("box-500");
+          expect(retry500).toEqual({ ok: false, reason: "snapshot_export_failed" });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+
+          // (b) Stopped box with instanceId and snapshotPath: null -> refuses termination with missing_snapshot.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-stopped-nosnap",
+              threadId: "t-stopped-nosnap",
+              worktreePath: "/t3/worktrees/stopped-nosnap",
+              instanceId: "i-stopped-nosnap",
+              privateIp: null,
+              directEndpoint: null,
+              state: "stopped",
+              stoppedAt: nowIso,
+              snapshotPath: null,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const noSnapRes = yield* mgr.terminateBox("box-stopped-nosnap");
+          expect(noSnapRes).toEqual({ ok: false, reason: "missing_snapshot" });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect((yield* store.getByBoxId("box-stopped-nosnap"))?.state).toBe("stopped");
+
+          // (c) Provisioning box left by an interrupted wake (error cleared, no verified snapshot) -> stops EC2, refuses delete.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-prov-nosnap",
+              threadId: "t-prov-nosnap",
+              worktreePath: "/t3/worktrees/prov-nosnap",
+              instanceId: "i-prov-nosnap",
+              privateIp: "172.31.1.51",
+              directEndpoint: null,
+              state: "provisioning",
+              stoppedAt: null,
+              snapshotPath: null,
+              error: null,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const provRes = yield* mgr.terminateBox("box-prov-nosnap");
+          expect(provRes).toEqual({ ok: false, reason: "missing_snapshot" });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          expect(
+            f.awsCalls.filter((c) => c.op === "stop" && c.boxId === "box-prov-nosnap"),
+          ).toEqual([{ op: "stop", boxId: "box-prov-nosnap", instanceId: "i-prov-nosnap" }]);
+          const afterProv = yield* store.getByBoxId("box-prov-nosnap");
+          expect(afterProv?.state).toBe("stopped");
+          expect(afterProv?.instanceId).toBe("i-prov-nosnap");
+          expect(afterProv?.error).toBe("missing_snapshot");
+
+          // (d) Explicit force: true overrides fail-closed guard and terminates EC2.
+          const forcedRes = yield* mgr.terminateBox("box-stopped-nosnap", { force: true });
+          expect(forcedRes).toEqual({ ok: true });
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([
+            { op: "terminate", boxId: "box-stopped-nosnap", instanceId: "i-stopped-nosnap" },
+          ]);
+          const afterForce = yield* store.getByBoxId("box-stopped-nosnap");
+          expect(afterForce?.state).toBe("terminated");
+          expect(afterForce?.instanceId).toBeNull();
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "preserves instanceId on failed spot_reclaim emergency export so subsequent wake starts the existing instance",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentSpotFail = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-keep",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-fail"),
+              onBeforeSnapshotExport: async () => {
+                throw new Error("reclaim timeout");
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentSpotWake = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-keep",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-wake"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-spot-keep", agentSpotWake);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-keep",
+              threadId: "t-spot-keep",
+              worktreePath: "/t3/worktrees/spot-keep",
+              instanceId: "i-spot-keep",
+              privateIp: "172.31.1.77",
+              directEndpoint: agentSpotFail.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const ev = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-keep",
+            event: "spot_reclaim",
+            detail: "2m spot interruption",
+          });
+          expect(ev.ok).toBe(true);
+          expect(ev.box?.state).toBe("stopped");
+          expect(ev.box?.pricingMode).toBe("on-demand");
+          expect(ev.box?.instanceId).toBe("i-spot-keep");
+          expect(ev.box?.privateIp).toBeNull();
+          expect(ev.box?.directEndpoint).toBeNull();
+          expect(ev.box?.error).toBe("spot_reclaim_snapshot_failed");
+
+          // Subsequent wake starts the preserved EC2 instance instead of launching an empty box.
+          const woken = yield* mgr.ensureBoxReady("box-spot-keep");
+          expect(woken.box.state).toBe("running");
+          expect(woken.box.instanceId).toBe("i-spot-keep");
+          expect(f.awsCalls.filter((c) => c.op === "start")).toEqual([
+            { op: "start", boxId: "box-spot-keep", instanceId: "i-spot-keep" },
+          ]);
+          expect(f.awsCalls.filter((c) => c.op === "launch")).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "clears stale provider metadata on provider switch and on explicit null nativeSessionId",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentSwitch = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-switch",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-switch"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentClaudeNr = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-claude-nr",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-claude-nr"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-switch",
+              threadId: "thread-switch",
+              worktreePath: "/t3/worktrees/usa-8800",
+              instanceId: "i-switch",
+              privateIp: "172.31.1.88",
+              directEndpoint: agentSwitch.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* mgr.setSessionMetadata("thread-switch", {
+            provider: "claude",
+            nativeSessionId: "claude-sess-1",
+            claudeProjectSlug: "-slug",
+            antigravityProfileDir: "/agy/old",
+            repoName: "usa-rs",
+          });
+          // Switching provider resets provider-specific fields while keeping repoName.
+          yield* mgr.setSessionMetadata("thread-switch", { provider: "codex" });
+          const stopSwitch = yield* mgr.stopBox("box-switch", { force: true });
+          expect(stopSwitch).toEqual({ ok: true });
+          expect(agentSwitch.state.snapshotExports).toEqual([
+            {
+              worktreePath: "/t3/worktrees/usa-8800",
+              threadId: "thread-switch",
+              provider: "codex",
+              nativeSessionId: null,
+              claudeProjectSlug: "-t3-worktrees-usa-8800",
+              antigravityProfileDir: null,
+              maxBytes: f.baseConfig.maxSnapshotBytes,
+            },
+          ]);
+          const switchMeta = JSON.parse(
+            (yield* store.getByBoxId("box-switch"))?.sessionMetadataJson ?? "{}",
+          ) as { repoName?: string | null; nativeSessionId?: string | null };
+          expect(switchMeta.repoName).toBe("usa-rs");
+          expect(switchMeta.nativeSessionId).toBeNull();
+
+          // Claude non-resume (explicit nativeSessionId: null) clears prior nativeSessionId.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-claude-nr",
+              threadId: "thread-claude-nr",
+              worktreePath: "/t3/worktrees/usa-8801",
+              instanceId: "i-claude-nr",
+              privateIp: "172.31.1.89",
+              directEndpoint: agentClaudeNr.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* mgr.setSessionMetadata("thread-claude-nr", {
+            provider: "claude",
+            nativeSessionId: "claude-old-2",
+            claudeProjectSlug: "-custom-slug",
+          });
+          yield* mgr.setSessionMetadata("thread-claude-nr", {
+            provider: "claude",
+            nativeSessionId: null,
+          });
+          const stopNr = yield* mgr.stopBox("box-claude-nr", { force: true });
+          expect(stopNr).toEqual({ ok: true });
+          expect(agentClaudeNr.state.snapshotExports).toEqual([
+            {
+              worktreePath: "/t3/worktrees/usa-8801",
+              threadId: "thread-claude-nr",
+              provider: "claude",
+              nativeSessionId: null,
+              claudeProjectSlug: "-custom-slug",
+              antigravityProfileDir: null,
+              maxBytes: f.baseConfig.maxSnapshotBytes,
+            },
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "supports worktreePath fallback for unattached child media/attachments, relayPrivateIp config, and ai-proxy.token sync",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        // 1. loadSessionBoxConfig prefers relayPrivateIp over relayIp, with env override winning both.
+        const devboxCfgFile = NodePath.join(f.tmp, "devbox-relay.json");
+        NodeFS.writeFileSync(
+          devboxCfgFile,
+          JSON.stringify({
+            sessionBoxes: {
+              projects: ["usa-rs"],
+              relayPrivateIp: "10.0.1.10",
+              relayIp: "10.0.1.99",
+            },
+          }),
+        );
+        expect(
+          loadSessionBoxConfig({ HOME: f.homeDir, T4_SESSION_BOX_DEVBOX_CONFIG: devboxCfgFile })
+            .relayIp,
+        ).toBe("10.0.1.10");
+        expect(
+          loadSessionBoxConfig({
+            HOME: f.homeDir,
+            T4_SESSION_BOX_DEVBOX_CONFIG: devboxCfgFile,
+            T4_SESSION_BOX_RELAY_IP: "10.0.2.20",
+          }).relayIp,
+        ).toBe("10.0.2.20");
+
+        // 2. Unattached child worktreePath fallback + ai-proxy.token bootstrap & credential watch sync.
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-align",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-align"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-align", agent);
+
+        const aiProxyTokenFile = NodePath.join(f.tmp, "ai-proxy.token");
+        NodeFS.writeFileSync(aiProxyTokenFile, "ai-proxy-tok-v1\n", { mode: 0o600 });
+
+        const durableDir = NodePath.join(f.tmp, "durable-child-images");
+        const localAttach = NodePath.join(f.tmp, "child-spec.txt");
+        NodeFS.writeFileSync(localAttach, "child-attachment-body");
+        const remoteShot = NodePath.join(agent.state.fsRoot, "tmp", "child-shot.png");
+        NodeFS.mkdirSync(NodePath.dirname(remoteShot), { recursive: true });
+        NodeFS.writeFileSync(remoteShot, Buffer.from("png-child-shot"));
+
+        const layer = buildManagerLayer(f, {
+          env: {
+            T4_DURABLE_IMAGES_DIR: durableDir,
+            T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile,
+          },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-align",
+              threadId: "t-align-parent",
+              worktreePath: "/t3/worktrees/align-wt",
+              instanceId: "i-align",
+              privateIp: "172.31.1.95",
+              directEndpoint: agent.url,
+              state: "stopped",
+              stoppedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // Waking via ensureBoxReady pushes ai-proxy.token in /bootstrap secrets.
+          const ready = yield* mgr.ensureBoxReady("box-align");
+          expect(ready.box.state).toBe("running");
+          expect(agent.state.bootstraps.at(-1)?.secrets?.["ai-proxy.token"]).toBe(
+            "ai-proxy-tok-v1",
+          );
+
+          // Credential watcher broadcasts rotations and removals as envFiles["ai-proxy.token"].
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          NodeFS.writeFileSync(aiProxyTokenFile, "ai-proxy-tok-v2\n", { mode: 0o600 });
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(agent.state.secretSyncs.at(-1)?.envFiles?.["ai-proxy.token"]).toBe(
+            "ai-proxy-tok-v2",
+          );
+          NodeFS.unlinkSync(aiProxyTokenFile);
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(agent.state.secretSyncs.at(-1)?.envFiles?.["ai-proxy.token"]).toBeNull();
+
+          // Unattached child thread misses without worktreePath, succeeds with parent worktreePath fallback.
+          const noFallback = yield* mgr.stageInboundAttachments("t-unattached-child", [
+            localAttach,
+          ]);
+          expect(noFallback.size).toBe(0);
+
+          const withFallback = yield* mgr.stageInboundAttachments(
+            "t-unattached-child",
+            [localAttach],
+            "/t3/worktrees/align-wt",
+          );
+          expect(withFallback.get(localAttach)).toBe(
+            "/tmp/t3-attachments/box-align/child-spec.txt",
+          );
+
+          const md = "Child reply ![shot](/tmp/child-shot.png) end.";
+          expect(yield* mgr.collectAndPersistRemoteMedia("t-unattached-child", md)).toBe(md);
+          const rewritten = yield* mgr.collectAndPersistRemoteMedia(
+            "t-unattached-child",
+            md,
+            "/t3/worktrees/align-wt",
+          );
+          expect(rewritten).not.toContain("/tmp/child-shot.png");
+          expect(rewritten).toContain(durableDir);
+          expect(NodeFS.readdirSync(durableDir).some((n) => n.endsWith("-child-shot.png"))).toBe(
+            true,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+});

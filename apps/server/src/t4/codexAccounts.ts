@@ -16,6 +16,8 @@ const MAIN_CODEX_ACCOUNT = "main";
 /** The Codex provider instance t4 clients run (settings.json `providerInstances.codex`). */
 export const CODEX_INSTANCE_ID = "codex";
 const CODEX_ACCOUNT_SESSION_PREFIX = "provider-session:codex:t4-acct:";
+// t4 fork (AI-770): per-box Codex session suffix so each Session Box runs its own codex app-server.
+const CODEX_SESSION_BOX_MARKER = ":box:";
 const UNKNOWN_RESET_MS = 60 * 60 * 1000;
 
 export interface CodexAccount {
@@ -377,11 +379,29 @@ const toCodexAccount = (entry: AccountEntry): CodexAccount => ({
 export const codexAccountSessionId = (key: string): ProviderSessionId =>
   ProviderSessionId.make(`${CODEX_ACCOUNT_SESSION_PREFIX}${key}`);
 
+// t4 fork (AI-770): per-box Codex providerSessionId (`provider-session:codex:t4-acct:<key>:box:<boxId>`).
+export const codexAccountSessionBoxId = (key: string, boxId: string): ProviderSessionId =>
+  ProviderSessionId.make(
+    `${CODEX_ACCOUNT_SESSION_PREFIX}${key}${CODEX_SESSION_BOX_MARKER}${boxId}`,
+  );
+
+export const codexBoxIdFromSessionId = (sessionId: string | null | undefined): string | null => {
+  if (typeof sessionId !== "string" || !sessionId.startsWith(CODEX_ACCOUNT_SESSION_PREFIX)) {
+    return null;
+  }
+  const idx = sessionId.indexOf(CODEX_SESSION_BOX_MARKER, CODEX_ACCOUNT_SESSION_PREFIX.length);
+  if (idx === -1) return null;
+  const boxId = sessionId.slice(idx + CODEX_SESSION_BOX_MARKER.length);
+  return boxId.length > 0 ? boxId : null;
+};
+
 export const codexAccountFromSessionId = (sessionId: string | null | undefined): string | null => {
   if (typeof sessionId !== "string" || !sessionId.startsWith(CODEX_ACCOUNT_SESSION_PREFIX)) {
     return null;
   }
-  const key = sessionId.slice(CODEX_ACCOUNT_SESSION_PREFIX.length);
+  const rest = sessionId.slice(CODEX_ACCOUNT_SESSION_PREFIX.length);
+  const boxIdx = rest.indexOf(CODEX_SESSION_BOX_MARKER);
+  const key = boxIdx === -1 ? rest : rest.slice(0, boxIdx);
   return key.length > 0 ? key : null;
 };
 
@@ -442,7 +462,24 @@ export const resolveCodexReusableSessionId = (
   existingSessionId: ProviderSessionId | null,
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
+  boxId?: string | null,
 ): ProviderSessionId | null => {
+  // t4 fork (AI-770): Session Box threads always bind to a per-box Codex app-server session.
+  if (boxId) {
+    const existingBoxId = codexBoxIdFromSessionId(existingSessionId);
+    if (!hasCodexAccounts(env)) {
+      return existingBoxId === boxId && existingSessionId !== null
+        ? existingSessionId
+        : codexAccountSessionBoxId(MAIN_CODEX_ACCOUNT, boxId);
+    }
+    if (existingSessionId !== null && existingBoxId === boxId) {
+      const currentKey = codexAccountFromSessionId(existingSessionId);
+      if (currentKey !== null && !isCodexAccountExhausted(currentKey, nowMs, env)) {
+        return existingSessionId;
+      }
+    }
+    return codexAccountSessionBoxId(pickCodexAccount(nowMs, env).key, boxId);
+  }
   if (!hasCodexAccounts(env)) return existingSessionId;
   if (existingSessionId !== null) {
     const currentKey = codexAccountFromSessionId(existingSessionId);

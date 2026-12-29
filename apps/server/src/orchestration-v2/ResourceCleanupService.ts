@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
@@ -15,7 +16,9 @@ import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 
 export class ResourceCleanupError extends Schema.TaggedError<ResourceCleanupError>()(
   "ResourceCleanupError",
@@ -55,6 +58,63 @@ export const layer = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
     const config = yield* ServerConfig.ServerConfig;
     const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
+    const layerSessionBoxesOpt = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
+    const layerProjectionsOpt = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+
+    const normalizeWorktreePath = (value: string) => value.replace(/\/+$/, "");
+
+    // t4 fork (AI-771): terminate or detach a deleted thread's Session Box so thread deletion
+    // never leaks an EC2 box while preserving boxes still shared by another live thread.
+    const cleanupSessionBoxForDeletedThread = Effect.fn(
+      "ResourceCleanupService.cleanupSessionBoxForDeletedThread",
+    )(function* (threadId: string) {
+      const boxesOpt = Option.orElse(
+        yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
+        () => layerSessionBoxesOpt,
+      );
+      if (Option.isNone(boxesOpt)) return;
+      const manager = boxesOpt.value;
+      const projectionsOpt = Option.orElse(
+        yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+        () => layerProjectionsOpt,
+      );
+      let box = yield* manager.getBoxForThread(threadId);
+      if (box === null && Option.isSome(projectionsOpt)) {
+        const thread = yield* projectionsOpt.value
+          .findThread(ThreadId.make(threadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        if (thread?.worktreePath) {
+          box = yield* manager.getBoxForPath(thread.worktreePath);
+        }
+      }
+      if (box === null || box.state === "terminated") return;
+      if (Option.isSome(projectionsOpt)) {
+        const bindings = yield* projectionsOpt.value
+          .getThreadWorktreePaths({ includeArchived: false })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (bindings !== null) {
+          const targetWorktree = normalizeWorktreePath(box.worktreePath);
+          const otherLiveUsesWorktree = bindings.some(
+            (binding) =>
+              binding.threadId !== threadId &&
+              normalizeWorktreePath(binding.worktreePath) === targetWorktree,
+          );
+          if (otherLiveUsesWorktree) {
+            yield* manager.detachThread(threadId);
+            return;
+          }
+          yield* manager.terminateBox(box.boxId).pipe(Effect.ignore);
+          return;
+        }
+      }
+      if (box.threadId !== threadId) {
+        yield* manager.detachThread(threadId);
+      } else {
+        yield* manager.terminateBox(box.boxId).pipe(Effect.ignore);
+      }
+    });
     return {
       cleanupScheduledTasks: Effect.fn("ResourceCleanupService.cleanupScheduledTasks")(function (
         threadId: ThreadId,
@@ -79,16 +139,17 @@ export const layer = Layer.effect(
             ),
           );
       }),
-      cleanupPreviews: Effect.fn("ResourceCleanupService.cleanupPreviews")(function (
+      cleanupPreviews: Effect.fn("ResourceCleanupService.cleanupPreviews")(function* (
         threadId: string,
       ) {
-        return previews
+        yield* previews
           .close({ threadId: ThreadId.make(threadId) })
           .pipe(
             Effect.mapError(
               (cause) => new ResourceCleanupError({ operation: "preview", threadId, cause }),
             ),
           );
+        yield* cleanupSessionBoxForDeletedThread(threadId);
       }),
       cleanupDevices: Effect.fn("ResourceCleanupService.cleanupDevices")(function* (
         threadId: ThreadId,

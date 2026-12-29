@@ -996,6 +996,8 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   // GitVcsDriver.layer is memoized and some of its build sites live outside this file, so the
   // fetch interval goes in context here, before the first build captures it.
   Layer.provideMerge(VcsAutomaticFetchInterval.layer.pipe(Layer.provide(layerServerSettings))),
+  // t4 fork (AI-770): memoized Session Box manager shared by adapters, VCS, terminal, hooks, and HTTP.
+  Layer.provideMerge(T4.layerSessionBoxes),
   Layer.provide(NetService.layer),
 );
 

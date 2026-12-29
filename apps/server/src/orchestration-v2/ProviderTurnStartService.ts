@@ -46,6 +46,10 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import { resolveAttachmentPath } from "../attachmentStore.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
+// t4 fork (AI-770): stage inbound user attachments onto the thread's Session Box before turn dispatch.
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -489,6 +493,9 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     // Optional so the orchestration core keeps running without the provider registry in tests.
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -3167,6 +3174,75 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
+      // t4 fork (AI-770): push inbound user attachments to the Session Box and expose staged paths to the agent.
+      let deliveredUserText = userText;
+      const attachmentsToStage = [
+        ...promptAttachments,
+        ...retryHandoff.attachments.filter(
+          (missed) => !promptAttachments.some((current) => current.id === missed.id),
+        ),
+      ];
+      if (attachmentsToStage.length > 0) {
+        const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+        const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+        if (Option.isSome(boxesOpt) && Option.isSome(serverConfigOpt)) {
+          const attachmentsDir = serverConfigOpt.value.attachmentsDir;
+          const fileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+          const localPaths: Array<string> = [];
+          const extractedByLocal = new Map<string, string>();
+          for (const attachment of attachmentsToStage) {
+            const localPath = resolveAttachmentPath({ attachmentsDir, attachment });
+            if (localPath === null) continue;
+            localPaths.push(localPath);
+            if (Option.isSome(fileSystemOpt)) {
+              const extractedPath = yield* DocumentText.resolveExtractedTextPath(localPath).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystemOpt.value),
+              );
+              if (extractedPath !== undefined) {
+                extractedByLocal.set(localPath, extractedPath);
+                localPaths.push(extractedPath);
+              }
+            }
+          }
+          if (localPaths.length > 0) {
+            const stagedPaths = yield* boxesOpt.value
+              .stageInboundAttachments(
+                input.threadId,
+                localPaths,
+                projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd,
+              )
+              .pipe(Effect.orElseSucceed((): ReadonlyMap<string, string> => new Map()));
+            if (stagedPaths.size > 0) {
+              for (const [localPath, remotePath] of stagedPaths) {
+                deliveredUserText = deliveredUserText.replaceAll(localPath, remotePath);
+              }
+              const stagedLines: Array<string> = [];
+              for (const attachment of attachmentsToStage) {
+                const localPath = resolveAttachmentPath({ attachmentsDir, attachment });
+                if (localPath === null) continue;
+                const remotePath = stagedPaths.get(localPath);
+                if (remotePath === undefined) continue;
+                const extractedLocal = extractedByLocal.get(localPath);
+                const extractedRemote =
+                  extractedLocal !== undefined ? stagedPaths.get(extractedLocal) : undefined;
+                stagedLines.push(
+                  extractedRemote !== undefined
+                    ? `- ${attachment.name}: ${remotePath} (text extracted to: ${extractedRemote})`
+                    : `- ${attachment.name}: ${remotePath}`,
+                );
+              }
+              if (stagedLines.length > 0) {
+                const stagedNote = `[Session Box staged attachments]\n${stagedLines.join("\n")}`;
+                deliveredUserText =
+                  deliveredUserText.length > 0
+                    ? `${deliveredUserText}\n\n${stagedNote}`
+                    : stagedNote;
+              }
+            }
+          }
+        }
+      }
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
@@ -3237,8 +3313,10 @@ export const layer: Layer.Layer<
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
-            turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+            turnInput.resume && prompted && deliveredUserText === ""
+              ? RESUME_PROMPT
+              : deliveredUserText;
+          const text = slashCommand ? deliveredUserText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -3257,9 +3335,9 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === userText
+                  ...(text === deliveredUserText
                     ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                    : { inlineContextLength: text.length - deliveredUserText.length }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -3503,7 +3581,7 @@ export const layer: Layer.Layer<
         loadUnsettledWork: runControls.loadUnsettledWork,
         message: {
           messageId: message.id,
-          text: userText,
+          text: deliveredUserText,
           attachments: promptAttachments,
           ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,
