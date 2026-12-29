@@ -10,9 +10,11 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  CommandId,
   MessageId,
   NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   RunId,
@@ -22,9 +24,11 @@ import {
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -44,15 +48,22 @@ import {
   liveThreadsLayer,
 } from "../mcp/McpToolAccess.testkit.ts";
 import { ToolSearchToolkit } from "../mcp/toolkits/toolSearch/tools.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   ThreadManagementService,
   type ThreadManagementServiceShape,
 } from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
@@ -1655,6 +1666,7 @@ it.effect(
 
       const state = yield* req("GET", "/api/t4/state?threads=0", "read");
       expect(state.status).toBe(200);
+      expect(state.body.messageSubmissionId).toBe(true);
       const replyWatches = state.body.replyWatches as Array<Record<string, unknown>>;
       expect(
         replyWatches.map((w) => ({
@@ -1692,4 +1704,350 @@ it.effect(
         },
       ]);
     }),
+);
+
+it.effect(
+  "POST /api/t4/threads/:threadId/message validates submissionId, keeps exact 200 shape, and maps archived/rejected failures to 409 (AI-763)",
+  () =>
+    Effect.gen(function* () {
+      const liveId = ThreadId.make("thread:msg-live");
+      const archivedId = ThreadId.make("thread:msg-archived");
+      const liveShell = liveThreadShell(liveId);
+      const archivedShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(archivedId),
+        title: "Old Thread",
+        archivedAt: liveShell.createdAt,
+      };
+      const delivered: Array<T4Delivery.T4DeliverInput> = [];
+      let nextError: T4Delivery.T4DeliveryError | null = null;
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed(id === liveId ? liveShell : id === archivedId ? archivedShell : null),
+          }),
+          Layer.mock(T4Delivery.T4Delivery)({
+            deliver: (input) =>
+              Effect.gen(function* () {
+                delivered.push(input);
+                if (nextError !== null) {
+                  const err = nextError;
+                  nextError = null;
+                  return yield* err;
+                }
+                return {
+                  messageId: MessageId.make(`msg-${delivered.length}`),
+                  delivery: "started" as const,
+                  how: "delivered",
+                };
+              }),
+          }),
+        ),
+      );
+
+      const post = (threadId: ThreadId, payload: Record<string, unknown>) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(`http://t4.local/api/t4/threads/${threadId}/message`, {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify(payload),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+        });
+
+      // Valid submissionId forwards idempotencyKey and keeps exact 200 response keys.
+      const ok = yield* post(liveId, { text: "Hello", submissionId: "sub-valid-123456" });
+      expect(ok.status).toBe(200);
+      expect(Object.keys(ok.body).toSorted()).toEqual(["delivery", "messageId", "threadId"]);
+      expect(ok.body).toEqual({
+        threadId: liveId,
+        messageId: "msg-1",
+        delivery: "started",
+      });
+      expect(delivered[0]!.idempotencyKey).toBe("sub-valid-123456");
+
+      // Invalid submissionId values omit idempotencyKey (fall back to random IDs).
+      for (const bad of ["short", "bad id!", "a".repeat(81)]) {
+        const res = yield* post(liveId, { text: "Hello", submissionId: bad });
+        expect(res.status).toBe(200);
+        expect(delivered.at(-1)!.idempotencyKey).toBeUndefined();
+      }
+
+      // Already-archived thread returns 409 directly without calling deliver.
+      const countBeforeArchived = delivered.length;
+      const archivedRes = yield* post(archivedId, {
+        text: "Too late",
+        submissionId: "sub-valid-123456",
+      });
+      expect(archivedRes.status).toBe(409);
+      expect(archivedRes.body).toEqual({
+        error: '"Old Thread" is archived - its work is closed; start a new thread instead',
+      });
+      expect(delivered).toHaveLength(countBeforeArchived);
+
+      // Thread archived concurrently during delivery returns 409.
+      nextError = new T4Delivery.T4DeliveryError({
+        message: "archived concurrently",
+        cause: new ThreadManagement.ThreadManagementThreadArchivedError({ threadId: liveId }),
+      });
+      const concurrentArchive = yield* post(liveId, {
+        text: "Race",
+        submissionId: "sub-valid-123456",
+      });
+      expect(concurrentArchive.status).toBe(409);
+      expect(concurrentArchive.body).toEqual({
+        error: `"${liveShell.title}" is archived - its work is closed; start a new thread instead`,
+      });
+
+      // Exhausted rejected slots return 409 with the rejection detail.
+      nextError = new T4Delivery.T4DeliveryError({
+        message: "exhausted",
+        cause: new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+          commandId: CommandId.make("t4:dashboard-message:test:retry:4"),
+          commandType: "message.dispatch",
+          detail: "All retry slots rejected",
+        }),
+      });
+      const rejectedRes = yield* post(liveId, {
+        text: "Rejected",
+        submissionId: "sub-valid-123456",
+      });
+      expect(rejectedRes.status).toBe(409);
+      expect(rejectedRes.body).toEqual({ error: "All retry slots rejected" });
+
+      // Transient non-rejection delivery failures remain 500 so clients retry.
+      nextError = new T4Delivery.T4DeliveryError({
+        message: "db busy",
+        cause: new Error("SQLITE_BUSY"),
+      });
+      const transientRes = yield* post(liveId, {
+        text: "Transient",
+        submissionId: "sub-valid-123456",
+      });
+      expect(transientRes.status).toBe(500);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/threads/:threadId/message replays receipts across settled->running, distinct threads, deterministic rejected-slot recovery, exhaustion, and archival (AI-763)",
+  () => {
+    const projectId = ProjectId.make("project:ai-763-http");
+    const threadA = ThreadId.make("thread:ai-763-a");
+    const threadB = ThreadId.make("thread:ai-763-b");
+    const codexId = ProviderInstanceId.make("codex");
+    const modelSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const stubAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+      instanceId: codexId,
+      driver: ProviderDriverKind.make("codex"),
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: () => Effect.die("T4Http idempotency test does not execute provider turns"),
+    };
+
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerSettings = ServerSettings.layerTest();
+    const layerCore = ProviderReplayHarness.layerWithRegistry(
+      { name: "t4-http-message-idempotency" },
+      ProviderAdapterRegistry.layerFromAdapters([stubAdapter]),
+      { databaseLayer: layerDb, runEffectWorker: false },
+    );
+    const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDb));
+    const layerMgmt = Layer.fresh(ThreadManagement.layerWithLegacyImporter).pipe(
+      Layer.provide(Layer.mergeAll(layerCore, layerReceipts, layerSettings)),
+    );
+    const layerDelivery = T4Delivery.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerMgmt,
+          Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+          NodeCrypto.layer,
+        ),
+      ),
+    );
+    const layerAuth = Layer.mock(EnvironmentAuth)({
+      authenticateHttpRequest: () =>
+        Effect.succeed({
+          sessionId: AuthSessionId.make("dashboard"),
+          subject: "dashboard",
+          method: "bearer-access-token",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        }),
+    });
+    const fullLayer = Layer.mergeAll(
+      layerCore,
+      layerReceipts,
+      layerSettings,
+      layerMgmt,
+      layerDelivery,
+      layerAuth,
+      NodeCrypto.layer,
+    );
+
+    return Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(fullLayer);
+      const orchestrator = Context.get(services, Orchestrator.OrchestratorV2);
+      const receipts = Context.get(services, CommandReceiptStore.CommandReceiptStoreV2);
+      const hashes = Context.get(services, Digest.Digest);
+
+      for (const [id, title] of [
+        [threadA, "Thread A"],
+        [threadB, "Thread B"],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${id}`),
+          threadId: id,
+          projectId,
+          title,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+      }
+      // Settle Thread A before sending a follow-up with submissionId.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle:thread-a"),
+        threadId: threadA,
+      });
+
+      const postMessage = (threadId: ThreadId, payload: Record<string, unknown>) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(`http://t4.local/api/t4/threads/${threadId}/message`, {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify(payload),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+        });
+
+      // 1. Settled thread accepts submissionId, transitions to running, and retry replays with 1 message.
+      const sub1 = "sub-settled-replay-001";
+      const first = yield* postMessage(threadA, { text: "Reopen and check", submissionId: sub1 });
+      expect(first.status).toBe(200);
+      expect(Object.keys(first.body).toSorted()).toEqual(["delivery", "messageId", "threadId"]);
+      const shellAfterFirst = yield* orchestrator.getThreadShell(threadA);
+      expect(shellAfterFirst?.settledOverride).toBeNull();
+      expect(shellAfterFirst?.activeRunId).not.toBeNull();
+
+      const replay = yield* postMessage(threadA, { text: "Reopen and check", submissionId: sub1 });
+      expect(replay.status).toBe(200);
+      expect(Object.keys(replay.body).toSorted()).toEqual(["delivery", "messageId", "threadId"]);
+      expect(replay.body.messageId).toBe(first.body.messageId);
+      expect((yield* orchestrator.getThreadProjection(threadA)).messages).toHaveLength(1);
+
+      // 2. Same submissionId on another thread stays independent.
+      const onThreadB = yield* postMessage(threadB, {
+        text: "Independent thread",
+        submissionId: sub1,
+      });
+      expect(onThreadB.status).toBe(200);
+      expect(onThreadB.body.messageId).not.toBe(first.body.messageId);
+      expect((yield* orchestrator.getThreadProjection(threadB)).messages).toHaveLength(1);
+
+      // 3. Rejected receipt on slot 0 advances deterministically to :retry:1, and replay never double-posts.
+      const subRejected = "sub-slot0-rejected-002";
+      const slot0Base =
+        "t4:dashboard-message:" +
+        (yield* hashes.digestHex(
+          Digest.sha256,
+          new TextEncoder().encode(`${threadB}:${subRejected}`),
+        ));
+      yield* receipts.insertIfAbsent({
+        commandId: CommandId.make(slot0Base),
+        threadId: threadB,
+        commandType: "message.dispatch",
+        acceptedAt: yield* DateTime.now,
+        resultSequence: 0,
+        status: "rejected",
+        error: "transient slot 0 planning failure",
+      });
+
+      const slot1First = yield* postMessage(threadB, {
+        text: "Recovered after slot 0 rejection",
+        submissionId: subRejected,
+      });
+      expect(slot1First.status).toBe(200);
+      expect(slot1First.body.messageId).toBe(`message:${slot0Base}:retry:1`);
+      expect((yield* orchestrator.getThreadProjection(threadB)).messages).toHaveLength(2);
+
+      const slot1Replay = yield* postMessage(threadB, {
+        text: "Recovered after slot 0 rejection",
+        submissionId: subRejected,
+      });
+      expect(slot1Replay.status).toBe(200);
+      expect(slot1Replay.body.messageId).toBe(slot1First.body.messageId);
+      expect((yield* orchestrator.getThreadProjection(threadB)).messages).toHaveLength(2);
+
+      // 4. All 5 slots rejected returns 409 (not 500) and creates no message.
+      const subExhausted = "sub-all-slots-rejected";
+      const exhaustedBase =
+        "t4:dashboard-message:" +
+        (yield* hashes.digestHex(
+          Digest.sha256,
+          new TextEncoder().encode(`${threadB}:${subExhausted}`),
+        ));
+      const now = yield* DateTime.now;
+      for (let slot = 0; slot < 5; slot += 1) {
+        const commandId = CommandId.make(
+          slot === 0 ? exhaustedBase : `${exhaustedBase}:retry:${slot}`,
+        );
+        yield* receipts.insertIfAbsent({
+          commandId,
+          threadId: threadB,
+          commandType: "message.dispatch",
+          acceptedAt: now,
+          resultSequence: 0,
+          status: "rejected",
+          error: `slot ${slot} rejected`,
+        });
+      }
+      const exhaustedRes = yield* postMessage(threadB, {
+        text: "Cannot deliver",
+        submissionId: subExhausted,
+      });
+      expect(exhaustedRes.status).toBe(409);
+      expect(exhaustedRes.body).toEqual({ error: "slot 4 rejected" });
+      expect((yield* orchestrator.getThreadProjection(threadB)).messages).toHaveLength(2);
+
+      // 5. Archiving thread returns 409 (not 500).
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive:thread-b"),
+        threadId: threadB,
+      });
+      const archivedRes = yield* postMessage(threadB, {
+        text: "After archive",
+        submissionId: "sub-after-archive-001",
+      });
+      expect(archivedRes.status).toBe(409);
+      expect(archivedRes.body).toEqual({
+        error: '"Thread B" is archived - its work is closed; start a new thread instead',
+      });
+    });
+  },
 );

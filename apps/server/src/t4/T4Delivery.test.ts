@@ -1,10 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -264,5 +266,256 @@ describe("question notes", () => {
       assert.notInclude(texts[0]!, "Anything to tune");
       assert.notInclude(texts[0]!, "still open");
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("idempotencyKey", () => {
+  const makeShell = (id: string, overrides: Partial<typeof running> = {}): typeof running => ({
+    ...running,
+    id: ThreadId.make(id),
+    ...overrides,
+  });
+
+  it.effect(
+    "reuses deterministic IDs per thread without triggering the job-only deliveryKey guard",
+    () =>
+      Effect.gen(function* () {
+        const settled = makeShell("t4-settled", {
+          activeRunId: null,
+          status: "completed",
+          settledOverride: "settled",
+          settledAt: running.createdAt,
+        });
+        const snoozed = makeShell("t4-snoozed", {
+          activeRunId: null,
+          status: "completed",
+          snoozedUntil: DateTime.makeUnsafe(Date.UTC(2099, 0, 1)),
+        });
+        const withLiveQuestion = {
+          ...makeShell("t4-live-question", { activeRunId: null, status: "waiting" }),
+          pendingRuntimeRequest: {
+            id: "req-live",
+            kind: "user_input",
+            createdAt: running.createdAt,
+            blocking: true,
+          },
+        } as never as typeof running;
+        const shells = new Map<ThreadId, typeof running>([
+          [settled.id, settled],
+          [snoozed.id, snoozed],
+          [withLiveQuestion.id, withLiveQuestion],
+        ]);
+        const captured: Array<{ threadId: ThreadId; commandId: CommandId; messageId: MessageId }> =
+          [];
+        const layer = T4Delivery.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+                getProjectThreadRecords: () =>
+                  Effect.succeed({ runtimeRequests: [], turnItems: [] } as never),
+                sendToThread: (input) =>
+                  Effect.sync(() => {
+                    captured.push({
+                      threadId: input.threadId,
+                      commandId: input.commandId,
+                      messageId: input.messageId,
+                    });
+                    return { delivery: "started" } as never;
+                  }),
+              }),
+              Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+
+        const delivery = yield* T4Delivery.T4Delivery.pipe(Effect.provide(layer));
+        const key = "sub-12345678";
+        const firstSettled = yield* delivery.deliver({
+          target: settled,
+          text: "Follow-up on settled",
+          idempotencyKey: key,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const retrySettled = yield* delivery.deliver({
+          target: settled,
+          text: "Follow-up on settled",
+          idempotencyKey: key,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const onSnoozed = yield* delivery.deliver({
+          target: snoozed,
+          text: "Follow-up on snoozed",
+          idempotencyKey: key,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const onLiveQuestion = yield* delivery.deliver({
+          target: withLiveQuestion,
+          text: "Follow-up while question open",
+          idempotencyKey: key,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        assert.equal(firstSettled.messageId, retrySettled.messageId);
+        assert.equal(captured[0]!.commandId, captured[1]!.commandId);
+        assert.isTrue(captured[0]!.commandId.startsWith("t4:dashboard-message:"));
+        assert.equal(captured[0]!.messageId, MessageId.make(`message:${captured[0]!.commandId}`));
+        assert.notEqual(captured[0]!.commandId, captured[2]!.commandId);
+        assert.notEqual(captured[0]!.messageId, onSnoozed.messageId);
+        assert.notEqual(captured[0]!.messageId, onLiveQuestion.messageId);
+        assert.notEqual(onSnoozed.messageId, onLiveQuestion.messageId);
+      }),
+  );
+
+  it.effect(
+    "advances deterministically past previously rejected slots, stops on archive/exhaustion, and never advances on ambiguous errors",
+    () =>
+      Effect.gen(function* () {
+        let currentShell = makeShell("t4-slot-retry", { activeRunId: null, status: "completed" });
+        const rejectedSlots = new Set<string>();
+        const acceptedSlots = new Map<string, MessageId>();
+        const attempts: Array<{ commandId: CommandId; messageId: MessageId }> = [];
+        let failOnceWithDispatchError = false;
+
+        const layer = T4Delivery.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () => Effect.sync(() => currentShell),
+                sendToThread: (input) =>
+                  Effect.gen(function* () {
+                    attempts.push({ commandId: input.commandId, messageId: input.messageId });
+                    if (failOnceWithDispatchError) {
+                      failOnceWithDispatchError = false;
+                      return yield* new Orchestrator.OrchestratorDispatchError({
+                        commandId: input.commandId,
+                        commandType: "message.dispatch",
+                        cause: "transient write timeout",
+                      });
+                    }
+                    if (rejectedSlots.has(input.commandId)) {
+                      return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+                        commandId: input.commandId,
+                        commandType: "message.dispatch",
+                        detail: `rejected ${input.commandId}`,
+                      });
+                    }
+                    if (!acceptedSlots.has(input.commandId)) {
+                      acceptedSlots.set(input.commandId, input.messageId);
+                    }
+                    return { delivery: "started" } as never;
+                  }),
+              }),
+              Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+
+        const delivery = yield* T4Delivery.T4Delivery.pipe(Effect.provide(layer));
+
+        // Ambiguous non-rejection failure must NOT advance slots (avoid double-post).
+        failOnceWithDispatchError = true;
+        const dispatchErr = yield* Effect.flip(
+          delivery.deliver({
+            target: currentShell,
+            text: "Hello",
+            idempotencyKey: "sub-ambiguous-1",
+          }),
+        );
+        assert.lengthOf(attempts, 1);
+        const ambiguousBase = attempts[0]!.commandId;
+        assert.equal(
+          (dispatchErr.cause as { _tag?: string } | undefined)?._tag,
+          "OrchestratorDispatchError",
+        );
+
+        // Slot 0 previously rejected -> advances to :retry:1; subsequent retry replays :retry:1.
+        attempts.length = 0;
+        rejectedSlots.add(ambiguousBase);
+        const recovered = yield* delivery.deliver({
+          target: currentShell,
+          text: "Hello",
+          idempotencyKey: "sub-ambiguous-1",
+        });
+        assert.lengthOf(attempts, 2);
+        assert.equal(attempts[1]!.commandId, CommandId.make(`${ambiguousBase}:retry:1`));
+        assert.equal(recovered.messageId, MessageId.make(`message:${ambiguousBase}:retry:1`));
+
+        attempts.length = 0;
+        const replayed = yield* delivery.deliver({
+          target: currentShell,
+          text: "Hello",
+          idempotencyKey: "sub-ambiguous-1",
+        });
+        assert.lengthOf(attempts, 2);
+        assert.equal(replayed.messageId, recovered.messageId);
+        assert.equal(acceptedSlots.size, 1);
+
+        // Thread archived after slot 0 rejection stops before trying slot 1.
+        attempts.length = 0;
+        let getShellCalls = 0;
+        const archivedMidRetryLayer = T4Delivery.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () =>
+                  Effect.sync(() => {
+                    getShellCalls += 1;
+                    return getShellCalls === 1
+                      ? currentShell
+                      : { ...currentShell, archivedAt: running.createdAt };
+                  }),
+                sendToThread: (input) => {
+                  attempts.push({ commandId: input.commandId, messageId: input.messageId });
+                  return Effect.fail(
+                    new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+                      commandId: input.commandId,
+                      commandType: "message.dispatch",
+                      detail: "slot 0 rejected",
+                    }),
+                  );
+                },
+              }),
+              Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        const archivedErr = yield* Effect.flip(
+          T4Delivery.T4Delivery.pipe(
+            Effect.flatMap((svc) =>
+              svc.deliver({
+                target: currentShell,
+                text: "Hello",
+                idempotencyKey: "sub-archived-mid",
+              }),
+            ),
+            Effect.provide(archivedMidRetryLayer),
+          ),
+        );
+        assert.lengthOf(attempts, 1);
+        assert.instanceOf(archivedErr.cause, ThreadManagement.ThreadManagementThreadArchivedError);
+
+        // All 5 slots rejected -> stops at 5 attempts and surfaces OrchestratorCommandPreviouslyRejectedError.
+        attempts.length = 0;
+        for (let slot = 1; slot < 5; slot += 1) {
+          rejectedSlots.add(`${ambiguousBase}:retry:${slot}`);
+        }
+        const exhausted = yield* Effect.flip(
+          delivery.deliver({
+            target: currentShell,
+            text: "Hello",
+            idempotencyKey: "sub-ambiguous-1",
+          }),
+        );
+        assert.lengthOf(attempts, 5);
+        assert.instanceOf(exhausted.cause, Orchestrator.OrchestratorCommandPreviouslyRejectedError);
+      }),
   );
 });

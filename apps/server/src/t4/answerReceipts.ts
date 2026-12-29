@@ -9,7 +9,7 @@ export const RUNTIME_REQUEST_REPLACED_MESSAGE =
   "This question was closed before your answer arrived - a newer question replaced it or it was dismissed.";
 export const RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE = "This question was already answered.";
 
-const SUBMISSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
+export const SUBMISSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
 
 /** The command id for a dashboard answer: stable per submission, random without one. */
 export const dashboardAnswerCommandId = (
