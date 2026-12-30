@@ -34,6 +34,7 @@ import {
   agentFsRm,
   agentFsStat,
   agentFsWrite,
+  agentFsWriteFile,
   agentHealth,
   agentMediaCollect,
   agentSnapshotExport,
@@ -226,6 +227,35 @@ export interface PendingSpotReclaimResume {
   readonly threadIds: ReadonlyArray<string>;
 }
 
+export interface StagedNativeAttachmentRecord {
+  readonly localPath: string;
+  readonly remotePath: string;
+}
+
+export type ControlPlaneArtifactKind = "upload_or_plaud" | "general";
+
+export interface ValidatedControlPlaneArtifact {
+  readonly relPath: string;
+  readonly localPath: string;
+  readonly remotePath: string;
+  readonly kind: ControlPlaneArtifactKind;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+export interface StagedArtifactFailure {
+  readonly path: string;
+  readonly reason: string;
+  readonly kind: ControlPlaneArtifactKind;
+}
+
+export interface StageReferencedArtifactsResult {
+  readonly staged: ReadonlyArray<string>;
+  readonly skipped: ReadonlyArray<string>;
+  readonly failed: ReadonlyArray<StagedArtifactFailure>;
+  readonly diverged: ReadonlyArray<string>;
+}
+
 export interface SessionBoxProviderMetadata {
   readonly provider?: string | null;
   readonly nativeSessionId?: string | null;
@@ -234,6 +264,8 @@ export interface SessionBoxProviderMetadata {
   readonly repoName?: string | null;
   readonly pendingSnapshotHydration?: boolean;
   readonly pendingSpotReclaimResume?: PendingSpotReclaimResume | null;
+  readonly stagedArtifactPaths?: ReadonlyArray<string>;
+  readonly stagedNativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
 }
 
 export type SpotReclaimResumeThreadShell = Pick<
@@ -359,6 +391,10 @@ const SPOT_RECLAIM_RESUME_NOTE =
   "as a message.)";
 const DEVBOX_EXEC_TIMEOUT_MS = 360_000;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
+const MAX_PERSISTED_STAGED_ARTIFACTS = 200;
+const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
+const MAX_IN_MEMORY_STAGED_UPLOAD_CACHE = 2_000;
+const ARTIFACT_DIVERGENCE_MTIME_TOLERANCE_MS = 1_000;
 const PTY_ACTIVITY_TOUCH_THROTTLE_MS = 15_000;
 const PTY_CLOSE_GRACE_TIMEOUT_MS = 1_500;
 const PTY_CLOSE_KILL_TIMEOUT_MS = 1_000;
@@ -831,6 +867,98 @@ function parsePendingSpotReclaimResume(raw: unknown): PendingSpotReclaimResume |
   return { at: obj.at, threadIds };
 }
 
+function isSafeNativeAttachmentRemotePath(remotePath: string): boolean {
+  if (!remotePath || /[\0\r\n]/.test(remotePath)) return false;
+  const normalized = NodePath.posix.normalize(remotePath);
+  return (
+    normalized === remotePath &&
+    normalized.startsWith("/tmp/t3-attachments/") &&
+    normalized.length > "/tmp/t3-attachments/".length
+  );
+}
+
+function parseStagedArtifactPaths(raw: unknown): ReadonlyArray<string> {
+  if (!Array.isArray(raw)) return [];
+  const ordered: Array<string> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const norm = normalizeSafeRelPath(item);
+    if (norm === null || /[\0\r\n]/.test(norm)) continue;
+    if (seen.has(norm)) {
+      const idx = ordered.indexOf(norm);
+      if (idx !== -1) ordered.splice(idx, 1);
+    } else {
+      seen.add(norm);
+    }
+    ordered.push(norm);
+  }
+  return ordered.length > MAX_PERSISTED_STAGED_ARTIFACTS
+    ? ordered.slice(-MAX_PERSISTED_STAGED_ARTIFACTS)
+    : ordered;
+}
+
+function parseStagedNativeAttachments(raw: unknown): ReadonlyArray<StagedNativeAttachmentRecord> {
+  if (!Array.isArray(raw)) return [];
+  const byRemote = new Map<string, StagedNativeAttachmentRecord>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.localPath !== "string" || typeof obj.remotePath !== "string") continue;
+    if (
+      !obj.localPath ||
+      /[\0\r\n]/.test(obj.localPath) ||
+      !NodePath.isAbsolute(obj.localPath) ||
+      !isSafeNativeAttachmentRemotePath(obj.remotePath)
+    ) {
+      continue;
+    }
+    // Re-insert so newer entries move to the tail.
+    byRemote.delete(obj.remotePath);
+    byRemote.set(obj.remotePath, {
+      localPath: obj.localPath,
+      remotePath: obj.remotePath,
+    });
+  }
+  const values = [...byRemote.values()];
+  return values.length > MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS
+    ? values.slice(-MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS)
+    : values;
+}
+
+function mergeBoundedStagedArtifactPaths(
+  existing: ReadonlyArray<string> | undefined,
+  added: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const current = existing ?? [];
+  if (current.length < MAX_PERSISTED_STAGED_ARTIFACTS) {
+    const existingSet = new Set(current);
+    const missing = added.filter((item) => {
+      const norm = normalizeSafeRelPath(item);
+      return norm !== null && !existingSet.has(norm);
+    });
+    if (missing.length === 0) return current;
+    return parseStagedArtifactPaths([...current, ...missing]);
+  }
+  return parseStagedArtifactPaths([...current, ...added]);
+}
+
+function mergeBoundedStagedNativeAttachments(
+  existing: ReadonlyArray<StagedNativeAttachmentRecord> | undefined,
+  added: ReadonlyArray<StagedNativeAttachmentRecord>,
+): ReadonlyArray<StagedNativeAttachmentRecord> {
+  const current = existing ?? [];
+  if (current.length < MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS) {
+    const existingByRemote = new Map(current.map((entry) => [entry.remotePath, entry.localPath]));
+    const changed = added.filter(
+      (entry) => existingByRemote.get(entry.remotePath) !== entry.localPath,
+    );
+    if (changed.length === 0) return current;
+    return parseStagedNativeAttachments([...current, ...changed]);
+  }
+  return parseStagedNativeAttachments([...current, ...added]);
+}
+
 function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxProviderMetadata {
   if (!raw) return {};
   try {
@@ -838,6 +966,8 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
     const obj = parsed as Record<string, unknown>;
     const pendingSpotReclaimResume = parsePendingSpotReclaimResume(obj.pendingSpotReclaimResume);
+    const stagedArtifactPaths = parseStagedArtifactPaths(obj.stagedArtifactPaths);
+    const stagedNativeAttachments = parseStagedNativeAttachments(obj.stagedNativeAttachments);
     return {
       provider: typeof obj.provider === "string" ? obj.provider : null,
       nativeSessionId: typeof obj.nativeSessionId === "string" ? obj.nativeSessionId : null,
@@ -849,6 +979,8 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
         ? { pendingSnapshotHydration: obj.pendingSnapshotHydration }
         : {}),
       ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
+      ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
+      ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
     };
   } catch {
     return {};
@@ -1432,6 +1564,10 @@ function collectSafeClientBundleEntries(clientDir: string): SafeClientBundleEntr
 const ARTIFACT_SECRET_NAME_RE =
   /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|token|secret|credential|passw(or)?d|private[._-]?key/i;
 
+// Explicit uploads/plaud still block .env and private key material while allowing names like password-reset-ui.png.
+const UPLOAD_FORBIDDEN_BASENAME_RE =
+  /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)/i;
+
 const ARTIFACT_EXCLUDED_DIR_SEGMENTS: ReadonlySet<string> = new Set([
   ".ssh",
   ".aws",
@@ -1502,6 +1638,442 @@ function isSecretShapedArtifactPath(relPath: string): boolean {
     ARTIFACT_SECRET_NAME_RE.test(base) ||
     ARTIFACT_SECRET_NAME_RE.test(baseTrimmed)
   );
+}
+
+function classifyControlPlaneArtifactRelPath(normRel: string): ControlPlaneArtifactKind {
+  const first = normRel.split("/")[0];
+  return first === "uploads" || first === "plaud" ? "upload_or_plaud" : "general";
+}
+
+function isSafeUploadOrPlaudArtifactPath(normRel: string): boolean {
+  if (!normRel || /[\0\r\n]/.test(normRel)) return false;
+  const segments = normRel.split("/").filter(Boolean);
+  if (segments.length < 2) return false;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (isUnsafeArtifactSegment(seg)) return false;
+    const prev = i > 0 ? segments[i - 1] : undefined;
+    if (i < segments.length - 1 && isExcludedArtifactDir(seg, prev)) return false;
+    if (
+      prev !== undefined &&
+      (seg.trim().toLowerCase() === "plaud" || seg.toLowerCase() === "plaud") &&
+      (prev.toLowerCase() === "private" || prev.trim().toLowerCase() === "private")
+    ) {
+      return false;
+    }
+  }
+
+  const base = segments.at(-1) ?? "";
+  const baseTrimmed = base.trim();
+  return (
+    Boolean(baseTrimmed) &&
+    base !== ".env" &&
+    baseTrimmed !== ".env" &&
+    !UPLOAD_FORBIDDEN_BASENAME_RE.test(base) &&
+    !UPLOAD_FORBIDDEN_BASENAME_RE.test(baseTrimmed)
+  );
+}
+
+function isRegularNonSymlinkLocalFile(filePath: string): boolean {
+  try {
+    const st = NodeFS.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function validateControlPlaneArtifactPath(
+  homeDir: string,
+  rawRelPath: string,
+): ValidatedControlPlaneArtifact | null {
+  if (!rawRelPath || /[\0\r\n]/.test(rawRelPath)) return null;
+  const normRel = normalizeSafeRelPath(rawRelPath);
+  if (normRel === null) return null;
+
+  const kind = classifyControlPlaneArtifactRelPath(normRel);
+  if (kind === "upload_or_plaud") {
+    if (!isSafeUploadOrPlaudArtifactPath(normRel)) return null;
+  } else if (isSecretShapedArtifactPath(normRel)) {
+    return null;
+  }
+
+  const resolvedHome = NodePath.resolve(homeDir);
+  const artifactsRoot = NodePath.resolve(resolvedHome, "artifacts");
+  let realArtifactsRoot: string;
+  try {
+    if (!NodeFS.statSync(artifactsRoot).isDirectory()) return null;
+    realArtifactsRoot = NodeFS.realpathSync(artifactsRoot);
+  } catch {
+    return null;
+  }
+
+  const segments = normRel.split("/");
+  let cur = artifactsRoot;
+  let finalStat: NodeFS.Stats | null = null;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    cur = NodePath.join(cur, seg);
+    let st: NodeFS.Stats;
+    try {
+      st = NodeFS.lstatSync(cur);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) return null;
+    if (i < segments.length - 1) {
+      if (!st.isDirectory()) return null;
+    } else {
+      if (!st.isFile()) return null;
+      finalStat = st;
+    }
+  }
+  if (finalStat === null) return null;
+
+  let realTarget: string;
+  try {
+    realTarget = NodeFS.realpathSync(cur);
+  } catch {
+    return null;
+  }
+  if (
+    realTarget === realArtifactsRoot ||
+    !realTarget.startsWith(`${realArtifactsRoot}${NodePath.sep}`)
+  ) {
+    return null;
+  }
+
+  const remotePath = NodePath.posix.join(resolvedHome.replaceAll("\\", "/"), "artifacts", normRel);
+  return {
+    relPath: normRel,
+    localPath: cur,
+    remotePath,
+    kind,
+    size: finalStat.size,
+    mtimeMs: finalStat.mtimeMs,
+  };
+}
+
+function tryDecodeUriComponentSafe(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function isValidPathBoundaryBefore(line: string, index: number): boolean {
+  if (index <= 0) return true;
+  const prev = line[index - 1]!;
+  return /[\s(<`"'[:=,;{|*>_]/.test(prev);
+}
+
+function isValidFileEndBoundary(rest: string, endPos: number): boolean {
+  if (endPos >= rest.length) return true;
+  const ch = rest[endPos]!;
+  if (/[\s)>`"'\],;|}#*_]/.test(ch)) return true;
+  if (ch === ":" && /^:\d+(?::\d+)?(?=$|[\s)>`"'\],;|}#*_])/.test(rest.slice(endPos))) {
+    return true;
+  }
+  if (ch === ".") {
+    let next = endPos + 1;
+    while (next < rest.length && rest[next] === ".") next += 1;
+    if (next >= rest.length) return true;
+    return /[\s)>`"'\],;|}#*_]/.test(rest[next]!);
+  }
+  if (ch === ":" || ch === "!" || ch === "?") {
+    if (endPos + 1 >= rest.length) return true;
+    return /[\s)>`"'\],;|}#*_]/.test(rest[endPos + 1]!);
+  }
+  return false;
+}
+
+/**
+ * Matches `entryName` against `rest` starting at `pos`, optionally decoding `%XX` UTF-8
+ * percent-encoded sequences (including `%20`, `%28`, `%29`). Returns consumed raw length or null.
+ */
+function matchSegmentAgainstText(
+  rest: string,
+  pos: number,
+  entryName: string,
+  allowPercentDecode: boolean,
+): number | null {
+  if (rest.startsWith(entryName, pos)) {
+    return entryName.length;
+  }
+  if (!allowPercentDecode || !rest.includes("%", pos)) {
+    return null;
+  }
+  let rawIdx = pos;
+  let targetIdx = 0;
+  while (targetIdx < entryName.length && rawIdx < rest.length) {
+    if (
+      rest[rawIdx] === "%" &&
+      rawIdx + 2 < rest.length &&
+      /^[0-9a-fA-F]{2}$/.test(rest.slice(rawIdx + 1, rawIdx + 3))
+    ) {
+      const hexBytes: Array<number> = [];
+      while (
+        rawIdx + 2 < rest.length &&
+        rest[rawIdx] === "%" &&
+        /^[0-9a-fA-F]{2}$/.test(rest.slice(rawIdx + 1, rawIdx + 3))
+      ) {
+        hexBytes.push(Number.parseInt(rest.slice(rawIdx + 1, rawIdx + 3), 16));
+        rawIdx += 3;
+      }
+      const decoded = Buffer.from(hexBytes).toString("utf8");
+      if (!entryName.startsWith(decoded, targetIdx)) {
+        return null;
+      }
+      targetIdx += decoded.length;
+    } else {
+      if (rest[rawIdx] !== entryName[targetIdx]) {
+        return null;
+      }
+      rawIdx += 1;
+      targetIdx += 1;
+    }
+  }
+  return targetIdx === entryName.length ? rawIdx - pos : null;
+}
+
+function extractDelimitedCandidate(
+  line: string,
+  prefixStart: number,
+  relStart: number,
+): string | null {
+  if (prefixStart <= 0) return null;
+  const open = line[prefixStart - 1]!;
+  if (open === "<") {
+    const closeIdx = line.indexOf(">", relStart);
+    return closeIdx === -1 ? null : line.slice(relStart, closeIdx);
+  }
+  if (open === "`" || open === '"' || open === "'") {
+    const closeIdx = line.indexOf(open, relStart);
+    return closeIdx === -1 ? null : line.slice(relStart, closeIdx);
+  }
+  if (open === "(") {
+    let depth = 1;
+    for (let i = relStart; i < line.length; i += 1) {
+      const ch = line[i]!;
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) return line.slice(relStart, i);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts and verifies control-plane `~/artifacts/...`, `<homeDir>/artifacts/...`, and
+ * `file://<homeDir>/artifacts/...` file references from inbound text(s). Supports Markdown links
+ * (balanced parens and `<...>`), backticks, quotes, bullet lists, inline prose, and filenames with
+ * spaces/parentheses by longest-prefix matching against real directory entries on disk.
+ */
+export function extractControlPlaneArtifactPaths(
+  texts: ReadonlyArray<string>,
+  homeDir: string,
+): ReadonlyArray<ValidatedControlPlaneArtifact> {
+  if (!texts.some((text) => text.includes("/artifacts/"))) {
+    return [];
+  }
+  const resolvedHome = NodePath.resolve(homeDir);
+  const artifactsRoot = NodePath.resolve(resolvedHome, "artifacts");
+  try {
+    if (!NodeFS.statSync(artifactsRoot).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const artifactsPosix = `${resolvedHome.replaceAll("\\", "/")}/artifacts/`;
+  const filePrefix = `file://${artifactsPosix}`;
+  const tildePrefix = "~/artifacts/";
+
+  interface CachedEntry {
+    readonly name: string;
+    readonly isDir: boolean;
+    readonly isFile: boolean;
+  }
+  const dirCache = new Map<string, ReadonlyArray<CachedEntry>>();
+  const readEntries = (dir: string): ReadonlyArray<CachedEntry> => {
+    const cached = dirCache.get(dir);
+    if (cached !== undefined) return cached;
+    let out: Array<CachedEntry> = [];
+    try {
+      const dirents = NodeFS.readdirSync(dir, { withFileTypes: true });
+      for (const entry of dirents) {
+        if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
+        if (entry.isDirectory() || entry.isFile()) {
+          out.push({ name: entry.name, isDir: entry.isDirectory(), isFile: entry.isFile() });
+        }
+      }
+      out.sort((a, b) => b.name.length - a.name.length || a.name.localeCompare(b.name));
+    } catch {
+      out = [];
+    }
+    dirCache.set(dir, out);
+    return out;
+  };
+
+  const MAX_WALK_DEPTH = 24;
+  const walkRealFsPrefix = (
+    rest: string,
+    allowPercentDecode: boolean,
+  ): ValidatedControlPlaneArtifact | null => {
+    const walk = (
+      curDir: string,
+      pos: number,
+      segments: ReadonlyArray<string>,
+      depth: number,
+    ): ValidatedControlPlaneArtifact | null => {
+      if (depth >= MAX_WALK_DEPTH || pos >= rest.length) return null;
+      const entries = readEntries(curDir);
+      for (const entry of entries) {
+        const consumed = matchSegmentAgainstText(rest, pos, entry.name, allowPercentDecode);
+        if (consumed === null) continue;
+        const nextPos = pos + consumed;
+        if (entry.isDir) {
+          if (rest[nextPos] !== "/") continue;
+          const nested = walk(
+            NodePath.join(curDir, entry.name),
+            nextPos + 1,
+            [...segments, entry.name],
+            depth + 1,
+          );
+          if (nested !== null) return nested;
+        } else if (entry.isFile) {
+          if (!isValidFileEndBoundary(rest, nextPos)) continue;
+          const relPath = [...segments, entry.name].join("/");
+          const validated = validateControlPlaneArtifactPath(homeDir, relPath);
+          if (validated !== null) return validated;
+        }
+      }
+      return null;
+    };
+    return walk(artifactsRoot, 0, [], 0);
+  };
+
+  const tryValidateCandidateVariants = (
+    rawCandidate: string,
+    isFileUrl: boolean,
+  ): ValidatedControlPlaneArtifact | null => {
+    const candidates = new Set<string>();
+    const addVariant = (value: string) => {
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      candidates.add(trimmed);
+      // Strip optional Markdown link title (`path "title"` / `path 'title'`).
+      const titleStripped = trimmed.replace(/\s+(?:"[^"]*"|'[^']*')$/, "");
+      if (titleStripped !== trimmed) candidates.add(titleStripped);
+      // Strip optional URL fragment/query (`#L10`, `#page=2`, `?download=1`) if raw doesn't match.
+      const hashIdx = trimmed.indexOf("#");
+      if (hashIdx > 0) candidates.add(trimmed.slice(0, hashIdx));
+      if (isFileUrl) {
+        const qIdx = trimmed.indexOf("?");
+        if (qIdx > 0) candidates.add(trimmed.slice(0, qIdx));
+      }
+    };
+    addVariant(rawCandidate);
+    if (rawCandidate.includes("%")) {
+      const decoded = tryDecodeUriComponentSafe(rawCandidate);
+      if (decoded !== null) addVariant(decoded);
+    }
+    for (const candidate of candidates) {
+      const validated = validateControlPlaneArtifactPath(homeDir, candidate);
+      if (validated !== null) return validated;
+    }
+    return null;
+  };
+
+  const seenRelPaths = new Set<string>();
+  const results: Array<ValidatedControlPlaneArtifact> = [];
+
+  for (const text of texts) {
+    if (!text.includes("/artifacts/")) continue;
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line.includes("/artifacts/")) continue;
+
+      const matches: Array<{
+        readonly prefixStart: number;
+        readonly relStart: number;
+        readonly isFileUrl: boolean;
+      }> = [];
+
+      let idx = 0;
+      while ((idx = line.indexOf(filePrefix, idx)) !== -1) {
+        if (isValidPathBoundaryBefore(line, idx)) {
+          matches.push({
+            prefixStart: idx,
+            relStart: idx + filePrefix.length,
+            isFileUrl: true,
+          });
+        }
+        idx += filePrefix.length;
+      }
+
+      idx = 0;
+      while ((idx = line.indexOf(artifactsPosix, idx)) !== -1) {
+        const precededByFileScheme = idx >= 7 && line.slice(idx - 7, idx) === "file://";
+        if (!precededByFileScheme && isValidPathBoundaryBefore(line, idx)) {
+          matches.push({
+            prefixStart: idx,
+            relStart: idx + artifactsPosix.length,
+            isFileUrl: false,
+          });
+        }
+        idx += artifactsPosix.length;
+      }
+
+      idx = 0;
+      while ((idx = line.indexOf(tildePrefix, idx)) !== -1) {
+        if (isValidPathBoundaryBefore(line, idx)) {
+          matches.push({
+            prefixStart: idx,
+            relStart: idx + tildePrefix.length,
+            isFileUrl: false,
+          });
+        }
+        idx += tildePrefix.length;
+      }
+
+      matches.sort((a, b) => a.prefixStart - b.prefixStart);
+      for (const match of matches) {
+        let validated: ValidatedControlPlaneArtifact | null = null;
+        const delimited = extractDelimitedCandidate(line, match.prefixStart, match.relStart);
+        if (delimited !== null) {
+          validated = tryValidateCandidateVariants(delimited, match.isFileUrl);
+        }
+        if (validated === null) {
+          const rest = line.slice(match.relStart);
+          validated = walkRealFsPrefix(rest, match.isFileUrl || rest.includes("%"));
+        }
+        if (validated !== null && !seenRelPaths.has(validated.relPath)) {
+          seenRelPaths.add(validated.relPath);
+          results.push(validated);
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
+export function formatArtifactStagingNotes(result: StageReferencedArtifactsResult): string | null {
+  const lines: Array<string> = [];
+  for (const failure of result.failed) {
+    lines.push(`- Failed to stage ${failure.path}: ${failure.reason}`);
+  }
+  for (const divergedPath of result.diverged) {
+    lines.push(
+      `- Kept existing Session Box copy of ${divergedPath} (differs from control-plane copy; not overwritten)`,
+    );
+  }
+  if (lines.length === 0) return null;
+  return `[Session Box artifact staging notice]\n${lines.join("\n")}`;
 }
 
 function collectSafeArtifactRelPaths(artifactsRoot: string, folderName: string): Array<string> {
@@ -2001,6 +2573,11 @@ export class T4SessionBoxManager extends Context.Service<
       localPaths: ReadonlyArray<string>,
       worktreePath?: string | null,
     ) => Effect.Effect<ReadonlyMap<string, string>>;
+    readonly stageReferencedArtifacts: (
+      threadId: string,
+      texts: ReadonlyArray<string>,
+      worktreePath?: string | null,
+    ) => Effect.Effect<StageReferencedArtifactsResult>;
     readonly collectAndPersistRemoteMedia: (
       threadId: string,
       markdown: string,
@@ -2105,6 +2682,29 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const attachedThreadToBox = new Map<string, string>();
   const attachedThreadsByBox = new Map<string, Set<string>>();
   const sessionMetadataByThread = new Map<string, SessionBoxProviderMetadata>();
+  // Bounded in-memory dedup cache for immutable uploads/plaud (`boxId\0instanceId\0relPath`).
+  const stagedUploadCache = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
+  const rememberStagedUpload = (
+    boxId: string,
+    instanceId: string | null,
+    relPath: string,
+    size: number,
+    mtimeMs: number,
+  ) => {
+    const key = `${boxId}\0${instanceId ?? ""}\0${relPath}`;
+    stagedUploadCache.delete(key);
+    stagedUploadCache.set(key, { size, mtimeMs: Math.trunc(mtimeMs) });
+    if (stagedUploadCache.size > MAX_IN_MEMORY_STAGED_UPLOAD_CACHE) {
+      const oldest = stagedUploadCache.keys().next().value;
+      if (oldest !== undefined) stagedUploadCache.delete(oldest);
+    }
+  };
+  const clearStagedUploadCacheForBox = (boxId: string) => {
+    const prefix = `${boxId}\0`;
+    for (const key of stagedUploadCache.keys()) {
+      if (key.startsWith(prefix)) stagedUploadCache.delete(key);
+    }
+  };
   let defaultThreadActivityChecker: ((threadId: string) => Effect.Effect<boolean>) | null =
     options.isThreadActive ?? null;
   let cachedDefaultsBundle: {
@@ -2282,6 +2882,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
   });
 
+  const withPreservedStagedMetadata = (
+    persisted: SessionBoxProviderMetadata,
+    target: SessionBoxProviderMetadata,
+  ): SessionBoxProviderMetadata => ({
+    ...target,
+    ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
+      ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
+      : {}),
+    ...(persisted.stagedNativeAttachments !== undefined &&
+    persisted.stagedNativeAttachments.length > 0
+      ? { stagedNativeAttachments: persisted.stagedNativeAttachments }
+      : {}),
+  });
+
   const mergePendingSnapshotHydration = (
     currentJson: string | null | undefined,
     threadId: string,
@@ -2301,12 +2915,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (cached !== undefined) {
       sessionMetadataByThread.set(threadId, mergedForCache);
     }
-    const mergedForDb: SessionBoxProviderMetadata = {
+    const mergedForDb = withPreservedStagedMetadata(persisted, {
       ...mergedForCache,
       ...(persisted.pendingSpotReclaimResume != null
         ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
         : {}),
-    };
+    });
     return serializeSessionMetadataJson(mergedForDb);
   };
 
@@ -2320,7 +2934,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const base = cached ?? persisted;
     const pendingSnapshotHydration =
       persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
-    const mergedForDb: SessionBoxProviderMetadata = {
+    const mergedForDb = withPreservedStagedMetadata(persisted, {
       provider: base.provider ?? null,
       nativeSessionId: base.nativeSessionId ?? null,
       claudeProjectSlug: base.claudeProjectSlug ?? null,
@@ -2328,9 +2942,77 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       repoName: base.repoName ?? persisted.repoName ?? null,
       ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
       ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
-    };
+    });
     return serializeSessionMetadataJson(mergedForDb);
   };
+
+  const recordStagedFilesInMetadata = Effect.fn("T4SessionBoxManager.recordStagedFilesInMetadata")(
+    function* (
+      boxId: string,
+      addition: {
+        readonly artifactRelPaths?: ReadonlyArray<string>;
+        readonly nativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
+      },
+    ) {
+      const addArtifacts = addition.artifactRelPaths ?? [];
+      const addNative = addition.nativeAttachments ?? [];
+      if (addArtifacts.length === 0 && addNative.length === 0) return;
+
+      yield* withBoxMetaLock(
+        boxId,
+        Effect.gen(function* () {
+          const freshBox = yield* getBoxById(boxId);
+          if (freshBox === null || freshBox.state === "terminated") return;
+          const persisted = parseSessionMetadataJson(freshBox.sessionMetadataJson);
+          const nextArtifacts =
+            addArtifacts.length > 0
+              ? mergeBoundedStagedArtifactPaths(persisted.stagedArtifactPaths, addArtifacts)
+              : (persisted.stagedArtifactPaths ?? []);
+          const nextNative =
+            addNative.length > 0
+              ? mergeBoundedStagedNativeAttachments(persisted.stagedNativeAttachments, addNative)
+              : (persisted.stagedNativeAttachments ?? []);
+
+          const sameArtifacts =
+            nextArtifacts.length === (persisted.stagedArtifactPaths?.length ?? 0) &&
+            nextArtifacts.every((v, i) => v === persisted.stagedArtifactPaths?.[i]);
+          const sameNative =
+            nextNative.length === (persisted.stagedNativeAttachments?.length ?? 0) &&
+            nextNative.every(
+              (v, i) =>
+                v.localPath === persisted.stagedNativeAttachments?.[i]?.localPath &&
+                v.remotePath === persisted.stagedNativeAttachments?.[i]?.remotePath,
+            );
+          if (sameArtifacts && sameNative) return;
+
+          const cached = sessionMetadataByThread.get(freshBox.threadId);
+          const base = cached ?? persisted;
+          const pendingSnapshotHydration =
+            persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
+          const nextMeta: SessionBoxProviderMetadata = {
+            provider: base.provider ?? null,
+            nativeSessionId: base.nativeSessionId ?? null,
+            claudeProjectSlug: base.claudeProjectSlug ?? null,
+            antigravityProfileDir: base.antigravityProfileDir ?? null,
+            repoName: base.repoName ?? persisted.repoName ?? null,
+            ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
+            ...(persisted.pendingSpotReclaimResume != null
+              ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
+              : {}),
+            ...(nextArtifacts.length > 0 ? { stagedArtifactPaths: nextArtifacts } : {}),
+            ...(nextNative.length > 0 ? { stagedNativeAttachments: nextNative } : {}),
+          };
+          const now = yield* nowIso;
+          yield* store
+            .updateBox(boxId, {
+              sessionMetadataJson: serializeSessionMetadataJson(nextMeta),
+              updatedAt: now,
+            })
+            .pipe(Effect.ignore);
+        }),
+      );
+    },
+  );
 
   const setSessionMetadata: T4SessionBoxManager["Service"]["setSessionMetadata"] = Effect.fn(
     "T4SessionBoxManager.setSessionMetadata",
@@ -2361,6 +3043,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         meta.pendingSpotReclaimResume !== undefined
           ? meta.pendingSpotReclaimResume
           : (persisted.pendingSpotReclaimResume ?? null);
+      const stagedArtifactPaths =
+        meta.stagedArtifactPaths !== undefined
+          ? parseStagedArtifactPaths(meta.stagedArtifactPaths)
+          : (persisted.stagedArtifactPaths ?? []);
+      const stagedNativeAttachments =
+        meta.stagedNativeAttachments !== undefined
+          ? parseStagedNativeAttachments(meta.stagedNativeAttachments)
+          : (persisted.stagedNativeAttachments ?? []);
       const mergedForCache: SessionBoxProviderMetadata = {
         provider: normalizedProvider,
         nativeSessionId: providerSwitched
@@ -2388,6 +3078,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const mergedForDb: SessionBoxProviderMetadata = {
         ...mergedForCache,
         ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
+        ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
+        ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
       };
       return mergedForDb;
     };
@@ -3197,6 +3889,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: "artifact path escapes ~/artifacts",
       });
     }
+    const isIdenticalExisting = yield* Effect.sync(() => {
+      try {
+        const st = NodeFS.lstatSync(destPath);
+        if (!st.isFile() || st.size !== bytes.byteLength) return false;
+        return sha256Hex(NodeFS.readFileSync(destPath)) === actualSha;
+      } catch {
+        return false;
+      }
+    });
+    if (isIdenticalExisting) {
+      return { ok: true, path: destPath, size: bytes.byteLength } as const;
+    }
     yield* Effect.try({
       try: () => writeFileAtomicallySync(destPath, bytes, 0o644),
       catch: (cause) =>
@@ -3884,6 +4588,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
 
     const now = yield* nowIso;
+    clearStagedUploadCacheForBox(current.boxId);
     yield* store
       .updateBox(current.boxId, {
         state: "hibernated",
@@ -3976,6 +4681,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   yield* closeTrackedPtysForBox([...(activePtysByBox.get(box.boxId) ?? [])]);
                 }
                 yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+                clearStagedUploadCacheForBox(box.boxId);
                 if (box.instanceId) {
                   yield* Effect.tryPromise({
                     try: () => awsDriver.stop({ boxId: box.boxId, instanceId: box.instanceId! }),
@@ -4023,6 +4729,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 yield* closeTrackedPtysForBox([...(activePtysByBox.get(box.boxId) ?? [])]);
               }
               yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+              clearStagedUploadCacheForBox(box.boxId);
               yield* Effect.tryPromise({
                 try: () => awsDriver.stop({ boxId: box.boxId, instanceId: box.instanceId! }),
                 catch: (cause) =>
@@ -4104,6 +4811,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           activePtysByBox.delete(box.boxId);
           lastPtyActivityTouchMs.delete(box.boxId);
           sessionMetadataByThread.delete(box.threadId);
+          clearStagedUploadCacheForBox(box.boxId);
           const members = attachedThreadsByBox.get(box.boxId);
           if (members) {
             for (const tid of members) attachedThreadToBox.delete(tid);
@@ -4550,6 +5258,165 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           cause,
         }),
     });
+
+    // Uniform post-bootstrap/wake restore: copy any persisted staged artifacts or native attachments
+    // ONLY when `GET /fs/stat` reports `exists: false` (restores replacement boxes and ephemeral
+    // `/tmp/t3-attachments`, while leaving intact EBS files and unsent local edits untouched).
+    clearStagedUploadCacheForBox(box.boxId);
+    const latestBox = (yield* getBoxById(box.boxId)) ?? box;
+    const persistedMeta = parseSessionMetadataJson(latestBox.sessionMetadataJson);
+    const persistedArtifacts = persistedMeta.stagedArtifactPaths ?? [];
+    const persistedNative = persistedMeta.stagedNativeAttachments ?? [];
+
+    if (persistedArtifacts.length > 0) {
+      yield* Effect.forEach(
+        persistedArtifacts,
+        (relPath) =>
+          Effect.gen(function* () {
+            const validated = validateControlPlaneArtifactPath(homeDir, relPath);
+            if (validated === null) return;
+            const remoteStat = yield* Effect.tryPromise({
+              try: () => agentFsStat(target, validated.remotePath),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "bootstrap-restore-stat",
+                  boxId: box.boxId,
+                  reason: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
+            }).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning(
+                  "t4 session box bootstrap restore skipped artifact because remote stat failed",
+                  { boxId: box.boxId, remotePath: validated.remotePath, cause },
+                ),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+            if (remoteStat === null) return;
+            if (remoteStat.exists) {
+              if (
+                validated.kind === "upload_or_plaud" &&
+                remoteStat.type === "file" &&
+                remoteStat.size === validated.size
+              ) {
+                rememberStagedUpload(
+                  box.boxId,
+                  latestBox.instanceId,
+                  validated.relPath,
+                  validated.size,
+                  validated.mtimeMs,
+                );
+              }
+              return;
+            }
+            yield* Effect.tryPromise({
+              try: (signal) =>
+                agentFsWriteFile(
+                  target,
+                  {
+                    path: validated.remotePath,
+                    localPath: validated.localPath,
+                    mode: 0o644,
+                  },
+                  { signal },
+                ),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "bootstrap-restore-artifact",
+                  boxId: box.boxId,
+                  reason: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
+            }).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (validated.kind === "upload_or_plaud") {
+                    rememberStagedUpload(
+                      box.boxId,
+                      latestBox.instanceId,
+                      validated.relPath,
+                      validated.size,
+                      validated.mtimeMs,
+                    );
+                  }
+                }),
+              ),
+              Effect.tapError((cause) =>
+                Effect.logWarning("t4 session box bootstrap failed to restore staged artifact", {
+                  boxId: box.boxId,
+                  remotePath: validated.remotePath,
+                  cause,
+                }),
+              ),
+              Effect.ignore,
+            );
+          }),
+        { concurrency: 4, discard: true },
+      );
+    }
+
+    if (persistedNative.length > 0) {
+      yield* Effect.forEach(
+        persistedNative,
+        (entry) =>
+          Effect.gen(function* () {
+            if (
+              !isSafeNativeAttachmentRemotePath(entry.remotePath) ||
+              !isRegularNonSymlinkLocalFile(entry.localPath)
+            ) {
+              return;
+            }
+            const remoteStat = yield* Effect.tryPromise({
+              try: () => agentFsStat(target, entry.remotePath),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "bootstrap-restore-stat",
+                  boxId: box.boxId,
+                  reason: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
+            }).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning(
+                  "t4 session box bootstrap restore skipped native attachment because remote stat failed",
+                  { boxId: box.boxId, remotePath: entry.remotePath, cause },
+                ),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+            if (remoteStat === null || remoteStat.exists) return;
+            yield* Effect.tryPromise({
+              try: (signal) =>
+                agentFsWriteFile(
+                  target,
+                  {
+                    path: entry.remotePath,
+                    localPath: entry.localPath,
+                    mode: 0o600,
+                  },
+                  { signal },
+                ),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "bootstrap-restore-attachment",
+                  boxId: box.boxId,
+                  reason: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
+            }).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning(
+                  "t4 session box bootstrap failed to restore staged native attachment",
+                  { boxId: box.boxId, remotePath: entry.remotePath, cause },
+                ),
+              ),
+              Effect.ignore,
+            );
+          }),
+        { concurrency: 4, discard: true },
+      );
+    }
   });
 
   const resolveRepoNameForLaunch = (box: T4SessionBoxRow, cfg: SessionBoxConfig): string => {
@@ -4696,6 +5563,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               if (leasedPreviewPortsDuringWake) {
                 leasedPreviewPortsDuringWake = false;
                 yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+                clearStagedUploadCacheForBox(box.boxId);
               }
               if (newlyLaunchedInstanceId !== null) {
                 const orphanId = newlyLaunchedInstanceId;
@@ -5957,6 +6825,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             }
 
             yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+            clearStagedUploadCacheForBox(box.boxId);
 
             const updated = yield* withBoxMetaLock(
               box.boxId,
@@ -6361,33 +7230,340 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           (yield* getBoxForThread(threadId)) ??
           (worktreePath ? yield* getBoxForPath(worktreePath) : null);
         if (box === null || box.state === "terminated") return mapped;
-        const ready = yield* ensureBoxReady(box.boxId).pipe(Effect.orElseSucceed(() => null));
+        const ready = yield* ensureBoxReady(box.boxId).pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("t4 session box stageInboundAttachments failed to ready box", {
+              boxId: box.boxId,
+              threadId,
+              cause,
+            }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
         if (ready === null) return mapped;
-        for (const localPath of localPaths) {
-          const bytes = readOptionalBytes(localPath);
-          if (bytes === null) continue;
-          const remotePath = NodePath.posix.join(
-            "/tmp",
-            "t3-attachments",
-            ready.box.boxId,
-            NodePath.basename(localPath),
-          );
-          yield* Effect.tryPromise({
-            try: () =>
-              agentFsWrite(ready.target, { path: remotePath, content: bytes, mode: 0o600 }),
-            catch: (cause) =>
-              new T4SessionBoxError({
-                operation: "stage-attachment",
-                boxId: ready.box.boxId,
-                reason: cause instanceof Error ? cause.message : String(cause),
-                cause,
-              }),
-          }).pipe(
-            Effect.tap(() => Effect.sync(() => mapped.set(localPath, remotePath))),
-            Effect.ignore,
-          );
+        const persistedEntries: Array<StagedNativeAttachmentRecord> = [];
+        yield* withActiveRef(
+          ready.box.boxId,
+          Effect.gen(function* () {
+            for (const localPath of localPaths) {
+              if (!isRegularNonSymlinkLocalFile(localPath)) {
+                yield* Effect.logWarning(
+                  "t4 session box skipped missing or non-regular inbound attachment",
+                  { boxId: ready.box.boxId, localPath },
+                );
+                continue;
+              }
+              const remotePath = NodePath.posix.join(
+                "/tmp",
+                "t3-attachments",
+                ready.box.boxId,
+                NodePath.basename(localPath),
+              );
+              const writeResult = yield* Effect.tryPromise({
+                try: (signal) =>
+                  agentFsWriteFile(
+                    ready.target,
+                    { path: remotePath, localPath, mode: 0o600 },
+                    { signal },
+                  ),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "stage-attachment",
+                    boxId: ready.box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(
+                Effect.as(true),
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4 session box failed to stage inbound attachment", {
+                    boxId: ready.box.boxId,
+                    localPath,
+                    remotePath,
+                    cause,
+                  }),
+                ),
+                Effect.orElseSucceed(() => false),
+              );
+              if (writeResult) {
+                mapped.set(localPath, remotePath);
+                persistedEntries.push({ localPath, remotePath });
+              }
+            }
+          }),
+        );
+        if (persistedEntries.length > 0) {
+          yield* recordStagedFilesInMetadata(ready.box.boxId, {
+            nativeAttachments: persistedEntries,
+          });
         }
         return mapped;
+      },
+    );
+
+  const stageReferencedArtifacts: T4SessionBoxManager["Service"]["stageReferencedArtifacts"] =
+    Effect.fn("T4SessionBoxManager.stageReferencedArtifacts")(
+      function* (threadId, texts, worktreePath) {
+        const empty: StageReferencedArtifactsResult = {
+          staged: [],
+          skipped: [],
+          failed: [],
+          diverged: [],
+        };
+        if (!texts.some((text) => text.includes("/artifacts/"))) {
+          return empty;
+        }
+        const box =
+          (yield* getBoxForThread(threadId)) ??
+          (worktreePath ? yield* getBoxForPath(worktreePath) : null);
+        if (box === null || box.state === "terminated") {
+          return empty;
+        }
+        const files = extractControlPlaneArtifactPaths(texts, homeDir);
+        if (files.length === 0) {
+          return empty;
+        }
+        const readyOutcome = yield* ensureBoxReady(box.boxId).pipe(
+          Effect.map((ready) => ({ ok: true as const, ready })),
+          Effect.catch((cause) =>
+            Effect.logWarning("t4 session box stageReferencedArtifacts failed to ready box", {
+              boxId: box.boxId,
+              threadId,
+              cause,
+            }).pipe(
+              Effect.as({
+                ok: false as const,
+                reason: cause instanceof Error ? cause.message : String(cause),
+              }),
+            ),
+          ),
+        );
+        if (!readyOutcome.ok) {
+          return {
+            staged: [],
+            skipped: [],
+            diverged: [],
+            failed: files.map((file) => ({
+              path: file.remotePath,
+              reason: readyOutcome.reason,
+              kind: file.kind,
+            })),
+          };
+        }
+        const { ready } = readyOutcome;
+        const staged: Array<string> = [];
+        const skipped: Array<string> = [];
+        const failed: Array<StagedArtifactFailure> = [];
+        const diverged: Array<string> = [];
+        const relPathsToPersist: Array<string> = [];
+
+        yield* withActiveRef(
+          ready.box.boxId,
+          Effect.gen(function* () {
+            for (const file of files) {
+              if (file.kind === "upload_or_plaud") {
+                const cacheKey = `${ready.box.boxId}\0${ready.box.instanceId ?? ""}\0${file.relPath}`;
+                const cached = stagedUploadCache.get(cacheKey);
+                if (
+                  cached !== undefined &&
+                  cached.size === file.size &&
+                  cached.mtimeMs === Math.trunc(file.mtimeMs)
+                ) {
+                  skipped.push(file.remotePath);
+                  relPathsToPersist.push(file.relPath);
+                  continue;
+                }
+
+                const existingStat = yield* Effect.tryPromise({
+                  try: () => agentFsStat(ready.target, file.remotePath),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "stage-artifact-stat",
+                      boxId: ready.box.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(Effect.orElseSucceed(() => null));
+
+                if (
+                  existingStat !== null &&
+                  existingStat.exists &&
+                  existingStat.type === "file" &&
+                  existingStat.size === file.size
+                ) {
+                  rememberStagedUpload(
+                    ready.box.boxId,
+                    ready.box.instanceId,
+                    file.relPath,
+                    file.size,
+                    file.mtimeMs,
+                  );
+                  skipped.push(file.remotePath);
+                  relPathsToPersist.push(file.relPath);
+                  continue;
+                }
+
+                const writeOutcome = yield* Effect.tryPromise({
+                  try: (signal) =>
+                    agentFsWriteFile(
+                      ready.target,
+                      {
+                        path: file.remotePath,
+                        localPath: file.localPath,
+                        mode: 0o644,
+                      },
+                      { signal },
+                    ),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "stage-artifact",
+                      boxId: ready.box.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(
+                  Effect.as({ ok: true as const }),
+                  Effect.catch((err) =>
+                    Effect.logWarning("t4 session box failed to stage referenced upload/plaud", {
+                      boxId: ready.box.boxId,
+                      remotePath: file.remotePath,
+                      cause: err,
+                    }).pipe(Effect.as({ ok: false as const, reason: err.reason })),
+                  ),
+                );
+
+                if (writeOutcome.ok) {
+                  rememberStagedUpload(
+                    ready.box.boxId,
+                    ready.box.instanceId,
+                    file.relPath,
+                    file.size,
+                    file.mtimeMs,
+                  );
+                  staged.push(file.remotePath);
+                  relPathsToPersist.push(file.relPath);
+                } else {
+                  failed.push({
+                    path: file.remotePath,
+                    reason: writeOutcome.reason,
+                    kind: file.kind,
+                  });
+                }
+                continue;
+              }
+
+              // General ~/artifacts/...: ALWAYS stat first, NEVER overwrite existing box files,
+              // and fail closed when stat errors.
+              const statOutcome = yield* Effect.tryPromise({
+                try: () => agentFsStat(ready.target, file.remotePath),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "stage-artifact-stat",
+                    boxId: ready.box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(
+                Effect.map((stat) => ({ ok: true as const, stat })),
+                Effect.catch((err) =>
+                  Effect.logWarning(
+                    "t4 session box skipped general artifact because remote stat failed",
+                    {
+                      boxId: ready.box.boxId,
+                      remotePath: file.remotePath,
+                      cause: err,
+                    },
+                  ).pipe(Effect.as({ ok: false as const, reason: err.reason })),
+                ),
+              );
+
+              if (!statOutcome.ok) {
+                failed.push({
+                  path: file.remotePath,
+                  reason: `remote stat failed (${statOutcome.reason}); skipped to avoid overwriting local copy`,
+                  kind: file.kind,
+                });
+                continue;
+              }
+
+              if (statOutcome.stat.exists) {
+                const remoteSize = statOutcome.stat.size;
+                const remoteMtimeMs = statOutcome.stat.mtimeMs;
+                const sizeDiffers =
+                  statOutcome.stat.type !== "file" ||
+                  remoteSize === undefined ||
+                  remoteSize !== file.size;
+                const mtimeDiffers =
+                  remoteMtimeMs !== undefined &&
+                  file.mtimeMs - remoteMtimeMs > ARTIFACT_DIVERGENCE_MTIME_TOLERANCE_MS;
+                if (sizeDiffers || mtimeDiffers) {
+                  yield* Effect.logWarning(
+                    "t4 session box kept existing general artifact that differs from control-plane copy",
+                    {
+                      boxId: ready.box.boxId,
+                      remotePath: file.remotePath,
+                      localSize: file.size,
+                      remoteSize,
+                      localMtimeMs: Math.trunc(file.mtimeMs),
+                      remoteMtimeMs,
+                    },
+                  );
+                  diverged.push(file.remotePath);
+                } else {
+                  skipped.push(file.remotePath);
+                }
+                continue;
+              }
+
+              const writeOutcome = yield* Effect.tryPromise({
+                try: (signal) =>
+                  agentFsWriteFile(
+                    ready.target,
+                    {
+                      path: file.remotePath,
+                      localPath: file.localPath,
+                      mode: 0o644,
+                    },
+                    { signal },
+                  ),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "stage-artifact",
+                    boxId: ready.box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(
+                Effect.as({ ok: true as const }),
+                Effect.catch((err) =>
+                  Effect.logWarning("t4 session box failed to stage general artifact", {
+                    boxId: ready.box.boxId,
+                    remotePath: file.remotePath,
+                    cause: err,
+                  }).pipe(Effect.as({ ok: false as const, reason: err.reason })),
+                ),
+              );
+
+              if (writeOutcome.ok) {
+                staged.push(file.remotePath);
+                relPathsToPersist.push(file.relPath);
+              } else {
+                failed.push({
+                  path: file.remotePath,
+                  reason: writeOutcome.reason,
+                  kind: file.kind,
+                });
+              }
+            }
+          }),
+        );
+
+        if (relPathsToPersist.length > 0) {
+          yield* recordStagedFilesInMetadata(ready.box.boxId, {
+            artifactRelPaths: relPathsToPersist,
+          });
+        }
+        return { staged, skipped, failed, diverged };
       },
     );
 
@@ -6601,6 +7777,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     reap,
     sweepSpotReclaimResumes,
     stageInboundAttachments,
+    stageReferencedArtifacts,
     collectAndPersistRemoteMedia,
   });
 });

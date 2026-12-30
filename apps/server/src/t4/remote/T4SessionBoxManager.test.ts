@@ -5508,4 +5508,376 @@ if (op === "launch") {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it("extracts control-plane ~/artifacts paths across Markdown, quotes, bullets & prose while enforcing containment and secret guards (AI-796)", () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-extract-"));
+    const homeDir = NodePath.join(tmp, "home");
+    const artifactsDir = NodePath.join(homeDir, "artifacts");
+    const outsideFile = NodePath.join(tmp, "outside-secret.txt");
+    NodeFS.writeFileSync(outsideFile, "do-not-leak");
+
+    const writeArtifact = (rel: string, body = "ok") => {
+      const full = NodePath.join(artifactsDir, rel);
+      NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+      NodeFS.writeFileSync(full, body);
+      return full;
+    };
+
+    try {
+      // Valid files (including spaces & balanced parentheses, password-named upload, plaud, general).
+      writeArtifact("uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf", "%PDF-2026");
+      writeArtifact("uploads/2026-12-30-a33d30/Holiday Schedule (2027).pdf", "%PDF-2027");
+      writeArtifact("uploads/2026-12-30-a33d30/Chart (Final) (2026).png", "PNG");
+      writeArtifact("uploads/2026-12-30-a33d30/password-reset-ui.png", "PNG-PW");
+      writeArtifact("uploads/2026-12-30-a33d30/my draft.txt", "draft");
+      writeArtifact("uploads/2026-12-30-a33d30/my draft (v2).txt", "draft-v2");
+      writeArtifact("plaud/2026-12-30-standup/transcript (clean).md", "hello");
+      writeArtifact("USA-1/report.md", "# Report");
+
+      // Forbidden / secret / symlink files.
+      writeArtifact("private/plaud/recording.txt", "private");
+      writeArtifact("uploads/2026-12-30-a33d30/.env", "SECRET=1");
+      writeArtifact("uploads/2026-12-30-a33d30/.env.production", "SECRET=2");
+      writeArtifact("uploads/2026-12-30-a33d30/server.key", "PRIVATE");
+      writeArtifact("uploads/2026-12-30-a33d30/cert.pem", "PEM");
+      writeArtifact("uploads/2026-12-30-a33d30/id_ed25519", "KEY");
+      writeArtifact("uploads/secrets/note.txt", "secret-dir");
+      writeArtifact("USA-1/api-token.txt", "tok");
+      writeArtifact("USA-1/password-reset-ui.png", "general-password");
+      NodeFS.symlinkSync(
+        outsideFile,
+        NodePath.join(artifactsDir, "uploads/2026-12-30-a33d30/escape-link.pdf"),
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(artifactsDir, "USA-1/report.md"),
+        NodePath.join(artifactsDir, "uploads/2026-12-30-a33d30/internal-link.md"),
+      );
+
+      const abs = (rel: string) => `${homeDir}/artifacts/${rel}`;
+      const prompt = [
+        `See [Holiday 2026](${abs("uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf")})`,
+        `Image ![Chart](<${abs("uploads/2026-12-30-a33d30/Chart (Final) (2026).png")}>)`,
+        `Backtick \`${abs("uploads/2026-12-30-a33d30/password-reset-ui.png")}\``,
+        `Quoted "${abs("uploads/2026-12-30-a33d30/Holiday Schedule (2027).pdf")}"`,
+        `- File 1: ${abs("uploads/2026-12-30-a33d30/my draft (v2).txt")}`,
+        `Inline ~/artifacts/plaud/2026-12-30-standup/transcript (clean).md and ${abs("USA-1/report.md")}.`,
+        `File URL file://${homeDir}/artifacts/uploads/2026-12-30-a33d30/my%20draft.txt done`,
+        // Rejected references:
+        `Traversal ${abs("uploads/2026-12-30-a33d30/../../../outside-secret.txt")}`,
+        `Symlink ${abs("uploads/2026-12-30-a33d30/escape-link.pdf")} and ${abs("uploads/2026-12-30-a33d30/internal-link.md")}`,
+        `Private ${abs("private/plaud/recording.txt")}`,
+        `Secrets ${abs("uploads/2026-12-30-a33d30/.env")} ${abs("uploads/2026-12-30-a33d30/.env.production")} ${abs("uploads/2026-12-30-a33d30/server.key")} ${abs("uploads/2026-12-30-a33d30/cert.pem")} ${abs("uploads/2026-12-30-a33d30/id_ed25519")} ${abs("uploads/secrets/note.txt")}`,
+        `General secret ${abs("USA-1/api-token.txt")} ${abs("USA-1/password-reset-ui.png")}`,
+        `Missing ${abs("uploads/2026-12-30-a33d30/does-not-exist.pdf")}`,
+      ].join("\n");
+
+      const extracted = T4SessionBoxManager.extractControlPlaneArtifactPaths([prompt], homeDir);
+      expect(extracted.map((e) => e.relPath)).toEqual([
+        "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+        "uploads/2026-12-30-a33d30/Chart (Final) (2026).png",
+        "uploads/2026-12-30-a33d30/password-reset-ui.png",
+        "uploads/2026-12-30-a33d30/Holiday Schedule (2027).pdf",
+        "uploads/2026-12-30-a33d30/my draft (v2).txt",
+        "plaud/2026-12-30-standup/transcript (clean).md",
+        "USA-1/report.md",
+        "uploads/2026-12-30-a33d30/my draft.txt",
+      ]);
+      expect(extracted.find((e) => e.relPath === "USA-1/report.md")?.kind).toBe("general");
+      expect(
+        extracted.find((e) => e.relPath === "uploads/2026-12-30-a33d30/password-reset-ui.png")
+          ?.kind,
+      ).toBe("upload_or_plaud");
+      // Also handles percent-encoded parentheses in file:// URLs and Markdown bold/italic/blockquote/line-ref/ellipsis.
+      const encodedOnly = T4SessionBoxManager.extractControlPlaneArtifactPaths(
+        [
+          `[PDF](file://${homeDir}/artifacts/uploads/2026-12-30-a33d30/Holiday%20Schedule%20%282026%29.pdf)`,
+          `**${abs("uploads/2026-12-30-a33d30/password-reset-ui.png")}**`,
+          `_${abs("uploads/2026-12-30-a33d30/my draft.txt")}_`,
+          `>${abs("USA-1/report.md")}:42 and ${abs("plaud/2026-12-30-standup/transcript (clean).md")}...`,
+        ],
+        homeDir,
+      );
+      expect(encodedOnly.map((e) => e.relPath)).toEqual([
+        "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+        "uploads/2026-12-30-a33d30/password-reset-ui.png",
+        "uploads/2026-12-30-a33d30/my draft.txt",
+        "USA-1/report.md",
+        "plaud/2026-12-30-standup/transcript (clean).md",
+      ]);
+    } finally {
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "enforces overwrite protection, fail-closed stat, syncArtifactFromBox no-op skip, metadata preservation, and wake/replacement restore (AI-796)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent1Root = NodePath.join(f.tmp, "agent-ai796-1");
+        const agent2Root = NodePath.join(f.tmp, "agent-ai796-2");
+        const agent1 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai796",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: agent1Root,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agent2 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai796",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: agent2Root,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-ai796", agent1);
+
+        const writeLocalArtifact = (rel: string, content: string, mtimeMs?: number) => {
+          const full = NodePath.join(f.homeDir, "artifacts", rel);
+          NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+          NodeFS.writeFileSync(full, content, "utf8");
+          if (mtimeMs !== undefined) {
+            const sec = mtimeMs / 1000;
+            NodeFS.utimesSync(full, sec, sec);
+          }
+          return full;
+        };
+
+        const uploadPath = writeLocalArtifact(
+          "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+          "%PDF-holiday-2026",
+        );
+        const plaudPath = writeLocalArtifact(
+          "plaud/2026-12-30-meeting/notes.md",
+          "Plaud transcript body",
+        );
+        const generalMissingPath = writeLocalArtifact("USA-1/brief.md", "Control-plane brief v1");
+        const generalDivergedSizePath = writeLocalArtifact("USA-1/report.md", "mserv-short");
+        const generalDivergedMtimePath = writeLocalArtifact(
+          "USA-1/same-size.md",
+          "1234567890",
+          BASE_TIME_MS + 60_000,
+        );
+        const generalStatFailPath = writeLocalArtifact("USA-1/stat-fail.md", "do-not-clobber");
+        const nativeAttachPath = NodePath.join(f.tmp, "native-attach.txt");
+        NodeFS.writeFileSync(nativeAttachPath, "native-attachment-payload", "utf8");
+
+        const mapOnBox = (fsRoot: string, absPath: string) =>
+          NodePath.join(fsRoot, absPath.replace(/^\/+/, ""));
+
+        // Pre-populate box-side general artifacts to exercise overwrite protection & divergence.
+        const boxDivergedSize = mapOnBox(agent1Root, generalDivergedSizePath);
+        NodeFS.mkdirSync(NodePath.dirname(boxDivergedSize), { recursive: true });
+        NodeFS.writeFileSync(boxDivergedSize, "unsent-local-box-edit-longer-content", "utf8");
+
+        const boxDivergedMtime = mapOnBox(agent1Root, generalDivergedMtimePath);
+        NodeFS.mkdirSync(NodePath.dirname(boxDivergedMtime), { recursive: true });
+        NodeFS.writeFileSync(boxDivergedMtime, "abcdefghij", "utf8");
+        const olderSec = BASE_TIME_MS / 1000;
+        NodeFS.utimesSync(boxDivergedMtime, olderSec, olderSec);
+
+        const boxStatFail = mapOnBox(agent1Root, generalStatFailPath);
+        NodeFS.mkdirSync(NodePath.dirname(boxStatFail), { recursive: true });
+        NodeFS.writeFileSync(boxStatFail, "box-copy-when-stat-fails", "utf8");
+        agent1.state.failFsStatPaths.add(generalStatFailPath);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-ai796",
+              threadId: "t-ai796",
+              worktreePath: "/t3/worktrees/ai-796",
+              branch: "fix/ai-796",
+              instanceId: "i-ai796-1",
+              directEndpoint: agent1.url,
+              state: "running",
+              lastActiveAt: now,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          );
+
+          // 1. Stage uploads, plaud, missing general, diverged general, and stat-failed general.
+          const first = yield* mgr.stageReferencedArtifacts("t-ai796", [
+            `[Holiday](${uploadPath})`,
+            `Plaud: ~/artifacts/plaud/2026-12-30-meeting/notes.md`,
+            `Brief: ${generalMissingPath}`,
+            `Report: ${generalDivergedSizePath}`,
+            `SameSize: ${generalDivergedMtimePath}`,
+            `StatFail: ${generalStatFailPath}`,
+          ]);
+          expect(first.staged).toEqual([uploadPath, plaudPath, generalMissingPath]);
+          expect(first.diverged).toEqual([generalDivergedSizePath, generalDivergedMtimePath]);
+          expect(first.failed).toHaveLength(1);
+          expect(first.failed[0]!.path).toBe(generalStatFailPath);
+          expect(first.failed[0]!.reason).toContain("remote stat failed");
+
+          // Verify writes landed on box1 and existing box files were NEVER overwritten.
+          expect(NodeFS.readFileSync(mapOnBox(agent1Root, uploadPath), "utf8")).toBe(
+            "%PDF-holiday-2026",
+          );
+          expect(NodeFS.readFileSync(mapOnBox(agent1Root, plaudPath), "utf8")).toBe(
+            "Plaud transcript body",
+          );
+          expect(NodeFS.readFileSync(mapOnBox(agent1Root, generalMissingPath), "utf8")).toBe(
+            "Control-plane brief v1",
+          );
+          expect(NodeFS.readFileSync(boxDivergedSize, "utf8")).toBe(
+            "unsent-local-box-edit-longer-content",
+          );
+          expect(NodeFS.readFileSync(boxDivergedMtime, "utf8")).toBe("abcdefghij");
+          expect(NodeFS.readFileSync(boxStatFail, "utf8")).toBe("box-copy-when-stat-fails");
+
+          // 2. Repeat staging skips redundant PUT /fs/write for uploads/plaud and non-diverged general.
+          const writeCountAfterFirst = agent1.state.fsWriteCalls.length;
+          expect(writeCountAfterFirst).toBe(3);
+          const second = yield* mgr.stageReferencedArtifacts("t-ai796", [
+            `Again ${uploadPath} and ${plaudPath} and ${generalMissingPath}`,
+          ]);
+          expect(second.staged).toEqual([]);
+          expect(second.skipped).toEqual([uploadPath, plaudPath, generalMissingPath]);
+          expect(second.diverged).toEqual([]);
+          expect(second.failed).toEqual([]);
+          expect(agent1.state.fsWriteCalls.length).toBe(writeCountAfterFirst);
+
+          // 3. Stage native attachment and verify persistence in sessionMetadataJson.
+          const stagedNative = yield* mgr.stageInboundAttachments("t-ai796", [nativeAttachPath]);
+          const remoteNativePath = stagedNative.get(nativeAttachPath)!;
+          expect(remoteNativePath).toBe("/tmp/t3-attachments/box-ai796/native-attach.txt");
+          expect(NodeFS.readFileSync(mapOnBox(agent1Root, remoteNativePath), "utf8")).toBe(
+            "native-attachment-payload",
+          );
+
+          // 4. Verify sessionMetadataJson preserves staged files across setSessionMetadata & spot_reclaim.
+          yield* mgr.setSessionMetadata("t-ai796", {
+            provider: "claude",
+            nativeSessionId: "sess-1",
+            repoName: "usa-rs",
+          });
+          yield* mgr.setSessionMetadata("t-ai796", {
+            provider: "codex",
+            nativeSessionId: "sess-2",
+          });
+          const metaAfterProviderSwitch = JSON.parse(
+            (yield* store.getByBoxId("box-ai796"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterProviderSwitch.stagedArtifactPaths).toEqual([
+            "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+            "plaud/2026-12-30-meeting/notes.md",
+            "USA-1/brief.md",
+          ]);
+          expect(metaAfterProviderSwitch.stagedNativeAttachments).toEqual([
+            { localPath: nativeAttachPath, remotePath: remoteNativePath },
+          ]);
+
+          // 5. syncArtifactFromBox no-op skip preserves mtime & inode when SHA256 matches.
+          const payloadBytes = Buffer.from("%PDF-holiday-2026", "utf8");
+          const payloadSha = NodeCrypto.createHash("sha256").update(payloadBytes).digest("hex");
+          const fixedPastSec = Date.parse("2025-01-02T03:04:05.000Z") / 1000;
+          NodeFS.utimesSync(uploadPath, fixedPastSec, fixedPastSec);
+          const statBeforeSync = NodeFS.statSync(uploadPath);
+          const syncSame = yield* mgr.syncArtifactFromBox({
+            boxId: "box-ai796",
+            relPath: "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+            sha256: payloadSha,
+            contentB64: payloadBytes.toString("base64"),
+          });
+          expect(syncSame.ok).toBe(true);
+          const statAfterSameSync = NodeFS.statSync(uploadPath);
+          expect(statAfterSameSync.mtimeMs).toBe(statBeforeSync.mtimeMs);
+          expect(statAfterSameSync.ino).toBe(statBeforeSync.ino);
+
+          // 6. Stopped -> woken box with EBS intact:
+          //    Simulate unsent local edit on box's USA-1/brief.md AND ephemeral /tmp wipe on stop.
+          const boxBrief1 = mapOnBox(agent1Root, generalMissingPath);
+          NodeFS.writeFileSync(boxBrief1, "unsent-local-brief-edit-on-ebs", "utf8");
+          expect(yield* mgr.stopBox("box-ai796", { force: true })).toEqual({ ok: true });
+          NodeFS.rmSync(mapOnBox(agent1Root, remoteNativePath), { force: true });
+          const writesBeforeWake = agent1.state.fsWriteCalls.length;
+
+          const woken = yield* mgr.ensureBoxReady("box-ai796");
+          expect(woken.box.state).toBe("running");
+          // Only the missing /tmp/t3-attachments file was restored; intact EBS files were NOT overwritten.
+          const wakeWrites = agent1.state.fsWriteCalls.slice(writesBeforeWake);
+          expect(wakeWrites.map((w) => w.path)).toEqual([remoteNativePath]);
+          expect(NodeFS.readFileSync(mapOnBox(agent1Root, remoteNativePath), "utf8")).toBe(
+            "native-attachment-payload",
+          );
+          expect(NodeFS.readFileSync(boxBrief1, "utf8")).toBe("unsent-local-brief-edit-on-ebs");
+
+          // 7. Spot reclaim + fresh replacement box (agent2 has empty fsRoot):
+          //    Verify pendingSpotReclaimResume + pendingSnapshotHydration preserve staged metadata
+          //    and bootstrap restores 100% of persisted uploads, plaud, general artifact & native attachment.
+          mgr.setThreadActivityChecker(() => Effect.succeed(true));
+          yield* mgr.recordBoxEvent({
+            boxId: "box-ai796",
+            event: "spot_reclaim",
+            detail: "2m-warning",
+          });
+          const afterReclaimMeta = JSON.parse(
+            (yield* store.getByBoxId("box-ai796"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(afterReclaimMeta.pendingSpotReclaimResume?.threadIds).toEqual(["t-ai796"]);
+          expect(afterReclaimMeta.stagedArtifactPaths).toEqual([
+            "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+            "plaud/2026-12-30-meeting/notes.md",
+            "USA-1/brief.md",
+          ]);
+          expect(afterReclaimMeta.stagedNativeAttachments).toEqual([
+            { localPath: nativeAttachPath, remotePath: remoteNativePath },
+          ]);
+
+          f.agentByBoxId.set("box-ai796", agent2);
+          const replaced = yield* mgr.ensureBoxReady("box-ai796");
+          expect(replaced.box.state).toBe("running");
+          expect(NodeFS.readFileSync(mapOnBox(agent2Root, uploadPath), "utf8")).toBe(
+            "%PDF-holiday-2026",
+          );
+          expect(NodeFS.readFileSync(mapOnBox(agent2Root, plaudPath), "utf8")).toBe(
+            "Plaud transcript body",
+          );
+          expect(NodeFS.readFileSync(mapOnBox(agent2Root, generalMissingPath), "utf8")).toBe(
+            "Control-plane brief v1",
+          );
+          expect(NodeFS.readFileSync(mapOnBox(agent2Root, remoteNativePath), "utf8")).toBe(
+            "native-attachment-payload",
+          );
+
+          // 8. 413 error on explicit upload propagates into `failed` & clear notice text.
+          const oversizedUpload = writeLocalArtifact(
+            "uploads/2026-12-30-a33d30/huge-video.mp4",
+            "x".repeat(2048),
+          );
+          agent2.state.maxFsWriteBytes = 512;
+          const fail413 = yield* mgr.stageReferencedArtifacts("t-ai796", [
+            `Check ${oversizedUpload}`,
+          ]);
+          agent2.state.maxFsWriteBytes = null;
+          expect(fail413.staged).toEqual([]);
+          expect(fail413.failed).toHaveLength(1);
+          expect(fail413.failed[0]!.path).toBe(oversizedUpload);
+          expect(fail413.failed[0]!.reason).toContain("HTTP 413");
+          const notice = T4SessionBoxManager.formatArtifactStagingNotes(fail413);
+          expect(notice).toContain(oversizedUpload);
+          expect(notice).toContain("HTTP 413");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

@@ -51,12 +51,21 @@ export interface MockAgentState {
     readonly profileDirectory: string;
     readonly paths: ReadonlyArray<unknown>;
   }>;
+  readonly fsStatCalls: Array<string>;
+  readonly fsWriteCalls: Array<{
+    readonly path: string;
+    readonly size: number;
+    readonly mode: string | null;
+  }>;
   activeProcs: number;
   snapshotTooLarge: boolean;
   snapshotPayloadText: string;
   failAuth: boolean;
   sendPingOnUpgrade: boolean;
   pongReceived: Array<string>;
+  maxFsWriteBytes: number | null;
+  failFsStatPaths: Set<string>;
+  fsWriteErrorStatus: number | null;
 }
 
 export interface StartedMockSessionAgent {
@@ -123,12 +132,17 @@ export async function startMockSessionAgent(
     resizes: [],
     signals: [],
     probes: [],
+    fsStatCalls: [],
+    fsWriteCalls: [],
     activeProcs: 0,
     snapshotTooLarge: false,
     snapshotPayloadText: "mock-tar-zst-snapshot-contents",
     failAuth: false,
     sendPingOnUpgrade: input.sendPingOnUpgrade ?? false,
     pongReceived: [],
+    maxFsWriteBytes: null,
+    failFsStatPaths: new Set(),
+    fsWriteErrorStatus: null,
   };
 
   const procs = new Map<string, TrackedProc>();
@@ -304,6 +318,11 @@ export async function startMockSessionAgent(
         }
         const localPath = mapPath(state.fsRoot, target);
         if (req.method === "GET" && pathname === "/fs/stat") {
+          state.fsStatCalls.push(target);
+          if (state.failFsStatPaths.has(target)) {
+            sendJson(500, { error: "stat_failed" });
+            return;
+          }
           if (!NodeFS.existsSync(localPath)) {
             sendJson(200, { exists: false });
             return;
@@ -367,9 +386,40 @@ export async function startMockSessionAgent(
           return;
         }
         if (req.method === "PUT" && pathname === "/fs/write") {
+          const contentLength = Number.parseInt(String(req.headers["content-length"] ?? ""), 10);
+          if (
+            state.maxFsWriteBytes !== null &&
+            Number.isFinite(contentLength) &&
+            contentLength > state.maxFsWriteBytes
+          ) {
+            // Simulate an older Session Box AMI rejecting >64 MiB with 413 and closing connection.
+            const text = JSON.stringify({ error: "file_too_large" });
+            res.writeHead(413, {
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(text),
+              Connection: "close",
+            });
+            res.end(text, () => {
+              req.socket?.end();
+            });
+            return;
+          }
           const body = await readRequestBody(req);
+          if (state.maxFsWriteBytes !== null && body.byteLength > state.maxFsWriteBytes) {
+            sendJson(413, { error: "file_too_large" });
+            return;
+          }
+          if (state.fsWriteErrorStatus !== null) {
+            sendJson(state.fsWriteErrorStatus, { error: `fs_write_${state.fsWriteErrorStatus}` });
+            return;
+          }
           NodeFS.mkdirSync(NodePath.dirname(localPath), { recursive: true });
           NodeFS.writeFileSync(localPath, body);
+          state.fsWriteCalls.push({
+            path: target,
+            size: body.byteLength,
+            mode: parsedUrl.searchParams.get("mode"),
+          });
           sendJson(200, { ok: true, size: body.byteLength });
           return;
         }

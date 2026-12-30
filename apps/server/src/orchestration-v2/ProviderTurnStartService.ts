@@ -46,9 +46,8 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
-import { resolveAttachmentPath } from "../attachmentStore.ts";
-import * as DocumentText from "../provider/DocumentText.ts";
-// t4 fork (AI-770): stage inbound user attachments onto the thread's Session Box before turn dispatch.
+// t4 fork (AI-770, AI-796): stage inbound user attachments and referenced ~/artifacts onto the Session Box.
+import { stageMessageForSessionBox } from "./sessionBoxInboundStaging.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import {
   CLAUDE_PROVIDER,
@@ -496,6 +495,7 @@ export const layer: Layer.Layer<
     const capturedSessionBoxes = yield* Effect.serviceOption(
       T4SessionBoxManager.T4SessionBoxManager,
     );
+    const capturedServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -3174,81 +3174,185 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
-      // t4 fork (AI-770): push inbound user attachments to the Session Box and expose staged paths to the agent.
+      // t4 fork (AI-770, AI-796): push inbound native attachments and text-referenced ~/artifacts
+      // files to the Session Box before delivery.
+      const resolveSessionBoxServices = Effect.fn(
+        "ProviderTurnStartService.resolveSessionBoxServices",
+      )(function* () {
+        const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+        if (Option.isNone(boxesOpt)) return Option.none();
+        const liveServerConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+        const serverConfigOpt = Option.isSome(liveServerConfigOpt)
+          ? liveServerConfigOpt
+          : capturedServerConfig;
+        const liveFileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+        const fileSystemOpt = Option.isSome(liveFileSystemOpt)
+          ? liveFileSystemOpt
+          : Option.some(fileSystem);
+        return Option.some({
+          manager: boxesOpt.value,
+          serverConfigOpt,
+          fileSystemOpt,
+        });
+      });
+      const deferMissedForCurrentMessage =
+        slashCommand || isCompactionCommandMessage(providerMessage);
       let deliveredUserText = userText;
       const attachmentsToStage = [
         ...promptAttachments,
-        ...retryHandoff.attachments.filter(
-          (missed) => !promptAttachments.some((current) => current.id === missed.id),
-        ),
+        ...(deferMissedForCurrentMessage
+          ? []
+          : retryHandoff.attachments.filter(
+              (missed) => !promptAttachments.some((current) => current.id === missed.id),
+            )),
       ];
-      if (attachmentsToStage.length > 0) {
-        const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-        const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
-        const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-        if (Option.isSome(boxesOpt) && Option.isSome(serverConfigOpt)) {
-          const attachmentsDir = serverConfigOpt.value.attachmentsDir;
-          const fileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
-          const localPaths: Array<string> = [];
-          const extractedByLocal = new Map<string, string>();
-          for (const attachment of attachmentsToStage) {
-            const localPath = resolveAttachmentPath({ attachmentsDir, attachment });
-            if (localPath === null) continue;
-            localPaths.push(localPath);
-            if (Option.isSome(fileSystemOpt)) {
-              const extractedPath = yield* DocumentText.resolveExtractedTextPath(localPath).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystemOpt.value),
-              );
-              if (extractedPath !== undefined) {
-                extractedByLocal.set(localPath, extractedPath);
-                localPaths.push(extractedPath);
-              }
-            }
-          }
-          if (localPaths.length > 0) {
-            const stagedPaths = yield* boxesOpt.value
-              .stageInboundAttachments(
-                input.threadId,
-                localPaths,
-                projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd,
-              )
-              .pipe(Effect.orElseSucceed((): ReadonlyMap<string, string> => new Map()));
-            if (stagedPaths.size > 0) {
-              for (const [localPath, remotePath] of stagedPaths) {
-                deliveredUserText = deliveredUserText.replaceAll(localPath, remotePath);
-              }
-              const stagedLines: Array<string> = [];
-              for (const attachment of attachmentsToStage) {
-                const localPath = resolveAttachmentPath({ attachmentsDir, attachment });
-                if (localPath === null) continue;
-                const remotePath = stagedPaths.get(localPath);
-                if (remotePath === undefined) continue;
-                const extractedLocal = extractedByLocal.get(localPath);
-                const extractedRemote =
-                  extractedLocal !== undefined ? stagedPaths.get(extractedLocal) : undefined;
-                stagedLines.push(
-                  extractedRemote !== undefined
-                    ? `- ${attachment.name}: ${remotePath} (text extracted to: ${extractedRemote})`
-                    : `- ${attachment.name}: ${remotePath}`,
-                );
-              }
-              if (stagedLines.length > 0) {
-                const stagedNote = `[Session Box staged attachments]\n${stagedLines.join("\n")}`;
-                deliveredUserText =
-                  deliveredUserText.length > 0
-                    ? `${deliveredUserText}\n\n${stagedNote}`
-                    : stagedNote;
-              }
-            }
-          }
+      if (attachmentsToStage.length > 0 || deliveredUserText.includes("/artifacts/")) {
+        const resolvedOpt = yield* resolveSessionBoxServices();
+        if (Option.isSome(resolvedOpt)) {
+          deliveredUserText = yield* stageMessageForSessionBox({
+            manager: resolvedOpt.value.manager,
+            threadId: input.threadId,
+            worktreePath: projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd,
+            text: deliveredUserText,
+            suppressArtifactNotes: slashCommand,
+            attachments: attachmentsToStage,
+            serverConfigOpt: resolvedOpt.value.serverConfigOpt,
+            fileSystemOpt: resolvedOpt.value.fileSystemOpt,
+          });
         }
       }
+      const stagedUndeliveredRunIds = new Set<RunId>();
+      const handoffArtifactNotes: Array<string> = [];
+      const stagePendingHandoffUndeliveredArtifacts = Effect.fn(
+        "ProviderTurnStartService.stagePendingHandoffUndeliveredArtifacts",
+      )(function* (inputHandoffs: {
+        readonly outgoingHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff>;
+        readonly targetThread: OrchestrationV2ProviderThread;
+        readonly deferInline: boolean;
+      }) {
+        if (inputHandoffs.deferInline && session.injectHistory === undefined) return;
+        const nativeThreadId = inputHandoffs.targetThread.nativeThreadRef?.nativeId ?? undefined;
+        const pendingHandoffs = inputHandoffs.outgoingHandoffs.filter(
+          (handoff) =>
+            nativeThreadId === undefined ||
+            handoff.delivery?.nativeThreadId !== nativeThreadId ||
+            handoff.delivery.status === "pending",
+        );
+        if (pendingHandoffs.length === 0) return;
+
+        const droppedAttemptIds = new Set(
+          projection.providerTurns
+            .filter((turn) => !isDeliveredProviderTurn(turn))
+            .map((turn) => turn.runAttemptId),
+        );
+        const undeliveredRuns = projection.runs.filter(
+          (source) =>
+            source.ordinal < run.ordinal &&
+            (source.status === "failed" ||
+              source.status === "interrupted" ||
+              (source.status === "cancelled" &&
+                (source.startedAt !== null || droppedAttemptIds.has(source.activeAttemptId)))) &&
+            !deliveredAttemptIds.has(source.activeAttemptId),
+        );
+        if (undeliveredRuns.length === 0) return;
+
+        const allUndeliveredRunIds = new Set(undeliveredRuns.map((source) => source.id));
+        const runsById = new Map(projection.runs.map((source) => [source.id, source]));
+        const messagesById = new Map(projection.messages.map((m) => [m.id, m]));
+        let lastDeliveredPromptOrdinal = 0;
+        for (const sourceAttempt of projection.attempts) {
+          if (!deliveredAttemptIds.has(sourceAttempt.id)) continue;
+          const source = runsById.get(sourceAttempt.runId);
+          if (source === undefined || source.ordinal >= run.ordinal) continue;
+          if (source.freshContext === true || allUndeliveredRunIds.has(source.id)) continue;
+          const sourceMsg = messagesById.get(source.userMessageId);
+          if (
+            sourceMsg !== undefined &&
+            (isSlashCommandMessage(sourceMsg) || isCompactionCommandMessage(sourceMsg))
+          ) {
+            continue;
+          }
+          lastDeliveredPromptOrdinal = Math.max(lastDeliveredPromptOrdinal, source.ordinal);
+        }
+
+        const coveredUndeliveredRunIds = new Set(
+          undeliveredRuns
+            .filter((source) => {
+              if (stagedUndeliveredRunIds.has(source.id)) return false;
+              if (source.ordinal <= lastDeliveredPromptOrdinal) return false;
+              return pendingHandoffs.some((handoff) => {
+                if (handoff.history?.messages.some((msg) => msg.runId === source.id)) {
+                  return true;
+                }
+                if (
+                  source.ordinal < handoff.coveredRunOrdinals.from ||
+                  source.ordinal > handoff.coveredRunOrdinals.to
+                ) {
+                  return false;
+                }
+                return (
+                  handoff.fromProviderThreadIds.length === 0 ||
+                  (source.providerThreadId !== null &&
+                    handoff.fromProviderThreadIds.includes(source.providerThreadId))
+                );
+              });
+            })
+            .map((source) => source.id),
+        );
+        if (coveredUndeliveredRunIds.size === 0) return;
+
+        const resolvedOpt = yield* resolveSessionBoxServices();
+        if (Option.isNone(resolvedOpt)) return;
+
+        for (const coveredRunId of coveredUndeliveredRunIds) {
+          stagedUndeliveredRunIds.add(coveredRunId);
+        }
+        const historyItems = yield* projectionStore.getTurnStartHistory(input.threadId, [
+          ...coveredUndeliveredRunIds,
+        ]);
+        const artifactTexts = historyItems.flatMap((item) =>
+          item.type === "user_message" &&
+          item.runId !== null &&
+          coveredUndeliveredRunIds.has(item.runId) &&
+          item.text.includes("/artifacts/")
+            ? [item.text]
+            : [],
+        );
+        if (artifactTexts.length === 0) return;
+
+        const artifactResult = yield* resolvedOpt.value.manager
+          .stageReferencedArtifacts(
+            input.threadId,
+            artifactTexts,
+            projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd,
+          )
+          .pipe(
+            Effect.orElseSucceed((): T4SessionBoxManager.StageReferencedArtifactsResult => ({
+              staged: [],
+              skipped: [],
+              failed: [],
+              diverged: [],
+            })),
+          );
+        const artifactNote = T4SessionBoxManager.formatArtifactStagingNotes(artifactResult);
+        if (artifactNote !== null && !handoffArtifactNotes.includes(artifactNote)) {
+          handoffArtifactNotes.push(artifactNote);
+        }
+      });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
+          const outgoingHandoffs = [...effectiveHandoffs, ...retryHandoff.handoffs];
+          yield* stagePendingHandoffUndeliveredArtifacts({
+            outgoingHandoffs,
+            targetThread,
+            deferInline: compact || slashCommand,
+          });
+          if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const delivery = yield* deliverContextHandoffs({
-            handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
+            handoffs: outgoingHandoffs,
             deferInline: compact || slashCommand,
             providerThread: targetThread,
             runId: run.id,
@@ -3295,7 +3399,12 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          const context = [
+            delivery.context,
+            sideChatContext,
+            turnContext,
+            ...(compact || slashCommand ? [] : handoffArtifactNotes),
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -3507,11 +3616,12 @@ export const layer: Layer.Layer<
           if (!recoveryWrite.committed) return undefined;
           resumeFellBack = true;
           effectiveHandoffs = withRecoveryHandoff(handoff);
+          const freshRetryHandoff = yield* prepareRetryHandoff(freshContext);
           deliveryTarget = {
             providerThread: recoveredThread,
             budget: freshContext.budget,
             deliveredItemIds: freshContext.deliveredItemIds,
-            retryHandoff: yield* prepareRetryHandoff(freshContext),
+            retryHandoff: freshRetryHandoff,
           };
           yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
           return recoveredThread;
