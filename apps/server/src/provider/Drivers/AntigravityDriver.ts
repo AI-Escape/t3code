@@ -21,6 +21,7 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   NodeRuntimeUnavailableError,
@@ -76,11 +77,14 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  antigravityProfileSettings,
   buildAntigravityAcpSpawnInput,
+  buildAntigravityBrowserCommand,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
+  type AntigravityProfile,
 } from "../antigravityAuthSupport.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -113,8 +117,9 @@ import { DeferringFailedCheck } from "@t3tools/provider-core/server/managedProvi
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
-// t4 fork (AI-770): remote Session Box spawning for `agy acp`.
+// t4 fork (AI-770): remote Session Box profile prep & spawning for `agy acp`.
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
+import { prepareRemoteAntigravityProfile } from "../../t4/remote/antigravityRemoteProbe.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -425,6 +430,9 @@ export const AntigravityDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    const driverSessionBoxes = Option.getOrUndefined(
+      yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
+    );
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -656,6 +664,8 @@ export const AntigravityDriver: ProviderDriver<
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
+        readonly profile: AntigravityProfile;
+        readonly logFile: string | undefined;
         readonly spawn: AcpSessionRuntime.AcpSpawnInput;
         readonly profileMcpNames: ReadonlyArray<string>;
       },
@@ -720,6 +730,8 @@ export const AntigravityDriver: ProviderDriver<
               );
       return {
         executable,
+        profile,
+        logFile,
         profileMcpNames,
         spawn: buildAntigravityAcpSpawnInput({
           installation: executable,
@@ -852,20 +864,32 @@ export const AntigravityDriver: ProviderDriver<
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
       const { processEnvironment: threadEnvironment, profileMcpLogFile, ...runtimeInput } = input;
-      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
+      const { executable, profile, logFile, spawn, profileMcpNames } = yield* prepareSpawn(
         runtimeInput.cwd,
         threadEnvironment === undefined
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
         profileMcpLogFile,
       );
-      // t4 fork (AI-770): spawn `agy acp` on the Session Box when cwd belongs to a Session Box.
+      // t4 fork (AI-770): prepare profile & spawn `agy acp` on the Session Box when thread/cwd belongs to one.
       let effectiveSpawner = spawner;
-      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-      if (Option.isSome(boxesOpt) && runtimeInput.cwd) {
-        const remoteBox = yield* boxesOpt.value.getBoxForPath(runtimeInput.cwd);
+      let effectiveProfileMcpNames = profileMcpNames;
+      let isRemoteSessionBox = false;
+      const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const sessionBoxes = Option.isSome(liveBoxesOpt) ? liveBoxesOpt.value : driverSessionBoxes;
+      const threadId = yield* AgentScopeThreadId;
+      if (sessionBoxes !== undefined) {
+        const byThread =
+          threadId !== undefined ? yield* sessionBoxes.getBoxForThread(threadId) : null;
+        const remoteBox =
+          byThread !== null && byThread.state !== "terminated"
+            ? byThread
+            : runtimeInput.cwd
+              ? yield* sessionBoxes.getBoxForPath(runtimeInput.cwd)
+              : null;
         if (remoteBox !== null && remoteBox.state !== "terminated") {
-          const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+          isRemoteSessionBox = true;
+          const ready = yield* sessionBoxes.ensureBoxReady(remoteBox.boxId).pipe(
             Effect.mapError(
               (cause) =>
                 new ProviderSetupError({
@@ -876,7 +900,29 @@ export const AntigravityDriver: ProviderDriver<
                 }),
             ),
           );
-          const manager = boxesOpt.value;
+          const linkSharedOAuthToken =
+            sharedLogin !== undefined && (yield* sharedLogin.usesSharedLogin);
+          const remotePrep = yield* prepareRemoteAntigravityProfile({
+            manager: sessionBoxes,
+            ready,
+            geminiHome: profile.geminiHome,
+            logDir: logFile !== undefined ? path.dirname(logFile) : null,
+            settingsJson: antigravityProfileSettings(auth),
+            linkOAuthToken: linkSharedOAuthToken,
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderSetupError({
+                  instanceId,
+                  operation: "start",
+                  detail: `Failed to prepare Antigravity profile on Session Box '${remoteBox.boxId}'.`,
+                  cause,
+                }),
+            ),
+          );
+          effectiveProfileMcpNames = remotePrep.profileMcpNames;
+          const manager = sessionBoxes;
+          const remoteBrowserCommand = buildAntigravityBrowserCommand("node");
           effectiveSpawner = ChildProcessSpawner.make((command) =>
             Effect.gen(function* () {
               if (command._tag !== "StandardCommand") {
@@ -900,6 +946,7 @@ export const AntigravityDriver: ProviderDriver<
                 delete remoteEnv.ELECTRON_RUN_AS_NODE;
                 delete remoteEnv.T3_ACP_CGROUP_WRAPPER;
               }
+              remoteEnv.BROWSER = remoteBrowserCommand;
               remoteEnv.AGY_ACP_FORCE_FILE_STORAGE = "1";
               remoteEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
               remoteEnv.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
@@ -920,11 +967,12 @@ export const AntigravityDriver: ProviderDriver<
         authMethod: auth.authMethod,
         childProcessSpawner: effectiveSpawner,
         spawn,
-        profileMcpNames,
+        profileMcpNames: effectiveProfileMcpNames,
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.
-        const observeVersion = executable.version === null && threadEnvironment === undefined;
+        const observeVersion =
+          !isRemoteSessionBox && executable.version === null && threadEnvironment === undefined;
         const attempt = observeVersion ? ++nextExternalAttempt : 0;
         const identity = observeVersion
           ? yield* externalExecutableIdentity(executable.executablePath)

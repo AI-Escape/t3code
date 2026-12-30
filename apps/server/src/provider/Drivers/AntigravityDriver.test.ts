@@ -30,6 +30,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
@@ -39,8 +40,11 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  buildAntigravityBrowserCommand,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
+import { prepareRemoteAntigravityProfile } from "../../t4/remote/antigravityRemoteProbe.ts";
 import {
   resolveProviderStatusCachePath,
   writeProviderStatusCache,
@@ -1615,5 +1619,577 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       expect(usageArgs()).toEqual([["usage", "--json"]]);
       yield* h.assertClosed;
     }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "prepares remote Antigravity profile and token symlink on Session Box before spawning agy",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const sharedLoginDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-sb-shared-login-",
+        });
+        const mservSharedToken = path.join(sharedLoginDir, "antigravity-oauth-token");
+        yield* fs.writeFileString(mservSharedToken, "mserv-shared-token");
+        const h = yield* makeHarness({
+          instanceId: ProviderInstanceId.make("antigravity"),
+          environment: [{ name: "T4_ANTIGRAVITY_SHARED_LOGIN", value: mservSharedToken }],
+        });
+        // Isolate the shared default profile from earlier tests in this layer that wrote .t4-private-oauth.
+        const localAcpDir = path.join(h.profileDirectory, "antigravity-acp");
+        for (const name of [".t4-private-oauth", ".t4-shared-oauth", "antigravity-oauth-token"]) {
+          yield* fs.remove(path.join(localAcpDir, name), { force: true });
+        }
+        yield* Effect.addFinalizer(() =>
+          Effect.forEach(
+            [".t4-private-oauth", ".t4-shared-oauth", "antigravity-oauth-token"],
+            (name) => fs.remove(path.join(localAcpDir, name), { force: true }).pipe(Effect.ignore),
+            { discard: true },
+          ),
+        );
+        const remoteRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-sb-remote-" });
+        const remoteWorktree = path.join(remoteRoot, "worktree");
+        const remoteSecretsDir = path.join(remoteRoot, "run-t4-secrets");
+        const remoteHome = path.join(remoteRoot, "home");
+        const remoteManagedHooks = path.join(remoteRoot, "defaults", "hooks.json");
+        const secretTokenValue = "TOP_SECRET_OAUTH_TOKEN_DO_NOT_LEAK";
+        const primarySecretToken = path.join(
+          remoteSecretsDir,
+          "antigravity",
+          "antigravity-oauth-token",
+        );
+        const fallbackSecretToken = path.join(remoteSecretsDir, "antigravity", "oauth-token");
+        yield* fs.makeDirectory(remoteWorktree, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(primarySecretToken), { recursive: true });
+        yield* fs.makeDirectory(remoteHome, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(remoteManagedHooks), { recursive: true });
+        yield* fs.writeFileString(primarySecretToken, secretTokenValue);
+        yield* fs.writeFileString(remoteManagedHooks, '{"hooks":{}}\n');
+
+        const threadId = ThreadId.make("thread-agy-session-box");
+        const remoteBox = {
+          boxId: "box-agy-prep-1",
+          threadId,
+          projectId: "proj-1",
+          worktreePath: remoteWorktree,
+          branch: "feat/agy-sb",
+          instanceId: "i-agy-1",
+          privateIp: "172.31.4.20",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: "2026-12-30T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: null,
+          error: null,
+          createdAt: "2026-12-30T12:00:00.000Z",
+          updatedAt: "2026-12-30T12:00:00.000Z",
+        } as const;
+
+        const callOrder: Array<string> = [];
+        const spawnedRequests: Array<{
+          readonly command: string;
+          readonly args: ReadonlyArray<string>;
+          readonly cwd: string;
+          readonly env?: Record<string, string>;
+          readonly cgroup: string;
+        }> = [];
+        const runCommandInputs: Array<{
+          readonly args: ReadonlyArray<string>;
+          readonly stdin?: string | Uint8Array | undefined;
+        }> = [];
+
+        const runNodeInRemoteEnv = (input: {
+          readonly command: string;
+          readonly args: ReadonlyArray<string>;
+          readonly cwd: string;
+          readonly stdin?: string | Uint8Array | undefined;
+        }) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* spawner.spawn(
+                ChildProcess.make(input.command, [...input.args], {
+                  cwd: input.cwd,
+                  env: {
+                    ...process.env,
+                    HOME: remoteHome,
+                    T4_SECRETS_DIR: remoteSecretsDir,
+                  },
+                  stdin:
+                    input.stdin !== undefined
+                      ? Stream.make(
+                          typeof input.stdin === "string"
+                            ? new TextEncoder().encode(input.stdin)
+                            : input.stdin,
+                        )
+                      : undefined,
+                }),
+              );
+              const [stdout, stderr, exitCode] = yield* Effect.all(
+                [
+                  handle.stdout.pipe(Stream.decodeText(), Stream.mkString),
+                  handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
+                  handle.exitCode,
+                ],
+                { concurrency: "unbounded" },
+              );
+              return {
+                code: Number(exitCode),
+                signal: null,
+                stdout,
+                stderr,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                timedOut: false,
+              };
+            }),
+          ).pipe(Effect.orDie);
+
+        // Redirect profile prep into an isolated path inside remoteRoot that does NOT exist yet.
+        const remoteProfileDir = path.join(
+          remoteRoot,
+          "userdata",
+          "providers",
+          "antigravity",
+          "p1",
+        );
+        const mockSessionBoxes = {
+          getBoxForThread: (tid: string) => Effect.succeed(tid === threadId ? remoteBox : null),
+          getBoxForPath: (targetPath: string) =>
+            Effect.succeed(targetPath === remoteWorktree ? remoteBox : null),
+          getBoxById: (boxId: string) =>
+            Effect.succeed(boxId === remoteBox.boxId ? remoteBox : null),
+          ensureBoxReady: () =>
+            Effect.sync(() => {
+              callOrder.push("ensureBoxReady");
+              return {
+                box: remoteBox,
+                target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+              };
+            }),
+          setSessionMetadata: () => Effect.void,
+          runCommand: (
+            _boxId: string,
+            input: {
+              readonly command: string;
+              readonly args: ReadonlyArray<string>;
+              readonly cwd: string;
+              readonly stdin?: string | Uint8Array;
+            },
+          ) =>
+            Effect.gen(function* () {
+              callOrder.push("runCommand");
+              runCommandInputs.push({ args: input.args, stdin: input.stdin });
+              // Rewrite geminiHome in stdin to remoteProfileDir so the test proves creation from scratch.
+              const rewrittenStdin =
+                typeof input.stdin === "string"
+                  ? JSON.stringify({
+                      ...(JSON.parse(input.stdin) as Record<string, unknown>),
+                      geminiHome: remoteProfileDir,
+                      logDir: path.join(remoteProfileDir, "antigravity-acp", "log"),
+                      managedHooksPath: remoteManagedHooks,
+                    })
+                  : input.stdin;
+              return yield* runNodeInRemoteEnv({ ...input, stdin: rewrittenStdin });
+            }),
+          spawnEffectHandle: (
+            _ready: T4SessionBoxManager.ReadySessionBox,
+            req: {
+              readonly command: string;
+              readonly args: ReadonlyArray<string>;
+              readonly cwd: string;
+              readonly env?: Record<string, string>;
+              readonly cgroup: string;
+            },
+          ) =>
+            Effect.gen(function* () {
+              callOrder.push("spawnEffectHandle");
+              spawnedRequests.push(req);
+              // Execute the harness's mock ACP agent executable so initialize/start completes end-to-end.
+              return yield* spawner.spawn(
+                ChildProcess.make(h.first.executablePath, [...req.args], {
+                  cwd: req.cwd,
+                  env: req.env,
+                  extendEnv: false,
+                }),
+              );
+            }),
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: remoteWorktree,
+        });
+        const session = yield* h.instance.orchestrationAdapter
+          .openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("provider-session-agy-sb"),
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+        yield* session
+          .ensureThread({ threadId, modelSelection, runtimePolicy })
+          .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+
+        // 1. Order: ensureBoxReady -> remote profile prep (runCommand) -> spawnEffectHandle.
+        expect(callOrder.slice(0, 3)).toEqual([
+          "ensureBoxReady",
+          "runCommand",
+          "spawnEffectHandle",
+        ]);
+
+        // 2. Remote profile dirs, settings.json, hooks.json, and OAuth token symlink were created.
+        const acpDir = path.join(remoteProfileDir, "antigravity-acp");
+        const logDir = path.join(acpDir, "log");
+        const settingsJson = yield* fs.readFileString(path.join(acpDir, "settings.json"));
+        expect(JSON.parse(settingsJson)).toEqual({ auth: { type: "oauth-personal" } });
+        expect((yield* fs.stat(remoteProfileDir)).mode & 0o777).toBe(0o700);
+        expect((yield* fs.stat(acpDir)).mode & 0o777).toBe(0o700);
+        expect((yield* fs.stat(logDir)).mode & 0o777).toBe(0o700);
+        expect(yield* fs.readLink(path.join(acpDir, "antigravity-oauth-token"))).toBe(
+          primarySecretToken,
+        );
+        expect(yield* fs.exists(path.join(acpDir, ".t4-shared-oauth"))).toBe(true);
+        expect(yield* fs.readLink(path.join(remoteProfileDir, "config", "hooks.json"))).toBe(
+          remoteManagedHooks,
+        );
+
+        // 3. Remote spawn uses `agy`, `ai-cli` cgroup, node-based BROWSER, and file token storage flags.
+        const spawned = spawnedRequests[0];
+        expect(spawned).toBeDefined();
+        expect(spawned?.command).toBe("agy");
+        expect(spawned?.cgroup).toBe("ai-cli");
+        expect(spawned?.env?.BROWSER).toBe(buildAntigravityBrowserCommand("node"));
+        expect(spawned?.env?.AGY_ACP_FORCE_FILE_STORAGE).toBe("1");
+        expect(spawned?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
+        expect(spawned?.env?.SSH_CONNECTION).toBe("127.0.0.1 0 127.0.0.1 0");
+        // Never leak the OAuth token into argv, stdin, or spawn env.
+        expect(JSON.stringify(runCommandInputs)).not.toContain(secretTokenValue);
+        expect(JSON.stringify(spawnedRequests)).not.toContain(secretTokenValue);
+
+        // 4. Direct prep checks: fallback `oauth-token`, idempotent re-run, clobbered file repair, and sign-out cleanup.
+        const directPrepManager = {
+          runCommand: (
+            _boxId: string,
+            input: {
+              readonly command: string;
+              readonly args: ReadonlyArray<string>;
+              readonly cwd: string;
+              readonly stdin?: string | Uint8Array;
+            },
+          ) => runNodeInRemoteEnv(input),
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+        const ready = {
+          box: remoteBox,
+          target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+        };
+        const tokenLink = path.join(acpDir, "antigravity-oauth-token");
+        // Simulate agy replacing symlink with a detached regular file; next prep restores symlink to fallback oauth-token.
+        yield* fs.remove(primarySecretToken);
+        yield* fs.writeFileString(fallbackSecretToken, secretTokenValue);
+        yield* fs.remove(tokenLink);
+        yield* fs.writeFileString(tokenLink, "stale-detached-token");
+        const secondPrep = yield* prepareRemoteAntigravityProfile({
+          manager: directPrepManager,
+          ready,
+          geminiHome: remoteProfileDir,
+          logDir,
+          settingsJson: '{"auth":{"type":"oauth-personal"}}\n',
+          linkOAuthToken: true,
+          managedHooksPath: remoteManagedHooks,
+        });
+        expect(secondPrep.tokenLinked).toBe(true);
+        expect(yield* fs.readLink(tokenLink)).toBe(fallbackSecretToken);
+
+        // Sign-out removes secret files: next prep removes the managed shared symlink rather than leaving it stale.
+        yield* fs.remove(fallbackSecretToken);
+        const signedOutPrep = yield* prepareRemoteAntigravityProfile({
+          manager: directPrepManager,
+          ready,
+          geminiHome: remoteProfileDir,
+          logDir,
+          settingsJson: '{"auth":{"type":"oauth-personal"}}\n',
+          linkOAuthToken: true,
+          managedHooksPath: remoteManagedHooks,
+        });
+        expect(signedOutPrep.tokenLinked).toBe(false);
+        expect(yield* fs.exists(tokenLink)).toBe(false);
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "never links the shared OAuth token on a Session Box for non-default, business, or private profiles and removes stale managed links",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const sharedLoginDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-sb-no-shared-",
+        });
+        const mservSharedToken = path.join(sharedLoginDir, "antigravity-oauth-token");
+        yield* fs.writeFileString(mservSharedToken, "mserv-shared-token");
+
+        const remoteRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-sb-private-remote-",
+        });
+        const remoteWorktree = path.join(remoteRoot, "worktree");
+        const remoteSecretsDir = path.join(remoteRoot, "run-t4-secrets");
+        const remoteHome = path.join(remoteRoot, "home");
+        const primarySecretToken = path.join(
+          remoteSecretsDir,
+          "antigravity",
+          "antigravity-oauth-token",
+        );
+        yield* fs.makeDirectory(remoteWorktree, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(primarySecretToken), { recursive: true });
+        yield* fs.makeDirectory(remoteHome, { recursive: true });
+        yield* fs.writeFileString(primarySecretToken, "SHARED_ACCOUNT_SECRET");
+
+        const runNodeInRemoteEnv = (input: {
+          readonly command: string;
+          readonly args: ReadonlyArray<string>;
+          readonly cwd: string;
+          readonly stdin?: string | Uint8Array | undefined;
+        }) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* spawner.spawn(
+                ChildProcess.make(input.command, [...input.args], {
+                  cwd: input.cwd,
+                  env: {
+                    ...process.env,
+                    HOME: remoteHome,
+                    T4_SECRETS_DIR: remoteSecretsDir,
+                  },
+                  stdin:
+                    input.stdin !== undefined
+                      ? Stream.make(
+                          typeof input.stdin === "string"
+                            ? new TextEncoder().encode(input.stdin)
+                            : input.stdin,
+                        )
+                      : undefined,
+                }),
+              );
+              const [stdout, stderr, exitCode] = yield* Effect.all(
+                [
+                  handle.stdout.pipe(Stream.decodeText(), Stream.mkString),
+                  handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
+                  handle.exitCode,
+                ],
+                { concurrency: "unbounded" },
+              );
+              return {
+                code: Number(exitCode),
+                signal: null,
+                stdout,
+                stderr,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                timedOut: false,
+              };
+            }),
+          ).pipe(Effect.orDie);
+
+        const openOnSessionBox = Effect.fn("openOnSessionBox")(function* (opts: {
+          readonly caseName: string;
+          readonly instanceId: ProviderInstanceId;
+          readonly config?: Partial<AntigravitySettings>;
+          readonly markLocalPrivate?: boolean;
+          readonly seedRemoteManagedLink?: boolean;
+        }) {
+          const h = yield* makeHarness({
+            instanceId: opts.instanceId,
+            environment: [{ name: "T4_ANTIGRAVITY_SHARED_LOGIN", value: mservSharedToken }],
+            ...(opts.config === undefined ? {} : { config: opts.config }),
+          });
+          const localAcpDir = path.join(h.profileDirectory, "antigravity-acp");
+          for (const name of [".t4-private-oauth", ".t4-shared-oauth", "antigravity-oauth-token"]) {
+            yield* fs.remove(path.join(localAcpDir, name), { force: true });
+          }
+          yield* Effect.addFinalizer(() =>
+            Effect.forEach(
+              [".t4-private-oauth", ".t4-shared-oauth", "antigravity-oauth-token"],
+              (name) =>
+                fs.remove(path.join(localAcpDir, name), { force: true }).pipe(Effect.ignore),
+              { discard: true },
+            ),
+          );
+          if (opts.markLocalPrivate) {
+            yield* fs.makeDirectory(localAcpDir, { recursive: true });
+            yield* fs.writeFileString(path.join(localAcpDir, ".t4-private-oauth"), "");
+          }
+          const remoteProfileDir = path.join(remoteRoot, "profiles", opts.caseName);
+          const remoteAcpDir = path.join(remoteProfileDir, "antigravity-acp");
+          const remoteTokenPath = path.join(remoteAcpDir, "antigravity-oauth-token");
+          const remoteSharedMarker = path.join(remoteAcpDir, ".t4-shared-oauth");
+          if (opts.seedRemoteManagedLink) {
+            yield* fs.makeDirectory(remoteAcpDir, { recursive: true });
+            yield* fs.writeFileString(remoteSharedMarker, "");
+            yield* fs.symlink(primarySecretToken, remoteTokenPath);
+          }
+
+          const threadId = ThreadId.make(`thread-agy-sb-${opts.caseName}`);
+          const remoteBox = {
+            boxId: `box-agy-${opts.caseName}`,
+            threadId,
+            projectId: "proj-1",
+            worktreePath: remoteWorktree,
+            branch: `feat/${opts.caseName}`,
+            instanceId: `i-${opts.caseName}`,
+            privateIp: "172.31.4.21",
+            directEndpoint: null,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: "2026-12-30T12:00:00.000Z",
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: "2026-12-30T12:00:00.000Z",
+            updatedAt: "2026-12-30T12:00:00.000Z",
+          } as const;
+
+          const prepPayloads: Array<Record<string, unknown>> = [];
+          const mockSessionBoxes = {
+            getBoxForThread: (tid: string) => Effect.succeed(tid === threadId ? remoteBox : null),
+            getBoxForPath: (targetPath: string) =>
+              Effect.succeed(targetPath === remoteWorktree ? remoteBox : null),
+            getBoxById: (boxId: string) =>
+              Effect.succeed(boxId === remoteBox.boxId ? remoteBox : null),
+            ensureBoxReady: () =>
+              Effect.succeed({
+                box: remoteBox,
+                target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+              }),
+            setSessionMetadata: () => Effect.void,
+            runCommand: (
+              _boxId: string,
+              input: {
+                readonly command: string;
+                readonly args: ReadonlyArray<string>;
+                readonly cwd: string;
+                readonly stdin?: string | Uint8Array | undefined;
+              },
+            ) =>
+              Effect.gen(function* () {
+                const parsed =
+                  typeof input.stdin === "string"
+                    ? (JSON.parse(input.stdin) as Record<string, unknown>)
+                    : {};
+                prepPayloads.push(parsed);
+                const rewrittenStdin = JSON.stringify({
+                  ...parsed,
+                  geminiHome: remoteProfileDir,
+                  logDir: path.join(remoteAcpDir, "log"),
+                });
+                return yield* runNodeInRemoteEnv({ ...input, stdin: rewrittenStdin });
+              }),
+            spawnEffectHandle: (
+              _ready: T4SessionBoxManager.ReadySessionBox,
+              req: {
+                readonly command: string;
+                readonly args: ReadonlyArray<string>;
+                readonly cwd: string;
+                readonly env?: Record<string, string>;
+                readonly cgroup: string;
+              },
+            ) =>
+              spawner.spawn(
+                ChildProcess.make(h.first.executablePath, [...req.args], {
+                  cwd: req.cwd,
+                  env: req.env,
+                  extendEnv: false,
+                }),
+              ),
+          } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+          const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+          const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: remoteWorktree,
+          });
+          const opened = yield* Effect.result(
+            h.instance.orchestrationAdapter
+              .openSession({
+                threadId,
+                providerSessionId: ProviderSessionId.make(`provider-session-${opts.caseName}`),
+                modelSelection,
+                runtimePolicy,
+              })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              ),
+          );
+          if (opened._tag === "Success") {
+            yield* opened.success
+              .ensureThread({ threadId, modelSelection, runtimePolicy })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              );
+          } else {
+            // Mock ACP agent only accepts oauth-personal; verify prep still ran before auth/login.
+            expect(opts.config?.authMethod).toBe("oauth-business");
+          }
+
+          expect(prepPayloads).toHaveLength(1);
+          expect(prepPayloads[0]?.linkOAuthToken).toBe(false);
+          expect(yield* fs.exists(remoteTokenPath)).toBe(false);
+          expect(yield* fs.exists(remoteSharedMarker)).toBe(false);
+        });
+
+        // 1. Non-default instance must never inherit the fleet shared login on Session Boxes.
+        yield* openOnSessionBox({
+          caseName: "secondary",
+          instanceId: ProviderInstanceId.make("antigravity-secondary"),
+          seedRemoteManagedLink: true,
+        });
+
+        // 2. Gemini Enterprise (oauth-business) on default instance must never link personal shared login.
+        yield* openOnSessionBox({
+          caseName: "business",
+          instanceId: ProviderInstanceId.make("antigravity"),
+          config: {
+            authMethod: "oauth-business",
+            gcpProject: "demo-project",
+            gcpLocation: "us-central1",
+          },
+          seedRemoteManagedLink: true,
+        });
+
+        // 3. Private default profile (.t4-private-oauth on mserv) must stay unlinked and clear stale managed links.
+        yield* openOnSessionBox({
+          caseName: "private-default",
+          instanceId: ProviderInstanceId.make("antigravity"),
+          markLocalPrivate: true,
+          seedRemoteManagedLink: true,
+        });
+      }),
   );
 });

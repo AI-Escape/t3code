@@ -11,6 +11,16 @@ const isStorageFullExit = Schema.is(
   }),
 );
 
+const ANTIGRAVITY_EXIT_LOG_TAIL_BYTES = 256 * 1024;
+
+function isAntigravityDiskFullLog(log: string): boolean {
+  const abort = log.lastIndexOf("\nSIGABRT: abort");
+  const end = abort >= 0 ? abort : log.length;
+  return /^[EW]\d{4} .*\.go:\d+\] .*: (?:no space left on device|database or disk is full)$/mu.test(
+    log.slice(Math.max(0, end - 8192), end),
+  );
+}
+
 // agy redirects diagnostics to its per-process log. A Go stack dump can follow the abort, and
 // when the log shares the full disk, writes stop before the abort is recorded.
 const diskFullBeforeExit = Effect.fnUntraced(
@@ -18,15 +28,10 @@ const diskFullBeforeExit = Effect.fnUntraced(
     const fs = yield* FileSystem.FileSystem;
     const file = yield* fs.open(logFile);
     const size = Number((yield* file.stat).size);
-    const limit = 256 * 1024;
+    const limit = ANTIGRAVITY_EXIT_LOG_TAIL_BYTES;
     const bytes = yield* file.readAlloc(limit, { position: BigInt(Math.max(0, size - limit)) });
     if (Option.isNone(bytes)) return false;
-    const log = new TextDecoder().decode(bytes.value);
-    const abort = log.lastIndexOf("\nSIGABRT: abort");
-    const end = abort >= 0 ? abort : log.length;
-    return /^[EW]\d{4} .*\.go:\d+\] .*: (?:no space left on device|database or disk is full)$/mu.test(
-      log.slice(Math.max(0, end - 8192), end),
-    );
+    return isAntigravityDiskFullLog(new TextDecoder().decode(bytes.value));
   },
   Effect.scoped,
   Effect.orElseSucceed(() => false),
@@ -35,8 +40,17 @@ const diskFullBeforeExit = Effect.fnUntraced(
 export const diagnoseAntigravityExit = Effect.fnUntraced(function* (
   error: AcpProcessExitedError,
   logFile: string | undefined,
+  readRemoteLogTail?: () => Effect.Effect<string | undefined>,
 ) {
-  if (error.code !== 2 || !logFile || !(yield* diskFullBeforeExit(logFile))) return yield* error;
+  if (error.code !== 2) return yield* error;
+  const isDiskFull =
+    readRemoteLogTail !== undefined
+      ? yield* readRemoteLogTail().pipe(
+          Effect.map((log) => (log !== undefined ? isAntigravityDiskFullLog(log) : false)),
+          Effect.orElseSucceed(() => false),
+        )
+      : logFile !== undefined && (yield* diskFullBeforeExit(logFile));
+  if (!isDiskFull) return yield* error;
   return yield* new AcpProcessExitedError({
     ...error,
     cause: { reason: "storageFull", cause: error.cause },
