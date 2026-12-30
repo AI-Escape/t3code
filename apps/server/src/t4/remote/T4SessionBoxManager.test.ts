@@ -188,6 +188,8 @@ function buildManagerLayer(
     readonly config?: Partial<SessionBoxConfig>;
     readonly env?: NodeJS.ProcessEnv;
     readonly awsDriver?: T4SessionBoxManager.SessionBoxAwsDriver;
+    readonly previewProxyDriver?: T4SessionBoxManager.PreviewProxyDriver;
+    readonly clientDir?: string;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -196,10 +198,16 @@ function buildManagerLayer(
   }).pipe(Layer.provide(T4Sql.layerMemory));
   return T4SessionBoxManager.layerWithOptions({
     config: () => cfg,
-    env: overrides.env ?? {},
+    env: {
+      T4_SECRETS_DIR: NodePath.join(fixture.tmp, "missing-secrets"),
+      T4_CLIENT_DIR: NodePath.join(fixture.tmp, "missing-client"),
+      T4_DEFAULTS_DIR: NodePath.join(fixture.tmp, "missing-defaults"),
+      ...overrides.env,
+    },
     awsDriver: overrides.awsDriver ?? fixture.awsDriver,
-    previewProxyDriver: fixture.previewProxyDriver,
+    previewProxyDriver: overrides.previewProxyDriver ?? fixture.previewProxyDriver,
     homeDir: fixture.homeDir,
+    ...(overrides.clientDir !== undefined ? { clientDir: overrides.clientDir } : {}),
     healthPollIntervalMs: 25,
     healthTimeoutMs: 5_000,
     slotPollIntervalMs: 25,
@@ -3122,6 +3130,539 @@ if (op === "launch") {
             false,
           );
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "leases preview ports strictly before /bootstrap on boot and wake, sends loopback env defaults, skips gracefully without previewProxyUrl, and continues booting without devPortRange when the port range is exhausted",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-port-boot",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-port-boot"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-port-boot", agent);
+
+        const registerBootstrapsSeen: Array<number> = [];
+        const customPreviewProxyDriver: T4SessionBoxManager.PreviewProxyDriver = {
+          register: async (input) => {
+            // Prove leasePreviewPorts registers with preview-proxy BEFORE agentBootstrap runs.
+            registerBootstrapsSeen.push(agent.state.bootstraps.length);
+            await f.previewProxyDriver.register(input);
+          },
+          unregister: async (input) => {
+            await f.previewProxyDriver.unregister(input);
+          },
+        };
+
+        const layer = buildManagerLayer(f, {
+          config: { devPortRange: { lo: 12000, hi: 12001 } },
+          previewProxyDriver: customPreviewProxyDriver,
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-port-boot",
+              threadId: "t-port-boot",
+              worktreePath: "/t3/worktrees/port-boot",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // 1. Fresh boot leases 12000-12001 BEFORE /bootstrap and sets loopback defaults in bootstrap.env.
+          const ready = yield* mgr.ensureBoxReady("box-port-boot");
+          expect(ready.box.state).toBe("running");
+          expect(registerBootstrapsSeen).toEqual([0]);
+          expect(f.proxyRegisters).toEqual([{ boxId: "box-port-boot", ports: [12000, 12001] }]);
+          expect(agent.state.bootstraps).toHaveLength(1);
+          expect(agent.state.bootstraps[0]?.devPortRange).toBe("12000-12001");
+          expect(agent.state.bootstraps[0]?.env).toMatchObject({
+            T4_CLIENT: "usa-rs",
+            T4_SESSION_BOX: "1",
+            T4_BOX_ID: "box-port-boot",
+            T4_UI_URL: "http://127.0.0.1:7040",
+            T4_TOKEN_FILE: "/run/t4-secrets/t3-agents/token",
+            DEV_HOST: "127.0.0.1",
+            MOPE_PUBLIC_HOST: "100.115.75.17",
+          });
+
+          // 2. Second box while 12000-12001 is occupied still boots cleanly without devPortRange (never blocks or terminates EC2).
+          const agentSecond = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId: "box-port-exhausted",
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, "agent-port-exhausted"),
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+          f.agentByBoxId.set("box-port-exhausted", agentSecond);
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-port-exhausted",
+              threadId: "t-port-exhausted",
+              worktreePath: "/t3/worktrees/port-exhausted",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyWithoutPort = yield* mgr.ensureBoxReady("box-port-exhausted");
+          expect(readyWithoutPort.box.state).toBe("running");
+          expect(agentSecond.state.bootstraps).toHaveLength(1);
+          expect(agentSecond.state.bootstraps[0]?.devPortRange).toBeUndefined();
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-port-exhausted"),
+          ).toBe(false);
+
+          // 3. Stop releases lease; waking re-leases preferred 12000-12001 strictly before second /bootstrap.
+          expect(yield* mgr.stopBox("box-port-boot", { force: true })).toEqual({ ok: true });
+          expect(f.proxyUnregisters).toEqual(["box-port-boot"]);
+          const woken = yield* mgr.ensureBoxReady("box-port-boot");
+          expect(woken.box.state).toBe("running");
+          expect(registerBootstrapsSeen).toEqual([0, 1]);
+          expect(agent.state.bootstraps).toHaveLength(2);
+          expect(agent.state.bootstraps[1]?.devPortRange).toBe("12000-12001");
+        }).pipe(Effect.provide(layer));
+
+        // 4. When previewProxyUrl is absent, boot succeeds gracefully without registering ports.
+        const agentNoProxy = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-no-proxy",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-no-proxy"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-no-proxy", agentNoProxy);
+        const noProxyLayer = buildManagerLayer(f, {
+          config: { previewProxyUrl: null, devPortRange: { lo: 12000, hi: 12010 } },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-no-proxy",
+              threadId: "t-no-proxy",
+              worktreePath: "/t3/worktrees/no-proxy",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const ready = yield* mgr.ensureBoxReady("box-no-proxy");
+          expect(ready.box.state).toBe("running");
+          expect(agentNoProxy.state.bootstraps).toHaveLength(1);
+          expect(agentNoProxy.state.bootstraps[0]?.devPortRange).toBeUndefined();
+          expect(f.proxyRegisters.some((r) => r.boxId === "box-no-proxy")).toBe(false);
+        }).pipe(Effect.provide(noProxyLayer));
+      }),
+  );
+
+  it.effect(
+    "syncs live /run/t4-secrets RAM files (following files symlink, excluding client.token and plaud) into bootstrap and /secrets/sync on gen change",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ram-sec",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-ram-sec"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-ram-sec", agent);
+
+        const secretsDir = NodePath.join(f.tmp, "run-t4-secrets");
+        const rev1Files = NodePath.join(secretsDir, ".rev-42", "files");
+        const outsideFile = NodePath.join(f.tmp, "outside-secret.txt");
+        NodeFS.writeFileSync(outsideFile, "MUST_NEVER_ESCAPE");
+        NodeFS.mkdirSync(NodePath.join(rev1Files, "usa-rs", "backend"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(rev1Files, "certs"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(rev1Files, "private", "plaud"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(rev1Files, "plaud"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(secretsDir, "aws"), { recursive: true });
+
+        NodeFS.writeFileSync(
+          NodePath.join(rev1Files, "usa-rs", "backend", ".env"),
+          "DB_URL=postgres://dev-v1\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(rev1Files, "certs", "ca.pem"), "CERT-V1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(rev1Files, "private", "plaud", "oauth.json"),
+          '{"plaud":"never"}',
+        );
+        NodeFS.writeFileSync(NodePath.join(rev1Files, "plaud", "token.txt"), "plaud-never");
+        NodeFS.writeFileSync(NodePath.join(rev1Files, "client.token"), "nested-broker-never");
+        NodeFS.symlinkSync(outsideFile, NodePath.join(rev1Files, "escape-link"));
+        NodeFS.symlinkSync(".rev-42/files", NodePath.join(secretsDir, "files"));
+
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "client.token"), "mserv-broker-secret");
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "env.sh"), "export API_KEY='v1'\n");
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "env.json"), '{"API_KEY":"v1"}');
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "env.dotenv"), "API_KEY=v1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(secretsDir, "aws", "credentials"),
+          "[usa-rs]\naws_access_key_id=AKIAV1\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), "42\n");
+
+        const legacyDefaultsEnv = NodePath.join(f.tmp, "legacy-defaults.env");
+        NodeFS.writeFileSync(legacyDefaultsEnv, "LEGACY_DEFAULT=1\n");
+
+        const layer = buildManagerLayer(f, {
+          env: {
+            T4_SECRETS_DIR: secretsDir,
+            T4_DEFAULTS_ENV_FILE: legacyDefaultsEnv,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-ram-sec",
+              threadId: "t-ram-sec",
+              worktreePath: "/t3/worktrees/ram-sec",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-ram-sec");
+          expect(ready.box.state).toBe("running");
+
+          const bootSecrets = agent.state.bootstraps[0]?.secrets;
+          expect(bootSecrets).toBeDefined();
+          expect(bootSecrets?.["gen"]).toBe("42\n");
+          expect(bootSecrets?.["env.sh"]).toBe("export API_KEY='v1'\n");
+          expect(bootSecrets?.["env.json"]).toBe('{"API_KEY":"v1"}');
+          expect(bootSecrets?.["env.dotenv"]).toBe("API_KEY=v1\n");
+          expect(bootSecrets?.["aws/credentials"]).toBe("[usa-rs]\naws_access_key_id=AKIAV1\n");
+          expect(bootSecrets?.["files/usa-rs/backend/.env"]).toBe("DB_URL=postgres://dev-v1\n");
+          expect(bootSecrets?.["files/certs/ca.pem"]).toBe("CERT-V1\n");
+          expect(bootSecrets?.["defaults/.env"]).toBe("LEGACY_DEFAULT=1\n");
+          // Strictly excluded broker auth, plaud paths, and inner symlinks.
+          expect(bootSecrets?.["client.token"]).toBeUndefined();
+          expect(bootSecrets?.["files/client.token"]).toBeUndefined();
+          expect(bootSecrets?.["files/private/plaud/oauth.json"]).toBeUndefined();
+          expect(bootSecrets?.["files/plaud/token.txt"]).toBeUndefined();
+          expect(bootSecrets?.["files/escape-link"]).toBeUndefined();
+          // Generation key is written last so remote readers see consistent files first.
+          expect(Object.keys(bootSecrets ?? {}).at(-1)).toBe("gen");
+
+          // Baseline poll initializes without broadcasting; unchanged gen does not broadcast.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(agent.state.secretSyncs).toHaveLength(0);
+
+          // Simulate Bitwarden refresh to rev 43: update files, remove certs/ca.pem, add new file, bump gen.
+          const rev2Files = NodePath.join(secretsDir, ".rev-43", "files");
+          NodeFS.mkdirSync(NodePath.join(rev2Files, "usa-rs", "backend"), { recursive: true });
+          NodeFS.mkdirSync(NodePath.join(rev2Files, "private", "plaud"), { recursive: true });
+          NodeFS.writeFileSync(
+            NodePath.join(rev2Files, "usa-rs", "backend", ".env"),
+            "DB_URL=postgres://dev-v2\n",
+          );
+          NodeFS.writeFileSync(NodePath.join(rev2Files, "new.env"), "NEW_KEY=1\n");
+          NodeFS.writeFileSync(
+            NodePath.join(rev2Files, "private", "plaud", "secret.json"),
+            '{"plaud":"still-never"}',
+          );
+          const tmpLink = NodePath.join(secretsDir, "files.tmp");
+          NodeFS.symlinkSync(".rev-43/files", tmpLink);
+          NodeFS.renameSync(tmpLink, NodePath.join(secretsDir, "files"));
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "env.sh"), "export API_KEY='v2'\n");
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "env.json"), '{"API_KEY":"v2"}');
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "env.dotenv"), "API_KEY=v2\n");
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), "43\n");
+
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(agent.state.secretSyncs).toHaveLength(1);
+          const envFiles = agent.state.secretSyncs[0]?.envFiles;
+          expect(envFiles?.["gen"]).toBe("43\n");
+          expect(envFiles?.["env.sh"]).toBe("export API_KEY='v2'\n");
+          expect(envFiles?.["env.json"]).toBe('{"API_KEY":"v2"}');
+          expect(envFiles?.["env.dotenv"]).toBe("API_KEY=v2\n");
+          expect(envFiles?.["aws/credentials"]).toBe("[usa-rs]\naws_access_key_id=AKIAV1\n");
+          expect(envFiles?.["files/usa-rs/backend/.env"]).toBe("DB_URL=postgres://dev-v2\n");
+          expect(envFiles?.["files/new.env"]).toBe("NEW_KEY=1\n");
+          expect(envFiles?.["files/certs/ca.pem"]).toBeNull();
+          expect(envFiles?.["client.token"]).toBeUndefined();
+          expect(envFiles?.["files/private/plaud/secret.json"]).toBeUndefined();
+          expect(Object.keys(envFiles ?? {}).at(-1)).toBe("gen");
+
+          // Subsequent poll with unchanged gen is a no-op.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(agent.state.secretSyncs).toHaveLength(1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "bundles only safe /client/{AGENTS.md,ui-proof.json,skills/**} as cached clientBundleB64 and pushes ~/.aws/config via sharedHome while rejecting .aws/credentials",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-client-overlay",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-client-overlay"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-client-overlay", agent);
+
+        const clientDir = NodePath.join(f.tmp, "client");
+        const outsideTarget = NodePath.join(f.tmp, "outside.txt");
+        NodeFS.writeFileSync(outsideTarget, "DO_NOT_BUNDLE");
+
+        // Allowlisted files.
+        NodeFS.mkdirSync(NodePath.join(clientDir, "skills", "usa-rs-root-cause", "ref"), {
+          recursive: true,
+        });
+        NodeFS.writeFileSync(NodePath.join(clientDir, "AGENTS.md"), "# Client Rules v1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(clientDir, "ui-proof.json"),
+          '{"headers":{"x-edge":"ok"}}\n',
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(clientDir, "skills", "usa-rs-root-cause", "SKILL.md"),
+          "# Root cause skill\n",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(clientDir, "skills", "usa-rs-root-cause", "ref", "guide.md"),
+          "guide\n",
+        );
+
+        // Strictly excluded paths inside /client and /client/skills.
+        NodeFS.mkdirSync(NodePath.join(clientDir, "home", "user"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(clientDir, "home", "user", "data.txt"), "home-data");
+        NodeFS.mkdirSync(NodePath.join(clientDir, "backups"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(clientDir, "backups", "huge.sql"), "backup-data");
+        NodeFS.mkdirSync(NodePath.join(clientDir, "session-relay"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(clientDir, "session-relay", "relay.json"), "{}");
+        NodeFS.writeFileSync(NodePath.join(clientDir, ".env"), "SECRET=1\n");
+        NodeFS.writeFileSync(NodePath.join(clientDir, ".env.local"), "SECRET=2\n");
+        NodeFS.writeFileSync(NodePath.join(clientDir, "unrelated.txt"), "skip");
+        NodeFS.symlinkSync(outsideTarget, NodePath.join(clientDir, "secrets"));
+        NodeFS.writeFileSync(NodePath.join(clientDir, "skills", ".env"), "SKILL_SECRET=1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(clientDir, "skills", "usa-rs-root-cause", ".env.prod"),
+          "SKILL_SECRET=2\n",
+        );
+        NodeFS.mkdirSync(NodePath.join(clientDir, "skills", "private", "plaud"), {
+          recursive: true,
+        });
+        NodeFS.writeFileSync(
+          NodePath.join(clientDir, "skills", "private", "plaud", "SKILL.md"),
+          "plaud-skill",
+        );
+        NodeFS.symlinkSync(outsideTarget, NodePath.join(clientDir, "skills", "bad-symlink.md"));
+
+        // Non-secret ~/.aws/config (pushed via sharedHome) + static ~/.aws/credentials (never pushed/accepted).
+        const awsConfigContent =
+          "[profile usa-rs]\ncredential_process = /defaults/bin/t4-aws-creds usa-rs\n";
+        NodeFS.mkdirSync(NodePath.join(f.homeDir, ".aws"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(f.homeDir, ".aws", "config"), awsConfigContent, {
+          mode: 0o600,
+        });
+        NodeFS.writeFileSync(
+          NodePath.join(f.homeDir, ".aws", "credentials"),
+          "[default]\naws_secret_access_key=NEVER\n",
+          { mode: 0o600 },
+        );
+
+        const listTarGzEntries = (b64: string): ReadonlyArray<string> => {
+          const buf = Buffer.from(b64, "base64");
+          expect(buf[0]).toBe(0x1f);
+          expect(buf[1]).toBe(0x8b);
+          const out = NodeChildProcess.execFileSync("tar", ["-ztf", "-"], {
+            input: buf,
+            encoding: "utf8",
+          });
+          return out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .toSorted();
+        };
+
+        const layer = buildManagerLayer(f, {
+          clientDir,
+          config: { previewProxyUrl: null },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-client-overlay",
+              threadId: "t-client-overlay",
+              worktreePath: "/t3/worktrees/client-overlay",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-client-overlay");
+          expect(ready.box.state).toBe("running");
+
+          const boot1 = agent.state.bootstraps[0];
+          expect(boot1?.clientBundleB64).toBeDefined();
+          expect(listTarGzEntries(boot1!.clientBundleB64!)).toEqual([
+            "AGENTS.md",
+            "skills/usa-rs-root-cause/SKILL.md",
+            "skills/usa-rs-root-cause/ref/guide.md",
+            "ui-proof.json",
+          ]);
+
+          // ~/.aws/config is pushed in sharedHome; ~/.aws/credentials is never included.
+          const awsEntry = boot1?.sharedHome?.[".aws/config"];
+          expect(awsEntry).toBeDefined();
+          expect(Buffer.from(awsEntry!.contentB64, "base64").toString("utf8")).toBe(
+            awsConfigContent,
+          );
+          expect(awsEntry!.sha256).toBe(
+            NodeCrypto.createHash("sha256").update(awsConfigContent).digest("hex"),
+          );
+          expect(boot1?.sharedHome?.[".aws/credentials"]).toBeUndefined();
+
+          // syncSharedHomeFromBox still rejects static .aws/credentials.
+          const rejectedCreds = yield* Effect.result(
+            mgr.syncSharedHomeFromBox({
+              boxId: "box-client-overlay",
+              relPath: ".aws/credentials",
+              contentB64: Buffer.from("static-creds", "utf8").toString("base64"),
+            }),
+          );
+          expect(rejectedCreds._tag).toBe("Failure");
+
+          // Stop + wake with unchanged /client reuses cached clientBundleB64 identically.
+          expect(yield* mgr.stopBox("box-client-overlay", { force: true })).toEqual({ ok: true });
+          yield* mgr.ensureBoxReady("box-client-overlay");
+          expect(agent.state.bootstraps[1]?.clientBundleB64).toBe(boot1!.clientBundleB64);
+
+          // Same-length edit to AGENTS.md invalidates the cache and ships updated content.
+          expect(yield* mgr.stopBox("box-client-overlay", { force: true })).toEqual({ ok: true });
+          NodeFS.writeFileSync(NodePath.join(clientDir, "AGENTS.md"), "# Client Rules v2\n");
+          yield* mgr.ensureBoxReady("box-client-overlay");
+          const boot3B64 = agent.state.bootstraps[2]?.clientBundleB64;
+          expect(boot3B64).toBeDefined();
+          expect(boot3B64).not.toBe(boot1!.clientBundleB64);
+          const extracted = NodeChildProcess.execFileSync("tar", ["-zxOf", "-", "AGENTS.md"], {
+            input: Buffer.from(boot3B64!, "base64"),
+            encoding: "utf8",
+          });
+          expect(extracted).toBe("# Client Rules v2\n");
+        }).pipe(Effect.provide(layer));
+
+        // Client dir containing only excluded items omits clientBundleB64 entirely.
+        const excludedOnlyDir = NodePath.join(f.tmp, "client-excluded-only");
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyDir, "home"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyDir, "backups"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyDir, "skills", "private", "plaud"), {
+          recursive: true,
+        });
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyDir, ".env"), "NO=1\n");
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyDir, "backups", "a.sql"), "big");
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyDir, "skills", ".env"), "NO=2\n");
+        NodeFS.writeFileSync(
+          NodePath.join(excludedOnlyDir, "skills", "private", "plaud", "SKILL.md"),
+          "no",
+        );
+        NodeFS.symlinkSync(outsideTarget, NodePath.join(excludedOnlyDir, "AGENTS.md"));
+
+        const agentEmpty = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-client-empty",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-client-empty"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-client-empty", agentEmpty);
+
+        const emptyClientLayer = buildManagerLayer(f, {
+          clientDir: excludedOnlyDir,
+          config: { previewProxyUrl: null },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-client-empty",
+              threadId: "t-client-empty",
+              worktreePath: "/t3/worktrees/client-empty",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* mgr.ensureBoxReady("box-client-empty");
+          expect(agentEmpty.state.bootstraps[0]?.clientBundleB64).toBeUndefined();
+        }).pipe(Effect.provide(emptyClientLayer));
       }),
   );
 });

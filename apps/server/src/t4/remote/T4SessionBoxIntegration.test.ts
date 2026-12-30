@@ -1,6 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- temp dirs & files for Session Box integration tests.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -2147,6 +2150,301 @@ exit 0
           expect(afterFailedLookup?.instanceId).toBe("i-del-lookup-fail");
           expect(awsTerminates.some((c) => c.boxId === "box-del-lookup-fail")).toBe(false);
         }).pipe(Effect.provide(appLayer));
+      }),
+  );
+
+  it.effect(
+    "boots a provisioned Session Box with HTTP preview-proxy port lease, /run/t4-secrets RAM sync, allowlisted /client bundle, ~/.aws/config, and loopback env defaults",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-parity-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const secretsDir = NodePath.join(tmp, "run-t4-secrets");
+        const clientDir = NodePath.join(tmp, "client");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+
+        // Set up live Bitwarden RAM secrets layout (files -> .rev-1/files).
+        const rev1 = NodePath.join(secretsDir, ".rev-1", "files");
+        NodeFS.mkdirSync(NodePath.join(rev1, "usa-rs"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(rev1, "private", "plaud"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(secretsDir, "aws"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(rev1, "usa-rs", ".env"), "APP_SECRET=rev1\n");
+        NodeFS.writeFileSync(NodePath.join(rev1, "private", "plaud", "tok"), "plaud-never");
+        NodeFS.symlinkSync(".rev-1/files", NodePath.join(secretsDir, "files"));
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "client.token"), "broker-never");
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "env.sh"), "export REV=1\n");
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "env.json"), '{"REV":"1"}');
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "env.dotenv"), "REV=1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(secretsDir, "aws", "credentials"),
+          "[usa-rs]\naws_access_key_id=AKIA1\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), "1\n");
+
+        // Set up /client with allowlisted files + excluded dirs/secrets.
+        NodeFS.mkdirSync(NodePath.join(clientDir, "skills", "usa-rs-root-cause"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(clientDir, "backups"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(clientDir, "home"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(clientDir, "session-relay"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(clientDir, "AGENTS.md"), "# USA-RS\n");
+        NodeFS.writeFileSync(NodePath.join(clientDir, "ui-proof.json"), '{"edge":true}\n');
+        NodeFS.writeFileSync(
+          NodePath.join(clientDir, "skills", "usa-rs-root-cause", "SKILL.md"),
+          "# Skill\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(clientDir, "backups", "dump.sql"), "455MB");
+        NodeFS.writeFileSync(NodePath.join(clientDir, "home", "private.txt"), "skip");
+        NodeFS.writeFileSync(NodePath.join(clientDir, "session-relay", "r.json"), "skip");
+        NodeFS.writeFileSync(NodePath.join(clientDir, ".env"), "SKIP=1\n");
+        NodeFS.symlinkSync(NodePath.join(secretsDir, "files"), NodePath.join(clientDir, "secrets"));
+
+        // Set up ~/.aws/config + ~/.aws/credentials.
+        const awsConfig =
+          "[profile usa-rs]\ncredential_process = /defaults/bin/t4-aws-creds usa-rs\n";
+        NodeFS.mkdirSync(NodePath.join(homeDir, ".aws"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(homeDir, ".aws", "config"), awsConfig, { mode: 0o600 });
+        NodeFS.writeFileSync(
+          NodePath.join(homeDir, ".aws", "credentials"),
+          "[default]\naws_secret_access_key=NEVER\n",
+          { mode: 0o600 },
+        );
+
+        // Real local HTTP preview-proxy server tracking register/unregister ordering vs /bootstrap.
+        const proxyEvents: Array<{
+          readonly path: string;
+          readonly body: Record<string, unknown>;
+          readonly bootstrapsAtCall: number;
+        }> = [];
+        let activeAgent: Awaited<ReturnType<typeof startMockSessionAgent>> | null = null;
+        const proxyServer = yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const server = NodeHttp.createServer((req, res) => {
+              const chunks: Array<Buffer> = [];
+              req.on("data", (c: Buffer) => chunks.push(c));
+              req.on("end", () => {
+                const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
+                  string,
+                  unknown
+                >;
+                proxyEvents.push({
+                  path: req.url ?? "",
+                  body,
+                  bootstrapsAtCall: activeAgent?.state.bootstraps.length ?? 0,
+                });
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end('{"ok":true}');
+              });
+            });
+            await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const addr = server.address() as NodeNet.AddressInfo;
+            return {
+              url: `http://127.0.0.1:${addr.port}`,
+              close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+            };
+          }),
+          (srv) => Effect.promise(() => srv.close()),
+        );
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: proxyServer.url,
+          relayIp: "172.31.0.5",
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: null,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 12000, hi: 12199 },
+          mopePublicHost: "100.115.75.17",
+          worktreesDir: "/t3/worktrees",
+        };
+
+        const startedAgents: Array<Awaited<ReturnType<typeof startMockSessionAgent>>> = [];
+        yield* Effect.addFinalizer(() =>
+          Effect.forEach(startedAgents, (a) => Effect.promise(() => a.close()), {
+            concurrency: 4,
+            discard: true,
+          }).pipe(Effect.ignore),
+        );
+
+        const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (i) => {
+            const agent = await startMockSessionAgent({
+              boxId: i.boxId,
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, `box-${i.boxId}`),
+            });
+            startedAgents.push(agent);
+            activeAgent = agent;
+            return {
+              instanceId: `i-${i.boxId}`,
+              privateIp: "172.31.42.10",
+              directEndpoint: agent.url,
+            };
+          },
+          start: async (i) => ({
+            instanceId: i.instanceId,
+            privateIp: "172.31.42.11",
+            directEndpoint: activeAgent?.url ?? null,
+          }),
+          stop: async () => {},
+          terminate: async () => {},
+          describe: async () => ({ state: "running", privateIp: "172.31.42.10" }),
+        };
+
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          env: {
+            T4_SECRETS_DIR: secretsDir,
+            T4_CLIENT_DIR: clientDir,
+            T4_DEFAULTS_DIR: NodePath.join(tmp, "missing-defaults"),
+          },
+          awsDriver,
+          homeDir,
+          healthPollIntervalMs: 20,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const ready = yield* mgr.provisionBoxForThread({
+            threadId: "t-parity-1",
+            projectId: "p-usa-rs",
+            slug: "usa-6091",
+            branch: "feat/usa-6091",
+          });
+          expect(ready.box.state).toBe("running");
+          expect(activeAgent).not.toBeNull();
+
+          // Preview ports registered on real HTTP preview-proxy BEFORE /bootstrap.
+          expect(proxyEvents).toEqual([
+            {
+              path: "/routes/register",
+              body: {
+                port: 12000,
+                targetHost: "172.31.42.10",
+                targetPort: 12000,
+                boxId: ready.box.boxId,
+              },
+              bootstrapsAtCall: 0,
+            },
+            {
+              path: "/routes/register",
+              body: {
+                port: 12001,
+                targetHost: "172.31.42.10",
+                targetPort: 12001,
+                boxId: ready.box.boxId,
+              },
+              bootstrapsAtCall: 0,
+            },
+          ]);
+
+          const boot = activeAgent!.state.bootstraps[0];
+          expect(boot?.devPortRange).toBe("12000-12001");
+          expect(boot?.env).toEqual({
+            T4_CLIENT: "usa-rs",
+            T4_SESSION_BOX: "1",
+            T4_BOX_ID: ready.box.boxId,
+            T4_UI_URL: "http://127.0.0.1:7040",
+            T4_TOKEN_FILE: "/run/t4-secrets/t3-agents/token",
+            DEV_HOST: "127.0.0.1",
+            MOPE_PUBLIC_HOST: "100.115.75.17",
+          });
+          expect(boot?.secrets?.["gen"]).toBe("1\n");
+          expect(boot?.secrets?.["env.sh"]).toBe("export REV=1\n");
+          expect(boot?.secrets?.["files/usa-rs/.env"]).toBe("APP_SECRET=rev1\n");
+          expect(boot?.secrets?.["client.token"]).toBeUndefined();
+          expect(boot?.secrets?.["files/private/plaud/tok"]).toBeUndefined();
+
+          const clientEntries = NodeChildProcess.execFileSync("tar", ["-ztf", "-"], {
+            input: Buffer.from(boot!.clientBundleB64!, "base64"),
+            encoding: "utf8",
+          })
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .toSorted();
+          expect(clientEntries).toEqual([
+            "AGENTS.md",
+            "skills/usa-rs-root-cause/SKILL.md",
+            "ui-proof.json",
+          ]);
+          expect(
+            Buffer.from(boot!.sharedHome![".aws/config"]!.contentB64, "base64").toString("utf8"),
+          ).toBe(awsConfig);
+          expect(boot?.sharedHome?.[".aws/credentials"]).toBeUndefined();
+
+          // Live Bitwarden refresh propagates via /secrets/sync when gen bumps.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          const rev2 = NodePath.join(secretsDir, ".rev-2", "files");
+          NodeFS.mkdirSync(NodePath.join(rev2, "usa-rs"), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(rev2, "usa-rs", ".env"), "APP_SECRET=rev2\n");
+          const tmpLink = NodePath.join(secretsDir, "files.tmp");
+          NodeFS.symlinkSync(".rev-2/files", tmpLink);
+          NodeFS.renameSync(tmpLink, NodePath.join(secretsDir, "files"));
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "env.sh"), "export REV=2\n");
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), "2\n");
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["gen"]).toBe("2\n");
+          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["env.sh"]).toBe("export REV=2\n");
+          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["files/usa-rs/.env"]).toBe(
+            "APP_SECRET=rev2\n",
+          );
+          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["client.token"]).toBeUndefined();
+
+          // Stop unregisters ports; wake re-registers preferred 12000-12001 with new IP before /bootstrap.
+          expect(yield* mgr.stopBox(ready.box.boxId, { force: true })).toEqual({ ok: true });
+          expect(proxyEvents.at(-1)?.path).toBe("/routes/unregister");
+          const woken = yield* mgr.ensureBoxReady(ready.box.boxId);
+          expect(woken.box.state).toBe("running");
+          expect(activeAgent!.state.bootstraps).toHaveLength(2);
+          expect(activeAgent!.state.bootstraps[1]?.devPortRange).toBe("12000-12001");
+          expect(proxyEvents.slice(-2)).toEqual([
+            {
+              path: "/routes/register",
+              body: {
+                port: 12000,
+                targetHost: "172.31.42.11",
+                targetPort: 12000,
+                boxId: ready.box.boxId,
+              },
+              bootstrapsAtCall: 1,
+            },
+            {
+              path: "/routes/register",
+              body: {
+                port: 12001,
+                targetHost: "172.31.42.11",
+                targetPort: 12001,
+                boxId: ready.box.boxId,
+              },
+              bootstrapsAtCall: 1,
+            },
+          ]);
+        }).pipe(Effect.provide(managerLayer));
       }),
   );
 });

@@ -168,6 +168,7 @@ export interface RemoteBootstrapRequest {
   readonly secrets?: Readonly<Record<string, string | null>>;
   readonly defaultsBundleB64?: string;
   readonly defaultsHash?: string;
+  readonly clientBundleB64?: string;
   readonly snapshotB64?: string;
   readonly artifactsBundleB64?: string;
   readonly sharedHome?: Readonly<

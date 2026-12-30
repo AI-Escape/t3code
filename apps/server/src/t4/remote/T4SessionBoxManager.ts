@@ -223,6 +223,7 @@ export interface T4SessionBoxManagerOptions {
   readonly awsDriver?: SessionBoxAwsDriver;
   readonly previewProxyDriver?: PreviewProxyDriver;
   readonly homeDir?: string;
+  readonly clientDir?: string;
   readonly healthPollIntervalMs?: number;
   readonly healthTimeoutMs?: number;
   readonly slotWaitTimeoutMs?: number;
@@ -1026,6 +1027,221 @@ async function createTarZstOrGz(
   return gz.ok ? gz.bytes : null;
 }
 
+function isPlaudPath(relPath: string): boolean {
+  const parts = relPath.replaceAll("\\", "/").toLowerCase().split("/").filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part === "private" && parts[i + 1] === "plaud") return true;
+    if (
+      part === "plaud" ||
+      part.startsWith("plaud.") ||
+      part.startsWith("plaud-") ||
+      part.startsWith("plaud_")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBrokerClientTokenPath(relPath: string): boolean {
+  const parts = relPath.replaceAll("\\", "/").toLowerCase().split("/").filter(Boolean);
+  return parts.at(-1) === "client.token";
+}
+
+function readRegularFileText(filePath: string): string | null {
+  try {
+    if (!NodeFS.lstatSync(filePath).isFile()) return null;
+    return NodeFS.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+const RAM_SECRETS_TOP_LEVEL_FILES = ["env.sh", "env.json", "env.dotenv"] as const;
+
+interface ProjectedRamSecretsSnapshot {
+  readonly gen: string;
+  readonly files: ReadonlyMap<string, string>;
+}
+
+/**
+ * Reads live Bitwarden RAM secrets from `secretsDir` (default `/run/t4-secrets`) when
+ * `${secretsDir}/gen` is present. Follows ONLY the `files -> .rev-N/files` root symlink
+ * inside `secretsDir`, skips `client.token` and `private/plaud` paths, and places `"gen"`
+ * last so downstream writers bump generation after all secret files land.
+ */
+function collectProjectedRamSecrets(secretsDir: string): ProjectedRamSecretsSnapshot | null {
+  const genPath = NodePath.join(secretsDir, "gen");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const genBefore = readRegularFileText(genPath);
+    if (genBefore === null) return null;
+
+    const files = new Map<string, string>();
+    for (const rel of RAM_SECRETS_TOP_LEVEL_FILES) {
+      const text = readRegularFileText(NodePath.join(secretsDir, rel));
+      if (text !== null) files.set(rel, text);
+    }
+
+    const awsDir = NodePath.join(secretsDir, "aws");
+    try {
+      if (NodeFS.lstatSync(awsDir).isDirectory()) {
+        const awsCreds = readRegularFileText(NodePath.join(awsDir, "credentials"));
+        if (awsCreds !== null) files.set("aws/credentials", awsCreds);
+      }
+    } catch {
+      // Optional aws/credentials absent.
+    }
+
+    const filesRoot = NodePath.join(secretsDir, "files");
+    try {
+      if (NodeFS.statSync(filesRoot).isDirectory()) {
+        const realSecretsRoot = NodeFS.realpathSync(secretsDir);
+        const realFilesRoot = NodeFS.realpathSync(filesRoot);
+        if (
+          realFilesRoot === realSecretsRoot ||
+          realFilesRoot.startsWith(`${realSecretsRoot}${NodePath.sep}`)
+        ) {
+          const walkFiles = (dir: string, relPrefix: string) => {
+            let entries: NodeFS.Dirent[];
+            try {
+              entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+                a.name.localeCompare(b.name),
+              );
+            } catch {
+              return;
+            }
+            for (const entry of entries) {
+              if (entry.isSymbolicLink()) continue;
+              const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+              if (isPlaudPath(rel) || isBrokerClientTokenPath(rel)) continue;
+              const full = NodePath.join(dir, entry.name);
+              try {
+                const st = NodeFS.lstatSync(full);
+                if (st.isSymbolicLink()) continue;
+                if (st.isDirectory()) {
+                  walkFiles(full, rel);
+                } else if (st.isFile()) {
+                  const text = readOptionalText(full);
+                  if (text !== null) files.set(`files/${rel}`, text);
+                }
+              } catch {
+                // Ignore transient/unreadable entry.
+              }
+            }
+          };
+          walkFiles(realFilesRoot, "");
+        }
+      }
+    } catch {
+      // Optional files/ tree absent or dangling symlink.
+    }
+
+    files.set("gen", genBefore);
+    const genAfter = readRegularFileText(genPath);
+    if (genAfter === genBefore) {
+      return { gen: genBefore, files };
+    }
+    if (attempt === 2) {
+      if (genAfter === null) return null;
+      files.set("gen", genAfter);
+      return { gen: genAfter, files };
+    }
+  }
+  return null;
+}
+
+const CLIENT_BUNDLE_ROOT_FILES = ["AGENTS.md", "ui-proof.json"] as const;
+
+interface SafeClientBundleEntries {
+  readonly fingerprint: string;
+  readonly relPaths: ReadonlyArray<string>;
+}
+
+/**
+ * Collects the strict non-secret `/client/` allowlist (`AGENTS.md`, `ui-proof.json`,
+ * and regular files recursively under `skills/`, excluding symlinks, `.env*`, and
+ * `private/plaud`). Never touches `home/`, `backups/`, `session-relay/`, `.env*`, or `secrets`.
+ */
+function collectSafeClientBundleEntries(clientDir: string): SafeClientBundleEntries | null {
+  try {
+    if (!NodeFS.existsSync(clientDir) || !NodeFS.statSync(clientDir).isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const relPaths: Array<string> = [];
+  const hash = NodeCrypto.createHash("sha256");
+  let hashedContentBytes = 0;
+
+  const recordRegularFile = (rel: string, full: string) => {
+    let st: NodeFS.Stats;
+    try {
+      st = NodeFS.lstatSync(full);
+    } catch {
+      return;
+    }
+    if (!st.isFile()) return;
+    relPaths.push(rel);
+    hash.update(`F:${rel}:${st.size}:${Math.trunc(st.mtimeMs)}\0`);
+    if (hashedContentBytes + st.size <= MAX_BUNDLE_BYTES) {
+      const bytes = readOptionalBytes(full);
+      if (bytes !== null) {
+        hashedContentBytes += bytes.byteLength;
+        hash.update(bytes);
+        hash.update("\0");
+      }
+    }
+  };
+
+  for (const name of CLIENT_BUNDLE_ROOT_FILES) {
+    recordRegularFile(name, NodePath.join(clientDir, name));
+  }
+
+  const skillsDir = NodePath.join(clientDir, "skills");
+  try {
+    if (NodeFS.lstatSync(skillsDir).isDirectory()) {
+      const walkSkills = (dir: string, relPrefix: string) => {
+        let entries: NodeFS.Dirent[];
+        try {
+          entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+            a.name.localeCompare(b.name),
+          );
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (entry.isSymbolicLink()) continue;
+          if (entry.name.toLowerCase().startsWith(".env")) continue;
+          const rel = `${relPrefix}/${entry.name}`;
+          if (isPlaudPath(rel)) continue;
+          const full = NodePath.join(dir, entry.name);
+          try {
+            const st = NodeFS.lstatSync(full);
+            if (st.isSymbolicLink()) continue;
+            if (st.isDirectory()) {
+              hash.update(`D:${rel}\0`);
+              walkSkills(full, rel);
+            } else if (st.isFile()) {
+              recordRegularFile(rel, full);
+            }
+          } catch {
+            // Ignore unreadable entry.
+          }
+        }
+      };
+      walkSkills(skillsDir, "skills");
+    }
+  } catch {
+    // Optional skills/ directory absent.
+  }
+
+  if (relPaths.length === 0) return null;
+  return { fingerprint: hash.digest("hex"), relPaths };
+}
+
 function isExcludedDefaultsRelPath(rel: string): boolean {
   return (
     rel === ".git" ||
@@ -1554,6 +1770,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     readonly defaultsBundleB64: string;
     readonly defaultsHash: string;
   } | null = null;
+  let cachedClientBundle: {
+    readonly dir: string;
+    readonly fingerprint: string;
+    readonly clientBundleB64: string;
+  } | null = null;
 
   // Bounded base-revision cache for 3-way Markdown merges (`relPath\0sha256` -> text).
   const sharedHomeBaseCache = new Map<string, string>();
@@ -1568,6 +1789,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   // Credential file watcher state (`path` -> last known sha256 or null).
   const lastCredentialDigests = new Map<string, string>();
+  let lastRamSecretsGen: string | null = null;
+  let lastRamSecretKeys = new Set<string>();
   let credentialWatcherInitialized = false;
 
   const nowIso = Effect.map(Clock.currentTimeMillis, (ms) =>
@@ -1873,6 +2096,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const collectSecretsForBootstrap = (): Record<string, string | null> => {
     const secrets: Record<string, string | null> = {};
+    const secretsDir = env.T4_SECRETS_DIR?.trim() || "/run/t4-secrets";
     const defaultsEnvPath = env.T4_DEFAULTS_ENV_FILE?.trim() || "/defaults/.env";
     const clientEnvPath = env.T4_CLIENT_ENV_FILE?.trim() || "/client/.env";
     const t3TokenPath =
@@ -1906,6 +2130,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         secrets[dest] = authText;
       }
     }
+    const ramSecrets = collectProjectedRamSecrets(secretsDir);
+    if (ramSecrets !== null) {
+      for (const [key, value] of ramSecrets.files) {
+        secrets[key] = value;
+      }
+    }
     return secrets;
   };
 
@@ -1923,6 +2153,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         rememberSharedHomeBase(relPath, sha, text);
         bundle[relPath] = { contentB64: buf.toString("base64"), sha256: sha };
       }
+    }
+    // Non-secret named AWS profiles (credential_process); never includes static .aws/credentials.
+    const awsDir = NodePath.join(homeDir, ".aws");
+    const awsConfigPath = NodePath.join(awsDir, "config");
+    try {
+      if (NodeFS.lstatSync(awsDir).isDirectory() && NodeFS.lstatSync(awsConfigPath).isFile()) {
+        const buf = NodeFS.readFileSync(awsConfigPath);
+        bundle[".aws/config"] = { contentB64: buf.toString("base64"), sha256: sha256Hex(buf) };
+      }
+    } catch {
+      // Optional ~/.aws/config absent or unreadable.
     }
     const skillFiles = collectFilesRecursively(
       NodePath.join(homeDir, ".config", "t4", "skills"),
@@ -2235,10 +2476,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         });
       }
 
+      const secretsDir = env.T4_SECRETS_DIR?.trim() || "/run/t4-secrets";
+      const currentRamGen = readRegularFileText(NodePath.join(secretsDir, "gen"));
+
       if (!credentialWatcherInitialized) {
         credentialWatcherInitialized = true;
         for (const [id, entry] of current) {
           lastCredentialDigests.set(id, entry.hash);
+        }
+        if (currentRamGen !== null) {
+          const initialRam = collectProjectedRamSecrets(secretsDir);
+          if (initialRam !== null) {
+            lastRamSecretsGen = initialRam.gen;
+            lastRamSecretKeys = new Set(initialRam.files.keys());
+          }
         }
         return 0;
       }
@@ -2254,6 +2505,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
       const pendingSets: Array<readonly [string, string]> = [];
       const pendingDeletes: Array<string> = [];
+      let pendingRamSnapshot: ProjectedRamSecretsSnapshot | null = null;
 
       for (const [id, entry] of current) {
         if (lastCredentialDigests.get(id) === entry.hash) continue;
@@ -2290,6 +2542,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
       }
 
+      if (currentRamGen !== null && currentRamGen !== lastRamSecretsGen) {
+        const refreshedRam = collectProjectedRamSecrets(secretsDir);
+        if (refreshedRam !== null) {
+          pendingRamSnapshot = refreshedRam;
+          changed = true;
+          for (const prevKey of lastRamSecretKeys) {
+            if (!refreshedRam.files.has(prevKey)) {
+              envFiles[prevKey] = null;
+            }
+          }
+          for (const [key, value] of refreshedRam.files) {
+            envFiles[key] = value;
+          }
+        }
+      }
+
       if (!changed) return 0;
 
       const payload: RemoteSecretsSyncRequest = {
@@ -2306,6 +2574,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
         for (const id of pendingDeletes) {
           lastCredentialDigests.delete(id);
+        }
+        if (pendingRamSnapshot !== null) {
+          lastRamSecretsGen = pendingRamSnapshot.gen;
+          lastRamSecretKeys = new Set(pendingRamSnapshot.files.keys());
         }
       }
       return broadcastResult.delivered;
@@ -2498,6 +2770,48 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ),
         );
         if (existing !== null) {
+          const box = yield* getBoxById(input.boxId);
+          const currentIp = box?.privateIp ?? null;
+          if (currentIp !== null && existing.privateIp !== currentIp) {
+            const now = yield* nowIso;
+            yield* store.updatePreviewPortPrivateIp(input.boxId, currentIp, now).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("t4 preview-ports privateIp update failed", {
+                  boxId: input.boxId,
+                  cause,
+                }),
+              ),
+              Effect.ignore,
+            );
+            if (cfg.previewProxyUrl !== null) {
+              yield* Effect.tryPromise({
+                try: () =>
+                  previewProxyDriver.register({
+                    previewProxyUrl: cfg.previewProxyUrl!,
+                    boxId: input.boxId,
+                    privateIp: currentIp,
+                    ports: [existing.portLo, existing.portHi],
+                  }),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "preview-proxy-register",
+                    boxId: input.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4 preview-proxy register failed", {
+                    boxId: input.boxId,
+                    lo: existing.portLo,
+                    hi: existing.portHi,
+                    cause,
+                  }),
+                ),
+                Effect.ignore,
+              );
+            }
+          }
           return {
             ok: true,
             lo: existing.portLo,
@@ -3539,6 +3853,44 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return { defaultsBundleB64, defaultsHash };
   };
 
+  const buildClientBundle = async (): Promise<
+    | { readonly kind: "ok"; readonly clientBundleB64: string }
+    | { readonly kind: "empty" }
+    | {
+        readonly kind: "error";
+        readonly clientDir: string;
+        readonly reason: "too_large" | "failed";
+      }
+  > => {
+    const clientDir = options.clientDir?.trim() || env.T4_CLIENT_DIR?.trim() || "/client";
+    const entries = collectSafeClientBundleEntries(clientDir);
+    if (entries === null) {
+      cachedClientBundle = null;
+      return { kind: "empty" };
+    }
+    if (
+      cachedClientBundle !== null &&
+      cachedClientBundle.dir === clientDir &&
+      cachedClientBundle.fingerprint === entries.fingerprint
+    ) {
+      return { kind: "ok", clientBundleB64: cachedClientBundle.clientBundleB64 };
+    }
+    const archived = await runTarArchive(
+      ["-czf", "-", "-C", clientDir, "--no-recursion", "--", ...entries.relPaths],
+      MAX_BUNDLE_BYTES,
+    );
+    if (!archived.ok) {
+      return { kind: "error", clientDir, reason: archived.reason };
+    }
+    const clientBundleB64 = archived.bytes.toString("base64");
+    cachedClientBundle = {
+      dir: clientDir,
+      fingerprint: entries.fingerprint,
+      clientBundleB64,
+    };
+    return { kind: "ok", clientBundleB64 };
+  };
+
   const bootstrapTarget = Effect.fn("T4SessionBoxManager.bootstrapTarget")(function* (
     box: T4SessionBoxRow,
     target: SessionBoxTarget,
@@ -3571,12 +3923,26 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     const artifactsBundleB64 = yield* Effect.promise(() => collectArtifactsBundleB64(box));
     const defaultsBundle = yield* Effect.promise(() => collectDefaultsBundle());
+    const clientBundleOutcome = yield* Effect.promise(() => buildClientBundle());
+    let clientBundleB64: string | null = null;
+    if (clientBundleOutcome.kind === "ok") {
+      clientBundleB64 = clientBundleOutcome.clientBundleB64;
+    } else if (clientBundleOutcome.kind === "error") {
+      yield* Effect.logWarning("t4 session box failed to build /client overlay bundle", {
+        boxId: box.boxId,
+        clientDir: clientBundleOutcome.clientDir,
+        reason: clientBundleOutcome.reason,
+      });
+    }
     const secrets = collectSecretsForBootstrap();
     const sharedHome = collectSharedHomeForBootstrap();
     const bootstrapEnv: Record<string, string> = {
       T4_CLIENT: cfg.client,
       T4_SESSION_BOX: "1",
       T4_BOX_ID: box.boxId,
+      T4_UI_URL: "http://127.0.0.1:7040",
+      T4_TOKEN_FILE: "/run/t4-secrets/t3-agents/token",
+      DEV_HOST: "127.0.0.1",
       ...(cfg.mopePublicHost ? { MOPE_PUBLIC_HOST: cfg.mopePublicHost } : {}),
     };
     const existingLease = yield* store
@@ -3594,6 +3960,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 defaultsHash: defaultsBundle.defaultsHash,
               }
             : {}),
+          ...(clientBundleB64 !== null && clientBundleB64.length > 0 ? { clientBundleB64 } : {}),
           ...(snapshotB64 !== undefined ? { snapshotB64 } : {}),
           ...(artifactsBundleB64 !== undefined ? { artifactsBundleB64 } : {}),
           ...(existingLease !== null
@@ -3733,10 +4100,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             let startedExistingInstanceId: string | null = null;
             let recoveredExistingInstance = false;
             let recoveredExistingInstanceId: string | null = null;
+            let leasedPreviewPortsDuringWake = false;
 
             const rollbackProvision = Effect.fn("T4SessionBoxManager.rollbackProvision")(function* (
               err: T4SessionBoxError,
             ) {
+              if (leasedPreviewPortsDuringWake) {
+                leasedPreviewPortsDuringWake = false;
+                yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+              }
               if (newlyLaunchedInstanceId !== null) {
                 const orphanId = newlyLaunchedInstanceId;
                 yield* Effect.tryPromise({
@@ -4044,6 +4416,41 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     cause,
                   }),
               });
+
+              if (cfg.previewProxyUrl !== null && updated.privateIp !== null) {
+                if (cfg.devPortRange !== null) {
+                  const hadLeaseBefore =
+                    (yield* store
+                      .getPreviewPortByBoxId(updated.boxId)
+                      .pipe(Effect.orElseSucceed(() => null))) !== null;
+                  const leased = yield* leasePreviewPorts({
+                    boxId: updated.boxId,
+                    threadId: updated.threadId,
+                    preferredLo: updated.preferredPortLo,
+                  }).pipe(
+                    Effect.tapError((cause) =>
+                      Effect.logWarning(
+                        "t4 session box preview port lease before bootstrap failed; continuing without preview ports",
+                        { boxId: updated.boxId, cause },
+                      ),
+                    ),
+                    Effect.orElseSucceed(() => null),
+                  );
+                  if (leased !== null && !hadLeaseBefore) {
+                    leasedPreviewPortsDuringWake = true;
+                  }
+                } else {
+                  yield* Effect.logWarning(
+                    "t4 session box skipping preview port lease before bootstrap: DEV_PORT_RANGE not configured",
+                    { boxId: updated.boxId },
+                  );
+                }
+              } else if (cfg.previewProxyUrl === null) {
+                yield* Effect.logDebug(
+                  "t4 session box skipping preview port lease before bootstrap: previewProxyUrl not configured",
+                  { boxId: updated.boxId },
+                );
+              }
 
               yield* bootstrapTarget(updated, built, { hydrateSnapshot });
               return built;
