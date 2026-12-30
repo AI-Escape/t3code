@@ -4373,4 +4373,184 @@ if (op === "launch") {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "reap re-checks idle cutoff under box lock so a terminal opened or used on a later box mid-sweep is not killed",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        let firstExportEntered!: () => void;
+        const firstExporting = new Promise<void>((resolve) => {
+          firstExportEntered = resolve;
+        });
+        let releaseFirstExport!: () => void;
+        const firstExportGate = new Promise<void>((resolve) => {
+          releaseFirstExport = resolve;
+        });
+        let gatedOnce = false;
+        const gateFirstBoxExport = async () => {
+          if (gatedOnce) return;
+          gatedOnce = true;
+          firstExportEntered();
+          await firstExportGate;
+        };
+
+        const makeAgent = (boxId: string) =>
+          Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, boxId),
+                trackLiveProcs: true,
+                onBeforeSnapshotExport: gateFirstBoxExport,
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+
+        const agentA = yield* makeAgent("box-sweep-a");
+        const agentB = yield* makeAgent("box-sweep-b");
+        const agentC = yield* makeAgent("box-sweep-c");
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          mgr.setThreadActivityChecker(() => Effect.succeed(false));
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          for (const [idx, [boxId, url]] of (
+            [
+              ["box-sweep-a", agentA.url],
+              ["box-sweep-b", agentB.url],
+              ["box-sweep-c", agentC.url],
+            ] as const
+          ).entries()) {
+            yield* store.upsertBox(
+              makeBoxRow({
+                boxId,
+                threadId: `t-${boxId}`,
+                worktreePath: `/t3/worktrees/${boxId}`,
+                instanceId: `i-${boxId}`,
+                privateIp: `172.31.2.${60 + idx}`,
+                directEndpoint: url,
+                state: "running",
+                lastActiveAt: t0Iso,
+                createdAt: t0Iso,
+                updatedAt: t0Iso,
+              }),
+            );
+          }
+
+          const sweepOrder = (yield* store.listAll({ includeTerminated: true })).map(
+            (row) => row.boxId,
+          );
+          const firstBoxId = sweepOrder[0]!;
+          const secondBoxId = sweepOrder[1]!;
+          const thirdBoxId = sweepOrder[2]!;
+
+          // Pre-open an idle PTY on thirdBoxId at t0 so it starts out idle at t0 + 15m.
+          const readyThird = yield* mgr.ensureBoxReady(thirdBoxId);
+          const existingPty = yield* mgr.spawnPtyProcess(readyThird, {
+            shell: "/bin/sh",
+            args: ["-c", "echo ready; while IFS= read -r l; do echo got:$l; done"],
+            cwd: `/t3/worktrees/${thirdBoxId}`,
+            cols: 80,
+            rows: 24,
+            env: {},
+          });
+          let existingOut = "";
+          let existingExited = false;
+          existingPty.onExit(() => {
+            existingExited = true;
+          });
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                existingPty.onData((chunk) => {
+                  existingOut += chunk;
+                  if (existingOut.includes("ready")) resolve();
+                });
+              }),
+          );
+
+          // Advance past idleMinutes and start reap(). It blocks while exporting firstBoxId.
+          yield* TestClock.adjust("15 minutes");
+          const reapFiber = yield* mgr
+            .reap({ nowMs: BASE_TIME_MS + 15 * 60_000 })
+            .pipe(Effect.forkChild);
+          yield* Effect.promise(() => firstExporting);
+
+          // While firstBoxId is stopping:
+          // 1) User opens and writes to a brand-new PTY on secondBoxId.
+          const readySecond = yield* mgr.ensureBoxReady(secondBoxId);
+          const freshPty = yield* mgr.spawnPtyProcess(readySecond, {
+            shell: "/bin/sh",
+            args: ["-c", "echo ready; while IFS= read -r l; do echo got:$l; done"],
+            cwd: `/t3/worktrees/${secondBoxId}`,
+            cols: 80,
+            rows: 24,
+            env: {},
+          });
+          let freshExited = false;
+          freshPty.onExit(() => {
+            freshExited = true;
+          });
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                let buf = "";
+                freshPty.onData((chunk) => {
+                  buf += chunk;
+                  if (buf.includes("got:new-term")) resolve();
+                });
+                freshPty.write("new-term\n");
+              }),
+          );
+
+          // 2) User types into the previously idle PTY on thirdBoxId.
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                const stop = existingPty.onData(() => {
+                  if (existingOut.includes("got:resumed-term")) {
+                    stop();
+                    resolve();
+                  }
+                });
+                existingPty.write("resumed-term\n");
+              }),
+          );
+          yield* Effect.yieldNow;
+
+          // Release firstBoxId's export and let reap() finish the sweep.
+          releaseFirstExport();
+          const result = yield* Fiber.join(reapFiber);
+
+          expect(result.stopped).toEqual([firstBoxId]);
+          expect(result.skipped).toContainEqual({
+            boxId: secondBoxId,
+            reason: "recent_activity",
+          });
+          expect(result.skipped).toContainEqual({
+            boxId: thirdBoxId,
+            reason: "recent_activity",
+          });
+          expect(freshExited).toBe(false);
+          expect(existingExited).toBe(false);
+          expect((yield* store.getByBoxId(secondBoxId))?.state).toBe("running");
+          expect((yield* store.getByBoxId(thirdBoxId))?.state).toBe("running");
+
+          freshPty.kill("SIGKILL");
+          existingPty.kill("SIGKILL");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

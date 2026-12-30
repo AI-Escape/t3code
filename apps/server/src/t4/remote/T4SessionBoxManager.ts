@@ -1741,6 +1741,7 @@ export class T4SessionBoxManager extends Context.Service<
       options?: {
         readonly force?: boolean;
         readonly closeIdlePtys?: boolean;
+        readonly idleBeforeMs?: number;
         readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
       },
     ) => Effect.Effect<{ readonly ok: boolean; readonly reason?: string }, T4SessionBoxError>;
@@ -3347,6 +3348,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     opts?: {
       readonly force?: boolean;
       readonly closeIdlePtys?: boolean;
+      readonly idleBeforeMs?: number;
       readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
     },
   ) {
@@ -3360,6 +3362,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     return yield* Effect.gen(function* () {
       if (!opts?.force) {
+        if (opts?.idleBeforeMs !== undefined) {
+          const freshLastMs = Date.parse(box.lastActiveAt);
+          const lastPtyTouch = lastPtyActivityTouchMs.get(box.boxId);
+          if (
+            !Number.isFinite(freshLastMs) ||
+            freshLastMs > opts.idleBeforeMs ||
+            (lastPtyTouch !== undefined && lastPtyTouch > opts.idleBeforeMs)
+          ) {
+            return { ok: false, reason: "recent_activity" } as const;
+          }
+        }
         const refs = activeRefCounts.get(box.boxId) ?? 0;
         if (refs > 0) {
           return { ok: false, reason: `active_refs:${refs}` } as const;
@@ -3853,6 +3866,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
           const outcome = yield* stopBox(box.boxId, {
             closeIdlePtys: true,
+            idleBeforeMs: nowMs - idleMs,
             ...(checkThreadActive !== null ? { isThreadActive: checkThreadActive } : {}),
           }).pipe(Effect.orElseSucceed(() => ({ ok: false, reason: "stop_error" }) as const));
           if (outcome.ok) stopped.push(box.boxId);
@@ -5730,69 +5744,67 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const boxId = ready.box.boxId;
     // Hold an active ref only across the spawn handshake so stopping races cannot slip in before tracking.
     const releaseSpawnRef = acquireActiveRefSync(boxId);
-    const spawnTouchMs = yield* Clock.currentTimeMillis;
-    lastPtyActivityTouchMs.set(boxId, spawnTouchMs);
-    yield* touchActivity(boxId);
+    return yield* Effect.gen(function* () {
+      const spawnTouchMs = yield* Clock.currentTimeMillis;
+      lastPtyActivityTouchMs.set(boxId, spawnTouchMs);
+      yield* touchActivity(boxId);
 
-    const rawPty = yield* spawnRemotePtyProcess(ready.target, input).pipe(
-      Effect.onError(() => Effect.sync(releaseSpawnRef)),
-      Effect.onInterrupt(() => Effect.sync(releaseSpawnRef)),
-    );
+      const rawPty = yield* spawnRemotePtyProcess(ready.target, input);
 
-    let exited = false;
-    let resolveExited!: () => void;
-    const exitedPromise = new Promise<void>((resolve) => {
-      resolveExited = resolve;
-    });
+      let exited = false;
+      let resolveExited!: () => void;
+      const exitedPromise = new Promise<void>((resolve) => {
+        resolveExited = resolve;
+      });
 
-    const wrappedPty: PtyAdapter.PtyProcess = {
-      pid: rawPty.pid,
-      write(data) {
-        if (!exited) touchPtyActivityThrottled(boxId);
-        rawPty.write(data);
-      },
-      resize(cols, rows) {
-        rawPty.resize(cols, rows);
-      },
-      kill(signal) {
-        rawPty.kill(signal);
-      },
-      onData(callback) {
-        return rawPty.onData((data) => {
-          touchPtyActivityThrottled(boxId);
-          callback(data);
-        });
-      },
-      onExit(callback) {
-        return rawPty.onExit(callback);
-      },
-    };
+      const wrappedPty: PtyAdapter.PtyProcess = {
+        pid: rawPty.pid,
+        write(data) {
+          if (!exited) touchPtyActivityThrottled(boxId);
+          rawPty.write(data);
+        },
+        resize(cols, rows) {
+          rawPty.resize(cols, rows);
+        },
+        kill(signal) {
+          rawPty.kill(signal);
+        },
+        onData(callback) {
+          return rawPty.onData((data) => {
+            touchPtyActivityThrottled(boxId);
+            callback(data);
+          });
+        },
+        onExit(callback) {
+          return rawPty.onExit(callback);
+        },
+      };
 
-    const tracked: TrackedRemotePty = {
-      pty: wrappedPty,
-      exited: exitedPromise,
-      isExited: () => exited,
-    };
-    let boxPtys = activePtysByBox.get(boxId);
-    if (boxPtys === undefined) {
-      boxPtys = new Set();
-      activePtysByBox.set(boxId, boxPtys);
-    }
-    boxPtys.add(tracked);
-
-    rawPty.onExit(() => {
-      if (exited) return;
-      exited = true;
-      const current = activePtysByBox.get(boxId);
-      current?.delete(tracked);
-      if (current !== undefined && current.size === 0) {
-        activePtysByBox.delete(boxId);
+      const tracked: TrackedRemotePty = {
+        pty: wrappedPty,
+        exited: exitedPromise,
+        isExited: () => exited,
+      };
+      let boxPtys = activePtysByBox.get(boxId);
+      if (boxPtys === undefined) {
+        boxPtys = new Set();
+        activePtysByBox.set(boxId, boxPtys);
       }
-      resolveExited();
-    });
+      boxPtys.add(tracked);
 
-    releaseSpawnRef();
-    return wrappedPty;
+      rawPty.onExit(() => {
+        if (exited) return;
+        exited = true;
+        const current = activePtysByBox.get(boxId);
+        current?.delete(tracked);
+        if (current !== undefined && current.size === 0) {
+          activePtysByBox.delete(boxId);
+        }
+        resolveExited();
+      });
+
+      return wrappedPty;
+    }).pipe(Effect.ensuring(Effect.sync(releaseSpawnRef)));
   });
 
   return T4SessionBoxManager.of({
