@@ -7,15 +7,18 @@ import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
-import { RunId, RuntimeRequestId } from "@t3tools/contracts";
+import { RunId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 
 import * as T4Sql from "../T4Sql.ts";
 import { isSessionBoxThreadActive } from "../T4Threads.ts";
@@ -4873,6 +4876,635 @@ if (op === "launch") {
             }),
           );
           expect(rejectedEnv._tag).toBe("Failure");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "deduplicates ensureBoxReady wakes, shields in-flight EC2 launch from caller interruption, and rolls back on manager scope shutdown",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-dedup-wake",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-dedup-wake"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-dedup-wake", agent);
+
+        let markLaunchEntered!: () => void;
+        const launchEnteredP = new Promise<void>((resolve) => {
+          markLaunchEntered = resolve;
+        });
+        let releaseLaunch!: () => void;
+        const releaseLaunchP = new Promise<void>((resolve) => {
+          releaseLaunch = resolve;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseLaunch()));
+        let launchCount = 0;
+
+        const gatedAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          launch: async (input) => {
+            launchCount += 1;
+            if (input.boxId === "box-dedup-wake") {
+              markLaunchEntered();
+              await releaseLaunchP;
+            }
+            return f.awsDriver.launch(input);
+          },
+        };
+
+        const layer = buildManagerLayer(f, {
+          awsDriver: gatedAwsDriver,
+          config: { previewProxyUrl: null },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-dedup-wake",
+              threadId: "t-dedup-wake",
+              worktreePath: "/t3/worktrees/dedup-wake",
+              branch: "fix/usa-6148-dedup",
+              pricingMode: "on-demand",
+              state: "hibernated",
+              lastActiveAt: t0Iso,
+              hibernatedAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+
+          yield* TestClock.adjust("2 minutes");
+          const t2Iso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+
+          const statusesA: Array<string> = [];
+          const fiberA = yield* Effect.forkChild(
+            mgr.ensureBoxReady("box-dedup-wake", {
+              touchActivity: false,
+              onStatus: (msg) =>
+                Effect.sync(() => {
+                  statusesA.push(msg);
+                }),
+            }),
+          );
+          yield* Effect.promise(() => launchEnteredP);
+          expect(launchCount).toBe(1);
+          expect(statusesA.length).toBeGreaterThan(0);
+
+          // Caller A is interrupted mid-awsDriver.launch(); the wake fiber must keep running.
+          yield* Fiber.interrupt(fiberA);
+          const exitA = yield* Fiber.await(fiberA);
+          expect(Exit.isFailure(exitA) && Cause.hasInterruptsOnly(exitA.cause)).toBe(true);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+
+          // Caller B (by boxId, with touchActivity: true) and Caller C (by threadId) join the same wake.
+          const fiberB = yield* Effect.forkChild(
+            mgr.ensureBoxReady("box-dedup-wake", { touchActivity: true }),
+          );
+          const fiberC = yield* Effect.forkChild(
+            mgr.ensureBoxReady("t-dedup-wake", { touchActivity: false }),
+          );
+
+          releaseLaunch();
+
+          const [readyB, readyC] = yield* Effect.all([Fiber.join(fiberB), Fiber.join(fiberC)]);
+          expect(launchCount).toBe(1);
+          expect(readyB.box.state).toBe("running");
+          expect(readyB.box.instanceId).toBe("i-launch-1");
+          expect(readyC.box.instanceId).toBe("i-launch-1");
+          expect(f.awsCalls.filter((c) => c.op === "launch")).toHaveLength(1);
+          expect(f.awsCalls.filter((c) => c.op === "terminate")).toEqual([]);
+          // Caller B requested touchActivity: true, so lastActiveAt must have advanced to t2.
+          expect((yield* store.getByBoxId("box-dedup-wake"))?.lastActiveAt).toBe(t2Iso);
+
+          // Fast path after running does not trigger another launch.
+          const fast = yield* mgr.ensureBoxReady("box-dedup-wake");
+          expect(fast.box.instanceId).toBe("i-launch-1");
+          expect(launchCount).toBe(1);
+        }).pipe(Effect.provide(layer));
+
+        // Scope shutdown rollback: closing the manager Scope mid-bootstrap terminates the newly
+        // launched EC2 instance and restores the hibernated row cleanly.
+        let markBootstrapEntered!: () => void;
+        const bootstrapEnteredP = new Promise<void>((resolve) => {
+          markBootstrapEntered = resolve;
+        });
+        let releaseBootstrap!: () => void;
+        const releaseBootstrapP = new Promise<void>((resolve) => {
+          releaseBootstrap = resolve;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseBootstrap()));
+        const shutdownAgent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-scope-shutdown",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-scope-shutdown"),
+              onBootstrap: async () => {
+                markBootstrapEntered();
+                await releaseBootstrapP;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-scope-shutdown", shutdownAgent);
+
+        const cfg: SessionBoxConfig = { ...f.baseConfig, previewProxyUrl: null };
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-scope-shutdown",
+              threadId: "t-scope-shutdown",
+              worktreePath: "/t3/worktrees/scope-shutdown",
+              branch: "fix/usa-6148-shutdown",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const mgrScope = yield* Scope.make();
+          const mgrCtx = yield* Layer.buildWithScope(
+            T4SessionBoxManager.layerWithOptions({
+              config: () => cfg,
+              env: {
+                T4_SECRETS_DIR: NodePath.join(f.tmp, "missing-secrets"),
+                T4_CLIENT_DIR: NodePath.join(f.tmp, "missing-client"),
+                T4_DEFAULTS_DIR: NodePath.join(f.tmp, "missing-defaults"),
+              },
+              awsDriver: f.awsDriver,
+              previewProxyDriver: f.previewProxyDriver,
+              homeDir: f.homeDir,
+              healthPollIntervalMs: 25,
+              healthTimeoutMs: 5_000,
+            }),
+            mgrScope,
+          );
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager.pipe(Effect.provide(mgrCtx));
+
+          const wakeFiber = yield* Effect.forkChild(mgr.ensureBoxReady("box-scope-shutdown"));
+          yield* Effect.promise(() => bootstrapEnteredP);
+
+          // Shut down manager scope while wake is mid-bootstrap; rollback must terminate the instance.
+          yield* Scope.close(mgrScope, Exit.void);
+          releaseBootstrap();
+          yield* Fiber.await(wakeFiber);
+
+          const terminated = f.awsCalls.filter(
+            (c) => c.op === "terminate" && c.boxId === "box-scope-shutdown",
+          );
+          expect(terminated).toHaveLength(1);
+          expect(terminated[0]?.instanceId).toBe("i-launch-2");
+
+          const rolledBack = yield* store.getByBoxId("box-scope-shutdown");
+          expect(rolledBack?.state).toBe("hibernated");
+          expect(rolledBack?.instanceId).toBeNull();
+        }).pipe(Effect.provide(storeLayer));
+      }),
+  );
+
+  it.effect(
+    "records active threads on spot_reclaim, preserves pendingSpotReclaimResume across metadata updates, and auto-resumes failed turns once",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const makeAgent = (boxId: string) =>
+          Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, `agent-${boxId}`),
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+
+        for (const boxId of [
+          "box-spot-fail",
+          "box-spot-clean",
+          "box-spot-idle",
+          "box-spot-stale",
+          "box-spot-newer",
+        ]) {
+          f.agentByBoxId.set(boxId, yield* makeAgent(boxId));
+        }
+
+        const layer = buildManagerLayer(f, {
+          config: { previewProxyUrl: null },
+        });
+
+        const makeShell = (
+          id: string,
+          overrides: Partial<T4SessionBoxManager.SpotReclaimResumeThreadShell> = {},
+        ): T4SessionBoxManager.SpotReclaimResumeThreadShell => ({
+          id: ThreadId.make(id),
+          status: "running",
+          activeRunId: RunId.make("run-1"),
+          deletedAt: null,
+          archivedAt: null,
+          latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
+          latestRunStartedAt: DateTime.makeUnsafe(BASE_TIME_MS - 25_000),
+          latestRunCompletedAt: null,
+          latestRunStopRequested: false,
+          updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 10_000),
+          ...overrides,
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          const activeSet = new Set<string>([
+            "t-spot-fail",
+            "t-spot-clean",
+            "t-spot-stale",
+            "t-spot-newer",
+          ]);
+          mgr.setThreadActivityChecker((tid) => Effect.succeed(activeSet.has(tid)));
+
+          for (const [boxId, threadId, attached] of [
+            ["box-spot-fail", "t-spot-fail", ["t-spot-child-idle"]],
+            ["box-spot-clean", "t-spot-clean", []],
+            ["box-spot-idle", "t-spot-idle", []],
+            ["box-spot-stale", "t-spot-stale", []],
+            ["box-spot-newer", "t-spot-newer", []],
+          ] as const) {
+            const agent = f.agentByBoxId.get(boxId)!;
+            yield* store.upsertBox(
+              makeBoxRow({
+                boxId,
+                threadId,
+                worktreePath: `/t3/worktrees/${boxId}`,
+                branch: `fix/${boxId}`,
+                instanceId: `i-${boxId}`,
+                privateIp: "172.31.10.20",
+                directEndpoint: agent.url,
+                pricingMode: "spot-first",
+                state: "running",
+                attachedThreadsJson: attached.length > 0 ? JSON.stringify(attached) : null,
+                lastActiveAt: t0Iso,
+                createdAt: t0Iso,
+                updatedAt: t0Iso,
+              }),
+            );
+            yield* mgr.recordBoxEvent({ boxId, event: "spot_reclaim", detail: "2m spot notice" });
+          }
+
+          // (c) Idle thread was never recorded.
+          const idleBox = yield* store.getByBoxId("box-spot-idle");
+          expect(idleBox?.pricingMode).toBe("on-demand");
+          expect(idleBox?.sessionMetadataJson ?? "").not.toContain("pendingSpotReclaimResume");
+
+          // (a) Active primary thread recorded (idle child excluded) and preserved across setSessionMetadata & wake.
+          const failBoxBefore = yield* store.getByBoxId("box-spot-fail");
+          const parsedBefore = JSON.parse(failBoxBefore?.sessionMetadataJson ?? "{}") as {
+            pendingSpotReclaimResume?: { at: string; threadIds: ReadonlyArray<string> };
+          };
+          expect(parsedBefore.pendingSpotReclaimResume).toEqual({
+            at: t0Iso,
+            threadIds: ["t-spot-fail"],
+          });
+
+          yield* mgr.setSessionMetadata("t-spot-fail", {
+            provider: "claude",
+            nativeSessionId: "sess-preserved",
+          });
+          // Waking the box (mergePendingSnapshotHydration true -> false) must also preserve it.
+          yield* mgr.ensureBoxReady("box-spot-fail");
+          const failBoxAfterWake = yield* store.getByBoxId("box-spot-fail");
+          const parsedAfterWake = JSON.parse(failBoxAfterWake?.sessionMetadataJson ?? "{}") as {
+            nativeSessionId?: string;
+            pendingSpotReclaimResume?: { at: string; threadIds: ReadonlyArray<string> };
+          };
+          expect(parsedAfterWake.nativeSessionId).toBe("sess-preserved");
+          expect(parsedAfterWake.pendingSpotReclaimResume).toEqual({
+            at: t0Iso,
+            threadIds: ["t-spot-fail"],
+          });
+
+          const shells = new Map<string, T4SessionBoxManager.SpotReclaimResumeThreadShell>([
+            ["t-spot-fail", makeShell("t-spot-fail")],
+            ["t-spot-clean", makeShell("t-spot-clean")],
+            ["t-spot-stale", makeShell("t-spot-stale")],
+            ["t-spot-newer", makeShell("t-spot-newer")],
+          ]);
+          const lookedUp: Array<string> = [];
+          const delivered: Array<{
+            readonly threadId: string;
+            readonly text: string;
+            readonly clearedBeforeDeliver: boolean;
+          }> = [];
+
+          const runSweep = () =>
+            mgr.sweepSpotReclaimResumes({
+              getThreadShell: (tid) =>
+                Effect.sync(() => {
+                  lookedUp.push(tid);
+                  return shells.get(tid) ?? null;
+                }),
+              deliver: (input) =>
+                Effect.gen(function* () {
+                  const box = yield* mgr.getBoxForThread(input.target.id);
+                  const clearedBeforeDeliver = !(box?.sessionMetadataJson ?? "").includes(
+                    input.target.id,
+                  );
+                  delivered.push({
+                    threadId: input.target.id,
+                    text: input.text,
+                    clearedBeforeDeliver,
+                  });
+                }),
+            });
+
+          // Tick 1 (+15s): all still running -> kept pending, zero deliveries.
+          yield* TestClock.adjust("15 seconds");
+          const tick1 = yield* runSweep();
+          expect(tick1.resumed).toEqual([]);
+          expect(tick1.cleared).toEqual([]);
+          expect(tick1.pruned).toEqual([]);
+          expect(tick1.pending.toSorted()).toEqual([
+            "t-spot-clean",
+            "t-spot-fail",
+            "t-spot-newer",
+            "t-spot-stale",
+          ]);
+          expect(lookedUp).not.toContain("t-spot-idle");
+          expect(delivered).toHaveLength(0);
+
+          // Tick 2 (+30s): fail resumes once (cleared before deliver); clean completion and newer failed turn clear with zero delivery.
+          yield* TestClock.adjust("15 seconds");
+          const nowT30 = yield* Clock.currentTimeMillis;
+          shells.set(
+            "t-spot-fail",
+            makeShell("t-spot-fail", {
+              status: "failed",
+              activeRunId: null,
+              latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
+              latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 2_000),
+              updatedAt: DateTime.makeUnsafe(nowT30 - 2_000),
+            }),
+          );
+          shells.set(
+            "t-spot-clean",
+            makeShell("t-spot-clean", {
+              status: "completed",
+              activeRunId: null,
+              latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 5_000),
+              updatedAt: DateTime.makeUnsafe(nowT30 - 5_000),
+            }),
+          );
+          shells.set(
+            "t-spot-newer",
+            makeShell("t-spot-newer", {
+              status: "failed",
+              activeRunId: null,
+              latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS + 20_000),
+              latestRunStartedAt: DateTime.makeUnsafe(BASE_TIME_MS + 21_000),
+              latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 1_000),
+              updatedAt: DateTime.makeUnsafe(nowT30 - 1_000),
+            }),
+          );
+
+          const tick2 = yield* runSweep();
+          expect(tick2.resumed).toEqual(["t-spot-fail"]);
+          expect(tick2.cleared.toSorted()).toEqual(["t-spot-clean", "t-spot-newer"]);
+          expect(tick2.pending).toEqual(["t-spot-stale"]);
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]?.threadId).toBe("t-spot-fail");
+          expect(delivered[0]?.clearedBeforeDeliver).toBe(true);
+          expect(delivered[0]?.text).toContain("Spot");
+          expect(delivered[0]?.text).toContain("on-demand");
+          expect(delivered[0]?.text).toContain("git status");
+
+          // Tick 3 (+10m1s from BASE_TIME_MS): stale entry pruned with zero delivery.
+          yield* TestClock.adjust("10 minutes");
+          lookedUp.length = 0;
+          const tick3 = yield* runSweep();
+          expect(tick3.pruned).toEqual(["t-spot-stale"]);
+          expect(tick3.resumed).toEqual([]);
+          expect(lookedUp).toEqual([]);
+          expect(delivered).toHaveLength(1);
+
+          // Tick 4: fast-returns immediately with zero shell lookups.
+          const tick4 = yield* runSweep();
+          expect(tick4).toEqual({
+            ok: true,
+            resumed: [],
+            cleared: [],
+            pruned: [],
+            pending: [],
+          });
+          expect(lookedUp).toEqual([]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "keeps box.branch fresh in updateCachedGitStatus and bundles all matching ~/artifacts/<ISSUE> folders on wake",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const listArchiveEntries = (b64: string): ReadonlyArray<string> => {
+          const buf = Buffer.from(b64, "base64");
+          const flag =
+            buf.length >= 4 &&
+            buf[0] === 0x28 &&
+            buf[1] === 0xb5 &&
+            buf[2] === 0x2f &&
+            buf[3] === 0xfd
+              ? "--zstd"
+              : buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
+                ? "-z"
+                : "";
+          const out = NodeChildProcess.execFileSync("tar", [...(flag ? [flag] : []), "-tf", "-"], {
+            input: buf,
+            encoding: "utf8",
+          });
+          return out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .toSorted();
+        };
+
+        const agentStale = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-stale",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-stale"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-stale", agentStale);
+
+        const agentSwitched = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-switched",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-switched"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-switched", agentSwitched);
+
+        const artifactsRoot = NodePath.join(f.homeDir, "artifacts");
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "USA-6148", ".claude"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "USA-6114"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "usa-6014", "node_modules", "pkg"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "USA-9999"), { recursive: true });
+
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "USA-6148", "report.md"), "# USA-6148\n");
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "USA-6148", ".env"), "SECRET=1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "USA-6148", ".claude", "settings.json"),
+          "{}",
+        );
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "USA-6114", "plan.md"), "# USA-6114\n");
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "USA-6114", "tokens.json"), "{}");
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "usa-6014", "notes.md"), "# usa-6014\n");
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "usa-6014", "node_modules", "pkg", "index.js"),
+          "module.exports = {};\n",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "USA-9999", "unrelated.md"),
+          "# unrelated\n",
+        );
+
+        const layer = buildManagerLayer(f, {
+          config: { previewProxyUrl: null },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // 1. Pre-existing row whose cachedGitStatusJson switched to USA-6148 while box.branch
+          //    still held USA-6114 on worktree usa-6014 bundles all three matching folders safely.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-stale",
+              threadId: "t-artifacts-stale",
+              worktreePath: "/t3/worktrees/usa-6014",
+              branch: "feature/usa-6114-initial",
+              cachedGitStatusJson: JSON.stringify({
+                isRepo: true,
+                branch: "feature/usa-6148-followup",
+              }),
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const readyStale = yield* mgr.ensureBoxReady("box-artifacts-stale");
+          expect(readyStale.box.state).toBe("running");
+          const staleBoot = agentStale.state.bootstraps[0];
+          expect(staleBoot?.artifactsBundleB64).toBeDefined();
+          expect(listArchiveEntries(staleBoot!.artifactsBundleB64!)).toEqual([
+            "USA-6114/plan.md",
+            "USA-6148/report.md",
+            "usa-6014/notes.md",
+          ]);
+
+          // 2. updateCachedGitStatus refreshes box.branch on valid branch switches, ignores
+          //    detached/HEAD-less values, and wake bundles both current branch & worktree dirs.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-switched",
+              threadId: "t-artifacts-switched",
+              worktreePath: "/t3/worktrees/usa-6014-alt",
+              branch: "feature/usa-6114-initial",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* mgr.updateCachedGitStatus(
+            "box-artifacts-switched",
+            JSON.stringify({ isRepo: true, branch: "feature/usa-6148-live-switch" }),
+          );
+          expect((yield* store.getByBoxId("box-artifacts-switched"))?.branch).toBe(
+            "feature/usa-6148-live-switch",
+          );
+
+          // Detached / HEAD-less / malformed git status must NOT clobber box.branch.
+          for (const ignoredStatus of [
+            JSON.stringify({ isRepo: true, branch: null }),
+            JSON.stringify({ isRepo: true, branch: "" }),
+            JSON.stringify({ isRepo: true, branch: "HEAD" }),
+            JSON.stringify({ isRepo: true, branch: "(detached)" }),
+            JSON.stringify({ isRepo: true, branch: "(HEAD detached at abc123)" }),
+            "not-json",
+          ]) {
+            yield* mgr.updateCachedGitStatus("box-artifacts-switched", ignoredStatus);
+            expect((yield* store.getByBoxId("box-artifacts-switched"))?.branch).toBe(
+              "feature/usa-6148-live-switch",
+            );
+          }
+
+          const readySwitched = yield* mgr.ensureBoxReady("box-artifacts-switched");
+          expect(readySwitched.box.state).toBe("running");
+          const switchedBoot = agentSwitched.state.bootstraps[0];
+          expect(switchedBoot?.artifactsBundleB64).toBeDefined();
+          expect(listArchiveEntries(switchedBoot!.artifactsBundleB64!)).toEqual([
+            "USA-6148/report.md",
+            "usa-6014/notes.md",
+          ]);
         }).pipe(Effect.provide(layer));
       }),
   );

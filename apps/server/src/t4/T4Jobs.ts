@@ -17,6 +17,7 @@ import * as T4LegacyImport from "./T4LegacyImport.ts";
 import * as T4AutoArchive from "./T4AutoArchive.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Comms from "./T4Comms.ts";
+import * as T4Delivery from "./T4Delivery.ts";
 import * as T4OwedGuard from "./T4OwedGuard.ts";
 import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
 import * as T4ReleaseWatch from "./T4ReleaseWatch.ts";
@@ -90,10 +91,12 @@ export const layer = Layer.effectDiscard(
       "t4-schedule-models",
       yield* throttled(60_000, T4Schedules.syncDefaultModels),
     );
-    // t4 fork (AI-770, AI-771): Session Box 4-state lifecycle reaper and live credential broadcast.
+    // t4 fork (AI-770, AI-771): Session Box 4-state lifecycle reaper, live credential broadcast,
+    // and automatic Spot-reclaim turn recovery.
     const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
     if (Option.isSome(sessionBoxesOpt)) {
       const threads = yield* ThreadManagementService.ThreadManagementService;
+      const delivery = yield* T4Delivery.T4Delivery;
       const isThreadActive = (threadId: string) =>
         threads.getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0]).pipe(
           Effect.map((thread) => isSessionBoxThreadActive(thread)),
@@ -115,6 +118,43 @@ export const layer = Layer.effectDiscard(
           15_000,
           sessionBoxesOpt.value
             .pollCredentialChangesAndBroadcast()
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
+      yield* scheduler.register(
+        "t4-session-box-spot-resume",
+        yield* throttled(
+          15_000,
+          sessionBoxesOpt.value
+            .sweepSpotReclaimResumes({
+              getThreadShell: (threadId) =>
+                threads
+                  .getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0])
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new T4SessionBoxManager.T4SessionBoxError({
+                          operation: "spot-resume-lookup",
+                          threadId,
+                          reason: "failed to read thread shell",
+                          cause,
+                        }),
+                    ),
+                  ),
+              deliver: (input) =>
+                delivery.deliver(input).pipe(
+                  Effect.asVoid,
+                  Effect.mapError(
+                    (cause) =>
+                      new T4SessionBoxManager.T4SessionBoxError({
+                        operation: "spot-resume-deliver",
+                        threadId: input.target.id,
+                        reason: "failed to deliver spot-reclaim recovery message",
+                        cause,
+                      }),
+                  ),
+                ),
+            })
             .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
         ),
       );
