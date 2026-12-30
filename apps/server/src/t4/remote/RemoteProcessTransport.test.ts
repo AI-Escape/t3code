@@ -11,12 +11,15 @@ import * as Stream from "effect/Stream";
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  agentBootstrap,
   agentFsRead,
   agentFsStat,
   agentFsWrite,
   agentFsWriteFile,
   agentHealth,
+  agentSyncSecrets,
   encodeStdioFrame,
+  isBoxNotBootstrappedError,
   RemoteSessionTransportError,
   runRemoteCommand,
   spawnRemoteEffectHandle,
@@ -191,6 +194,7 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
       publicKey: pair.publicKey,
       fsRoot: NodePath.join(tmp, "box-root"),
       sendPingOnUpgrade: true,
+      initialBootstrapped: true,
     });
     const relay = await startMockRelayConnectProxy();
     try {
@@ -264,6 +268,7 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
             client: "usa-rs",
             publicKey: pair.publicKey,
             fsRoot: NodePath.join(tmp, "box-root"),
+            initialBootstrapped: true,
           }),
         ),
         (started) => Effect.promise(() => started.close()),
@@ -352,6 +357,7 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
               client: "usa-rs",
               publicKey: pair.publicKey,
               fsRoot: NodePath.join(tmp, "box-root"),
+              initialBootstrapped: true,
             }),
           ),
           (started) => Effect.promise(() => started.close()),
@@ -670,4 +676,163 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
       NodeFS.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it.effect(
+    "reports bootstrapped/bootId on /health, detects HTTP 412 box_not_bootstrapped across transport wrappers, and retries Node ChildProcess once via onNotBootstrapped",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-412-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-tr-412",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-root"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const target: SessionBoxTarget = {
+          boxId: "box-tr-412",
+          client: "usa-rs",
+          privateIp: "127.0.0.1",
+          directEndpoint: agent.url,
+          relayProxyUrl: null,
+          privateKey: pair.privateKey,
+        };
+
+        // 1. Fresh agent reports bootstrapped=false & bootId; /proc/spawn and /secrets/sync reject 412.
+        const hBefore = yield* Effect.promise(() => agentHealth(target));
+        expect(hBefore.bootstrapped).toBe(false);
+        expect(typeof hBefore.bootId).toBe("string");
+        expect(hBefore.codexLoginEqualAt).toBeNull();
+
+        const cmdErr = yield* Effect.promise(() =>
+          runRemoteCommand(target, {
+            command: "sh",
+            args: ["-c", "echo hi"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "work",
+          }).then(
+            () => null,
+            (err: unknown) => err,
+          ),
+        );
+        expect(cmdErr).toBeInstanceOf(RemoteSessionTransportError);
+        expect((cmdErr as RemoteSessionTransportError).status).toBe(412);
+        expect((cmdErr as RemoteSessionTransportError).isBoxNotBootstrapped).toBe(true);
+        expect(isBoxNotBootstrappedError(cmdErr)).toBe(true);
+        expect(
+          isBoxNotBootstrappedError(
+            new RemoteSessionTransportError({
+              operation: "POST /proc/spawn",
+              boxId: "box-tr-412",
+              status: 500,
+              reason: "internal",
+            }),
+          ),
+        ).toBe(false);
+
+        // Effect ChildProcessHandle and PtySpawnError preserve 412 detection through cause chains.
+        const effExit = yield* Effect.exit(
+          Effect.scoped(
+            spawnRemoteEffectHandle(target, {
+              command: "sh",
+              args: ["-c", "echo hi"],
+              cwd: "/t3/worktrees/w1",
+              cgroup: "ai-cli",
+            }),
+          ),
+        );
+        expect(effExit._tag).toBe("Failure");
+        if (effExit._tag === "Failure") {
+          const failure = effExit.cause.reasons.find((r) => r._tag === "Fail");
+          expect(failure?._tag).toBe("Fail");
+          expect(isBoxNotBootstrappedError(failure?._tag === "Fail" ? failure.error : null)).toBe(
+            true,
+          );
+        }
+
+        const ptyExit = yield* Effect.exit(
+          spawnRemotePtyProcess(target, {
+            shell: "/bin/sh",
+            args: ["-c", "echo hi"],
+            cwd: "/t3/worktrees/w1",
+            cols: 80,
+            rows: 24,
+            env: {},
+          }),
+        );
+        expect(ptyExit._tag).toBe("Failure");
+        if (ptyExit._tag === "Failure") {
+          const failure = ptyExit.cause.reasons.find((r) => r._tag === "Fail");
+          expect(isBoxNotBootstrappedError(failure?._tag === "Fail" ? failure.error : null)).toBe(
+            true,
+          );
+        }
+
+        agent.state.rejectSecretsSyncWhenUnbootstrapped = true;
+        const syncErr = yield* Effect.promise(() =>
+          agentSyncSecrets(target, { antigravityToken: "tok" }).then(
+            () => null,
+            (err: unknown) => err,
+          ),
+        );
+        expect(isBoxNotBootstrappedError(syncErr)).toBe(true);
+
+        // 2. RemoteNodeChildProcess retries once via onNotBootstrapped and preserves buffered stdin.
+        let retryCalls = 0;
+        const child = spawnRemoteNodeChildProcess(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "read line; echo retried:$line"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "ai-cli",
+          },
+          undefined,
+          {
+            onNotBootstrapped: async () => {
+              retryCalls += 1;
+              await agentBootstrap(target, { secrets: { "ai-proxy.token": "fresh-tok" } });
+              return target;
+            },
+          },
+        );
+        child.stdin.end("hello-after-412\n");
+        const childOut = yield* Effect.promise(
+          () =>
+            new Promise<{ readonly stdout: string; readonly code: number | null }>(
+              (resolve, reject) => {
+                let buf = "";
+                child.stdout.on("data", (c: Buffer) => {
+                  buf += c.toString("utf8");
+                });
+                child.once("error", reject);
+                child.once("exit", (code) => resolve({ stdout: buf.trim(), code }));
+              },
+            ),
+        );
+        expect(retryCalls).toBe(1);
+        expect(childOut).toEqual({ stdout: "retried:hello-after-412", code: 0 });
+
+        const hAfter = yield* Effect.promise(() => agentHealth(target));
+        expect(hAfter.bootstrapped).toBe(true);
+        expect(hAfter.bootId).toBe(hBefore.bootId);
+        expect(hAfter.codexLoginEqualAt).not.toBeNull();
+
+        // 3. simulateReboot wipes bootstrap state, rotates bootId, and drops uptimeMs.
+        agent.simulateReboot();
+        const hRebooted = yield* Effect.promise(() => agentHealth(target));
+        expect(hRebooted.bootstrapped).toBe(false);
+        expect(hRebooted.bootId).not.toBe(hAfter.bootId);
+        expect(hRebooted.uptimeMs).toBeLessThan(hAfter.uptimeMs);
+        expect(hRebooted.codexLoginEqualAt).toBeNull();
+      }),
+  );
 });
