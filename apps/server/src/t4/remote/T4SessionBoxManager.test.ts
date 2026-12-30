@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -5877,6 +5878,534 @@ if (op === "launch") {
           const notice = T4SessionBoxManager.formatArtifactStagingNotes(fail413);
           expect(notice).toContain(oversizedUpload);
           expect(notice).toContain("HTTP 413");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "stages request_secret files per-box, shares parent box with subagents, restores/prunes on wake, removes expired strictly on owning boxes, and stages temp tool files without waking (AI-798)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const hostSecretsDir = NodePath.join(f.tmp, "userdata", "secrets");
+        const hostFilesDir = NodePath.join(hostSecretsDir, "files");
+        NodeFS.mkdirSync(hostFilesDir, { recursive: true, mode: 0o700 });
+
+        const hexActive = "0123456789abcdef0123456789abcdef";
+        const hexExpiring = "fedcba9876543210fedcba9876543210";
+        const hexSubagent = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const hexOtherBox = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const hexMissing = "cccccccccccccccccccccccccccccccc";
+        const hexSymlink = "dddddddddddddddddddddddddddddddd";
+
+        NodeFS.writeFileSync(NodePath.join(hostFilesDir, hexActive), "super-secret-active", "utf8");
+        NodeFS.writeFileSync(
+          NodePath.join(hostFilesDir, hexExpiring),
+          "super-secret-expiring",
+          "utf8",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(hostFilesDir, hexSubagent),
+          "super-secret-subagent",
+          "utf8",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(hostFilesDir, hexOtherBox),
+          "super-secret-other-box",
+          "utf8",
+        );
+        const symlinkTarget = NodePath.join(f.tmp, "outside-secret.txt");
+        NodeFS.writeFileSync(symlinkTarget, "do-not-follow-symlink", "utf8");
+        NodeFS.symlinkSync(symlinkTarget, NodePath.join(hostFilesDir, hexSymlink));
+
+        const agentARoot = NodePath.join(f.tmp, "agent-ai798-a");
+        const agentBRoot = NodePath.join(f.tmp, "agent-ai798-b");
+        const agentA = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai798-a",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: agentARoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentB = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai798-b",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: agentBRoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-ai798-a", agentA);
+        f.agentByBoxId.set("box-ai798-b", agentB);
+
+        const layer = T4SessionBoxManager.layerWithOptions({
+          config: () => f.baseConfig,
+          awsDriver: f.awsDriver,
+          previewProxyDriver: f.previewProxyDriver,
+          homeDir: f.homeDir,
+          secretsDir: hostSecretsDir,
+          env: {
+            HOME: f.homeDir,
+            T4_SECRETS_DIR: NodePath.join(f.tmp, "missing-ram-secrets"),
+          },
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(T4SessionBoxStore.layer), Layer.provide(T4Sql.layerMemory));
+
+        const mapOnBox = (root: string, absPath: string) =>
+          NodePath.join(root, absPath.replace(/^\/+/, ""));
+
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          for (const [boxId, tid, wt, endpoint] of [
+            ["box-ai798-a", "t-ai798-parent", "/t3/worktrees/ai798-a", agentA.url],
+            ["box-ai798-b", "t-ai798-unrelated", "/t3/worktrees/ai798-b", agentB.url],
+          ] as const) {
+            yield* store.upsertBox({
+              boxId,
+              threadId: tid,
+              projectId: "proj-usa-rs",
+              worktreePath: wt,
+              branch: "fix/ai-798",
+              instanceId: `i-${boxId}`,
+              privateIp: "172.31.10.20",
+              directEndpoint: endpoint,
+              az: "us-west-2a",
+              instanceType: "r8i.large",
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              stoppedAt: null,
+              hibernatedAt: null,
+              terminatedAt: null,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              sessionMetadataJson: null,
+              attachedThreadsJson: null,
+              error: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+
+          // 1. Stage secrets strictly onto Box A (never broadcasting to Box B), rejecting invalid/symlink/missing.
+          const first = yield* mgr.stageSecretFilesForThread("t-ai798-parent", [
+            hexActive,
+            hexExpiring,
+            hexMissing,
+            hexSymlink,
+            "../etc/passwd",
+            `${hexActive}.partial`,
+          ]);
+          expect(first.isSessionBox).toBe(true);
+          expect(first.staged.get(hexActive)).toBe(`/run/t4-secrets/request-secrets/${hexActive}`);
+          expect(first.staged.get(hexExpiring)).toBe(
+            `/run/t4-secrets/request-secrets/${hexExpiring}`,
+          );
+          expect(first.staged.size).toBe(2);
+          expect(first.missing).toEqual([hexMissing]);
+          expect(first.failed.map((entry) => entry.fileName)).toEqual([
+            "../etc/passwd",
+            `${hexActive}.partial`,
+            hexSymlink,
+          ]);
+          expect(agentA.state.secretSyncs).toHaveLength(1);
+          expect(agentA.state.secretSyncs[0]?.envFiles).toEqual({
+            [`request-secrets/${hexActive}`]: "super-secret-active",
+            [`request-secrets/${hexExpiring}`]: "super-secret-expiring",
+          });
+          expect(agentB.state.secretSyncs).toHaveLength(0);
+
+          // Persisted metadata stores ONLY 32-hex filenames (never secret values) and survives provider switch.
+          const rawMetaAfterFirst = (yield* store.getByBoxId("box-ai798-a"))?.sessionMetadataJson;
+          expect(rawMetaAfterFirst).not.toContain("super-secret");
+          expect(JSON.parse(rawMetaAfterFirst ?? "{}").stagedRequestSecretFiles).toEqual([
+            hexActive,
+            hexExpiring,
+          ]);
+          yield* mgr.setSessionMetadata("t-ai798-parent", {
+            provider: "codex",
+            nativeSessionId: "sess-ai798",
+          });
+          const metaAfterSwitch = JSON.parse(
+            (yield* store.getByBoxId("box-ai798-a"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterSwitch.stagedRequestSecretFiles).toEqual([hexActive, hexExpiring]);
+
+          // 2. Subagent attached to parent's Session Box shares Box A for secrets & temp tool files.
+          const attached = yield* mgr.attachThreadToWorktree({
+            threadId: "t-ai798-subagent",
+            worktreePath: "/t3/worktrees/ai798-a",
+          });
+          expect(attached?.boxId).toBe("box-ai798-a");
+          const subStage = yield* mgr.stageSecretFilesForThread(
+            "t-ai798-subagent",
+            [hexSubagent],
+            null,
+            {
+              wakeIfStopped: false,
+            },
+          );
+          expect(subStage.isSessionBox).toBe(true);
+          expect(subStage.staged.get(hexSubagent)).toBe(
+            `/run/t4-secrets/request-secrets/${hexSubagent}`,
+          );
+          expect(agentA.state.secretSyncs.at(-1)?.envFiles).toEqual({
+            [`request-secrets/${hexSubagent}`]: "super-secret-subagent",
+          });
+          expect(agentB.state.secretSyncs).toHaveLength(0);
+
+          // Temp tool files on subagent thread land on Box A with exact modes.
+          const mcpFile = yield* mgr.stageTempToolFile("t-ai798-subagent", {
+            subDir: "t3-mcp-tool-output",
+            fileName: "t3_thread_list-11111111-2222-3333-4444-555555555555.txt",
+            content: '{"ok":true}\n',
+            mode: 0o600,
+          });
+          expect(mcpFile).toEqual({
+            isSessionBox: true,
+            remotePath:
+              "/tmp/t3-mcp-tool-output/t3_thread_list-11111111-2222-3333-4444-555555555555.txt",
+          });
+          expect(agentA.state.fsWriteCalls.at(-1)).toMatchObject({
+            path: mcpFile.remotePath,
+            mode: "600",
+          });
+          expect(NodeFS.readFileSync(mapOnBox(agentARoot, mcpFile.remotePath!), "utf8")).toBe(
+            '{"ok":true}\n',
+          );
+
+          const shotFile = yield* mgr.stageTempToolFile("t-ai798-subagent", {
+            subDir: "t3-browser-artifacts",
+            fileName: "browser-screenshot-example-1234.png",
+            content: Buffer.from("fake-png-bytes"),
+            mode: 0o644,
+          });
+          expect(shotFile).toEqual({
+            isSessionBox: true,
+            remotePath: "/tmp/t3-browser-artifacts/browser-screenshot-example-1234.png",
+          });
+          expect(agentA.state.fsWriteCalls.at(-1)).toMatchObject({
+            path: shotFile.remotePath,
+            mode: "644",
+          });
+
+          // Path traversal fileName is rejected.
+          const unsafe = yield* mgr.stageTempToolFile("t-ai798-subagent", {
+            subDir: "t3-mcp-tool-output",
+            fileName: "../escape.txt",
+            content: "bad",
+            mode: 0o600,
+          });
+          expect(unsafe).toEqual({ isSessionBox: true, remotePath: null });
+
+          // Non-Session-Box thread returns isSessionBox: false.
+          const localSecret = yield* mgr.stageSecretFilesForThread("t-local-only", [hexActive]);
+          expect(localSecret.isSessionBox).toBe(false);
+          const localTemp = yield* mgr.stageTempToolFile("t-local-only", {
+            subDir: "t3-mcp-tool-output",
+            fileName: "t3_thread_list-local.txt",
+            content: "x",
+            mode: 0o600,
+          });
+          expect(localTemp).toEqual({ isSessionBox: false, remotePath: null });
+
+          // 3. Stage separate secret on Box B so removeExpiredSecretFiles isolation is verified.
+          const stageB = yield* mgr.stageSecretFilesForThread("t-ai798-unrelated", [hexOtherBox]);
+          expect(stageB.staged.get(hexOtherBox)).toBe(
+            `/run/t4-secrets/request-secrets/${hexOtherBox}`,
+          );
+          const bSyncsBeforeRemove = agentB.state.secretSyncs.length;
+
+          // 4. removeExpiredSecretFiles retains metadata on transient 503 and retries cleanly on next call,
+          //    deleting strictly on Box A and never contacting Box B.
+          agentA.state.secretSyncErrorStatus = 503;
+          const failedRemove = yield* mgr.removeExpiredSecretFiles([hexExpiring]);
+          agentA.state.secretSyncErrorStatus = null;
+          expect(failedRemove).toEqual({ boxesUpdated: 0, filesRemoved: 0 });
+          const metaAfterFailedRemove = JSON.parse(
+            (yield* store.getByBoxId("box-ai798-a"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterFailedRemove.stagedRequestSecretFiles).toEqual([
+            hexActive,
+            hexExpiring,
+            hexSubagent,
+          ]);
+          expect(agentB.state.secretSyncs.length).toBe(bSyncsBeforeRemove);
+
+          const removed = yield* mgr.removeExpiredSecretFiles([hexExpiring]);
+          expect(removed).toEqual({ boxesUpdated: 1, filesRemoved: 1 });
+          expect(agentA.state.secretSyncs.at(-1)?.envFiles).toEqual({
+            [`request-secrets/${hexExpiring}`]: null,
+          });
+          expect(agentB.state.secretSyncs.length).toBe(bSyncsBeforeRemove);
+          const metaAfterRemove = JSON.parse(
+            (yield* store.getByBoxId("box-ai798-a"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterRemove.stagedRequestSecretFiles).toEqual([hexActive, hexSubagent]);
+
+          // Reconciling against hostFilesDir while hexActive and hexSubagent still exist on disk is a no-op.
+          const syncsBeforeLiveReconcile = agentA.state.secretSyncs.length;
+          const liveReconcile = yield* mgr.removeExpiredSecretFiles([], {
+            reconcileMissingFromDir: hostFilesDir,
+          });
+          expect(liveReconcile).toEqual({ boxesUpdated: 0, filesRemoved: 0 });
+          expect(agentA.state.secretSyncs.length).toBe(syncsBeforeLiveReconcile);
+
+          // 5. Stop Box A: wakeIfStopped: false NEVER wakes Box A (neither for secrets nor temp tool files).
+          expect(yield* mgr.stopBox("box-ai798-a", { force: true })).toEqual({ ok: true });
+          const awsStartsBefore = f.awsCalls.filter((c) => c.op === "start").length;
+
+          const noWakeSecret = yield* mgr.stageSecretFilesForThread(
+            "t-ai798-parent",
+            [hexActive],
+            null,
+            { wakeIfStopped: false },
+          );
+          expect(noWakeSecret.isSessionBox).toBe(true);
+          expect(noWakeSecret.staged.size).toBe(0);
+          expect(noWakeSecret.failed).toHaveLength(1);
+          const noWakeTemp = yield* mgr.stageTempToolFile("t-ai798-parent", {
+            subDir: "t3-mcp-tool-output",
+            fileName: "stopped.txt",
+            content: "x",
+            mode: 0o600,
+          });
+          expect(noWakeTemp).toEqual({ isSessionBox: true, remotePath: null });
+          expect(f.awsCalls.filter((c) => c.op === "start").length).toBe(awsStartsBefore);
+
+          // 6. Delete hexSubagent on mserv before waking Box A -> bootstrapTarget restores hexActive
+          //    in bootstrap.secrets AND prunes expired hexSubagent from session_metadata_json!
+          NodeFS.rmSync(NodePath.join(hostFilesDir, hexSubagent), { force: true });
+          const bootstrapsBeforeWake = agentA.state.bootstraps.length;
+          const woken = yield* mgr.ensureBoxReady("box-ai798-a");
+          expect(woken.box.state).toBe("running");
+          expect(agentA.state.bootstraps.length).toBe(bootstrapsBeforeWake + 1);
+          const lastBootstrap = agentA.state.bootstraps.at(-1)!;
+          expect(lastBootstrap.secrets?.[`request-secrets/${hexActive}`]).toBe(
+            "super-secret-active",
+          );
+          expect(lastBootstrap.secrets?.[`request-secrets/${hexSubagent}`]).toBeUndefined();
+          const metaAfterWake = JSON.parse(
+            (yield* store.getByBoxId("box-ai798-a"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterWake.stagedRequestSecretFiles).toEqual([hexActive]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "removeExpiredSecretFiles retains metadata during aborted stops (stoppingBoxes) and provisioning states, then delivers removal once running (AI-798)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const hostSecretsDir = NodePath.join(f.tmp, "userdata", "secrets");
+        const hostFilesDir = NodePath.join(hostSecretsDir, "files");
+        NodeFS.mkdirSync(hostFilesDir, { recursive: true, mode: 0o700 });
+
+        const hexStopAbort = "12121212121212121212121212121212";
+        const hexProvisioning = "34343434343434343434343434343434";
+        NodeFS.writeFileSync(
+          NodePath.join(hostFilesDir, hexStopAbort),
+          "secret-stop-abort",
+          "utf8",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(hostFilesDir, hexProvisioning),
+          "secret-provisioning",
+          "utf8",
+        );
+
+        const exportEntered = Promise.withResolvers<void>();
+        const releaseExport = Promise.withResolvers<void>();
+        const agentStop = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-stop-abort",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-stop-abort"),
+              onBeforeSnapshotExport: async () => {
+                exportEntered.resolve();
+                await releaseExport.promise;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentProv = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-stop-abort", agentStop);
+        f.agentByBoxId.set("box-prov", agentProv);
+
+        const layer = T4SessionBoxManager.layerWithOptions({
+          config: () => f.baseConfig,
+          awsDriver: f.awsDriver,
+          previewProxyDriver: f.previewProxyDriver,
+          homeDir: f.homeDir,
+          secretsDir: hostSecretsDir,
+          env: {
+            HOME: f.homeDir,
+            T4_SECRETS_DIR: NodePath.join(f.tmp, "missing-ram-secrets"),
+          },
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(T4SessionBoxStore.layer), Layer.provide(T4Sql.layerMemory));
+
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox({
+            boxId: "box-stop-abort",
+            threadId: "t-stop-abort",
+            projectId: "proj-usa-rs",
+            worktreePath: "/t3/worktrees/stop-abort",
+            branch: "fix/ai-798",
+            instanceId: "i-stop-abort",
+            privateIp: "172.31.10.21",
+            directEndpoint: agentStop.url,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          yield* store.upsertBox({
+            boxId: "box-prov",
+            threadId: "t-prov",
+            projectId: "proj-usa-rs",
+            worktreePath: "/t3/worktrees/prov",
+            branch: "fix/ai-798",
+            instanceId: "i-prov",
+            privateIp: "172.31.10.22",
+            directEndpoint: agentProv.url,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "provisioning",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: JSON.stringify({
+              stagedRequestSecretFiles: [hexProvisioning],
+            }),
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          // 1. Stage secret onto running box-stop-abort, start non-forced stop, and run removal mid-export.
+          yield* mgr.stageSecretFilesForThread("t-stop-abort", [hexStopAbort]);
+          const syncsBeforeAbort = agentStop.state.secretSyncs.length;
+
+          const stopFiber = yield* mgr.stopBox("box-stop-abort").pipe(Effect.forkChild);
+          yield* Effect.promise(() => exportEntered.promise);
+
+          // Sweep runs while stoppingBoxes has box-stop-abort: must NOT prune metadata or report removed.
+          const midStopRemove = yield* mgr.removeExpiredSecretFiles([hexStopAbort]);
+          expect(midStopRemove).toEqual({ boxesUpdated: 0, filesRemoved: 0 });
+          expect(agentStop.state.secretSyncs.length).toBe(syncsBeforeAbort);
+          const metaMidStop = JSON.parse(
+            (yield* store.getByBoxId("box-stop-abort"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaMidStop.stagedRequestSecretFiles).toEqual([hexStopAbort]);
+
+          // Abort stop via activity during export, then confirm next sweep delivers null removal and prunes.
+          const holdActive = yield* Deferred.make<void>();
+          const activeFiber = yield* mgr
+            .withActiveRef("box-stop-abort", Deferred.await(holdActive))
+            .pipe(Effect.forkChild);
+          releaseExport.resolve();
+          const stopResult = yield* Fiber.join(stopFiber);
+          expect(stopResult).toEqual({ ok: false, reason: "activity_during_export" });
+          yield* Deferred.succeed(holdActive, undefined);
+          yield* Fiber.join(activeFiber);
+
+          const postAbortRemove = yield* mgr.removeExpiredSecretFiles([hexStopAbort]);
+          expect(postAbortRemove).toEqual({ boxesUpdated: 1, filesRemoved: 1 });
+          expect(agentStop.state.secretSyncs.length).toBe(syncsBeforeAbort + 1);
+          expect(agentStop.state.secretSyncs.at(-1)?.envFiles).toEqual({
+            [`request-secrets/${hexStopAbort}`]: null,
+          });
+          const metaPostAbort = JSON.parse(
+            (yield* store.getByBoxId("box-stop-abort"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaPostAbort.stagedRequestSecretFiles).toBeUndefined();
+
+          // 2. Box in transitional `provisioning` state: sweep must NOT prune metadata prematurely.
+          const provSyncsBefore = agentProv.state.secretSyncs.length;
+          const midProvRemove = yield* mgr.removeExpiredSecretFiles([hexProvisioning]);
+          expect(midProvRemove).toEqual({ boxesUpdated: 0, filesRemoved: 0 });
+          expect(agentProv.state.secretSyncs.length).toBe(provSyncsBefore);
+          const metaMidProv = JSON.parse(
+            (yield* store.getByBoxId("box-prov"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaMidProv.stagedRequestSecretFiles).toEqual([hexProvisioning]);
+
+          // Once box transitions to `running`, next sweep delivers null removal and prunes metadata.
+          yield* store.updateBox("box-prov", { state: "running", updatedAt: nowIso });
+          const postProvRemove = yield* mgr.removeExpiredSecretFiles([hexProvisioning]);
+          expect(postProvRemove).toEqual({ boxesUpdated: 1, filesRemoved: 1 });
+          expect(agentProv.state.secretSyncs.length).toBe(provSyncsBefore + 1);
+          expect(agentProv.state.secretSyncs.at(-1)?.envFiles).toEqual({
+            [`request-secrets/${hexProvisioning}`]: null,
+          });
+          const metaPostProv = JSON.parse(
+            (yield* store.getByBoxId("box-prov"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaPostProv.stagedRequestSecretFiles).toBeUndefined();
         }).pipe(Effect.provide(layer));
       }),
   );

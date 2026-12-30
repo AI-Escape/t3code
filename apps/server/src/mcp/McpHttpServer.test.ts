@@ -26,6 +26,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -61,6 +62,11 @@ import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as T4Sql from "../t4/T4Sql.ts";
+import { ensureSessionBoxKeyPair } from "../t4/remote/sessionBoxConfig.ts";
+import { startMockSessionAgent } from "../t4/remote/SessionBoxMockAgent.testkit.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as T4SessionBoxStore from "../t4/remote/T4SessionBoxStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import {
   advertisedJsonSchema,
@@ -2363,4 +2369,315 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "stages oversized MCP tool outputs and preview_snapshot(save=true) onto running Session Boxes, falls back cleanly on error or stopped box without waking, and leaves local threads unchanged (AI-798)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "mcp-sb-tool-outputs-" });
+        const keyPath = path.join(tmp, "home", ".config", "t4", "session-box-ed25519.pem");
+        const pair = ensureSessionBoxKeyPair(keyPath);
+        const agentRoot = path.join(tmp, "agent-mcp");
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-mcp-io",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: agentRoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        let awsStartCalls = 0;
+        const sessionBoxLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => ({
+            enabled: true,
+            client: "usa-rs",
+            projects: ["*"],
+            relayProxyUrl: null,
+            previewProxyUrl: null,
+            relayIp: null,
+            idleMinutes: 10,
+            deleteStoppedAfterHours: 4,
+            snapshotRetentionDays: 30,
+            maxRunning: 10,
+            maxSnapshotBytes: 10_000_000,
+            instanceType: null,
+            pricingMode: "spot-first",
+            ed25519KeyPath: keyPath,
+            snapshotDir: path.join(tmp, "snapshots"),
+            activeIndexPath: path.join(tmp, "active"),
+            mockEndpoint: null,
+            devboxBin: "/bin/false",
+            devPortRange: null,
+            mopePublicHost: null,
+            worktreesDir: path.join(tmp, "worktrees"),
+          }),
+          awsDriver: {
+            launch: async () => ({ instanceId: "i-unused", privateIp: "172.31.10.20" }),
+            start: async () => {
+              awsStartCalls += 1;
+              return { instanceId: "i-unused", privateIp: "172.31.10.20" };
+            },
+            stop: async () => {},
+            terminate: async () => {},
+            describe: async () => ({ state: "stopped", privateIp: null }),
+          },
+          homeDir: path.join(tmp, "home"),
+          env: { HOME: path.join(tmp, "home"), T4_SECRETS_DIR: path.join(tmp, "no-ram") },
+        }).pipe(Layer.provideMerge(T4SessionBoxStore.layer), Layer.provide(T4Sql.layerMemory));
+
+        const runningThreadId = ThreadId.make("thread-mcp-sb-running");
+        const stoppedThreadId = ThreadId.make("thread-mcp-sb-stopped");
+        const localThreadId = ThreadId.make("thread-mcp-sb-local");
+        const invocationFor = (tid: ThreadId) => ({
+          ...invocation,
+          thread: { ...invocation.thread, threadId: tid },
+        });
+        const callToolFor = (tid: ThreadId, name: string, args: Record<string, unknown>) =>
+          Effect.gen(function* () {
+            const server = yield* McpServer.McpServer;
+            return yield* server
+              .callTool({ name, arguments: args })
+              .pipe(
+                Effect.provideService(
+                  McpInvocationContext.McpInvocationContext,
+                  invocationFor(tid),
+                ),
+                Effect.provideService(McpSchema.McpServerClient, client),
+              );
+          });
+
+        const combinedLayer = Layer.mergeAll(
+          McpHttpServer.layerPreviewToolkit,
+          McpHttpServer.toolkitRegistration(
+            SpillProbeToolkit,
+            McpToolAccess.toLayer(SpillProbeToolkit, {
+              pull_request_read: McpToolAccess.reads(({ large }) =>
+                Effect.succeed({ diff: large ? longDiff : "short" }),
+              ),
+              t3_thread_list: McpToolAccess.reads(({ large }) =>
+                Effect.succeed({ diff: large ? longDiff : "short" }),
+              ),
+              ci_logs: McpToolAccess.reads(({ large }) =>
+                Effect.succeed({ diff: large ? longDiff : "short" }),
+              ),
+            }),
+          ),
+        ).pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provideMerge(PreviewAutomationBroker.layer),
+          Layer.provideMerge(sessionBoxLayer),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-sb-outputs-test-" }),
+          ),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+
+        const mapOnBox = (absPath: string) => path.join(agentRoot, absPath.replace(/^\/+/, ""));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const config = yield* ServerConfig.ServerConfig;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe("2026-12-30T12:00:00.000Z"));
+          yield* store.upsertBox({
+            boxId: "box-mcp-io",
+            threadId: runningThreadId,
+            projectId: ProjectId.make("project-mcp"),
+            worktreePath: path.join(tmp, "worktrees", "running"),
+            branch: "fix/ai-798",
+            instanceId: "i-mcp-running",
+            privateIp: "172.31.10.20",
+            directEndpoint: agent.url,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          yield* store.upsertBox({
+            boxId: "box-mcp-io-stopped",
+            threadId: stoppedThreadId,
+            projectId: ProjectId.make("project-mcp"),
+            worktreePath: path.join(tmp, "worktrees", "stopped"),
+            branch: "fix/ai-798",
+            instanceId: "i-mcp-stopped",
+            privateIp: null,
+            directEndpoint: null,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: nowIso,
+            stoppedAt: nowIso,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          // 1. Oversized t3_thread_list on running Session Box -> /tmp/t3-mcp-tool-output/... (0600) + Session Box notice.
+          const sbSpilled = yield* callToolFor(runningThreadId, "t3_thread_list", { large: true });
+          const sbFull = (
+            sbSpilled.structuredContent as {
+              truncated: boolean;
+              fullOutput: { path: string; bytes: number; lines: number };
+            }
+          ).fullOutput;
+          expect(sbFull.path).toMatch(
+            /^\/tmp\/t3-mcp-tool-output\/t3_thread_list-[0-9a-f-]{36}\.txt$/u,
+          );
+          expect(agent.state.fsWriteCalls.at(-1)).toMatchObject({
+            path: sbFull.path,
+            mode: "600",
+          });
+          const sbSaved = yield* fs.readFileString(mapOnBox(sbFull.path));
+          expect(decodeJsonText(sbSaved)).toEqual({ diff: longDiff });
+          expect(sbSpilled.content[0]).toMatchObject({
+            type: "text",
+            text: expect.stringContaining(
+              "The file is kept while this session machine stays running (up to 24 hours).",
+            ),
+          });
+          const hostSpillDir = path.join(config.stateDir, "mcp-tool-output");
+          expect(yield* fs.exists(hostSpillDir)).toBe(false);
+
+          // 2. Transient PUT /fs/write error on Session Box falls back to inline delivery (never unreadable mserv path).
+          agent.state.fsWriteErrorStatus = 500;
+          const sbFallbackErr = yield* callToolFor(runningThreadId, "t3_thread_list", {
+            large: true,
+          });
+          agent.state.fsWriteErrorStatus = null;
+          expect(sbFallbackErr.structuredContent).toEqual({ diff: longDiff });
+          expect(yield* fs.exists(hostSpillDir)).toBe(false);
+
+          // 3. Stopped Session Box falls back to inline delivery and NEVER wakes the box.
+          const sbFallbackStopped = yield* callToolFor(stoppedThreadId, "t3_thread_list", {
+            large: true,
+          });
+          expect(sbFallbackStopped.structuredContent).toEqual({ diff: longDiff });
+          expect(awsStartCalls).toBe(0);
+
+          // 4. Local non-Session-Box thread keeps exact local mcp-tool-output path and 24-hour notice.
+          const localSpilled = yield* callToolFor(localThreadId, "t3_thread_list", { large: true });
+          const localFull = (
+            localSpilled.structuredContent as {
+              fullOutput: { path: string; bytes: number; lines: number };
+            }
+          ).fullOutput;
+          expect(localFull.path).toMatch(/[/\\]mcp-tool-output[/\\]t3_thread_list-.*\.txt$/u);
+          expect(localSpilled.content[0]).toMatchObject({
+            type: "text",
+            text: expect.stringContaining("The file is kept for 24 hours."),
+          });
+          expect(yield* fs.exists(localFull.path)).toBe(true);
+
+          // 5. preview_snapshot: oversized spill & save=true screenshot on running box, write failure, stopped box, and local thread.
+          const oversizedSnapshot = {
+            ...snapshotResult,
+            visibleText: "line\n".repeat(4_000),
+            accessibilityTree: {
+              nodes: Array.from({ length: 2_000 }, (_, i) => ({ nodeId: `${i}` })),
+            },
+          };
+          yield* serveSnapshots("mcp-sb-preview", oversizedSnapshot);
+
+          const sbSnapSpill = yield* callToolFor(runningThreadId, "preview_snapshot", {
+            includeImage: false,
+          });
+          const sbSnapFull = (sbSnapSpill.structuredContent as { fullOutput: { path: string } })
+            .fullOutput;
+          expect(sbSnapFull.path).toMatch(
+            /^\/tmp\/t3-mcp-tool-output\/preview_snapshot-[0-9a-f-]{36}\.txt$/u,
+          );
+          expect(agent.state.fsWriteCalls.at(-1)).toMatchObject({
+            path: sbSnapFull.path,
+            mode: "600",
+          });
+          expect(
+            sbSnapSpill.content.some(
+              (block) =>
+                block.type === "text" &&
+                block.text.includes(
+                  "The file is kept while this session machine stays running (up to 24 hours).",
+                ),
+            ),
+          ).toBe(true);
+
+          // preview_snapshot(save=true) on running Session Box -> /tmp/t3-browser-artifacts/*.png (0644).
+          const sbShot = yield* callToolFor(runningThreadId, "preview_snapshot", {
+            save: true,
+            includeImage: false,
+          });
+          const sbShotPath = (sbShot.structuredContent as { screenshotPath: string })
+            .screenshotPath;
+          expect(sbShotPath).toMatch(/^\/tmp\/t3-browser-artifacts\/browser-screenshot-.*\.png$/u);
+          expect(agent.state.fsWriteCalls.at(-1)).toMatchObject({
+            path: sbShotPath,
+            mode: "644",
+          });
+          expect(yield* fs.readFileString(mapOnBox(sbShotPath))).toBe("png");
+
+          // preview_snapshot(save=true) with PUT /fs/write failure falls back to host browserArtifactsDir.
+          agent.state.fsWriteErrorStatus = 500;
+          const sbShotErr = yield* callToolFor(runningThreadId, "preview_snapshot", {
+            save: true,
+            includeImage: false,
+          });
+          agent.state.fsWriteErrorStatus = null;
+          const sbShotErrPath = (sbShotErr.structuredContent as { screenshotPath: string })
+            .screenshotPath;
+          expect(sbShotErrPath.startsWith(config.browserArtifactsDir)).toBe(true);
+          expect(yield* fs.readFileString(sbShotErrPath)).toBe("png");
+
+          // preview_snapshot(save=true) on stopped Session Box falls back to browserArtifactsDir without waking.
+          const sbShotStopped = yield* callToolFor(stoppedThreadId, "preview_snapshot", {
+            save: true,
+            includeImage: false,
+          });
+          const sbShotStoppedPath = (sbShotStopped.structuredContent as { screenshotPath: string })
+            .screenshotPath;
+          expect(sbShotStoppedPath.startsWith(config.browserArtifactsDir)).toBe(true);
+          expect(awsStartCalls).toBe(0);
+
+          // preview_snapshot(save=true) on local thread writes directly to browserArtifactsDir.
+          const localShot = yield* callToolFor(localThreadId, "preview_snapshot", {
+            save: true,
+            includeImage: false,
+          });
+          const localShotPath = (localShot.structuredContent as { screenshotPath: string })
+            .screenshotPath;
+          expect(localShotPath.startsWith(config.browserArtifactsDir)).toBe(true);
+          expect(yield* fs.readFileString(localShotPath)).toBe("png");
+        }).pipe(Effect.provide(combinedLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

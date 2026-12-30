@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
@@ -34,6 +35,11 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4Sql from "../t4/T4Sql.ts";
+import { ensureSessionBoxKeyPair } from "../t4/remote/sessionBoxConfig.ts";
+import { startMockSessionAgent } from "../t4/remote/SessionBoxMockAgent.testkit.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as T4SessionBoxStore from "../t4/remote/T4SessionBoxStore.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -1478,6 +1484,221 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(dispatched).toHaveLength(1);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "requestSecret with pasted value stages to Session Box RAM, fails cleanly when staging fails or box is stopped without waking, and leaves local threads unchanged (AI-798)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "mcp-request-secret-sb-" });
+        const keyPath = path.join(tmp, "home", ".config", "t4", "session-box-ed25519.pem");
+        const pair = ensureSessionBoxKeyPair(keyPath);
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-mcp-secret",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: path.join(tmp, "agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        let awsStartCalls = 0;
+        const sessionBoxLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => ({
+            enabled: true,
+            client: "usa-rs",
+            projects: ["*"],
+            relayProxyUrl: null,
+            previewProxyUrl: null,
+            relayIp: null,
+            idleMinutes: 10,
+            deleteStoppedAfterHours: 4,
+            snapshotRetentionDays: 30,
+            maxRunning: 10,
+            maxSnapshotBytes: 10_000_000,
+            instanceType: null,
+            pricingMode: "spot-first",
+            ed25519KeyPath: keyPath,
+            snapshotDir: path.join(tmp, "snapshots"),
+            activeIndexPath: path.join(tmp, "active"),
+            mockEndpoint: null,
+            devboxBin: "/bin/false",
+            devPortRange: null,
+            mopePublicHost: null,
+            worktreesDir: path.join(tmp, "worktrees"),
+          }),
+          awsDriver: {
+            launch: async () => ({ instanceId: "i-unused", privateIp: "172.31.10.20" }),
+            start: async () => {
+              awsStartCalls += 1;
+              return { instanceId: "i-unused", privateIp: "172.31.10.20" };
+            },
+            stop: async () => {},
+            terminate: async () => {},
+            describe: async () => ({ state: "stopped", privateIp: null }),
+          },
+          homeDir: path.join(tmp, "home"),
+          env: { HOME: path.join(tmp, "home"), T4_SECRETS_DIR: path.join(tmp, "no-ram") },
+        }).pipe(Layer.provideMerge(T4SessionBoxStore.layer), Layer.provide(T4Sql.layerMemory));
+
+        const localThreadId = ThreadId.make("thread-mcp-secret-local");
+        const stoppedThreadId = ThreadId.make("thread-mcp-secret-stopped");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [parentThreadId, makeShell({ threadId: parentThreadId, title: "SB Running" })],
+          [stoppedThreadId, makeShell({ threadId: stoppedThreadId, title: "SB Stopped" })],
+          [localThreadId, makeShell({ threadId: localThreadId, title: "Local Thread" })],
+        ]);
+        const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>(
+          [...shells.entries()].map(([tid, shell]) => [
+            tid,
+            makeProjection(shell, {
+              runs: [
+                makeRun({ id: activeRunId, ordinal: 1, status: "running", rootNodeId: taskId }),
+              ],
+            }),
+          ]),
+        );
+
+        const scopeFor = (tid: ThreadId): McpInvocationContext.McpInvocationScope => ({
+          ...makeScope(),
+          thread: {
+            ...makeScope().thread!,
+            threadId: tid,
+          },
+        });
+
+        const layer = layerService({
+          getThreadRecords: (tid) => {
+            const proj = projections.get(tid);
+            return proj !== undefined ? Effect.succeed(proj) : Effect.die(`unexpected ${tid}`);
+          },
+          getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
+          dispatch: () => Effect.succeed(emptyDispatchResult),
+        }).pipe(Layer.provideMerge(sessionBoxLayer));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const nowIso = DateTime.formatIso(now);
+
+          yield* store.upsertBox({
+            boxId: "box-mcp-secret",
+            threadId: parentThreadId,
+            projectId,
+            worktreePath: path.join(tmp, "worktrees", "running"),
+            branch: "fix/ai-798",
+            instanceId: "i-running",
+            privateIp: "172.31.10.20",
+            directEndpoint: agent.url,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          yield* store.upsertBox({
+            boxId: "box-mcp-secret-stopped",
+            threadId: stoppedThreadId,
+            projectId,
+            worktreePath: path.join(tmp, "worktrees", "stopped"),
+            branch: "fix/ai-798",
+            instanceId: "i-stopped",
+            privateIp: null,
+            directEndpoint: null,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "stopped",
+            lastActiveAt: nowIso,
+            stoppedAt: nowIso,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          // 1. Running Session Box: stages into RAM and returns /run/t4-secrets/request-secrets/<32-hex>.
+          const staged = yield* service.requestSecret(scopeFor(parentThreadId), {
+            label: "API key",
+            reason: "Auth test",
+            value: "sk-live-secret-value",
+            clientRequestId: "sb-pasted-ok",
+          });
+          expect(staged.status).toBe("saved");
+          const stagedFile = "file" in staged ? staged.file : undefined;
+          expect(stagedFile).toMatch(/^\/run\/t4-secrets\/request-secrets\/[0-9a-f]{32}$/);
+          const hex = path.basename(stagedFile!);
+          expect(agent.state.secretSyncs).toHaveLength(1);
+          expect(agent.state.secretSyncs[0]?.envFiles).toEqual({
+            [`request-secrets/${hex}`]: "sk-live-secret-value",
+          });
+
+          // 2. Running Session Box with /secrets/sync error fails cleanly with orchestration_error.
+          agent.state.secretSyncErrorStatus = 500;
+          const syncErr = yield* service
+            .requestSecret(scopeFor(parentThreadId), {
+              label: "API key 2",
+              reason: "Auth test",
+              value: "sk-live-fail-value",
+              clientRequestId: "sb-pasted-fail",
+            })
+            .pipe(Effect.flip);
+          agent.state.secretSyncErrorStatus = null;
+          expect(syncErr.code).toBe("orchestration_error");
+          expect(syncErr.message).not.toContain("sk-live-fail-value");
+
+          // 3. Stopped Session Box fails cleanly without waking the box (wakeIfStopped: false).
+          const stoppedErr = yield* service
+            .requestSecret(scopeFor(stoppedThreadId), {
+              label: "API key 3",
+              reason: "Auth test",
+              value: "sk-live-stopped-value",
+              clientRequestId: "sb-pasted-stopped",
+            })
+            .pipe(Effect.flip);
+          expect(stoppedErr.code).toBe("orchestration_error");
+          expect(awsStartCalls).toBe(0);
+
+          // 4. Local non-Session-Box thread stays unchanged and returns host file path.
+          const localRes = yield* service.requestSecret(scopeFor(localThreadId), {
+            label: "Local key",
+            reason: "Auth test",
+            value: "local-secret-value",
+            clientRequestId: "local-pasted-ok",
+          });
+          expect(localRes.status).toBe("saved");
+          const localFile = "file" in localRes ? localRes.file : undefined;
+          expect(localFile).toBeDefined();
+          expect(localFile).not.toContain("/run/t4-secrets/");
+          expect(yield* fs.readFileString(localFile!)).toBe("local-secret-value");
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("provider-run subagents are read-only to sends; delegate_task children are not", () =>

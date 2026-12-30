@@ -28,7 +28,10 @@ import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { stageMessageForSessionBox } from "./sessionBoxInboundStaging.ts";
+import {
+  needsSessionBoxInboundStaging,
+  stageMessageForSessionBox,
+} from "./sessionBoxInboundStaging.ts";
 
 const INTERRUPT_CONFIRMATION_TIMEOUT = "2 seconds";
 
@@ -452,8 +455,8 @@ export const layer: Layer.Layer<
               records: message.context?.records ?? [],
             }),
           );
-          // t4 fork (AI-796): stage both native attachments and referenced ~/artifacts onto the Session Box before steering.
-          if (message.attachments.length > 0 || steerText.includes("/artifacts/")) {
+          // t4 fork (AI-796, AI-798): stage native attachments, referenced ~/artifacts, and secret files before steering.
+          if (needsSessionBoxInboundStaging(steerText, message.attachments)) {
             const liveBoxesOpt = yield* Effect.serviceOption(
               T4SessionBoxManager.T4SessionBoxManager,
             );

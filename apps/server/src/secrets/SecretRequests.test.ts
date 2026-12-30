@@ -48,6 +48,11 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as T4Sql from "../t4/T4Sql.ts";
+import { ensureSessionBoxKeyPair } from "../t4/remote/sessionBoxConfig.ts";
+import { startMockSessionAgent } from "../t4/remote/SessionBoxMockAgent.testkit.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as T4SessionBoxStore from "../t4/remote/T4SessionBoxStore.ts";
 import * as SecretRequests from "./SecretRequests.ts";
 
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
@@ -134,6 +139,7 @@ const withService = <A, E>(
     readonly removeFails?: boolean;
     readonly failedRecords?: number;
     readonly resolver?: Layer.Layer<SecretResolver.SecretResolver>;
+    readonly sessionBoxesLayer?: Layer.Layer<T4SessionBoxManager.T4SessionBoxManager>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -223,6 +229,7 @@ const withService = <A, E>(
       layerCore,
       layerProjection,
       layerThreads,
+      ...(options.sessionBoxesLayer === undefined ? [] : [options.sessionBoxesLayer]),
     );
     const layerAll = SecretRequests.layer.pipe(Layer.provideMerge(layerDeps));
 
@@ -908,4 +915,221 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
     yield* withService(() => Effect.void, { directory });
     assert.isFalse(yield* fs.exists(file));
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "sweepExpiredFiles removes expired secrets strictly on owning running Session Boxes without waking stopped boxes or touching unrelated boxes (AI-798)",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "secret-requests-sb-reaper-" });
+      const directory = path.join(tmp, "secrets");
+      const filesDir = path.join(directory, "files");
+      const keyPath = path.join(tmp, "home", ".config", "t4", "session-box-ed25519.pem");
+      const pair = ensureSessionBoxKeyPair(keyPath);
+
+      const agentOwner = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startMockSessionAgent({
+            boxId: "box-secret-owner",
+            client: "usa-rs",
+            publicKey: pair.publicKey,
+            fsRoot: path.join(tmp, "agent-owner"),
+          }),
+        ),
+        (started) => Effect.promise(() => started.close()),
+      );
+      const agentUnrelated = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startMockSessionAgent({
+            boxId: "box-secret-other",
+            client: "usa-rs",
+            publicKey: pair.publicKey,
+            fsRoot: path.join(tmp, "agent-other"),
+          }),
+        ),
+        (started) => Effect.promise(() => started.close()),
+      );
+
+      let awsStartCalls = 0;
+      const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+        launch: async () => ({ instanceId: "i-unused", privateIp: "172.31.10.20" }),
+        start: async () => {
+          awsStartCalls += 1;
+          return { instanceId: "i-unused", privateIp: "172.31.10.20" };
+        },
+        stop: async () => {},
+        terminate: async () => {},
+        describe: async () => ({ state: "stopped", privateIp: null }),
+      };
+
+      const sessionBoxLayer = T4SessionBoxManager.layerWithOptions({
+        config: () => ({
+          enabled: true,
+          client: "usa-rs",
+          projects: ["*"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 10_000_000,
+          instanceType: null,
+          pricingMode: "spot-first",
+          ed25519KeyPath: keyPath,
+          snapshotDir: path.join(tmp, "snapshots"),
+          activeIndexPath: path.join(tmp, "active"),
+          mockEndpoint: null,
+          devboxBin: "/bin/false",
+          devPortRange: null,
+          mopePublicHost: null,
+          worktreesDir: path.join(tmp, "worktrees"),
+        }),
+        awsDriver,
+        homeDir: path.join(tmp, "home"),
+        secretsDir: directory,
+        env: { HOME: path.join(tmp, "home"), T4_SECRETS_DIR: path.join(tmp, "no-ram") },
+      }).pipe(Layer.provideMerge(T4SessionBoxStore.layer), Layer.provide(T4Sql.layerMemory));
+
+      yield* Effect.gen(function* () {
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const nowIso = DateTime.formatIso(now);
+        const ownerThread = ThreadId.make("thread:sb-reaper-owner");
+        const stoppedThread = ThreadId.make("thread:sb-reaper-stopped");
+        const otherThread = ThreadId.make("thread:sb-reaper-other");
+
+        for (const [boxId, tid, state, endpoint] of [
+          ["box-secret-owner", ownerThread, "running", agentOwner.url],
+          ["box-secret-stopped", stoppedThread, "stopped", null],
+          ["box-secret-other", otherThread, "running", agentUnrelated.url],
+        ] as const) {
+          yield* store.upsertBox({
+            boxId,
+            threadId: tid,
+            projectId,
+            worktreePath: path.join(tmp, "worktrees", boxId),
+            branch: "fix/ai-798",
+            instanceId: `i-${boxId}`,
+            privateIp: "172.31.10.20",
+            directEndpoint: endpoint,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state,
+            lastActiveAt: nowIso,
+            stoppedAt: state === "stopped" ? nowIso : null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+
+        // Answer a file card on the stopped Session Box: must stay fast and never wake the box.
+        const mgrLayer = Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mgr);
+        const answeredFile = yield* withService(
+          ({ service, dispatched }) =>
+            Effect.gen(function* () {
+              yield* service.answer({
+                threadId: stoppedThread,
+                turnItemId,
+                answer: { type: "save", secret: "stopped-box-secret" },
+              });
+              const recordCmd = dispatched.find((cmd) => cmd.type === "secret_request.record");
+              assert.isDefined(recordCmd);
+              const wakeText =
+                recordCmd?.type === "secret_request.record" ? (recordCmd.wake?.text ?? "") : "";
+              const match = /([0-9a-f]{32})/.exec(wakeText);
+              assert.isNotNull(match);
+              return match![1]!;
+            }),
+          {
+            threadId: stoppedThread,
+            delivery: "file",
+            directory,
+            sessionBoxesLayer: mgrLayer,
+          },
+        );
+        assert.equal(awsStartCalls, 0);
+
+        // Save two pasted secrets: one for ownerThread (to expire) and one for otherThread (unrelated).
+        const expiredFile = yield* withService(
+          ({ service }) =>
+            service.savePasted({
+              threadId: ownerThread,
+              requestNamespace: "session-a",
+              requestKey: "expire-me",
+              value: "expiring-value",
+            }),
+          { directory, sessionBoxesLayer: mgrLayer },
+        );
+        const expiredHex = path.basename(expiredFile);
+        const partialFile = path.join(filesDir, `${expiredHex}.partial`);
+        yield* fs.writeFileString(partialFile, "partial-leftover");
+
+        // Stage expiredHex onto running box-secret-owner and record answeredFile on stopped box-secret-stopped.
+        yield* mgr.stageSecretFilesForThread(ownerThread, [expiredHex], null, {
+          secretsDir: directory,
+        });
+        yield* mgr.setSessionMetadata(stoppedThread, {
+          stagedRequestSecretFiles: [answeredFile],
+        });
+        const ownerSyncsBeforeReap = agentOwner.state.secretSyncs.length;
+        const otherSyncsBeforeReap = agentUnrelated.state.secretSyncs.length;
+
+        // Advance TestClock past 24h TTL while running owner box returns 503 transiently:
+        // host files are deleted, stopped box metadata is pruned without waking, and running
+        // owner box retains metadata so the next sweep retries and delivers the `null` removal.
+        const { mtime: partialMtime } = yield* fs.stat(partialFile);
+        yield* TestClock.setTime(
+          Option.getOrThrow(partialMtime).getTime() + SECRET_FILE_TTL_MS + 1000,
+        );
+        agentOwner.state.secretSyncErrorStatus = 503;
+        yield* withService(() => Effect.void, { directory, sessionBoxesLayer: mgrLayer });
+        agentOwner.state.secretSyncErrorStatus = null;
+
+        assert.isFalse(yield* fs.exists(expiredFile));
+        assert.isFalse(yield* fs.exists(partialFile));
+        assert.isFalse(yield* fs.exists(path.join(filesDir, answeredFile)));
+        assert.equal(agentOwner.state.secretSyncs.length, ownerSyncsBeforeReap);
+        assert.equal(agentUnrelated.state.secretSyncs.length, otherSyncsBeforeReap);
+        assert.equal(awsStartCalls, 0);
+
+        const ownerMetaAfter503 = JSON.parse(
+          (yield* store.getByBoxId("box-secret-owner"))?.sessionMetadataJson ?? "{}",
+        ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+        const stoppedMeta = JSON.parse(
+          (yield* store.getByBoxId("box-secret-stopped"))?.sessionMetadataJson ?? "{}",
+        ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+        assert.deepEqual(ownerMetaAfter503.stagedRequestSecretFiles, [expiredHex]);
+        assert.isUndefined(stoppedMeta.stagedRequestSecretFiles);
+
+        // Next sweep sees no files left on host, reconciles tracked metadata against missing host files,
+        // delivers `null` strictly to box-secret-owner, prunes metadata, and never touches unrelated box.
+        yield* withService(() => Effect.void, { directory, sessionBoxesLayer: mgrLayer });
+        assert.equal(agentOwner.state.secretSyncs.length, ownerSyncsBeforeReap + 1);
+        assert.deepEqual(agentOwner.state.secretSyncs.at(-1)?.envFiles, {
+          [`request-secrets/${expiredHex}`]: null,
+        });
+        assert.equal(agentUnrelated.state.secretSyncs.length, otherSyncsBeforeReap);
+        assert.equal(awsStartCalls, 0);
+
+        const ownerMetaAfterRetry = JSON.parse(
+          (yield* store.getByBoxId("box-secret-owner"))?.sessionMetadataJson ?? "{}",
+        ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+        assert.isUndefined(ownerMetaAfterRetry.stagedRequestSecretFiles);
+      }).pipe(Effect.provide(sessionBoxLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

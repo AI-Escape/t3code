@@ -3932,4 +3932,855 @@ exit 0
         }).pipe(Effect.provide(Layer.mergeAll(replayRuntime, managerLayer, replayDb)));
       }),
   );
+
+  it.effect(
+    "stages and rewrites request_secret / pasted secret paths across turn start, live steer, runtime-request responses, handoff replay, two-box forwarding, Box->local reverse rewrite, and leaves local threads unchanged (AI-798)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-ai798-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const keyPath = NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem");
+        const pair = ensureSessionBoxKeyPair(keyPath);
+
+        const agentA = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai798-a",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "agent-a"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentB = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai798-b",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "agent-b"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentC = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai798-c",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "agent-c"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentHandoff = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai798-handoff",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "agent-handoff"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const wtA = NodePath.join(tmp, "wt-a");
+        const wtB = NodePath.join(tmp, "wt-b");
+        const wtC = NodePath.join(tmp, "wt-c");
+        const wtHandoff = NodePath.join(tmp, "wt-handoff");
+        const wtLocal = NodePath.join(tmp, "wt-local");
+        for (const wt of [wtA, wtB, wtC, wtHandoff, wtLocal]) {
+          NodeFS.mkdirSync(wt, { recursive: true });
+        }
+
+        const serverConfigLayer = ServerConfig.layerTest(tmp, { prefix: "t4-ai798-cfg-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => ({
+            enabled: true,
+            client: "usa-rs",
+            projects: ["*"],
+            relayProxyUrl: null,
+            previewProxyUrl: null,
+            relayIp: null,
+            idleMinutes: 10,
+            deleteStoppedAfterHours: 4,
+            snapshotRetentionDays: 30,
+            maxRunning: 10,
+            maxSnapshotBytes: 10_000_000,
+            instanceType: null,
+            pricingMode: "spot-first",
+            ed25519KeyPath: keyPath,
+            snapshotDir: NodePath.join(tmp, "snapshots"),
+            activeIndexPath: NodePath.join(tmp, "active"),
+            mockEndpoint: null,
+            devboxBin: "/bin/false",
+            devPortRange: null,
+            mopePublicHost: null,
+            worktreesDir: tmp,
+          }),
+          homeDir,
+          env: { HOME: homeDir, T4_SECRETS_DIR: NodePath.join(tmp, "missing-ram") },
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(T4SessionBoxStore.layer), Layer.provide(T4Sql.layerMemory));
+
+        const codexInstanceId = ProviderInstanceId.make("codex");
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+
+        let failCodexOpen = false;
+        const deliveredByThread = new Map<string, Array<string>>();
+        const recordDelivery = (tid: string, text: string) => {
+          const list = deliveredByThread.get(tid) ?? [];
+          list.push(text);
+          deliveredByThread.set(tid, list);
+        };
+        const makeFakeAdapter = (
+          instanceId: ProviderInstanceId,
+          driver: ProviderDriverKind,
+          capabilities: typeof CodexProviderCapabilities | typeof ClaudeProviderCapabilities,
+        ): ProviderAdapter.ProviderAdapter["Service"] => ({
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(capabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (openInput) =>
+            Effect.gen(function* () {
+              if (driver === codexDriver && failCodexOpen) {
+                return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver,
+                  providerSessionId: openInput.providerSessionId,
+                  cause: "simulated transient Box A disconnect",
+                });
+              }
+              const now = yield* DateTime.now;
+              return {
+                instanceId,
+                driver,
+                providerSessionId: openInput.providerSessionId,
+                providerSession: makeProviderSession(openInput.providerSessionId, now, {
+                  status: "ready",
+                  ...(openInput.runtimePolicy.cwd === null
+                    ? {}
+                    : { cwd: openInput.runtimePolicy.cwd }),
+                  model: openInput.modelSelection.model,
+                  capabilities,
+                }),
+                events: Stream.never,
+                ensureThread: (threadInput) => {
+                  const existing = threadInput.existingProviderThread;
+                  const thread: OrchestrationV2ProviderThread = {
+                    id:
+                      existing?.id ??
+                      ProviderThreadId.make(
+                        `provider-thread:ai798-${driver}-${threadInput.threadId}`,
+                      ),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: openInput.providerSessionId,
+                    appThreadId: threadInput.threadId,
+                    ownerNodeId: existing?.ownerNodeId ?? null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native-${driver}-${threadInput.threadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "active",
+                    firstRunOrdinal: existing?.firstRunOrdinal ?? 1,
+                    lastRunOrdinal: existing?.lastRunOrdinal ?? 1,
+                    handoffIds: existing?.handoffIds ?? [],
+                    forkedFrom: existing?.forkedFrom ?? null,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                  };
+                  return Effect.succeed(thread);
+                },
+                resumeThread: (threadInput) =>
+                  Effect.succeed({
+                    ...threadInput.providerThread,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native-${driver}-${threadInput.providerThread.appThreadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                  }),
+                startTurn: (turnInput) =>
+                  Effect.sync(() => {
+                    recordDelivery(turnInput.threadId, turnInput.message.text);
+                    return {
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `turn-${driver}-${turnInput.message.messageId}`,
+                        strength: "strong",
+                      },
+                    };
+                  }),
+                steerTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.void,
+                unloadThread: () => Effect.void,
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+                forkThread: () => Effect.die("unused"),
+              } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
+            }),
+        });
+
+        const replayDb = SqlitePersistence.layerMemory;
+        const replayRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "t4-sb-ai798" },
+          ProviderAdapterRegistry.layerFromAdapters([
+            makeFakeAdapter(codexInstanceId, codexDriver, CodexProviderCapabilities),
+            makeFakeAdapter(claudeInstanceId, claudeDriver, ClaudeProviderCapabilities),
+          ]),
+          {
+            databaseLayer: replayDb,
+            runEffectWorker: false,
+            settings: {
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+              },
+            },
+          },
+        );
+
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          const filesDir = NodePath.join(config.secretsDir, "files");
+          NodeFS.mkdirSync(filesDir, { recursive: true, mode: 0o700 });
+          const hexSingle = "11111111111111111111111111111111";
+          const hexField1 = "22222222222222222222222222222222";
+          const hexField2 = "33333333333333333333333333333333";
+          const hexHandoff = "44444444444444444444444444444444";
+          const hexForward = "55555555555555555555555555555555";
+          const hexExpired = "99999999999999999999999999999999";
+          const hexSymlink = "abababababababababababababababab";
+
+          const writeSecret = (hex: string, val: string) => {
+            const p = NodePath.join(filesDir, hex);
+            NodeFS.writeFileSync(p, val, { mode: 0o600 });
+            return p;
+          };
+          const hostSingle = writeSecret(hexSingle, "val-single-secret");
+          const hostField1 = writeSecret(hexField1, "val-field-1");
+          const hostField2 = writeSecret(hexField2, "val-field-2");
+          const hostHandoff = writeSecret(hexHandoff, "val-handoff-secret");
+          const hostForward = writeSecret(hexForward, "val-forward-secret");
+          const hostExpired = NodePath.join(filesDir, hexExpired);
+          const outsideTarget = NodePath.join(tmp, "outside-secret-link.txt");
+          NodeFS.writeFileSync(outsideTarget, "do-not-follow", "utf8");
+          NodeFS.symlinkSync(outsideTarget, NodePath.join(filesDir, hexSymlink));
+
+          const remoteOf = (hex: string) => `/run/t4-secrets/request-secrets/${hex}`;
+
+          const threadA = ThreadId.make("thread:ai798-box-a");
+          const threadB = ThreadId.make("thread:ai798-box-b");
+          const threadC = ThreadId.make("thread:ai798-box-c");
+          const threadHandoff = ThreadId.make("thread:ai798-handoff");
+          const threadLocal = ThreadId.make("thread:ai798-local");
+
+          for (const [boxId, tid, wt, endpoint] of [
+            ["box-ai798-a", threadA, wtA, agentA.url],
+            ["box-ai798-b", threadB, wtB, agentB.url],
+            ["box-ai798-c", threadC, wtC, agentC.url],
+            ["box-ai798-handoff", threadHandoff, wtHandoff, agentHandoff.url],
+          ] as const) {
+            yield* store.upsertBox({
+              boxId,
+              threadId: tid,
+              projectId: "project:ai798",
+              worktreePath: wt,
+              branch: "fix/ai-798",
+              instanceId: `i-${boxId}`,
+              privateIp: "172.31.10.99",
+              directEndpoint: endpoint,
+              az: null,
+              instanceType: null,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              stoppedAt: null,
+              hibernatedAt: null,
+              terminatedAt: null,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              sessionMetadataJson: null,
+              attachedThreadsJson: null,
+              error: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+          // Keep attachThreadToWorktree exercised via subagent thread on Box A as well.
+          const subagentThread = ThreadId.make("thread:ai798-subagent");
+          yield* mgr.attachThreadToWorktree({ threadId: subagentThread, worktreePath: wtA });
+          expect((yield* mgr.getBoxForThread(subagentThread))?.boxId).toBe("box-ai798-a");
+
+          const createThread = (tid: ThreadId, worktreePath: string) =>
+            orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`cmd:create:${tid}`),
+              threadId: tid,
+              projectId: ProjectId.make("project:ai798"),
+              title: `Thread ${tid}`,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "fix/ai-798",
+              worktreePath,
+              createdBy: "user",
+              creationSource: "web",
+            });
+
+          const drainAll = () =>
+            worker
+              .drain()
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr),
+                Effect.provideService(ServerConfig.ServerConfig, config),
+                Effect.provide(NodeServices.layer),
+              );
+
+          // 1. Single-field + multi-field request_secret answer notices on Box A turn start.
+          yield* createThread(threadA, wtA);
+          const singleNotice = `The user entered "API key". It is in the file ${hostSingle}: read it inside your commands, e.g. VALUE="$(cat ${hostSingle})", and never print it. The file is deleted after 24 hours.`;
+          const multiNotice = `The user entered "Creds". Each value is in its own file:\n- client_id: ${hostField1}\n- client_secret: ${hostField2}\nMissing ref: ${hostExpired}\nRead them inside your commands.`;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:a-turn1"),
+            threadId: threadA,
+            messageId: MessageId.make("msg:a-turn1"),
+            text: `${singleNotice}\n\n${multiNotice}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* drainAll();
+
+          const deliveredA = deliveredByThread.get(threadA)?.[0] ?? "";
+          expect(deliveredA).toContain(`It is in the file ${remoteOf(hexSingle)}:`);
+          expect(deliveredA).toContain(`VALUE="$(cat ${remoteOf(hexSingle)})"`);
+          expect(deliveredA).toContain(`- client_id: ${remoteOf(hexField1)}`);
+          expect(deliveredA).toContain(`- client_secret: ${remoteOf(hexField2)}`);
+          expect(deliveredA).not.toContain(hostSingle);
+          expect(deliveredA).not.toContain(hostField1);
+          expect(deliveredA).not.toContain(hostField2);
+          expect(deliveredA).toContain("[Session Box secret staging notice]");
+          expect(deliveredA).toContain(hexExpired);
+          expect(deliveredA).not.toContain("val-single-secret");
+          expect(agentA.state.secretSyncs.at(-1)?.envFiles).toEqual({
+            [`request-secrets/${hexSingle}`]: "val-single-secret",
+            [`request-secrets/${hexField1}`]: "val-field-1",
+            [`request-secrets/${hexField2}`]: "val-field-2",
+          });
+          expect(agentB.state.secretSyncs).toHaveLength(0);
+          expect(agentC.state.secretSyncs).toHaveLength(0);
+
+          // 2. Parent-to-child secret path forwarding across TWO Session Boxes (Box A -> Box B, never Box C).
+          yield* createThread(threadB, wtB);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:b-forward"),
+            threadId: threadB,
+            messageId: MessageId.make("msg:b-forward"),
+            text: `Use token at ${remoteOf(hexForward)} from parent Box A.`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* drainAll();
+
+          const deliveredB = deliveredByThread.get(threadB)?.[0] ?? "";
+          expect(deliveredB).toContain(`Use token at ${remoteOf(hexForward)} from parent Box A.`);
+          expect(deliveredB).not.toContain(hostForward);
+          expect(deliveredB).not.toContain("[Session Box secret staging notice]");
+          expect(agentB.state.secretSyncs).toHaveLength(1);
+          expect(agentB.state.secretSyncs[0]?.envFiles).toEqual({
+            [`request-secrets/${hexForward}`]: "val-forward-secret",
+          });
+          expect(agentC.state.secretSyncs).toHaveLength(0);
+
+          // 3. Session Box -> local mserv thread reverse rewrite + normal local thread unchanged + symlink/missing untouched.
+          yield* createThread(threadLocal, wtLocal);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:local-forward"),
+            threadId: threadLocal,
+            messageId: MessageId.make("msg:local-forward"),
+            text: `Forwarded ${remoteOf(hexForward)}, local ${hostSingle}, symlink ${remoteOf(hexSymlink)}, expired ${remoteOf(hexExpired)}.`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* drainAll();
+
+          const deliveredLocal = deliveredByThread.get(threadLocal)?.[0] ?? "";
+          expect(deliveredLocal).toContain(
+            `Forwarded ${hostForward}, local ${hostSingle}, symlink ${remoteOf(hexSymlink)}, expired ${remoteOf(hexExpired)}.`,
+          );
+          expect(deliveredLocal).not.toContain(remoteOf(hexForward));
+          expect(agentC.state.secretSyncs).toHaveLength(0);
+
+          // 4. Undelivered handoff replay (Codex Run 1 fails openSession -> switches to Claude):
+          //    stages secret file onto Box A AND rewrites paths in handoff history messages.
+          failCodexOpen = true;
+          yield* createThread(threadHandoff, wtHandoff);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:handoff-turn1"),
+            threadId: threadHandoff,
+            messageId: MessageId.make("msg:handoff-turn1"),
+            text: `The user entered "Handoff key". It is in the file ${hostHandoff}: read it.`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* drainAll();
+          for (let i = 0; i < 12; i += 1) {
+            yield* TestClock.adjust("10 minutes");
+            yield* drainAll();
+          }
+          expect((yield* orchestrator.getThreadProjection(threadHandoff)).runs[0]?.status).toBe(
+            "failed",
+          );
+          expect(deliveredByThread.get(threadHandoff)).toBeUndefined();
+
+          failCodexOpen = false;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:handoff-turn2"),
+            threadId: threadHandoff,
+            messageId: MessageId.make("msg:handoff-turn2"),
+            text: "continue with Claude",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: claudeInstanceId, model: "claude-haiku-5-5" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* drainAll();
+
+          const deliveredHandoff = deliveredByThread.get(threadHandoff)?.[0] ?? "";
+          expect(deliveredHandoff).toContain(remoteOf(hexHandoff));
+          expect(deliveredHandoff).not.toContain(hostHandoff);
+          expect(agentHandoff.state.secretSyncs.at(-1)?.envFiles).toEqual({
+            [`request-secrets/${hexHandoff}`]: "val-handoff-secret",
+          });
+          // Canonical persisted handoff keeps original host path in DB.
+          const persistedHandoff = (yield* orchestrator.getThreadProjection(threadHandoff))
+            .contextHandoffs[0];
+          expect(
+            persistedHandoff?.history?.messages.some((m) => m.text.includes(hostHandoff)),
+          ).toBe(true);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              replayRuntime,
+              serverConfigLayer,
+              managerLayer,
+              replayDb,
+              NodeServices.layer,
+            ),
+          ),
+        );
+
+        // 5. Live steer & live runtime-request responses (user_input answers + approval feedback)
+        //    stage & rewrite secret paths and report missing files.
+        const { layerAll: layerPersistence } = makePersistenceLayers();
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const projStore = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const sbStore = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowUtc = DateTime.makeUnsafe(BASE_TIME_MS);
+          const nowIso = DateTime.formatIso(nowUtc);
+
+          const filesDir = NodePath.join(config.secretsDir, "files");
+          NodeFS.mkdirSync(filesDir, { recursive: true, mode: 0o700 });
+          const hexSteer = "66666666666666666666666666666666";
+          const hexAnswer = "77777777777777777777777777777777";
+          const hexFeedback = "88888888888888888888888888888888";
+          const hexMissing = "99999999999999999999999999999999";
+          const hostSteer = NodePath.join(filesDir, hexSteer);
+          const hostAnswer = NodePath.join(filesDir, hexAnswer);
+          const hostFeedback = NodePath.join(filesDir, hexFeedback);
+          const hostMissing = NodePath.join(filesDir, hexMissing);
+          NodeFS.writeFileSync(hostSteer, "val-steer-live", { mode: 0o600 });
+          NodeFS.writeFileSync(hostAnswer, "val-answer-live", { mode: 0o600 });
+          NodeFS.writeFileSync(hostFeedback, "val-feedback-live", { mode: 0o600 });
+          const remoteOf = (hex: string) => `/run/t4-secrets/request-secrets/${hex}`;
+
+          const ctrlThreadId = ThreadId.make("thread:ai798-ctrl");
+          const ctrlSessionId = ProviderSessionId.make("session:ai798-ctrl");
+          const ctrlProviderThreadId = ProviderThreadId.make("pthread:ai798-ctrl");
+          const ctrlRunId = RunId.make("run:ai798-ctrl");
+          const ctrlAttemptId = RunAttemptId.make("attempt:ai798-ctrl");
+          const ctrlProviderTurnId = ProviderTurnId.make("pturn:ai798-ctrl");
+          const ctrlNodeId = NodeId.make("node:ai798-ctrl");
+          const steerMsgId = MessageId.make("msg:ai798-steer");
+          const answerReqId = RuntimeRequestId.make("req:ai798-answer");
+          const feedbackReqId = RuntimeRequestId.make("req:ai798-feedback");
+          const ctrlModelSelection = { instanceId: codexInstanceId, model: "gpt-6" };
+
+          yield* sbStore.upsertBox({
+            boxId: "box-ai798-a",
+            threadId: ctrlThreadId,
+            projectId: "project:ai798",
+            worktreePath: wtA,
+            branch: "fix/ai-798",
+            instanceId: "i-box-ai798-a",
+            privateIp: "172.31.10.99",
+            directEndpoint: agentA.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          const common = { threadId: ctrlThreadId, occurredAt: nowUtc };
+          const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-thread"),
+              type: "thread.created",
+              payload: {
+                id: ctrlThreadId,
+                projectId: ProjectId.make("project:ai798"),
+                title: "AI-798 ctrl thread",
+                providerInstanceId: codexInstanceId,
+                modelSelection: ctrlModelSelection,
+                createdBy: "user",
+                creationSource: "web",
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: "fix/ai-798",
+                worktreePath: wtA,
+                activeProviderThreadId: ctrlProviderThreadId,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: ctrlThreadId,
+                },
+                forkedFrom: null,
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-pthread"),
+              type: "provider-thread.updated",
+              payload: {
+                id: ctrlProviderThreadId,
+                driver: codexDriver,
+                providerInstanceId: codexInstanceId,
+                providerSessionId: ctrlSessionId,
+                appThreadId: ctrlThreadId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver: codexDriver,
+                  nativeId: "nat-ctrl",
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-run"),
+              type: "run.created",
+              payload: {
+                id: ctrlRunId,
+                threadId: ctrlThreadId,
+                ordinal: 1,
+                providerInstanceId: codexInstanceId,
+                modelSelection: ctrlModelSelection,
+                providerThreadId: ctrlProviderThreadId,
+                userMessageId: steerMsgId,
+                rootNodeId: ctrlNodeId,
+                activeAttemptId: ctrlAttemptId,
+                status: "running",
+                requestedAt: nowUtc,
+                startedAt: nowUtc,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-attempt"),
+              type: "run-attempt.created",
+              payload: {
+                id: ctrlAttemptId,
+                runId: ctrlRunId,
+                attemptOrdinal: 1,
+                rootNodeId: ctrlNodeId,
+                providerInstanceId: codexInstanceId,
+                providerThreadId: ctrlProviderThreadId,
+                providerTurnId: ctrlProviderTurnId,
+                reason: "initial",
+                status: "running",
+                startedAt: nowUtc,
+                completedAt: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-pturn"),
+              type: "provider-turn.updated",
+              payload: {
+                id: ctrlProviderTurnId,
+                providerThreadId: ctrlProviderThreadId,
+                nodeId: ctrlNodeId,
+                runAttemptId: ctrlAttemptId,
+                nativeTurnRef: { driver: codexDriver, nativeId: "nat-turn", strength: "strong" },
+                ordinal: 1,
+                status: "running",
+                startedAt: nowUtc,
+                completedAt: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-msg"),
+              type: "message.updated",
+              payload: {
+                id: steerMsgId,
+                threadId: ctrlThreadId,
+                runId: ctrlRunId,
+                nodeId: ctrlNodeId,
+                role: "user",
+                text: `Use pasted key ${hostSteer} (expired: ${hostMissing})`,
+                attachments: [],
+                streaming: false,
+                createdBy: "user",
+                creationSource: "web",
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-req1"),
+              type: "runtime-request.updated",
+              payload: {
+                id: answerReqId,
+                nodeId: ctrlNodeId,
+                providerTurnId: ctrlProviderTurnId,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "resolved",
+                responseCapability: { type: "live", providerSessionId: ctrlSessionId },
+                createdAt: nowUtc,
+                resolvedAt: nowUtc,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ev:ai798-ctrl-req2"),
+              type: "runtime-request.updated",
+              payload: {
+                id: feedbackReqId,
+                nodeId: ctrlNodeId,
+                providerTurnId: ctrlProviderTurnId,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "resolved",
+                responseCapability: { type: "live", providerSessionId: ctrlSessionId },
+                createdAt: nowUtc,
+                resolvedAt: nowUtc,
+              },
+            },
+          ];
+          yield* eventSink.write({ events });
+
+          const capturedSteers: Array<string> = [];
+          const capturedResponses: Array<{
+            readonly feedback?: string;
+            readonly answers?: ProviderUserInputAnswers;
+          }> = [];
+          const fakeCtrlSession: ProviderAdapter.ProviderAdapterSessionRuntime = {
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            providerSessionId: ctrlSessionId,
+            providerSession: makeProviderSession(ctrlSessionId, nowUtc, { status: "ready" }),
+            events: Stream.empty,
+            ensureThread: () => Effect.die("unused"),
+            resumeThread: () => Effect.die("unused"),
+            startTurn: () => Effect.die("unused"),
+            steerTurn: (steerInput) =>
+              Effect.sync(() => {
+                capturedSteers.push(steerInput.message.text);
+              }),
+            interruptTurn: () => Effect.void,
+            respondToRuntimeRequest: (reqInput) =>
+              Effect.sync(() => {
+                capturedResponses.push({
+                  ...(reqInput.feedback === undefined ? {} : { feedback: reqInput.feedback }),
+                  ...(reqInput.answers === undefined ? {} : { answers: reqInput.answers }),
+                });
+              }),
+            unloadThread: () => Effect.void,
+            readThreadSnapshot: () => Effect.die("unused"),
+            rollbackThread: () => Effect.die("unused"),
+            forkThread: () => Effect.die("unused"),
+          };
+          const layerSessions = Layer.succeed(
+            ProviderSessionManager.ProviderSessionManagerV2,
+            ProviderSessionManager.ProviderSessionManagerV2.of({
+              shutdown: Effect.void,
+              checkCompatible: () => Effect.void,
+              open: () => Effect.die("unused"),
+              get: (id) =>
+                Effect.succeed(id === ctrlSessionId ? Option.some(fakeCtrlSession) : Option.none()),
+              isLive: () => Effect.succeed(true),
+              ownsMcpCredential: () => Effect.succeed(false),
+              close: () => Effect.void,
+              closeInstance: () => Effect.void,
+              release: () => Effect.void,
+              detach: () => Effect.void,
+              otherWorkingThreads: () => Effect.succeed([]),
+              releaseUnlessBusy: () => Effect.succeed(true),
+              holdForTurnStart: (_input, effect) => effect,
+              forgetLoadedProviderThread: () => Effect.void,
+              subscribePromptSuggestion: () => Stream.empty,
+            }),
+          );
+          const ctrlServicesLayer = Layer.merge(
+            ProviderTurnControlService.layer,
+            RuntimeRequestService.layer,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ProjectionStore.ProjectionStoreV2, projStore),
+                Layer.succeed(EventSink.EventSinkV2, eventSink),
+                layerSessions,
+                McpAppModelContext.layerEmpty,
+                Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mgr),
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                NodeServices.layer,
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+            const runtimeRequests = yield* RuntimeRequestService.RuntimeRequestServiceV2;
+
+            yield* control.steer({
+              threadId: ctrlThreadId,
+              providerSessionId: ctrlSessionId,
+              providerThreadId: ctrlProviderThreadId,
+              providerTurnId: ctrlProviderTurnId,
+              messageId: steerMsgId,
+            });
+            expect(capturedSteers).toHaveLength(1);
+            expect(capturedSteers[0]).toContain(remoteOf(hexSteer));
+            expect(capturedSteers[0]).not.toContain(hostSteer);
+            expect(capturedSteers[0]).toContain("[Session Box secret staging notice]");
+            expect(capturedSteers[0]).toContain(hexMissing);
+            expect(agentA.state.secretSyncs.at(-1)?.envFiles).toEqual({
+              [`request-secrets/${hexSteer}`]: "val-steer-live",
+            });
+
+            yield* runtimeRequests.respond({
+              threadId: ctrlThreadId,
+              providerSessionId: ctrlSessionId,
+              requestId: answerReqId,
+              answers: {
+                q1: `Read ${hostAnswer}`,
+                q2: [`Missing ${hostMissing}`],
+              },
+            });
+            expect(capturedResponses).toHaveLength(1);
+            expect(capturedResponses[0]?.answers?.q1).toBe(`Read ${remoteOf(hexAnswer)}`);
+            expect(capturedResponses[0]?.answers?.q2).toEqual([
+              `Missing ${hostMissing}`,
+              expect.stringContaining(hexMissing),
+            ]);
+            expect(agentA.state.secretSyncs.at(-1)?.envFiles).toEqual({
+              [`request-secrets/${hexAnswer}`]: "val-answer-live",
+            });
+
+            yield* runtimeRequests.respond({
+              threadId: ctrlThreadId,
+              providerSessionId: ctrlSessionId,
+              requestId: feedbackReqId,
+              decision: "decline",
+              feedback: `Use ${hostFeedback} instead of ${hostMissing}`,
+            });
+            expect(capturedResponses).toHaveLength(2);
+            expect(capturedResponses[1]?.feedback).toContain(remoteOf(hexFeedback));
+            expect(capturedResponses[1]?.feedback).not.toContain(hostFeedback);
+            expect(capturedResponses[1]?.feedback).toContain(hexMissing);
+            expect(agentA.state.secretSyncs.at(-1)?.envFiles).toEqual({
+              [`request-secrets/${hexFeedback}`]: "val-feedback-live",
+            });
+          }).pipe(Effect.provide(ctrlServicesLayer));
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(Layer.fresh(layerPersistence), serverConfigLayer, managerLayer),
+          ),
+        );
+      }),
+  );
 });

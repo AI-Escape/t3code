@@ -118,6 +118,7 @@ import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 import * as PullRequestsHandlers from "./toolkits/pullRequests/handlers.ts";
 import * as T4Handlers from "./toolkits/t4/handlers.ts";
 import { T4Toolkit } from "./toolkits/t4/tools.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as ToolCallLog from "../t4/toolCallLog.ts";
 import * as T4Store from "../t4/T4Store.ts";
 import * as ToolSearchHandlers from "./toolkits/toolSearch/handlers.ts";
@@ -726,6 +727,7 @@ const screenshotSiteSlug = (rawUrl: string): string => {
 const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
   pageUrl: string,
   data: Uint8Array,
+  threadId?: string,
 ) {
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -734,6 +736,28 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
   const random = yield* SecureRandom.SecureRandom;
   const unique = (yield* random.uuidV4()).slice(0, 8);
   const fileName = `browser-screenshot-${screenshotSiteSlug(pageUrl)}-${millis.toString(36)}-${unique}.png`;
+
+  if (threadId !== undefined) {
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const staged = yield* boxesOpt.value.stageTempToolFile(threadId, {
+        subDir: "t3-browser-artifacts",
+        fileName,
+        content: data,
+        mode: 0o644,
+      });
+      if (staged.isSessionBox) {
+        if (staged.remotePath !== null) {
+          return staged.remotePath;
+        }
+        yield* Effect.logWarning(
+          "Could not stage preview screenshot onto Session Box; falling back to host browserArtifactsDir",
+          { threadId, fileName },
+        );
+      }
+    }
+  }
+
   const screenshotPath = path.join(config.browserArtifactsDir, fileName);
   yield* fileSystem.makeDirectory(config.browserArtifactsDir, { recursive: true }).pipe(
     Effect.andThen(fileSystem.writeFile(screenshotPath, data)),
@@ -835,6 +859,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
   const server = yield* McpServer.McpServer;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const capturedSessionBoxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
   const saveServices = yield* Effect.context<
     ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path | SecureRandom.SecureRandom
   >();
@@ -863,6 +888,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
           fiber.context,
           McpInvocationContext.McpInvocationContext,
         );
+        const liveBoxesOpt = Context.getOption(
+          fiber.context,
+          T4SessionBoxManager.T4SessionBoxManager,
+        );
+        const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
         return built.handle("preview_snapshot", payload).pipe(
           Stream.unwrap,
           Stream.run(Sink.last()),
@@ -902,6 +932,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                       fullScreenshot
                         ? new Uint8Array(Buffer.from(fullScreenshot.data, "base64"))
                         : png,
+                      invocation.thread?.threadId,
                     )
                   : undefined;
               // Providers replay images on later requests, and some reject them; include images only when requested.
@@ -980,7 +1011,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                   LargeToolOutput.inlineToolOutputBytes(unbounded()) > maximum);
               if (!needsFile) return inline;
 
-              const fullOutput = yield* LargeToolOutput.saveFullToolOutput(tool.name, metadata);
+              const fullOutput = yield* LargeToolOutput.saveFullToolOutput(
+                tool.name,
+                metadata,
+                invocation.thread?.threadId,
+              );
               if (fullOutput === undefined) return unbounded();
               let preview = formatSnapshot(bounded, fullOutput);
               const bytes = LargeToolOutput.inlineToolOutputBytes(preview);
@@ -994,6 +1029,9 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
             }),
           ),
           Effect.provide(saveServices),
+          Option.isSome(boxesOpt)
+            ? Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxesOpt.value)
+            : (effect) => effect,
           Effect.matchCauseEffect({
             onFailure: previewSnapshotFailure,
             onSuccess: Effect.succeed,
@@ -1628,6 +1666,7 @@ const withToolOutputSpill = Effect.fn("McpHttpServer.withToolOutputSpill")(funct
   const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
   const path = yield* Effect.serviceOption(Path.Path);
   const random = yield* Effect.serviceOption(SecureRandom.SecureRandom);
+  const capturedSessionBoxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
   if (Option.isNone(config) || Option.isNone(fs) || Option.isNone(path) || Option.isNone(random)) {
     return yield* registration;
   }
@@ -1670,14 +1709,20 @@ const withToolOutputSpill = Effect.fn("McpHttpServer.withToolOutputSpill")(funct
         handle: Effect.fnUntraced(function* (payload) {
           const result = yield* options.handle(payload);
           const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+          const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+          const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+          const threadId = Option.getOrUndefined(scope)?.thread?.threadId;
           return isInputRequired(result) ||
             !LargeToolOutput.canReadToolOutputFile(Option.getOrUndefined(scope))
             ? result
-            : yield* LargeToolOutput.spillOversizedToolOutput(name, result).pipe(
+            : yield* LargeToolOutput.spillOversizedToolOutput(name, result, threadId).pipe(
                 Effect.provideService(ServerConfig.ServerConfig, config.value),
                 Effect.provideService(FileSystem.FileSystem, fs.value),
                 Effect.provideService(Path.Path, path.value),
                 Effect.provideService(SecureRandom.SecureRandom, random.value),
+                Option.isSome(boxesOpt)
+                  ? Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxesOpt.value)
+                  : (effect) => effect,
               );
         }),
       });

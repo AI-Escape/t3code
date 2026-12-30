@@ -32,6 +32,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 const SECRET_REF_PREFIX = "secret-ref:";
 const storeName = (ref: SecretRef) => `secret-request-${ref.slice(SECRET_REF_PREFIX.length)}`;
@@ -39,6 +40,7 @@ const REF_PATTERN = /^secret-ref:[0-9a-f]{32}$/;
 const SECRET_REF_TTL_MS = 24 * 60 * 60 * 1000;
 const STORE_NAME_PATTERN = /^(secret-request-[0-9a-f]{32})\.bin$/;
 const FILE_NAME_PATTERN = /^[0-9a-f]{32}(\.partial)?$/;
+const HEX_32_FILE_PATTERN = /^[0-9a-f]{32}$/;
 
 const StoredSecret = Schema.fromJsonString(
   Schema.Struct({ projectId: Schema.String, value: Schema.String, savedAt: Schema.Number }),
@@ -110,6 +112,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const resolver = yield* SecretResolver.SecretResolver;
+  const capturedSessionBoxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
   // Beside the store's own files so the same owner-only directory and cleanup rules apply.
   const filesDir = store.directory === undefined ? undefined : path.join(store.directory, "files");
 
@@ -464,16 +467,33 @@ const make = Effect.gen(function* () {
     Effect.withSpan("SecretRequests.sweepExpired"),
   );
   const sweepExpiredFiles = Effect.gen(function* () {
-    if (filesDir === undefined || !(yield* fileSystem.exists(filesDir))) return;
+    if (filesDir === undefined) return;
     const now = yield* Clock.currentTimeMillis;
     let removed = 0;
-    for (const name of yield* fileSystem.readDirectory(filesDir)) {
-      if (!FILE_NAME_PATTERN.test(name)) continue;
-      const file = path.join(filesDir, name);
-      const { mtime } = yield* fileSystem.stat(file);
-      if (Option.exists(mtime, (time) => now - time.getTime() <= SECRET_REF_TTL_MS)) continue;
-      yield* fileSystem.remove(file);
-      removed += 1;
+    const removedSecretNames: Array<string> = [];
+    if (yield* fileSystem.exists(filesDir)) {
+      for (const name of yield* fileSystem.readDirectory(filesDir)) {
+        if (!FILE_NAME_PATTERN.test(name)) continue;
+        const file = path.join(filesDir, name);
+        const { mtime } = yield* fileSystem.stat(file);
+        if (Option.exists(mtime, (time) => now - time.getTime() <= SECRET_REF_TTL_MS)) continue;
+        yield* fileSystem.remove(file);
+        removed += 1;
+        if (HEX_32_FILE_PATTERN.test(name)) {
+          removedSecretNames.push(name);
+        }
+      }
+    }
+    const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+    if (Option.isSome(boxesOpt)) {
+      yield* boxesOpt.value
+        .removeExpiredSecretFiles(removedSecretNames, { reconcileMissingFromDir: filesDir })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not remove expired secret files from Session Boxes", cause),
+          ),
+        );
     }
     yield* Effect.annotateCurrentSpan({ "secret_request.expired_files_removed": removed });
   }).pipe(

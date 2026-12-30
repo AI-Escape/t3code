@@ -3158,9 +3158,43 @@ const make = Effect.gen(function* () {
             value: input.value,
           })
           .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+        let returnedFile = file;
+        const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+        if (Option.isSome(boxesOpt)) {
+          const lastSep = Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\"));
+          const fileName = lastSep >= 0 ? file.slice(lastSep + 1) : file;
+          const filesDir = lastSep > 0 ? file.slice(0, lastSep) : "";
+          const parentSep = Math.max(filesDir.lastIndexOf("/"), filesDir.lastIndexOf("\\"));
+          const hostSecretsDir = parentSep > 0 ? filesDir.slice(0, parentSep) : undefined;
+          const staged = yield* boxesOpt.value.stageSecretFilesForThread(
+            threadId,
+            [fileName],
+            parent.thread.worktreePath,
+            {
+              wakeIfStopped: false,
+              ...(hostSecretsDir !== undefined ? { secretsDir: hostSecretsDir } : {}),
+            },
+          );
+          if (staged.isSessionBox) {
+            const remotePath = staged.staged.get(fileName);
+            if (remotePath === undefined) {
+              const reason =
+                staged.failed[0]?.reason ??
+                (staged.missing.length > 0
+                  ? "secret file missing after save"
+                  : "session box unavailable");
+              return yield* failure(
+                "orchestration_error",
+                `Saved secret on host, but failed to stage it onto the Session Box: ${reason}`,
+              );
+            }
+            returnedFile = remotePath;
+          }
+        }
         yield* Effect.annotateCurrentSpan({ "secret_request.status": "saved_pasted" });
         yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "saved_pasted" });
-        return { status: "saved" as const, file };
+        return { status: "saved" as const, file: returnedFile };
       }
       const key = yield* requestKey(input.clientRequestId);
       const turnItemId = TurnItemId.make(

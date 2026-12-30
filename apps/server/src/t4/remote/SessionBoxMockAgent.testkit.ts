@@ -66,6 +66,7 @@ export interface MockAgentState {
   maxFsWriteBytes: number | null;
   failFsStatPaths: Set<string>;
   fsWriteErrorStatus: number | null;
+  secretSyncErrorStatus: number | null;
 }
 
 export interface StartedMockSessionAgent {
@@ -143,6 +144,7 @@ export async function startMockSessionAgent(
     maxFsWriteBytes: null,
     failFsStatPaths: new Set(),
     fsWriteErrorStatus: null,
+    secretSyncErrorStatus: null,
   };
 
   const procs = new Map<string, TrackedProc>();
@@ -214,6 +216,12 @@ export async function startMockSessionAgent(
       if (req.method === "POST" && pathname === "/secrets/sync") {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as RemoteSecretsSyncRequest;
+        if (state.secretSyncErrorStatus !== null) {
+          sendJson(state.secretSyncErrorStatus, {
+            error: `secret_sync_${state.secretSyncErrorStatus}`,
+          });
+          return;
+        }
         state.secretSyncs.push(body);
         sendJson(200, { ok: true, updated: 1, removed: 0 });
         return;
