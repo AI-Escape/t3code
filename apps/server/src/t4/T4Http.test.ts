@@ -26,6 +26,7 @@ import {
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2223,8 +2224,10 @@ it.effect(
         },
       ];
 
+      const testClock = yield* Clock.Clock;
       const services = yield* Layer.build(
         Layer.mergeAll(
+          Layer.succeed(Clock.Clock, testClock),
           T4Store.layer.pipe(
             Layer.provide(T4Sql.layerMemory),
             Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
