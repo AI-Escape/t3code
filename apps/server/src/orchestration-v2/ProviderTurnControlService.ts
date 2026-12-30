@@ -14,17 +14,21 @@ import {
 import type * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { stageMessageForSessionBox } from "./sessionBoxInboundStaging.ts";
 
 const INTERRUPT_CONFIRMATION_TIMEOUT = "2 seconds";
 
@@ -118,6 +122,11 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
+    const capturedServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const capturedFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -436,6 +445,43 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          let steerText = withMessageSenderNote(
+            message,
+            projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            }),
+          );
+          // t4 fork (AI-796): stage both native attachments and referenced ~/artifacts onto the Session Box before steering.
+          if (message.attachments.length > 0 || steerText.includes("/artifacts/")) {
+            const liveBoxesOpt = yield* Effect.serviceOption(
+              T4SessionBoxManager.T4SessionBoxManager,
+            );
+            const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+            if (Option.isSome(boxesOpt)) {
+              const worktreePath = yield* projections.getThreadRecords(input.threadId, []).pipe(
+                Effect.map(({ thread }) => thread.worktreePath),
+                Effect.orElseSucceed(() => null),
+              );
+              const liveServerConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+              const serverConfigOpt = Option.isSome(liveServerConfigOpt)
+                ? liveServerConfigOpt
+                : capturedServerConfig;
+              const liveFileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+              const fileSystemOpt = Option.isSome(liveFileSystemOpt)
+                ? liveFileSystemOpt
+                : capturedFileSystem;
+              steerText = yield* stageMessageForSessionBox({
+                manager: boxesOpt.value,
+                threadId: input.threadId,
+                worktreePath,
+                text: steerText,
+                attachments: message.attachments,
+                serverConfigOpt,
+                fileSystemOpt,
+              });
+            }
+          }
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -448,13 +494,7 @@ export const layer: Layer.Layer<
               ...(appContext.length === 0 ? {} : { appContext }),
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text: steerText,
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,

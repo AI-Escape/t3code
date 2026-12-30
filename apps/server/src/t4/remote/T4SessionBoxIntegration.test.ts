@@ -11,11 +11,26 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
+  EventId,
+  MessageId,
+  NodeId,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
   ThreadId,
+  TurnItemId,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderThread,
+  type ProviderUserInputAnswers,
   type VcsStatusLocalResult,
 } from "@t3tools/contracts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -25,6 +40,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -42,15 +58,22 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as DeviceService from "../../device/DeviceService.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
+import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as PendingSettleScripts from "../../orchestration-v2/PendingSettleScripts.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import * as ProviderTurnControlService from "../../orchestration-v2/ProviderTurnControlService.ts";
 import * as ResourceCleanupService from "../../orchestration-v2/ResourceCleanupService.ts";
+import * as RuntimeRequestService from "../../orchestration-v2/RuntimeRequestService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSettlementService from "../../orchestration-v2/ThreadSettlementService.ts";
+import { ClaudeProviderCapabilities } from "../../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { tailClaudeTaskOutput } from "../../orchestration-v2/Adapters/ClaudeTaskOutputTail.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
@@ -61,7 +84,12 @@ import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService
 import * as ServerSettings from "../../serverSettings.ts";
 import * as TerminalManager from "../../terminal/Manager.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
-import { makeThread, threadCreatedEvent } from "../../../testkit/PersistenceFixtures.ts";
+import {
+  makePersistenceLayers,
+  makeProviderSession,
+  makeThread,
+  threadCreatedEvent,
+} from "../../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import {
   gitManagerTestLayer,
@@ -2445,6 +2473,1463 @@ exit 0
             },
           ]);
         }).pipe(Effect.provide(managerLayer));
+      }),
+  );
+
+  it.effect(
+    "stages inbound native attachments and referenced ~/artifacts across turn start (launch & message-mode answer), live steer, and live runtime-request responses (AI-796)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-delivery-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const agentRoot = NodePath.join(tmp, "box-root");
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-delivery",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: agentRoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const writeArtifact = (rel: string, body: string) => {
+          const full = NodePath.join(homeDir, "artifacts", rel);
+          NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+          NodeFS.writeFileSync(full, body, "utf8");
+          return full;
+        };
+        const mapOnBox = (absPath: string) => NodePath.join(agentRoot, absPath.replace(/^\/+/, ""));
+        const startWorktreePath = NodePath.join(tmp, "wt-sb-delivery");
+        NodeFS.mkdirSync(startWorktreePath, { recursive: true });
+        const ctrlWorktreePath = NodePath.join(tmp, "wt-sb-ctrl");
+        NodeFS.mkdirSync(ctrlWorktreePath, { recursive: true });
+
+        const launchPdf = writeArtifact(
+          "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
+          "%PDF-launch-2026",
+        );
+        const plaudNote = writeArtifact("plaud/2026-12-30-sync/notes.md", "Plaud sync notes");
+        const msgAnswerPdf = writeArtifact(
+          "uploads/2026-12-30-319d677858/Holiday Schedule (2027).pdf",
+          "%PDF-answer-2027",
+        );
+        const oversizedPdf = writeArtifact(
+          "uploads/2026-12-30-319d677858/too-big.pdf",
+          "X".repeat(2048),
+        );
+        const steerUpload = writeArtifact(
+          "uploads/2026-12-30-steer/Steer Doc (v1).pdf",
+          "%PDF-steer-doc",
+        );
+        const liveAnswerUpload = writeArtifact(
+          "uploads/2026-12-30-live/Answer Doc (1).pdf",
+          "%PDF-live-answer",
+        );
+        const liveFeedbackUpload = writeArtifact(
+          "uploads/2026-12-30-live/Approval Feedback.txt",
+          "approval-feedback-attachment",
+        );
+        const divergedGeneral = writeArtifact("USA-1/report.md", "control-plane-report");
+        // Pre-populate a different local box copy of USA-1/report.md to verify overwrite protection.
+        const boxGeneral = mapOnBox(divergedGeneral);
+        NodeFS.mkdirSync(NodePath.dirname(boxGeneral), { recursive: true });
+        NodeFS.writeFileSync(boxGeneral, "unsent-local-box-report-do-not-overwrite", "utf8");
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: "172.31.0.5",
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: agent.url,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: null,
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          env: {},
+          homeDir,
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        // Part A: ProviderTurnStartService (launch turn + message-mode card answer turn).
+        const deliveredStartTexts: Array<string> = [];
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const driver = ProviderDriverKind.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-6" };
+        const startThreadId = ThreadId.make("thread:sb-delivery-start");
+        const fakeStartAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          instanceId: providerInstanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (openInput) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              return {
+                instanceId: providerInstanceId,
+                driver,
+                providerSessionId: openInput.providerSessionId,
+                providerSession: makeProviderSession(openInput.providerSessionId, now, {
+                  status: "ready",
+                  ...(openInput.runtimePolicy.cwd === null
+                    ? {}
+                    : { cwd: openInput.runtimePolicy.cwd }),
+                  model: openInput.modelSelection.model,
+                  capabilities: CodexProviderCapabilities,
+                }),
+                events: Stream.never,
+                ensureThread: (threadInput) => {
+                  const existing = threadInput.existingProviderThread;
+                  const thread: OrchestrationV2ProviderThread = {
+                    id: existing?.id ?? ProviderThreadId.make("provider-thread:sb-delivery"),
+                    driver,
+                    providerInstanceId,
+                    providerSessionId: openInput.providerSessionId,
+                    appThreadId: threadInput.threadId,
+                    ownerNodeId: existing?.ownerNodeId ?? null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: "native-delivery-1",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "active",
+                    firstRunOrdinal: existing?.firstRunOrdinal ?? 1,
+                    lastRunOrdinal: existing?.lastRunOrdinal ?? 1,
+                    handoffIds: existing?.handoffIds ?? [],
+                    forkedFrom: existing?.forkedFrom ?? null,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                  };
+                  return Effect.succeed(thread);
+                },
+                resumeThread: (threadInput) =>
+                  Effect.succeed({
+                    ...threadInput.providerThread,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: "native-delivery-1",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                  }),
+                startTurn: (turnInput) =>
+                  Effect.sync(() => {
+                    deliveredStartTexts.push(turnInput.message.text);
+                    return {
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native-turn-${deliveredStartTexts.length}`,
+                        strength: "strong",
+                      },
+                    };
+                  }),
+                steerTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.void,
+                unloadThread: () => Effect.void,
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+                forkThread: () => Effect.die("unused"),
+              } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
+            }),
+        };
+
+        const replayDb = SqlitePersistence.layerMemory;
+        const replayRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "t4-sb-delivery" },
+          ProviderAdapterRegistry.layerFromAdapters([fakeStartAdapter]),
+          {
+            databaseLayer: replayDb,
+            runEffectWorker: false,
+            settings: {
+              providerInstances: {
+                [providerInstanceId]: { driver, enabled: true },
+              },
+            },
+          },
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          const nowUtc = DateTime.makeUnsafe(BASE_TIME_MS);
+
+          yield* store.upsertBox({
+            boxId: "box-delivery",
+            threadId: startThreadId,
+            projectId: "project:sb-delivery",
+            worktreePath: startWorktreePath,
+            branch: "fix/ai-796",
+            instanceId: "i-delivery-1",
+            privateIp: "172.31.10.99",
+            directEndpoint: agent.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: now,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          // Launch thread + Turn 1 prompt referencing Holiday Schedule (2026).pdf, plaud note & diverged USA-1/report.md.
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:create-sb-delivery"),
+            threadId: startThreadId,
+            projectId: ProjectId.make("project:sb-delivery"),
+            title: "AI-796 delivery test",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "fix/ai-796",
+            worktreePath: startWorktreePath,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:turn1"),
+            threadId: startThreadId,
+            messageId: MessageId.make("msg:turn1"),
+            text: `Review [Holiday 2026](${launchPdf}), ~/artifacts/plaud/2026-12-30-sync/notes.md, and ${divergedGeneral}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const drained1 = yield* worker
+            .drain()
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+          expect(drained1).toBeGreaterThanOrEqual(1);
+          expect(deliveredStartTexts).toHaveLength(1);
+          expect(NodeFS.readFileSync(mapOnBox(launchPdf), "utf8")).toBe("%PDF-launch-2026");
+          expect(NodeFS.readFileSync(mapOnBox(plaudNote), "utf8")).toBe("Plaud sync notes");
+          expect(NodeFS.readFileSync(boxGeneral, "utf8")).toBe(
+            "unsent-local-box-report-do-not-overwrite",
+          );
+          expect(deliveredStartTexts[0]).toContain("[Session Box artifact staging notice]");
+          expect(deliveredStartTexts[0]).toContain(divergedGeneral);
+
+          // Complete Turn 1 cleanly and open a message-mode card answer (Turn 2) with one valid PDF + one 413 oversized PDF.
+          const projAfterTurn1 = yield* orchestrator.getThreadProjection(startThreadId);
+          const run1 = projAfterTurn1.runs[0]!;
+          const attempt1 = projAfterTurn1.attempts[0]!;
+          const turn1 = projAfterTurn1.providerTurns[0];
+          const rootNodeId = run1.rootNodeId!;
+          const msgRequestId = RuntimeRequestId.make("req:msg-mode-card");
+          const msgModeEvents: Array<OrchestrationV2DomainEvent> = [];
+          if (turn1 !== undefined) {
+            msgModeEvents.push({
+              id: EventId.make("ev:turn1-done"),
+              threadId: startThreadId,
+              occurredAt: nowUtc,
+              type: "provider-turn.updated",
+              payload: { ...turn1, status: "completed", completedAt: nowUtc },
+            });
+          }
+          msgModeEvents.push(
+            {
+              id: EventId.make("ev:attempt1-done"),
+              threadId: startThreadId,
+              occurredAt: nowUtc,
+              type: "run-attempt.updated",
+              payload: { ...attempt1, status: "completed", completedAt: nowUtc },
+            },
+            {
+              id: EventId.make("ev:run1-done"),
+              threadId: startThreadId,
+              occurredAt: nowUtc,
+              type: "run.updated",
+              payload: {
+                ...run1,
+                status: "completed",
+                activeAttemptId: null,
+                completedAt: nowUtc,
+              },
+            },
+            {
+              id: EventId.make("ev:msg-req"),
+              threadId: startThreadId,
+              occurredAt: nowUtc,
+              type: "runtime-request.updated",
+              payload: {
+                id: msgRequestId,
+                nodeId: rootNodeId,
+                providerTurnId: turn1?.id ?? null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: nowUtc,
+                resolvedAt: null,
+              },
+            },
+            {
+              id: EventId.make("ev:msg-req-item"),
+              threadId: startThreadId,
+              occurredAt: nowUtc,
+              type: "turn-item.updated",
+              payload: {
+                id: TurnItemId.make("turn-item:msg-mode-card"),
+                threadId: startThreadId,
+                runId: run1.id,
+                nodeId: rootNodeId,
+                providerThreadId: run1.providerThreadId,
+                providerTurnId: turn1?.id ?? null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1000002,
+                status: "running",
+                title: null,
+                startedAt: nowUtc,
+                completedAt: null,
+                updatedAt: nowUtc,
+                type: "user_input_request",
+                requestId: msgRequestId,
+                questions: [
+                  {
+                    id: "q1",
+                    header: "Question",
+                    question: "Attach PDFs?",
+                    options: [{ label: "Done", description: "Attached" }],
+                  },
+                ],
+              },
+            },
+          );
+          yield* eventSink.write({ events: msgModeEvents });
+
+          agent.state.maxFsWriteBytes = 512;
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make("cmd:msg-answer"),
+            threadId: startThreadId,
+            requestId: msgRequestId,
+            answers: {
+              q1: `Attached:\n- File 1: ${msgAnswerPdf}\n- File 2: ${oversizedPdf}`,
+            },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const drained2 = yield* worker
+            .drain()
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+          agent.state.maxFsWriteBytes = null;
+          expect(drained2).toBeGreaterThanOrEqual(1);
+          expect(deliveredStartTexts).toHaveLength(2);
+          expect(NodeFS.readFileSync(mapOnBox(msgAnswerPdf), "utf8")).toBe("%PDF-answer-2027");
+          expect(NodeFS.existsSync(mapOnBox(oversizedPdf))).toBe(false);
+          expect(deliveredStartTexts[1]).toContain("[Session Box artifact staging notice]");
+          expect(deliveredStartTexts[1]).toContain(oversizedPdf);
+          expect(deliveredStartTexts[1]).toContain("HTTP 413");
+        }).pipe(Effect.provide(Layer.mergeAll(replayRuntime, managerLayer, replayDb)));
+
+        // Part B: ProviderTurnControlService.steer + RuntimeRequestService.respond
+        //         (verifying layer-captured T4SessionBoxManager/ServerConfig/FileSystem).
+        const { layerAll: layerPersistence } = makePersistenceLayers();
+        const serverConfigLayer = ServerConfig.layerTest(tmp, { prefix: "t4-sb-ctrl-cfg-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+        const ctrlThreadId = ThreadId.make("thread:sb-ctrl");
+        const ctrlProviderThreadId = ProviderThreadId.make("provider-thread:sb-ctrl");
+        const ctrlProviderTurnId = ProviderTurnId.make("provider-turn:sb-ctrl");
+        const ctrlSessionId = ProviderSessionId.make("session:sb-ctrl");
+        const ctrlAttemptId = RunAttemptId.make("attempt:sb-ctrl");
+        const ctrlRunId = RunId.make("run:sb-ctrl");
+        const ctrlNodeId = NodeId.make("node:sb-ctrl");
+        const steerMsgId = MessageId.make("msg:steer-sb");
+        const liveUserInputReqId = RuntimeRequestId.make("req:live-user-input");
+        const liveApprovalReqId = RuntimeRequestId.make("req:live-approval");
+        const steerAttachmentId = "thread-sb-ctrl-00000000-0000-4000-8000-000000000001-txt";
+
+        const capturedSteers: Array<string> = [];
+        const capturedResponses: Array<{
+          readonly requestId: RuntimeRequestId;
+          readonly feedback?: string;
+          readonly answers?: ProviderUserInputAnswers;
+        }> = [];
+
+        yield* Effect.gen(function* () {
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const config = yield* ServerConfig.ServerConfig;
+          const boxStore = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowUtc = DateTime.makeUnsafe(BASE_TIME_MS);
+          const nowIso = DateTime.formatIso(nowUtc);
+
+          // Bind ctrlThreadId to box-delivery via attachedThreadsJson/worktreePath or dedicated row.
+          yield* boxStore.upsertBox({
+            boxId: "box-delivery",
+            threadId: ctrlThreadId,
+            projectId: "project:sb-ctrl",
+            worktreePath: ctrlWorktreePath,
+            branch: "fix/ai-796",
+            instanceId: "i-delivery-1",
+            privateIp: "172.31.10.99",
+            directEndpoint: agent.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          // Create native attachment file in ServerConfig.attachmentsDir.
+          const nativeSteerFile = NodePath.join(config.attachmentsDir, `${steerAttachmentId}.txt`);
+          NodeFS.mkdirSync(NodePath.dirname(nativeSteerFile), { recursive: true });
+          NodeFS.writeFileSync(nativeSteerFile, "steer-native-attachment-bytes", "utf8");
+
+          const common = { threadId: ctrlThreadId, occurredAt: nowUtc };
+          const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+            {
+              ...common,
+              id: EventId.make("ctrl:thread"),
+              type: "thread.created",
+              payload: {
+                id: ctrlThreadId,
+                projectId: ProjectId.make("project:sb-ctrl"),
+                title: "Ctrl thread",
+                providerInstanceId,
+                modelSelection,
+                createdBy: "user",
+                creationSource: "web",
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: "fix/ai-796",
+                worktreePath: ctrlWorktreePath,
+                activeProviderThreadId: ctrlProviderThreadId,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: ctrlThreadId,
+                },
+                forkedFrom: null,
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:pt"),
+              type: "provider-thread.updated",
+              payload: {
+                id: ctrlProviderThreadId,
+                driver,
+                providerInstanceId,
+                providerSessionId: ctrlSessionId,
+                appThreadId: ctrlThreadId,
+                ownerNodeId: null,
+                nativeThreadRef: { driver, nativeId: "native-ctrl-1", strength: "strong" },
+                nativeConversationHeadRef: null,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:run"),
+              type: "run.created",
+              payload: {
+                id: ctrlRunId,
+                threadId: ctrlThreadId,
+                ordinal: 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: ctrlProviderThreadId,
+                userMessageId: steerMsgId,
+                rootNodeId: ctrlNodeId,
+                activeAttemptId: ctrlAttemptId,
+                status: "running",
+                requestedAt: nowUtc,
+                startedAt: nowUtc,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:attempt"),
+              type: "run-attempt.created",
+              payload: {
+                id: ctrlAttemptId,
+                runId: ctrlRunId,
+                attemptOrdinal: 1,
+                rootNodeId: ctrlNodeId,
+                providerInstanceId,
+                providerThreadId: ctrlProviderThreadId,
+                providerTurnId: ctrlProviderTurnId,
+                reason: "initial",
+                status: "running",
+                startedAt: nowUtc,
+                completedAt: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:turn"),
+              type: "provider-turn.updated",
+              payload: {
+                id: ctrlProviderTurnId,
+                providerThreadId: ctrlProviderThreadId,
+                nodeId: ctrlNodeId,
+                runAttemptId: ctrlAttemptId,
+                nativeTurnRef: { driver, nativeId: "native-turn-ctrl", strength: "strong" },
+                ordinal: 1,
+                status: "running",
+                startedAt: nowUtc,
+                completedAt: null,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:msg"),
+              type: "message.updated",
+              payload: {
+                id: steerMsgId,
+                threadId: ctrlThreadId,
+                runId: ctrlRunId,
+                nodeId: ctrlNodeId,
+                role: "user",
+                text: `Steer with ${steerUpload} and ${oversizedPdf}`,
+                attachments: [
+                  {
+                    type: "file",
+                    id: steerAttachmentId,
+                    name: "steer-spec.txt",
+                    mimeType: "text/plain",
+                    sizeBytes: 29,
+                  },
+                ],
+                streaming: false,
+                createdBy: "user",
+                creationSource: "web",
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:req-ui"),
+              type: "runtime-request.updated",
+              payload: {
+                id: liveUserInputReqId,
+                nodeId: ctrlNodeId,
+                providerTurnId: ctrlProviderTurnId,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "resolved",
+                responseCapability: { type: "live", providerSessionId: ctrlSessionId },
+                createdAt: nowUtc,
+                resolvedAt: nowUtc,
+              },
+            },
+            {
+              ...common,
+              id: EventId.make("ctrl:req-app"),
+              type: "runtime-request.updated",
+              payload: {
+                id: liveApprovalReqId,
+                nodeId: ctrlNodeId,
+                providerTurnId: ctrlProviderTurnId,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "resolved",
+                responseCapability: { type: "live", providerSessionId: ctrlSessionId },
+                createdAt: nowUtc,
+                resolvedAt: nowUtc,
+              },
+            },
+          ];
+          yield* eventSink.write({ events });
+
+          const fakeCtrlSession: ProviderAdapter.ProviderAdapterSessionRuntime = {
+            instanceId: providerInstanceId,
+            driver,
+            providerSessionId: ctrlSessionId,
+            providerSession: makeProviderSession(ctrlSessionId, nowUtc, { status: "ready" }),
+            events: Stream.empty,
+            ensureThread: () => Effect.die("unused"),
+            resumeThread: () => Effect.die("unused"),
+            startTurn: () => Effect.die("unused"),
+            steerTurn: (steerInput) =>
+              Effect.sync(() => {
+                capturedSteers.push(steerInput.message.text);
+              }),
+            interruptTurn: () => Effect.void,
+            respondToRuntimeRequest: (reqInput) =>
+              Effect.sync(() => {
+                capturedResponses.push({
+                  requestId: reqInput.requestId,
+                  ...(reqInput.feedback === undefined ? {} : { feedback: reqInput.feedback }),
+                  ...(reqInput.answers === undefined ? {} : { answers: reqInput.answers }),
+                });
+              }),
+            unloadThread: () => Effect.void,
+            readThreadSnapshot: () => Effect.die("unused"),
+            rollbackThread: () => Effect.die("unused"),
+            forkThread: () => Effect.die("unused"),
+          };
+          const layerSessions = Layer.succeed(
+            ProviderSessionManager.ProviderSessionManagerV2,
+            ProviderSessionManager.ProviderSessionManagerV2.of({
+              shutdown: Effect.void,
+              checkCompatible: () => Effect.void,
+              open: () => Effect.die("unused"),
+              get: (id) =>
+                Effect.succeed(id === ctrlSessionId ? Option.some(fakeCtrlSession) : Option.none()),
+              isLive: () => Effect.succeed(true),
+              ownsMcpCredential: () => Effect.succeed(false),
+              close: () => Effect.void,
+              closeInstance: () => Effect.void,
+              release: () => Effect.void,
+              detach: () => Effect.void,
+              otherWorkingThreads: () => Effect.succeed([]),
+              releaseUnlessBusy: () => Effect.succeed(true),
+              holdForTurnStart: (_input, effect) => effect,
+              forgetLoadedProviderThread: () => Effect.void,
+              subscribePromptSuggestion: () => Stream.empty,
+            }),
+          );
+
+          const servicesLayer = Layer.merge(
+            ProviderTurnControlService.layer,
+            RuntimeRequestService.layer,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ProjectionStore.ProjectionStoreV2, store),
+                Layer.succeed(EventSink.EventSinkV2, eventSink),
+                layerSessions,
+                McpAppModelContext.layerEmpty,
+                Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mgr),
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                NodeServices.layer,
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+            const runtimeRequests = yield* RuntimeRequestService.RuntimeRequestServiceV2;
+
+            // 1. Live steer stages BOTH native attachment and referenced upload (and notes 413 on oversizedPdf).
+            agent.state.maxFsWriteBytes = 512;
+            yield* control.steer({
+              threadId: ctrlThreadId,
+              providerSessionId: ctrlSessionId,
+              providerThreadId: ctrlProviderThreadId,
+              providerTurnId: ctrlProviderTurnId,
+              messageId: steerMsgId,
+            });
+            agent.state.maxFsWriteBytes = null;
+
+            const expectedNativeRemote = `/tmp/t3-attachments/box-delivery/${steerAttachmentId}.txt`;
+            expect(NodeFS.readFileSync(mapOnBox(expectedNativeRemote), "utf8")).toBe(
+              "steer-native-attachment-bytes",
+            );
+            expect(NodeFS.readFileSync(mapOnBox(steerUpload), "utf8")).toBe("%PDF-steer-doc");
+            expect(capturedSteers).toHaveLength(1);
+            expect(capturedSteers[0]).toContain("[Session Box staged attachments]");
+            expect(capturedSteers[0]).toContain(expectedNativeRemote);
+            expect(capturedSteers[0]).toContain("[Session Box artifact staging notice]");
+            expect(capturedSteers[0]).toContain(oversizedPdf);
+            expect(capturedSteers[0]).toContain("HTTP 413");
+
+            // 2. Live user_input answers (string & string-array) stage uploads and report diverged general artifact.
+            yield* runtimeRequests.respond({
+              threadId: ctrlThreadId,
+              providerSessionId: ctrlSessionId,
+              requestId: liveUserInputReqId,
+              answers: {
+                q1: `See ~/artifacts/uploads/2026-12-30-live/Answer Doc (1).pdf`,
+                q2: [`Compare with ${divergedGeneral}`],
+              },
+            });
+            expect(NodeFS.readFileSync(mapOnBox(liveAnswerUpload), "utf8")).toBe(
+              "%PDF-live-answer",
+            );
+            expect(NodeFS.readFileSync(boxGeneral, "utf8")).toBe(
+              "unsent-local-box-report-do-not-overwrite",
+            );
+            expect(capturedResponses).toHaveLength(1);
+            expect(capturedResponses[0]!.answers?.q1).toBe(
+              `See ~/artifacts/uploads/2026-12-30-live/Answer Doc (1).pdf`,
+            );
+            expect(capturedResponses[0]!.answers?.q2).toEqual([
+              `Compare with ${divergedGeneral}`,
+              expect.stringContaining(divergedGeneral),
+            ]);
+
+            // 3. Live approval feedback stages upload and notes 413 on oversizedPdf.
+            agent.state.maxFsWriteBytes = 512;
+            yield* runtimeRequests.respond({
+              threadId: ctrlThreadId,
+              providerSessionId: ctrlSessionId,
+              requestId: liveApprovalReqId,
+              decision: "decline",
+              feedback: `Use ${liveFeedbackUpload} instead of ${oversizedPdf}`,
+            });
+            agent.state.maxFsWriteBytes = null;
+            expect(NodeFS.readFileSync(mapOnBox(liveFeedbackUpload), "utf8")).toBe(
+              "approval-feedback-attachment",
+            );
+            expect(capturedResponses).toHaveLength(2);
+            expect(capturedResponses[1]!.feedback).toContain(
+              "[Session Box artifact staging notice]",
+            );
+            expect(capturedResponses[1]!.feedback).toContain(oversizedPdf);
+            expect(capturedResponses[1]!.feedback).toContain("HTTP 413");
+          }).pipe(Effect.provide(servicesLayer));
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(Layer.fresh(layerPersistence), serverConfigLayer, managerLayer),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "stages ~/artifacts referenced in a failed turn when a subsequent follow-up retries via retryHandoff (AI-796)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-missed-turn-")),
+          ),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const agentRoot = NodePath.join(tmp, "box-root");
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-missed",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: agentRoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const writeArtifact = (rel: string, body: string) => {
+          const full = NodePath.join(homeDir, "artifacts", rel);
+          NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+          NodeFS.writeFileSync(full, body, "utf8");
+          return full;
+        };
+        const mapOnBox = (absPath: string) => NodePath.join(agentRoot, absPath.replace(/^\/+/, ""));
+        const worktreePath = NodePath.join(tmp, "wt-missed");
+        NodeFS.mkdirSync(worktreePath, { recursive: true });
+
+        const uploadPdf = writeArtifact(
+          "uploads/2026-12-30-retry/Holiday Schedule (2026).pdf",
+          "%PDF-missed-upload",
+        );
+        const plaudNotes = writeArtifact("plaud/2026-12-30-retry/call.md", "Plaud retry notes");
+        const divergedGeneral = writeArtifact("USA-1/retry-report.md", "control-plane-copy");
+        const boxGeneral = mapOnBox(divergedGeneral);
+        NodeFS.mkdirSync(NodePath.dirname(boxGeneral), { recursive: true });
+        NodeFS.writeFileSync(boxGeneral, "unsent-local-box-edit-preserve-me", "utf8");
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: "172.31.0.5",
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: agent.url,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: null,
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          env: {},
+          homeDir,
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        const deliveredTexts: Array<string> = [];
+        let failOpenSession = true;
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const driver = ProviderDriverKind.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-6" };
+        const missedThreadId = ThreadId.make("thread:sb-missed-turn");
+        const fakeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          instanceId: providerInstanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (openInput) =>
+            Effect.gen(function* () {
+              if (failOpenSession) {
+                return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver,
+                  providerSessionId: openInput.providerSessionId,
+                  cause: "session box failed to wake",
+                });
+              }
+              const now = yield* DateTime.now;
+              return {
+                instanceId: providerInstanceId,
+                driver,
+                providerSessionId: openInput.providerSessionId,
+                providerSession: makeProviderSession(openInput.providerSessionId, now, {
+                  status: "ready",
+                  ...(openInput.runtimePolicy.cwd === null
+                    ? {}
+                    : { cwd: openInput.runtimePolicy.cwd }),
+                  model: openInput.modelSelection.model,
+                  capabilities: CodexProviderCapabilities,
+                }),
+                events: Stream.never,
+                ensureThread: (threadInput) => {
+                  const existing = threadInput.existingProviderThread;
+                  const thread: OrchestrationV2ProviderThread = {
+                    id: existing?.id ?? ProviderThreadId.make("provider-thread:sb-missed"),
+                    driver,
+                    providerInstanceId,
+                    providerSessionId: openInput.providerSessionId,
+                    appThreadId: threadInput.threadId,
+                    ownerNodeId: existing?.ownerNodeId ?? null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: "native-missed-1",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "active",
+                    firstRunOrdinal: existing?.firstRunOrdinal ?? 1,
+                    lastRunOrdinal: existing?.lastRunOrdinal ?? 1,
+                    handoffIds: existing?.handoffIds ?? [],
+                    forkedFrom: existing?.forkedFrom ?? null,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                  };
+                  return Effect.succeed(thread);
+                },
+                resumeThread: (threadInput) =>
+                  Effect.succeed({
+                    ...threadInput.providerThread,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: "native-missed-1",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                  }),
+                startTurn: (turnInput) =>
+                  Effect.sync(() => {
+                    deliveredTexts.push(turnInput.message.text);
+                    return {
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native-turn-${deliveredTexts.length}`,
+                        strength: "strong",
+                      },
+                    };
+                  }),
+                steerTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.void,
+                unloadThread: () => Effect.void,
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+                forkThread: () => Effect.die("unused"),
+              } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
+            }),
+        };
+
+        const replayDb = SqlitePersistence.layerMemory;
+        const replayRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "t4-sb-missed-turn" },
+          ProviderAdapterRegistry.layerFromAdapters([fakeAdapter]),
+          {
+            databaseLayer: replayDb,
+            runEffectWorker: false,
+            settings: {
+              providerInstances: {
+                [providerInstanceId]: { driver, enabled: true },
+              },
+            },
+          },
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox({
+            boxId: "box-missed",
+            threadId: missedThreadId,
+            projectId: "project:sb-missed",
+            worktreePath,
+            branch: "fix/ai-796",
+            instanceId: "i-missed-1",
+            privateIp: "172.31.10.100",
+            directEndpoint: agent.url,
+            az: null,
+            instanceType: null,
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:create-missed"),
+            threadId: missedThreadId,
+            projectId: ProjectId.make("project:sb-missed"),
+            title: "AI-796 missed turn retry",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "fix/ai-796",
+            worktreePath,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Turn 1 references upload, plaud, and diverged general file, but fails during openSession.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:missed-turn1"),
+            threadId: missedThreadId,
+            messageId: MessageId.make("msg:missed-turn1"),
+            text: `Check [Schedule](${uploadPdf}), ~/artifacts/plaud/2026-12-30-retry/call.md, and ${divergedGeneral}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Exhaust retries so Run 1 settles as failed before staging ever ran.
+          yield* worker
+            .drain()
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+          for (let i = 0; i < 12; i += 1) {
+            yield* TestClock.adjust("10 minutes");
+            yield* worker
+              .drain()
+              .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+          }
+          const projAfterFail = yield* orchestrator.getThreadProjection(missedThreadId);
+          expect(projAfterFail.runs[0]?.status).toBe("failed");
+          expect(deliveredTexts).toHaveLength(0);
+          expect(NodeFS.existsSync(mapOnBox(uploadPdf))).toBe(false);
+          expect(NodeFS.existsSync(mapOnBox(plaudNotes))).toBe(false);
+
+          // Session Box recovers; user follows up with plain "try again" (no paths in Turn 2 itself).
+          failOpenSession = false;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:missed-turn2"),
+            threadId: missedThreadId,
+            messageId: MessageId.make("msg:missed-turn2"),
+            text: "try again",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          yield* worker
+            .drain()
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+
+          expect(deliveredTexts).toHaveLength(1);
+          expect(NodeFS.readFileSync(mapOnBox(uploadPdf), "utf8")).toBe("%PDF-missed-upload");
+          expect(NodeFS.readFileSync(mapOnBox(plaudNotes), "utf8")).toBe("Plaud retry notes");
+          expect(NodeFS.readFileSync(boxGeneral, "utf8")).toBe("unsent-local-box-edit-preserve-me");
+          expect(deliveredTexts[0]).toContain("[Session Box artifact staging notice]");
+          expect(deliveredTexts[0]).toContain(divergedGeneral);
+        }).pipe(Effect.provide(Layer.mergeAll(replayRuntime, managerLayer, replayDb)));
+      }),
+  );
+
+  it.effect(
+    "stages ~/artifacts from an undelivered Codex run after switching providers to Claude and keeps slash commands clean (AI-796)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-switch-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const worktreePath = NodePath.join(tmp, "worktree");
+        const worktreePathSlash = NodePath.join(tmp, "worktree-slash");
+        NodeFS.mkdirSync(worktreePath, { recursive: true });
+        NodeFS.mkdirSync(worktreePathSlash, { recursive: true });
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-switch",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-root"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentSlash = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-slash",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-root-slash"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const mapOnBox = (p: string) => NodePath.join(agent.state.fsRoot, p.replace(/^\/+/, ""));
+        const writeArtifact = (rel: string, content: string): string => {
+          const full = NodePath.join(homeDir, "artifacts", rel);
+          NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+          NodeFS.writeFileSync(full, content, "utf8");
+          return full;
+        };
+
+        const uploadPdf = writeArtifact(
+          "uploads/2026-12-30-switch/Holiday Schedule (2026).pdf",
+          "%PDF-switch-upload",
+        );
+        const plaudNotes = writeArtifact("plaud/2026-12-30-switch/call.md", "Plaud switch notes");
+        const divergedGeneral = writeArtifact("USA-1/switch-report.md", "control-plane-copy");
+        const boxGeneral = mapOnBox(divergedGeneral);
+        NodeFS.mkdirSync(NodePath.dirname(boxGeneral), { recursive: true });
+        NodeFS.writeFileSync(boxGeneral, "unsent-local-box-edit-preserve-me", "utf8");
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: "172.31.0.5",
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: agent.url,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: null,
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          env: {},
+          homeDir,
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        const deliveredTexts: Array<{ readonly driver: string; readonly text: string }> = [];
+        let failOpenSession = true;
+        const codexInstanceId = ProviderInstanceId.make("codex");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const makeSwitchAdapter = (
+          instanceId: ProviderInstanceId,
+          driver: ProviderDriverKind,
+          capabilities: typeof CodexProviderCapabilities | typeof ClaudeProviderCapabilities,
+        ): ProviderAdapter.ProviderAdapter["Service"] => ({
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(capabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (openInput) =>
+            Effect.gen(function* () {
+              if (failOpenSession) {
+                return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver,
+                  providerSessionId: openInput.providerSessionId,
+                  cause: "session box failed to wake",
+                });
+              }
+              const now = yield* DateTime.now;
+              return {
+                instanceId,
+                driver,
+                providerSessionId: openInput.providerSessionId,
+                providerSession: makeProviderSession(openInput.providerSessionId, now, {
+                  status: "ready",
+                  ...(openInput.runtimePolicy.cwd === null
+                    ? {}
+                    : { cwd: openInput.runtimePolicy.cwd }),
+                  model: openInput.modelSelection.model,
+                  capabilities,
+                }),
+                events: Stream.never,
+                ensureThread: (threadInput) => {
+                  const existing = threadInput.existingProviderThread;
+                  const thread: OrchestrationV2ProviderThread = {
+                    id:
+                      existing?.id ??
+                      ProviderThreadId.make(
+                        `provider-thread:sb-switch-${driver}-${threadInput.threadId}`,
+                      ),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: openInput.providerSessionId,
+                    appThreadId: threadInput.threadId,
+                    ownerNodeId: existing?.ownerNodeId ?? null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native-switch-${driver}-${threadInput.threadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "active",
+                    firstRunOrdinal: existing?.firstRunOrdinal ?? 1,
+                    lastRunOrdinal: existing?.lastRunOrdinal ?? 1,
+                    handoffIds: existing?.handoffIds ?? [],
+                    forkedFrom: existing?.forkedFrom ?? null,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                  };
+                  return Effect.succeed(thread);
+                },
+                resumeThread: (threadInput) =>
+                  Effect.succeed({
+                    ...threadInput.providerThread,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native-switch-${driver}-${threadInput.providerThread.appThreadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                  }),
+                startTurn: (turnInput) =>
+                  Effect.sync(() => {
+                    deliveredTexts.push({ driver, text: turnInput.message.text });
+                    return {
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native-turn-${driver}-${deliveredTexts.length}`,
+                        strength: "strong",
+                      },
+                    };
+                  }),
+                steerTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.void,
+                unloadThread: () => Effect.void,
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+                forkThread: () => Effect.die("unused"),
+              } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
+            }),
+        });
+
+        const replayDb = SqlitePersistence.layerMemory;
+        const replayRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "t4-sb-switch-missed-turn" },
+          ProviderAdapterRegistry.layerFromAdapters([
+            makeSwitchAdapter(codexInstanceId, codexDriver, CodexProviderCapabilities),
+            makeSwitchAdapter(claudeInstanceId, claudeDriver, ClaudeProviderCapabilities),
+          ]),
+          {
+            databaseLayer: replayDb,
+            runEffectWorker: false,
+            settings: {
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+              },
+            },
+          },
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          const switchThreadId = ThreadId.make("thread:sb-switch-missed");
+          const slashThreadId = ThreadId.make("thread:sb-slash-after-miss");
+
+          for (const [boxId, tid, wt, endpoint] of [
+            ["box-switch", switchThreadId, worktreePath, agent.url],
+            ["box-slash", slashThreadId, worktreePathSlash, agentSlash.url],
+          ] as const) {
+            yield* store.upsertBox({
+              boxId,
+              threadId: tid,
+              projectId: "project:sb-switch",
+              worktreePath: wt,
+              branch: "fix/ai-796",
+              instanceId: `i-${boxId}`,
+              privateIp: "172.31.10.101",
+              directEndpoint: endpoint,
+              az: null,
+              instanceType: null,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              stoppedAt: null,
+              hibernatedAt: null,
+              terminatedAt: null,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              sessionMetadataJson: null,
+              attachedThreadsJson: null,
+              error: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+
+          // Thread A: Codex Run 1 fails at openSession, then user switches to Claude with "try again".
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:create-switch"),
+            threadId: switchThreadId,
+            projectId: ProjectId.make("project:sb-switch"),
+            title: "AI-796 provider-switch missed turn",
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "fix/ai-796",
+            worktreePath,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:switch-turn1"),
+            threadId: switchThreadId,
+            messageId: MessageId.make("msg:switch-turn1"),
+            text: `Check [Schedule](${uploadPdf}), ~/artifacts/plaud/2026-12-30-switch/call.md, and ${divergedGeneral}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // Thread B: Codex Run 1 fails at openSession, then user runs a slash command "/status".
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:create-slash"),
+            threadId: slashThreadId,
+            projectId: ProjectId.make("project:sb-switch"),
+            title: "AI-796 slash after missed turn",
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "fix/ai-796",
+            worktreePath: worktreePathSlash,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:slash-turn1"),
+            threadId: slashThreadId,
+            messageId: MessageId.make("msg:slash-turn1"),
+            text: `Check ${divergedGeneral}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-6" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Exhaust retries so both Turn 1 runs fail before staging ever runs.
+          yield* worker
+            .drain()
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+          for (let i = 0; i < 12; i += 1) {
+            yield* TestClock.adjust("10 minutes");
+            yield* worker
+              .drain()
+              .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+          }
+          expect((yield* orchestrator.getThreadProjection(switchThreadId)).runs[0]?.status).toBe(
+            "failed",
+          );
+          expect((yield* orchestrator.getThreadProjection(slashThreadId)).runs[0]?.status).toBe(
+            "failed",
+          );
+          expect(deliveredTexts).toHaveLength(0);
+          expect(NodeFS.existsSync(mapOnBox(uploadPdf))).toBe(false);
+          expect(NodeFS.existsSync(mapOnBox(plaudNotes))).toBe(false);
+
+          // Session Box recovers:
+          // 1. Thread A follows up on Claude (provider switch) with plain "try again".
+          // 2. Thread B follows up on Claude with slash command "/status" (must stay clean).
+          failOpenSession = false;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:switch-turn2"),
+            threadId: switchThreadId,
+            messageId: MessageId.make("msg:switch-turn2"),
+            text: "try again",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: claudeInstanceId, model: "claude-haiku-5-5" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:slash-turn2"),
+            threadId: slashThreadId,
+            messageId: MessageId.make("msg:slash-turn2"),
+            text: "/status",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            modelSelection: { instanceId: claudeInstanceId, model: "claude-haiku-5-5" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker
+            .drain()
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mgr));
+
+          const switchDelivery = deliveredTexts.find((entry) => entry.text.includes("try again"));
+          expect(switchDelivery?.driver).toBe(claudeDriver);
+          expect(switchDelivery?.text).toContain("[Session Box artifact staging notice]");
+          expect(switchDelivery?.text).toContain(divergedGeneral);
+          expect(NodeFS.readFileSync(mapOnBox(uploadPdf), "utf8")).toBe("%PDF-switch-upload");
+          expect(NodeFS.readFileSync(mapOnBox(plaudNotes), "utf8")).toBe("Plaud switch notes");
+          expect(NodeFS.readFileSync(boxGeneral, "utf8")).toBe("unsent-local-box-edit-preserve-me");
+
+          const slashDelivery = deliveredTexts.find((entry) => entry.text.startsWith("/status"));
+          expect(slashDelivery?.text).toBe("/status");
+          expect(agentSlash.state.fsWriteCalls).toEqual([]);
+          expect(agentSlash.state.fsStatCalls).toEqual([]);
+        }).pipe(Effect.provide(Layer.mergeAll(replayRuntime, managerLayer, replayDb)));
       }),
   );
 });

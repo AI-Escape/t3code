@@ -6,6 +6,7 @@
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
@@ -27,6 +28,7 @@ import { signSessionBoxToken } from "./sessionBoxAuth.ts";
 
 const DEFAULT_SESSION_AGENT_PORT = 7051;
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+const DEFAULT_FS_WRITE_IDLE_TIMEOUT_MS = 60_000;
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
 
@@ -1727,6 +1729,368 @@ export async function agentFsWrite(
     });
   }
   return JSON.parse(res.body.toString("utf8")) as { readonly ok: boolean; readonly size: number };
+}
+
+export interface AgentFsWriteFileOptions {
+  readonly idleTimeoutMs?: number;
+  readonly connectTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Streams a local file directly to `PUT /fs/write` with zero full-file RAM buffering
+ * and an activity-based idle timeout that resets on upload/socket/response progress.
+ */
+export async function agentFsWriteFile(
+  target: SessionBoxTarget,
+  input: {
+    readonly path: string;
+    readonly localPath: string;
+    readonly mode?: number;
+  },
+  opts?: AgentFsWriteFileOptions,
+): Promise<{ readonly ok: boolean; readonly size: number }> {
+  const operation = "PUT /fs/write";
+  const idleTimeoutMs = opts?.idleTimeoutMs ?? DEFAULT_FS_WRITE_IDLE_TIMEOUT_MS;
+  const connectTimeoutMs = opts?.connectTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const signal = opts?.signal;
+
+  if (signal?.aborted) {
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      reason: "upload aborted",
+      cause: signal.reason,
+    });
+  }
+
+  let fileHandle: NodeFS.promises.FileHandle;
+  let stat: NodeFS.Stats;
+  try {
+    fileHandle = await NodeFS.promises.open(input.localPath, "r");
+    try {
+      stat = await fileHandle.stat();
+    } catch (cause) {
+      await fileHandle.close().catch(() => {});
+      throw cause;
+    }
+  } catch (cause) {
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      reason: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
+  }
+
+  if (!stat.isFile()) {
+    await fileHandle.close().catch(() => {});
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      reason: `local path '${input.localPath}' is not a regular file`,
+    });
+  }
+
+  const fileSize = stat.size;
+  const params = new URLSearchParams({ path: input.path });
+  if (input.mode !== undefined) {
+    params.set("mode", input.mode.toString(8));
+  }
+  const reqPath = `/fs/write?${params.toString()}`;
+
+  let socket: NodeNet.Socket;
+  let hostHeader: string;
+  try {
+    ({ socket, hostHeader } = await openAgentSocket(target, connectTimeoutMs));
+  } catch (cause) {
+    await fileHandle.close().catch(() => {});
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      reason: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
+  }
+
+  if (signal?.aborted) {
+    socket.destroy();
+    await fileHandle.close().catch(() => {});
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      reason: "upload aborted",
+      cause: signal.reason,
+    });
+  }
+
+  let readStream: NodeFS.ReadStream | null = null;
+  if (fileSize === 0) {
+    await fileHandle.close().catch(() => {});
+  } else {
+    readStream = fileHandle.createReadStream({
+      autoClose: true,
+      start: 0,
+      end: fileSize - 1,
+    });
+  }
+
+  let res: RawHttpResponse;
+  try {
+    res = await new Promise<RawHttpResponse>((resolve, reject) => {
+      let settled = false;
+      let responseReceived = false;
+      let pendingWriteError: Error | null = null;
+      let writeErrorGraceTimer: ReturnType<typeof setTimeout> | null = null;
+      let bytesRead = 0;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        if (writeErrorGraceTimer !== null) {
+          clearTimeout(writeErrorGraceTimer);
+          writeErrorGraceTimer = null;
+        }
+        signal?.removeEventListener("abort", onAbort);
+        socket.off("drain", resetIdleTimer);
+        socket.off("data", resetIdleTimer);
+        socket.off("close", onSocketClose);
+      };
+
+      const stopReadStream = () => {
+        if (readStream !== null) {
+          try {
+            readStream.unpipe(req);
+          } catch {
+            // Ignore unpipe error if not attached.
+          }
+          if (!readStream.destroyed) {
+            readStream.destroy();
+          }
+        }
+      };
+
+      const destroyAll = () => {
+        stopReadStream();
+        if (!req.destroyed) {
+          req.destroy();
+        }
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        destroyAll();
+        reject(err);
+      };
+
+      const isEarlyServerRejectWriteError = (err: Error): boolean => {
+        const code = (err as NodeJS.ErrnoException).code;
+        return (
+          code === "EPIPE" ||
+          code === "ECONNRESET" ||
+          code === "ERR_STREAM_DESTROYED" ||
+          code === "ERR_STREAM_PREMATURE_CLOSE"
+        );
+      };
+
+      const handleWriteError = (err: Error) => {
+        if (settled || responseReceived) return;
+        stopReadStream();
+        // When a server sends an early 413 and closes mid-upload, the 413 bytes may still be in
+        // the receive buffer / in flight over the relay. Give the readable half a brief grace window.
+        if (isEarlyServerRejectWriteError(err) && !socket.destroyed && socket.readable) {
+          pendingWriteError ??= err;
+          if (writeErrorGraceTimer === null) {
+            writeErrorGraceTimer = setTimeout(
+              () => {
+                if (!settled && !responseReceived) {
+                  fail(pendingWriteError ?? err);
+                }
+              },
+              Math.min(idleTimeoutMs, 500),
+            );
+          }
+          return;
+        }
+        fail(err);
+      };
+
+      const resetIdleTimer = () => {
+        if (settled) return;
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          fail(new Error(`HTTP PUT ${reqPath} idle timeout after ${idleTimeoutMs}ms`));
+        }, idleTimeoutMs);
+      };
+
+      const onAbort = () => {
+        fail(new Error("upload aborted"));
+      };
+
+      const onSocketClose = () => {
+        if (!settled && !responseReceived) {
+          fail(
+            pendingWriteError ?? new Error(`HTTP PUT ${reqPath} connection closed before response`),
+          );
+        }
+      };
+
+      const req = NodeHttp.request(
+        {
+          host: hostHeader.split(":")[0],
+          port: Number.parseInt(hostHeader.split(":")[1] ?? "7051", 10),
+          method: "PUT",
+          path: reqPath,
+          // Omit `agent`: `agent: false` constructs a fresh Agent that ignores `createConnection`.
+          createConnection: () => socket,
+          headers: {
+            Host: hostHeader,
+            Authorization: authHeader(target),
+            Connection: "close",
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(fileSize),
+          },
+        },
+        (response) => {
+          responseReceived = true;
+          if (writeErrorGraceTimer !== null) {
+            clearTimeout(writeErrorGraceTimer);
+            writeErrorGraceTimer = null;
+          }
+          resetIdleTimer();
+          // Stop streaming the request body immediately on early 4xx/5xx (e.g. 413 on older AMIs).
+          if (response.statusCode === undefined || response.statusCode >= 400) {
+            stopReadStream();
+          }
+          const chunks: Array<Buffer> = [];
+          response.on("data", (chunk: Buffer) => {
+            resetIdleTimer();
+            chunks.push(chunk);
+          });
+          response.on("end", () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            stopReadStream();
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+            resolve({
+              status: response.statusCode ?? 0,
+              headers: response.headers,
+              body: Buffer.concat(chunks),
+            });
+          });
+          response.on("close", () => {
+            if (!settled && !response.complete) {
+              fail(new Error(`HTTP PUT ${reqPath} response stream closed prematurely`));
+            }
+          });
+          response.on("error", (err) => fail(err));
+        },
+      );
+
+      req.on("error", handleWriteError);
+      req.on("drain", resetIdleTimer);
+      req.on("socket", (s) => {
+        if (s.isPaused()) s.resume();
+      });
+      if (req.socket && req.socket.isPaused()) {
+        req.socket.resume();
+      }
+      socket.on("error", handleWriteError);
+      socket.on("drain", resetIdleTimer);
+      socket.on("data", resetIdleTimer);
+      socket.on("close", onSocketClose);
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      resetIdleTimer();
+
+      if (readStream === null) {
+        req.end();
+      } else {
+        readStream.on("data", (chunk: Buffer | string) => {
+          bytesRead += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+          resetIdleTimer();
+        });
+        readStream.on("end", () => {
+          if (!settled && !responseReceived && bytesRead !== fileSize) {
+            fail(
+              new Error(
+                `local file '${input.localPath}' changed size while streaming (expected ${fileSize} bytes, read ${bytesRead})`,
+              ),
+            );
+          }
+        });
+        readStream.on("error", (err) => {
+          if (responseReceived) return;
+          fail(err);
+        });
+        readStream.pipe(req);
+      }
+    });
+  } catch (cause) {
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      reason: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
+  }
+
+  let parsed: unknown = null;
+  if (res.body.byteLength > 0) {
+    try {
+      parsed = JSON.parse(res.body.toString("utf8"));
+    } catch {
+      if (res.status >= 200 && res.status < 300) {
+        throw new RemoteSessionTransportError({
+          operation,
+          boxId: target.boxId,
+          status: res.status,
+          reason: "invalid JSON response",
+        });
+      }
+    }
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const errText =
+      typeof parsed === "object" && parsed !== null && "error" in parsed
+        ? String((parsed as { error?: unknown }).error)
+        : res.body.toString("utf8").slice(0, 200) || `status ${res.status}`;
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      status: res.status,
+      reason: errText,
+    });
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      status: res.status,
+      reason: "invalid JSON response",
+    });
+  }
+  const result = parsed as { readonly ok: boolean; readonly size: number };
+  if (typeof result.size === "number" && result.size !== fileSize) {
+    throw new RemoteSessionTransportError({
+      operation,
+      boxId: target.boxId,
+      status: res.status,
+      reason: `remote wrote ${result.size} bytes, expected ${fileSize}`,
+    });
+  }
+  return result;
 }
 
 export async function agentFsRm(

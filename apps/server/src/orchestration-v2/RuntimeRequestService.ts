@@ -11,8 +11,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { stageRuntimeRequestResponseForSessionBox } from "./sessionBoxInboundStaging.ts";
 
 export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<RuntimeRequestResponseExecutionError>()(
   "RuntimeRequestResponseExecutionError",
@@ -73,6 +75,9 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const capturedSessionBoxes = yield* Effect.serviceOption(
+      T4SessionBoxManager.T4SessionBoxManager,
+    );
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
@@ -115,11 +120,44 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
+          let effectiveFeedback = input.feedback;
+          let effectiveAnswers = input.answers;
+          // t4 fork (AI-796): stage referenced ~/artifacts paths in live card answers and approval feedback.
+          const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+          const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
+          if (Option.isSome(boxesOpt)) {
+            const hasArtifactText =
+              (typeof input.feedback === "string" && input.feedback.includes("/artifacts/")) ||
+              (input.answers !== undefined &&
+                Object.values(input.answers).some(
+                  (value) =>
+                    (typeof value === "string" && value.includes("/artifacts/")) ||
+                    (Array.isArray(value) &&
+                      value.some(
+                        (item) => typeof item === "string" && item.includes("/artifacts/"),
+                      )),
+                ));
+            if (hasArtifactText) {
+              const worktreePath = yield* projections.getThreadRecords(input.threadId, []).pipe(
+                Effect.map(({ thread }) => thread.worktreePath),
+                Effect.orElseSucceed(() => null),
+              );
+              const staged = yield* stageRuntimeRequestResponseForSessionBox({
+                manager: boxesOpt.value,
+                threadId: input.threadId,
+                worktreePath,
+                feedback: effectiveFeedback,
+                answers: effectiveAnswers,
+              });
+              effectiveFeedback = staged.feedback;
+              effectiveAnswers = staged.answers;
+            }
+          }
           yield* session.value.respondToRuntimeRequest({
             requestId: input.requestId,
             ...(input.decision === undefined ? {} : { decision: input.decision }),
-            ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
-            ...(input.answers === undefined ? {} : { answers: input.answers }),
+            ...(effectiveFeedback === undefined ? {} : { feedback: effectiveFeedback }),
+            ...(effectiveAnswers === undefined ? {} : { answers: effectiveAnswers }),
           });
         },
         (effect, input) =>

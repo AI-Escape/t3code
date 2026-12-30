@@ -14,8 +14,10 @@ import {
   agentFsRead,
   agentFsStat,
   agentFsWrite,
+  agentFsWriteFile,
   agentHealth,
   encodeStdioFrame,
+  RemoteSessionTransportError,
   runRemoteCommand,
   spawnRemoteEffectHandle,
   spawnRemoteNodeChildProcess,
@@ -501,6 +503,169 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
       openSockets.clear();
       proxy.closeAllConnections();
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await agent.close();
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("streams files via agentFsWriteFile (direct, relay, empty, 413 early reject, idle timeout & abort)", async () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-writefile-"));
+    const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
+    const agent = await startMockSessionAgent({
+      boxId: "box-tr-wf",
+      client: "usa-rs",
+      publicKey: pair.publicKey,
+      fsRoot: NodePath.join(tmp, "box-root"),
+    });
+    const relay = await startMockRelayConnectProxy();
+
+    // Custom server that stalls by default (idle timeout & abort) and returns a mismatched size on "mismatch".
+    const stallSockets = new Set<NodeNet.Socket>();
+    const stallServer = NodeHttp.createServer((req, res) => {
+      if ((req.url ?? "").includes("mismatch")) {
+        req.resume();
+        req.on("end", () => {
+          const body = JSON.stringify({ ok: true, size: 1 });
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+          });
+          res.end(body);
+        });
+        return;
+      }
+      req.resume();
+    });
+    stallServer.on("connection", (sock) => {
+      stallSockets.add(sock);
+      sock.on("close", () => stallSockets.delete(sock));
+    });
+    await new Promise<void>((resolve) => stallServer.listen(0, "127.0.0.1", resolve));
+    const stallAddr = stallServer.address() as NodeNet.AddressInfo;
+
+    try {
+      const directTarget: SessionBoxTarget = {
+        boxId: "box-tr-wf",
+        client: "usa-rs",
+        privateIp: "127.0.0.1",
+        directEndpoint: agent.url,
+        relayProxyUrl: null,
+        privateKey: pair.privateKey,
+      };
+      const relayTarget: SessionBoxTarget = {
+        boxId: "box-tr-wf",
+        client: "usa-rs",
+        privateIp: "127.0.0.1",
+        directEndpoint: null,
+        relayProxyUrl: relay.url,
+        privateKey: pair.privateKey,
+        agentPort: agent.port,
+      };
+      const stallTarget: SessionBoxTarget = {
+        boxId: "box-tr-wf",
+        client: "usa-rs",
+        privateIp: "127.0.0.1",
+        directEndpoint: `http://127.0.0.1:${stallAddr.port}`,
+        relayProxyUrl: null,
+        privateKey: pair.privateKey,
+      };
+
+      // 1. Multi-chunk binary upload over HTTP CONNECT relay.
+      const binaryPayload = NodeCrypto.randomBytes(512 * 1024 + 17);
+      const localBin = NodePath.join(tmp, "payload.bin");
+      NodeFS.writeFileSync(localBin, binaryPayload);
+
+      const writeRes = await agentFsWriteFile(relayTarget, {
+        path: "/home/max/artifacts/uploads/dir/payload.bin",
+        localPath: localBin,
+        mode: 0o644,
+      });
+      expect(writeRes).toEqual({ ok: true, size: binaryPayload.byteLength });
+      expect(agent.state.fsWriteCalls.at(-1)).toEqual({
+        path: "/home/max/artifacts/uploads/dir/payload.bin",
+        size: binaryPayload.byteLength,
+        mode: "644",
+      });
+      const readBack = await agentFsRead(directTarget, {
+        path: "/home/max/artifacts/uploads/dir/payload.bin",
+        maxBytes: binaryPayload.byteLength + 1024,
+      });
+      expect(readBack.bytes.equals(binaryPayload)).toBe(true);
+
+      // 2. Zero-byte regular file upload.
+      const localEmpty = NodePath.join(tmp, "empty.txt");
+      NodeFS.writeFileSync(localEmpty, Buffer.alloc(0));
+      const emptyRes = await agentFsWriteFile(directTarget, {
+        path: "/home/max/artifacts/uploads/dir/empty.txt",
+        localPath: localEmpty,
+        mode: 0o600,
+      });
+      expect(emptyRes).toEqual({ ok: true, size: 0 });
+
+      // 3. Early HTTP 413 rejection (older Session Box AMI >64 MiB guard) surfaces status: 413 cleanly.
+      agent.state.maxFsWriteBytes = 64 * 1024;
+      let err413: unknown = null;
+      try {
+        await agentFsWriteFile(directTarget, {
+          path: "/home/max/artifacts/uploads/dir/too-big.bin",
+          localPath: localBin,
+          mode: 0o644,
+        });
+      } catch (err) {
+        err413 = err;
+      } finally {
+        agent.state.maxFsWriteBytes = null;
+      }
+      expect(err413).toBeInstanceOf(RemoteSessionTransportError);
+      expect((err413 as RemoteSessionTransportError).status).toBe(413);
+      expect((err413 as RemoteSessionTransportError).message).toContain("HTTP 413");
+      expect((err413 as RemoteSessionTransportError).reason).toContain("file_too_large");
+
+      // 4. Activity-based idle timeout triggers cleanly when the remote stalls.
+      const smallLocal = NodePath.join(tmp, "small.txt");
+      NodeFS.writeFileSync(smallLocal, "hello-stall");
+      let idleErr: unknown = null;
+      try {
+        await agentFsWriteFile(
+          stallTarget,
+          { path: "/home/max/artifacts/uploads/dir/small.txt", localPath: smallLocal },
+          { idleTimeoutMs: 120 },
+        );
+      } catch (err) {
+        idleErr = err;
+      }
+      expect(idleErr).toBeInstanceOf(RemoteSessionTransportError);
+      expect((idleErr as RemoteSessionTransportError).reason).toContain("idle timeout");
+
+      // 5. AbortSignal aborts an in-flight upload cleanly.
+      const ac = new AbortController();
+      const abortPromise = agentFsWriteFile(
+        stallTarget,
+        { path: "/home/max/artifacts/uploads/dir/small.txt", localPath: smallLocal },
+        { idleTimeoutMs: 5_000, signal: ac.signal },
+      );
+      queueMicrotask(() => ac.abort(new Error("user-cancel")));
+      await expect(abortPromise).rejects.toThrow(/aborted/i);
+
+      // 6. Remote-reported byte count mismatch rejects instead of treating truncated upload as ok.
+      let mismatchErr: unknown = null;
+      try {
+        await agentFsWriteFile(stallTarget, {
+          path: "/home/max/artifacts/uploads/dir/mismatch.txt",
+          localPath: smallLocal,
+        });
+      } catch (err) {
+        mismatchErr = err;
+      }
+      expect(mismatchErr).toBeInstanceOf(RemoteSessionTransportError);
+      expect((mismatchErr as RemoteSessionTransportError).reason).toContain(
+        "remote wrote 1 bytes, expected 11",
+      );
+    } finally {
+      for (const sock of stallSockets) sock.destroy();
+      stallServer.closeAllConnections();
+      await new Promise<void>((resolve) => stallServer.close(() => resolve()));
+      await relay.close();
       await agent.close();
       NodeFS.rmSync(tmp, { recursive: true, force: true });
     }
