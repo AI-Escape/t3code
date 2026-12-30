@@ -258,6 +258,11 @@ export class T4SessionBoxStore extends Context.Service<
       boxId: string,
     ) => Effect.Effect<T4PreviewPortRow | null, SqlError.SqlError>;
     readonly insertPreviewPort: (row: T4PreviewPortRow) => Effect.Effect<void, SqlError.SqlError>;
+    readonly updatePreviewPortPrivateIp: (
+      boxId: string,
+      privateIp: string,
+      leasedAt: string,
+    ) => Effect.Effect<void, SqlError.SqlError>;
     readonly deletePreviewPortsByBoxId: (boxId: string) => Effect.Effect<number, SqlError.SqlError>;
   }
 >()("t3/t4/remote/T4SessionBoxStore") {}
@@ -514,6 +519,17 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
       `;
   });
 
+  const updatePreviewPortPrivateIp: T4SessionBoxStore["Service"]["updatePreviewPortPrivateIp"] =
+    Effect.fn("T4SessionBoxStore.updatePreviewPortPrivateIp")(
+      function* (boxId, privateIp, leasedAt) {
+        yield* sql`
+          UPDATE t4_preview_ports
+          SET private_ip = ${privateIp}, leased_at = ${leasedAt}
+          WHERE box_id = ${boxId}
+        `;
+      },
+    );
+
   const deletePreviewPortsByBoxId: T4SessionBoxStore["Service"]["deletePreviewPortsByBoxId"] =
     Effect.fn("T4SessionBoxStore.deletePreviewPortsByBoxId")(function* (boxId) {
       const existing = yield* sql<{ readonly count: number }>`
@@ -540,6 +556,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     listPreviewPorts,
     getPreviewPortByBoxId,
     insertPreviewPort,
+    updatePreviewPortPrivateIp,
     deletePreviewPortsByBoxId,
   });
 });
