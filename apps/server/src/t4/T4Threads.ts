@@ -67,6 +67,30 @@ export const hasBlockingRuntimeRequest = (t: {
   t.pendingRuntimeRequest.blocking !== false &&
   t.pendingRuntimeRequest.userOnly !== true;
 
+/**
+ * Whether a thread has active work that must prevent a Session Box from idle-stopping
+ * or marking a pre-stop snapshot clean (AI-770). Non-blocking message-mode cards
+ * (`blocking === false`) and user-only cards (`userOnly === true`) wait on the user
+ * after the turn ends and must not pin the box running.
+ */
+export const isSessionBoxThreadActive = (
+  t: Pick<
+    OrchestrationV2ThreadShell,
+    | "deletedAt"
+    | "activeRunId"
+    | "status"
+    | "pendingRuntimeRequest"
+    | "pendingBackgroundTasks"
+    | "runningSubagentCount"
+  > | null,
+): boolean =>
+  t !== null &&
+  t.deletedAt === null &&
+  (isRunning(t) ||
+    hasBlockingRuntimeRequest(t) ||
+    (t.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (t.runningSubagentCount ?? 0) > 0);
+
 export const isSnoozed = (t: Pick<Shell, "snoozedUntil">, nowMs: number): boolean => {
   const snoozed = ms(t.snoozedUntil ?? null);
   return snoozed !== null && snoozed > nowMs;

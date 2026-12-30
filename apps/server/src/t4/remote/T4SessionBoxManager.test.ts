@@ -15,8 +15,10 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "@effect/vitest";
+import { RunId, RuntimeRequestId } from "@t3tools/contracts";
 
 import * as T4Sql from "../T4Sql.ts";
+import { isSessionBoxThreadActive } from "../T4Threads.ts";
 import {
   ensureSessionBoxKeyPair,
   isProjectOptedIn,
@@ -3992,6 +3994,382 @@ if (op === "launch") {
           expect(NodeFS.existsSync(NodePath.join(wtPlaud, "private", "plaud", "keep.txt"))).toBe(
             true,
           );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "reaps and hibernates boxes waiting on non-blocking user cards while keeping blocking work active",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const makeAgent = (boxId: string, dirName: string) =>
+          startMockSessionAgent({
+            boxId,
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, dirName),
+          });
+        const agentMsgCard = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-msg-card", "agent-msg-card")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentUserOnlyCard = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-user-only-card", "agent-user-only-card")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentBlockingCard = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-blocking-card", "agent-blocking-card")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentBgTask = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-bg-task", "agent-bg-task")),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentSubagent = yield* Effect.acquireRelease(
+          Effect.promise(() => makeAgent("box-subagent", "agent-subagent")),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const nowDt = DateTime.makeUnsafe(BASE_TIME_MS);
+        const shells = new Map<string, Parameters<typeof isSessionBoxThreadActive>[0]>([
+          [
+            "t-msg-card",
+            {
+              deletedAt: null,
+              activeRunId: null,
+              status: "completed",
+              pendingRuntimeRequest: {
+                id: RuntimeRequestId.make("req-msg"),
+                kind: "user_input",
+                createdAt: nowDt,
+                blocking: false,
+              },
+              pendingBackgroundTasks: [],
+              runningSubagentCount: 0,
+            },
+          ],
+          [
+            "t-user-only-card",
+            {
+              deletedAt: null,
+              activeRunId: null,
+              status: "completed",
+              pendingRuntimeRequest: {
+                id: RuntimeRequestId.make("req-secret"),
+                kind: "user_input",
+                createdAt: nowDt,
+                blocking: true,
+                userOnly: true,
+              },
+              pendingBackgroundTasks: [],
+              runningSubagentCount: 0,
+            },
+          ],
+          [
+            "t-blocking-card",
+            {
+              deletedAt: null,
+              activeRunId: null,
+              status: "waiting",
+              pendingRuntimeRequest: {
+                id: RuntimeRequestId.make("req-approval"),
+                kind: "command",
+                createdAt: nowDt,
+                blocking: true,
+              },
+              pendingBackgroundTasks: [],
+              runningSubagentCount: 0,
+            },
+          ],
+          [
+            "t-bg-task",
+            {
+              deletedAt: null,
+              activeRunId: null,
+              status: "completed",
+              pendingRuntimeRequest: null,
+              pendingBackgroundTasks: [
+                {
+                  kind: "background_task",
+                  taskId: "bg-1",
+                  command: "pnpm test",
+                },
+              ],
+              runningSubagentCount: 0,
+            },
+          ],
+          [
+            "t-subagent",
+            {
+              deletedAt: null,
+              activeRunId: null,
+              status: "completed",
+              pendingRuntimeRequest: null,
+              pendingBackgroundTasks: [],
+              runningSubagentCount: 1,
+            },
+          ],
+          [
+            "t-running",
+            {
+              deletedAt: null,
+              activeRunId: RunId.make("run-live"),
+              status: "running",
+              pendingRuntimeRequest: null,
+              pendingBackgroundTasks: [],
+              runningSubagentCount: 0,
+            },
+          ],
+          [
+            "t-deleted",
+            {
+              deletedAt: nowDt,
+              activeRunId: RunId.make("run-del"),
+              status: "running",
+              pendingRuntimeRequest: null,
+              pendingBackgroundTasks: [],
+              runningSubagentCount: 1,
+            },
+          ],
+        ]);
+
+        // Pure helper checks across all thread activity states.
+        expect(isSessionBoxThreadActive(null)).toBe(false);
+        expect(isSessionBoxThreadActive(shells.get("t-deleted")!)).toBe(false);
+        expect(isSessionBoxThreadActive(shells.get("t-msg-card")!)).toBe(false);
+        expect(isSessionBoxThreadActive(shells.get("t-user-only-card")!)).toBe(false);
+        expect(isSessionBoxThreadActive(shells.get("t-blocking-card")!)).toBe(true);
+        expect(isSessionBoxThreadActive(shells.get("t-bg-task")!)).toBe(true);
+        expect(isSessionBoxThreadActive(shells.get("t-subagent")!)).toBe(true);
+        expect(isSessionBoxThreadActive(shells.get("t-running")!)).toBe(true);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          mgr.setThreadActivityChecker((tid) =>
+            Effect.succeed(isSessionBoxThreadActive(shells.get(tid) ?? null)),
+          );
+          const t0Iso = DateTime.formatIso(nowDt);
+
+          const entries = [
+            { boxId: "box-msg-card", threadId: "t-msg-card", url: agentMsgCard.url },
+            {
+              boxId: "box-user-only-card",
+              threadId: "t-user-only-card",
+              url: agentUserOnlyCard.url,
+            },
+            {
+              boxId: "box-blocking-card",
+              threadId: "t-blocking-card",
+              url: agentBlockingCard.url,
+            },
+            { boxId: "box-bg-task", threadId: "t-bg-task", url: agentBgTask.url },
+            { boxId: "box-subagent", threadId: "t-subagent", url: agentSubagent.url },
+          ] as const;
+
+          for (const [idx, entry] of entries.entries()) {
+            yield* store.upsertBox(
+              makeBoxRow({
+                boxId: entry.boxId,
+                threadId: entry.threadId,
+                worktreePath: `/t3/worktrees/${entry.boxId}`,
+                instanceId: `i-${entry.boxId}`,
+                privateIp: `172.31.2.${idx + 10}`,
+                directEndpoint: entry.url,
+                state: "running",
+                lastActiveAt: t0Iso,
+                createdAt: t0Iso,
+                updatedAt: t0Iso,
+              }),
+            );
+          }
+
+          yield* TestClock.adjust("15 minutes");
+          const t15Ms = BASE_TIME_MS + 15 * 60_000;
+          const reaped = yield* mgr.reap({ nowMs: t15Ms });
+
+          expect(reaped.stopped).toContain("box-msg-card");
+          expect(reaped.stopped).toContain("box-user-only-card");
+          expect(reaped.skipped).toContainEqual({
+            boxId: "box-blocking-card",
+            reason: "thread_active",
+          });
+          expect(reaped.skipped).toContainEqual({
+            boxId: "box-bg-task",
+            reason: "thread_active",
+          });
+          expect(reaped.skipped).toContainEqual({
+            boxId: "box-subagent",
+            reason: "thread_active",
+          });
+
+          // Pre-stop snapshots on non-blocking cards must be fresh (never stale_snapshot on hibernate).
+          const msgStopped = yield* store.getByBoxId("box-msg-card");
+          expect(msgStopped?.state).toBe("stopped");
+          expect(Date.parse(msgStopped!.snapshotCreatedAt!)).toBeGreaterThanOrEqual(
+            Date.parse(msgStopped!.lastActiveAt),
+          );
+          expect(yield* mgr.hibernateBox("box-msg-card")).toEqual({ ok: true });
+          expect(yield* mgr.hibernateBox("box-user-only-card")).toEqual({ ok: true });
+          expect((yield* store.getByBoxId("box-msg-card"))?.state).toBe("hibernated");
+          expect((yield* store.getByBoxId("box-user-only-card"))?.state).toBe("hibernated");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "tracks interactive PTY I/O activity without leaking activeRefCounts and closes idle PTYs on reap",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-pty-idle",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-pty-idle"),
+              trackLiveProcs: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          mgr.setThreadActivityChecker(() => Effect.succeed(false));
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-pty-idle",
+              threadId: "t-pty-idle",
+              worktreePath: "/t3/worktrees/pty-idle",
+              instanceId: "i-pty-idle",
+              privateIp: "172.31.2.50",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-pty-idle");
+          // Trap SIGTERM to match interactive `/bin/bash -l` behavior (must exit on SIGHUP/SIGKILL).
+          const pty = yield* mgr.spawnPtyProcess(ready, {
+            shell: "/bin/sh",
+            args: [
+              "-c",
+              "trap '' TERM; echo ready; while IFS= read -r line; do echo echoed:$line; done",
+            ],
+            cwd: "/t3/worktrees/pty-idle",
+            cols: 120,
+            rows: 30,
+            env: {},
+          });
+
+          let output = "";
+          const outputWaiters: Array<{ readonly token: string; readonly resolve: () => void }> = [];
+          const waitForOutput = (token: string) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  if (output.includes(token)) {
+                    resolve();
+                    return;
+                  }
+                  outputWaiters.push({ token, resolve });
+                }),
+            );
+          pty.onData((chunk) => {
+            output += chunk;
+            for (let i = outputWaiters.length - 1; i >= 0; i -= 1) {
+              if (output.includes(outputWaiters[i]!.token)) {
+                outputWaiters[i]!.resolve();
+                outputWaiters.splice(i, 1);
+              }
+            }
+          });
+          let ptyExited = false;
+          pty.onExit(() => {
+            ptyExited = true;
+          });
+
+          yield* waitForOutput("ready");
+
+          // Throttled I/O touch: +20s updates lastActiveAt; +5s is throttled; +20s updates again.
+          yield* TestClock.adjust("20 seconds");
+          const t20Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 20_000));
+          pty.write("ping1\n");
+          yield* waitForOutput("echoed:ping1");
+          yield* Effect.yieldNow;
+          expect((yield* store.getByBoxId("box-pty-idle"))?.lastActiveAt).toBe(t20Iso);
+
+          yield* TestClock.adjust("5 seconds");
+          pty.write("ping2\n");
+          yield* waitForOutput("echoed:ping2");
+          yield* Effect.yieldNow;
+          expect((yield* store.getByBoxId("box-pty-idle"))?.lastActiveAt).toBe(t20Iso);
+
+          yield* TestClock.adjust("20 seconds");
+          const t45Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 45_000));
+          pty.write("ping3\n");
+          yield* waitForOutput("echoed:ping3");
+          yield* Effect.yieldNow;
+          expect((yield* store.getByBoxId("box-pty-idle"))?.lastActiveAt).toBe(t45Iso);
+
+          // Non-forced manual stop without closeIdlePtys refuses with active_ptys (not active_refs).
+          const manualStop = yield* mgr.stopBox("box-pty-idle", { force: false });
+          expect(manualStop).toEqual({ ok: false, reason: "active_ptys:1" });
+          expect(ptyExited).toBe(false);
+
+          // If an untracked remote process runs alongside the idle PTY (activeProcs = 2 > 1),
+          // reap() refuses with active_procs:2 BEFORE killing the tracked PTY.
+          yield* TestClock.adjust("15 minutes");
+          const t15m45sMs = BASE_TIME_MS + 45_000 + 15 * 60_000;
+          agent.state.activeProcs = 1;
+          const busyReap = yield* mgr.reap({ nowMs: t15m45sMs });
+          expect(busyReap.stopped).toEqual([]);
+          expect(busyReap.skipped).toContainEqual({
+            boxId: "box-pty-idle",
+            reason: "active_procs:2",
+          });
+          expect(ptyExited).toBe(false);
+          // Verify the PTY is genuinely still alive after refusal.
+          pty.write("still-alive\n");
+          yield* waitForOutput("echoed:still-alive");
+
+          // Clear the untracked process and let the box go idle past idleMinutes again.
+          agent.state.activeProcs = 0;
+          yield* TestClock.adjust("15 minutes");
+          const t30m45sMs = t15m45sMs + 15 * 60_000;
+          const idleReap = yield* mgr.reap({ nowMs: t30m45sMs });
+
+          expect(idleReap.stopped).toContain("box-pty-idle");
+          expect(ptyExited).toBe(true);
+          expect(agent.state.signals.some((s) => s.signal === "SIGHUP")).toBe(true);
+
+          // Snapshot exported cleanly with no stale timestamp; hibernation succeeds.
+          const stoppedBox = yield* store.getByBoxId("box-pty-idle");
+          expect(stoppedBox?.state).toBe("stopped");
+          expect(Date.parse(stoppedBox!.snapshotCreatedAt!)).toBeGreaterThanOrEqual(
+            Date.parse(stoppedBox!.lastActiveAt),
+          );
+          expect(yield* mgr.hibernateBox("box-pty-idle")).toEqual({ ok: true });
+          expect((yield* store.getByBoxId("box-pty-idle"))?.state).toBe("hibernated");
         }).pipe(Effect.provide(layer));
       }),
   );

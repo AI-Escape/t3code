@@ -348,6 +348,8 @@ interface TerminalSessionState {
   worktreePath: string | null;
   status: TerminalSessionStatus;
   pid: number | null;
+  /** True when the PTY runs on a remote EC2 Session Box (its PID is not in the local process table). */
+  isRemote: boolean;
   history: BoundedTerminalHistory;
   sessionGeneration: string;
   outputDeltas: Array<TerminalOutputDeltaEntry | undefined>;
@@ -3297,6 +3299,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         releasePaste(process);
         finishOutput(session.history);
         session.pid = null;
+        session.isRemote = false;
         session.hasRunningSubprocess = false;
         session.childCommandLabel = null;
         session.status = "exited";
@@ -3372,6 +3375,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       releasePaste(process);
       finishOutput(session.history);
       session.pid = null;
+      session.isRemote = false;
       session.hasRunningSubprocess = false;
       session.childCommandLabel = null;
       session.status = "exited";
@@ -3400,7 +3404,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     index = 0,
     lastError: PtyAdapter.PtySpawnError | Cause.TimeoutError | null = null,
   ): Effect.fn.Return<
-    { process: PtyAdapter.PtyProcess; shell: string; shellLabel: string },
+    { process: PtyAdapter.PtyProcess; shell: string; shellLabel: string; isRemote: boolean },
     PtyAdapter.PtySpawnError | Cause.TimeoutError
   > {
     const candidate = shellCandidates[index];
@@ -3499,6 +3503,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           process: remoteProcess,
           shell: "/bin/bash",
           shellLabel: "bash (session-box)",
+          isRemote: true,
         };
       }
     }
@@ -3519,6 +3524,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         process: attempt.success,
         shell: candidate.shell,
         shellLabel: formatShellCandidate(candidate),
+        isRemote: false,
       };
     }
 
@@ -3552,6 +3558,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const startingAt = yield* nowIso;
     yield* modifyManagerState((state) => {
       session.status = "starting";
+      session.isRemote = false;
       session.startupError = null;
       session.shell = null;
       session.cwd = input.cwd;
@@ -3643,6 +3650,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               session.process = ptyProcess;
               session.shell = spawnResult.shell;
               session.pid = processPid;
+              session.isRemote = spawnResult.isRemote;
               session.status = "running";
               liveHistories.set(session.history, Deferred.makeUnsafe<void>());
               // onExit may replay an exit immediately; accept it before subscribing.
@@ -3695,6 +3703,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.status = "error";
         session.startupError = message;
         session.pid = null;
+        session.isRemote = false;
         session.process = null;
         session.hasRunningSubprocess = false;
         session.childCommandLabel = null;
@@ -3804,7 +3813,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const runningSessions = [...state.sessions.values()]
       .filter(
         (session): session is TerminalSessionState & { pid: number } =>
-          session.status === "running" && Number.isInteger(session.pid),
+          session.status === "running" && !session.isRemote && Number.isInteger(session.pid),
       )
       .map((session) => ({
         session,
@@ -4040,6 +4049,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         worktreePath: input.worktreePath ?? null,
         status: "starting",
         pid: null,
+        isRemote: false,
         history,
         sessionGeneration: nextSessionGeneration(),
         outputDeltas: [],
@@ -5002,13 +5012,27 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         const marks = new Map(
           running.map((session) => [session.terminalId, terminalActivityMark(session)]),
         );
+        // Remote Session Box PTY PIDs live on EC2, never in the local host process table.
+        const remoteRunning = running.filter((session) => session.isRemote);
+        const localRunning = running.filter((session) => !session.isRemote);
+        if (remoteRunning.length > 0) {
+          yield* Effect.forEach(
+            remoteRunning,
+            (session) =>
+              terminalActivityMark(session) !== marks.get(session.terminalId)
+                ? Effect.void
+                : closeSession(input.threadId, session.terminalId, false),
+            { discard: true },
+          );
+        }
+        if (localRunning.length === 0) return;
         // Inspect now so commands started after the last poll still protect their terminals.
         const { inspector: inspectorResult } = yield* acquireSubprocessInspector(
           platform === "win32" ? CLOSE_IDLE_QUERY_TIMEOUT.win32 : CLOSE_IDLE_QUERY_TIMEOUT.posix,
         );
         const inspector = yield* Effect.fromResult(inspectorResult);
         yield* Effect.forEach(
-          running,
+          localRunning,
           (session) =>
             inspector(session.pid, session.shell).pipe(
               Effect.flatMap((result) =>
@@ -5053,7 +5077,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
     const running = (yield* sessionsForThread(input.threadId)).filter(
       (session): session is TerminalSessionState & { pid: number } =>
-        session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
+        session.status === "running" &&
+        !session.isRemote &&
+        Number.isInteger(session.pid) &&
+        !session.stopOnSettle,
     );
     if (running.length === 0) return false;
     const { inspector } = yield* acquireSubprocessInspector(

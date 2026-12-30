@@ -2094,7 +2094,7 @@ export const makeClaudeQueryRunner = (
             .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
           yield* sessionBoxesOpt.value.setSessionMetadata(input.threadId, {
             provider: "claude",
-            nativeSessionId: sdkOptions.resume ?? null,
+            nativeSessionId: sdkOptions.resume ?? sdkOptions.sessionId ?? null,
             ...(queryOptions.cwd !== undefined
               ? { claudeProjectSlug: queryOptions.cwd.replace(/[^A-Za-z0-9]/g, "-") }
               : {}),
@@ -7860,6 +7860,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const adoptNativeSessionId = Effect.fnUntraced(function* (
           context: ClaudeLiveQueryContext,
           toId: string,
+          fallbackThreadId?: ThreadId,
         ) {
           if ((yield* Ref.get(queryContext))?.query !== context.query) return;
           const fromId = context.nativeThreadId;
@@ -7959,6 +7960,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 updatedAt: yield* DateTime.now,
               },
             });
+          }
+          // t4 fork (AI-770): keep Session Box nativeSessionId in sync when init adopts a new id.
+          const liveSessionBoxesOpt = yield* Effect.serviceOption(
+            T4SessionBoxManager.T4SessionBoxManager,
+          );
+          const sessionBoxes = Option.isSome(liveSessionBoxesOpt)
+            ? liveSessionBoxesOpt.value
+            : adapterSessionBoxes;
+          const targetThreadId =
+            active?.input.threadId ??
+            settled?.input.threadId ??
+            context.lastTurn?.input.threadId ??
+            (yield* Ref.get(lastTurnRouteByNativeThread)).get(toId)?.threadId ??
+            fallbackThreadId;
+          if (sessionBoxes !== undefined && targetThreadId !== undefined) {
+            const matchedBox =
+              (yield* sessionBoxes.getBoxForThread(targetThreadId)) ??
+              (context.options.cwd ? yield* sessionBoxes.getBoxForPath(context.options.cwd) : null);
+            if (matchedBox !== null && matchedBox.state !== "terminated") {
+              yield* sessionBoxes.setSessionMetadata(targetThreadId, { nativeSessionId: toId });
+            }
           }
         });
         const runtimeContext = yield* Effect.context<never>();
@@ -16594,7 +16616,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     message.session_id.length > 0 &&
                     message.session_id !== context.nativeThreadId
                   ) {
-                    yield* adoptNativeSessionId(context, message.session_id);
+                    yield* adoptNativeSessionId(context, message.session_id, turnInput.threadId);
                   }
                   if (
                     !context.stopping &&

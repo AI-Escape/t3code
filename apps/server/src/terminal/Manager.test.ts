@@ -58,6 +58,7 @@ import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
@@ -1292,6 +1293,89 @@ it.layer(
       expect(yield* manager.hasActiveSubprocess({ threadId: "thread-idle" })).toBe(false);
       expect(yield* manager.hasActiveSubprocess({ threadId: "thread-active" })).toBe(true);
     }),
+  );
+
+  it.effect(
+    "closes idle remote Session Box PTYs without inspecting local host PIDs and skips them in hasActiveSubprocess",
+    () =>
+      Effect.gen(function* () {
+        const inspectedPids: Array<number> = [];
+        const remotePty = new FakePtyProcess(9001);
+        const mockBox = {
+          boxId: "box-remote-pty",
+          threadId: "thread-remote",
+          projectId: "proj-1",
+          worktreePath: "/t3/worktrees/remote-pty",
+          branch: "feat/remote",
+          instanceId: "i-remote",
+          privateIp: "172.31.1.10",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: "2026-12-29T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: null,
+          error: null,
+          createdAt: "2026-12-29T12:00:00.000Z",
+          updatedAt: "2026-12-29T12:00:00.000Z",
+        } as const;
+        const mockSessionBoxes = {
+          getBoxForPath: () => Effect.succeed(mockBox),
+          getBoxForThread: () => Effect.succeed(mockBox),
+          ensureBoxReady: () =>
+            Effect.succeed({
+              box: mockBox,
+              target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+            }),
+          fsStat: () =>
+            Effect.succeed({
+              exists: true,
+              type: "dir" as const,
+              size: 0,
+              mtimeMs: 0,
+              mode: 0o755,
+              realPath: mockBox.worktreePath,
+            }),
+          spawnPtyProcess: () => Effect.succeed(remotePty),
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+        const { manager } = yield* createManager(5, {
+          // Deliberately collide remote PID 9001 with an active local subprocess in inspector.
+          subprocessInspector: (terminalPid) =>
+            Effect.sync(() => {
+              inspectedPids.push(terminalPid);
+              return {
+                hasRunningSubprocess: terminalPid === 9001,
+                childCommand: terminalPid === 9001 ? "node" : null,
+                processIds: terminalPid === 9001 ? [9001, 200] : [terminalPid],
+              };
+            }),
+        }).pipe(
+          Effect.provide(layerWithHostPlatform("linux")),
+          Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+        );
+
+        yield* manager
+          .open(openInput({ threadId: "thread-remote", terminalId: "setup-remote" }))
+          .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+
+        expect(yield* manager.hasActiveSubprocess({ threadId: "thread-remote" })).toBe(false);
+        expect(inspectedPids).toEqual([]);
+
+        yield* manager.closeIdle({ threadId: "thread-remote", terminalId: "setup-remote" });
+        expect(remotePty.killed).toBe(true);
+        expect(inspectedPids).toEqual([]);
+      }),
   );
 
   it.effect.each([
