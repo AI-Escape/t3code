@@ -4553,4 +4553,327 @@ if (op === "launch") {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "filters dotfiles, node_modules, symlinks, private/plaud, and secret-shaped paths from artifactsBundleB64 before /bootstrap",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const detectArchiveFlag = (buf: Buffer): "--zstd" | "-z" | "" => {
+          if (
+            buf.length >= 4 &&
+            buf[0] === 0x28 &&
+            buf[1] === 0xb5 &&
+            buf[2] === 0x2f &&
+            buf[3] === 0xfd
+          ) {
+            return "--zstd";
+          }
+          if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+            return "-z";
+          }
+          return "";
+        };
+
+        // Mirrors t4-session-agent's secrets-store.ts:safeUnpackArchive + fs-ops.ts:isSecretShapedPath.
+        const agentSecretRe =
+          /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|token|secret|credential|passw(or)?d|private[._-]?key/i;
+        const agentSensitiveDirs = new Set([
+          ".ssh",
+          ".aws",
+          ".gnupg",
+          "t4-secrets",
+          "secrets",
+          "credentials",
+        ]);
+        const listAndValidateArtifactsArchive = (b64: string): ReadonlyArray<string> => {
+          const buf = Buffer.from(b64, "base64");
+          const flag = detectArchiveFlag(buf);
+          const listArgs = flag ? [flag, "-tf", "-"] : ["-tf", "-"];
+          const out = NodeChildProcess.execFileSync("tar", listArgs, {
+            input: buf,
+            encoding: "utf8",
+          });
+          const entries = out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+          for (const entry of entries) {
+            expect(entry.endsWith("/")).toBe(false);
+            const clean = entry.replace(/^\.\//, "").replace(/\/$/, "");
+            const segments = clean.replaceAll("\\", "/").split("/").filter(Boolean);
+            const base = segments.at(-1) ?? "";
+            if (!base || base.startsWith(".") || agentSecretRe.test(base)) {
+              throw new Error(`refusing secret-shaped archive entry: ${clean}`);
+            }
+            for (let i = 0; i < segments.length - 1; i += 1) {
+              const seg = (segments[i] ?? "").toLowerCase();
+              if (agentSensitiveDirs.has(seg)) {
+                throw new Error(`refusing sensitive-dir archive entry: ${clean}`);
+              }
+              if (seg === "plaud" && i > 0 && (segments[i - 1] ?? "").toLowerCase() === "private") {
+                throw new Error(`refusing plaud archive entry: ${clean}`);
+              }
+            }
+          }
+          return entries.toSorted();
+        };
+
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-filter",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-filter"),
+              onBootstrap: (req) => {
+                if (req.artifactsBundleB64) {
+                  listAndValidateArtifactsArchive(req.artifactsBundleB64);
+                }
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-filter", agent);
+
+        const outsideFile = NodePath.join(f.tmp, "outside-secret.md");
+        const outsideDir = NodePath.join(f.tmp, "outside-dir");
+        NodeFS.mkdirSync(outsideDir, { recursive: true });
+        NodeFS.writeFileSync(outsideFile, "OUTSIDE");
+        NodeFS.writeFileSync(NodePath.join(outsideDir, "nested.md"), "OUTSIDE_DIR");
+
+        const artifactsRoot = NodePath.join(f.homeDir, "artifacts");
+        const issueDir = NodePath.join(artifactsRoot, "USA-6047");
+        NodeFS.mkdirSync(NodePath.join(issueDir, "before"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, "token-fix"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, ".claude"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, ".git"), { recursive: true });
+        NodeFS.mkdirSync(
+          NodePath.join(issueDir, "main-frontend", "frontend-dashboard", "src", "auth"),
+          { recursive: true },
+        );
+        NodeFS.mkdirSync(NodePath.join(issueDir, "node_modules", "parse5"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, "node_modules", "lodash"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, "secrets"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, "credentials"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, "t4-secrets"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(issueDir, "private", "plaud"), { recursive: true });
+
+        // Safe artifacts that MUST be preserved.
+        NodeFS.writeFileSync(NodePath.join(issueDir, "plan-draft.md"), "# Plan for USA-6047\n");
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        NodeFS.writeFileSync(NodePath.join(issueDir, "before", "screen.png"), pngBytes);
+        NodeFS.writeFileSync(NodePath.join(issueDir, "token-fix", "after.png"), pngBytes);
+
+        // Excluded dotfiles, secret-shaped basenames, sensitive dirs, node_modules, private/plaud, symlinks.
+        NodeFS.writeFileSync(NodePath.join(issueDir, ".gitignore"), "dist/\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, ".env"), "API_KEY=1\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, "env.sh"), "export A=1\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, "app.pem"), "PEM\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, "id_ed25519"), "SSH\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, ".claude", "settings.json"), "{}");
+        NodeFS.writeFileSync(NodePath.join(issueDir, ".git", "config"), "[core]\n");
+        NodeFS.writeFileSync(
+          NodePath.join(
+            issueDir,
+            "main-frontend",
+            "frontend-dashboard",
+            "src",
+            "auth",
+            "TokenAuthProvider.tsx",
+          ),
+          "export const TokenAuthProvider = () => null;\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(issueDir, "tokens.json"), '{"color":"blue"}\n');
+        NodeFS.writeFileSync(
+          NodePath.join(issueDir, "node_modules", "parse5", "token.js"),
+          "module.exports = {};\n",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(issueDir, "node_modules", "lodash", "index.js"),
+          "module.exports = {};\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(issueDir, "secrets", "foo.txt"), "secret-dir-file\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, "credentials", "bar.txt"), "cred-dir-file\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, "t4-secrets", "baz.txt"), "t4-secret-file\n");
+        NodeFS.writeFileSync(NodePath.join(issueDir, "private", "plaud", "note.md"), "plaud\n");
+        NodeFS.symlinkSync(outsideFile, NodePath.join(issueDir, "outside-link.md"));
+        NodeFS.symlinkSync(outsideDir, NodePath.join(issueDir, "dir-link"));
+
+        // Second issue dir where ALL files are excluded -> artifactsBundleB64 MUST be omitted.
+        const excludedOnlyIssueDir = NodePath.join(artifactsRoot, "USA-5884");
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyIssueDir, ".claude"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyIssueDir, "node_modules", "parse5"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyIssueDir, "secrets"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(excludedOnlyIssueDir, "private", "plaud"), {
+          recursive: true,
+        });
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyIssueDir, ".gitignore"), "node_modules\n");
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyIssueDir, ".claude", "settings.json"), "{}");
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyIssueDir, "tokens.json"), "{}");
+        NodeFS.writeFileSync(
+          NodePath.join(excludedOnlyIssueDir, "node_modules", "parse5", "token.js"),
+          "module.exports = {};\n",
+        );
+        NodeFS.writeFileSync(NodePath.join(excludedOnlyIssueDir, "secrets", "foo.txt"), "nope");
+        NodeFS.writeFileSync(
+          NodePath.join(excludedOnlyIssueDir, "private", "plaud", "note.md"),
+          "nope",
+        );
+        NodeFS.symlinkSync(outsideFile, NodePath.join(excludedOnlyIssueDir, "symlink.md"));
+
+        // Third issue dir that is itself a symlink -> artifactsBundleB64 MUST be omitted.
+        NodeFS.symlinkSync(outsideDir, NodePath.join(artifactsRoot, "USA-4802"));
+
+        const agentEmpty = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-empty",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-empty"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-empty", agentEmpty);
+
+        const agentSymlink = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-symlink",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-symlink"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-symlink", agentSymlink);
+
+        const layer = buildManagerLayer(f, {
+          config: { previewProxyUrl: null },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-filter",
+              threadId: "t-usa-6047",
+              worktreePath: "/t3/worktrees/usa-6047",
+              branch: "fix/usa-6047-auth",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-artifacts-filter");
+          expect(ready.box.state).toBe("running");
+
+          const boot = agent.state.bootstraps[0];
+          expect(boot?.artifactsBundleB64).toBeDefined();
+          const entries = listAndValidateArtifactsArchive(boot!.artifactsBundleB64!);
+          expect(entries).toEqual([
+            "USA-6047/before/screen.png",
+            "USA-6047/plan-draft.md",
+            "USA-6047/token-fix/after.png",
+          ]);
+
+          // Verify the archive extracts cleanly without explicit parent directory entries.
+          const extractDir = NodePath.join(f.tmp, "extracted-artifacts");
+          NodeFS.mkdirSync(extractDir, { recursive: true });
+          const archiveBuf = Buffer.from(boot!.artifactsBundleB64!, "base64");
+          const flag = detectArchiveFlag(archiveBuf);
+          NodeChildProcess.execFileSync(
+            "tar",
+            [...(flag ? [flag] : []), "-xf", "-", "-C", extractDir],
+            { input: archiveBuf },
+          );
+          expect(
+            NodeFS.readFileSync(NodePath.join(extractDir, "USA-6047", "plan-draft.md"), "utf8"),
+          ).toBe("# Plan for USA-6047\n");
+          expect(
+            NodeFS.readFileSync(NodePath.join(extractDir, "USA-6047", "before", "screen.png")),
+          ).toEqual(pngBytes);
+          expect(
+            NodeFS.readFileSync(NodePath.join(extractDir, "USA-6047", "token-fix", "after.png")),
+          ).toEqual(pngBytes);
+
+          // All-excluded artifacts directory omits artifactsBundleB64 and still bootstraps cleanly.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-empty",
+              threadId: "t-usa-5884",
+              worktreePath: "/t3/worktrees/usa-5884",
+              branch: "fix/usa-5884",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyEmpty = yield* mgr.ensureBoxReady("box-artifacts-empty");
+          expect(readyEmpty.box.state).toBe("running");
+          expect(agentEmpty.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+
+          // Symlinked artifacts folder omits artifactsBundleB64 and still bootstraps cleanly.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-symlink",
+              threadId: "t-usa-4802",
+              worktreePath: "/t3/worktrees/usa-4802",
+              branch: "fix/usa-4802",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readySymlink = yield* mgr.ensureBoxReady("box-artifacts-symlink");
+          expect(readySymlink.box.state).toBe("running");
+          expect(agentSymlink.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+
+          // syncArtifactFromBox keeps accepting non-secret dot-dir and node_modules paths sent by
+          // the box agent's artifact sync tick (avoiding 400 retry loops) while still rejecting .env.
+          const safeBytes = Buffer.from("ok", "utf8");
+          const safeSha = NodeCrypto.createHash("sha256").update(safeBytes).digest("hex");
+          for (const acceptedRelPath of [
+            "USA-6047/after/report.md",
+            "USA-6047/.claude/settings.json",
+            "USA-6047/node_modules/lodash/index.js",
+          ]) {
+            const synced = yield* mgr.syncArtifactFromBox({
+              boxId: "box-artifacts-filter",
+              relPath: acceptedRelPath,
+              sha256: safeSha,
+              contentB64: safeBytes.toString("base64"),
+            });
+            expect(synced.ok).toBe(true);
+          }
+          const rejectedEnv = yield* Effect.result(
+            mgr.syncArtifactFromBox({
+              boxId: "box-artifacts-filter",
+              relPath: "USA-6047/.env",
+              sha256: safeSha,
+              contentB64: safeBytes.toString("base64"),
+            }),
+          );
+          expect(rejectedEnv._tag).toBe("Failure");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });
