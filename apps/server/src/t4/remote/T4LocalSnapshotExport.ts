@@ -1,0 +1,1246 @@
+// oxlint-disable effecttsgo/node-builtin-import -- local git bundle/tar snapshot exporter for migrating mserv worktrees onto EC2 Session Boxes.
+/**
+ * t4 fork (AI-769): Local worktree snapshot exporter matching `t4-session-agent`'s `hydrateSnapshot`.
+ * Strictly isolates one worktree from mserv's shared `.git` (no sibling branches, no shared stashes).
+ */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
+
+const DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES = 524_288_000;
+const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
+const BOOTSTRAP_ENVELOPE_RESERVE_BYTES = 112 * 1024 * 1024;
+const MAX_SNAPSHOT_ENCODED_B64_BYTES = MAX_BOOTSTRAP_BODY_BYTES - BOOTSTRAP_ENVELOPE_RESERVE_BYTES;
+
+export type LocalSnapshotProvider = "claude" | "codex" | "antigravity" | null;
+
+const LocalSnapshotOffenderSchema = Schema.Struct({
+  path: Schema.String,
+  sizeBytes: Schema.Number,
+});
+
+export interface LocalSnapshotOffender {
+  readonly path: string;
+  readonly sizeBytes: number;
+}
+
+export interface LocalSnapshotExportInput {
+  readonly worktreePath: string;
+  readonly destPath: string;
+  readonly threadId: string;
+  readonly homeDir: string;
+  readonly provider: LocalSnapshotProvider;
+  readonly nativeSessionId?: string | null;
+  readonly nativeSessionIds?: ReadonlyArray<string>;
+  readonly claudeProjectSlug?: string | null;
+  readonly antigravityProfileDir?: string | null;
+  readonly maxBytes?: number;
+  readonly maxEncodedBytes?: number;
+  readonly preferGzip?: boolean;
+}
+
+export interface LocalSnapshotExportResult {
+  readonly snapshotPath: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly totalUncompressedBytes: number;
+  readonly createdAt: string;
+  readonly branch: string;
+  readonly head: string;
+  readonly hasGitRepo: boolean;
+  readonly hasBundle: boolean;
+  readonly untrackedCount: number;
+  readonly skippedPlaudCount: number;
+  readonly providerFileCount: number;
+}
+
+export class T4LocalSnapshotTooLargeError extends Schema.TaggedError<T4LocalSnapshotTooLargeError>()(
+  "T4LocalSnapshotTooLargeError",
+  {
+    totalBytes: Schema.Number,
+    maxBytes: Schema.Number,
+    archiveBytes: Schema.optional(Schema.Number),
+    encodedBytes: Schema.optional(Schema.Number),
+    maxEncodedBytes: Schema.optional(Schema.Number),
+    offenders: Schema.Array(LocalSnapshotOffenderSchema),
+  },
+) {
+  readonly code = "snapshot_too_large" as const;
+
+  override get message(): string {
+    const top = this.offenders
+      .slice(0, 5)
+      .map((o) => `${o.path} (${Math.max(1, Math.round(o.sizeBytes / (1024 * 1024)))}MB)`)
+      .join(", ");
+    const limitDesc =
+      this.encodedBytes !== undefined && this.maxEncodedBytes !== undefined
+        ? `encoded ${this.encodedBytes} > ${this.maxEncodedBytes}`
+        : `${this.totalBytes} > ${this.maxBytes}`;
+    return `snapshot_too_large: ${limitDesc}${top ? ` (${top})` : ""}`;
+  }
+}
+
+export class T4LocalSnapshotError extends Schema.TaggedError<T4LocalSnapshotError>()(
+  "T4LocalSnapshotError",
+  {
+    code: Schema.Literals(["invalid_input", "unarchivable_special_file", "export_failed"]),
+    detail: Schema.String,
+    path: Schema.optional(Schema.String),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+export const isT4LocalSnapshotTooLargeError = Schema.is(T4LocalSnapshotTooLargeError);
+export const isT4LocalSnapshotError = Schema.is(T4LocalSnapshotError);
+
+interface SizedItem {
+  readonly path: string;
+  readonly sizeBytes: number;
+}
+
+type UntrackedNode =
+  | {
+      readonly kind: "file";
+      readonly rel: string;
+      readonly abs: string;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly kind: "symlink";
+      readonly rel: string;
+      readonly target: string;
+      readonly sizeBytes: number;
+    }
+  | { readonly kind: "dir"; readonly rel: string; readonly sizeBytes: 0 };
+
+interface ProviderFileEntry {
+  readonly base: "home" | "antigravity";
+  readonly relPath: string;
+  readonly absPath: string;
+  readonly stageRel: string;
+  readonly sizeBytes: number;
+}
+
+interface SnapshotManifest {
+  readonly version: 1;
+  readonly threadId: string;
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly head: string;
+  readonly hasGitRepo: boolean;
+  readonly hasBundle: boolean;
+  readonly hasStash: false;
+  readonly provider: LocalSnapshotProvider;
+  readonly nativeSessionId: string | null;
+  readonly antigravityProfileDir: string | null;
+  readonly createdAt: string;
+  readonly totalUncompressedBytes: number;
+}
+
+interface ConflictManifest {
+  readonly unmergedPaths: ReadonlyArray<string>;
+  readonly indexInfoB64: string;
+  readonly deletedPaths: ReadonlyArray<string>;
+  readonly stateFiles: ReadonlyArray<string>;
+  readonly stateDirs: ReadonlyArray<string>;
+}
+
+interface RemoteEntry {
+  readonly name: string;
+  readonly fetchUrl: string;
+  readonly pushUrl?: string;
+}
+
+interface SnapshotBaseRepoMeta {
+  readonly baseRepoPath: string | null;
+  readonly thinBundle: boolean;
+  readonly excludeRef: string | null;
+  readonly excludeOid: string | null;
+}
+
+interface LocalRefRecord {
+  readonly ref: string;
+  readonly oid: string;
+}
+
+interface GitStageArtifacts {
+  readonly isGit: boolean;
+  readonly hasBundle: boolean;
+  readonly head: string;
+  readonly branch: string;
+  readonly items: ReadonlyArray<SizedItem>;
+}
+
+// Parity with session-agent/fs-ops.ts and secrets-store.ts.
+const SECRET_NAME_RE =
+  /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|token|secret|credential|passw(or)?d|private[._-]?key/i;
+const SENSITIVE_DIR_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  "t4-secrets",
+  "secrets",
+  "credentials",
+]);
+const EXPLICIT_SECRET_BASENAMES = new Set(["auth.json", "antigravity-oauth-token"]);
+
+const GIT_STATE_FILES = [
+  "MERGE_HEAD",
+  "MERGE_MSG",
+  "MERGE_MODE",
+  "MERGE_AUTOSTASH",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "REBASE_HEAD",
+  "ORIG_HEAD",
+  "AUTO_MERGE",
+  "SQUASH_MSG",
+] as const;
+const GIT_STATE_DIRS = ["rebase-merge", "rebase-apply"] as const;
+const GIT_HEAD_STATE_FILES = new Set([
+  "MERGE_HEAD",
+  "MERGE_AUTOSTASH",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "REBASE_HEAD",
+  "ORIG_HEAD",
+]);
+const GIT_REBASE_OID_FILES = [
+  "stopped-sha",
+  "autostash",
+  "orig-head",
+  "onto",
+  "original-commit",
+] as const;
+
+const GIT_SUBPROCESS_TIMEOUT_MS = 120_000;
+const TAR_SUBPROCESS_TIMEOUT_MS = 180_000;
+
+let cachedZstdAvailable: boolean | null = null;
+const commonGitLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes temporary ref pinning + bundle creation per shared `.git` directory so concurrent
+ * detached-HEAD exports on the same repo never contend on `refs/t4-snap-head`.
+ */
+async function withCommonGitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = commonGitLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  commonGitLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (commonGitLocks.get(key) === chained) {
+      commonGitLocks.delete(key);
+    }
+  }
+}
+
+function isPlaudRelPath(rawPath: string): boolean {
+  const norm = rawPath.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+  const parts = norm.split("/").filter(Boolean);
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i] === "private" && parts[i + 1] === "plaud") return true;
+  }
+  return false;
+}
+
+function isSecretShapedRelPath(relPath: string): boolean {
+  const segments = relPath.replaceAll("\\", "/").split("/").filter(Boolean);
+  const base = segments.at(-1) ?? "";
+  const baseLower = base.toLowerCase();
+  if (
+    !base ||
+    base.startsWith(".") ||
+    EXPLICIT_SECRET_BASENAMES.has(baseLower) ||
+    SECRET_NAME_RE.test(base)
+  ) {
+    return true;
+  }
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = (segments[i] ?? "").toLowerCase();
+    if (SENSITIVE_DIR_SEGMENTS.has(seg)) return true;
+    if (seg === "plaud" && i > 0 && (segments[i - 1] ?? "").toLowerCase() === "private") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeSingleSegment(raw: string): boolean {
+  return (
+    raw.length > 0 &&
+    raw !== "." &&
+    raw !== ".." &&
+    !raw.includes("/") &&
+    !raw.includes("\\") &&
+    !raw.includes("\0")
+  );
+}
+
+function execFileBuffer(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv } = {},
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    NodeChildProcess.execFile(
+      command,
+      [...args],
+      {
+        encoding: "buffer",
+        maxBuffer: 128 * 1024 * 1024,
+        timeout: options.timeoutMs ?? GIT_SUBPROCESS_TIMEOUT_MS,
+        env: options.env ?? process.env,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const stderrText = Buffer.isBuffer(stderr) ? stderr.toString("utf8").trim() : "";
+          const detail = stderrText ? `: ${stderrText.slice(0, 400)}` : "";
+          reject(
+            new Error(`${command} ${args.slice(0, 4).join(" ")} failed${detail}`, { cause: err }),
+          );
+          return;
+        }
+        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
+      },
+    );
+  });
+}
+
+async function hasZstd(): Promise<boolean> {
+  if (cachedZstdAvailable !== null) return cachedZstdAvailable;
+  try {
+    await execFileBuffer("zstd", ["--version"], { timeoutMs: 5_000 });
+    cachedZstdAvailable = true;
+  } catch {
+    cachedZstdAvailable = false;
+  }
+  return cachedZstdAvailable;
+}
+
+function buildGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "t4-session-box-migrate",
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "t4-session-box-migrate@local",
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "t4-session-box-migrate",
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "t4-session-box-migrate@local",
+  };
+}
+
+async function runGitBuffer(cwd: string, args: ReadonlyArray<string>): Promise<Buffer> {
+  return execFileBuffer("git", ["-C", cwd, ...args], {
+    timeoutMs: GIT_SUBPROCESS_TIMEOUT_MS,
+    env: buildGitEnv(),
+  });
+}
+
+async function runGitText(cwd: string, args: ReadonlyArray<string>): Promise<string> {
+  return (await runGitBuffer(cwd, args)).toString("utf8");
+}
+
+async function tryGitText(cwd: string, args: ReadonlyArray<string>): Promise<string | null> {
+  try {
+    return await runGitText(cwd, args);
+  } catch {
+    return null;
+  }
+}
+
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = NodeCrypto.createHash("sha256");
+    const stream = NodeFS.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
+}
+
+function isSpecialStats(st: NodeFS.Stats): boolean {
+  return !st.isFile() && !st.isDirectory() && !st.isSymbolicLink();
+}
+
+function failSpecialNode(rel: string): never {
+  throw new T4LocalSnapshotError({
+    code: "unarchivable_special_file",
+    detail: `unarchivable special file: ${rel}`,
+    path: rel,
+  });
+}
+
+function walkFilesRecursive(
+  baseDir: string,
+  relPrefix = "",
+  out: Array<{ readonly abs: string; readonly rel: string; readonly size: number }> = [],
+): ReadonlyArray<{ readonly abs: string; readonly rel: string; readonly size: number }> {
+  let entries: Array<NodeFS.Dirent>;
+  try {
+    entries = NodeFS.readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.isSymbolicLink()) continue;
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const abs = NodePath.join(baseDir, entry.name);
+    if (entry.isDirectory()) {
+      walkFilesRecursive(abs, rel, out);
+    } else if (entry.isFile()) {
+      try {
+        out.push({ abs, rel, size: NodeFS.statSync(abs).size });
+      } catch {
+        // Skip disappearing file.
+      }
+    }
+  }
+  return out;
+}
+
+function copyFilePreservingMode(src: string, dest: string): void {
+  NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o755 });
+  try {
+    if (NodeFS.lstatSync(dest).isSymbolicLink()) NodeFS.unlinkSync(dest);
+  } catch {
+    // Destination does not exist yet.
+  }
+  NodeFS.copyFileSync(src, dest);
+  try {
+    NodeFS.chmodSync(dest, NodeFS.statSync(src).mode & 0o777);
+  } catch {
+    // Ignore chmod failures on filesystems without POSIX modes.
+  }
+}
+
+function copyNodeToDest(node: UntrackedNode, destRoot: string): void {
+  const dest = NodePath.join(destRoot, node.rel);
+  if (node.kind === "dir") {
+    NodeFS.mkdirSync(dest, { recursive: true, mode: 0o755 });
+  } else if (node.kind === "symlink") {
+    NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o755 });
+    NodeFS.rmSync(dest, { recursive: true, force: true });
+    NodeFS.symlinkSync(node.target, dest);
+  } else {
+    copyFilePreservingMode(node.abs, dest);
+  }
+}
+
+function walkTreePreserveAll(
+  dir: string,
+  relPrefix: string,
+  out: Array<UntrackedNode>,
+  counters?: { skippedPlaudCount: number },
+): void {
+  let entries: Array<NodeFS.Dirent>;
+  try {
+    entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  if (relPrefix) out.push({ kind: "dir", rel: relPrefix, sizeBytes: 0 });
+  for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (isPlaudRelPath(rel)) {
+      if (counters !== undefined) counters.skippedPlaudCount += 1;
+      continue;
+    }
+    const abs = NodePath.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      const target = NodeFS.readlinkSync(abs);
+      out.push({ kind: "symlink", rel, target, sizeBytes: Buffer.byteLength(target) });
+    } else if (entry.isDirectory()) {
+      walkTreePreserveAll(abs, rel, out, counters);
+    } else if (entry.isFile()) {
+      try {
+        out.push({ kind: "file", rel, abs, sizeBytes: NodeFS.lstatSync(abs).size });
+      } catch {
+        // Skip disappearing file.
+      }
+    } else {
+      failSpecialNode(rel);
+    }
+  }
+}
+
+async function checkTrackedDirsForSpecialNodes(worktreeReal: string): Promise<void> {
+  const dirs = new Set<string>([""]);
+  const lsFilesBuf = await runGitBuffer(worktreeReal, ["ls-files", "-z"]);
+  for (const rel of lsFilesBuf.toString("utf8").split("\0")) {
+    if (!rel) continue;
+    let d = NodePath.posix.dirname(rel);
+    while (d && d !== "." && !dirs.has(d)) {
+      dirs.add(d);
+      d = NodePath.posix.dirname(d);
+    }
+  }
+  for (const relDir of dirs) {
+    const absDir = relDir ? NodePath.join(worktreeReal, relDir) : worktreeReal;
+    let entries: Array<NodeFS.Dirent>;
+    try {
+      entries = NodeFS.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (
+        entry.name === ".git" ||
+        entry.isFile() ||
+        entry.isDirectory() ||
+        entry.isSymbolicLink()
+      ) {
+        continue;
+      }
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if ((await tryGitText(worktreeReal, ["check-ignore", "-q", "--", rel])) === null) {
+        failSpecialNode(rel);
+      }
+    }
+  }
+}
+
+async function listUntrackedNodes(
+  worktreeReal: string,
+  isGit: boolean,
+): Promise<{ readonly nodes: ReadonlyArray<UntrackedNode>; readonly skippedPlaudCount: number }> {
+  const out: Array<UntrackedNode> = [];
+  const counters = { skippedPlaudCount: 0 };
+  if (!isGit) {
+    walkTreePreserveAll(worktreeReal, "", out, counters);
+    return { nodes: out, skippedPlaudCount: counters.skippedPlaudCount };
+  }
+  await checkTrackedDirsForSpecialNodes(worktreeReal);
+  const raw = await runGitBuffer(worktreeReal, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+  ]);
+  for (const rawPart of raw.toString("utf8").split("\0")) {
+    const rel = rawPart.replace(/\/+$/, "");
+    if (!rel) continue;
+    if (isPlaudRelPath(rel)) {
+      counters.skippedPlaudCount += 1;
+      continue;
+    }
+    const abs = NodePath.join(worktreeReal, rel);
+    let st: NodeFS.Stats;
+    try {
+      st = NodeFS.lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (st.isFile()) {
+      out.push({ kind: "file", rel, abs, sizeBytes: st.size });
+    } else if (st.isSymbolicLink()) {
+      const target = NodeFS.readlinkSync(abs);
+      out.push({ kind: "symlink", rel, target, sizeBytes: Buffer.byteLength(target) });
+    } else if (st.isDirectory()) {
+      walkTreePreserveAll(abs, rel, out, counters);
+    } else {
+      failSpecialNode(rel);
+    }
+  }
+  return { nodes: out, skippedPlaudCount: counters.skippedPlaudCount };
+}
+
+async function collectRemotes(worktreeReal: string): Promise<ReadonlyArray<RemoteEntry>> {
+  const names = ((await tryGitText(worktreeReal, ["remote"])) ?? "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const remotes: Array<RemoteEntry> = [];
+  for (const name of names) {
+    const fetchUrl = (await tryGitText(worktreeReal, ["remote", "get-url", name]))?.trim() ?? "";
+    if (!fetchUrl) continue;
+    const pushUrl =
+      (await tryGitText(worktreeReal, ["remote", "get-url", "--push", name]))?.trim() ?? "";
+    remotes.push({ name, fetchUrl, ...(pushUrl && pushUrl !== fetchUrl ? { pushUrl } : {}) });
+  }
+  return remotes;
+}
+
+async function resolveCommonGitDir(worktreeReal: string): Promise<string | null> {
+  const common = (
+    await tryGitText(worktreeReal, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+  )?.trim();
+  return common || null;
+}
+
+function resolveBaseRepoPathFromCommon(
+  commonGitDir: string | null,
+  gitDirAbs: string,
+): string | null {
+  if (!commonGitDir || !gitDirAbs) return null;
+  if (NodePath.resolve(commonGitDir) === NodePath.resolve(gitDirAbs)) return null;
+  return NodePath.basename(commonGitDir) === ".git" ? NodePath.dirname(commonGitDir) : null;
+}
+
+async function resolveMainlineExcludeRef(
+  worktreeReal: string,
+): Promise<{ readonly ref: string; readonly oid: string } | null> {
+  if (!(await tryGitText(worktreeReal, ["remote", "get-url", "origin"]))?.trim()) return null;
+  if (
+    (await tryGitText(worktreeReal, ["rev-parse", "--is-shallow-repository"]))?.trim() === "true"
+  ) {
+    return null;
+  }
+  const candidates: Array<string> = [];
+  const sym = (
+    await tryGitText(worktreeReal, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+  )?.trim();
+  if (sym) candidates.push(sym);
+  candidates.push("refs/remotes/origin/main", "refs/remotes/origin/master");
+  for (const ref of candidates) {
+    const oid = (
+      await tryGitText(worktreeReal, ["rev-parse", "--verify", `${ref}^{commit}`])
+    )?.trim();
+    if (oid) return { ref, oid };
+  }
+  return null;
+}
+
+async function stageGitStateEntries(
+  worktreeReal: string,
+  gitDirAbs: string,
+  gitStageDir: string,
+  items: Array<SizedItem>,
+): Promise<{
+  readonly stateFiles: ReadonlyArray<string>;
+  readonly stateDirs: ReadonlyArray<string>;
+  readonly extraCommitOids: ReadonlyArray<string>;
+  readonly rebaseHeadBranch: LocalRefRecord | null;
+}> {
+  const stateFiles: Array<string> = [];
+  const stateDirs: Array<string> = [];
+  const extraCommitOids: Array<string> = [];
+  let rebaseHeadBranch: LocalRefRecord | null = null;
+  if (!gitDirAbs) return { stateFiles, stateDirs, extraCommitOids, rebaseHeadBranch };
+
+  const addCommitOid = async (raw: string): Promise<void> => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const resolved = (
+      await tryGitText(worktreeReal, ["rev-parse", "--verify", `${trimmed}^{commit}`])
+    )?.trim();
+    if (resolved) extraCommitOids.push(resolved);
+  };
+
+  for (const name of GIT_STATE_FILES) {
+    const src = NodePath.join(gitDirAbs, name);
+    if (!NodeFS.existsSync(src)) continue;
+    copyFilePreservingMode(src, NodePath.join(gitStageDir, "state", name));
+    items.push({ path: `git/state/${name}`, sizeBytes: NodeFS.statSync(src).size });
+    stateFiles.push(name);
+    if (GIT_HEAD_STATE_FILES.has(name)) {
+      for (const ln of NodeFS.readFileSync(src, "utf8").split(/\r?\n/)) {
+        await addCommitOid(ln);
+      }
+    }
+  }
+
+  for (const dirName of GIT_STATE_DIRS) {
+    const srcDir = NodePath.join(gitDirAbs, dirName);
+    if (!NodeFS.existsSync(srcDir) || !NodeFS.lstatSync(srcDir).isDirectory()) continue;
+    const nodes: Array<UntrackedNode> = [];
+    walkTreePreserveAll(srcDir, dirName, nodes);
+    for (const node of nodes) {
+      copyNodeToDest(node, NodePath.join(gitStageDir, "state"));
+      if (node.sizeBytes > 0) {
+        items.push({ path: `git/state/${node.rel}`, sizeBytes: node.sizeBytes });
+      }
+    }
+    stateDirs.push(dirName);
+    for (const oidFile of GIT_REBASE_OID_FILES) {
+      const oidPath = NodePath.join(srcDir, oidFile);
+      if (NodeFS.existsSync(oidPath)) {
+        for (const ln of NodeFS.readFileSync(oidPath, "utf8").split(/\r?\n/)) {
+          await addCommitOid(ln);
+        }
+      }
+    }
+    const headNamePath = NodePath.join(srcDir, "head-name");
+    if (rebaseHeadBranch === null && NodeFS.existsSync(headNamePath)) {
+      const headRef = NodeFS.readFileSync(headNamePath, "utf8").trim();
+      if (headRef.startsWith("refs/heads/")) {
+        const oid = (
+          await tryGitText(worktreeReal, ["rev-parse", "--verify", `${headRef}^{commit}`])
+        )?.trim();
+        if (oid) {
+          rebaseHeadBranch = { ref: headRef, oid };
+        }
+      }
+    }
+  }
+
+  return { stateFiles, stateDirs, extraCommitOids, rebaseHeadBranch };
+}
+
+async function stageConflictAndState(
+  worktreeReal: string,
+  gitDirAbs: string,
+  gitStageDir: string,
+  items: Array<SizedItem>,
+): Promise<{
+  readonly unmergedPaths: ReadonlyArray<string>;
+  readonly extraCommitOids: ReadonlyArray<string>;
+  readonly rebaseHeadBranch: LocalRefRecord | null;
+}> {
+  const unmergedPaths = (
+    await runGitBuffer(worktreeReal, ["diff", "--name-only", "--diff-filter=U", "-z"])
+  )
+    .toString("utf8")
+    .split("\0")
+    .filter(Boolean);
+  const { stateFiles, stateDirs, extraCommitOids, rebaseHeadBranch } = await stageGitStateEntries(
+    worktreeReal,
+    gitDirAbs,
+    gitStageDir,
+    items,
+  );
+  const deletedPaths: Array<string> = [];
+  for (const rel of unmergedPaths) {
+    const abs = NodePath.join(worktreeReal, rel);
+    let st: NodeFS.Stats;
+    try {
+      st = NodeFS.lstatSync(abs);
+    } catch {
+      deletedPaths.push(rel);
+      continue;
+    }
+    if (isSpecialStats(st)) failSpecialNode(rel);
+    const dest = NodePath.join(gitStageDir, "conflicted", rel);
+    if (st.isSymbolicLink()) {
+      const target = NodeFS.readlinkSync(abs);
+      NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true, mode: 0o755 });
+      NodeFS.symlinkSync(target, dest);
+      items.push({ path: `git/conflicted/${rel}`, sizeBytes: Buffer.byteLength(target) });
+    } else if (st.isFile()) {
+      copyFilePreservingMode(abs, dest);
+      items.push({ path: `git/conflicted/${rel}`, sizeBytes: st.size });
+    }
+  }
+
+  if (unmergedPaths.length > 0 || stateFiles.length > 0 || stateDirs.length > 0) {
+    const indexInfoBuf =
+      unmergedPaths.length > 0
+        ? await runGitBuffer(worktreeReal, ["ls-files", "-u", "-z"])
+        : Buffer.alloc(0);
+    const conflict: ConflictManifest = {
+      unmergedPaths,
+      indexInfoB64: indexInfoBuf.toString("base64"),
+      deletedPaths,
+      stateFiles,
+      stateDirs,
+    };
+    const json = JSON.stringify(conflict, null, 2);
+    NodeFS.writeFileSync(NodePath.join(gitStageDir, "conflict.json"), json);
+    items.push({ path: "git/conflict.json", sizeBytes: Buffer.byteLength(json) });
+  }
+
+  return { unmergedPaths, extraCommitOids, rebaseHeadBranch };
+}
+
+/** Bundles only this worktree's own branch/HEAD + extra OIDs, excluding origin mainline. */
+async function stageIsolatedGitArtifacts(
+  worktreeReal: string,
+  gitStageDir: string,
+): Promise<GitStageArtifacts> {
+  if ((await tryGitText(worktreeReal, ["rev-parse", "--is-inside-work-tree"]))?.trim() !== "true") {
+    return { isGit: false, hasBundle: false, head: "", branch: "", items: [] };
+  }
+  NodeFS.mkdirSync(gitStageDir, { recursive: true, mode: 0o755 });
+  const items: Array<SizedItem> = [];
+  const writeStage = (name: string, data: Buffer | string): void => {
+    NodeFS.writeFileSync(NodePath.join(gitStageDir, name), data);
+    items.push({
+      path: `git/${name}`,
+      sizeBytes: Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data),
+    });
+  };
+
+  const head = (await tryGitText(worktreeReal, ["rev-parse", "--verify", "HEAD"]))?.trim() ?? "";
+  const branch =
+    (await tryGitText(worktreeReal, ["rev-parse", "--abbrev-ref", "HEAD"]))?.trim() ?? "";
+  const gitDirAbs =
+    (await tryGitText(worktreeReal, ["rev-parse", "--absolute-git-dir"]))?.trim() ?? "";
+  const commonGitDir = await resolveCommonGitDir(worktreeReal);
+  const remotes = await collectRemotes(worktreeReal);
+  const { unmergedPaths, extraCommitOids, rebaseHeadBranch } = await stageConflictAndState(
+    worktreeReal,
+    gitDirAbs,
+    gitStageDir,
+    items,
+  );
+
+  // Never include shared mserv stashes or local .env scans in isolated migration snapshots.
+  writeStage("head.txt", head ? `${head}\n` : "");
+  writeStage("branch.txt", branch ? `${branch}\n` : "");
+  writeStage("stashes.txt", "");
+  writeStage("stashes.json", "[]");
+  writeStage("remotes.json", JSON.stringify(remotes, null, 2));
+  writeStage("envFiles.json", "[]");
+
+  const diffExclude =
+    unmergedPaths.length > 0 ? ["--", ".", ...unmergedPaths.map((p) => `:(exclude)${p}`)] : [];
+  writeStage(
+    "staged.patch",
+    await runGitBuffer(worktreeReal, [
+      "-c",
+      "diff.noprefix=false",
+      "diff",
+      "--binary",
+      "--cached",
+      ...diffExclude,
+    ]),
+  );
+  writeStage(
+    "unstaged.patch",
+    await runGitBuffer(worktreeReal, [
+      "-c",
+      "diff.noprefix=false",
+      "diff",
+      "--binary",
+      ...diffExclude,
+    ]),
+  );
+  writeStage(
+    "head-diff.patch",
+    head
+      ? await runGitBuffer(worktreeReal, [
+          "-c",
+          "diff.noprefix=false",
+          "diff",
+          "--binary",
+          "HEAD",
+          ...diffExclude,
+        ])
+      : Buffer.alloc(0),
+  );
+
+  const baseRepoPath = resolveBaseRepoPathFromCommon(commonGitDir, gitDirAbs);
+  const exclude = head ? await resolveMainlineExcludeRef(worktreeReal) : null;
+  const baseMeta: SnapshotBaseRepoMeta = {
+    baseRepoPath,
+    thinBundle: exclude !== null,
+    excludeRef: exclude?.ref ?? null,
+    excludeOid: exclude?.oid ?? null,
+  };
+  writeStage("base-repo.json", JSON.stringify(baseMeta, null, 2));
+
+  const isNamedBranch = Boolean(head && branch && branch !== "HEAD");
+  const localRefs: ReadonlyArray<LocalRefRecord> = isNamedBranch
+    ? [{ ref: `refs/heads/${branch}`, oid: head }]
+    : rebaseHeadBranch !== null
+      ? [rebaseHeadBranch]
+      : [];
+  writeStage("local-refs.json", JSON.stringify(localRefs, null, 2));
+
+  let hasBundle = false;
+  if (head) {
+    const bundlePath = NodePath.join(gitStageDir, "repo.bundle");
+    const uniqueExtraOids = [...new Set(extraCommitOids)].filter((oid) => oid !== head);
+    const lockKey = NodePath.resolve(commonGitDir ?? gitDirAbs ?? worktreeReal);
+    const runBundleStep = async (): Promise<boolean> => {
+      const pinnedRefs: Array<{ readonly ref: string; readonly oid: string }> = [];
+      const includeRefs: Array<string> = [];
+      const pinRef = async (ref: string, oid: string): Promise<void> => {
+        await runGitBuffer(worktreeReal, ["update-ref", ref, oid]);
+        pinnedRefs.push({ ref, oid });
+        includeRefs.push(ref);
+      };
+      try {
+        if (isNamedBranch) {
+          includeRefs.push(`refs/heads/${branch}`);
+        } else {
+          await pinRef("refs/t4-snap-head", head);
+          if (rebaseHeadBranch !== null) {
+            includeRefs.push(rebaseHeadBranch.ref);
+          }
+        }
+        const extraNonce = NodeCrypto.randomBytes(6).toString("hex");
+        for (const [idx, oid] of uniqueExtraOids.entries()) {
+          await pinRef(`refs/t4-snap-extra/${extraNonce}-${idx}`, oid);
+        }
+        if (includeRefs.length === 0) return false;
+        if (exclude !== null) {
+          const revCountRaw = (
+            await tryGitText(worktreeReal, [
+              "rev-list",
+              "--objects",
+              "--count",
+              ...includeRefs,
+              "--not",
+              exclude.ref,
+            ])
+          )?.trim();
+          const revCount = revCountRaw ? Number.parseInt(revCountRaw, 10) : Number.NaN;
+          if (revCount === 0) {
+            return false;
+          }
+          await runGitBuffer(worktreeReal, [
+            "bundle",
+            "create",
+            bundlePath,
+            ...includeRefs,
+            "--not",
+            exclude.ref,
+          ]);
+          return true;
+        }
+        await runGitBuffer(worktreeReal, ["bundle", "create", bundlePath, ...includeRefs]);
+        return true;
+      } finally {
+        for (const { ref, oid } of pinnedRefs) {
+          await tryGitText(worktreeReal, ["update-ref", "-d", ref, oid]);
+        }
+      }
+    };
+
+    const needsTempRefLock = !isNamedBranch || uniqueExtraOids.length > 0;
+    hasBundle = needsTempRefLock
+      ? await withCommonGitLock(lockKey, runBundleStep)
+      : await runBundleStep();
+    if (hasBundle) {
+      items.push({ path: "git/repo.bundle", sizeBytes: NodeFS.statSync(bundlePath).size });
+    }
+  }
+
+  return { isGit: true, hasBundle, head, branch, items };
+}
+
+function collectProviderFiles(input: {
+  readonly homeDir: string;
+  readonly worktreePath: string;
+  readonly provider: LocalSnapshotProvider;
+  readonly nativeSessionId: string | null;
+  readonly nativeSessionIds: ReadonlyArray<string>;
+  readonly claudeProjectSlug: string | null;
+  readonly antigravityProfileDir: string | null;
+}): ReadonlyArray<ProviderFileEntry> {
+  const results: Array<ProviderFileEntry> = [];
+  const seenRelPaths = new Set<string>();
+  const allSessionIds = [
+    ...new Set(
+      [input.nativeSessionId, ...input.nativeSessionIds]
+        .map((id) => id?.trim() ?? "")
+        .filter((id) => id.length > 0),
+    ),
+  ];
+
+  const pushHomeFile = (absPath: string, sizeBytes: number): void => {
+    const relPath = NodePath.relative(input.homeDir, absPath).split(NodePath.sep).join("/");
+    if (!relPath || relPath.startsWith("..") || NodePath.isAbsolute(relPath)) return;
+    if (isPlaudRelPath(relPath) || isSecretShapedRelPath(relPath)) return;
+    const key = `home:${relPath}`;
+    if (seenRelPaths.has(key)) return;
+    seenRelPaths.add(key);
+    results.push({
+      base: "home",
+      relPath,
+      absPath,
+      stageRel: `home/${relPath}`,
+      sizeBytes,
+    });
+  };
+
+  if (input.provider === "claude") {
+    const slug =
+      input.claudeProjectSlug?.trim() || input.worktreePath.replace(/[^A-Za-z0-9]/g, "-");
+    if (!isSafeSingleSegment(slug)) return results;
+    const projectDir = NodePath.join(input.homeDir, ".claude", "projects", slug);
+    let entries: Array<NodeFS.Dirent>;
+    try {
+      entries = NodeFS.readdirSync(projectDir, { withFileTypes: true });
+    } catch {
+      return results;
+    }
+    for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink()) continue;
+      const entryAbs = NodePath.join(projectDir, entry.name);
+      if (entry.isDirectory()) {
+        // `memory/` is synced separately by sharedHome; capture all session subdirs (subagents, etc.).
+        if (entry.name === "memory") continue;
+        for (const item of walkFilesRecursive(entryAbs)) {
+          pushHomeFile(item.abs, item.size);
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        try {
+          pushHomeFile(entryAbs, NodeFS.statSync(entryAbs).size);
+        } catch {
+          // Skip disappearing file.
+        }
+      }
+    }
+    return results;
+  }
+
+  if (input.provider === "codex") {
+    if (allSessionIds.length === 0) return results;
+    for (const sub of ["sessions", "archived_sessions"] as const) {
+      const root = NodePath.join(input.homeDir, ".codex", sub);
+      for (const item of walkFilesRecursive(root)) {
+        const base = NodePath.basename(item.abs);
+        if (!base.endsWith(".jsonl") || base.toLowerCase() === "auth.json") continue;
+        if (!allSessionIds.some((id) => base.includes(id))) continue;
+        pushHomeFile(item.abs, item.size);
+      }
+    }
+    return results;
+  }
+
+  if (
+    input.provider === "antigravity" &&
+    input.antigravityProfileDir &&
+    allSessionIds.length > 0 &&
+    NodeFS.existsSync(input.antigravityProfileDir)
+  ) {
+    const profileDir = input.antigravityProfileDir;
+    const acpRoot = NodePath.join(profileDir, "antigravity-acp");
+    const safeIds = allSessionIds.filter(isSafeSingleSegment);
+    if (safeIds.length === 0) return results;
+    const pbNames = new Set(safeIds.map((id) => `${id}.pb`));
+
+    const pushProfileFile = (absPath: string, sizeBytes: number): void => {
+      const relPath = NodePath.relative(profileDir, absPath).split(NodePath.sep).join("/");
+      if (!relPath || relPath.startsWith("..") || NodePath.isAbsolute(relPath)) return;
+      if (isPlaudRelPath(relPath) || isSecretShapedRelPath(relPath)) return;
+      const key = `antigravity:${relPath}`;
+      if (seenRelPaths.has(key)) return;
+      seenRelPaths.add(key);
+      results.push({
+        base: "antigravity",
+        relPath,
+        absPath,
+        stageRel: `antigravity/${relPath}`,
+        sizeBytes,
+      });
+    };
+
+    for (const id of safeIds) {
+      const brainDir = NodePath.join(acpRoot, "brain", id);
+      for (const item of walkFilesRecursive(brainDir)) {
+        pushProfileFile(item.abs, item.size);
+      }
+    }
+    for (const item of walkFilesRecursive(acpRoot)) {
+      if (pbNames.has(NodePath.basename(item.abs))) {
+        pushProfileFile(item.abs, item.size);
+      }
+    }
+  }
+
+  return results;
+}
+
+export async function exportLocalWorktreeSnapshot(
+  input: LocalSnapshotExportInput,
+): Promise<LocalSnapshotExportResult> {
+  const maxBytes = input.maxBytes ?? DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES;
+  const maxEncodedBytes = input.maxEncodedBytes ?? MAX_SNAPSHOT_ENCODED_B64_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new T4LocalSnapshotError({
+      code: "invalid_input",
+      detail: "maxBytes must be a positive safe integer",
+    });
+  }
+  if (!Number.isSafeInteger(maxEncodedBytes) || maxEncodedBytes <= 0) {
+    throw new T4LocalSnapshotError({
+      code: "invalid_input",
+      detail: "maxEncodedBytes must be a positive safe integer",
+    });
+  }
+  const normalizedWorktree = NodePath.resolve(input.worktreePath);
+  let worktreeReal: string;
+  try {
+    const st = NodeFS.statSync(normalizedWorktree);
+    if (!st.isDirectory()) {
+      throw new T4LocalSnapshotError({
+        code: "invalid_input",
+        detail: `worktreePath is not a directory: ${normalizedWorktree}`,
+      });
+    }
+    worktreeReal = NodeFS.realpathSync(normalizedWorktree);
+  } catch (err) {
+    if (isT4LocalSnapshotError(err)) throw err;
+    throw new T4LocalSnapshotError({
+      code: "invalid_input",
+      detail: `worktreePath does not exist or is unreadable: ${normalizedWorktree}`,
+      cause: err,
+    });
+  }
+
+  const destDir = NodePath.dirname(input.destPath);
+  NodeFS.mkdirSync(destDir, { recursive: true });
+  const stageDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-stage-"));
+  const tmpArchivePath = NodePath.join(
+    destDir,
+    `.${NodePath.basename(input.destPath)}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  let renamed = false;
+
+  try {
+    const gitState = await stageIsolatedGitArtifacts(worktreeReal, NodePath.join(stageDir, "git"));
+    const { nodes: untracked, skippedPlaudCount } = await listUntrackedNodes(
+      worktreeReal,
+      gitState.isGit,
+    );
+    const providerFiles = collectProviderFiles({
+      homeDir: input.homeDir,
+      worktreePath: normalizedWorktree,
+      provider: input.provider,
+      nativeSessionId: input.nativeSessionId ?? null,
+      nativeSessionIds: input.nativeSessionIds ?? [],
+      claudeProjectSlug: input.claudeProjectSlug ?? null,
+      antigravityProfileDir: input.antigravityProfileDir ?? null,
+    });
+
+    const allSized: ReadonlyArray<SizedItem> = [
+      ...gitState.items,
+      ...untracked
+        .filter((u) => u.sizeBytes > 0)
+        .map((u) => ({ path: u.rel, sizeBytes: u.sizeBytes })),
+      ...providerFiles.map((p) => ({ path: `provider/${p.stageRel}`, sizeBytes: p.sizeBytes })),
+    ];
+
+    let totalBytes = 0;
+    for (const item of allSized) totalBytes += item.sizeBytes;
+    const topOffenders = (): ReadonlyArray<LocalSnapshotOffender> =>
+      allSized
+        .toSorted((a, b) => b.sizeBytes - a.sizeBytes || a.path.localeCompare(b.path))
+        .slice(0, 20);
+
+    if (totalBytes > maxBytes) {
+      throw new T4LocalSnapshotTooLargeError({
+        totalBytes,
+        maxBytes,
+        offenders: topOffenders(),
+      });
+    }
+
+    const untrackedRoot = NodePath.join(stageDir, "untracked");
+    for (const node of untracked) copyNodeToDest(node, untrackedRoot);
+    for (const pf of providerFiles) {
+      copyFilePreservingMode(pf.absPath, NodePath.join(stageDir, "provider", pf.stageRel));
+    }
+    NodeFS.writeFileSync(
+      NodePath.join(stageDir, "provider-manifest.json"),
+      JSON.stringify(
+        providerFiles.map((pf) => ({ base: pf.base, relPath: pf.relPath, stageRel: pf.stageRel })),
+        null,
+        2,
+      ),
+    );
+
+    const createdAt = DateTime.formatIso(DateTime.nowUnsafe());
+    const manifest: SnapshotManifest = {
+      version: 1,
+      threadId: input.threadId,
+      worktreePath: normalizedWorktree,
+      branch: gitState.branch,
+      head: gitState.head,
+      hasGitRepo: gitState.isGit,
+      hasBundle: gitState.hasBundle,
+      hasStash: false,
+      provider: input.provider,
+      nativeSessionId: input.nativeSessionId ?? null,
+      antigravityProfileDir: input.antigravityProfileDir ?? null,
+      createdAt,
+      totalUncompressedBytes: totalBytes,
+    };
+    NodeFS.writeFileSync(
+      NodePath.join(stageDir, "manifest.json"),
+      JSON.stringify(manifest, null, 2),
+    );
+
+    const useZstd = !input.preferGzip && (await hasZstd());
+    const tarArgs = useZstd
+      ? ["--zstd", "-cf", tmpArchivePath, "-C", stageDir, "."]
+      : ["-czf", tmpArchivePath, "-C", stageDir, "."];
+    await execFileBuffer("tar", tarArgs, { timeoutMs: TAR_SUBPROCESS_TIMEOUT_MS });
+
+    const archiveSize = NodeFS.statSync(tmpArchivePath).size;
+    const encodedB64Bytes = Math.ceil(archiveSize / 3) * 4;
+    if (encodedB64Bytes > maxEncodedBytes) {
+      throw new T4LocalSnapshotTooLargeError({
+        totalBytes,
+        maxBytes,
+        archiveBytes: archiveSize,
+        encodedBytes: encodedB64Bytes,
+        maxEncodedBytes,
+        offenders: topOffenders(),
+      });
+    }
+
+    try {
+      NodeFS.chmodSync(tmpArchivePath, 0o600);
+    } catch {
+      // Best-effort on filesystems without POSIX chmod.
+    }
+    const sha256 = await sha256File(tmpArchivePath);
+    NodeFS.renameSync(tmpArchivePath, input.destPath);
+    renamed = true;
+
+    const readbackSha = await sha256File(input.destPath);
+    if (readbackSha !== sha256) {
+      try {
+        NodeFS.unlinkSync(input.destPath);
+      } catch {
+        // Best-effort cleanup of corrupt archive.
+      }
+      throw new T4LocalSnapshotError({
+        code: "export_failed",
+        detail: `snapshot readback sha256 mismatch (${readbackSha} !== ${sha256})`,
+      });
+    }
+
+    return {
+      snapshotPath: input.destPath,
+      sha256,
+      sizeBytes: archiveSize,
+      totalUncompressedBytes: totalBytes,
+      createdAt,
+      branch: gitState.branch,
+      head: gitState.head,
+      hasGitRepo: gitState.isGit,
+      hasBundle: gitState.hasBundle,
+      untrackedCount: untracked.filter((u) => u.kind !== "dir").length,
+      skippedPlaudCount,
+      providerFileCount: providerFiles.length,
+    };
+  } catch (err) {
+    if (isT4LocalSnapshotTooLargeError(err) || isT4LocalSnapshotError(err)) {
+      throw err;
+    }
+    throw new T4LocalSnapshotError({
+      code: "export_failed",
+      detail: err instanceof Error ? err.message : String(err),
+      cause: err,
+    });
+  } finally {
+    NodeFS.rmSync(stageDir, { recursive: true, force: true });
+    if (!renamed) {
+      try {
+        NodeFS.unlinkSync(tmpArchivePath);
+      } catch {
+        // Temp archive never created or already removed.
+      }
+    }
+  }
+}

@@ -47,6 +47,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { makeProviderThread, makeRun, makeThread } from "../../testkit/PersistenceFixtures.ts";
 import { makeRollbackAdapter, makeRootTurnNode } from "../../testkit/CheckpointFixtures.ts";
@@ -733,4 +734,69 @@ it.live("a rewind marks a linked project folder's discarded root checkpoints sta
       });
     }),
   ),
+);
+
+it.live(
+  "resolves a per-box Codex session ID when rewinding a migrated Session Box thread (AI-769)",
+  () =>
+    withThread({ projectIsRepository: true }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, write } = thread;
+        yield* thread.turn(1, write(path.join(folders.api, "a.txt"), "1"));
+        yield* thread.turn(2, write(path.join(folders.api, "a.txt"), "2"));
+
+        const migratedBox = {
+          boxId: "box-rollback-codex-1",
+          threadId,
+          projectId,
+          worktreePath: thread.taskFolder.root,
+          branch,
+          instanceId: "i-rb-1",
+          privateIp: "172.31.1.30",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first" as const,
+          state: "running" as const,
+          lastActiveAt: "2026-12-29T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: null,
+          error: null,
+          createdAt: "2026-12-29T12:00:00.000Z",
+          updatedAt: "2026-12-29T12:00:00.000Z",
+        };
+        const ensured: Array<string> = [];
+        const mockSessionBoxes = {
+          getBoxForThread: (tid: string) => Effect.succeed(tid === threadId ? migratedBox : null),
+          getBoxForPath: () => Effect.succeed(null),
+          ensureBoxReady: (boxId: string) =>
+            Effect.sync(() => {
+              ensured.push(boxId);
+              return {
+                box: migratedBox,
+                target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+              };
+            }),
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+        yield* thread
+          .rewind(1)
+          .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const { providerThreads } = yield* store.getThreadRecords(threadId, ["providerThreads"]);
+        const updatedPt = providerThreads.find((pt) => pt.id === providerThreadId);
+        assert.isDefined(updatedPt);
+        assert.include(updatedPt!.providerSessionId ?? "", `:box:${migratedBox.boxId}`);
+        assert.deepEqual(ensured, [migratedBox.boxId]);
+      }),
+    ),
 );

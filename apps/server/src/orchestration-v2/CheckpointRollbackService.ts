@@ -42,6 +42,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { CODEX_INSTANCE_ID, resolveCodexReusableSessionId } from "../t4/codexAccounts.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export const ROLLBACK_FAILED_MESSAGE =
   "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
@@ -442,13 +444,38 @@ export const layer: Layer.Layer<
         modelSelection,
       });
       const existingSession = context.providerSession;
+      // t4 fork (AI-769): migrated Codex threads must roll back on their per-box session id rather
+      // than reopening the shared local account session.
+      let rollbackProviderSessionId = providerThread.providerSessionId;
+      if (modelSelection.instanceId === CODEX_INSTANCE_ID) {
+        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        if (Option.isSome(boxesOpt)) {
+          const box =
+            (yield* boxesOpt.value.getBoxForThread(input.threadId)) ??
+            (worktreePath !== null ? yield* boxesOpt.value.getBoxForPath(worktreePath) : null);
+          if (box !== null && box.state !== "terminated") {
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            rollbackProviderSessionId =
+              resolveCodexReusableSessionId(
+                providerThread.providerSessionId,
+                nowMs,
+                undefined,
+                box.boxId,
+              ) ?? providerThread.providerSessionId;
+          }
+        }
+      }
+      const resumeSessionForOpen =
+        existingSession !== undefined && existingSession.id === rollbackProviderSessionId
+          ? existingSession
+          : undefined;
       const session = yield* sessions.open({
         threadId: input.threadId,
-        providerSessionId: providerThread.providerSessionId,
+        providerSessionId: rollbackProviderSessionId,
         modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
         expectedDriver,
-        ...(existingSession === undefined ? {} : { resumeFromSession: existingSession }),
+        ...(resumeSessionForOpen === undefined ? {} : { resumeFromSession: resumeSessionForOpen }),
         ...(providerThread.nativeThreadRef?.nativeId == null
           ? {}
           : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
@@ -545,6 +572,7 @@ export const layer: Layer.Layer<
               occurredAt: now,
               payload: {
                 ...snapshot.providerThread,
+                providerSessionId: rollbackProviderSessionId,
                 // Usage measured before the rewind counts discarded turns; the kept turns' reports remain.
                 contextUsage: null,
                 ...(intermediateBaseline

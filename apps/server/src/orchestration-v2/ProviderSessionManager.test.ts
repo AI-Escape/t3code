@@ -62,6 +62,7 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -3243,6 +3244,261 @@ it.effect(
             adapterRegistryLayer: agyAdapterRegistryLayer,
             backgroundWorkCancelled,
           }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "recycles a warm local single-thread session when the thread migrates onto a Session Box (AI-769)",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      let migratedBox: T4SessionBoxManager.ReadySessionBox["box"] | null = null;
+      const ensuredBoxes: Array<string> = [];
+
+      const mockSessionBoxes = {
+        getBoxForThread: () => Effect.succeed(migratedBox),
+        getBoxForPath: () => Effect.succeed(migratedBox),
+        ensureBoxReady: (boxId: string) =>
+          Effect.sync(() => {
+            ensuredBoxes.push(boxId);
+            return {
+              box: migratedBox!,
+              target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+            };
+          }),
+      } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-migrate-warm-claude");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        // 1. Open warm local session before migration (remoteSessionBoxId = null).
+        const localRuntime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.strictEqual((yield* Ref.get(state)).openCount, 1);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+
+        // 2. While still local, open() reuses the warm runtime.
+        const reusedLocal = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.strictEqual(reusedLocal, localRuntime);
+        assert.strictEqual((yield* Ref.get(state)).openCount, 1);
+
+        // 3. After thread migrates onto a Session Box, open() must close the warm local runtime and open fresh on the box.
+        migratedBox = {
+          boxId: "box-migrated-1",
+          threadId,
+          projectId: "proj-1",
+          worktreePath: "/t3/worktrees/mig-warm",
+          branch: "feat/mig-warm",
+          instanceId: "i-mig-1",
+          privateIp: "172.31.1.10",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: "2026-12-29T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: null,
+          error: null,
+          createdAt: "2026-12-29T12:00:00.000Z",
+          updatedAt: "2026-12-29T12:00:00.000Z",
+        };
+
+        const remoteRuntime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.notStrictEqual(remoteRuntime, localRuntime);
+        assert.strictEqual((yield* Ref.get(state)).openCount, 2);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+        assert.deepEqual(ensuredBoxes, ["box-migrated-1"]);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerTest({
+              state,
+              capabilities: {
+                ...CodexProviderCapabilities,
+                sessions: {
+                  ...CodexProviderCapabilities.sessions,
+                  supportsMultipleProviderThreadsPerSession: false,
+                },
+              },
+            }),
+            Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "never recycles a shared multi-thread session on box mismatch, keeping unrelated threads intact (AI-769)",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const threadA = ThreadId.make("thread-shared-codex-migrated");
+      const threadB = ThreadId.make("thread-shared-codex-local");
+      let migratedBoxA: T4SessionBoxManager.ReadySessionBox["box"] | null = null;
+
+      const mockSessionBoxes = {
+        getBoxForThread: (tid: string) => Effect.succeed(tid === threadA ? migratedBoxA : null),
+        getBoxForPath: () => Effect.succeed(null),
+        ensureBoxReady: () =>
+          Effect.succeed({
+            box: migratedBoxA!,
+            target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+          }),
+      } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const sharedLocalSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadA,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+
+        // Both local Codex threads attach to the same shared local session.
+        const localRuntimeA = yield* manager.open({
+          threadId: threadA,
+          providerSessionId: sharedLocalSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const localRuntimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId: sharedLocalSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.strictEqual(localRuntimeA, localRuntimeB);
+        assert.strictEqual((yield* Ref.get(state)).openCount, 1);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+
+        // Thread A migrates onto a Session Box; opening with the shared local ID must fail closed
+        // WITHOUT closing the shared session that Thread B uses.
+        migratedBoxA = {
+          boxId: "box-shared-codex-1",
+          threadId: threadA,
+          projectId: "proj-1",
+          worktreePath: "/t3/worktrees/shared-codex",
+          branch: "feat/shared-codex",
+          instanceId: "i-sc-1",
+          privateIp: "172.31.1.20",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: "2026-12-29T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: null,
+          error: null,
+          createdAt: "2026-12-29T12:00:00.000Z",
+          updatedAt: "2026-12-29T12:00:00.000Z",
+        };
+
+        const mismatchExit = yield* Effect.exit(
+          manager.open({
+            threadId: threadA,
+            providerSessionId: sharedLocalSessionId,
+            modelSelection,
+            runtimePolicy,
+          }),
+        );
+        assert.isTrue(Exit.isFailure(mismatchExit));
+        assert.strictEqual((yield* Ref.get(state)).openCount, 1);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+
+        // Thread B still reuses its intact shared local runtime without reopen.
+        const stillLiveB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId: sharedLocalSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.strictEqual(stillLiveB, localRuntimeB);
+        assert.strictEqual((yield* Ref.get(state)).openCount, 1);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+
+        // Opening Thread A with a per-box session ID succeeds independently without disturbing Thread B.
+        const perBoxSessionId =
+          `${sharedLocalSessionId}:box:${migratedBoxA.boxId}` as ProviderSessionId;
+        const remoteRuntimeA = yield* manager.open({
+          threadId: threadA,
+          providerSessionId: perBoxSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.notStrictEqual(remoteRuntimeA, localRuntimeB);
+        assert.strictEqual((yield* Ref.get(state)).openCount, 2);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerTest({
+              state,
+              capabilities: {
+                ...CodexProviderCapabilities,
+                sessions: {
+                  ...CodexProviderCapabilities.sessions,
+                  supportsMultipleProviderThreadsPerSession: true,
+                },
+              },
+            }),
+            Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+          ),
         ),
         Effect.scoped,
       );

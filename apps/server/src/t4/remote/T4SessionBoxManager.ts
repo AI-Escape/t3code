@@ -58,6 +58,14 @@ import {
   type SessionBoxKeyPair,
   type SessionBoxPricingMode,
 } from "./sessionBoxConfig.ts";
+import {
+  exportLocalWorktreeSnapshot,
+  isT4LocalSnapshotError,
+  isT4LocalSnapshotTooLargeError,
+  type LocalSnapshotOffender,
+  type T4LocalSnapshotError,
+  type T4LocalSnapshotTooLargeError,
+} from "./T4LocalSnapshotExport.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
 import type { SessionBoxState, T4PreviewPortRow, T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 
@@ -216,6 +224,57 @@ export interface SessionBoxProviderMetadata {
   readonly repoName?: string | null;
   readonly pendingSnapshotHydration?: boolean;
 }
+
+export interface MigrateLocalThreadInput {
+  readonly threadId: string;
+  readonly projectId: string;
+  readonly project: {
+    readonly id: string;
+    readonly title: string;
+    readonly workspaceRoot: string;
+  };
+  readonly worktreePath: string;
+  readonly branch: string | null;
+  readonly repoName?: string | null;
+  readonly attachedThreadIds?: ReadonlyArray<string>;
+  readonly provider?: string | null;
+  readonly nativeSessionId?: string | null;
+  readonly nativeSessionIds?: ReadonlyArray<string>;
+  readonly claudeProjectSlug?: string | null;
+  readonly antigravityProfileDir?: string | null;
+  readonly wake?: boolean;
+  readonly retireLocalWorktree?: boolean;
+  readonly maxBytes?: number;
+  readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
+  readonly detachLocalSessions?: () => Effect.Effect<void, T4SessionBoxError>;
+}
+
+export type MigrateLocalThreadResult =
+  | {
+      readonly ok: true;
+      readonly alreadyMigrated: boolean;
+      readonly box: T4SessionBoxRow;
+      readonly snapshotBytes: number;
+      readonly snapshotSha256: string | null;
+      readonly localWorktreeRemoved: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "disabled"
+        | "not_opted_in"
+        | "invalid_worktree"
+        | "main_repo_checkout"
+        | "thread_active"
+        | "snapshot_too_large";
+      readonly detail?: string;
+      readonly totalBytes?: number;
+      readonly maxBytes?: number;
+      readonly archiveBytes?: number;
+      readonly encodedBytes?: number;
+      readonly maxEncodedBytes?: number;
+      readonly offenders?: ReadonlyArray<LocalSnapshotOffender>;
+    };
 
 export interface T4SessionBoxManagerOptions {
   readonly config?: () => SessionBoxConfig;
@@ -1536,6 +1595,10 @@ export class T4SessionBoxManager extends Context.Service<
       readonly worktreePath?: string;
       readonly repoName?: string;
     }) => Effect.Effect<ReadySessionBox, T4SessionBoxError>;
+    /** Migrates an idle local-worktree thread onto an EC2 Session Box (fail-closed with full rollback). */
+    readonly migrateLocalThread: (
+      input: MigrateLocalThreadInput,
+    ) => Effect.Effect<MigrateLocalThreadResult, T4SessionBoxError>;
     /** Attaches an `existing_worktree` / child thread to an owning Session Box (refcounted). */
     readonly attachThreadToWorktree: (input: {
       readonly threadId: string;
@@ -1744,6 +1807,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (lock === undefined) {
       lock = Semaphore.makeUnsafe(1);
       sharedHomeLocks.set(relPath, lock);
+    }
+    return lock.withPermit(effect);
+  };
+
+  const migrationLocks = new Map<string, Semaphore.Semaphore>();
+  const withMigrationLock = <A, E, R>(worktreeKey: string, effect: Effect.Effect<A, E, R>) => {
+    let lock = migrationLocks.get(worktreeKey);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      migrationLocks.set(worktreeKey, lock);
     }
     return lock.withPermit(effect);
   };
@@ -4453,6 +4526,52 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               }
 
               yield* bootstrapTarget(updated, built, { hydrateSnapshot });
+              if (hydrateSnapshot) {
+                // Restore gitignored worktree setup (CLAUDE.local.md, AGENTS.override.md,
+                // .claude/skills/, .agents/skills/, and loopback alias) on every snapshot hydrate.
+                yield* Effect.tryPromise({
+                  try: () =>
+                    runRemoteCommand(built, {
+                      command: "sh",
+                      args: [
+                        "-c",
+                        "unset T3CODE_WORKTREE_PATH T3CODE_PROJECT_ROOT; if [ -x /defaults/bin/t4-setup-worktree ]; then /defaults/bin/t4-setup-worktree; fi",
+                      ],
+                      cwd: updated.worktreePath,
+                      cgroup: "work",
+                      timeoutMs: 60_000,
+                    }),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "post-hydrate-setup",
+                      boxId: updated.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(
+                  Effect.tap((setupRes) =>
+                    setupRes.code !== 0
+                      ? Effect.logWarning(
+                          "t4 session box post-hydrate t4-setup-worktree exited non-zero",
+                          {
+                            boxId: updated.boxId,
+                            worktreePath: updated.worktreePath,
+                            exitCode: setupRes.code,
+                            stderr: setupRes.stderr.slice(0, 500),
+                          },
+                        )
+                      : Effect.void,
+                  ),
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("t4 session box post-hydrate t4-setup-worktree failed", {
+                      boxId: updated.boxId,
+                      worktreePath: updated.worktreePath,
+                      cause,
+                    }),
+                  ),
+                  Effect.ignore,
+                );
+              }
               return built;
             }).pipe(Effect.tapError((err) => rollbackProvision(err)));
 
@@ -4558,6 +4677,510 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       ),
     );
     return yield* ensureBoxReady(boxId);
+  });
+
+  const isStrictlyInsideDir = (parentDir: string, candidatePath: string): boolean => {
+    const normParent = NodePath.resolve(parentDir);
+    const normCand = NodePath.resolve(candidatePath);
+    if (normCand === normParent || !normCand.startsWith(`${normParent}${NodePath.sep}`)) {
+      return false;
+    }
+    try {
+      const realParent = NodeFS.realpathSync(normParent);
+      const realCand = NodeFS.realpathSync(normCand);
+      return realCand !== realParent && realCand.startsWith(`${realParent}${NodePath.sep}`);
+    } catch {
+      return false;
+    }
+  };
+
+  const isSameExistingPath = (a: string, b: string): boolean => {
+    const normA = NodePath.resolve(a);
+    const normB = NodePath.resolve(b);
+    if (normA === normB) return true;
+    try {
+      return NodeFS.realpathSync(normA) === NodeFS.realpathSync(normB);
+    } catch {
+      return false;
+    }
+  };
+
+  const isExistingDirectory = (targetPath: string): boolean => {
+    try {
+      return NodeFS.statSync(targetPath).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  const unlinkBestEffort = (targetPath: string): void => {
+    try {
+      NodeFS.unlinkSync(targetPath);
+    } catch {
+      // File already removed or never created.
+    }
+  };
+
+  const retireLocalWorktreeSafe = Effect.fn("T4SessionBoxManager.retireLocalWorktreeSafe")(
+    function* (projectWorkspaceRoot: string, worktreePath: string, worktreesDir: string) {
+      const removeRes = yield* Effect.tryPromise({
+        try: () =>
+          runExecFile(
+            "git",
+            ["-C", projectWorkspaceRoot, "worktree", "remove", "--force", worktreePath],
+            { timeoutMs: 60_000 },
+          ),
+        catch: (cause) =>
+          new T4SessionBoxError({
+            operation: "migrate-retire-worktree",
+            reason: cause instanceof Error ? cause.message : String(cause),
+            cause,
+          }),
+      }).pipe(Effect.orElseSucceed(() => null));
+
+      if (removeRes !== null && removeRes.code === 0) {
+        return !NodeFS.existsSync(worktreePath);
+      }
+
+      const combinedOutput = `${removeRes?.stderr ?? ""}\n${removeRes?.stdout ?? ""}`;
+      if (
+        /not a working tree/i.test(combinedOutput) &&
+        isStrictlyInsideDir(worktreesDir, worktreePath) &&
+        !isSameExistingPath(worktreePath, projectWorkspaceRoot)
+      ) {
+        const removedByFallback = yield* Effect.try({
+          try: () => {
+            NodeFS.rmSync(worktreePath, { recursive: true, force: true });
+            return !NodeFS.existsSync(worktreePath);
+          },
+          catch: (cause) =>
+            new T4SessionBoxError({
+              operation: "migrate-retire-fallback",
+              reason: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
+        }).pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("t4 session box migrate fallback worktree removal failed", {
+              worktreePath,
+              cause,
+            }),
+          ),
+          Effect.orElseSucceed(() => false),
+        );
+        yield* Effect.tryPromise({
+          try: () => runExecFile("git", ["-C", projectWorkspaceRoot, "worktree", "prune"]),
+          catch: (cause) =>
+            new T4SessionBoxError({
+              operation: "migrate-retire-prune",
+              reason: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
+        }).pipe(Effect.ignore);
+        return removedByFallback;
+      }
+
+      yield* Effect.logWarning("t4 session box migrate could not remove local worktree", {
+        worktreePath,
+        projectWorkspaceRoot,
+        code: removeRes?.code ?? -1,
+        stderr: (removeRes?.stderr ?? "").slice(0, 400),
+      });
+      return false;
+    },
+  );
+
+  const migrateLocalThread: T4SessionBoxManager["Service"]["migrateLocalThread"] = Effect.fn(
+    "T4SessionBoxManager.migrateLocalThread",
+  )(function* (input) {
+    const cfg = getConfig();
+    if (!cfg.enabled) {
+      return {
+        ok: false,
+        reason: "disabled",
+        detail: "Session boxes are not enabled in configuration",
+      } as const;
+    }
+    if (!isProjectOptedIn(cfg, input.project)) {
+      return {
+        ok: false,
+        reason: "not_opted_in",
+        detail: `Project ${input.project.title || input.project.id} is not opted in to Session Boxes`,
+      } as const;
+    }
+
+    const rawWorktree = input.worktreePath.trim();
+    if (!rawWorktree || !NodePath.isAbsolute(rawWorktree)) {
+      return {
+        ok: false,
+        reason: "invalid_worktree",
+        detail: "worktreePath must be an absolute path",
+      } as const;
+    }
+    const normalizedWorktree = NodePath.resolve(rawWorktree);
+
+    return yield* withMigrationLock(
+      normalizedWorktree,
+      Effect.gen(function* () {
+        const existingByThreadRaw = yield* getBoxForThread(input.threadId);
+        const existingByThread =
+          existingByThreadRaw !== null && existingByThreadRaw.state !== "terminated"
+            ? existingByThreadRaw
+            : null;
+        const existingByPathRaw = yield* getBoxForPath(normalizedWorktree);
+        const existingByPath =
+          existingByPathRaw !== null && existingByPathRaw.state !== "terminated"
+            ? existingByPathRaw
+            : null;
+        const existing = existingByThread ?? existingByPath;
+        if (existing !== null) {
+          let resolvedExisting = existing;
+          if (
+            existing.threadId !== input.threadId &&
+            !getAttachedThreadsForBox(existing).has(input.threadId)
+          ) {
+            const attached = yield* attachThreadToWorktree({
+              threadId: input.threadId,
+              worktreePath: existing.worktreePath,
+            });
+            if (attached !== null) resolvedExisting = attached;
+          }
+          return {
+            ok: true,
+            alreadyMigrated: true,
+            box: resolvedExisting,
+            snapshotBytes: 0,
+            snapshotSha256: resolvedExisting.snapshotSha256,
+            localWorktreeRemoved: false,
+          } as const;
+        }
+
+        if (isSameExistingPath(normalizedWorktree, input.project.workspaceRoot)) {
+          return {
+            ok: false,
+            reason: "main_repo_checkout",
+            detail: "Cannot migrate the main project repository checkout",
+          } as const;
+        }
+
+        if (!isExistingDirectory(normalizedWorktree)) {
+          return {
+            ok: false,
+            reason: "invalid_worktree",
+            detail: `Worktree directory does not exist: ${normalizedWorktree}`,
+          } as const;
+        }
+
+        const dedupedAttached = [
+          ...new Set(
+            (input.attachedThreadIds ?? [])
+              .map((id) => id.trim())
+              .filter((id) => id.length > 0 && id !== input.threadId),
+          ),
+        ];
+        const allThreadIds = [input.threadId, ...dedupedAttached];
+        const checkAnyActive = Effect.fn("T4SessionBoxManager.migrateCheckAnyActive")(function* () {
+          const checker = input.isThreadActive ?? defaultThreadActivityChecker;
+          if (checker === null) return false;
+          for (const tid of allThreadIds) {
+            const active = yield* checker(tid).pipe(Effect.orElseSucceed(() => true));
+            if (active) return true;
+          }
+          return false;
+        });
+
+        if (yield* checkAnyActive()) {
+          return { ok: false, reason: "thread_active" } as const;
+        }
+
+        // Detach warm local provider runtimes before exporting so transcripts flush cleanly
+        // and no local CLI continues operating against the worktree after migration.
+        if (input.detachLocalSessions !== undefined) {
+          yield* input.detachLocalSessions();
+          if (yield* checkAnyActive()) {
+            return { ok: false, reason: "thread_active" } as const;
+          }
+        }
+
+        const boxId = `box-${NodeCrypto.randomBytes(6).toString("hex")}`;
+        const snapshotPath = NodePath.join(cfg.snapshotDir, `${boxId}.tar.zst`);
+        const normalizedProvider = normalizeSnapshotProvider(input.provider ?? null);
+        const claudeProjectSlug =
+          input.claudeProjectSlug?.trim() || normalizedWorktree.replace(/[^A-Za-z0-9]/g, "-");
+        const repoName =
+          input.repoName?.trim() ||
+          (input.project.workspaceRoot
+            ? NodePath.basename(NodePath.resolve(input.project.workspaceRoot))
+            : null) ||
+          null;
+        const maxBytes = input.maxBytes ?? cfg.maxSnapshotBytes;
+
+        const exportOutcome = yield* Effect.tryPromise({
+          try: () =>
+            exportLocalWorktreeSnapshot({
+              worktreePath: normalizedWorktree,
+              destPath: snapshotPath,
+              threadId: input.threadId,
+              homeDir,
+              provider: normalizedProvider,
+              nativeSessionId: input.nativeSessionId ?? null,
+              nativeSessionIds: input.nativeSessionIds ?? [],
+              claudeProjectSlug,
+              antigravityProfileDir: input.antigravityProfileDir ?? null,
+              maxBytes,
+            }),
+          catch: (
+            cause,
+          ): T4LocalSnapshotTooLargeError | T4LocalSnapshotError | T4SessionBoxError => {
+            if (isT4LocalSnapshotTooLargeError(cause) || isT4LocalSnapshotError(cause)) {
+              return cause;
+            }
+            return new T4SessionBoxError({
+              operation: "migrate-export",
+              boxId,
+              threadId: input.threadId,
+              reason: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            });
+          },
+        }).pipe(
+          Effect.map(
+            (
+              result,
+            ):
+              | { readonly kind: "ok"; readonly result: typeof result }
+              | {
+                  readonly kind: "refuse";
+                  readonly response: MigrateLocalThreadResult;
+                } => ({ kind: "ok", result }),
+          ),
+          Effect.catchTags({
+            T4LocalSnapshotTooLargeError: (err) =>
+              Effect.succeed({
+                kind: "refuse" as const,
+                response: {
+                  ok: false as const,
+                  reason: "snapshot_too_large" as const,
+                  detail: err.message,
+                  totalBytes: err.totalBytes,
+                  maxBytes: err.maxBytes,
+                  ...(err.archiveBytes !== undefined ? { archiveBytes: err.archiveBytes } : {}),
+                  ...(err.encodedBytes !== undefined ? { encodedBytes: err.encodedBytes } : {}),
+                  ...(err.maxEncodedBytes !== undefined
+                    ? { maxEncodedBytes: err.maxEncodedBytes }
+                    : {}),
+                  offenders: err.offenders,
+                },
+              }),
+            T4LocalSnapshotError: (err) =>
+              err.code === "unarchivable_special_file" || err.code === "invalid_input"
+                ? Effect.succeed({
+                    kind: "refuse" as const,
+                    response: {
+                      ok: false as const,
+                      reason: "invalid_worktree" as const,
+                      detail: err.message,
+                    },
+                  })
+                : Effect.fail(
+                    new T4SessionBoxError({
+                      operation: "migrate-export",
+                      boxId,
+                      threadId: input.threadId,
+                      reason: err.message,
+                      cause: err,
+                    }),
+                  ),
+          }),
+        );
+
+        if (exportOutcome.kind === "refuse") {
+          return exportOutcome.response;
+        }
+        const exported = exportOutcome.result;
+
+        const effectiveBranch =
+          exported.branch && exported.branch !== "HEAD"
+            ? exported.branch
+            : exported.branch === "HEAD"
+              ? null
+              : input.branch;
+        const sessionMetadata: SessionBoxProviderMetadata = {
+          provider: normalizedProvider,
+          nativeSessionId: input.nativeSessionId ?? null,
+          claudeProjectSlug,
+          antigravityProfileDir: input.antigravityProfileDir ?? null,
+          repoName,
+          pendingSnapshotHydration: true,
+        };
+
+        const now = yield* nowIso;
+        const hibernatedRow: T4SessionBoxRow = {
+          boxId,
+          threadId: input.threadId,
+          projectId: input.projectId,
+          worktreePath: normalizedWorktree,
+          branch: effectiveBranch,
+          instanceId: null,
+          privateIp: null,
+          directEndpoint: cfg.mockEndpoint,
+          az: null,
+          instanceType: cfg.instanceType,
+          pricingMode: cfg.pricingMode,
+          state: "hibernated",
+          lastActiveAt: now,
+          stoppedAt: null,
+          hibernatedAt: now,
+          terminatedAt: null,
+          snapshotPath,
+          snapshotSha256: exported.sha256,
+          snapshotCreatedAt: now,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: serializeSessionMetadataJson(sessionMetadata),
+          attachedThreadsJson: serializeAttachedThreadsJson(dedupedAttached),
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        yield* store.upsertBox(hibernatedRow).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              try {
+                NodeFS.unlinkSync(snapshotPath);
+              } catch {
+                // Already removed.
+              }
+            }),
+          ),
+          Effect.mapError(
+            (cause) =>
+              new T4SessionBoxError({
+                operation: "migrate-upsert",
+                boxId,
+                threadId: input.threadId,
+                reason: "failed inserting migrated session box row",
+                cause,
+              }),
+          ),
+        );
+
+        const previousCachedMeta = sessionMetadataByThread.get(input.threadId);
+        const rollbackMigration = Effect.fn("T4SessionBoxManager.rollbackMigration")(function* () {
+          const current = yield* getBoxById(boxId);
+          if (current !== null && current.instanceId !== null) {
+            yield* terminateBox(boxId, { force: true }).pipe(Effect.ignore);
+          } else {
+            yield* releasePreviewPorts(boxId).pipe(Effect.ignore);
+          }
+          yield* withBoxLock(boxId, store.deleteBox(boxId)).pipe(Effect.ignore);
+          for (const tid of dedupedAttached) {
+            if (attachedThreadToBox.get(tid) === boxId) {
+              attachedThreadToBox.delete(tid);
+            }
+          }
+          attachedThreadsByBox.delete(boxId);
+          if (previousCachedMeta !== undefined) {
+            sessionMetadataByThread.set(input.threadId, previousCachedMeta);
+          } else {
+            sessionMetadataByThread.delete(input.threadId);
+          }
+          yield* Effect.sync(() => unlinkBestEffort(snapshotPath));
+        });
+
+        // Re-check activity right after snapshot export before committing/waking.
+        if (yield* checkAnyActive()) {
+          yield* rollbackMigration();
+          return { ok: false, reason: "thread_active" } as const;
+        }
+
+        sessionMetadataByThread.set(input.threadId, sessionMetadata);
+        if (dedupedAttached.length > 0) {
+          const memberSet = new Set<string>(dedupedAttached);
+          attachedThreadsByBox.set(boxId, memberSet);
+          for (const tid of dedupedAttached) {
+            attachedThreadToBox.set(tid, boxId);
+          }
+        }
+
+        let finalBox: T4SessionBoxRow = hibernatedRow;
+        if (input.wake === true) {
+          const ready = yield* ensureBoxReady(boxId).pipe(
+            Effect.tapError(() => rollbackMigration()),
+            Effect.onInterrupt(() => rollbackMigration()),
+          );
+          finalBox = ready.box;
+
+          if (exported.head.length > 0) {
+            const remoteHead = yield* runCommand(boxId, {
+              command: "git",
+              args: ["rev-parse", "--verify", "HEAD"],
+              cwd: normalizedWorktree,
+              cgroup: "work",
+              timeoutMs: 30_000,
+              wakeIfStopped: false,
+            }).pipe(
+              Effect.tapError(() => rollbackMigration()),
+              Effect.onInterrupt(() => rollbackMigration()),
+            );
+
+            const actualHead = remoteHead?.stdout.trim() ?? "";
+            if (remoteHead === null || remoteHead.code !== 0 || actualHead !== exported.head) {
+              yield* rollbackMigration();
+              return yield* new T4SessionBoxError({
+                operation: "migrate-verify-head",
+                boxId,
+                threadId: input.threadId,
+                reason:
+                  remoteHead === null
+                    ? "session box unavailable for remote HEAD verification"
+                    : remoteHead.code !== 0
+                      ? `remote git rev-parse HEAD exited ${String(remoteHead.code)}: ${remoteHead.stderr.trim().slice(0, 200)}`
+                      : `remote HEAD mismatch (expected ${exported.head}, got ${actualHead || "empty"})`,
+              });
+            }
+          }
+        }
+
+        let localWorktreeRemoved = false;
+        if (input.retireLocalWorktree === true) {
+          if (exported.skippedPlaudCount > 0) {
+            yield* Effect.logWarning(
+              "t4 session box migrate keeping local worktree because untracked private/plaud files were excluded from snapshot",
+              {
+                boxId,
+                worktreePath: normalizedWorktree,
+                skippedPlaudCount: exported.skippedPlaudCount,
+              },
+            );
+          } else if (yield* checkAnyActive()) {
+            yield* Effect.logWarning(
+              "t4 session box migrate keeping local worktree because a thread became active before retirement",
+              {
+                boxId,
+                worktreePath: normalizedWorktree,
+              },
+            );
+          } else {
+            localWorktreeRemoved = yield* retireLocalWorktreeSafe(
+              input.project.workspaceRoot,
+              normalizedWorktree,
+              cfg.worktreesDir,
+            );
+          }
+        }
+
+        return {
+          ok: true,
+          alreadyMigrated: false,
+          box: finalBox,
+          snapshotBytes: exported.sizeBytes,
+          snapshotSha256: exported.sha256,
+          localWorktreeRemoved,
+        } as const;
+      }),
+    );
   });
 
   const recordBoxEvent: T4SessionBoxManager["Service"]["recordBoxEvent"] = Effect.fn(
@@ -5006,6 +5629,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     listBoxes,
     listPreviewPorts,
     provisionBoxForThread,
+    migrateLocalThread,
     attachThreadToWorktree,
     detachThread,
     ensureBoxReady,

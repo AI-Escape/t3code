@@ -102,6 +102,7 @@ export interface MockSessionAgentOptions {
   readonly fsRoot: string;
   readonly sendPingOnUpgrade?: boolean;
   readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
+  readonly onBootstrap?: (req: RemoteBootstrapRequest, fsRoot: string) => Promise<void> | void;
 }
 
 export async function startMockSessionAgent(
@@ -179,6 +180,9 @@ export async function startMockSessionAgent(
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as RemoteBootstrapRequest;
         state.bootstraps.push(body);
+        if (input.onBootstrap) {
+          await input.onBootstrap(body, state.fsRoot);
+        }
         sendJson(200, {
           ok: true,
           secretsApplied: Object.keys(body.secrets ?? {}).length,

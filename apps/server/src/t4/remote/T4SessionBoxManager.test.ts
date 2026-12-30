@@ -3665,4 +3665,334 @@ if (op === "launch") {
         }).pipe(Effect.provide(emptyClientLayer));
       }),
   );
+
+  it.effect(
+    "migrateLocalThread enforces activity guards, size caps, main-repo protection, rollback on wake/HEAD failure, post-hydrate setup, and local retirement",
+    () =>
+      Effect.gen(function* () {
+        const f = makeFixture();
+        yield* Effect.addFinalizer(() => Effect.sync(() => f.cleanup()));
+        yield* TestClock.setTime(BASE_TIME_MS);
+
+        const runTestGit = (cwd: string, args: ReadonlyArray<string>): string =>
+          NodeChildProcess.execFileSync("git", ["-C", cwd, ...args], {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: "T4 Test",
+              GIT_AUTHOR_EMAIL: "test@t4.local",
+              GIT_COMMITTER_NAME: "T4 Test",
+              GIT_COMMITTER_EMAIL: "test@t4.local",
+            },
+          });
+
+        const originDir = NodePath.join(f.tmp, "origin.git");
+        const baseRepo = NodePath.join(f.tmp, "usa-rs");
+        const worktreesDir = NodePath.join(f.tmp, "worktrees");
+        NodeFS.mkdirSync(worktreesDir, { recursive: true });
+        runTestGit(f.tmp, ["init", "--bare", "-b", "main", originDir]);
+        runTestGit(f.tmp, ["clone", originDir, baseRepo]);
+        runTestGit(baseRepo, ["checkout", "-B", "main"]);
+        NodeFS.writeFileSync(NodePath.join(baseRepo, "README.md"), "base\n");
+        runTestGit(baseRepo, ["add", "."]);
+        runTestGit(baseRepo, ["commit", "-m", "init"]);
+        runTestGit(baseRepo, ["push", "-u", "origin", "HEAD:main"]);
+        runTestGit(baseRepo, [
+          "symbolic-ref",
+          "refs/remotes/origin/HEAD",
+          "refs/remotes/origin/main",
+        ]);
+
+        const wtMain = NodePath.join(worktreesDir, "wt-migrate-ok");
+        runTestGit(baseRepo, ["worktree", "add", "-b", "feat/migrate-ok", wtMain, "origin/main"]);
+        NodeFS.writeFileSync(NodePath.join(wtMain, "feature.txt"), "migrated commit\n");
+        runTestGit(wtMain, ["add", "feature.txt"]);
+        runTestGit(wtMain, ["commit", "-m", "worktree commit"]);
+        const expectedHead = runTestGit(wtMain, ["rev-parse", "HEAD"]).trim();
+
+        const project = {
+          id: "proj-usa-rs",
+          title: "usa-rs",
+          workspaceRoot: baseRepo,
+        };
+
+        let launchBehavior: "fail" | "mismatch-head" | "ok" = "fail";
+        const spawnedAgents: Array<StartedMockSessionAgent> = [];
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            for (const a of spawnedAgents) await a.close();
+          }),
+        );
+
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (input) => {
+            f.awsCalls.push({ op: "launch", boxId: input.boxId, pricingMode: input.pricingMode });
+            if (launchBehavior === "fail") {
+              throw new Error("simulated ec2 launch failure");
+            }
+            const headMode = launchBehavior;
+            const agentFsRoot = NodePath.join(f.tmp, `agent-${input.boxId}`);
+            const started = await startMockSessionAgent({
+              boxId: input.boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: agentFsRoot,
+              onBootstrap: (req) => {
+                expect(req.snapshotB64).toBeDefined();
+                const mappedWt = NodePath.join(
+                  agentFsRoot,
+                  NodePath.resolve(input.worktreePath).replace(/^\/+/, ""),
+                );
+                NodeFS.mkdirSync(mappedWt, { recursive: true });
+                runTestGit(mappedWt, ["init", "-b", "feat/migrate-ok"]);
+                NodeFS.writeFileSync(NodePath.join(mappedWt, "remote.txt"), "hydrated\n");
+                runTestGit(mappedWt, ["add", "remote.txt"]);
+                runTestGit(mappedWt, ["commit", "-m", "remote"]);
+                if (headMode === "ok") {
+                  // Fetch the exact commit from baseRepo so remote git rev-parse HEAD matches.
+                  runTestGit(mappedWt, ["fetch", baseRepo, expectedHead]);
+                  runTestGit(mappedWt, ["checkout", "-f", "-B", "feat/migrate-ok", expectedHead]);
+                }
+              },
+            });
+            spawnedAgents.push(started);
+            return {
+              instanceId: `i-mig-${spawnedAgents.length}`,
+              privateIp: "172.31.10.99",
+              az: "us-west-2a",
+              instanceType: "r8i.large",
+              directEndpoint: started.url,
+            };
+          },
+          start: f.awsDriver.start,
+          stop: f.awsDriver.stop,
+          terminate: f.awsDriver.terminate,
+          describe: f.awsDriver.describe,
+        };
+
+        const layer = buildManagerLayer(f, {
+          awsDriver: customAwsDriver,
+          config: { previewProxyUrl: null, worktreesDir },
+        });
+
+        yield* Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+
+          // 1. Main repository checkout is refused.
+          const mainRefused = yield* mgr.migrateLocalThread({
+            threadId: "t-main",
+            projectId: project.id,
+            project,
+            worktreePath: baseRepo,
+            branch: "main",
+          });
+          expect(mainRefused).toMatchObject({ ok: false, reason: "main_repo_checkout" });
+
+          // 2. Non-opted-in project is refused.
+          const notOptedIn = yield* mgr.migrateLocalThread({
+            threadId: "t-other-proj",
+            projectId: "proj-other",
+            project: { id: "proj-other", title: "other-repo", workspaceRoot: "/srv/Code/other" },
+            worktreePath: wtMain,
+            branch: "feat/migrate-ok",
+          });
+          expect(notOptedIn).toMatchObject({ ok: false, reason: "not_opted_in" });
+
+          // 3. Active primary thread OR active sibling thread is refused (409).
+          const activePrimary = yield* mgr.migrateLocalThread({
+            threadId: "t-active",
+            projectId: project.id,
+            project,
+            worktreePath: wtMain,
+            branch: "feat/migrate-ok",
+            isThreadActive: (tid) => Effect.succeed(tid === "t-active"),
+          });
+          expect(activePrimary).toEqual({ ok: false, reason: "thread_active" });
+
+          const activeSibling = yield* mgr.migrateLocalThread({
+            threadId: "t-idle-parent",
+            projectId: project.id,
+            project,
+            worktreePath: wtMain,
+            branch: "feat/migrate-ok",
+            attachedThreadIds: ["t-active-sibling"],
+            isThreadActive: (tid) => Effect.succeed(tid === "t-active-sibling"),
+          });
+          expect(activeSibling).toEqual({ ok: false, reason: "thread_active" });
+
+          // 4. Thread becoming active DURING snapshot export is caught by post-export re-check and rolled back.
+          let activeCheckCalls = 0;
+          const activeDuringExport = yield* mgr.migrateLocalThread({
+            threadId: "t-race",
+            projectId: project.id,
+            project,
+            worktreePath: wtMain,
+            branch: "feat/migrate-ok",
+            isThreadActive: () =>
+              Effect.sync(() => {
+                activeCheckCalls += 1;
+                return activeCheckCalls >= 2;
+              }),
+          });
+          expect(activeDuringExport).toEqual({ ok: false, reason: "thread_active" });
+          expect(yield* mgr.getBoxForThread("t-race")).toBeNull();
+          expect(yield* mgr.getBoxForPath(wtMain)).toBeNull();
+          expect(NodeFS.existsSync(wtMain)).toBe(true);
+          expect(NodeFS.existsSync(f.snapshotDir) ? NodeFS.readdirSync(f.snapshotDir) : []).toEqual(
+            [],
+          );
+
+          // 5. Oversized snapshot is refused fail-closed with offenders.
+          const oversized = yield* mgr.migrateLocalThread({
+            threadId: "t-oversized",
+            projectId: project.id,
+            project,
+            worktreePath: wtMain,
+            branch: "feat/migrate-ok",
+            maxBytes: 10,
+          });
+          expect(oversized).toMatchObject({ ok: false, reason: "snapshot_too_large" });
+          expect(yield* mgr.getBoxForThread("t-oversized")).toBeNull();
+
+          // 6. Full rollback when wake: true fails during EC2 launch.
+          launchBehavior = "fail";
+          const launchFail = yield* Effect.result(
+            mgr.migrateLocalThread({
+              threadId: "t-rollback-launch",
+              projectId: project.id,
+              project,
+              worktreePath: wtMain,
+              branch: "feat/migrate-ok",
+              wake: true,
+              retireLocalWorktree: true,
+            }),
+          );
+          expect(launchFail._tag).toBe("Failure");
+          expect(yield* mgr.getBoxForThread("t-rollback-launch")).toBeNull();
+          expect(yield* mgr.getBoxForPath(wtMain)).toBeNull();
+          expect(NodeFS.existsSync(wtMain)).toBe(true);
+          expect(NodeFS.readdirSync(f.snapshotDir)).toEqual([]);
+
+          // 7. Full rollback when wake: true launches EC2 but remote HEAD mismatches exported local HEAD.
+          launchBehavior = "mismatch-head";
+          const terminateBeforeMismatch = f.awsCalls.filter((c) => c.op === "terminate").length;
+          const headMismatch = yield* Effect.result(
+            mgr.migrateLocalThread({
+              threadId: "t-rollback-head",
+              projectId: project.id,
+              project,
+              worktreePath: wtMain,
+              branch: "feat/migrate-ok",
+              wake: true,
+              retireLocalWorktree: true,
+            }),
+          );
+          expect(headMismatch._tag).toBe("Failure");
+          expect(f.awsCalls.filter((c) => c.op === "terminate").length).toBeGreaterThan(
+            terminateBeforeMismatch,
+          );
+          expect(yield* mgr.getBoxForThread("t-rollback-head")).toBeNull();
+          expect(yield* mgr.getBoxForPath(wtMain)).toBeNull();
+          expect(NodeFS.existsSync(wtMain)).toBe(true);
+          expect(NodeFS.readdirSync(f.snapshotDir)).toEqual([]);
+
+          // 8. Successful wake: true + retireLocalWorktree: true verifies HEAD, detaches local sessions before export, runs post-hydrate t4-setup-worktree, and removes local worktree.
+          launchBehavior = "ok";
+          let detachCount = 0;
+          const migrated = yield* mgr.migrateLocalThread({
+            threadId: "t-mig-ok",
+            projectId: project.id,
+            project,
+            worktreePath: wtMain,
+            branch: "feat/migrate-ok",
+            attachedThreadIds: ["t-mig-sib"],
+            provider: "claude",
+            nativeSessionId: "sess-1",
+            wake: true,
+            retireLocalWorktree: true,
+            isThreadActive: () => Effect.succeed(false),
+            detachLocalSessions: () =>
+              Effect.sync(() => {
+                detachCount += 1;
+              }),
+          });
+          expect(detachCount).toBe(1);
+          expect(migrated.ok).toBe(true);
+          if (migrated.ok) {
+            expect(migrated.alreadyMigrated).toBe(false);
+            expect(migrated.box.state).toBe("running");
+            expect(migrated.snapshotBytes).toBeGreaterThan(0);
+            expect(migrated.snapshotSha256).toMatch(/^[0-9a-f]{64}$/);
+            expect(migrated.localWorktreeRemoved).toBe(true);
+            expect(NodeFS.existsSync(wtMain)).toBe(false);
+            expect(NodeFS.existsSync(baseRepo)).toBe(true);
+            // Sibling thread attached and resolves to the migrated box.
+            expect((yield* mgr.getBoxForThread("t-mig-sib"))?.boxId).toBe(migrated.box.boxId);
+
+            // Mock agent saw post-hydrate /defaults/bin/t4-setup-worktree AND git rev-parse --verify HEAD.
+            const liveAgent = spawnedAgents.at(-1)!;
+            expect(
+              liveAgent.state.spawns.some(
+                (s) =>
+                  s.command === "sh" &&
+                  s.cwd === NodePath.resolve(wtMain) &&
+                  s.args.some((a) => a.includes("/defaults/bin/t4-setup-worktree")),
+              ),
+            ).toBe(true);
+            expect(
+              liveAgent.state.spawns.some(
+                (s) =>
+                  s.command === "git" &&
+                  s.cwd === NodePath.resolve(wtMain) &&
+                  s.args.join(" ") === "rev-parse --verify HEAD",
+              ),
+            ).toBe(true);
+
+            // 9. Idempotent re-call returns alreadyMigrated: true.
+            const secondCall = yield* mgr.migrateLocalThread({
+              threadId: "t-mig-ok",
+              projectId: project.id,
+              project,
+              worktreePath: wtMain,
+              branch: "feat/migrate-ok",
+              wake: true,
+              retireLocalWorktree: true,
+            });
+            expect(secondCall).toEqual({
+              ok: true,
+              alreadyMigrated: true,
+              box: migrated.box,
+              snapshotBytes: 0,
+              snapshotSha256: migrated.box.snapshotSha256,
+              localWorktreeRemoved: false,
+            });
+          }
+
+          // 10. Worktree with excluded private/plaud files refuses local retirement to preserve the only copy.
+          const wtPlaud = NodePath.join(worktreesDir, "wt-plaud");
+          runTestGit(baseRepo, ["worktree", "add", "-b", "feat/plaud", wtPlaud, "origin/main"]);
+          NodeFS.mkdirSync(NodePath.join(wtPlaud, "private", "plaud"), { recursive: true });
+          NodeFS.writeFileSync(
+            NodePath.join(wtPlaud, "private", "plaud", "keep.txt"),
+            "never delete",
+          );
+          const plaudMigrated = yield* mgr.migrateLocalThread({
+            threadId: "t-mig-plaud",
+            projectId: project.id,
+            project,
+            worktreePath: wtPlaud,
+            branch: "feat/plaud",
+            wake: false,
+            retireLocalWorktree: true,
+          });
+          expect(plaudMigrated.ok).toBe(true);
+          if (plaudMigrated.ok) {
+            expect(plaudMigrated.localWorktreeRemoved).toBe(false);
+          }
+          expect(NodeFS.existsSync(NodePath.join(wtPlaud, "private", "plaud", "keep.txt"))).toBe(
+            true,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

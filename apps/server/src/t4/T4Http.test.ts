@@ -55,6 +55,7 @@ import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -65,6 +66,8 @@ import {
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
@@ -82,6 +85,7 @@ import * as T4Spawn from "./T4Spawn.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 import * as T4Usage from "./T4Usage.ts";
+import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 it.effect(
   "requires read access and returns just the registered tool names and original descriptions",
@@ -2476,5 +2480,390 @@ it.effect(
         eligibleThreads: 2,
         userInputRequestsKeptHot: 3,
       });
+    }),
+);
+
+it.effect(
+  "POST /api/t4/session-boxes/migrate enforces operate scope, resolves siblings/provider metadata, maps status codes, and triggers setup on wake",
+  () =>
+    Effect.gen(function* () {
+      const worktreePath = "/t3/worktrees/migrate-http-test";
+      const projectId = ProjectId.make("project:usa-rs");
+      const primaryId = ThreadId.make("thread:mig-primary");
+      const siblingId = ThreadId.make("thread:mig-sibling");
+      const noWorktreeId = ThreadId.make("thread:mig-no-wt");
+      const deletedId = ThreadId.make("thread:mig-deleted");
+
+      const primaryShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(primaryId, { activeRunId: null }),
+        status: "idle",
+        projectId,
+        worktreePath,
+        branch: "feat/migrate-http",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        activeProviderThreadId:
+          "pt-primary" as OrchestrationV2ThreadShell["activeProviderThreadId"],
+      };
+      const siblingShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(siblingId, { activeRunId: null }),
+        status: "idle",
+        projectId,
+        worktreePath,
+        branch: "feat/migrate-http",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+      };
+      const bgTaskShell: OrchestrationV2ThreadShell = {
+        ...primaryShell,
+        id: ThreadId.make("thread:mig-bg-task"),
+        pendingBackgroundTasks: [
+          {
+            kind: "background_task",
+            taskId: "bg-1",
+            command: "npm run build",
+          },
+        ],
+      };
+      const subagentShell: OrchestrationV2ThreadShell = {
+        ...primaryShell,
+        id: ThreadId.make("thread:mig-subagent"),
+        runningSubagentCount: 1,
+      };
+      const noWorktreeShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(noWorktreeId, { activeRunId: null }),
+        status: "idle",
+        projectId,
+        worktreePath: null,
+      };
+      const deletedShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedId, { activeRunId: null }),
+        status: "idle",
+        projectId,
+        worktreePath,
+        deletedAt: DateTime.makeUnsafe("2026-12-29T10:00:00.000Z"),
+      };
+
+      const projectRecord = {
+        id: projectId,
+        title: "usa-rs",
+        workspaceRoot: "/srv/Code/usa-rs",
+      } as unknown as ProjectRecord;
+
+      const migrateCalls: Array<T4SessionBoxManager.MigrateLocalThreadInput> = [];
+      const setupCalls: Array<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput> = [];
+      const detachedSessions: Array<{
+        readonly providerSessionId: string;
+        readonly threadId: string;
+      }> = [];
+      let failShellSnapshot = false;
+      let failProjection = false;
+      const primarySessId = ProviderSessionId.make("provider-session:claude:mig-primary");
+      const siblingSessId = ProviderSessionId.make("provider-session:claude:mig-sibling");
+      let nextMigrateOutcome: Effect.Effect<
+        T4SessionBoxManager.MigrateLocalThreadResult,
+        T4SessionBoxManager.T4SessionBoxError
+      > = Effect.succeed({
+        ok: true,
+        alreadyMigrated: false,
+        box: {
+          boxId: "box-http-mig",
+          threadId: primaryId,
+          projectId,
+          worktreePath,
+          branch: "feat/migrate-http",
+          instanceId: "i-mig",
+          privateIp: "172.31.1.5",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: "2026-12-29T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: "/tmp/box-http-mig.tar.zst",
+          snapshotSha256: "a".repeat(64),
+          snapshotCreatedAt: "2026-12-29T12:00:00.000Z",
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: JSON.stringify([siblingId]),
+          error: null,
+          createdAt: "2026-12-29T12:00:00.000Z",
+          updatedAt: "2026-12-29T12:00:00.000Z",
+        },
+        snapshotBytes: 4096,
+        snapshotSha256: "a".repeat(64),
+        localWorktreeRemoved: true,
+      });
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          ServerConfig.layerTest("/tmp/t4-http-mig-state", { prefix: "t4-http-mig-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: (req) =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes:
+                  req.headers.authorization === "Bearer operate"
+                    ? [AuthOrchestrationOperateScope]
+                    : [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(Project.ProjectService)({
+            getById: (id) =>
+              Effect.succeed(id === projectId ? Option.some(projectRecord) : Option.none()),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (tid) => {
+              if (tid === primaryId) return Effect.succeed(primaryShell);
+              if (tid === siblingId) return Effect.succeed(siblingShell);
+              if (tid === bgTaskShell.id) return Effect.succeed(bgTaskShell);
+              if (tid === subagentShell.id) return Effect.succeed(subagentShell);
+              if (tid === noWorktreeId) return Effect.succeed(noWorktreeShell);
+              if (tid === deletedId) return Effect.succeed(deletedShell);
+              return Effect.succeed(null);
+            },
+            getShellSnapshot: () =>
+              failShellSnapshot
+                ? Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId: primaryId,
+                      cause: new Error("sqlite busy"),
+                    }),
+                  )
+                : Effect.succeed({
+                    threads: [primaryShell, siblingShell],
+                    archivedThreads: [],
+                  } as unknown as Effect.Success<
+                    ReturnType<ThreadManagementServiceShape["getShellSnapshot"]>
+                  >),
+            getThreadProjection: (tid) => {
+              if (failProjection) {
+                return Effect.fail(
+                  new Orchestrator.OrchestratorProjectionError({
+                    threadId: tid,
+                    cause: new Error("projection read failed"),
+                  }),
+                );
+              }
+              const shell = tid === siblingId ? siblingShell : primaryShell;
+              const base = idleThreadProjection(shell);
+              if (tid === primaryId) {
+                return Effect.succeed({
+                  ...base,
+                  providerSessions: [{ id: primarySessId }],
+                  providerThreads: [
+                    {
+                      id: "pt-primary",
+                      driver: ProviderDriverKind.make("codex"),
+                      providerInstanceId: ProviderInstanceId.make("codex"),
+                      providerSessionId: primarySessId,
+                      nativeThreadRef: {
+                        driver: ProviderDriverKind.make("codex"),
+                        nativeId: "codex-native-1",
+                        strength: "strong",
+                      },
+                    },
+                  ],
+                } as unknown as typeof base);
+              }
+              if (tid === siblingId) {
+                return Effect.succeed({
+                  ...base,
+                  providerSessions: [{ id: siblingSessId }],
+                  providerThreads: [
+                    {
+                      id: "pt-sibling",
+                      driver: ProviderDriverKind.make("codex"),
+                      providerInstanceId: ProviderInstanceId.make("codex"),
+                      providerSessionId: siblingSessId,
+                      nativeThreadRef: {
+                        driver: ProviderDriverKind.make("codex"),
+                        nativeId: "codex-native-2",
+                        strength: "strong",
+                      },
+                    },
+                  ],
+                } as unknown as typeof base);
+              }
+              return Effect.succeed(base);
+            },
+          }),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            isLive: (id) => Effect.succeed(id === primarySessId || id === siblingSessId),
+            detach: (input) =>
+              Effect.sync(() => {
+                detachedSessions.push({
+                  providerSessionId: input.providerSessionId,
+                  threadId: input.threadId,
+                });
+              }),
+          }),
+          Layer.mock(T4SessionBoxManager.T4SessionBoxManager)({
+            getConfig: () =>
+              ({}) as ReturnType<T4SessionBoxManager.T4SessionBoxManager["Service"]["getConfig"]>,
+            isProjectOptedIn: () => true,
+            targetForRunningBox: () => null,
+            setThreadActivityChecker: () => {},
+            spawnNodeChildProcess: (() => {
+              throw new Error("unused");
+            }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
+            migrateLocalThread: (input) =>
+              Effect.suspend(() => {
+                migrateCalls.push(input);
+                return nextMigrateOutcome;
+              }),
+          }),
+          Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
+            runForThread: (input) =>
+              Effect.sync(() => {
+                setupCalls.push(input);
+                return { status: "no-script" as const };
+              }),
+          }),
+        ),
+      );
+
+      const post = (body: unknown, token = "operate") =>
+        Effect.promise(() =>
+          handler(
+            new Request("http://t4.local/api/t4/session-boxes/migrate", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${token}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      // 403 on read-only scope.
+      expect((yield* post({ threadId: primaryId }, "read")).status).toBe(403);
+      // 400 on invalid body and thread without worktreePath.
+      expect((yield* post({ threadId: "" })).status).toBe(400);
+      expect((yield* post({ threadId: noWorktreeId })).status).toBe(400);
+      // 404 on missing or deleted thread.
+      expect((yield* post({ threadId: "thread:does-not-exist" })).status).toBe(404);
+      expect((yield* post({ threadId: deletedId })).status).toBe(404);
+
+      // 200 on wake: true -> forwards sibling threads, nativeSessionIds, claudeProjectSlug, and triggers setup.
+      const okRes = yield* post({
+        threadId: primaryId,
+        wake: true,
+        retireLocalWorktree: true,
+      });
+      expect(okRes.status).toBe(200);
+      expect(yield* Effect.promise(() => okRes.json())).toMatchObject({
+        ok: true,
+        alreadyMigrated: false,
+        snapshotBytes: 4096,
+        localWorktreeRemoved: true,
+      });
+      expect(migrateCalls).toHaveLength(1);
+      expect(migrateCalls[0]).toMatchObject({
+        threadId: primaryId,
+        projectId,
+        worktreePath,
+        branch: "feat/migrate-http",
+        attachedThreadIds: [siblingId],
+        provider: "codex",
+        nativeSessionId: "codex-native-1",
+        nativeSessionIds: ["codex-native-1", "codex-native-2"],
+        claudeProjectSlug: worktreePath.replace(/[^A-Za-z0-9]/g, "-"),
+        wake: true,
+        retireLocalWorktree: true,
+      });
+      expect(setupCalls).toEqual([
+        {
+          threadId: primaryId,
+          projectId,
+          worktreePath,
+          trigger: "setup",
+        },
+      ]);
+
+      // isThreadActive blocks pending background tasks & running subagents, passes idle threads.
+      const checkActive = migrateCalls[0]!.isThreadActive!;
+      expect(yield* checkActive(primaryId)).toBe(false);
+      expect(yield* checkActive(bgTaskShell.id)).toBe(true);
+      expect(yield* checkActive(subagentShell.id)).toBe(true);
+
+      // detachLocalSessions detaches live warm sessions for primary and attached sibling threads.
+      yield* migrateCalls[0]!.detachLocalSessions!();
+      expect(detachedSessions).toEqual([
+        { providerSessionId: primarySessId, threadId: primaryId },
+        { providerSessionId: siblingSessId, threadId: siblingId },
+      ]);
+
+      // Fail-closed 500 when sibling lookup or projection lookup fails (never calls migrateLocalThread).
+      const callsBeforeFailures = migrateCalls.length;
+      failShellSnapshot = true;
+      expect((yield* post({ threadId: primaryId })).status).toBe(500);
+      failShellSnapshot = false;
+      failProjection = true;
+      expect((yield* post({ threadId: primaryId })).status).toBe(500);
+      failProjection = false;
+      expect(migrateCalls).toHaveLength(callsBeforeFailures);
+
+      // 409 on thread_active.
+      nextMigrateOutcome = Effect.succeed({ ok: false, reason: "thread_active" });
+      const conflictRes = yield* post({ threadId: primaryId });
+      expect(conflictRes.status).toBe(409);
+      expect(yield* Effect.promise(() => conflictRes.json())).toEqual({
+        ok: false,
+        reason: "thread_active",
+      });
+
+      // 413 on snapshot_too_large.
+      nextMigrateOutcome = Effect.succeed({
+        ok: false,
+        reason: "snapshot_too_large",
+        totalBytes: 900_000_000,
+        maxBytes: 524_288_000,
+        offenders: [{ path: "big.bin", sizeBytes: 900_000_000 }],
+      });
+      const tooLargeRes = yield* post({ threadId: primaryId });
+      expect(tooLargeRes.status).toBe(413);
+      expect(yield* Effect.promise(() => tooLargeRes.json())).toMatchObject({
+        ok: false,
+        reason: "snapshot_too_large",
+        offenders: [{ path: "big.bin", sizeBytes: 900_000_000 }],
+      });
+
+      // 400 on not_opted_in / main_repo_checkout.
+      nextMigrateOutcome = Effect.succeed({ ok: false, reason: "main_repo_checkout" });
+      expect((yield* post({ threadId: primaryId })).status).toBe(400);
+
+      // 500 on unexpected T4SessionBoxError.
+      nextMigrateOutcome = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "migrate-verify-head",
+          threadId: primaryId,
+          reason: "remote HEAD mismatch",
+        }),
+      );
+      const errRes = yield* post({ threadId: primaryId });
+      expect(errRes.status).toBe(500);
+      expect(yield* Effect.promise(() => errRes.json())).toMatchObject({ ok: false });
     }),
 );
