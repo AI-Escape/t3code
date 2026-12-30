@@ -1311,6 +1311,127 @@ function collectSafeClientBundleEntries(clientDir: string): SafeClientBundleEntr
   return { fingerprint: hash.digest("hex"), relPaths };
 }
 
+// Parity with t4-session-agent's fs-ops.ts (`isSecretShapedPath`) + secrets-store.ts (`safeUnpackArchive`).
+const ARTIFACT_SECRET_NAME_RE =
+  /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|token|secret|credential|passw(or)?d|private[._-]?key/i;
+
+const ARTIFACT_EXCLUDED_DIR_SEGMENTS: ReadonlySet<string> = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  "t4-secrets",
+  "secrets",
+  "credentials",
+  "node_modules",
+  ".git",
+]);
+
+function isUnsafeArtifactSegment(seg: string): boolean {
+  const trimmed = seg.trim();
+  return (
+    !trimmed ||
+    seg === "." ||
+    seg === ".." ||
+    seg.startsWith(".") ||
+    trimmed.startsWith(".") ||
+    /[\0\r\n]/.test(seg)
+  );
+}
+
+function isExcludedArtifactDir(seg: string, prevSeg: string | undefined): boolean {
+  const trimmedLower = seg.trim().toLowerCase();
+  const rawLower = seg.toLowerCase();
+  if (
+    ARTIFACT_EXCLUDED_DIR_SEGMENTS.has(trimmedLower) ||
+    ARTIFACT_EXCLUDED_DIR_SEGMENTS.has(rawLower)
+  ) {
+    return true;
+  }
+  if ((trimmedLower === "plaud" || rawLower === "plaud") && prevSeg !== undefined) {
+    const prevLower = prevSeg.toLowerCase();
+    return prevLower === "private" || prevSeg.trim().toLowerCase() === "private";
+  }
+  return false;
+}
+
+function isSecretShapedArtifactPath(relPath: string): boolean {
+  if (!relPath || /[\0\r\n]/.test(relPath)) return true;
+  const normalized = relPath.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!normalized || normalized.startsWith("/")) return true;
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return true;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (isUnsafeArtifactSegment(seg)) return true;
+    const prev = i > 0 ? segments[i - 1] : undefined;
+    if (i < segments.length - 1 && isExcludedArtifactDir(seg, prev)) return true;
+    if (
+      i === segments.length - 1 &&
+      prev !== undefined &&
+      (seg.trim().toLowerCase() === "plaud" || seg.toLowerCase() === "plaud") &&
+      (prev.toLowerCase() === "private" || prev.trim().toLowerCase() === "private")
+    ) {
+      return true;
+    }
+  }
+
+  const base = segments.at(-1) ?? "";
+  const baseTrimmed = base.trim();
+  return (
+    !baseTrimmed ||
+    base === ".env" ||
+    baseTrimmed === ".env" ||
+    ARTIFACT_SECRET_NAME_RE.test(base) ||
+    ARTIFACT_SECRET_NAME_RE.test(baseTrimmed)
+  );
+}
+
+function collectSafeArtifactRelPaths(artifactsRoot: string, folderName: string): Array<string> {
+  const folderRoot = NodePath.join(artifactsRoot, folderName);
+  try {
+    if (!NodeFS.lstatSync(folderRoot).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const relPaths: Array<string> = [];
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: Array<NodeFS.Dirent>;
+    try {
+      entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      return;
+    }
+    const parentSeg = relPrefix.replaceAll("\\", "/").split("/").at(-1);
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const name = entry.name;
+      if (isUnsafeArtifactSegment(name)) continue;
+      const rel = `${relPrefix}/${name}`;
+      const full = NodePath.join(dir, name);
+      let st: NodeFS.Stats;
+      try {
+        st = NodeFS.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        if (isExcludedArtifactDir(name, parentSeg)) continue;
+        walk(full, rel);
+      } else if (st.isFile() && !isSecretShapedArtifactPath(rel)) {
+        relPaths.push(rel);
+      }
+    }
+  };
+
+  walk(folderRoot, folderName);
+  return relPaths;
+}
+
 function isExcludedDefaultsRelPath(rel: string): boolean {
   return (
     rel === ".git" ||
@@ -4015,20 +4136,40 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (issueMatch === null) return undefined;
     const upper = issueMatch.toUpperCase();
     const lower = issueMatch.toLowerCase();
-    const folderName = NodeFS.existsSync(NodePath.join(artifactsRoot, upper))
+    const isRealDir = (dirPath: string): boolean => {
+      try {
+        return NodeFS.lstatSync(dirPath).isDirectory();
+      } catch {
+        return false;
+      }
+    };
+    const folderName = isRealDir(NodePath.join(artifactsRoot, upper))
       ? upper
-      : NodeFS.existsSync(NodePath.join(artifactsRoot, lower))
+      : isRealDir(NodePath.join(artifactsRoot, lower))
         ? lower
         : null;
     if (folderName === null) return undefined;
+    const relPaths = collectSafeArtifactRelPaths(artifactsRoot, folderName);
+    if (relPaths.length === 0) return undefined;
+    const tmpListPath = NodePath.join(
+      NodeOS.tmpdir(),
+      `t4-artifacts-list-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}.lst`,
+    );
     try {
+      NodeFS.writeFileSync(tmpListPath, `${relPaths.join("\0")}\0`, { mode: 0o600 });
       const bytes = await createTarZstOrGz(
-        ["-C", artifactsRoot, "--exclude=*.env", "--exclude=*.pem", "--exclude=*.key", folderName],
+        ["-C", artifactsRoot, "--no-recursion", "--null", "-T", tmpListPath],
         MAX_BUNDLE_BYTES,
       );
       return bytes !== null ? bytes.toString("base64") : undefined;
     } catch {
       return undefined;
+    } finally {
+      try {
+        NodeFS.unlinkSync(tmpListPath);
+      } catch {
+        // Temp list file already removed or never created.
+      }
     }
   };
 
