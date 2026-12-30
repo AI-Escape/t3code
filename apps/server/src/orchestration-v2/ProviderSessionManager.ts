@@ -379,6 +379,7 @@ export class ProviderSessionManagerV2 extends Context.Service<
 
 interface LiveSessionEntry {
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
+  readonly remoteSessionBoxId: string | null;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
@@ -3738,7 +3739,7 @@ export const layerWithOptions = (
             Effect.gen(function* () {
               const cwd = input.runtimePolicy.cwd;
               // t4 fork (AI-770): wake/ensure Session Box ready and skip local stat(cwd) for remote threads.
-              let isRemoteSessionBox = false;
+              let targetRemoteBoxId: string | null = null;
               const sessionBoxesOpt = yield* Effect.serviceOption(
                 T4SessionBoxManager.T4SessionBoxManager,
               );
@@ -3747,7 +3748,7 @@ export const layerWithOptions = (
                   (yield* sessionBoxesOpt.value.getBoxForThread(input.threadId)) ??
                   (cwd !== null ? yield* sessionBoxesOpt.value.getBoxForPath(cwd) : null);
                 if (remoteBox !== null && remoteBox.state !== "terminated") {
-                  isRemoteSessionBox = true;
+                  targetRemoteBoxId = remoteBox.boxId;
                   yield* sessionBoxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
                     Effect.mapError(
                       (cause) =>
@@ -3760,7 +3761,7 @@ export const layerWithOptions = (
                   );
                 }
               }
-              if (cwd !== null && !isRemoteSessionBox) {
+              if (cwd !== null && targetRemoteBoxId === null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
                   Effect.map((stat) => stat.type === "Directory"),
                   Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
@@ -3783,6 +3784,40 @@ export const layerWithOptions = (
                   keepIfBusyOtherThan: { providerThreadIds: [], throughRunOrdinal: 0 },
                 });
                 existing = (yield* Ref.get(sessions)).get(key);
+              }
+              if (existing !== undefined && existing.remoteSessionBoxId !== targetRemoteBoxId) {
+                const hasOtherAttached = [...existing.attachedThreadIds].some(
+                  (tid) => tid !== input.threadId,
+                );
+                // Never recycle a multi-thread shared session (e.g. Codex/OpenCode) or one with
+                // other attached threads; fail closed so unrelated threads stay undisturbed.
+                if (existing.supportsMultipleProviderThreads || hasOtherAttached) {
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause:
+                      "Shared provider session belongs to a different execution target and cannot be recycled.",
+                  });
+                }
+                // t4 fork (AI-769): recycle single-thread warm local runtime after Session Box migration.
+                yield* releaseEntry({
+                  providerSessionId: input.providerSessionId,
+                  reason: "manual_shutdown",
+                  detail:
+                    targetRemoteBoxId !== null
+                      ? `Thread migrated to Session Box ${targetRemoteBoxId}.`
+                      : "Session Box is no longer active for this thread.",
+                  keepIfBusyOtherThan: { providerThreadIds: [], throughRunOrdinal: 0 },
+                });
+                existing = (yield* Ref.get(sessions)).get(key);
+                if (existing !== undefined && existing.remoteSessionBoxId !== targetRemoteBoxId) {
+                  return yield* new ProviderSessionOpenError({
+                    instanceId: input.modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    cause:
+                      "Existing provider session is still busy on another execution target and could not be recycled.",
+                  });
+                }
               }
               const target = {
                 providerSessionId: input.providerSessionId,
@@ -3923,6 +3958,7 @@ export const layerWithOptions = (
                   .supportsMultipleProviderThreadsPerSession;
               const entry: LiveSessionEntry = {
                 attachedThreadIds: new Set([input.threadId]),
+                remoteSessionBoxId: targetRemoteBoxId,
                 loadedProviderThreadKeyByThread: new Map(),
                 mcpCredentialIdByThread:
                   mcpCredentialId === undefined

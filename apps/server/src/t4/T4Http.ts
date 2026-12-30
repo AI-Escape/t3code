@@ -22,12 +22,14 @@ import {
 import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -35,11 +37,15 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
@@ -338,6 +344,45 @@ const decodeBoxActionBody = Schema.decodeUnknownOption(
     force: Schema.optional(Schema.Boolean),
   }),
 );
+const decodeMigrateBoxBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    threadId: ThreadId,
+    wake: Schema.optional(Schema.Boolean),
+    retireLocalWorktree: Schema.optional(Schema.Boolean),
+    maxBytes: Schema.optional(
+      Schema.Number.check(Schema.isFinite(), Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
+    ),
+  }),
+);
+
+function normalizeMigrateWorktreeKey(rawPath: string): string {
+  const normalized = rawPath.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  return normalized.length > 0 ? normalized : "/";
+}
+
+function normalizeMigrateProvider(
+  raw: string | null | undefined,
+): "claude" | "codex" | "antigravity" | null {
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "claude" || lower === "claudeagent" || lower === "claude-code") return "claude";
+  if (lower === "codex") return "codex";
+  if (lower === "antigravity" || lower === "agy") return "antigravity";
+  return null;
+}
+
+function isThreadActiveForMigrate(thread: OrchestrationV2ThreadShell): boolean {
+  return (
+    isRunning(thread) ||
+    thread.status === "waiting" ||
+    thread.status === "queued" ||
+    thread.handoffBlocked === true ||
+    (thread.activityRunStatus !== null && thread.activityRunStatus !== undefined) ||
+    thread.pendingRuntimeRequest !== null ||
+    (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (thread.runningSubagentCount ?? 0) > 0
+  );
+}
 
 const INGEST_SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 
@@ -856,6 +901,308 @@ export const layer = Layer.mergeAll(
         isThreadActive !== undefined ? { isThreadActive } : undefined,
       );
       return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/session-boxes/migrate", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const [boxesOpt, threadsOpt, projectsOpt, providerSessionsOpt] = yield* Effect.all([
+        Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
+        Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+        Effect.serviceOption(Project.ProjectService),
+        Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
+      ]);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      if (
+        Option.isNone(threadsOpt) ||
+        Option.isNone(projectsOpt) ||
+        Option.isNone(providerSessionsOpt)
+      ) {
+        return json({ error: "thread, project, or session service unavailable" }, 501);
+      }
+      const threads = threadsOpt.value;
+      const projects = projectsOpt.value;
+      const providerSessions = providerSessionsOpt.value;
+
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeMigrateBoxBody);
+      if (Option.isNone(decoded)) {
+        return json({ ok: false, error: "invalid migrate payload" }, 400);
+      }
+      const body = decoded.value;
+
+      const thread = yield* threads.getThreadShell(body.threadId);
+      if (thread === null || thread.deletedAt !== null) {
+        return json({ ok: false, reason: "thread_not_found", error: "thread not found" }, 404);
+      }
+      const worktreePath = thread.worktreePath?.trim() ?? "";
+      if (worktreePath.length === 0) {
+        return json(
+          { ok: false, reason: "invalid_worktree", error: "thread has no worktreePath" },
+          400,
+        );
+      }
+
+      const projectOpt = yield* projects.getById(thread.projectId);
+      if (Option.isNone(projectOpt)) {
+        return json({ ok: false, reason: "project_not_found", error: "project not found" }, 404);
+      }
+      const project = projectOpt.value;
+
+      const targetKey = normalizeMigrateWorktreeKey(worktreePath);
+      const siblingSnapshotOpt = yield* threads.getShellSnapshot({ worktreePath }).pipe(
+        Effect.asSome,
+        Effect.catch((cause) =>
+          Effect.logWarning("t4 session box migrate sibling lookup failed", {
+            threadId: thread.id,
+            worktreePath,
+            cause,
+          }).pipe(Effect.as(Option.none())),
+        ),
+      );
+      if (Option.isNone(siblingSnapshotOpt)) {
+        return json({ ok: false, error: "failed to resolve sibling threads for worktree" }, 500);
+      }
+      const siblingSnapshot = siblingSnapshotOpt.value;
+      const attachedThreadIds = [
+        ...new Set(
+          [...siblingSnapshot.threads, ...siblingSnapshot.archivedThreads]
+            .filter(
+              (candidate) =>
+                candidate.deletedAt === null &&
+                candidate.id !== thread.id &&
+                candidate.worktreePath !== null &&
+                normalizeMigrateWorktreeKey(candidate.worktreePath) === targetKey,
+            )
+            .map((candidate) => candidate.id),
+        ),
+      ];
+
+      const allThreadIds = [thread.id, ...attachedThreadIds];
+      const projectionsOpt = yield* Effect.forEach(
+        allThreadIds,
+        (tid) => threads.getThreadProjection(tid),
+        { concurrency: 8 },
+      ).pipe(
+        Effect.asSome,
+        Effect.catch((cause) =>
+          Effect.logWarning("t4 session box migrate projection lookup failed", {
+            threadId: thread.id,
+            worktreePath,
+            cause,
+          }).pipe(Effect.as(Option.none())),
+        ),
+      );
+      if (Option.isNone(projectionsOpt)) {
+        return json(
+          { ok: false, error: "failed to resolve thread projections for migration" },
+          500,
+        );
+      }
+      const [primaryProjection, ...siblingProjections] = projectionsOpt.value;
+
+      const primaryProviderThreads = primaryProjection?.providerThreads ?? [];
+      const activeProviderThread =
+        (thread.activeProviderThreadId !== null
+          ? primaryProviderThreads.find((pt) => pt.id === thread.activeProviderThreadId)
+          : undefined) ?? primaryProviderThreads.at(-1);
+      const provider = normalizeMigrateProvider(
+        activeProviderThread?.nativeThreadRef?.driver ??
+          activeProviderThread?.driver ??
+          thread.modelSelection.instanceId ??
+          thread.providerInstanceId,
+      );
+
+      const nativeSessionIdSet = new Set<string>();
+      const collectNativeIds = (
+        providerThreads: ReadonlyArray<(typeof primaryProviderThreads)[number]>,
+      ) => {
+        for (const pt of providerThreads) {
+          const nativeId = pt.nativeThreadRef?.nativeId?.trim() ?? "";
+          if (!nativeId) continue;
+          const ptProvider = normalizeMigrateProvider(pt.nativeThreadRef?.driver ?? pt.driver);
+          if (provider === null || ptProvider === null || ptProvider === provider) {
+            nativeSessionIdSet.add(nativeId);
+          }
+        }
+      };
+      collectNativeIds(primaryProviderThreads);
+      for (const siblingProjection of siblingProjections) {
+        if (siblingProjection !== null) {
+          collectNativeIds(siblingProjection.providerThreads);
+        }
+      }
+
+      let nativeSessionId = activeProviderThread?.nativeThreadRef?.nativeId?.trim() || null;
+      if (nativeSessionId === null) {
+        for (let i = primaryProviderThreads.length - 1; i >= 0; i -= 1) {
+          const pt = primaryProviderThreads[i];
+          if (!pt) continue;
+          const candidateId = pt.nativeThreadRef?.nativeId?.trim() ?? "";
+          const ptProvider = normalizeMigrateProvider(pt.nativeThreadRef?.driver ?? pt.driver);
+          if (
+            candidateId &&
+            (provider === null || ptProvider === null || ptProvider === provider)
+          ) {
+            nativeSessionId = candidateId;
+            break;
+          }
+        }
+      }
+      if (nativeSessionId !== null) {
+        nativeSessionIdSet.add(nativeSessionId);
+      }
+
+      const claudeProjectSlug = worktreePath.replace(/[^A-Za-z0-9]/g, "-");
+      let antigravityProfileDir: string | null = null;
+      if (provider === "antigravity") {
+        const [serverConfigOpt, digestOpt, pathOpt] = yield* Effect.all([
+          Effect.serviceOption(ServerConfig.ServerConfig),
+          Effect.serviceOption(Digest.Digest),
+          Effect.serviceOption(Path.Path),
+        ]);
+        if (Option.isSome(serverConfigOpt) && Option.isSome(digestOpt) && Option.isSome(pathOpt)) {
+          const instanceId = activeProviderThread?.providerInstanceId ?? thread.providerInstanceId;
+          const dirs = yield* resolveAntigravityInstanceDirectories(
+            serverConfigOpt.value.stateDir,
+            instanceId,
+          ).pipe(
+            Effect.provideService(Digest.Digest, digestOpt.value),
+            Effect.provideService(Path.Path, pathOpt.value),
+            Effect.orElseSucceed(() => null),
+          );
+          antigravityProfileDir = dirs?.profile ?? null;
+        }
+      }
+
+      const isThreadActive = (tid: string) =>
+        threads.getThreadShell(tid as Parameters<typeof threads.getThreadShell>[0]).pipe(
+          Effect.map((t) => t !== null && t.deletedAt === null && isThreadActiveForMigrate(t)),
+          Effect.orElseSucceed(() => true),
+        );
+
+      const detachLocalSessions = () =>
+        Effect.forEach(
+          allThreadIds,
+          (tid) =>
+            Effect.gen(function* () {
+              const proj = yield* threads.getThreadProjection(tid).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new T4SessionBoxManager.T4SessionBoxError({
+                      operation: "migrate-detach-sessions",
+                      threadId: tid,
+                      reason: "failed reading thread projection before detaching local sessions",
+                      cause,
+                    }),
+                ),
+              );
+              const sessionIds = new Set([
+                ...proj.providerSessions.map((s) => s.id),
+                ...proj.providerThreads
+                  .map((pt) => pt.providerSessionId)
+                  .filter((id): id is NonNullable<typeof id> => id !== null),
+              ]);
+              for (const providerSessionId of sessionIds) {
+                const live = yield* providerSessions.isLive(providerSessionId);
+                if (!live) continue;
+                yield* providerSessions
+                  .detach({
+                    providerSessionId,
+                    threadId: tid,
+                    detail: "Migrating thread to Session Box.",
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new T4SessionBoxManager.T4SessionBoxError({
+                          operation: "migrate-detach-sessions",
+                          threadId: tid,
+                          reason: `failed detaching warm local session ${providerSessionId}`,
+                          cause,
+                        }),
+                    ),
+                  );
+              }
+            }),
+          { concurrency: 1, discard: true },
+        );
+
+      const outcome = yield* boxesOpt.value
+        .migrateLocalThread({
+          threadId: thread.id,
+          projectId: project.id,
+          project: {
+            id: project.id,
+            title: project.title,
+            workspaceRoot: project.workspaceRoot,
+          },
+          worktreePath,
+          branch: thread.branch,
+          attachedThreadIds,
+          provider,
+          nativeSessionId,
+          nativeSessionIds: [...nativeSessionIdSet],
+          claudeProjectSlug,
+          antigravityProfileDir,
+          ...(body.wake !== undefined ? { wake: body.wake } : {}),
+          ...(body.retireLocalWorktree !== undefined
+            ? { retireLocalWorktree: body.retireLocalWorktree }
+            : {}),
+          ...(body.maxBytes !== undefined ? { maxBytes: body.maxBytes } : {}),
+          isThreadActive,
+          detachLocalSessions,
+        })
+        .pipe(
+          Effect.map((result) => ({ kind: "result" as const, result })),
+          Effect.catchTags({
+            T4SessionBoxError: (err) =>
+              Effect.succeed({ kind: "error" as const, error: err.message }),
+          }),
+        );
+
+      if (outcome.kind === "error") {
+        return json({ ok: false, error: outcome.error }, 500);
+      }
+
+      const { result } = outcome;
+      if (!result.ok) {
+        const status =
+          result.reason === "thread_active"
+            ? 409
+            : result.reason === "snapshot_too_large"
+              ? 413
+              : 400;
+        return json(result, status);
+      }
+
+      if (body.wake === true && !result.alreadyMigrated) {
+        const setupRunnerOpt = yield* Effect.serviceOption(
+          ProjectSetupScriptRunner.ProjectSetupScriptRunner,
+        );
+        if (Option.isSome(setupRunnerOpt)) {
+          yield* setupRunnerOpt.value
+            .runForThread({
+              threadId: thread.id,
+              projectId: project.id,
+              worktreePath,
+              trigger: "setup",
+            })
+            .pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("t4 session box migrate post-wake setup script failed", {
+                  threadId: thread.id,
+                  projectId: project.id,
+                  worktreePath,
+                  cause,
+                }),
+              ),
+              Effect.ignore,
+            );
+        }
+      }
+
+      return json(result, 200);
     }),
   ),
 

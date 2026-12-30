@@ -249,6 +249,7 @@ export class T4SessionBoxStore extends Context.Service<
       boxId: string,
       patch: T4SessionBoxPatch,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
+    readonly deleteBox: (boxId: string) => Effect.Effect<boolean, SqlError.SqlError>;
     readonly syncActiveIndex: (overridePath?: string) => Effect.Effect<void, SqlError.SqlError>;
     readonly listPreviewPorts: () => Effect.Effect<
       ReadonlyArray<T4PreviewPortRow>,
@@ -492,6 +493,23 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     return merged;
   });
 
+  const deleteBox: T4SessionBoxStore["Service"]["deleteBox"] = Effect.fn(
+    "T4SessionBoxStore.deleteBox",
+  )(function* (boxId) {
+    const deleted = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const existing = yield* getByBoxId(boxId);
+        if (existing === null) return false;
+        yield* sql`DELETE FROM t4_preview_ports WHERE box_id = ${boxId}`;
+        yield* sql`DELETE FROM t4_session_boxes WHERE box_id = ${boxId}`;
+        return true;
+      }),
+    );
+    if (!deleted) return false;
+    yield* syncActiveIndex();
+    return true;
+  });
+
   const listPreviewPorts: T4SessionBoxStore["Service"]["listPreviewPorts"] = Effect.fn(
     "T4SessionBoxStore.listPreviewPorts",
   )(function* () {
@@ -552,6 +570,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     listByState,
     upsertBox,
     updateBox,
+    deleteBox,
     syncActiveIndex,
     listPreviewPorts,
     getPreviewPortByBoxId,
