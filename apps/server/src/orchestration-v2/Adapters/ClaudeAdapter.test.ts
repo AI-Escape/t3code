@@ -102,6 +102,7 @@ import {
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
@@ -11042,6 +11043,148 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
               );
             }),
           );
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect(
+      "records Turn-1 sdkOptions.sessionId and adopted init session_id in Session Box metadata",
+      () =>
+        Effect.gen(function* () {
+          const metadataCalls: Array<{
+            readonly threadId: string;
+            readonly meta: T4SessionBoxManager.SessionBoxProviderMetadata;
+          }> = [];
+          const mockBox = {
+            boxId: "box-claude-meta",
+            threadId: ThreadId.make("thread-claude-test"),
+            projectId: "proj-1",
+            worktreePath: "/workspace",
+            branch: "feat/claude-meta",
+            instanceId: "i-claude-meta",
+            privateIp: "172.31.3.10",
+            directEndpoint: null,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: "2026-12-29T12:00:00.000Z",
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            sessionMetadataJson: null,
+            attachedThreadsJson: null,
+            error: null,
+            createdAt: "2026-12-29T12:00:00.000Z",
+            updatedAt: "2026-12-29T12:00:00.000Z",
+          } as const;
+          const mockSessionBoxes = {
+            getBoxForThread: () => Effect.succeed(mockBox),
+            getBoxForPath: () => Effect.succeed(mockBox),
+            ensureBoxReady: () =>
+              Effect.succeed({
+                box: mockBox,
+                target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+              }),
+            setSessionMetadata: (
+              threadId: string,
+              meta: T4SessionBoxManager.SessionBoxProviderMetadata,
+            ) =>
+              Effect.sync(() => {
+                metadataCalls.push({ threadId, meta });
+              }),
+          } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+          // 1. Fresh Turn 1 in makeClaudeQueryRunner records sdkOptions.sessionId when resume is absent.
+          const emptyQuery = {
+            async *[Symbol.asyncIterator]() {},
+            interrupt: async () => {},
+            close: () => {},
+            setPermissionMode: async () => {},
+            setModel: async () => {},
+            setMaxThinkingTokens: async () => {},
+            applyFlagSettings: async () => {},
+            streamInput: async () => {},
+            initializationResult: async () => ({
+              commands: [],
+              models: [],
+              account: {},
+              output_style: "default",
+              available_output_styles: ["default"],
+            }),
+            supportedCommands: async () => [],
+            supportedModels: async () => [],
+            mcpServerStatus: async () => [],
+            setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+            accountInfo: async () => ({}),
+            rewindFiles: async () => ({ canRewind: false }),
+            reconnectMcpServer: async () => {},
+            toggleMcpServer: async () => {},
+            stopTask: async () => {},
+          } as unknown as ClaudeQuery;
+
+          const runner = yield* ClaudeAdapter.makeClaudeQueryRunner({
+            query: () => emptyQuery,
+          }).pipe(
+            Effect.provideService(
+              ProviderEventLoggers.ProviderEventLoggers,
+              ProviderEventLoggers.NoOpProviderEventLoggers,
+            ),
+            Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+            Effect.provideService(PortScanner.PortDiscovery, {
+              registerTerminalProcesses: () => Effect.void,
+              unregisterTerminal: () => Effect.void,
+              getThreadPorts: () => Effect.succeed([]),
+              getProjectPorts: () => Effect.succeed([]),
+              discover: () => Effect.succeed([]),
+              subscribe: () => Effect.succeed(() => {}),
+            } as unknown as PortScanner.PortDiscovery["Service"]),
+          );
+          const turn1SessionId = "22222222-2222-4222-8222-222222222222";
+          const opened = yield* runner.open({
+            threadId: mockBox.threadId,
+            providerSessionId: ProviderSessionId.make("provider-session:claude:turn1"),
+            options: {
+              cwd: "/workspace",
+              model: "claude-sonnet-4-6",
+              tools: { type: "preset", preset: "claude_code" },
+              permissionMode: "bypassPermissions",
+              sessionId: turn1SessionId,
+            },
+          });
+          yield* opened.close;
+
+          assert.deepEqual(metadataCalls, [
+            {
+              threadId: mockBox.threadId,
+              meta: {
+                provider: "claude",
+                nativeSessionId: turn1SessionId,
+                claudeProjectSlug: "-workspace",
+              },
+            },
+          ]);
+
+          // 2. When init adopts a new session_id, adoptNativeSessionId updates Session Box metadata.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness();
+              yield* h.startTurn("Adopt a new session id on init.");
+              yield* h.claude.emitAndWait(F.init({ session_id: "adopted-box-session-id" }));
+              yield* h.finishTurn();
+            }).pipe(
+              Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+            ),
+          );
+
+          assert.deepEqual(metadataCalls.at(-1), {
+            threadId: mockBox.threadId,
+            meta: { nativeSessionId: "adopted-box-session-id" },
+          });
         }).pipe(Effect.provide(layerAdapterTest)),
     );
   });

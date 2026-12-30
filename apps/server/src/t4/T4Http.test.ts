@@ -2536,6 +2536,40 @@ it.effect(
         id: ThreadId.make("thread:mig-subagent"),
         runningSubagentCount: 1,
       };
+      const messageCardShell: OrchestrationV2ThreadShell = {
+        ...primaryShell,
+        id: ThreadId.make("thread:mig-msg-card"),
+        status: "completed",
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("req-msg-card"),
+          kind: "user_input",
+          createdAt: DateTime.makeUnsafe("2026-12-29T11:00:00.000Z"),
+          blocking: false,
+        },
+      };
+      const userOnlyCardShell: OrchestrationV2ThreadShell = {
+        ...primaryShell,
+        id: ThreadId.make("thread:mig-user-only-card"),
+        status: "completed",
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("req-user-only-card"),
+          kind: "user_input",
+          createdAt: DateTime.makeUnsafe("2026-12-29T11:00:00.000Z"),
+          blocking: true,
+          userOnly: true,
+        },
+      };
+      const blockingCardShell: OrchestrationV2ThreadShell = {
+        ...primaryShell,
+        id: ThreadId.make("thread:mig-blocking-card"),
+        status: "completed",
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("req-blocking-card"),
+          kind: "command",
+          createdAt: DateTime.makeUnsafe("2026-12-29T11:00:00.000Z"),
+          blocking: true,
+        },
+      };
       const noWorktreeShell: OrchestrationV2ThreadShell = {
         ...liveThreadShell(noWorktreeId, { activeRunId: null }),
         status: "idle",
@@ -2558,6 +2592,7 @@ it.effect(
 
       const migrateCalls: Array<T4SessionBoxManager.MigrateLocalThreadInput> = [];
       const setupCalls: Array<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput> = [];
+      const setupCompletionRan = yield* Deferred.make<void>();
       const detachedSessions: Array<{
         readonly providerSessionId: string;
         readonly threadId: string;
@@ -2637,6 +2672,9 @@ it.effect(
               if (tid === siblingId) return Effect.succeed(siblingShell);
               if (tid === bgTaskShell.id) return Effect.succeed(bgTaskShell);
               if (tid === subagentShell.id) return Effect.succeed(subagentShell);
+              if (tid === messageCardShell.id) return Effect.succeed(messageCardShell);
+              if (tid === userOnlyCardShell.id) return Effect.succeed(userOnlyCardShell);
+              if (tid === blockingCardShell.id) return Effect.succeed(blockingCardShell);
               if (tid === noWorktreeId) return Effect.succeed(noWorktreeShell);
               if (tid === deletedId) return Effect.succeed(deletedShell);
               return Effect.succeed(null);
@@ -2736,7 +2774,19 @@ it.effect(
             runForThread: (input) =>
               Effect.sync(() => {
                 setupCalls.push(input);
-                return { status: "no-script" as const };
+                return {
+                  status: "started" as const,
+                  scriptId: "setup",
+                  scriptName: "Setup",
+                  scriptCommand: "echo ok",
+                  terminalId: "term-setup",
+                  cwd: input.worktreePath,
+                  async: true,
+                  completion: Deferred.succeed(setupCompletionRan, undefined).pipe(
+                    Effect.as({ exitCode: 0, durationMs: 1 }),
+                  ),
+                  commandWritten: Effect.succeed(true),
+                };
               }),
           }),
         ),
@@ -2799,12 +2849,18 @@ it.effect(
           projectId,
           worktreePath,
           trigger: "setup",
+          observeCompletion: {},
         },
       ]);
+      yield* Deferred.await(setupCompletionRan);
 
-      // isThreadActive blocks pending background tasks & running subagents, passes idle threads.
+      // isThreadActive blocks pending background tasks, running subagents & blocking cards,
+      // while allowing idle threads and non-blocking message-mode / user-only cards.
       const checkActive = migrateCalls[0]!.isThreadActive!;
       expect(yield* checkActive(primaryId)).toBe(false);
+      expect(yield* checkActive(messageCardShell.id)).toBe(false);
+      expect(yield* checkActive(userOnlyCardShell.id)).toBe(false);
+      expect(yield* checkActive(blockingCardShell.id)).toBe(true);
       expect(yield* checkActive(bgTaskShell.id)).toBe(true);
       expect(yield* checkActive(subagentShell.id)).toBe(true);
 
@@ -2865,5 +2921,152 @@ it.effect(
       const errRes = yield* post({ threadId: primaryId });
       expect(errRes.status).toBe(500);
       expect(yield* Effect.promise(() => errRes.json())).toMatchObject({ ok: false });
+    }),
+);
+
+it.effect(
+  "POST /api/t4/session-boxes/reap treats non-blocking user cards as idle while blocking live work",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-29T12:00:00.000Z");
+      const baseShell = (
+        id: string,
+        overrides: Partial<OrchestrationV2ThreadShell> = {},
+      ): OrchestrationV2ThreadShell => ({
+        ...liveThreadShell(ThreadId.make(id), { activeRunId: null }),
+        status: "completed",
+        ...overrides,
+      });
+
+      const shells = new Map<string, OrchestrationV2ThreadShell>([
+        [
+          "thread:reap-msg-card",
+          baseShell("thread:reap-msg-card", {
+            pendingRuntimeRequest: {
+              id: RuntimeRequestId.make("req-msg"),
+              kind: "user_input",
+              createdAt: now,
+              blocking: false,
+            },
+          }),
+        ],
+        [
+          "thread:reap-user-only",
+          baseShell("thread:reap-user-only", {
+            pendingRuntimeRequest: {
+              id: RuntimeRequestId.make("req-secret"),
+              kind: "user_input",
+              createdAt: now,
+              blocking: true,
+              userOnly: true,
+            },
+          }),
+        ],
+        [
+          "thread:reap-blocking",
+          baseShell("thread:reap-blocking", {
+            pendingRuntimeRequest: {
+              id: RuntimeRequestId.make("req-blocking"),
+              kind: "command",
+              createdAt: now,
+              blocking: true,
+            },
+          }),
+        ],
+        [
+          "thread:reap-running",
+          baseShell("thread:reap-running", {
+            activeRunId: RunId.make("run-active"),
+            status: "running",
+          }),
+        ],
+        [
+          "thread:reap-bg-task",
+          baseShell("thread:reap-bg-task", {
+            pendingBackgroundTasks: [
+              { kind: "background_task", taskId: "bg-1", command: "pnpm test" },
+            ],
+          }),
+        ],
+        [
+          "thread:reap-subagent",
+          baseShell("thread:reap-subagent", {
+            runningSubagentCount: 2,
+          }),
+        ],
+        [
+          "thread:reap-deleted",
+          baseShell("thread:reap-deleted", {
+            deletedAt: now,
+            activeRunId: RunId.make("run-deleted"),
+            status: "running",
+          }),
+        ],
+      ]);
+
+      let capturedChecker: ((threadId: string) => Effect.Effect<boolean>) | undefined;
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
+          }),
+          Layer.mock(T4SessionBoxManager.T4SessionBoxManager)({
+            getConfig: () =>
+              ({}) as ReturnType<T4SessionBoxManager.T4SessionBoxManager["Service"]["getConfig"]>,
+            isProjectOptedIn: () => true,
+            targetForRunningBox: () => null,
+            setThreadActivityChecker: () => {},
+            spawnNodeChildProcess: (() => {
+              throw new Error("unused");
+            }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
+            reap: (opts) =>
+              Effect.sync(() => {
+                capturedChecker = opts?.isThreadActive;
+                return {
+                  ok: true as const,
+                  stopped: [],
+                  hibernated: [],
+                  terminated: [],
+                  prunedSnapshots: 0,
+                  skipped: [],
+                };
+              }),
+          }),
+        ),
+      );
+
+      const res = yield* Effect.promise(() =>
+        handler(
+          new Request("http://t4.local/api/t4/session-boxes/reap", {
+            method: "POST",
+            headers: { authorization: "Bearer operate" },
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(capturedChecker).toBeDefined();
+
+      expect(yield* capturedChecker!("thread:reap-msg-card")).toBe(false);
+      expect(yield* capturedChecker!("thread:reap-user-only")).toBe(false);
+      expect(yield* capturedChecker!("thread:reap-deleted")).toBe(false);
+      expect(yield* capturedChecker!("thread:reap-missing")).toBe(false);
+      expect(yield* capturedChecker!("thread:reap-blocking")).toBe(true);
+      expect(yield* capturedChecker!("thread:reap-running")).toBe(true);
+      expect(yield* capturedChecker!("thread:reap-bg-task")).toBe(true);
+      expect(yield* capturedChecker!("thread:reap-subagent")).toBe(true);
     }),
 );

@@ -94,7 +94,15 @@ import {
   type QuestionMessage,
 } from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
-import { isRetired, isRunning, isSettled, isSnoozed, shortId } from "./T4Threads.ts";
+import {
+  hasBlockingRuntimeRequest,
+  isRetired,
+  isRunning,
+  isSessionBoxThreadActive,
+  isSettled,
+  isSnoozed,
+  shortId,
+} from "./T4Threads.ts";
 import * as T4Usage from "./T4Usage.ts";
 // t4 fork (AI-770): Session Box control-plane manager.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
@@ -378,7 +386,7 @@ function isThreadActiveForMigrate(thread: OrchestrationV2ThreadShell): boolean {
     thread.status === "queued" ||
     thread.handoffBlocked === true ||
     (thread.activityRunStatus !== null && thread.activityRunStatus !== undefined) ||
-    thread.pendingRuntimeRequest !== null ||
+    hasBlockingRuntimeRequest(thread) ||
     (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
     (thread.runningSubagentCount ?? 0) > 0
   );
@@ -888,12 +896,7 @@ export const layer = Layer.mergeAll(
             threadsOpt.value
               .getThreadShell(threadId as Parameters<typeof threadsOpt.value.getThreadShell>[0])
               .pipe(
-                Effect.map(
-                  (thread) =>
-                    thread !== null &&
-                    thread.deletedAt === null &&
-                    (isRunning(thread) || thread.pendingRuntimeRequest !== null),
-                ),
+                Effect.map((thread) => isSessionBoxThreadActive(thread)),
                 Effect.orElseSucceed(() => true),
               )
         : undefined;
@@ -1181,14 +1184,16 @@ export const layer = Layer.mergeAll(
           ProjectSetupScriptRunner.ProjectSetupScriptRunner,
         );
         if (Option.isSome(setupRunnerOpt)) {
-          yield* setupRunnerOpt.value
+          const setupOpt = yield* setupRunnerOpt.value
             .runForThread({
               threadId: thread.id,
               projectId: project.id,
               worktreePath,
               trigger: "setup",
+              observeCompletion: {},
             })
             .pipe(
+              Effect.asSome,
               Effect.tapError((cause) =>
                 Effect.logWarning("t4 session box migrate post-wake setup script failed", {
                   threadId: thread.id,
@@ -1197,8 +1202,15 @@ export const layer = Layer.mergeAll(
                   cause,
                 }),
               ),
-              Effect.ignore,
+              Effect.orElseSucceed(() => Option.none()),
             );
+          if (
+            Option.isSome(setupOpt) &&
+            setupOpt.value.status === "started" &&
+            setupOpt.value.completion
+          ) {
+            yield* setupOpt.value.completion.pipe(Effect.ignore, Effect.forkDetach);
+          }
         }
       }
 

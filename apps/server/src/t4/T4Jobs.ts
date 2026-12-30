@@ -26,7 +26,7 @@ import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Settle from "./T4Settle.ts";
 import * as T4Stalls from "./T4Stalls.ts";
-import { isRunning } from "./T4Threads.ts";
+import { isSessionBoxThreadActive } from "./T4Threads.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 /** Runs `job` at most once per `everyMs`. */
@@ -96,12 +96,7 @@ export const layer = Layer.effectDiscard(
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const isThreadActive = (threadId: string) =>
         threads.getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0]).pipe(
-          Effect.map(
-            (thread) =>
-              thread !== null &&
-              thread.deletedAt === null &&
-              (isRunning(thread) || thread.pendingRuntimeRequest !== null),
-          ),
+          Effect.map((thread) => isSessionBoxThreadActive(thread)),
           Effect.orElseSucceed(() => true),
         );
       sessionBoxesOpt.value.setThreadActivityChecker(isThreadActive);

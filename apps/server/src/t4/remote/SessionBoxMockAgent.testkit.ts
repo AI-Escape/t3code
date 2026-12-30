@@ -101,6 +101,8 @@ export interface MockSessionAgentOptions {
   readonly publicKey: NodeCrypto.KeyObject;
   readonly fsRoot: string;
   readonly sendPingOnUpgrade?: boolean;
+  /** When true, `/health` includes live spawned procs in `activeProcs` (additive with `state.activeProcs`). */
+  readonly trackLiveProcs?: boolean;
   readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
   readonly onBootstrap?: (req: RemoteBootstrapRequest, fsRoot: string) => Promise<void> | void;
 }
@@ -164,12 +166,15 @@ export async function startMockSessionAgent(
 
     try {
       if (req.method === "GET" && pathname === "/health") {
+        const liveProcCount = input.trackLiveProcs
+          ? [...procs.values()].filter((p) => p.exited === null).length
+          : 0;
         sendJson(200, {
           ok: true,
           boxId: state.boxId,
           client: state.client,
           uptimeMs: 1_000,
-          activeProcs: state.activeProcs,
+          activeProcs: state.activeProcs + liveProcCount,
           splitProxyUp: true,
           spotReclaimAt: null,
         });
