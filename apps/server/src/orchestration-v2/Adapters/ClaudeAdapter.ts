@@ -1702,6 +1702,26 @@ function resolveRemoteClaudeSpawn(spawnOptions: ClaudeSpawnOptions): {
   return { command: "claude", args: spawnOptions.args };
 }
 
+const findActiveSessionBox = Effect.fnUntraced(function* (
+  boxes: T4SessionBoxManager.T4SessionBoxManager["Service"],
+  lookup: {
+    readonly threadIds?: ReadonlyArray<ThreadId | null | undefined>;
+    readonly paths?: ReadonlyArray<string | null | undefined>;
+  },
+) {
+  for (const threadId of lookup.threadIds ?? []) {
+    if (threadId == null) continue;
+    const box = yield* boxes.getBoxForThread(threadId);
+    if (box !== null && box.state !== "terminated") return box;
+  }
+  for (const targetPath of lookup.paths ?? []) {
+    if (targetPath == null || targetPath.length === 0) continue;
+    const box = yield* boxes.getBoxForPath(targetPath);
+    if (box !== null && box.state !== "terminated") return box;
+  }
+  return null;
+});
+
 const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
   readonly method: "forkSession" | "getSessionMessages" | "getSubagentMessages";
   readonly sessionId: string;
@@ -1710,6 +1730,8 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
     | (GetSubagentMessagesOptions & { readonly agentId: string });
   readonly environment: NodeJS.ProcessEnv;
   readonly threadId?: ThreadId;
+  readonly sourceThreadId?: ThreadId;
+  readonly boxCwd?: string | null;
   readonly sessionBoxes?: T4SessionBoxManager.T4SessionBoxManager["Service"];
 }) {
   const path = yield* Path.Path;
@@ -1723,13 +1745,18 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
     input.options !== undefined && "dir" in input.options && typeof input.options.dir === "string"
       ? input.options.dir
       : undefined;
-  if (Option.isSome(boxesOpt) && (input.threadId !== undefined || remoteDir !== undefined)) {
-    const remoteBox =
-      (input.threadId !== undefined
-        ? yield* boxesOpt.value.getBoxForThread(input.threadId)
-        : null) ??
-      (remoteDir !== undefined ? yield* boxesOpt.value.getBoxForPath(remoteDir) : null);
-    if (remoteBox !== null && remoteBox.state !== "terminated") {
+  if (
+    Option.isSome(boxesOpt) &&
+    (input.threadId !== undefined ||
+      input.sourceThreadId !== undefined ||
+      remoteDir !== undefined ||
+      (input.boxCwd != null && input.boxCwd.length > 0))
+  ) {
+    const remoteBox = yield* findActiveSessionBox(boxesOpt.value, {
+      threadIds: [input.threadId, input.sourceThreadId],
+      paths: [remoteDir, input.boxCwd],
+    });
+    if (remoteBox !== null) {
       const ready = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
         Effect.mapError(
           (cause) =>
@@ -1885,13 +1912,17 @@ export const makeClaudeQueryRunner = (
     const hasRemoteSessionBox = Effect.fnUntraced(function* (
       threadId: ThreadId,
       dir: string | null | undefined,
+      sourceThreadId?: ThreadId,
+      boxCwd?: string | null,
     ) {
       const boxesOpt = yield* resolveSessionBoxes();
       if (Option.isNone(boxesOpt)) return false;
-      const matched =
-        (yield* boxesOpt.value.getBoxForThread(threadId)) ??
-        (dir ? yield* boxesOpt.value.getBoxForPath(dir) : null);
-      return matched !== null && matched.state !== "terminated";
+      return (
+        (yield* findActiveSessionBox(boxesOpt.value, {
+          threadIds: [threadId, sourceThreadId],
+          paths: [dir, boxCwd],
+        })) !== null
+      );
     });
     const processRunner = yield* ProcessRunner.make();
     const psProcessTable = processRunner
@@ -2085,10 +2116,11 @@ export const makeClaudeQueryRunner = (
           }
         | undefined;
       if (Option.isSome(sessionBoxesOpt)) {
-        const matchedBox =
-          (yield* sessionBoxesOpt.value.getBoxForThread(input.threadId)) ??
-          (queryOptions.cwd ? yield* sessionBoxesOpt.value.getBoxForPath(queryOptions.cwd) : null);
-        if (matchedBox !== null && matchedBox.state !== "terminated") {
+        const matchedBox = yield* findActiveSessionBox(sessionBoxesOpt.value, {
+          threadIds: [input.threadId],
+          paths: [queryOptions.cwd],
+        });
+        if (matchedBox !== null) {
           const ready = yield* sessionBoxesOpt.value
             .ensureBoxReady(matchedBox.boxId)
             .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
@@ -2762,7 +2794,12 @@ export const makeClaudeQueryRunner = (
             options: input.options,
           },
         });
-        const isRemoteBox = yield* hasRemoteSessionBox(input.threadId, input.options.dir);
+        const isRemoteBox = yield* hasRemoteSessionBox(
+          input.threadId,
+          input.options.dir,
+          input.sourceThreadId,
+          input.boxCwd,
+        );
         const usesHostConfig =
           !isRemoteBox && (yield* sharesServerClaudeHome(path, input.environment));
         const sessionBoxes = Option.getOrUndefined(yield* resolveSessionBoxes());
@@ -7975,10 +8012,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             (yield* Ref.get(lastTurnRouteByNativeThread)).get(toId)?.threadId ??
             fallbackThreadId;
           if (sessionBoxes !== undefined && targetThreadId !== undefined) {
-            const matchedBox =
-              (yield* sessionBoxes.getBoxForThread(targetThreadId)) ??
-              (context.options.cwd ? yield* sessionBoxes.getBoxForPath(context.options.cwd) : null);
-            if (matchedBox !== null && matchedBox.state !== "terminated") {
+            const matchedBox = yield* findActiveSessionBox(sessionBoxes, {
+              threadIds: [targetThreadId],
+              paths: [context.options.cwd],
+            });
+            if (matchedBox !== null) {
               yield* sessionBoxes.setSessionMetadata(targetThreadId, { nativeSessionId: toId });
             }
           }
@@ -18239,6 +18277,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           resumeThread: Effect.fn("ClaudeAdapter.resumeThread")(
             function* (threadInput: {
               readonly providerThread: OrchestrationV2ProviderThread;
+              readonly threadId?: ThreadId;
+              readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
               readonly importedNativeSession?: boolean;
             }) {
               const nativeThreadId = threadInput.providerThread.nativeThreadRef?.nativeId;
@@ -18260,28 +18300,45 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     detail: `Claude Code has no conversation ${nativeThreadId} to resume.`,
                   });
                 }
-                // An unreadable transcript leaves the resume to the CLI.
-                const transcript = yield* claudeTranscriptState(nativeThreadId).pipe(
-                  Effect.orElseSucceed(() => "unreadable" as const),
+                // t4 fork (AI-770): Session Box transcripts live on EC2 and its snapshot, not mserv
+                // local disk; skip the local check and let remote Claude --resume verify after wake.
+                const liveSessionBoxesOpt = yield* Effect.serviceOption(
+                  T4SessionBoxManager.T4SessionBoxManager,
                 );
-                // This home (CLAUDE_CONFIG_DIR) has no such conversation, e.g. after a move to
-                // another instance; failing hands the thread's history to a fresh session.
-                if (
-                  transcript === "empty" ||
-                  transcript === "missing" ||
-                  (transcript === "unreadable" && threadInput.importedNativeSession === true)
-                ) {
-                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver: CLAUDE_PROVIDER,
-                    detail: `Claude session ${nativeThreadId} has no conversation to resume.`,
-                  });
-                }
-                // A session imported from the terminal has history but no T3
-                // provider turns; opening it with sessionId fails "already in use".
-                if (transcript === "conversation") {
-                  yield* Ref.update(openedNativeThreads, (current) =>
-                    current.has(nativeThreadId) ? current : new Set(current).add(nativeThreadId),
+                const sessionBoxes = Option.isSome(liveSessionBoxesOpt)
+                  ? liveSessionBoxesOpt.value
+                  : adapterSessionBoxes;
+                const remoteSessionBox =
+                  sessionBoxes === undefined
+                    ? null
+                    : yield* findActiveSessionBox(sessionBoxes, {
+                        threadIds: [threadInput.threadId, threadInput.providerThread.appThreadId],
+                        paths: [threadInput.runtimePolicy?.cwd, session.cwd],
+                      });
+                if (remoteSessionBox !== null) {
+                  yield* markOpenedNativeThread(nativeThreadId);
+                } else {
+                  // An unreadable transcript leaves the resume to the CLI.
+                  const transcript = yield* claudeTranscriptState(nativeThreadId).pipe(
+                    Effect.orElseSucceed(() => "unreadable" as const),
                   );
+                  // This home (CLAUDE_CONFIG_DIR) has no such conversation, e.g. after a move to
+                  // another instance; failing hands the thread's history to a fresh session.
+                  if (
+                    transcript === "empty" ||
+                    transcript === "missing" ||
+                    (transcript === "unreadable" && threadInput.importedNativeSession === true)
+                  ) {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver: CLAUDE_PROVIDER,
+                      detail: `Claude session ${nativeThreadId} has no conversation to resume.`,
+                    });
+                  }
+                  // A session imported from the terminal has history but no T3
+                  // provider turns; opening it with sessionId fails "already in use".
+                  if (transcript === "conversation") {
+                    yield* markOpenedNativeThread(nativeThreadId);
+                  }
                 }
               }
               const updatedAt = yield* DateTime.now;
@@ -18931,6 +18988,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 options: forkOptions,
                 environment: adapterOptions.environment,
                 threadId: forkInput.targetThreadId,
+                ...(forkInput.sourceProviderThread.appThreadId == null
+                  ? {}
+                  : { sourceThreadId: forkInput.sourceProviderThread.appThreadId }),
+                ...(session.cwd == null ? {} : { boxCwd: session.cwd }),
                 providerSessionId: input.providerSessionId,
               });
               yield* Ref.update(openedNativeThreads, (current) => {

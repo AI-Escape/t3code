@@ -73,6 +73,7 @@ import * as EventStore from "../EventStore.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
   type AntigravityAdapterOptions,
   type AntigravityAdapterRuntimeInput,
@@ -4093,5 +4094,156 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         );
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
       }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapter Session Box remote parity", () => {
+  it.effect(
+    "skips local profileMcpLogFile wait and local workspace check, and diagnoses exit via remote probe on Session Boxes",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const random = yield* SecureRandom.SecureRandom;
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-sb-adapter-",
+        });
+        // Seed local mserv profile with an MCP server and a stale local .meta for another workspace.
+        yield* fileSystem.makeDirectory(path.join(profileDirectory, "config"), { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(profileDirectory, "config", "mcp_config.json"),
+          '{"mcpServers":{"local-only-mcp":{"command":"x"}}}',
+        );
+        const resumeSessionId = "11111111-2222-4333-8444-555555555555";
+        yield* fileSystem.makeDirectory(
+          path.join(profileDirectory, "antigravity-acp", "conversations"),
+          { recursive: true },
+        );
+        yield* fileSystem.writeFileString(
+          path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "conversations",
+            `${resumeSessionId}.meta`,
+          ),
+          JSON.stringify({ cwd: "/mserv/different-workspace" }),
+        );
+
+        const remoteWorktree = "/t3/worktrees/agy-sb-adapter";
+        const remoteBox = {
+          boxId: "box-agy-adapter-1",
+          threadId: ThreadId.make("thread-agy-sb-adapter"),
+          projectId: "proj-1",
+          worktreePath: remoteWorktree,
+          branch: "feat/agy-sb-adapter",
+          instanceId: "i-agy-adapter",
+          privateIp: "172.31.4.25",
+          directEndpoint: null,
+          az: "us-west-2a",
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: "2026-12-30T12:00:00.000Z",
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          sessionMetadataJson: null,
+          attachedThreadsJson: null,
+          error: null,
+          createdAt: "2026-12-30T12:00:00.000Z",
+          updatedAt: "2026-12-30T12:00:00.000Z",
+        } as const;
+
+        const probeCalls: Array<{
+          readonly profileDirectory: string;
+          readonly paths: ReadonlyArray<unknown>;
+        }> = [];
+        const mockSessionBoxes = {
+          getBoxForThread: () => Effect.succeed(null),
+          getBoxForPath: (targetPath: string) =>
+            Effect.succeed(targetPath === remoteWorktree ? remoteBox : null),
+          getBoxById: (boxId: string) =>
+            Effect.succeed(boxId === remoteBox.boxId ? remoteBox : null),
+          setSessionMetadata: () => Effect.void,
+          antigravityProbe: (
+            _box: typeof remoteBox,
+            payload: { readonly profileDirectory: string; readonly paths: ReadonlyArray<unknown> },
+          ) => {
+            probeCalls.push(payload);
+            return Effect.succeed([
+              {
+                ok: true,
+                content:
+                  "E1230 09:20:17.230196  80 errorreport.go:271] write /remote/session: no space left on device\nSIGABRT: abort\n",
+                size: 112,
+                truncated: false,
+              },
+            ]);
+          },
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+        let promptCount = 0;
+        let startedCount = 0;
+        let capturedLogFile: string | undefined;
+        const inner = {
+          start: () =>
+            Effect.sync(() => {
+              startedCount += 1;
+              return agyStartResult(resumeSessionId);
+            }),
+          prompt: () => {
+            promptCount += 1;
+            if (promptCount === 1) return Effect.succeed(END_TURN);
+            return Effect.fail(new EffectAcpErrors.AcpProcessExitedError({ code: 2 }));
+          },
+          cancel: Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+        const flavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-sb-parity-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          sessionBoxes: mockSessionBoxes,
+          makeRuntime: ({ profileMcpLogFile }) => {
+            // Intentionally do NOT create profileMcpLogFile on local mserv disk.
+            capturedLogFile = profileMcpLogFile;
+            return Effect.succeed(inner);
+          },
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+        });
+
+        const runtime = yield* flavor.makeRuntime({
+          cwd: remoteWorktree,
+          mcpServers: [],
+          resumeSessionId,
+        } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+
+        // 1. start() succeeds despite stale local .meta pointing at another workspace on mserv.
+        const started = yield* runtime.start();
+        assert.equal(started.sessionId, resumeSessionId);
+        assert.equal(startedCount, 1);
+
+        // 2. First prompt runs cleanly even though profileMcpLogFile does not exist on local mserv disk.
+        assert.isDefined(capturedLogFile);
+        assert.isFalse(yield* fileSystem.exists(capturedLogFile!));
+        assert.deepEqual(yield* runtime.prompt({ prompt: [] }), END_TURN);
+
+        // 3. Exit code 2 diagnoses storageFull via remote antigravityProbe instead of local disk.
+        const exitError = yield* Effect.flip(runtime.prompt({ prompt: [] }));
+        assert.equal(exitError._tag, "AcpProcessExitedError");
+        assert.equal(flavor.promptFailure?.(exitError)?.code, "provider_storage_full");
+        assert.lengthOf(probeCalls, 1);
+        assert.equal(probeCalls[0]?.profileDirectory, profileDirectory);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

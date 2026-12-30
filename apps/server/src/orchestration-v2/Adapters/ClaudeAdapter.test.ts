@@ -11187,5 +11187,225 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           });
         }).pipe(Effect.provide(layerAdapterTest)),
     );
+
+    it.effect(
+      "resumeThread skips local transcript scan on Session Boxes and still fails on missingNativeThreads or terminated/unowned boxes",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const emptyConfigDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-session-box-resume-",
+          });
+          const boxWorktree = "/t3/worktrees/sb-resume-test";
+          const mainThreadId = ThreadId.make("thread-claude-sb-main");
+          const childThreadId = ThreadId.make("thread-claude-sb-child");
+          const unownedThreadId = ThreadId.make("thread-claude-local-only");
+          let ensureReadyCalls = 0;
+          let boxState: "hibernated" | "terminated" = "hibernated";
+          const makeBox = () =>
+            ({
+              boxId: "box-claude-resume",
+              threadId: mainThreadId,
+              projectId: "proj-1",
+              worktreePath: boxWorktree,
+              branch: "feat/claude-resume",
+              instanceId: null,
+              privateIp: null,
+              directEndpoint: null,
+              az: null,
+              instanceType: "r8i.large",
+              pricingMode: "spot-first",
+              state: boxState,
+              lastActiveAt: "2026-12-30T12:00:00.000Z",
+              stoppedAt: null,
+              hibernatedAt: "2026-12-30T12:05:00.000Z",
+              terminatedAt: boxState === "terminated" ? "2026-12-30T12:10:00.000Z" : null,
+              snapshotPath: "/tmp/snap.tar.zst",
+              snapshotSha256: "abc",
+              snapshotCreatedAt: "2026-12-30T12:05:00.000Z",
+              cachedGitStatusJson: null,
+              preferredPortLo: null,
+              sessionMetadataJson: null,
+              attachedThreadsJson: null,
+              error: null,
+              createdAt: "2026-12-30T12:00:00.000Z",
+              updatedAt: "2026-12-30T12:05:00.000Z",
+            }) as const;
+          const mockSessionBoxes = {
+            getBoxForThread: (tid: string) =>
+              Effect.succeed(tid === mainThreadId ? makeBox() : null),
+            getBoxForPath: (targetPath: string) =>
+              Effect.succeed(targetPath === boxWorktree ? makeBox() : null),
+            ensureBoxReady: () =>
+              Effect.sync(() => {
+                ensureReadyCalls += 1;
+                return {
+                  box: makeBox(),
+                  target: {} as T4SessionBoxManager.ReadySessionBox["target"],
+                };
+              }),
+            setSessionMetadata: () => Effect.void,
+          } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+          const deadStreamEnded = yield* Deferred.make<void>();
+          let failNextOpenNotFound = false;
+          const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+            ...CLAUDE_TEST_RUNTIME_POLICY,
+            cwd: boxWorktree,
+          });
+          const h = yield* makeClaudeHarness({
+            threadId: mainThreadId,
+            runtimePolicy,
+            environment: { CLAUDE_CONFIG_DIR: emptyConfigDir },
+            query: {
+              sessionId: "sb-native-session-1",
+              onOpen: (_input, ctrl, processIndex) => {
+                if (!failNextOpenNotFound) return Effect.void;
+                failNextOpenNotFound = false;
+                return ctrl
+                  .failProcess(
+                    processIndex,
+                    new ClaudeAdapter.ClaudeAgentSdkQueryRunnerError({
+                      method: "fromAsyncIterable",
+                      cause: new ClaudeAdapter.ClaudeConversationNotFoundError({
+                        cause: new Error(
+                          "No conversation found with session ID: sb-native-session-1",
+                        ),
+                      }),
+                    }),
+                  )
+                  .pipe(
+                    Effect.andThen(Deferred.succeed(deadStreamEnded, undefined)),
+                    Effect.asVoid,
+                  );
+              },
+            },
+          }).pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+
+          const remoteThread: OrchestrationV2ProviderThread = {
+            ...h.providerThread,
+            appThreadId: mainThreadId,
+            nativeThreadRef: {
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              nativeId: "sb-native-session-1",
+              strength: "strong",
+            },
+          };
+
+          // 1. Brand-new hibernated Session Box thread with no local transcript succeeds without waking box.
+          const resumedMain = yield* h.runtime
+            .resumeThread({
+              threadId: mainThreadId,
+              runtimePolicy,
+              providerThread: remoteThread,
+            })
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+          assert.equal(resumedMain.nativeThreadRef?.nativeId, "sb-native-session-1");
+          assert.equal(ensureReadyCalls, 0);
+
+          // 2. Delegated child thread sharing the box's worktree path also resumes via getBoxForPath.
+          const resumedChild = yield* h.runtime
+            .resumeThread({
+              threadId: childThreadId,
+              runtimePolicy,
+              providerThread: {
+                ...remoteThread,
+                appThreadId: childThreadId,
+                nativeThreadRef: {
+                  driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                  nativeId: "sb-native-session-child",
+                  strength: "strong",
+                },
+              },
+            })
+            .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+          assert.equal(resumedChild.nativeThreadRef?.nativeId, "sb-native-session-child");
+
+          // 3. Subsequent startTurn passes resume: nativeThreadId (openedNativeThreads was marked).
+          failNextOpenNotFound = true;
+          const startErr = yield* Effect.flip(
+            h
+              .startTurn("Resume on EC2", {
+                providerThread: resumedMain,
+                runtimePolicy,
+                providerTurnOrdinal: 1,
+              })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              ),
+          );
+          assert.equal(startErr._tag, "ProviderAdapterTurnStartError");
+          assert.equal(h.claude.latestOptions()?.resume, "sb-native-session-1");
+          yield* Deferred.await(deadStreamEnded);
+
+          // 4. Once remote Claude reports conversation-not-found, resumeThread fails into fresh recovery.
+          const notFoundErr = yield* Effect.flip(
+            h.runtime
+              .resumeThread({
+                threadId: mainThreadId,
+                runtimePolicy,
+                providerThread: remoteThread,
+              })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              ),
+          );
+          assert.equal(notFoundErr._tag, "ProviderAdapterResumeThreadError");
+
+          // 5. Terminated Session Box falls back to local disk check and fails when transcript is missing.
+          boxState = "terminated";
+          const terminatedErr = yield* Effect.flip(
+            h.runtime
+              .resumeThread({
+                threadId: mainThreadId,
+                runtimePolicy,
+                providerThread: {
+                  ...remoteThread,
+                  nativeThreadRef: {
+                    driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                    nativeId: "sb-native-session-2",
+                    strength: "strong",
+                  },
+                },
+              })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              ),
+          );
+          assert.equal(terminatedErr._tag, "ProviderAdapterResumeThreadError");
+
+          // 6. Unowned local thread still fails when transcript is missing on local disk.
+          boxState = "hibernated";
+          const unownedPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+            ...CLAUDE_TEST_RUNTIME_POLICY,
+            cwd: "/workspace/local-only",
+          });
+          const localHarness = yield* makeClaudeHarness({
+            threadId: unownedThreadId,
+            runtimePolicy: unownedPolicy,
+            environment: { CLAUDE_CONFIG_DIR: emptyConfigDir },
+          }).pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
+          const unownedErr = yield* Effect.flip(
+            localHarness.runtime
+              .resumeThread({
+                threadId: unownedThreadId,
+                runtimePolicy: unownedPolicy,
+                providerThread: {
+                  ...localHarness.providerThread,
+                  appThreadId: unownedThreadId,
+                  nativeThreadRef: {
+                    driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                    nativeId: "local-missing-session",
+                    strength: "strong",
+                  },
+                },
+              })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              ),
+          );
+          assert.equal(unownedErr._tag, "ProviderAdapterResumeThreadError");
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
   });
 });

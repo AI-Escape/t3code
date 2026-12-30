@@ -439,6 +439,7 @@ export function makeAntigravitySharedLogin(input: {
   );
 
   return {
+    usesSharedLogin,
     ensureLink,
     syncIfClobbered,
     startWatching,

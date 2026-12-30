@@ -10187,7 +10187,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
               // t4 fork: OpenAI binds rollout encrypted_content to the originating account/user;
               // fail resume cleanly before turn/start so T3 hands off visible history to a fresh native session.
+              // Skip local disk inspection when running on a remote Session Box (rollout lives on EC2).
               if (
+                t4SessionBoxId === null &&
                 t4Account !== null &&
                 response.thread.path != null &&
                 !codexRolloutMatchesAccount(response.thread.path, t4Account, process.env)

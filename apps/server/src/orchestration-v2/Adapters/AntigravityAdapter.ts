@@ -89,6 +89,7 @@ import {
   probeAntigravityBackgroundActivity,
   probeAntigravityChildrenAtWork,
   probeAntigravityExecutedModel,
+  probeAntigravityLogTail,
   probeAntigravityPendingReply,
 } from "../../t4/remote/antigravityRemoteProbe.ts";
 
@@ -180,19 +181,40 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
-  // t4 fork (AI-770): remember which cwd owns each native Antigravity sessionId for remote probes.
-  const sessionCwdByNativeId = new Map<string, string>();
+  // t4 fork (AI-770): remember which thread/cwd owns each native Antigravity sessionId for remote probes.
+  const sessionRouteByNativeId = new Map<
+    string,
+    { readonly cwd: string; readonly threadId: string | undefined }
+  >();
+  const resolveSessionBoxForRuntime = Effect.fn("AntigravityAdapter.resolveSessionBoxForRuntime")(
+    function* (lookup: {
+      readonly threadId?: string | undefined;
+      readonly cwd?: string | null | undefined;
+    }) {
+      const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      const manager = Option.isSome(liveBoxesOpt) ? liveBoxesOpt.value : options.sessionBoxes;
+      if (manager === undefined) return null;
+      const byThread =
+        lookup.threadId !== undefined ? yield* manager.getBoxForThread(lookup.threadId) : null;
+      if (byThread !== null && byThread.state !== "terminated") {
+        return { manager, box: byThread };
+      }
+      const byPath =
+        lookup.cwd != null && lookup.cwd.length > 0
+          ? yield* manager.getBoxForPath(lookup.cwd)
+          : null;
+      if (byPath !== null && byPath.state !== "terminated") {
+        return { manager, box: byPath };
+      }
+      return null;
+    },
+  );
   const resolveRemoteSessionBox = Effect.fn("AntigravityAdapter.resolveRemoteSessionBox")(
     function* (sessionId: string) {
-      const boxesOpt =
-        options.sessionBoxes !== undefined
-          ? Option.some(options.sessionBoxes)
-          : yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-      if (Option.isNone(boxesOpt)) return null;
-      const cwd = sessionCwdByNativeId.get(sessionId);
-      if (!cwd) return null;
-      const box = yield* boxesOpt.value.getBoxForPath(cwd);
-      return box !== null && box.state === "running" ? { manager: boxesOpt.value, box } : null;
+      const route = sessionRouteByNativeId.get(sessionId);
+      if (route === undefined) return null;
+      const resolved = yield* resolveSessionBoxForRuntime(route);
+      return resolved !== null && resolved.box.state === "running" ? resolved : null;
     },
   );
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
@@ -204,6 +226,7 @@ export function makeAntigravityAcpAdapterFlavor(
     function* (input: AcpAdapterRuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
       const threadId = yield* AgentScopeThreadId;
+      const remoteSessionBox = yield* resolveSessionBoxForRuntime({ threadId, cwd: input.cwd });
       const profileMcpLogFile =
         profileDirectory === undefined
           ? undefined
@@ -213,7 +236,7 @@ export function makeAntigravityAcpAdapterFlavor(
               "log",
               `acp-server-t3-${yield* options.random.uuidV4()}.log`,
             );
-      let profileMcpChecked = false;
+      let profileMcpChecked = remoteSessionBox !== null;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const runtime = yield* options
         .withProcess(
@@ -232,11 +255,29 @@ export function makeAntigravityAcpAdapterFlavor(
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
+      const readRemoteExitLogTail =
+        remoteSessionBox !== null &&
+        profileDirectory !== undefined &&
+        profileMcpLogFile !== undefined
+          ? () =>
+              Effect.gen(function* () {
+                const liveBox = yield* remoteSessionBox.manager.getBoxById(
+                  remoteSessionBox.box.boxId,
+                );
+                if (liveBox === null || liveBox.state !== "running") return undefined;
+                return yield* probeAntigravityLogTail(
+                  remoteSessionBox.manager,
+                  liveBox,
+                  profileDirectory,
+                  options.path.basename(profileMcpLogFile),
+                );
+              })
+          : undefined;
       const prompt: typeof runtime.prompt = (...args) =>
         runtime.prompt(...args).pipe(
           Effect.catchTags({
             AcpProcessExitedError: (error) =>
-              diagnoseAntigravityExit(error, profileMcpLogFile).pipe(
+              diagnoseAntigravityExit(error, profileMcpLogFile, readRemoteExitLogTail).pipe(
                 Effect.provideService(FileSystem.FileSystem, options.fileSystem),
               ),
           }),
@@ -369,6 +410,7 @@ export function makeAntigravityAcpAdapterFlavor(
           function* () {
             const { resumeSessionId } = input;
             if (
+              remoteSessionBox === null &&
               resumeSessionId !== undefined &&
               profileDirectory !== undefined &&
               (yield* antigravitySessionBelongsToOtherWorkspace({
@@ -390,11 +432,12 @@ export function makeAntigravityAcpAdapterFlavor(
             return yield* runtime.start();
           },
           Effect.tap((started) => {
-            // t4 fork (AI-770): track native sessionId -> cwd & snapshot metadata for Session Boxes.
-            sessionCwdByNativeId.set(started.sessionId, input.cwd);
+            // t4 fork (AI-770): track native sessionId -> threadId/cwd & snapshot metadata for Session Boxes.
+            sessionRouteByNativeId.set(started.sessionId, { cwd: input.cwd, threadId });
+            const metadataManager = remoteSessionBox?.manager ?? options.sessionBoxes;
             const recordMeta =
-              options.sessionBoxes !== undefined && threadId !== undefined
-                ? options.sessionBoxes.setSessionMetadata(threadId, {
+              metadataManager !== undefined && threadId !== undefined
+                ? metadataManager.setSessionMetadata(threadId, {
                     provider: "antigravity",
                     nativeSessionId: started.sessionId,
                     ...(profileDirectory !== undefined
