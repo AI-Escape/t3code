@@ -17514,3 +17514,184 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 });
+
+it.effect(
+  "memoizes shell thread and provider-thread JSON decodes with exact invalidation and bounded LRU eviction",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:shell-decode-lru");
+      const ids = [1, 2, 3].map((n) => ({
+        threadId: ThreadId.make(`thread:shell-decode-lru:${n}`),
+        providerThreadId: ProviderThreadId.make(`provider-thread:shell-decode-lru:${n}`),
+        title: `Thread ${n}`,
+      }));
+
+      for (const [index, entry] of ids.entries()) {
+        yield* store.apply(
+          threadCreatedEvent(
+            `event:shell-decode-lru:thread:${index}`,
+            makeThread(entry.threadId, now, {
+              projectId,
+              title: entry.title,
+              providerInstanceId,
+              modelSelection,
+              activeProviderThreadId: entry.providerThreadId,
+            }),
+            now,
+          ),
+        );
+        yield* store.apply(
+          providerThreadUpdatedEvent(
+            `event:shell-decode-lru:provider-thread:${index}`,
+            makeProviderThread(entry.threadId, entry.providerThreadId, now, {
+              driver,
+              providerInstanceId,
+              goal: { objective: `Goal ${index + 1}`, status: "active" },
+            }),
+            now,
+          ),
+        );
+      }
+
+      const readShellsWithStats = (threadIds: ReadonlyArray<ThreadId>) =>
+        Effect.gen(function* () {
+          const counts: Record<string, number> = {};
+          const tracer = Tracer.make({
+            span(options) {
+              const span = new Tracer.NativeSpan(options);
+              const end = span.end.bind(span);
+              span.end = (endTime, exit) => {
+                end(endTime, exit);
+                if (
+                  span.name === "ProjectionStore.decodeShells" ||
+                  span.name === "ProjectionStore.pendingBackgroundDataByThreadId"
+                ) {
+                  for (const [key, value] of span.attributes.entries()) {
+                    if (typeof value === "number") {
+                      counts[key] = value;
+                    }
+                  }
+                }
+              };
+              return span;
+            },
+          });
+          const snapshot = yield* store
+            .getShellSnapshot({ threadIds })
+            .pipe(Effect.withTracer(tracer));
+          return { snapshot, counts };
+        });
+
+      const [t1, t2, t3] = ids as [(typeof ids)[0], (typeof ids)[1], (typeof ids)[2]];
+
+      // (a) Cold read decodes both rows; second identical read hits both caches with identical output.
+      const cold = yield* readShellsWithStats([t1.threadId, t2.threadId]);
+      assert.strictEqual(cold.counts["orchestration_v2.thread_decode_cache_miss_count"], 2);
+      assert.strictEqual(cold.counts["orchestration_v2.thread_decode_cache_hit_count"], 0);
+      assert.strictEqual(
+        cold.counts["orchestration_v2.provider_thread_decode_cache_miss_count"],
+        2,
+      );
+      assert.strictEqual(cold.counts["orchestration_v2.provider_thread_decode_cache_hit_count"], 0);
+
+      const warm = yield* readShellsWithStats([t1.threadId, t2.threadId]);
+      assert.strictEqual(warm.counts["orchestration_v2.thread_decode_cache_miss_count"], 0);
+      assert.strictEqual(warm.counts["orchestration_v2.thread_decode_cache_hit_count"], 2);
+      assert.strictEqual(
+        warm.counts["orchestration_v2.provider_thread_decode_cache_miss_count"],
+        0,
+      );
+      assert.strictEqual(warm.counts["orchestration_v2.provider_thread_decode_cache_hit_count"], 2);
+      assert.deepEqual(warm.snapshot, cold.snapshot);
+
+      // (b) Updating payload_json for t1 and pt1 immediately invalidates and decodes the new payload.
+      const updatedAt = DateTime.add(now, { seconds: 5 });
+      yield* store.apply({
+        id: EventId.make("event:shell-decode-lru:thread-update-1"),
+        type: "thread.metadata-updated",
+        threadId: t1.threadId,
+        occurredAt: updatedAt,
+        payload: makeThread(t1.threadId, now, {
+          projectId,
+          title: "Thread 1 updated",
+          providerInstanceId,
+          modelSelection,
+          activeProviderThreadId: t1.providerThreadId,
+          updatedAt,
+        }),
+      });
+      yield* store.apply(
+        providerThreadUpdatedEvent(
+          "event:shell-decode-lru:provider-thread-update-1",
+          makeProviderThread(t1.threadId, t1.providerThreadId, now, {
+            driver,
+            providerInstanceId,
+            goal: { objective: "Goal 1 updated", status: "complete" },
+            updatedAt,
+          }),
+          updatedAt,
+        ),
+      );
+
+      const afterUpdate = yield* readShellsWithStats([t1.threadId, t2.threadId]);
+      assert.strictEqual(afterUpdate.counts["orchestration_v2.thread_decode_cache_miss_count"], 1);
+      assert.strictEqual(afterUpdate.counts["orchestration_v2.thread_decode_cache_hit_count"], 1);
+      assert.strictEqual(
+        afterUpdate.counts["orchestration_v2.provider_thread_decode_cache_miss_count"],
+        1,
+      );
+      assert.strictEqual(
+        afterUpdate.counts["orchestration_v2.provider_thread_decode_cache_hit_count"],
+        1,
+      );
+      const updatedShell = afterUpdate.snapshot.threads.find((s) => s.id === t1.threadId);
+      assert.strictEqual(updatedShell?.title, "Thread 1 updated");
+      assert.strictEqual(updatedShell?.goal?.objective, "Goal 1 updated");
+      assert.strictEqual(updatedShell?.goal?.status, "complete");
+
+      // (c) Bounded LRU capacity (=2): touching t1 promotes it to MRU so reading t3 evicts t2, not t1.
+      const touchT1 = yield* readShellsWithStats([t1.threadId]);
+      assert.strictEqual(touchT1.counts["orchestration_v2.thread_decode_cache_hit_count"], 1);
+      assert.strictEqual(
+        touchT1.counts["orchestration_v2.provider_thread_decode_cache_hit_count"],
+        1,
+      );
+
+      const loadT3 = yield* readShellsWithStats([t3.threadId]);
+      assert.strictEqual(loadT3.counts["orchestration_v2.thread_decode_cache_miss_count"], 1);
+      assert.strictEqual(
+        loadT3.counts["orchestration_v2.provider_thread_decode_cache_miss_count"],
+        1,
+      );
+
+      const checkT1StillCached = yield* readShellsWithStats([t1.threadId]);
+      assert.strictEqual(
+        checkT1StillCached.counts["orchestration_v2.thread_decode_cache_hit_count"],
+        1,
+      );
+      assert.strictEqual(
+        checkT1StillCached.counts["orchestration_v2.provider_thread_decode_cache_hit_count"],
+        1,
+      );
+
+      const checkT2Evicted = yield* readShellsWithStats([t2.threadId]);
+      assert.strictEqual(
+        checkT2Evicted.counts["orchestration_v2.thread_decode_cache_miss_count"],
+        1,
+      );
+      assert.strictEqual(
+        checkT2Evicted.counts["orchestration_v2.provider_thread_decode_cache_miss_count"],
+        1,
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(Layer.succeed(ProjectionStore.ShellDecodeCacheCapacity, 2)),
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);

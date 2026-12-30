@@ -2,9 +2,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
@@ -13,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -578,5 +581,188 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
         expect(revokedClientWebSocket.revokedAt.epochMilliseconds).toBeGreaterThanOrEqual(0);
       }
     }).pipe(Effect.provide(layerSessionStore())),
+  );
+
+  it.effect(
+    "caches authSessions.getById during verify within TTL while enforcing signatures, expiry, and immediate invalidation",
+    () =>
+      Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        let getByIdQueries = 0;
+        const countGetById = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              const [query] = statement.compile();
+              if (query.includes("FROM auth_sessions") && query.includes("WHERE session_id =")) {
+                getByIdQueries += 1;
+              }
+              return Effect.succeed(statement);
+            }),
+          );
+
+        const devToken = "reusable-dev-auth-token-for-verify-cache-test";
+        const issued = yield* sessions.issue({
+          subject: "cached-client",
+          method: "bearer-access-token",
+          ttl: Duration.minutes(5),
+        });
+        const other = yield* sessions.issue({
+          subject: "other-client",
+          method: "bearer-access-token",
+          ttl: Duration.minutes(5),
+        });
+        const shortLived = yield* sessions.issue({
+          subject: "short-lived-client",
+          method: "bearer-access-token",
+          ttl: Duration.seconds(5),
+        });
+
+        // (a) Repeated verify() within TTL hits authSessions.getById once (signed + devAuth).
+        yield* countGetById(sessions.verify(issued.token));
+        yield* countGetById(sessions.verify(issued.token));
+        yield* countGetById(sessions.verify(issued.token));
+        expect(getByIdQueries).toBe(1);
+
+        // Signature verification still runs on every verify() call even while the session is cached.
+        const [payload, sig] = issued.token.split(".");
+        const tampered = `${payload}.${sig!.slice(0, -1)}${sig!.endsWith("a") ? "b" : "a"}`;
+        expect((yield* Effect.flip(countGetById(sessions.verify(tampered))))._tag).toBe(
+          "InvalidSessionTokenSignatureError",
+        );
+        expect(getByIdQueries).toBe(1);
+
+        yield* countGetById(sessions.verify(devToken));
+        yield* countGetById(sessions.verify(devToken));
+        expect(getByIdQueries).toBe(2);
+
+        // (c) Expired token is rejected immediately without waiting for the 15s cache TTL.
+        yield* countGetById(sessions.verify(shortLived.token));
+        expect(getByIdQueries).toBe(3);
+        yield* TestClock.adjust(Duration.seconds(5));
+        expect((yield* Effect.flip(countGetById(sessions.verify(shortLived.token))))._tag).toBe(
+          "SessionTokenExpiredError",
+        );
+
+        // (d) Cache re-reads after TTL expiry (15s total elapsed since initial verify).
+        yield* TestClock.adjust(Duration.seconds(10));
+        yield* countGetById(sessions.verify(issued.token));
+        expect(getByIdQueries).toBe(4);
+        yield* countGetById(sessions.verify(issued.token));
+        expect(getByIdQueries).toBe(4);
+
+        // (b) revoke() immediately rejects a previously cached token on the very next verify().
+        yield* sessions.revoke(issued.sessionId);
+        expect((yield* Effect.flip(countGetById(sessions.verify(issued.token))))._tag).toBe(
+          "SessionTokenRevokedError",
+        );
+        expect(getByIdQueries).toBe(5);
+
+        // revokeAllExcept() immediately invalidates cached tokens for all revoked sessions.
+        yield* countGetById(sessions.verify(other.token));
+        expect(getByIdQueries).toBe(6);
+        const keeper = yield* sessions.issue({ subject: "keeper" });
+        yield* sessions.revokeAllExcept(keeper.sessionId);
+        expect((yield* Effect.flip(countGetById(sessions.verify(other.token))))._tag).toBe(
+          "SessionTokenRevokedError",
+        );
+        expect((yield* Effect.flip(countGetById(sessions.verify(devToken))))._tag).toBe(
+          "SessionTokenRevokedError",
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerSessionStore({
+              mode: "web",
+              devUrl: new URL("http://127.0.0.1:5173"),
+              devAuthToken: Redacted.make("reusable-dev-auth-token-for-verify-cache-test"),
+            }),
+            TestClock.layer(),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "invalidates cached tokens when revoke is interrupted mid-write or executed by another SessionStore on the same database",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-cache-disk-" });
+        const storeLayerA = yield* makeDiskSessionStoreLayer(baseDir);
+        const storeLayerB = yield* makeDiskSessionStoreLayer(baseDir);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const sessionsA = Context.get(
+              yield* Layer.build(storeLayerA),
+              SessionStore.SessionStore,
+            );
+            const sessionsB = Context.get(
+              yield* Layer.build(storeLayerB),
+              SessionStore.SessionStore,
+            );
+
+            // 1. Interrupted revoke on a file-backed writer worker must still evict the cache.
+            const interruptedTarget = yield* sessionsA.issue({
+              subject: "interrupted-revoke",
+              method: "bearer-access-token",
+              ttl: Duration.minutes(5),
+            });
+            const interruptedProofKeyTarget = yield* sessionsA.issue({
+              subject: "interrupted-proof-key-revoke",
+              method: "dpop-access-token",
+              proofKeyThumbprint: "jkt-interrupted",
+              ttl: Duration.minutes(5),
+            });
+            yield* sessionsA.verify(interruptedTarget.token);
+            yield* sessionsA.verify(interruptedProofKeyTarget.token);
+
+            // Warm up the writer worker, then interrupt revoke after entry.started resolves
+            // (1 microtask) so the uninterruptible worker write is already in flight.
+            const revokeFiber = yield* Effect.forkChild(
+              sessionsA.revoke(interruptedTarget.sessionId),
+              { startImmediately: true },
+            );
+            yield* Effect.promise(() => Promise.resolve());
+            yield* Fiber.interrupt(revokeFiber);
+            const revokeExit = yield* Fiber.await(revokeFiber);
+            expect(Exit.hasInterrupts(revokeExit)).toBe(true);
+            expect((yield* Effect.flip(sessionsB.verify(interruptedTarget.token)))._tag).toBe(
+              "SessionTokenRevokedError",
+            );
+            expect((yield* Effect.flip(sessionsA.verify(interruptedTarget.token)))._tag).toBe(
+              "SessionTokenRevokedError",
+            );
+
+            const revokeProofKeyFiber = yield* Effect.forkChild(
+              sessionsA.revokeByProofKey("jkt-interrupted"),
+              { startImmediately: true },
+            );
+            yield* Effect.promise(() => Promise.resolve());
+            yield* Fiber.interrupt(revokeProofKeyFiber);
+            const revokeProofKeyExit = yield* Fiber.await(revokeProofKeyFiber);
+            expect(Exit.hasInterrupts(revokeProofKeyExit)).toBe(true);
+            expect(
+              (yield* Effect.flip(sessionsB.verify(interruptedProofKeyTarget.token)))._tag,
+            ).toBe("SessionTokenRevokedError");
+            expect(
+              (yield* Effect.flip(sessionsA.verify(interruptedProofKeyTarget.token)))._tag,
+            ).toBe("SessionTokenRevokedError");
+
+            // 2. A revoke committed by another SessionStore (e.g. a separate CLI process) on the
+            // same database must invalidate storeA's verify cache immediately.
+            const crossProcessTarget = yield* sessionsA.issue({
+              subject: "cli-session",
+              method: "bearer-access-token",
+              ttl: Duration.minutes(5),
+            });
+            yield* sessionsA.verify(crossProcessTarget.token);
+            yield* sessionsB.revoke(crossProcessTarget.sessionId);
+            expect((yield* Effect.flip(sessionsA.verify(crossProcessTarget.token)))._tag).toBe(
+              "SessionTokenRevokedError",
+            );
+          }),
+        );
+      }),
   );
 });

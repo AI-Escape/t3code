@@ -4,6 +4,7 @@ import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -198,6 +199,24 @@ const hasLargeBinding = (params: ReadonlyArray<unknown>): boolean => {
 // A reader refuses a database outside WAL mode with this code; retrying cannot change that.
 const NOT_WAL = "ERR_SQLITE_NOT_WAL";
 
+// Default 64 MiB page cache per worker (vs SQLite's 2 MiB default) to avoid page-cache thrashing on multi-GB DBs.
+const DEFAULT_SQLITE_CACHE_SIZE_KB = 65_536;
+const MIN_SQLITE_CACHE_SIZE_KB = 2_000;
+const MAX_SQLITE_CACHE_SIZE_KB = 262_144;
+
+function resolveSqliteCacheSizeKb(raw: string | undefined): number {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return DEFAULT_SQLITE_CACHE_SIZE_KB;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return DEFAULT_SQLITE_CACHE_SIZE_KB;
+  return Math.min(MAX_SQLITE_CACHE_SIZE_KB, Math.max(MIN_SQLITE_CACHE_SIZE_KB, Math.trunc(parsed)));
+}
+
+const sqliteCacheSizeKbConfig = Config.String("T4_SQLITE_CACHE_KB").pipe(
+  Config.option,
+  Config.map((raw) => resolveSqliteCacheSizeKb(Option.getOrUndefined(raw))),
+);
+
 // incremental_vacuum yields one zero-column row per freed page. run() stops at the first.
 // Only drain small batches: zero and overflowing counts can vacuum the entire free list.
 const incrementalVacuum = /^\s*PRAGMA\s+incremental_vacuum\s*\(\s*[1-9]\d{0,3}\s*\)/i;
@@ -220,6 +239,10 @@ try {
     allowExtension: workerData.allowExtension,
   });
   next.exec("PRAGMA busy_timeout = 5000;");
+  if (typeof workerData.cacheSizeKb === "number" && workerData.cacheSizeKb > 0) {
+    next.exec("PRAGMA cache_size = -" + Math.trunc(workerData.cacheSizeKb) + ";");
+    next.exec("PRAGMA temp_store = MEMORY;");
+  }
   // Reads the header, so a file that is not a database fails here rather than on first use.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
@@ -445,6 +468,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly filename: string;
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
+  readonly cacheSizeKb?: number | undefined;
   readonly onReply?: () => void;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
@@ -471,6 +495,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         requireWal: options.role === "reader",
         allowExtension: false,
         prepareCacheSize: 200,
+        cacheSizeKb: options.cacheSizeKb,
       },
     });
     let announce: (startup: WorkerStartup) => void = () => {};
@@ -746,8 +771,17 @@ const startFailure = (error: SqlError) => {
 
 // A reader that cannot start turns off the whole pool, so routing never picks a dead slot, until
 // one background retry starts it again.
-const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavailable: boolean }) {
-  const acquire = yield* makeWorkerConnection({ filename, role: "reader", readOnly: true });
+const makeReader = Effect.fnUntraced(function* (
+  filename: string,
+  pool: { unavailable: boolean },
+  cacheSizeKb: number | undefined,
+) {
+  const acquire = yield* makeWorkerConnection({
+    filename,
+    role: "reader",
+    readOnly: true,
+    cacheSizeKb,
+  });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
 
@@ -1081,12 +1115,16 @@ const make = Effect.fn("makeWithDatabase")(function* (
   // a loop of small reads starve every other caller.
   const semaphore = makeFairLock();
   const writerWorker = options.writerWorker === true && isFileDatabase;
+  const cacheSizeKb = isFileDatabase
+    ? yield* sqliteCacheSizeKbConfig.pipe(Effect.orElseSucceed(() => DEFAULT_SQLITE_CACHE_SIZE_KB))
+    : undefined;
   let checkpointAfterWrite: (() => void) | undefined;
   const writerConnection: Effect.Effect<Connection, SqlError> = writerWorker
     ? yield* makeWorkerConnection({
         filename: options.filename,
         role: "writer",
         readOnly: options.readonly ?? false,
+        cacheSizeKb,
         onReply: () => checkpointAfterWrite?.(),
       })
     : Effect.succeed(yield* makeConnection);
@@ -1107,7 +1145,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const readers =
     options.readerWorker && isFileDatabase
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
-          Effect.map(makeReader(options.filename, readerPool), (acquire) => ({
+          Effect.map(makeReader(options.filename, readerPool, cacheSizeKb), (acquire) => ({
             acquire,
             // t4 fork: each reader is first come, first served too.
             lock: makeFairLock(),

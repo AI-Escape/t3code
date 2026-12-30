@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -194,3 +195,80 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 });
+
+it.effect(
+  "configures file-backed reader and writer workers with cache_size and MEMORY temp_store",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-pragmas-" });
+
+      const readPragmas = (dbPath: string, envValue: string | undefined) => {
+        const env: Record<string, string> =
+          envValue === undefined ? {} : { T4_SQLITE_CACHE_KB: envValue };
+        return Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const [writerCache] = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`;
+          const [writerTemp] = yield* sql<{ readonly temp_store: number }>`PRAGMA temp_store`;
+          const [readerCache] = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`.pipe(
+            NodeSqliteClient.readOnly,
+          );
+          const [readerTemp] = yield* sql<{ readonly temp_store: number }>`PRAGMA temp_store`.pipe(
+            NodeSqliteClient.readOnly,
+          );
+          return {
+            writerCache: writerCache?.cache_size,
+            writerTemp: writerTemp?.temp_store,
+            readerCache: readerCache?.cache_size,
+            readerTemp: readerTemp?.temp_store,
+          };
+        }).pipe(
+          Effect.provide(
+            SqlitePersistence.layerFromPath(dbPath).pipe(
+              Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+            ),
+          ),
+        );
+      };
+
+      const defaultPragmas = yield* readPragmas(path.join(tempDir, "default.sqlite"), undefined);
+      assert.deepStrictEqual(defaultPragmas, {
+        writerCache: -65_536,
+        writerTemp: 2,
+        readerCache: -65_536,
+        readerTemp: 2,
+      });
+
+      const customPragmas = yield* readPragmas(path.join(tempDir, "custom.sqlite"), "16384");
+      assert.deepStrictEqual(customPragmas, {
+        writerCache: -16_384,
+        writerTemp: 2,
+        readerCache: -16_384,
+        readerTemp: 2,
+      });
+
+      const clampedLow = yield* readPragmas(path.join(tempDir, "low.sqlite"), "500");
+      assert.deepStrictEqual(clampedLow, {
+        writerCache: -2_000,
+        writerTemp: 2,
+        readerCache: -2_000,
+        readerTemp: 2,
+      });
+
+      const clampedHigh = yield* readPragmas(path.join(tempDir, "high.sqlite"), "999999");
+      assert.deepStrictEqual(clampedHigh, {
+        writerCache: -262_144,
+        writerTemp: 2,
+        readerCache: -262_144,
+        readerTemp: 2,
+      });
+
+      const memoryCache = yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [row] = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`;
+        return row?.cache_size;
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+      assert.strictEqual(memoryCache, -2_000);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

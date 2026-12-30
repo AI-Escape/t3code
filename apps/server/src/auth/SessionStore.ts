@@ -15,12 +15,16 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -491,6 +495,10 @@ export class SessionStore extends Context.Service<
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
+const VERIFY_CACHE_TTL_MS = 15_000;
+const VERIFY_CACHE_MAX_ENTRIES = 512;
+const VERIFY_CACHE_EPOCH_FILENAME = ".auth-sessions-epoch";
+const VERIFY_CACHE_EPOCH_BYTE = new Uint8Array([10]);
 
 const SessionClaims = Schema.Struct({
   v: Schema.Literals([1, 2]),
@@ -557,6 +565,8 @@ function toAuthClientSession(input: Omit<AuthClientSession, "current">): AuthCli
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -569,6 +579,106 @@ const make = Effect.gen(function* () {
   // Newest session per DPoP key. A live socket moves to it at expiry, so a
   // client that renews its short-lived token keeps its socket.
   const latestSessionByProofKey = new Map<string, AuthSessionId>();
+  const verifyCacheEpochPath = path.join(serverConfig.stateDir, VERIFY_CACHE_EPOCH_FILENAME);
+  const verifyCache = new Map<
+    AuthSessionId,
+    { readonly record: AuthSessions.AuthSessionRecord; readonly expiresAtMs: number }
+  >();
+  // Incremented on every local mutation so an in-flight read cannot repopulate stale state.
+  let verifyCacheGeneration = 0;
+
+  const readDiskEpochSize = Effect.fnUntraced(function* () {
+    const statResult = yield* Effect.result(fileSystem.stat(verifyCacheEpochPath));
+    if (Result.isSuccess(statResult)) return BigInt(statResult.success.size);
+    return statResult.failure.reason._tag === "NotFound" ? 0n : null;
+  });
+
+  // Tracks the last observed epoch file size for cross-process revocation detection.
+  // Advances only after our own O_APPEND completes or when verifyCache is cleared.
+  let localExpectedEpochSize = (yield* readDiskEpochSize()) ?? 0n;
+
+  const bumpDiskEpoch = Effect.fnUntraced(function* () {
+    const expectedBefore = localExpectedEpochSize;
+    const writeResult = yield* Effect.result(
+      fileSystem.writeFile(verifyCacheEpochPath, VERIFY_CACHE_EPOCH_BYTE, { flag: "a" }),
+    );
+    if (Result.isSuccess(writeResult) && localExpectedEpochSize === expectedBefore) {
+      localExpectedEpochSize += 1n;
+    }
+  });
+
+  const invalidateVerifyCacheLocal = (sessionId: AuthSessionId) => {
+    verifyCacheGeneration += 1;
+    verifyCache.delete(sessionId);
+  };
+
+  const clearVerifyCacheLocal = () => {
+    verifyCacheGeneration += 1;
+    verifyCache.clear();
+  };
+
+  const invalidateVerifyCache = (sessionId: AuthSessionId) =>
+    Effect.sync(() => invalidateVerifyCacheLocal(sessionId)).pipe(Effect.andThen(bumpDiskEpoch()));
+
+  const clearVerifyCache = () =>
+    Effect.sync(() => clearVerifyCacheLocal()).pipe(Effect.andThen(bumpDiskEpoch()));
+
+  const syncExternalEpoch = Effect.fnUntraced(function* () {
+    const currentSize = yield* readDiskEpochSize();
+    if (currentSize === null) {
+      clearVerifyCacheLocal();
+      return null;
+    }
+    if (currentSize !== localExpectedEpochSize) {
+      localExpectedEpochSize = currentSize;
+      clearVerifyCacheLocal();
+    }
+    return currentSize;
+  });
+
+  const readSessionForVerify = Effect.fnUntraced(function* (
+    sessionId: AuthSessionId,
+    observedAtMs: number,
+  ) {
+    const epochBefore = yield* syncExternalEpoch();
+    if (epochBefore !== null) {
+      const cached = verifyCache.get(sessionId);
+      if (cached !== undefined) {
+        if (observedAtMs < cached.expiresAtMs) {
+          verifyCache.delete(sessionId);
+          verifyCache.set(sessionId, cached);
+          return Option.some(cached.record);
+        }
+        verifyCache.delete(sessionId);
+      }
+    }
+    const generation = verifyCacheGeneration;
+    const row = yield* authSessions
+      .getById({ sessionId })
+      .pipe(
+        Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
+      );
+    const epochAfter = yield* syncExternalEpoch();
+    if (
+      Option.isSome(row) &&
+      row.value.revokedAt === null &&
+      row.value.expiresAt.epochMilliseconds > observedAtMs &&
+      verifyCacheGeneration === generation &&
+      epochBefore !== null &&
+      epochAfter === epochBefore
+    ) {
+      verifyCache.delete(sessionId);
+      if (verifyCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
+        const oldestKey = verifyCache.keys().next().value;
+        if (oldestKey !== undefined) verifyCache.delete(oldestKey);
+      }
+      verifyCache.set(sessionId, {
+        record: row.value,
+        expiresAtMs: observedAtMs + VERIFY_CACHE_TTL_MS,
+      });
+    }
+    return row;
+  });
   const cookieInput = {
     mode: serverConfig.mode,
     port: serverConfig.port,
@@ -657,10 +767,12 @@ const make = Effect.gen(function* () {
         wasDisconnected
           ? DateTime.now.pipe(
               Effect.flatMap((lastConnectedAt) =>
-                authSessions.setLastConnectedAt({
-                  sessionId,
-                  lastConnectedAt,
-                }),
+                authSessions
+                  .setLastConnectedAt({
+                    sessionId,
+                    lastConnectedAt,
+                  })
+                  .pipe(Effect.ensuring(invalidateVerifyCache(sessionId))),
               ),
             )
           : Effect.void,
@@ -774,14 +886,38 @@ const make = Effect.gen(function* () {
       } satisfies AuthSessions.CreateAuthSessionInput;
       const replacedSessionIds = yield* (
         input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
-          ? authSessions.createReplacingActive({
-              session: sessionRecord,
-              revokedAt: issuedAt,
-              ...(input.replaceSessionId !== undefined
-                ? { replaceSessionId: input.replaceSessionId }
-                : {}),
-            })
-          : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
+          ? authSessions
+              .createReplacingActive({
+                session: sessionRecord,
+                revokedAt: issuedAt,
+                ...(input.replaceSessionId !== undefined
+                  ? { replaceSessionId: input.replaceSessionId }
+                  : {}),
+              })
+              .pipe(
+                Effect.onExit((exit) =>
+                  Exit.isSuccess(exit)
+                    ? Effect.sync(() => {
+                        invalidateVerifyCacheLocal(sessionId);
+                        for (const replacedId of exit.value) {
+                          invalidateVerifyCacheLocal(replacedId);
+                        }
+                      }).pipe(Effect.andThen(bumpDiskEpoch()))
+                    : input.replaceSessionId !== undefined &&
+                        input.replaceActiveForSubjectAndMethod !== true
+                      ? Effect.sync(() => {
+                          invalidateVerifyCacheLocal(sessionId);
+                          invalidateVerifyCacheLocal(input.replaceSessionId!);
+                        }).pipe(Effect.andThen(bumpDiskEpoch()))
+                      : clearVerifyCache(),
+                ),
+              )
+          : authSessions
+              .create(sessionRecord)
+              .pipe(
+                Effect.ensuring(Effect.sync(() => invalidateVerifyCacheLocal(sessionId))),
+                Effect.as([] as ReadonlyArray<AuthSessionId>),
+              )
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
       if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
       if (replacedSessionIds.length > 0) {
@@ -826,14 +962,8 @@ const make = Effect.gen(function* () {
   const verify: SessionStore["Service"]["verify"] = Effect.fn("SessionStore.verify")(
     function* (token) {
       if (devAuth?.matches(token)) {
-        const row = yield* authSessions
-          .getById({ sessionId: devAuth.sessionId })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new SessionCredentialVerificationError({ sessionId: devAuth.sessionId, cause }),
-            ),
-          );
+        const observedAt = yield* DateTime.now;
+        const row = yield* readSessionForVerify(devAuth.sessionId, observedAt.epochMilliseconds);
         if (Option.isNone(row)) {
           return yield* new UnknownSessionTokenError({ sessionId: devAuth.sessionId });
         }
@@ -843,7 +973,6 @@ const make = Effect.gen(function* () {
             revokedAt: row.value.revokedAt,
           });
         }
-        const observedAt = yield* DateTime.now;
         if (row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds) {
           return yield* new SessionTokenExpiredError({
             sessionId: devAuth.sessionId,
@@ -886,13 +1015,7 @@ const make = Effect.gen(function* () {
       // reissued, so the session row holds its deadline, not the token.
       const rowHoldsDeadline = claims.plk === 1;
 
-      const row = yield* authSessions
-        .getById({ sessionId: claims.sid })
-        .pipe(
-          Effect.mapError(
-            (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
-          ),
-        );
+      const row = yield* readSessionForVerify(claims.sid, observedAt.epochMilliseconds);
       if (Option.isNone(row)) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
@@ -936,12 +1059,14 @@ const make = Effect.gen(function* () {
     function* (sessionId, expiresAt, step) {
       const now = yield* DateTime.now;
       // The step is checked in the update, so of two uses that read the same expiry one writes.
-      const extended = yield* authSessions.extend({
-        sessionId,
-        expiresAt,
-        now,
-        onlyIfExpiresBy: DateTime.subtract(expiresAt, { milliseconds: Duration.toMillis(step) }),
-      });
+      const extended = yield* authSessions
+        .extend({
+          sessionId,
+          expiresAt,
+          now,
+          onlyIfExpiresBy: DateTime.subtract(expiresAt, { milliseconds: Duration.toMillis(step) }),
+        })
+        .pipe(Effect.ensuring(invalidateVerifyCache(sessionId)));
       if (!extended) {
         const row = yield* authSessions.getById({ sessionId });
         return Option.filter(
@@ -1011,6 +1136,7 @@ const make = Effect.gen(function* () {
           now,
         })
         .pipe(
+          Effect.ensuring(invalidateVerifyCache(claims.sid)),
           Effect.mapError(
             (cause) => new SessionCredentialIssueError({ sessionId: claims.sid, cause }),
           ),
@@ -1186,7 +1312,10 @@ const make = Effect.gen(function* () {
           sessionId,
           revokedAt,
         })
-        .pipe(Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause })));
+        .pipe(
+          Effect.ensuring(invalidateVerifyCache(sessionId)),
+          Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause })),
+        );
       if (revoked) {
         yield* Ref.update(connectedSessionsRef, (current) => {
           const next = new Map(current);
@@ -1210,7 +1339,18 @@ const make = Effect.gen(function* () {
     const revokedAt = yield* DateTime.now;
     const revokedSessionIds = yield* authSessions
       .revokeByProofKey({ proofKeyThumbprint, revokedAt })
-      .pipe(Effect.mapError((cause) => new ProofKeySessionsError({ operation: "revoke", cause })));
+      .pipe(
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.sync(() => {
+                for (const revokedSessionId of exit.value) {
+                  invalidateVerifyCacheLocal(revokedSessionId);
+                }
+              }).pipe(Effect.andThen(bumpDiskEpoch()))
+            : clearVerifyCache(),
+        ),
+        Effect.mapError((cause) => new ProofKeySessionsError({ operation: "revoke", cause })),
+      );
     yield* Ref.update(connectedSessionsRef, (current) => {
       const next = new Map(current);
       for (const revokedSessionId of revokedSessionIds) next.delete(revokedSessionId);
@@ -1230,6 +1370,7 @@ const make = Effect.gen(function* () {
         revokedAt,
       })
       .pipe(
+        Effect.ensuring(clearVerifyCache()),
         Effect.mapError(
           (cause) => new OtherSessionsRevocationError({ currentSessionId: sessionId, cause }),
         ),
