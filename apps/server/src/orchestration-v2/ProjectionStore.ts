@@ -1858,6 +1858,47 @@ const forkRunIdsJson = Schema.fromJsonString(Schema.Array(RunId));
 const decodeForkRunIds = Schema.decodeUnknownEffect(forkRunIdsJson);
 const encodeForkRunIds = Schema.encodeEffect(forkRunIdsJson);
 
+const SHELL_DECODE_CACHE_MAX_ENTRIES = 20_000;
+const SHELL_DECODE_YIELD_EVERY_MISSES = 200;
+const SHELL_DECODE_YIELD_EVERY_ITERATIONS = 500;
+
+export const ShellDecodeCacheCapacity = Context.Reference<number>(
+  "t3/orchestration-v2/ProjectionStore/ShellDecodeCacheCapacity",
+  { defaultValue: () => SHELL_DECODE_CACHE_MAX_ENTRIES },
+);
+
+interface ExactJsonLruCache<V> {
+  readonly get: (key: string, raw: string) => V | undefined;
+  readonly set: (key: string, raw: string, value: V) => void;
+}
+
+function makeExactJsonLruCache<V>(maxEntries: number): ExactJsonLruCache<V> {
+  const capacity = Math.floor(maxEntries);
+  const entries = new Map<string, { readonly raw: string; readonly value: V }>();
+  return {
+    get(key, raw) {
+      const cached = entries.get(key);
+      if (cached === undefined) return undefined;
+      if (cached.raw !== raw) {
+        entries.delete(key);
+        return undefined;
+      }
+      entries.delete(key);
+      entries.set(key, cached);
+      return cached.value;
+    },
+    set(key, raw, value) {
+      if (capacity <= 0) return;
+      entries.delete(key);
+      if (entries.size >= capacity) {
+        const oldestKey = entries.keys().next().value;
+        if (oldestKey !== undefined) entries.delete(oldestKey);
+      }
+      entries.set(key, { raw, value });
+    },
+  };
+}
+
 const decodeThreadPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
 );
@@ -12180,15 +12221,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         WHERE totals.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
       `;
 
+    type ShellProviderThreadRow = PayloadRow & {
+      readonly provider_thread_id: string;
+      readonly thread_id: string;
+    };
+
     const selectShellProviderThreadRows = (threadIds?: ReadonlyArray<ThreadId>) =>
       threadIds === undefined
-        ? sql<PayloadRow & { readonly thread_id: string }>`
-            SELECT thread_id, payload_json
+        ? sql<ShellProviderThreadRow>`
+            SELECT provider_thread_id, thread_id, payload_json
             FROM orchestration_v2_projection_provider_threads
             WHERE thread_id IS NOT NULL
           `
-        : sql<PayloadRow & { readonly thread_id: string }>`
-            SELECT thread_id, payload_json
+        : sql<ShellProviderThreadRow>`
+            SELECT provider_thread_id, thread_id, payload_json
             FROM orchestration_v2_projection_provider_threads
             WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
           `;
@@ -12287,29 +12333,87 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return counts;
     });
 
+    // Shell and awareness reads revisit thousands of mostly unchanged rows; reuse each decoded
+    // record while its raw JSON matches byte-for-byte, bounded by an LRU cap.
+    const shellDecodeCacheCapacity = yield* ShellDecodeCacheCapacity;
+    const decodedThreadPayloads =
+      makeExactJsonLruCache<Effect.Success<ReturnType<typeof decodeThreadPayload>>>(
+        shellDecodeCacheCapacity,
+      );
+    const decodedProviderThreadPayloads =
+      makeExactJsonLruCache<Effect.Success<ReturnType<typeof decodeProviderThreadPayload>>>(
+        shellDecodeCacheCapacity,
+      );
+
+    const decodeThreadRowPayload = Effect.fnUntraced(function* (row: {
+      readonly thread_id: string;
+      readonly payload_json: string;
+    }) {
+      const cached = decodedThreadPayloads.get(row.thread_id, row.payload_json);
+      if (cached !== undefined) return { value: cached, hit: true as const };
+      const thread = yield* decodeThreadPayload(row.payload_json);
+      decodedThreadPayloads.set(row.thread_id, row.payload_json, thread);
+      return { value: thread, hit: false as const };
+    });
+
+    const decodeProviderThreadRowPayload = Effect.fnUntraced(function* (row: {
+      readonly provider_thread_id: string;
+      readonly payload_json: string;
+    }) {
+      const cached = decodedProviderThreadPayloads.get(row.provider_thread_id, row.payload_json);
+      if (cached !== undefined) return { value: cached, hit: true as const };
+      const providerThread = yield* decodeProviderThreadPayload(row.payload_json);
+      decodedProviderThreadPayloads.set(row.provider_thread_id, row.payload_json, providerThread);
+      return { value: providerThread, hit: false as const };
+    });
+
     const pendingBackgroundDataByThreadId = Effect.fn(
       "ProjectionStore.pendingBackgroundDataByThreadId",
     )(function* (input: {
-      readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      readonly providerThreadRows: ReadonlyArray<ShellProviderThreadRow>;
       readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
     }) {
       const providerThreadsByThreadId = new Map<
         ThreadId,
         Array<OrchestrationV2ThreadProjection["providerThreads"][number]>
       >();
+      let providerThreadCacheHits = 0;
+      let providerThreadCacheMisses = 0;
+      let decodeMissesSinceYield = 0;
+      let iterationsSinceYield = 0;
       for (const row of input.providerThreadRows) {
-        const providerThread = yield* decodeProviderThreadPayload(row.payload_json);
+        const { value: providerThread, hit } = yield* decodeProviderThreadRowPayload(row);
+        if (hit) {
+          providerThreadCacheHits += 1;
+        } else {
+          providerThreadCacheMisses += 1;
+          decodeMissesSinceYield += 1;
+        }
+        iterationsSinceYield += 1;
         const threadId =
           row.thread_id.length > 0 ? ThreadId.make(row.thread_id) : providerThread.appThreadId;
-        if (threadId === null) {
-          continue;
+        if (threadId !== null) {
+          const existing = providerThreadsByThreadId.get(threadId) ?? [];
+          existing.push(providerThread);
+          providerThreadsByThreadId.set(threadId, existing);
         }
-        const existing = providerThreadsByThreadId.get(threadId) ?? [];
-        existing.push(providerThread);
-        providerThreadsByThreadId.set(threadId, existing);
+        if (
+          decodeMissesSinceYield >= SHELL_DECODE_YIELD_EVERY_MISSES ||
+          iterationsSinceYield >= SHELL_DECODE_YIELD_EVERY_ITERATIONS
+        ) {
+          decodeMissesSinceYield = 0;
+          iterationsSinceYield = 0;
+          yield* Effect.yieldNow;
+        }
       }
+      yield* Effect.annotateCurrentSpan({
+        "orchestration_v2.provider_thread_row_count": input.providerThreadRows.length,
+        "orchestration_v2.provider_thread_decode_cache_hit_count": providerThreadCacheHits,
+        "orchestration_v2.provider_thread_decode_cache_miss_count": providerThreadCacheMisses,
+      });
 
       const pendingTurnItemsByThreadId = new Map<ThreadId, Array<ShellPendingTurnItem>>();
+      let pendingItemIterations = 0;
       for (const row of input.pendingTurnItemRows) {
         const turnItem: ShellPendingTurnItem = {
           ...(yield* decodeTurnItemPayload(row.payload_json)),
@@ -12324,6 +12428,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         const existing = pendingTurnItemsByThreadId.get(threadId) ?? [];
         existing.push(turnItem);
         pendingTurnItemsByThreadId.set(threadId, existing);
+        pendingItemIterations += 1;
+        if (pendingItemIterations >= SHELL_DECODE_YIELD_EVERY_MISSES) {
+          pendingItemIterations = 0;
+          yield* Effect.yieldNow;
+        }
       }
 
       return { providerThreadsByThreadId, pendingTurnItemsByThreadId };
@@ -12477,7 +12586,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               });
             return yield* Effect.forEach(rows, (row) =>
               Effect.gen(function* () {
-                const thread = yield* decodeThreadPayload(row.payload_json);
+                const { value: thread } = yield* decodeThreadRowPayload(row);
                 const status = shellStatusFromStoredRunStatus(row.latest_run_status);
                 const latestRunId =
                   row.latest_run_id === null ? null : RunId.make(row.latest_run_id);
@@ -12651,23 +12760,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
-    // Every shell read decodes every row it returns (4,278 on usa-rs, ~1.6 s), and nearly all of
-    // them are unchanged since the last read. A row's decode is reused while its JSON is identical.
-    const decodedThreadPayloads = new Map<
-      string,
-      {
-        readonly json: string;
-        readonly thread: Effect.Success<ReturnType<typeof decodeThreadPayload>>;
-      }
-    >();
-    const decodeThreadRowPayload = Effect.fnUntraced(function* (row: ShellThreadRow) {
-      const cached = decodedThreadPayloads.get(row.thread_id);
-      if (cached !== undefined && cached.json === row.payload_json) return cached.thread;
-      const thread = yield* decodeThreadPayload(row.payload_json);
-      decodedThreadPayloads.set(row.thread_id, { json: row.payload_json, thread });
-      return thread;
-    });
-
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
       Effect.fnUntraced(function* (input: {
@@ -12683,7 +12775,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         >;
       }) {
         const { row, itemCount, providerThreadsByThreadId, pendingTurnItemsByThreadId } = input;
-        const thread = yield* decodeThreadRowPayload(row);
+        const { value: thread, hit: threadCacheHit } = yield* decodeThreadRowPayload(row);
         const latestUserAuthoredMessageAt =
           row.latest_user_authored_message_at === null
             ? null
@@ -12804,49 +12896,52 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           activeProviderThreadId: thread.activeProviderThreadId,
         });
         return {
-          thread,
-          latestRunId,
-          latestRunStatus,
-          latestRunRequestedAt,
-          latestRunStartedAt,
-          latestRunCompletedAt,
-          latestRunStopRequested,
-          latestRunBackgroundWake,
-          latestRunQuiet,
-          activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
-          blockedOnThreadWait: deriveBlockedOnThreadWait({
-            activeRun:
-              row.active_run_id === null || row.active_run_status !== "running"
+          threadCacheHit,
+          state: {
+            thread,
+            latestRunId,
+            latestRunStatus,
+            latestRunRequestedAt,
+            latestRunStartedAt,
+            latestRunCompletedAt,
+            latestRunStopRequested,
+            latestRunBackgroundWake,
+            latestRunQuiet,
+            activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
+            blockedOnThreadWait: deriveBlockedOnThreadWait({
+              activeRun:
+                row.active_run_id === null || row.active_run_status !== "running"
+                  ? null
+                  : { id: RunId.make(row.active_run_id), status: "running" },
+              turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+            }),
+            handoffBlocked: row.handoff_blocked === 1,
+            ...shellActivity(row),
+            ...threadErrorSummary(
+              terminalFailureItem?.type === "error" ? terminalFailureItem.failure : null,
+              row.last_error,
+            ),
+            pendingRuntimeRequest,
+            latestUserMessageAt:
+              row.latest_user_message_at === null
                 ? null
-                : { id: RunId.make(row.active_run_id), status: "running" },
-            turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
-          }),
-          handoffBlocked: row.handoff_blocked === 1,
-          ...shellActivity(row),
-          ...threadErrorSummary(
-            terminalFailureItem?.type === "error" ? terminalFailureItem.failure : null,
-            row.last_error,
-          ),
-          pendingRuntimeRequest,
-          latestUserMessageAt:
-            row.latest_user_message_at === null
-              ? null
-              : DateTime.makeUnsafe(row.latest_user_message_at),
-          latestUserAuthoredMessageAt,
-          hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
-          pendingBackgroundTasks,
-          runningSubagentCount,
-          providerInstanceHistory: providerInstanceHistoryForShell({
-            threadId: thread.id,
-            providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
-          }),
-          goal: activeProviderGoalForShell(
-            providerThreadsByThreadId.get(thread.id) ?? [],
-            thread.activeProviderThreadId,
-          ),
-          itemCount,
-          updatedAt: thread.updatedAt,
-        } satisfies ShellThreadState;
+                : DateTime.makeUnsafe(row.latest_user_message_at),
+            latestUserAuthoredMessageAt,
+            hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
+            pendingBackgroundTasks,
+            runningSubagentCount,
+            providerInstanceHistory: providerInstanceHistoryForShell({
+              threadId: thread.id,
+              providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
+            }),
+            goal: activeProviderGoalForShell(
+              providerThreadsByThreadId.get(thread.id) ?? [],
+              thread.activeProviderThreadId,
+            ),
+            itemCount,
+            updatedAt: thread.updatedAt,
+          } satisfies ShellThreadState,
+        };
       });
 
     const shellActivity = (row: ShellThreadRow) => {
@@ -12923,12 +13018,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
       const background = yield* pendingBackgroundDataByThreadId(rows);
       const shells: Array<OrchestrationV2ThreadShell> = [];
+      let threadCacheHits = 0;
+      let threadCacheMisses = 0;
+      let decodeMissesSinceYield = 0;
+      let iterationsSinceYield = 0;
       for (const row of rows.threadRows) {
-        const state = yield* shellThreadStateFromRow({
+        const { state, threadCacheHit } = yield* shellThreadStateFromRow({
           row,
           itemCount: itemCounts.get(row.thread_id) ?? 0,
           ...background,
         });
+        if (threadCacheHit) {
+          threadCacheHits += 1;
+        } else {
+          threadCacheMisses += 1;
+          decodeMissesSinceYield += 1;
+        }
+        iterationsSinceYield += 1;
         let visibleItemCount = state.itemCount;
         if (row.inherits_history === 1) {
           const seen = new Set<string>();
@@ -12942,7 +13048,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           }
         }
         shells.push(shellFromState({ state, visibleItemCount }));
+        if (
+          decodeMissesSinceYield >= SHELL_DECODE_YIELD_EVERY_MISSES ||
+          iterationsSinceYield >= SHELL_DECODE_YIELD_EVERY_ITERATIONS
+        ) {
+          decodeMissesSinceYield = 0;
+          iterationsSinceYield = 0;
+          yield* Effect.yieldNow;
+        }
       }
+      yield* Effect.annotateCurrentSpan({
+        "orchestration_v2.thread_row_count": rows.threadRows.length,
+        "orchestration_v2.thread_decode_cache_hit_count": threadCacheHits,
+        "orchestration_v2.thread_decode_cache_miss_count": threadCacheMisses,
+      });
       return shells;
     });
 
@@ -13198,44 +13317,56 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         );
         const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
           yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
-        const threads = yield* Effect.forEach(threadRows, (row) =>
-          shellThreadStateFromRow({
+        const threads: Array<AgentAwarenessThread> = [];
+        let decodeMissesSinceYield = 0;
+        let iterationsSinceYield = 0;
+        for (const row of threadRows) {
+          const { state, threadCacheHit } = yield* shellThreadStateFromRow({
             row,
             // Awareness never consumes timeline counts or inherited fork history.
             itemCount: 0,
             providerThreadsByThreadId,
             pendingTurnItemsByThreadId,
-          }).pipe(
-            Effect.map((state): AgentAwarenessThread => ({
-              id: state.thread.id,
-              projectId: state.thread.projectId,
-              creationSource: state.thread.creationSource,
-              archivedAt: state.thread.archivedAt,
-              snoozedUntil: state.thread.snoozedUntil ?? null,
-              snoozedAt: state.thread.snoozedAt ?? null,
-              pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
-              activeRunId: state.activeRunId,
-              latestRunId: state.latestRunId,
-              hasActionableProposedPlan: state.hasActionableProposedPlan,
-              title: state.thread.title,
-              lineage: state.thread.lineage,
-              ...(state.thread.delegatedFrom == null
-                ? {}
-                : { delegatedFrom: state.thread.delegatedFrom }),
-              modelSelection: state.thread.modelSelection,
-              settledOverride: state.thread.settledOverride,
-              updatedAt: state.updatedAt,
-              status: state.latestRunStatus,
-              activityRunStatus: state.activityRunStatus,
-              latestRunCompletedAt: state.latestRunCompletedAt,
-              latestRunStopRequested: state.latestRunStopRequested,
-              latestRunBackgroundWake: state.latestRunBackgroundWake,
-              latestRunQuiet: state.latestRunQuiet,
-              pendingRuntimeRequest: state.pendingRuntimeRequest,
-              pendingBackgroundTasks: state.pendingBackgroundTasks,
-            })),
-          ),
-        );
+          });
+          if (!threadCacheHit) decodeMissesSinceYield += 1;
+          iterationsSinceYield += 1;
+          threads.push({
+            id: state.thread.id,
+            projectId: state.thread.projectId,
+            creationSource: state.thread.creationSource,
+            archivedAt: state.thread.archivedAt,
+            snoozedUntil: state.thread.snoozedUntil ?? null,
+            snoozedAt: state.thread.snoozedAt ?? null,
+            pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
+            activeRunId: state.activeRunId,
+            latestRunId: state.latestRunId,
+            hasActionableProposedPlan: state.hasActionableProposedPlan,
+            title: state.thread.title,
+            lineage: state.thread.lineage,
+            ...(state.thread.delegatedFrom == null
+              ? {}
+              : { delegatedFrom: state.thread.delegatedFrom }),
+            modelSelection: state.thread.modelSelection,
+            settledOverride: state.thread.settledOverride,
+            updatedAt: state.updatedAt,
+            status: state.latestRunStatus,
+            activityRunStatus: state.activityRunStatus,
+            latestRunCompletedAt: state.latestRunCompletedAt,
+            latestRunStopRequested: state.latestRunStopRequested,
+            latestRunBackgroundWake: state.latestRunBackgroundWake,
+            latestRunQuiet: state.latestRunQuiet,
+            pendingRuntimeRequest: state.pendingRuntimeRequest,
+            pendingBackgroundTasks: state.pendingBackgroundTasks,
+          });
+          if (
+            decodeMissesSinceYield >= SHELL_DECODE_YIELD_EVERY_MISSES ||
+            iterationsSinceYield >= SHELL_DECODE_YIELD_EVERY_ITERATIONS
+          ) {
+            decodeMissesSinceYield = 0;
+            iterationsSinceYield = 0;
+            yield* Effect.yieldNow;
+          }
+        }
         return { threads };
       },
       Effect.mapError(shellSnapshotReadError),
