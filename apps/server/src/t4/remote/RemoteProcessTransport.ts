@@ -29,6 +29,7 @@ import { signSessionBoxToken } from "./sessionBoxAuth.ts";
 const DEFAULT_SESSION_AGENT_PORT = 7051;
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 const DEFAULT_FS_WRITE_IDLE_TIMEOUT_MS = 60_000;
+const STDIO_TCP_KEEPALIVE_MS = 15_000;
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_UPGRADE_HEADER_BYTES = 64 * 1024;
 
@@ -113,7 +114,7 @@ function hasTransientConnectCauseCode(cause: unknown, depth = 0): boolean {
     readonly errors?: unknown;
     readonly cause?: unknown;
   };
-  if (obj.code === "ECONNREFUSED" || obj.code === "ECONNRESET") {
+  if (obj.code === "ECONNREFUSED" || obj.code === "ECONNRESET" || obj.code === "ETIMEDOUT") {
     return true;
   }
   if (Array.isArray(obj.errors)) {
@@ -142,7 +143,7 @@ function isTransientRelayConnectDetail(
     /Relay CONNECT timeout\b/i.test(reason) ||
     /Connect timeout to\b/i.test(reason) ||
     /Relay socket closed before CONNECT completed/i.test(reason) ||
-    /\b(?:ECONNREFUSED|ECONNRESET)\b/i.test(reason)
+    /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b/i.test(reason)
   ) {
     return true;
   }
@@ -515,6 +516,7 @@ function openAgentSocket(
       const onConnect = () => {
         cleanup();
         socket.setNoDelay(true);
+        socket.setKeepAlive(true, STDIO_TCP_KEEPALIVE_MS);
         resolve({ socket, hostHeader });
       };
       socket.once("error", onError);
@@ -548,6 +550,7 @@ function openAgentSocket(
     const onClose = () => fail(new Error("Relay socket closed before CONNECT completed"));
     const onConnect = () => {
       socket.setNoDelay(true);
+      socket.setKeepAlive(true, STDIO_TCP_KEEPALIVE_MS);
       socket.write(`CONNECT ${hostHeader} HTTP/1.1\r\nHost: ${hostHeader}\r\n\r\n`);
     };
     const onData = (chunk: Buffer) => {
