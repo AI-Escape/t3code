@@ -258,7 +258,6 @@ const settingPragma = new RegExp(
   "i",
 );
 
-
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -452,10 +451,7 @@ const workerClients = new WeakSet<Client.SqlClient>();
 // executeUnprepared because a BEGIN that a caller wrote has to run when it is called.
 const deferredBegins = new WeakMap<
   Connection,
-  (
-    sql: string,
-    onFailure: (error: SqlError) => void,
-  ) => Effect.Effect<void, SqlError>
+  (sql: string, onFailure: (error: SqlError) => void) => Effect.Effect<void, SqlError>
 >();
 const AtomicWrite = Context.Reference<boolean>("@t3tools/shared/nodeSqliteClient/AtomicWrite", {
   defaultValue: () => false,
