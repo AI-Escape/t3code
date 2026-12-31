@@ -1191,10 +1191,8 @@ if (mode === "deny") {
         },
       });
 
-      // Thread with a worktreePath passes its worktreePath as cwd when denied (explicit to: RM too).
+      // Thread with a worktreePath passes its worktreePath as cwd when denied (omitted to = release handoff).
       const deniedWorktree = yield* call(BRANCH_PM, "t3_handoff", {
-        to: RM,
-        ask: true,
         message: "PR #2341 is green",
       });
       expect(deniedWorktree.isError).toBe(true);
@@ -1206,8 +1204,20 @@ if (mode === "deny") {
       expect(yield* store.openHandoffs()).toEqual([]);
       expect(delivered).toEqual([]);
 
-      // Non-RM handoffs (owner -> parent), RM -> owner handoffs, and check: true do NOT invoke the guard.
+      // Explicit to: RM (direct question/FYI), non-RM handoffs, RM -> owner handoffs, and check: true do NOT invoke the guard.
       yield* fs.remove(invokedFile);
+      const directAskToRm = yield* call(BRANCH_PM, "t3_handoff", {
+        to: RM,
+        ask: true,
+        message: "Scoping question ahead of PR #2341",
+      });
+      expect(directAskToRm.isError).toBe(false);
+      const directFyiToRm = yield* call(BRANCH_PM, "t3_handoff", {
+        to: RM,
+        fyi: true,
+        message: "Heads-up on PR #2341",
+      });
+      expect(directFyiToRm.isError).toBe(false);
       const toParent = yield* call(OWNER, "t3_handoff", {
         to: LAUNCHER_PM,
         ask: true,
@@ -1250,6 +1260,484 @@ if (mode === "deny") {
       ),
     ),
 );
+
+describe("direct owner-to-RM handoffs vs release handoffs and scoped unwatching (AI-806)", () => {
+  it.effect(
+    "keeps explicit to: RM direct (not queued, watches kept, no coercion) with accurate recovery notes across all states and return paths",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const ownerShell = shells.get(OWNER)! as any;
+        const rmShell = shells.get(RM)! as any;
+        const originalPrs = ownerShell.pullRequests;
+        const originalRmSettledAt = rmShell.settledAt;
+        const projectId = ownerShell.projectId as ProjectId;
+        const at = DateTime.makeUnsafe("2026-12-30T10:00:00.000Z");
+
+        const watchedPr = (number: number, state: "open" | "closed" | "merged" = "open") => ({
+          host: "github.com",
+          repository: "acme/app",
+          number,
+          url: `https://github.com/acme/app/pull/${number}`,
+          source: "agent",
+          linkedAt: "2026-12-30T00:00:00.000Z",
+          snapshot: { state },
+          stack: null,
+          watch: { startedAt: "2026-12-30T00:00:00.000Z" },
+        });
+
+        ownerShell.pullRequests = [
+          watchedPr(762, "open"),
+          watchedPr(766, "open"),
+          watchedPr(8098, "closed"),
+          watchedPr(8113, "open"),
+        ];
+        threadRecords.clear();
+        threadRecords.set(`${projectId}:${OWNER}`, {
+          runtimeRequests: [],
+          turnItems: [],
+          messages: [
+            {
+              id: "msg-user-secret-word",
+              role: "user",
+              createdBy: "user",
+              text: "Approve only PR #762",
+              createdAt: at,
+            },
+          ],
+        });
+
+        try {
+          // 1. Explicit to: RM with ask: true mentioning an owned PR stays direct:
+          // not queued, watches kept, no latestUserWordFor, RM brief kept, recovery note returned.
+          delivered.length = 0;
+          dispatched.length = 0;
+          const directAsk = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            ask: true,
+            message: "USA-6290: building staging fix ahead of PR #762 — OK to proceed?",
+          });
+          expect(directAsk.isError).toBe(false);
+          expect(directAsk.body.isReleaseManager).toBe(true);
+          expect(directAsk.body.nowOwesYou).toBe(true);
+          expect(yield* store.releaseQueue({ projectId })).toEqual([]);
+          expect(dispatched).toEqual([]);
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]).toMatchObject({ to: RM, patient: false, notice: false });
+          expect(delivered[0]!.text).toMatch(/^\(t4: Your queue is empty\./);
+          expect(delivered[0]!.text).toContain(
+            "direct message (not a release handoff; no PR queued)",
+          );
+          expect(delivered[0]!.text).not.toContain("Approve only PR #762");
+          expect(directAsk.body.notes).toContain(
+            "PR #762 was NOT queued or handed off for release (explicit `to` sends a direct message); to hand off PR #762 for release, call `t3_handoff` without `to`.",
+          );
+
+          // 2. Direct ask with no PR mentioned -> emits direct-ask note.
+          const directAskNoPr = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            ask: true,
+            message: "Is staging clear for a manual test right now?",
+          });
+          expect(directAskNoPr.isError).toBe(false);
+          expect(directAskNoPr.body.notes).toContain(
+            "Sent as a direct ask to the release manager (no PR queued); omit `to` to hand off a PR for release.",
+          );
+
+          // 3. Explicit to: RM with done + fyi (no ask) answering an RM ask:
+          // NOT coerced to ask, settles RM's ask, prefers open linked PR over closed PR,
+          // returns recovery note, and allows immediate same-turn recovery without `to`.
+          yield* store.settleHandoffs({ fromThreadId: OWNER, toThreadId: RM });
+          yield* call(RM, "t3_handoff", {
+            to: OWNER,
+            ask: true,
+            message: "Please replace #8098 with a fresh PR.",
+          });
+          delivered.length = 0;
+          dispatched.length = 0;
+          const mistakenDoneFyi = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            done: true,
+            fyi: true,
+            message: "Replaced #8098 with PR #8113 — green and ready.",
+          });
+          expect(mistakenDoneFyi.isError).toBe(false);
+          expect(mistakenDoneFyi.body.settled).toBe(1);
+          expect(mistakenDoneFyi.body.nowOwesYou).toBe(false);
+          expect(yield* store.openHandoffs()).toEqual([]);
+          expect(yield* store.releaseQueue({ projectId })).toEqual([]);
+          expect(dispatched).toEqual([]);
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]).toMatchObject({ to: RM, patient: true, notice: true });
+          expect(delivered[0]!.text).toContain(
+            "direct message (not a release handoff; no PR queued)",
+          );
+          expect(delivered[0]!.text).toContain("answers your handoff · no reply needed");
+          expect(mistakenDoneFyi.body.notes).toContain(
+            "PR #8113 was NOT queued or handed off for release (explicit `to` sends a direct message); to hand off PR #8113 for release, call `t3_handoff` without `to`.",
+          );
+
+          // Same-turn recovery with the exact same message omitting `to` is not deduped and queues the open PR.
+          delivered.length = 0;
+          dispatched.length = 0;
+          const recovered = yield* call(OWNER, "t3_handoff", {
+            done: true,
+            message: "Replaced #8098 with PR #8113 — green and ready.",
+          });
+          expect(recovered.isError).toBe(false);
+          expect(recovered.body.notes).toContain("PR #8113 is in the release manager's queue");
+          expect(yield* store.releaseQueue({ projectId })).toMatchObject([
+            { pr: 8113, state: "queued" },
+          ]);
+          // Scoped unwatch drops only the queued PR and keeps sibling PRs watched.
+          expect(dispatched).toEqual([
+            expect.objectContaining({
+              type: "thread.pull-request.watch",
+              threadId: OWNER,
+              number: 8113,
+              watching: false,
+            }),
+          ]);
+
+          // 4. Done-only (no ask, no fyi) to RM is also NOT coerced to ask.
+          yield* call(RM, "t3_handoff", {
+            to: OWNER,
+            ask: true,
+            message: "Confirm #762 is paused.",
+          });
+          delivered.length = 0;
+          const doneOnly = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            done: true,
+            message: "Confirmed, pausing PR #762 for now.",
+          });
+          expect(doneOnly.isError).toBe(false);
+          expect(doneOnly.body.nowOwesYou).toBe(false);
+          expect(doneOnly.body.settled).toBe(1);
+          expect(delivered[0]).toMatchObject({ to: RM, patient: true, notice: true });
+          expect(doneOnly.body.notes).toContain(
+            "PR #762 was NOT queued or handed off for release (explicit `to` sends a direct message); to hand off PR #762 for release, call `t3_handoff` without `to`.",
+          );
+
+          // 5. Pure fyi + bundled FyiDigest early return STILL carries recovery note.
+          delivered.length = 0;
+          const firstFyi = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            fyi: true,
+            message: "Plain heads-up with no PR.",
+          });
+          expect(firstFyi.isError).toBe(false);
+          expect(firstFyi.body.delivery).toBe("started a turn");
+          expect(firstFyi.body.notes.join("\n")).not.toContain("was NOT queued");
+          expect(firstFyi.body.notes.join("\n")).not.toContain("Sent as a direct ask");
+
+          const bundledFyi = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            fyi: true,
+            message: "Follow-up: PR #766 is ready for review.",
+          });
+          expect(bundledFyi.isError).toBe(false);
+          expect(bundledFyi.body.delivery).toBe("bundled");
+          expect(bundledFyi.body.notes).toContainEqual(expect.stringContaining("bundled:"));
+          expect(bundledFyi.body.notes).toContain(
+            "PR #766 was NOT queued or handed off for release (explicit `to` sends a direct message); to hand off PR #766 for release, call `t3_handoff` without `to`.",
+          );
+
+          // 6. Queue state suppression: queued/held/staging/merged/shipped -> NO warning;
+          // failed -> warning; unlinked -> unlinked warning.
+          yield* call(RM, "release_queue", {
+            prs: [
+              { pr: 8113, state: "queued" },
+              {
+                pr: 9101,
+                state: "held",
+                owner: "USA-9 Fix",
+                userPause: true,
+                note: "Waiting on user",
+              },
+              { pr: 9102, state: "staging", owner: "USA-9 Fix" },
+              { pr: 9103, state: "merged", owner: "USA-9 Fix" },
+              { pr: 9104, state: "shipped", owner: "USA-9 Fix" },
+              { pr: 9105, state: "failed", owner: "USA-9 Fix", note: "ci failed" },
+            ],
+          });
+          for (const activePr of [8113, 9101, 9102, 9103, 9104]) {
+            const res = yield* call(OWNER, "t3_handoff", {
+              to: RM,
+              ask: true,
+              message: `Please hold off on PR #${activePr} for a minute.`,
+            });
+            expect(res.isError).toBe(false);
+            expect(res.body.notes.join("\n"), `PR #${activePr}`).not.toContain("was NOT queued");
+          }
+
+          ownerShell.pullRequests = [...ownerShell.pullRequests, watchedPr(9105, "open")];
+          const failedPrRes = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            ask: true,
+            message: "Fixed PR #9105 and pushed.",
+          });
+          expect(failedPrRes.body.notes).toContain(
+            "PR #9105 was NOT queued or handed off for release (explicit `to` sends a direct message); to hand off PR #9105 for release, call `t3_handoff` without `to`.",
+          );
+
+          const unlinkedPrRes = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            ask: true,
+            message: "Can PR #9999 merge today?",
+          });
+          expect(unlinkedPrRes.body.notes).toContain(
+            "PR #9999 was NOT queued (explicit `to` sends a direct message, and PR #9999 is not linked to this thread); to release a PR, link it and call `t3_handoff` without `to`.",
+          );
+
+          // 7. isRetired(target) early return STILL carries recovery note.
+          rmShell.settledAt = DateTime.makeUnsafe("2026-12-30T11:00:00.000Z");
+          const retiredRes = yield* call(OWNER, "t3_handoff", {
+            to: RM,
+            done: true,
+            fyi: true,
+            message: "PR #762 is green and ready to go.",
+          });
+          expect(retiredRes.isError).toBe(false);
+          expect(retiredRes.body.delivery).toBeNull();
+          expect(retiredRes.body.notes).toContainEqual(expect.stringContaining("is settled"));
+          expect(retiredRes.body.notes).toContain(
+            "PR #762 was NOT queued or handed off for release (explicit `to` sends a direct message); to hand off PR #762 for release, call `t3_handoff` without `to`.",
+          );
+        } finally {
+          ownerShell.pullRequests = originalPrs;
+          rmShell.settledAt = originalRmSettledAt;
+          threadRecords.clear();
+        }
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "scopes dropPrWatches to only the handed-off PR on both existing-RM and new-RM launch paths, and falls back to all watches when no PR is named",
+    () =>
+      Effect.gen(function* () {
+        const ownerShell = shells.get(OWNER)! as any;
+        const originalPrs = ownerShell.pullRequests;
+        const watchedPr = (number: number) => ({
+          host: "github.com",
+          repository: "acme/app",
+          number,
+          url: `https://github.com/acme/app/pull/${number}`,
+          source: "agent",
+          linkedAt: "2026-12-30T00:00:00.000Z",
+          snapshot: { state: "open" },
+          stack: null,
+          watch: { startedAt: "2026-12-30T00:00:00.000Z" },
+        });
+        ownerShell.pullRequests = [watchedPr(762), watchedPr(766)];
+        try {
+          // Existing RM path: handing off one PR unwatches only that PR and preserves sibling watches.
+          dispatched.length = 0;
+          const handoff762 = yield* call(OWNER, "t3_handoff", {
+            message: "PR #762 is green and ready to merge.",
+          });
+          expect(handoff762.isError).toBe(false);
+          expect(dispatched).toEqual([
+            expect.objectContaining({
+              type: "thread.pull-request.watch",
+              threadId: OWNER,
+              number: 762,
+              watching: false,
+            }),
+          ]);
+          expect(handoff762.body.notes).toContain(
+            "stopped watching #762 - the release manager rides it now; no need to unwatch",
+          );
+
+          // Existing RM path with no PR named: falls back to unwatching all watched PRs.
+          dispatched.length = 0;
+          const handoffNoPr = yield* call(OWNER, "t3_handoff", {
+            message: "Branch is green and ready for release.",
+          });
+          expect(handoffNoPr.isError).toBe(false);
+          expect(dispatched.map((cmd) => cmd.number)).toEqual([762, 766]);
+          expect(handoffNoPr.body.notes).toContain(
+            "stopped watching #762, #766 - the release manager rides them now; no need to unwatch",
+          );
+        } finally {
+          ownerShell.pullRequests = originalPrs;
+        }
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("scopes dropPrWatches to only the handed-off PR on the new-RM launch path", () => {
+    const ownerId = ThreadId.make("t4-newrm-owner");
+    const ownerShell = {
+      ...McpToolAccessTestkit.liveThreadShell(ownerId),
+      title: "USA-6285 Multi-PR",
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "acme/app",
+          number: 762,
+          url: "https://github.com/acme/app/pull/762",
+          source: "agent",
+          linkedAt: "2026-12-30T00:00:00.000Z",
+          snapshot: { state: "open" },
+          stack: null,
+          watch: { startedAt: "2026-12-30T00:00:00.000Z" },
+        },
+        {
+          host: "github.com",
+          repository: "acme/app",
+          number: 766,
+          url: "https://github.com/acme/app/pull/766",
+          source: "agent",
+          linkedAt: "2026-12-30T00:00:00.000Z",
+          snapshot: { state: "open" },
+          stack: null,
+          watch: { startedAt: "2026-12-30T00:00:00.000Z" },
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadShell;
+    const localDispatched: Array<{ type: string; number?: number; watching?: boolean }> = [];
+    const localShells = new Map<ThreadId, OrchestrationV2ThreadShell>([[ownerId, ownerShell]]);
+    const storeLayer = T4Store.layer.pipe(
+      Layer.provideMerge(T4Sql.layerMemory),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    const localLedgerLayer = Layer.effect(
+      T4Ledger.T4Ledger,
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const w = () =>
+          store.openHandoffs().pipe(
+            Effect.orDie,
+            Effect.map((open) => ({
+              threads: [...localShells.values()],
+              byId: new Map([...localShells.entries()].map(([id, s]) => [id as string, s])),
+              releaseManagers: new Set<string>(),
+              open,
+              live: open,
+            })),
+          );
+        return T4Ledger.T4Ledger.of({
+          world: w,
+          worldForOpenHandoffs: w,
+          isReleaseManager: () => false,
+          findReleaseManager: () => Effect.undefined,
+        } as never);
+      }),
+    ).pipe(Layer.provide(storeLayer));
+    const newRmLayer = McpHttpServer.layerT4Toolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provideMerge(localLedgerLayer),
+      Layer.provideMerge(storeLayer),
+      Layer.provideMerge(
+        Layer.mergeAll(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(localShells.get(id as ThreadId) ?? null),
+            getProjectThreadRecords: () => Effect.fail("no records" as never),
+            dispatch: (cmd) =>
+              Effect.sync(() => {
+                localDispatched.push(cmd as never);
+                return {} as never;
+              }),
+          }),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({
+            launch: (req) =>
+              Effect.sync(() => {
+                const rmId = req.threadId ?? ThreadId.make("t4-rm-launched");
+                const rmShell = {
+                  ...McpToolAccessTestkit.liveThreadShell(rmId),
+                  title: req.title,
+                };
+                localShells.set(rmId, rmShell);
+                return { projection: { thread: rmShell } } as never;
+              }),
+          }),
+          Layer.mock(T4Delivery.T4Delivery)({}),
+          Layer.mock(Project.ProjectService)({
+            getById: (id) =>
+              Effect.succeedSome({ id, title: "app", workspaceRoot: "/srv/Code/app" } as never),
+          }),
+          Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
+          Layer.mock(ScheduledTasks.ScheduledTaskService)({
+            list: () => Effect.succeed({ tasks: [] } as never),
+          }),
+          Layer.mock(T4ReplyWatch.T4ReplyWatch)({}),
+          Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+        ),
+      ),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    return Effect.gen(function* () {
+      const res = yield* call(ownerId, "t3_handoff", {
+        message: "PR #762 is green and ready to release.",
+      });
+      expect(res.isError).toBe(false);
+      expect(res.body.createdReleaseManager).toBe(true);
+      expect(
+        localDispatched.filter((cmd) => cmd.type === "thread.pull-request.watch"),
+      ).toMatchObject([{ type: "thread.pull-request.watch", number: 762, watching: false }]);
+      expect(res.body.notes).toContain(
+        "stopped watching #762 - the release manager rides it now; no need to unwatch",
+      );
+    }).pipe(Effect.provide(newRmLayer));
+  });
+
+  it.effect(
+    "teaches omitting `to` for releases and passing `to` for direct replies on every RM ask footer, while keeping non-RM footers unchanged",
+    () =>
+      Effect.gen(function* () {
+        // RM ask WITH known PR.
+        delivered.length = 0;
+        const rmAskWithPr = yield* call(RM, "t3_handoff", {
+          to: OWNER,
+          ask: true,
+          message: "PR #2340 has a conflict — please rebase.",
+        });
+        expect(rmAskWithPr.isError).toBe(false);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain(
+          'When ready to hand off a PR for release, call `t3_handoff` without `to` (pass `done: true` to settle this request). To reply or ask a question without releasing, call `t3_handoff` with `to: "rm-0001"` (`done: true`; add `fyi: true` if you ask nothing back). `t3_owed` lists what you still owe.',
+        );
+
+        // RM ask without any PR: owner may still open a new PR later.
+        delivered.length = 0;
+        const rmAskNoPr = yield* call(RM, "t3_handoff", {
+          to: OTHER,
+          ask: true,
+          message: "Can you open a follow-up fix on main?",
+        });
+        expect(rmAskNoPr.isError).toBe(false);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain(
+          'When ready to hand off a PR for release, call `t3_handoff` without `to` (pass `done: true` to settle this request). To reply or ask a question without releasing, call `t3_handoff` with `to: "rm-0001"` (`done: true`; add `fyi: true` if you ask nothing back). `t3_owed` lists what you still owe.',
+        );
+
+        // Non-RM ask and cross-project RM ask keep the standard direct-reply footer.
+        delivered.length = 0;
+        const nonRmAsk = yield* call(LAUNCHER_PM, "t3_handoff", {
+          to: OWNER,
+          ask: true,
+          message: "Please confirm the migration order.",
+        });
+        expect(nonRmAsk.isError).toBe(false);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain(
+          'Answer with `t3_handoff` (to: "pm-0002", done: true; add fyi: true if you ask nothing back). `t3_owed` lists what you still owe.',
+        );
+
+        delivered.length = 0;
+        const crossProjectRmAsk = yield* call(RM, "t3_handoff", {
+          to: CROSS_PARENT,
+          ask: true,
+          message: "Cross-project release question.",
+        });
+        expect(crossProjectRmAsk.isError).toBe(false);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain(
+          'Answer with `t3_handoff` (to: "rm-0001", done: true; add fyi: true if you ask nothing back). `t3_owed` lists what you still owe.',
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+});
 
 const makeWaitsHarness = () => {
   const commsId = ThreadId.make("t4-comms-0001");

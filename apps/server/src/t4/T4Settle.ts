@@ -72,17 +72,26 @@ const make = Effect.gen(function* () {
       if (role !== undefined) {
         return `this thread is the standing role "${role.title}" and never settles - end your turn in one line; the user turns roles off in the dashboard (Settings -> Roles)`;
       }
+      const releaseManagers = new Set((yield* store.releaseManagers()).values());
       const owing = world.live.filter((entry) => entry.toThreadId === thread.id);
       if (owing.length > 0) {
         const names = owing
           .slice(0, 5)
           .map((entry) => `"${entry.fromTitle}" (${shortId(entry.fromThreadId)})`)
           .join("; ");
-        return `you still owe an answer to: ${names} - answer with \`t3_handoff\` (to that thread, done) first (\`t3_owed\`)`;
+        const owesRm = owing.some((entry) => {
+          const from = world.byId.get(entry.fromThreadId);
+          return (
+            releaseManagers.has(entry.fromThreadId) ||
+            (from !== undefined && ledger.isReleaseManager(world, from))
+          );
+        });
+        return owesRm
+          ? `you still owe an answer to: ${names} - answer with \`t3_handoff\` (omit \`to\` with \`done: true\` to hand off a PR to the release manager; otherwise pass \`to\` and \`done: true\`) first (\`t3_owed\`)`
+          : `you still owe an answer to: ${names} - answer with \`t3_handoff\` (to that thread, done) first (\`t3_owed\`)`;
       }
       // Its `shipped:` would reopen this thread, and done means verified in
       // production: 5 of 12 reopened threads on 2026-10-30 had settled first.
-      const releaseManagers = new Set((yield* store.releaseManagers()).values());
       const release = world.live.find((entry) => {
         if (entry.fromThreadId !== thread.id) return false;
         const target = world.byId.get(entry.toThreadId);
@@ -92,7 +101,7 @@ const make = Effect.gen(function* () {
         );
       });
       if (release !== undefined) {
-        return "the release manager still owes you `shipped:` (or `release failed`) for your handoff - settle after it arrives and you have checked production; if the release is no longer wanted, tell the release manager with `t3_handoff` and wait for its answer";
+        return "the release manager still owes you `shipped:` (or `release failed`) for your handoff - settle after it arrives and you have checked production; if the release is no longer wanted, tell the release manager with `t3_handoff` (`to` the release manager, `ask: true`) and wait for its answer";
       }
       return undefined;
     },

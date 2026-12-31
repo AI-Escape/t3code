@@ -208,6 +208,9 @@ describe("T4OwedGuard (AI-558)", () => {
           expect(h.delivered[0]!.to).toBe("t4-target");
           expect(h.delivered[0]!.text).toContain('owe "USA-5135 Parent"');
           expect(h.delivered[0]!.text).toContain("watch_pull_request");
+          expect(h.delivered[0]!.text).toContain(
+            "or answer with `t3_handoff` (`done: true`; omit `to` to hand off a PR to the release manager, or pass `to` for a direct reply).",
+          );
 
           // Even if the thread runs a turn and goes idle again without clearing the handoff,
           // the same handoff fingerprint is never nudged a second time.
