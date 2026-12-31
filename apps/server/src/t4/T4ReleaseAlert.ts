@@ -529,7 +529,7 @@ export const pendingBlockedAlerts = Effect.fn("t4.T4ReleaseAlert.pending")(funct
   }
 
   const world = yield* ledger
-    .worldForOpenHandoffs({ extraThreadIds: [...extraThreadIds] })
+    .worldForOpenHandoffs({ includeArchived: true, extraThreadIds: [...extraThreadIds] })
     .pipe(Effect.orElseSucceed(() => null));
   if (world === null) return [] as ReadonlyArray<Record<string, unknown>>;
 
@@ -586,7 +586,7 @@ export const readBlockedAlertQuestion = Effect.fn("t4.T4ReleaseAlert.readQuestio
       ),
     ];
     const world = yield* ledger
-      .worldForOpenHandoffs({ projectId: thread.projectId, extraThreadIds })
+      .worldForOpenHandoffs({ includeArchived: true, projectId: thread.projectId, extraThreadIds })
       .pipe(Effect.orElseSucceed(() => null));
     if (world === null) return null;
     const work = collectActionableWork(thread.id, queue, world, now);

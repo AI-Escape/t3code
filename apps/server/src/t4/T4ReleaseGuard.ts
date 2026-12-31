@@ -276,7 +276,10 @@ export const sweep = Effect.gen(function* () {
       if (row.ownerThreadId != null) extraThreadIds.add(ThreadId.make(row.ownerThreadId));
     }
   }
-  const world = yield* ledger.worldForOpenHandoffs({ extraThreadIds: [...extraThreadIds] });
+  const world = yield* ledger.worldForOpenHandoffs({
+    includeArchived: true,
+    extraThreadIds: [...extraThreadIds],
+  });
   const watching = yield* runWatch.watchingThreads;
   const { tasks } = yield* scheduled.list();
   const upcoming = (list: typeof tasks) =>
@@ -384,6 +387,7 @@ export const sweep = Effect.gen(function* () {
         row.ownerThreadId == null ? [] : [ThreadId.make(row.ownerThreadId)],
       );
       const latest = yield* ledger.worldForOpenHandoffs({
+        includeArchived: true,
         ...(rm.projectId === undefined ? {} : { projectId: rm.projectId }),
         extraThreadIds: [fresh.id, ...ownerIds],
       });

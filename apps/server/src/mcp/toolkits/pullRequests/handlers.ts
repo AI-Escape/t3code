@@ -1055,7 +1055,9 @@ const make = Effect.gen(function* () {
         // and unlinking it on ship was ~110 calls a day (usa-rs, 2026-10-30).
         const t4Ledger = yield* Effect.serviceOption(T4Ledger.T4Ledger);
         if (Option.isSome(t4Ledger)) {
-          const world = yield* t4Ledger.value.world().pipe(Effect.orElseSucceed(() => null));
+          const world = yield* t4Ledger.value
+            .world([thread])
+            .pipe(Effect.orElseSucceed(() => null));
           if (world !== null && t4Ledger.value.isReleaseManager(world, thread)) {
             return {
               ...target,
@@ -1677,7 +1679,9 @@ const make = Effect.gen(function* () {
         // t4 fork: only a release manager merges; an owner hands its green PR to one.
         const t4Ledger = yield* Effect.serviceOption(T4Ledger.T4Ledger);
         if (Option.isSome(t4Ledger)) {
-          const world = yield* t4Ledger.value.world().pipe(Effect.orElseSucceed(() => null));
+          const world = yield* t4Ledger.value
+            .world([thread])
+            .pipe(Effect.orElseSucceed(() => null));
           if (world === null || !t4Ledger.value.isReleaseManager(world, thread)) {
             return yield* new PullRequestForgeError({
               detail:
