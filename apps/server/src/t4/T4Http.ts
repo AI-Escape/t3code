@@ -21,6 +21,7 @@ import {
 } from "@t3tools/contracts";
 import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -33,6 +34,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
@@ -315,6 +317,18 @@ const decodeArtifactSyncBody = Schema.decodeUnknownOption(
     relPath: TrimmedNonEmptyString,
     sha256: TrimmedNonEmptyString,
     contentB64: Schema.String,
+  }),
+);
+// 32 MiB raw file base64-encodes to ~42.67 MiB; allow 48 MiB JSON body headroom on private-sync.
+const PRIVATE_SYNC_MAX_BODY_BYTES = 48 * 1024 * 1024;
+const decodePrivateSyncBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+    relPath: TrimmedNonEmptyString,
+    sha256: TrimmedNonEmptyString,
+    contentB64: Schema.String,
+    mode: Schema.optional(Schema.NullOr(NonNegativeFiniteInt)),
+    mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
 const decodePreviewPortLeaseBody = Schema.decodeUnknownOption(
@@ -823,6 +837,65 @@ export const layer = Layer.mergeAll(
             }),
         }),
       );
+      if ("error" in result) return json({ error: result.error }, result.status);
+      return json(result);
+    }),
+  ),
+
+  route("POST", "/api/t4/internal/private-sync", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const contentLength = Number(request.headers["content-length"] ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > PRIVATE_SYNC_MAX_BODY_BYTES) {
+        return json({ error: "private-sync payload too large" }, 413);
+      }
+      const parsedJson = yield* request.json.pipe(
+        Effect.provideService(
+          HttpServerRequest.MaxBodySize,
+          ByteSize.bytes(PRIVATE_SYNC_MAX_BODY_BYTES),
+        ),
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catch((err) => {
+          const tooLarge =
+            HttpServerError.isHttpServerError(err) &&
+            err.reason._tag === "RequestParseError" &&
+            err.reason.reason === "BodyTooLarge";
+          return Effect.succeed({ ok: false as const, tooLarge });
+        }),
+      );
+      if (!parsedJson.ok) {
+        return parsedJson.tooLarge
+          ? json({ error: "private-sync payload too large" }, 413)
+          : json({ error: "invalid private-sync payload" }, 400);
+      }
+      const decoded = decodePrivateSyncBody(parsedJson.value);
+      if (Option.isNone(decoded)) return json({ error: "invalid private-sync payload" }, 400);
+      const body = decoded.value;
+      const result = yield* boxesOpt.value
+        .syncPrivateFromBox({
+          boxId: body.boxId,
+          relPath: body.relPath,
+          sha256: body.sha256,
+          contentB64: body.contentB64,
+          ...(body.mode !== undefined ? { mode: body.mode } : {}),
+          ...(body.mtimeMs !== undefined ? { mtimeMs: body.mtimeMs } : {}),
+        })
+        .pipe(
+          Effect.catchTags({
+            T4SessionBoxError: (err) =>
+              Effect.succeed({
+                error: err.message,
+                status:
+                  err.operation === "private-sync"
+                    ? (400 as const)
+                    : err.operation === "private-sync-too-large"
+                      ? (413 as const)
+                      : (500 as const),
+              }),
+          }),
+        );
       if ("error" in result) return json({ error: result.error }, result.status);
       return json(result);
     }),

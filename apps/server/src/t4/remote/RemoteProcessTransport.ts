@@ -309,6 +309,7 @@ export interface RemoteHealthResponse {
   readonly spotReclaimAt?: string | null;
   readonly bootstrapped?: boolean;
   readonly bootId?: string | null;
+  readonly privateSync?: boolean;
 }
 
 export interface RemoteBootstrapRequest {
@@ -318,6 +319,7 @@ export interface RemoteBootstrapRequest {
   readonly clientBundleB64?: string;
   readonly snapshotB64?: string;
   readonly artifactsBundleB64?: string;
+  readonly privateBundleB64?: string;
   readonly sharedHome?: Readonly<
     Record<string, { readonly contentB64: string; readonly sha256: string }>
   >;
@@ -331,6 +333,7 @@ export interface RemoteBootstrapResponse {
   readonly defaultsHash?: string;
   readonly hydratedSnapshot?: boolean;
   readonly restoredArtifacts?: boolean;
+  readonly restoredPrivate?: boolean;
 }
 
 export interface RemoteSecretsSyncRequest {

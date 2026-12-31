@@ -5527,4 +5527,304 @@ exit 0
         expect(delivered).toHaveLength(1);
       }),
   );
+
+  it.effect(
+    "persists ~/private/<issue>/ end-to-end across HTTP private-sync, hibernation replacement bootstrap, and pre-bake idle_poweroff 4h reaper pull (AI-807)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const clock = yield* Clock.Clock;
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-priv-int-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+
+        const agent1 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-priv-e2e",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-1-root"),
+            }),
+          ),
+          (a) => Effect.promise(() => a.close()),
+        );
+        const agent2 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-priv-e2e",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-2-root"),
+            }),
+          ),
+          (a) => Effect.promise(() => a.close()),
+        );
+        const agentPrebake = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-priv-prebake-e2e",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-prebake-root"),
+              omitPrivateSync: true,
+              initialBootstrapped: true,
+            }),
+          ),
+          (a) => Effect.promise(() => a.close()),
+        );
+
+        let launchIdx = 0;
+        const awsTerminated: Array<{ readonly boxId: string; readonly instanceId: string }> = [];
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: null,
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "on-demand",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: null,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: { lo: 10440, hi: 10445 },
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+
+        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          homeDir,
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+          awsDriver: {
+            launch: async () => {
+              launchIdx += 1;
+              const targetAgent = launchIdx === 1 ? agent1 : agent2;
+              return {
+                instanceId: `i-e2e-${launchIdx}`,
+                privateIp: "172.31.1.40",
+                directEndpoint: targetAgent.url,
+              };
+            },
+            start: async (input) => ({
+              instanceId: input.instanceId,
+              privateIp: "172.31.1.41",
+              directEndpoint:
+                input.boxId === "box-priv-prebake-e2e" ? agentPrebake.url : agent1.url,
+            }),
+            stop: async () => {},
+            terminate: async (input) => {
+              awsTerminated.push(input);
+            },
+            describe: async () => ({ state: "stopped", privateIp: "172.31.1.40" }),
+          },
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        const layerConfig = ServerConfig.layerTest(tmp, {
+          prefix: "t4-sb-priv-int-auth-",
+        }).pipe(Layer.provide(layerNode));
+        const layerAuth = EnvironmentAuth.layer.pipe(
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(
+            ServerSecretStore.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
+          ),
+          Layer.provide(ServerEnvironment.layerIdentity),
+          Layer.provide(layerConfig),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(layerNode),
+        );
+
+        const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+        const services = yield* Layer.build(
+          Layer.mergeAll(managerLayer, layerAuth, layerNode, Layer.succeed(Clock.Clock, clock)),
+        );
+        const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+        const session = yield* auth.issueSession({
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        });
+        const call = (method: "GET" | "POST", path: string, body?: unknown) =>
+          Effect.promise(() =>
+            handler(
+              new Request(`http://t4.local${path}`, {
+                method,
+                headers: {
+                  authorization: `Bearer ${session.token}`,
+                  ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                },
+                ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+              }),
+              Context.makeUnsafe(services.mapUnsafe),
+            ),
+          );
+
+        const store = Context.get(services, T4SessionBoxStore.T4SessionBoxStore);
+        const mgr = Context.get(services, T4SessionBoxManager.T4SessionBoxManager);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const shaOf = (buf: Buffer) => NodeCrypto.createHash("sha256").update(buf).digest("hex");
+
+        // 1. Seed hibernated box -> wake -> sync ~/private via HTTP endpoint.
+        yield* store.upsertBox({
+          boxId: "box-priv-e2e",
+          threadId: "t-priv-e2e",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/ai-807-e2e",
+          branch: "feat/ai-807-e2e",
+          instanceId: null,
+          privateIp: null,
+          directEndpoint: null,
+          az: null,
+          instanceType: null,
+          pricingMode: "on-demand",
+          state: "hibernated",
+          lastActiveAt: nowIso,
+          stoppedAt: null,
+          hibernatedAt: nowIso,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        yield* mgr.ensureBoxReady("box-priv-e2e");
+
+        const tokensBuf = Buffer.from('{"count":42}\n', "utf8");
+        const scriptBuf = Buffer.from("#!/bin/sh\necho applied\n", "utf8");
+        const syncTokens = yield* call("POST", "/api/t4/internal/private-sync", {
+          boxId: "box-priv-e2e",
+          relPath: "AI-807/tokens.json",
+          sha256: shaOf(tokensBuf),
+          contentB64: tokensBuf.toString("base64"),
+          mode: 0o644,
+          mtimeMs: BASE_TIME_MS,
+        });
+        expect(syncTokens.status).toBe(200);
+
+        const syncScript = yield* call("POST", "/api/t4/internal/private-sync", {
+          boxId: "box-priv-e2e",
+          relPath: "AI-807/winco_apply.sh",
+          sha256: shaOf(scriptBuf),
+          contentB64: scriptBuf.toString("base64"),
+          mode: 0o755,
+          mtimeMs: BASE_TIME_MS,
+        });
+        expect(syncScript.status).toBe(200);
+
+        const syncForbidden = yield* call("POST", "/api/t4/internal/private-sync", {
+          boxId: "box-priv-e2e",
+          relPath: "AI-807/.env",
+          sha256: shaOf(tokensBuf),
+          contentB64: tokensBuf.toString("base64"),
+        });
+        expect(syncForbidden.status).toBe(400);
+
+        // 2. Hibernate -> wake on replacement box -> privateBundleB64 hydrates ~/private with strict modes!
+        expect(yield* mgr.hibernateBox("box-priv-e2e")).toEqual({ ok: true });
+        expect((yield* store.getByBoxId("box-priv-e2e"))?.state).toBe("hibernated");
+        yield* mgr.ensureBoxReady("box-priv-e2e");
+        expect(agent2.state.bootstraps).toHaveLength(1);
+        expect(agent2.state.bootstraps[0]?.privateBundleB64).toBeTruthy();
+        const hydratedTokens = NodePath.join(
+          agent2.state.fsRoot,
+          "home",
+          "max",
+          "private",
+          "AI-807",
+          "tokens.json",
+        );
+        const hydratedScript = NodePath.join(
+          agent2.state.fsRoot,
+          "home",
+          "max",
+          "private",
+          "AI-807",
+          "winco_apply.sh",
+        );
+        expect(NodeFS.readFileSync(hydratedTokens, "utf8")).toBe('{"count":42}\n');
+        expect(NodeFS.lstatSync(hydratedTokens).mode & 0o777).toBe(0o600);
+        expect(NodeFS.readFileSync(hydratedScript, "utf8")).toBe("#!/bin/sh\necho applied\n");
+        expect(NodeFS.lstatSync(hydratedScript).mode & 0o777).toBe(0o700);
+        expect(NodeFS.lstatSync(NodePath.dirname(hydratedTokens)).mode & 0o777).toBe(0o700);
+
+        // 3. Pre-bake box receives idle_poweroff via HTTP box-event -> 4h reaper wakes without /bootstrap,
+        //    pulls unsynced ~/private file onto mserv, and hibernates!
+        const prebakeSnapPath = NodePath.join(cfg.snapshotDir, "box-priv-prebake-e2e.tar.zst");
+        NodeFS.mkdirSync(cfg.snapshotDir, { recursive: true });
+        const prebakeSnap = Buffer.from("prebake-snap", "utf8");
+        NodeFS.writeFileSync(prebakeSnapPath, prebakeSnap);
+        agentPrebake.writePrivateFile("AI-807/local-only.json", '{"rescued":true}\n', {
+          mode: 0o644,
+          mtimeMs: BASE_TIME_MS,
+        });
+        yield* store.upsertBox({
+          boxId: "box-priv-prebake-e2e",
+          threadId: "t-priv-prebake-e2e",
+          projectId: "p-1",
+          worktreePath: "/t3/worktrees/ai-807-prebake",
+          branch: "feat/ai-807-prebake",
+          instanceId: "i-prebake-e2e",
+          privateIp: "172.31.1.41",
+          directEndpoint: agentPrebake.url,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: nowIso,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: prebakeSnapPath,
+          snapshotSha256: shaOf(prebakeSnap),
+          snapshotCreatedAt: nowIso,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+
+        const idleEv = yield* call("POST", "/api/t4/internal/box-event", {
+          boxId: "box-priv-prebake-e2e",
+          event: "idle_poweroff",
+        });
+        expect(idleEv.status).toBe(202);
+        yield* mgr.drainBoxEvents();
+        expect((yield* store.getByBoxId("box-priv-prebake-e2e"))?.state).toBe("stopped");
+
+        const reaped = yield* mgr.reap({ nowMs: BASE_TIME_MS + 5 * 3_600_000 });
+        expect(reaped.hibernated).toContain("box-priv-prebake-e2e");
+        expect(agentPrebake.state.bootstraps).toHaveLength(0);
+        const rescuedPath = NodePath.join(homeDir, "private", "AI-807", "local-only.json");
+        expect(NodeFS.readFileSync(rescuedPath, "utf8")).toBe('{"rescued":true}\n');
+        expect(NodeFS.lstatSync(rescuedPath).mode & 0o777).toBe(0o600);
+        expect(NodeFS.lstatSync(NodePath.dirname(rescuedPath)).mode & 0o777).toBe(0o700);
+        expect(awsTerminated).toContainEqual({
+          boxId: "box-priv-prebake-e2e",
+          instanceId: "i-prebake-e2e",
+        });
+      }),
+  );
 });
