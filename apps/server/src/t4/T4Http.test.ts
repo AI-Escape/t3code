@@ -42,6 +42,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
@@ -4154,5 +4155,192 @@ it.effect(
       expect(body.threadId).toBe(threadId);
       expect(body.title).toBe("Session box review durability");
       expect(body.issues).toEqual(["USA-6166", "AI-805"]);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/internal/devbox-job and GET /api/t4/internal/devbox-job/:jobId/fetch enforce operate auth, validate payloads, strip spoofed fields, and stream archive headers (AI-766)",
+  () =>
+    Effect.gen(function* () {
+      let lastJobInput: T4SessionBoxManager.DevboxJobInput | null = null;
+      let nextJobResult: T4SessionBoxManager.DevboxJobHttpResult = {
+        status: 200,
+        body: { ok: true, state: "queued", activeJobs: 6, maxJobs: 6 },
+      };
+      let lastFetchInput: { readonly boxId: string; readonly jobId: string } | null = null;
+      let nextFetchResult: T4SessionBoxManager.DevboxJobFetchResult = {
+        ok: true,
+        format: "zstd",
+        size: 11,
+        stream: Stream.fromIterable([new TextEncoder().encode("archive-bin")]),
+      };
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: (request) => {
+              const auth = request.headers.authorization;
+              if (auth === "Bearer operate") {
+                return Effect.succeed({
+                  sessionId: AuthSessionId.make("box-agent"),
+                  subject: "box-agent",
+                  method: "bearer-access-token",
+                  scopes: [AuthOrchestrationOperateScope],
+                });
+              }
+              if (auth === "Bearer readonly") {
+                return Effect.succeed({
+                  sessionId: AuthSessionId.make("reader"),
+                  subject: "reader",
+                  method: "bearer-access-token",
+                  scopes: [AuthOrchestrationReadScope],
+                });
+              }
+              return Effect.fail({ _tag: "Unauthorized" } as never);
+            },
+          }),
+          Layer.mock(T4SessionBoxManager.T4SessionBoxManager)({
+            getConfig: () =>
+              ({}) as ReturnType<T4SessionBoxManager.T4SessionBoxManager["Service"]["getConfig"]>,
+            isProjectOptedIn: () => true,
+            targetForRunningBox: () => null,
+            setThreadActivityChecker: () => {},
+            spawnNodeChildProcess: (() => {
+              throw new Error("unused");
+            }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
+            handleDevboxJob: (input) => {
+              lastJobInput = input;
+              return Effect.succeed(nextJobResult);
+            },
+            openDevboxJobFetch: (input) => {
+              lastFetchInput = input;
+              return Effect.succeed(nextFetchResult);
+            },
+          }),
+        ),
+      );
+
+      const send = (req: Request) =>
+        Effect.promise(() => handler(req, Context.makeUnsafe(services.mapUnsafe)));
+
+      // Auth checks: 401 without token, 403 with read-only scope.
+      expect(
+        (yield* send(
+          new Request("http://t4.local/api/t4/internal/devbox-job", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ boxId: "box-1", action: "list" }),
+          }),
+        )).status,
+      ).toBe(401);
+      expect(
+        (yield* send(
+          new Request("http://t4.local/api/t4/internal/devbox-job", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer readonly",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ boxId: "box-1", action: "list" }),
+          }),
+        )).status,
+      ).toBe(403);
+      expect(
+        (yield* send(
+          new Request("http://t4.local/api/t4/internal/devbox-job/abcdef012345/fetch?boxId=box-1", {
+            headers: { authorization: "Bearer readonly" },
+          }),
+        )).status,
+      ).toBe(403);
+
+      // Invalid action returns 400 before calling manager.
+      expect(
+        (yield* send(
+          new Request("http://t4.local/api/t4/internal/devbox-job", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer operate",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ boxId: "box-1", action: "shell" }),
+          }),
+        )).status,
+      ).toBe(400);
+      expect(lastJobInput).toBeNull();
+
+      // Valid POST strips spoofed fields, tolerates null optionals, and returns service status + JSON.
+      const okPost = yield* send(
+        new Request("http://t4.local/api/t4/internal/devbox-job", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer operate",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            boxId: "box-1",
+            action: "start",
+            sshPublicKey:
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+            cpus: 16,
+            cwd: null,
+            threadId: "spoofed-thread",
+            worktree: "/etc",
+            repo: "evil",
+            client: "other",
+          }),
+        }),
+      );
+      expect(okPost.status).toBe(200);
+      expect(yield* Effect.promise(() => okPost.json())).toEqual({
+        ok: true,
+        state: "queued",
+        activeJobs: 6,
+        maxJobs: 6,
+      });
+      expect(lastJobInput).toEqual({
+        boxId: "box-1",
+        action: "start",
+        sshPublicKey:
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        cpus: 16,
+      });
+
+      nextJobResult = { status: 404, body: { ok: false, error: "session box not found" } };
+      const notFoundPost = yield* send(
+        new Request("http://t4.local/api/t4/internal/devbox-job", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer operate",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ boxId: "box-missing", action: "list" }),
+        }),
+      );
+      expect(notFoundPost.status).toBe(404);
+
+      // GET fetch streams bytes + headers cleanly and maps error statuses.
+      const fetchOk = yield* send(
+        new Request("http://t4.local/api/t4/internal/devbox-job/abcdef012345/fetch?boxId=box-1", {
+          headers: { authorization: "Bearer operate" },
+        }),
+      );
+      expect(fetchOk.status).toBe(200);
+      expect(fetchOk.headers.get("content-type")).toBe("application/octet-stream");
+      expect(fetchOk.headers.get("content-length")).toBe("11");
+      expect(fetchOk.headers.get("x-job-archive-format")).toBe("zstd");
+      expect(yield* Effect.promise(() => fetchOk.text())).toBe("archive-bin");
+      expect(lastFetchInput).toEqual({ boxId: "box-1", jobId: "abcdef012345" });
+
+      nextFetchResult = { ok: false, status: 403, error: "forbidden" };
+      const fetchDenied = yield* send(
+        new Request("http://t4.local/api/t4/internal/devbox-job/abcdef012345/fetch?boxId=box-2", {
+          headers: { authorization: "Bearer operate" },
+        }),
+      );
+      expect(fetchDenied.status).toBe(403);
     }),
 );

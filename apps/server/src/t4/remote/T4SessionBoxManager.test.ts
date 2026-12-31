@@ -22,7 +22,12 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it, vi } from "@effect/vitest";
-import { RunId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 
 import * as T4Sql from "../T4Sql.ts";
 import * as T4Store from "../T4Store.ts";
@@ -199,6 +204,7 @@ function buildManagerLayer(
     readonly config?: Partial<SessionBoxConfig>;
     readonly env?: NodeJS.ProcessEnv;
     readonly awsDriver?: T4SessionBoxManager.SessionBoxAwsDriver;
+    readonly devboxJobDriver?: T4SessionBoxManager.SessionBoxDevboxJobDriver;
     readonly previewProxyDriver?: T4SessionBoxManager.PreviewProxyDriver;
     readonly clientDir?: string;
     readonly healthPollIntervalMs?: number;
@@ -223,6 +229,9 @@ function buildManagerLayer(
       ...overrides.env,
     },
     awsDriver: overrides.awsDriver ?? fixture.awsDriver,
+    ...(overrides.devboxJobDriver !== undefined
+      ? { devboxJobDriver: overrides.devboxJobDriver }
+      : {}),
     previewProxyDriver: overrides.previewProxyDriver ?? fixture.previewProxyDriver,
     homeDir: fixture.homeDir,
     ...(overrides.clientDir !== undefined ? { clientDir: overrides.clientDir } : {}),
@@ -12080,6 +12089,847 @@ if (id === "i-camel") {
           yield* mgr.ensureBoxReady("box-idle-poweroff-wake");
           expect(agentIdleWake.state.bootstraps.at(-1)?.privateBundleB64).toBeUndefined();
           expect(NodeFS.readFileSync(idleUnsentPath, "utf8")).toBe("UNSENT\n");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "bootstrapEnv propagates T4_SESSION_BOX_JOBS_ENABLED, T4_SESSION_BOX_JOB_CPUS, and T4_SESSION_BOX_JOB_MAX_JOBS across disabled, devbox.json, devbox.mode, and env overrides with clamping (AI-766)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+        const runBootstrapCase = (opts: {
+          readonly boxId: string;
+          readonly repoName: string;
+          readonly env?: NodeJS.ProcessEnv;
+          readonly devboxJson?: Record<string, unknown>;
+          readonly devboxMode?: string;
+        }) =>
+          Effect.gen(function* () {
+            const f = yield* Effect.acquireRelease(
+              Effect.sync(() => makeFixture()),
+              (fixture) => Effect.sync(() => fixture.cleanup()),
+            );
+            const configDir = NodePath.join(f.homeDir, ".config", "t4");
+            NodeFS.mkdirSync(configDir, { recursive: true });
+            const devboxConfigPath = NodePath.join(configDir, "devbox.json");
+            if (opts.devboxJson !== undefined) {
+              NodeFS.writeFileSync(devboxConfigPath, JSON.stringify(opts.devboxJson), "utf8");
+            }
+            if (opts.devboxMode !== undefined) {
+              NodeFS.writeFileSync(
+                NodePath.join(configDir, "devbox.mode"),
+                opts.devboxMode,
+                "utf8",
+              );
+            }
+            const agent = yield* Effect.acquireRelease(
+              Effect.promise(() =>
+                startMockSessionAgent({
+                  boxId: opts.boxId,
+                  client: "usa-rs",
+                  publicKey: f.pair.publicKey,
+                  fsRoot: NodePath.join(f.tmp, `agent-${opts.boxId}`),
+                }),
+              ),
+              (started) => Effect.promise(() => started.close()),
+            );
+            f.agentByBoxId.set(opts.boxId, agent);
+            const layer = buildManagerLayer(f, {
+              env: {
+                HOME: f.homeDir,
+                T4_SESSION_BOX_DEVBOX_CONFIG: devboxConfigPath,
+                ...opts.env,
+              },
+            });
+            return yield* Effect.gen(function* () {
+              const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+              const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+              yield* store.upsertBox(
+                makeBoxRow({
+                  boxId: opts.boxId,
+                  threadId: `t-${opts.boxId}`,
+                  worktreePath: `/t3/worktrees/${opts.boxId}`,
+                  state: "provisioning",
+                  sessionMetadataJson: JSON.stringify({ repoName: opts.repoName }),
+                  lastActiveAt: nowIso,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                }),
+              );
+              yield* mgr.ensureBoxReady(opts.boxId);
+              return agent.state.bootstraps[0]?.env ?? {};
+            }).pipe(Effect.provide(layer));
+          });
+
+        // 1. Disabled by default when no devbox.json / devbox.mode / T4_DEVBOX is configured.
+        const disabledEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-disabled",
+          repoName: "usa-rs",
+        });
+        expect(disabledEnv).toMatchObject({
+          T4_SESSION_BOX_JOBS_ENABLED: "0",
+          T4_SESSION_BOX_JOB_CPUS: "16",
+          T4_SESSION_BOX_JOB_MAX_JOBS: "6",
+        });
+
+        // 2. Enabled via devbox.json with custom jobCpus/maxJobs and per-project opt-out.
+        const jsonConfig = {
+          enabled: true,
+          scope: "all",
+          jobCpus: 32,
+          maxJobs: 8,
+          projects: {
+            "usa-rs": { enabled: true },
+            "shopify-theme-v2": { enabled: false },
+          },
+        };
+        const enabledJsonEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-json-on",
+          repoName: "usa-rs",
+          devboxJson: jsonConfig,
+        });
+        expect(enabledJsonEnv).toMatchObject({
+          T4_SESSION_BOX_JOBS_ENABLED: "1",
+          T4_SESSION_BOX_JOB_CPUS: "32",
+          T4_SESSION_BOX_JOB_MAX_JOBS: "8",
+        });
+
+        const optedOutRepoEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-json-repo-off",
+          repoName: "shopify-theme-v2",
+          devboxJson: jsonConfig,
+        });
+        expect(optedOutRepoEnv).toMatchObject({
+          T4_SESSION_BOX_JOBS_ENABLED: "0",
+          T4_SESSION_BOX_JOB_CPUS: "32",
+          T4_SESSION_BOX_JOB_MAX_JOBS: "8",
+        });
+
+        // 3. Enabled via devbox.mode for listed project only.
+        const modeOnEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-mode-on",
+          repoName: "usa-rs",
+          devboxMode: "aws-opt-in\nprojects: usa-rs\n",
+        });
+        expect(modeOnEnv.T4_SESSION_BOX_JOBS_ENABLED).toBe("1");
+
+        const modeOffEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-mode-off",
+          repoName: "other-repo",
+          devboxMode: "aws-opt-in\nprojects: usa-rs\n",
+        });
+        expect(modeOffEnv.T4_SESSION_BOX_JOBS_ENABLED).toBe("0");
+
+        // 4. T4_DEVBOX env override + upper/lower clamping of CPUs (2..96) and maxJobs (1..50).
+        const clampedHighEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-clamp-hi",
+          repoName: "usa-rs",
+          env: {
+            T4_DEVBOX: "aws",
+            T4_DEVBOX_JOB_CPUS: "256",
+            T4_DEVBOX_MAX_JOBS: "99",
+          },
+        });
+        expect(clampedHighEnv).toMatchObject({
+          T4_SESSION_BOX_JOBS_ENABLED: "1",
+          T4_SESSION_BOX_JOB_CPUS: "96",
+          T4_SESSION_BOX_JOB_MAX_JOBS: "50",
+        });
+
+        const clampedLowEnv = yield* runBootstrapCase({
+          boxId: "box-jobs-clamp-lo",
+          repoName: "usa-rs",
+          env: {
+            T4_DEVBOX: "aws-opt-in",
+            T4_DEVBOX_JOB_CPUS: "1",
+            T4_DEVBOX_MAX_JOBS: "0",
+          },
+        });
+        expect(clampedLowEnv).toMatchObject({
+          T4_SESSION_BOX_JOBS_ENABLED: "1",
+          T4_SESSION_BOX_JOB_CPUS: "2",
+          T4_SESSION_BOX_JOB_MAX_JOBS: "1",
+        });
+      }),
+  );
+
+  it.effect(
+    "handleDevboxJob and openDevboxJobFetch validate inputs, enforce server-side fields, stream stdin to devboxBin, authorize fetch, reject symlinks, and mark fetched_by_box (AI-766)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const devboxStateDir = NodePath.join(f.tmp, "devbox-state");
+        const jobsDir = NodePath.join(devboxStateDir, "jobs");
+        NodeFS.mkdirSync(jobsDir, { recursive: true });
+
+        const driverCalls: Array<T4SessionBoxManager.DevboxJobDriverInput> = [];
+        let nextDriverResult: T4SessionBoxManager.DevboxJobDriverResult = {
+          ok: true,
+          state: "queued",
+          activeJobs: 6,
+          maxJobs: 6,
+        };
+
+        const layer = buildManagerLayer(f, {
+          env: {
+            HOME: f.homeDir,
+            T4_DEVBOX_STATE: devboxStateDir,
+          },
+          devboxJobDriver: async (input) => {
+            driverCalls.push(input);
+            return nextDriverResult;
+          },
+        });
+
+        const validPubKey =
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl job@box";
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-job-1",
+              threadId: "t-job-owner",
+              worktreePath: "/t3/worktrees/usa-3583",
+              state: "running",
+              sessionMetadataJson: JSON.stringify({ repoName: "usa-rs" }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-job-replacement",
+              threadId: "t-job-owner",
+              worktreePath: "/t3/worktrees/usa-3583",
+              state: "running",
+              sessionMetadataJson: JSON.stringify({ repoName: "usa-rs" }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-job-other",
+              threadId: "t-other-thread",
+              worktreePath: "/t3/worktrees/other",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-job-term",
+              threadId: "t-term",
+              worktreePath: "/t3/worktrees/term",
+              state: "terminated",
+              terminatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // 1. Unknown and terminated boxes return 404.
+          expect(
+            (yield* mgr.handleDevboxJob({ boxId: "box-missing", action: "list" })).status,
+          ).toBe(404);
+          expect(
+            (yield* mgr.handleDevboxJob({ boxId: "box-job-term", action: "list" })).status,
+          ).toBe(404);
+
+          // 2. Reject invalid sshPublicKey (RSA, newlines, CR, NUL, leading flags, missing).
+          for (const badKey of [
+            "",
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDf1234567890123456789012345678901234567890",
+            `${validPubKey}\ncommand="id"`,
+            `${validPubKey}\rcomment`,
+            `${validPubKey}\0null`,
+            `-o ProxyCommand=sh ${validPubKey}`,
+            `command="sh" ${validPubKey}`,
+          ]) {
+            const res = yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "start",
+              sshPublicKey: badKey,
+            });
+            expect(res.status).toBe(400);
+          }
+
+          // 3. Reject out-of-bounds numeric/array args & bad jobId.
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "start",
+              sshPublicKey: validPubKey,
+              cpus: 1,
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "start",
+              sshPublicKey: validPubKey,
+              cpus: 97,
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "start",
+              sshPublicKey: validPubKey,
+              diskGb: 19,
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "start",
+              sshPublicKey: validPubKey,
+              maxHours: 24.5,
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "start",
+              sshPublicKey: validPubKey,
+              cmd: Array.from({ length: 65 }, (_, i) => `arg-${i}`),
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "status",
+              jobId: "NOT-HEX-1234",
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "log",
+              jobId: "abcdef012345",
+              offset: -1,
+            })).status,
+          ).toBe(400);
+          expect(
+            (yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "log",
+              jobId: "abcdef012345",
+              maxBytes: 4_194_305,
+            })).status,
+          ).toBe(400);
+          expect(driverCalls).toHaveLength(0);
+
+          // 4. Forward all 8 actions with server-verified fields and correct timeouts (180s start, 30s others).
+          const startQueued = yield* mgr.handleDevboxJob({
+            boxId: "box-job-1",
+            action: "start",
+            sshPublicKey: validPubKey,
+            cpus: 32,
+            diskGb: 200,
+            maxHours: 4,
+            cmd: ["bash", "backend/api/data/usa3583_burst.sh", "two"],
+            cwd: "/t3/worktrees/usa-3583",
+          });
+          expect(startQueued).toEqual({
+            status: 200,
+            body: { ok: true, state: "queued", activeJobs: 6, maxJobs: 6 },
+          });
+          expect(driverCalls[0]).toEqual({
+            action: "start",
+            timeoutMs: 180_000,
+            payload: {
+              sshPublicKey: validPubKey,
+              cpus: 32,
+              diskGb: 200,
+              maxHours: 4,
+              cmd: ["bash", "backend/api/data/usa3583_burst.sh", "two"],
+              cwd: "/t3/worktrees/usa-3583",
+              boxId: "box-job-1",
+              threadId: "t-job-owner",
+              worktree: "/t3/worktrees/usa-3583",
+              repo: "usa-rs",
+              client: "usa-rs",
+            },
+          });
+
+          nextDriverResult = { ok: true, state: "running" };
+          for (const req of [
+            { boxId: "box-job-1", action: "status", jobId: "abcdef012345" },
+            { boxId: "box-job-1", action: "heartbeat", jobId: "abcdef012345" },
+            { boxId: "box-job-1", action: "started", jobId: "abcdef012345" },
+            { boxId: "box-job-1", action: "list" },
+            {
+              boxId: "box-job-1",
+              action: "log",
+              jobId: "abcdef012345",
+              offset: 128,
+              maxBytes: 65536,
+            },
+            {
+              boxId: "box-job-1",
+              action: "finish",
+              jobId: "abcdef012345",
+              exitCode: 0,
+              fetched: "worktree",
+            },
+            { boxId: "box-job-1", action: "cancel", jobId: "abcdef012345" },
+          ] as const) {
+            const res = yield* mgr.handleDevboxJob(req);
+            expect(res.status).toBe(200);
+            expect(driverCalls.at(-1)?.timeoutMs).toBe(30_000);
+            expect(driverCalls.at(-1)?.action).toBe(req.action);
+            expect(driverCalls.at(-1)?.payload).toMatchObject({
+              boxId: "box-job-1",
+              threadId: "t-job-owner",
+              worktree: "/t3/worktrees/usa-3583",
+              repo: "usa-rs",
+              client: "usa-rs",
+            });
+          }
+
+          // 5. Driver error status mapping (explicit status vs default 500).
+          nextDriverResult = { ok: false, status: 403, error: "not owner" };
+          expect(
+            yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "cancel",
+              jobId: "abcdef012345",
+            }),
+          ).toEqual({ status: 403, body: { ok: false, status: 403, error: "not owner" } });
+
+          nextDriverResult = { ok: false, error: "aws error" };
+          expect(
+            yield* mgr.handleDevboxJob({
+              boxId: "box-job-1",
+              action: "status",
+              jobId: "abcdef012345",
+            }),
+          ).toEqual({ status: 500, body: { ok: false, error: "aws error" } });
+
+          // 6. openDevboxJobFetch: streams zstd, allows same-thread replacement box, rejects cross-thread & symlinks, marks fetched_by_box.
+          const zstJobId = "112233445566";
+          const zstMetaPath = NodePath.join(jobsDir, `${zstJobId}.json`);
+          const zstBytes = Buffer.from("fake-zstd-archive-bytes-0123456789", "utf8");
+          NodeFS.writeFileSync(
+            zstMetaPath,
+            JSON.stringify({
+              key: zstJobId,
+              session_box_id: "box-job-1",
+              thread: "t-job-owner",
+            }),
+            "utf8",
+          );
+          NodeFS.writeFileSync(NodePath.join(jobsDir, `${zstJobId}.fetched.tar.zst`), zstBytes);
+
+          // Cross-thread box rejected with 403.
+          const crossRes = yield* mgr.openDevboxJobFetch({
+            boxId: "box-job-other",
+            jobId: zstJobId,
+          });
+          expect(crossRes).toMatchObject({ ok: false, status: 403 });
+
+          // Replacement box for the same thread succeeds and marks fetched_by_box after full drain.
+          const replacementOpen = yield* mgr.openDevboxJobFetch({
+            boxId: "box-job-replacement",
+            jobId: zstJobId,
+          });
+          expect(replacementOpen.ok).toBe(true);
+          if (replacementOpen.ok) {
+            expect(replacementOpen.format).toBe("zstd");
+            expect(replacementOpen.size).toBe(zstBytes.byteLength);
+            const chunks = yield* Stream.runCollect(replacementOpen.stream);
+            expect(Buffer.concat([...chunks])).toEqual(zstBytes);
+          }
+          const updatedMeta = JSON.parse(NodeFS.readFileSync(zstMetaPath, "utf8")) as Record<
+            string,
+            unknown
+          >;
+          expect(updatedMeta.fetched_by_box).toBe(true);
+          expect(updatedMeta.fetched_by_box_at).toBe(BASE_TIME_MS / 1000);
+
+          // Gzip fallback works too.
+          const gzJobId = "665544332211";
+          const gzBytes = Buffer.from("fake-gzip-archive-bytes", "utf8");
+          NodeFS.writeFileSync(
+            NodePath.join(jobsDir, `${gzJobId}.json`),
+            JSON.stringify({ key: gzJobId, session_box_id: "box-job-1", thread: "t-job-owner" }),
+            "utf8",
+          );
+          NodeFS.writeFileSync(NodePath.join(jobsDir, `${gzJobId}.fetched.tar.gz`), gzBytes);
+          const gzOpen = yield* mgr.openDevboxJobFetch({ boxId: "box-job-1", jobId: gzJobId });
+          expect(gzOpen.ok).toBe(true);
+          if (gzOpen.ok) {
+            expect(gzOpen.format).toBe("gzip");
+            const chunks = yield* Stream.runCollect(gzOpen.stream);
+            expect(Buffer.concat([...chunks])).toEqual(gzBytes);
+          }
+
+          // Symlink archive rejected with 403 (O_NOFOLLOW).
+          const symJobId = "aabbccddeeff";
+          const outsideSecret = NodePath.join(f.tmp, "outside-secret.txt");
+          NodeFS.writeFileSync(outsideSecret, "TOP-SECRET", "utf8");
+          NodeFS.writeFileSync(
+            NodePath.join(jobsDir, `${symJobId}.json`),
+            JSON.stringify({ key: symJobId, session_box_id: "box-job-1", thread: "t-job-owner" }),
+            "utf8",
+          );
+          NodeFS.symlinkSync(outsideSecret, NodePath.join(jobsDir, `${symJobId}.fetched.tar.zst`));
+          const symRes = yield* mgr.openDevboxJobFetch({ boxId: "box-job-1", jobId: symJobId });
+          expect(symRes).toMatchObject({ ok: false, status: 403 });
+
+          // Invalid traversal jobId rejected with 400; absent archive returns 404.
+          expect(
+            yield* mgr.openDevboxJobFetch({ boxId: "box-job-1", jobId: "../etc/passwd" }),
+          ).toMatchObject({ ok: false, status: 400 });
+          const emptyJobId = "001122334455";
+          NodeFS.writeFileSync(
+            NodePath.join(jobsDir, `${emptyJobId}.json`),
+            JSON.stringify({ key: emptyJobId, session_box_id: "box-job-1" }),
+            "utf8",
+          );
+          expect(
+            yield* mgr.openDevboxJobFetch({ boxId: "box-job-1", jobId: emptyJobId }),
+          ).toMatchObject({ ok: false, status: 404 });
+        }).pipe(Effect.provide(layer));
+
+        // 7. Default CLI driver passes only ["session-box-job", action] on argv and JSON on stdin.
+        const fakeDevbox = NodePath.join(f.tmp, "fake-devbox.mjs");
+        NodeFS.writeFileSync(
+          fakeDevbox,
+          [
+            `#!${process.execPath}`,
+            `import fs from "node:fs";`,
+            `const stdin = fs.readFileSync(0, "utf8");`,
+            `const payload = JSON.parse(stdin);`,
+            `process.stdout.write(JSON.stringify({ ok: true, argv: process.argv.slice(2), payload }));`,
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+        const cliLayer = buildManagerLayer(f, {
+          config: { devboxBin: fakeDevbox },
+          env: { HOME: f.homeDir, T4_DEVBOX_STATE: devboxStateDir },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-cli-stdin",
+              threadId: "t-cli-stdin",
+              worktreePath: "/t3/worktrees/cli-stdin",
+              state: "running",
+              sessionMetadataJson: JSON.stringify({ repoName: "usa-rs" }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const cliRes = yield* mgr.handleDevboxJob({
+            boxId: "box-cli-stdin",
+            action: "start",
+            sshPublicKey: validPubKey,
+            cpus: 16,
+            cmd: ["pytest", "-q"],
+          });
+          expect(cliRes.status).toBe(200);
+          expect(cliRes.body).toEqual({
+            ok: true,
+            argv: ["session-box-job", "start"],
+            payload: {
+              sshPublicKey: validPubKey,
+              cpus: 16,
+              cmd: ["pytest", "-q"],
+              boxId: "box-cli-stdin",
+              threadId: "t-cli-stdin",
+              worktree: "/t3/worktrees/cli-stdin",
+              repo: "usa-rs",
+              client: "usa-rs",
+            },
+          });
+        }).pipe(Effect.provide(cliLayer));
+      }),
+  );
+
+  it.effect(
+    "sweepSessionBoxInfraFailures terminates empty boxes and calls retryPreparation (never deliver) for workspace_preparation_failed threads with backoff and 3/30m cap, leaving post-setup threads unchanged (AI-766)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const agentNormal = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-post-setup",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-post-setup"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-post-setup", agentNormal);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+
+          // Seed: (1) setup-failed thread with empty pre-worktree box, (2) setup-failed thread whose box
+          // has a snapshot (must NOT be terminated), (3) normal post-setup thread with worktreePath !== null.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-setup-empty",
+              threadId: "t-setup-empty",
+              worktreePath: "/t3/worktrees/usa-setup-1",
+              instanceId: "i-setup-empty",
+              state: "error",
+              snapshotPath: null,
+              error: "Session box launch failed: VolumeInitializationLimitExceeded",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-setup-with-snap",
+              threadId: "t-setup-snap",
+              worktreePath: "/t3/worktrees/usa-setup-snap",
+              instanceId: "i-setup-snap",
+              state: "error",
+              snapshotPath: "/tmp/existing-snap.tar.zst",
+              error: "Session box launch failed",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-post-setup",
+              threadId: "t-post-setup",
+              worktreePath: "/t3/worktrees/usa-post-setup",
+              instanceId: "i-post-setup",
+              privateIp: "172.31.10.90",
+              directEndpoint: agentNormal.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const shells = new Map<string, T4SessionBoxManager.SessionBoxInfraFailureThreadShell>([
+            [
+              "t-setup-empty",
+              {
+                id: ThreadId.make("t-setup-empty"),
+                projectId:
+                  "p-1" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+                status: "failed",
+                activeRunId: null,
+                latestRunId: RunId.make("run-setup-empty-1"),
+                deletedAt: null,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                snoozedUntil: null,
+                latestRunCompletedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+                latestRunStopRequested: false,
+                lastError: "Workspace preparation failed",
+                lastErrorClass: null,
+                worktreePath: null,
+                updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+              },
+            ],
+            [
+              "t-setup-snap",
+              {
+                id: ThreadId.make("t-setup-snap"),
+                projectId:
+                  "p-1" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+                status: "failed",
+                activeRunId: null,
+                latestRunId: RunId.make("run-setup-snap-1"),
+                deletedAt: null,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                snoozedUntil: null,
+                latestRunCompletedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+                latestRunStopRequested: false,
+                lastError: "Workspace preparation failed",
+                lastErrorClass: null,
+                worktreePath: null,
+                updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+              },
+            ],
+            [
+              "t-post-setup",
+              {
+                id: ThreadId.make("t-post-setup"),
+                projectId:
+                  "p-1" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+                status: "failed",
+                activeRunId: null,
+                latestRunId: RunId.make("run-post-setup-1"),
+                deletedAt: null,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                snoozedUntil: null,
+                latestRunCompletedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+                latestRunStopRequested: false,
+                lastError: "Claude exited",
+                lastErrorClass: null,
+                worktreePath: "/t3/worktrees/usa-post-setup",
+                updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+              },
+            ],
+          ]);
+
+          const retriedCalls: Array<{
+            readonly commandId: string;
+            readonly threadId: string;
+            readonly runId: string;
+          }> = [];
+          const deliveredThreads: Array<string> = [];
+          let failRetryForEmpty = true;
+
+          const runSweep = (nowMs: number) =>
+            mgr.sweepSessionBoxInfraFailures({
+              nowMs,
+              getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
+              getLatestFailureInfo: (thread) =>
+                Effect.succeed(
+                  thread.worktreePath === null
+                    ? {
+                        code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+                        message: "Session box launch failed (VolumeInitializationLimitExceeded)",
+                      }
+                    : {
+                        code: "ERR_PROXY_TUNNEL",
+                        message: "API Error: ERR_PROXY_TUNNEL proxy refused the tunnel",
+                      },
+                ),
+              retryPreparation: (input) => {
+                retriedCalls.push(input);
+                if (input.threadId === "t-setup-empty" && failRetryForEmpty) {
+                  return Effect.fail(
+                    new T4SessionBoxManager.T4SessionBoxError({
+                      operation: "retry-prep",
+                      threadId: input.threadId,
+                      reason: "temporary orchestrator busy",
+                    }),
+                  );
+                }
+                return Effect.void;
+              },
+              deliver: (input) =>
+                Effect.sync(() => {
+                  deliveredThreads.push(input.target.id);
+                }),
+            });
+
+          // 1. First sweep:
+          // - t-setup-empty: terminates empty box (i-setup-empty), calls retryPreparation (fails -> releases lastRunId), never calls deliver.
+          // - t-setup-snap: does NOT terminate box (has snapshotPath), calls retryPreparation (succeeds), never calls deliver.
+          // - t-post-setup: heals + calls deliver (never retryPreparation or terminateBox).
+          const s1 = yield* runSweep(BASE_TIME_MS);
+          expect(s1.recovered.toSorted()).toEqual(["t-post-setup", "t-setup-snap"]);
+          expect(s1.failed).toEqual([
+            { threadId: "t-setup-empty", reason: "retry_preparation_failed" },
+          ]);
+          expect(deliveredThreads).toEqual(["t-post-setup"]);
+          expect(f.awsCalls).toContainEqual({
+            op: "terminate",
+            boxId: "box-setup-empty",
+            instanceId: "i-setup-empty",
+          });
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-setup-with-snap"),
+          ).toBe(false);
+          expect((yield* store.getByBoxId("box-setup-empty"))?.state).toBe("terminated");
+          expect((yield* store.getByBoxId("box-setup-with-snap"))?.state).toBe("error");
+
+          // 2. Backoff enforcement: 20s after attempt 1 (<45s backoff), t-setup-empty is skipped with backoff,
+          //    and t-setup-snap is deduped as already_retried_run.
+          const s2 = yield* runSweep(BASE_TIME_MS + 20_000);
+          expect(s2.skipped).toContainEqual({ threadId: "t-setup-empty", reason: "backoff" });
+          expect(s2.skipped).toContainEqual({
+            threadId: "t-setup-snap",
+            reason: "already_retried_run",
+          });
+
+          // 3. After 45s backoff: t-setup-empty retries attempt 2 even though box-setup-empty is already terminated!
+          const s3 = yield* runSweep(BASE_TIME_MS + 45_000);
+          expect(s3.failed).toEqual([
+            { threadId: "t-setup-empty", reason: "retry_preparation_failed" },
+          ]);
+          expect(retriedCalls.filter((c) => c.threadId === "t-setup-empty")).toHaveLength(2);
+          // Distinct commandId per attempt so Orchestrator CommandReceiptStore never dedups retries.
+          const emptyCmdIds = retriedCalls
+            .filter((c) => c.threadId === "t-setup-empty")
+            .map((c) => c.commandId);
+          expect(new Set(emptyCmdIds).size).toBe(2);
+
+          // 4. Before 120s backoff for attempt 3 -> skipped with backoff.
+          const s4 = yield* runSweep(BASE_TIME_MS + 45_000 + 60_000);
+          expect(s4.skipped).toContainEqual({ threadId: "t-setup-empty", reason: "backoff" });
+
+          // 5. After 120s backoff -> attempt 3 runs and succeeds; attempt 4 after a new failure hits 3/30m cap!
+          failRetryForEmpty = false;
+          const s5 = yield* runSweep(BASE_TIME_MS + 45_000 + 120_000);
+          expect(s5.recovered).toEqual(["t-setup-empty"]);
+          expect(deliveredThreads).toEqual(["t-post-setup"]);
+
+          // Simulate a 4th setup failure inside the same 30m window on a newly provisioned empty box.
+          const t4FailMs = BASE_TIME_MS + 45_000 + 125_000;
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-setup-empty-2",
+              threadId: "t-setup-empty",
+              worktreePath: "/t3/worktrees/usa-setup-1",
+              instanceId: "i-setup-empty-2",
+              state: "error",
+              snapshotPath: null,
+              error: "Session box launch failed",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          shells.set("t-setup-empty", {
+            ...shells.get("t-setup-empty")!,
+            latestRunCompletedAt: DateTime.makeUnsafe(t4FailMs),
+            updatedAt: DateTime.makeUnsafe(t4FailMs),
+          });
+          const s6 = yield* runSweep(t4FailMs + 180_000);
+          expect(s6.skipped).toContainEqual({ threadId: "t-setup-empty", reason: "rate_limited" });
+          expect(retriedCalls.filter((c) => c.threadId === "t-setup-empty")).toHaveLength(3);
+          expect(deliveredThreads).toEqual(["t-post-setup"]);
         }).pipe(Effect.provide(layer));
       }),
   );
