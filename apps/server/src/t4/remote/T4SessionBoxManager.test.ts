@@ -12930,6 +12930,149 @@ if (id === "i-camel") {
           expect(s6.skipped).toContainEqual({ threadId: "t-setup-empty", reason: "rate_limited" });
           expect(retriedCalls.filter((c) => c.threadId === "t-setup-empty")).toHaveLength(3);
           expect(deliveredThreads).toEqual(["t-post-setup"]);
+
+          // 6. Post-terminate re-check hazards: neither a transient getThreadShell failure nor a
+          //    temporary snooze after terminateBox may strand the setup-failed thread.
+          const postTermBaseMs = t4FailMs + 300_000;
+          const postTermIso = DateTime.formatIso(DateTime.makeUnsafe(postTermBaseMs));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-setup-lookup-glitch",
+              threadId: "t-setup-lookup-glitch",
+              worktreePath: "/t3/worktrees/usa-setup-lookup",
+              instanceId: "i-setup-lookup",
+              state: "error",
+              snapshotPath: null,
+              error: "Session box launch failed",
+              lastActiveAt: postTermIso,
+              createdAt: postTermIso,
+              updatedAt: postTermIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-setup-snooze-race",
+              threadId: "t-setup-snooze-race",
+              worktreePath: "/t3/worktrees/usa-setup-snooze",
+              instanceId: "i-setup-snooze",
+              state: "error",
+              snapshotPath: null,
+              error: "Session box launch failed",
+              lastActiveAt: postTermIso,
+              createdAt: postTermIso,
+              updatedAt: postTermIso,
+            }),
+          );
+          shells.set("t-setup-lookup-glitch", {
+            id: ThreadId.make("t-setup-lookup-glitch"),
+            projectId: "p-1" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+            status: "failed",
+            activeRunId: null,
+            latestRunId: RunId.make("run-setup-lookup-1"),
+            deletedAt: null,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            snoozedUntil: null,
+            latestRunCompletedAt: DateTime.makeUnsafe(postTermBaseMs - 20_000),
+            latestRunStopRequested: false,
+            lastError: "Workspace preparation failed",
+            lastErrorClass: null,
+            worktreePath: null,
+            updatedAt: DateTime.makeUnsafe(postTermBaseMs - 20_000),
+          });
+          shells.set("t-setup-snooze-race", {
+            id: ThreadId.make("t-setup-snooze-race"),
+            projectId: "p-1" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+            status: "failed",
+            activeRunId: null,
+            latestRunId: RunId.make("run-setup-snooze-1"),
+            deletedAt: null,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            snoozedUntil: null,
+            latestRunCompletedAt: DateTime.makeUnsafe(postTermBaseMs - 20_000),
+            latestRunStopRequested: false,
+            lastError: "Workspace preparation failed",
+            lastErrorClass: null,
+            worktreePath: null,
+            updatedAt: DateTime.makeUnsafe(postTermBaseMs - 20_000),
+          });
+
+          let lookupGlitchReads = 0;
+          let snoozeRaceReads = 0;
+          const snoozeUntil = DateTime.makeUnsafe(postTermBaseMs + 60_000);
+          const runRaceSweep = (nowMs: number) =>
+            mgr.sweepSessionBoxInfraFailures({
+              nowMs,
+              getThreadShell: (tid) => {
+                if (tid === "t-setup-lookup-glitch") {
+                  lookupGlitchReads += 1;
+                  if (lookupGlitchReads === 2) {
+                    return Effect.fail(
+                      new T4SessionBoxManager.T4SessionBoxError({
+                        operation: "lookup",
+                        threadId: tid,
+                        reason: "transient sqlite busy",
+                      }),
+                    );
+                  }
+                }
+                if (tid === "t-setup-snooze-race") {
+                  snoozeRaceReads += 1;
+                  const base = shells.get(tid)!;
+                  // Second read (right after terminateBox) observes a 60s snooze.
+                  if (snoozeRaceReads >= 2) {
+                    return Effect.succeed({ ...base, snoozedUntil: snoozeUntil });
+                  }
+                }
+                return Effect.succeed(shells.get(tid) ?? null);
+              },
+              getLatestFailureInfo: () =>
+                Effect.succeed({
+                  code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+                  message: "Session box launch failed (VolumeInitializationLimitExceeded)",
+                }),
+              retryPreparation: (input) =>
+                Effect.sync(() => {
+                  retriedCalls.push(input);
+                }),
+              deliver: (input) =>
+                Effect.sync(() => {
+                  deliveredThreads.push(input.target.id);
+                }),
+            });
+
+          // Both empty boxes get terminated and hit thread_changed_during_heal on the post-terminate re-check.
+          const race1 = yield* runRaceSweep(postTermBaseMs);
+          expect(race1.skipped).toContainEqual({
+            threadId: "t-setup-lookup-glitch",
+            reason: "thread_changed_during_heal",
+          });
+          expect(race1.skipped).toContainEqual({
+            threadId: "t-setup-snooze-race",
+            reason: "thread_changed_during_heal",
+          });
+          expect((yield* store.getByBoxId("box-setup-lookup-glitch"))?.state).toBe("terminated");
+          expect((yield* store.getByBoxId("box-setup-snooze-race"))?.state).toBe("terminated");
+
+          // At +50s: lookup-glitch recovers via retryPreparation (past 45s backoff); snooze-race stays skipped as snoozed.
+          const race2 = yield* runRaceSweep(postTermBaseMs + 50_000);
+          expect(race2.recovered).toEqual(["t-setup-lookup-glitch"]);
+          expect(race2.skipped).toContainEqual({
+            threadId: "t-setup-snooze-race",
+            reason: "snoozed",
+          });
+
+          // At +65s (snooze expired at +60s): snooze-race recovers cleanly via retryPreparation!
+          const race3 = yield* runRaceSweep(postTermBaseMs + 65_000);
+          expect(race3.recovered).toEqual(["t-setup-snooze-race"]);
+          expect(retriedCalls.filter((c) => c.threadId === "t-setup-lookup-glitch")).toHaveLength(
+            1,
+          );
+          expect(retriedCalls.filter((c) => c.threadId === "t-setup-snooze-race")).toHaveLength(1);
+          expect(deliveredThreads).toEqual(["t-post-setup"]);
         }).pipe(Effect.provide(layer));
       }),
   );

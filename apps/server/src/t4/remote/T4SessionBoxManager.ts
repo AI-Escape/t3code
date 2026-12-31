@@ -1196,7 +1196,7 @@ function runDevboxJobChildWithStdin(
       resolve(result);
     };
 
-    const terminateChild = () => {
+    const terminateChild = (reason: "timeout" | "overflow") => {
       try {
         child.kill("SIGTERM");
       } catch {
@@ -1209,6 +1209,22 @@ function runDevboxJobChildWithStdin(
           } catch {
             // Already exited.
           }
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(
+            reason === "timeout"
+              ? {
+                  ok: false,
+                  status: 504,
+                  error: `devbox session-box-job timed out after ${options.timeoutMs}ms`,
+                }
+              : {
+                  ok: false,
+                  status: 502,
+                  error: "devbox session-box-job output exceeded size limit",
+                },
+          );
         }, 2_000);
         killTimer.unref();
       }
@@ -1216,7 +1232,7 @@ function runDevboxJobChildWithStdin(
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      terminateChild();
+      terminateChild("timeout");
     }, options.timeoutMs);
     timeoutTimer.unref();
 
@@ -1224,7 +1240,7 @@ function runDevboxJobChildWithStdin(
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > DEVBOX_JOB_MAX_OUTPUT_BYTES) {
         outputOverflow = true;
-        terminateChild();
+        terminateChild("overflow");
         return;
       }
       stdoutChunks.push(chunk);
@@ -1460,7 +1476,9 @@ function validateDevboxJobActionPayload(
 type OpenDevboxJobArchiveSyncResult =
   | {
       readonly ok: true;
-      readonly fd: number;
+      readonly archivePath: string;
+      readonly dev: number;
+      readonly ino: number;
       readonly size: number;
       readonly format: "zstd" | "gzip";
       readonly metaPath: string;
@@ -1591,7 +1609,6 @@ function openDevboxJobArchiveSync(input: {
       const stat = NodeFS.fstatSync(fd);
       const realArchive = NodeFS.realpathSync(candidatePath);
       if (!stat.isFile() || NodePath.dirname(realArchive) !== realJobsDir) {
-        NodeFS.closeSync(fd);
         return {
           ok: false,
           status: 403,
@@ -1600,22 +1617,54 @@ function openDevboxJobArchiveSync(input: {
       }
       return {
         ok: true,
-        fd,
+        archivePath: realArchive,
+        dev: stat.dev,
+        ino: stat.ino,
         size: stat.size,
         format: candidate.format,
         metaPath,
       };
     } catch {
+      return { ok: false, status: 500, error: "failed to inspect job archive" };
+    } finally {
       try {
         NodeFS.closeSync(fd);
       } catch {
         // Already closed.
       }
-      return { ok: false, status: 500, error: "failed to inspect job archive" };
     }
   }
 
   return { ok: false, status: 404, error: "fetched archive not found" };
+}
+
+function openVerifiedDevboxJobArchiveFdSync(input: {
+  readonly archivePath: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+}): number {
+  const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+  const fd = NodeFS.openSync(input.archivePath, openFlags);
+  try {
+    const stat = NodeFS.fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.dev !== input.dev ||
+      stat.ino !== input.ino ||
+      stat.size !== input.size
+    ) {
+      throw new Error("job archive changed before streaming began");
+    }
+    return fd;
+  } catch (err) {
+    try {
+      NodeFS.closeSync(fd);
+    } catch {
+      // Already closed.
+    }
+    throw err;
+  }
 }
 
 function markDevboxJobFetchedSync(metaPath: string, nowMs: number): void {
@@ -12681,18 +12730,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       return opened;
     }
 
-    const fdToStream = opened.fd;
     const totalSize = opened.size;
     const metaPath = opened.metaPath;
-    let fdClosed = false;
-    const closeFd = () => {
-      if (fdClosed) return;
-      fdClosed = true;
-      try {
-        NodeFS.closeSync(fdToStream);
-      } catch {
-        // Already closed.
-      }
+    const archiveIdentity = {
+      archivePath: opened.archivePath,
+      dev: opened.dev,
+      ino: opened.ino,
+      size: opened.size,
     };
 
     const markFetched = withDevboxJobMetaLock(
@@ -12714,7 +12758,26 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
 
     const stream = Stream.unwrap(
-      Effect.acquireRelease(Effect.succeed(fdToStream), () => Effect.sync(closeFd)).pipe(
+      Effect.acquireRelease(
+        Effect.try({
+          try: () => openVerifiedDevboxJobArchiveFdSync(archiveIdentity),
+          catch: (cause) =>
+            new T4SessionBoxError({
+              operation: "devbox-job-fetch-open",
+              boxId: box.boxId,
+              reason: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
+        }),
+        (fd) =>
+          Effect.sync(() => {
+            try {
+              NodeFS.closeSync(fd);
+            } catch {
+              // Already closed.
+            }
+          }),
+      ).pipe(
         Effect.map((fd) =>
           Stream.unfold(0, (offset) => {
             if (offset >= totalSize) {
@@ -13059,6 +13122,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 freshShell.worktreePath !== null ||
                 freshShell.latestRunId !== latestRunId
               ) {
+                // Keep the thread sweepable when we already terminated its empty box (or on transient
+                // lookup/snooze/blocking skips) so it is never stranded without an active box row.
+                if (terminatedEmptyBox) {
+                  releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr, {
+                    pendingBoxTerminated: true,
+                    lastBoxId: box.boxId,
+                    lastBoxState: box.state,
+                    lastBoxError: box.error,
+                  });
+                } else if (
+                  freshShell === undefined ||
+                  (freshShell !== null &&
+                    (isSnoozed(freshShell, nowMs) || hasBlockingRuntimeRequest(freshShell)))
+                ) {
+                  releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr);
+                }
                 skipped.push({ threadId, reason: "thread_changed_during_heal" });
                 return;
               }
