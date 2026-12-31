@@ -114,10 +114,57 @@ export class RemoteSessionTransportError extends Schema.TaggedError<RemoteSessio
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
+  get isBoxNotBootstrapped(): boolean {
+    return this.status === 412 && this.reason.toLowerCase().includes("box_not_bootstrapped");
+  }
+
   override get message(): string {
     const statusSuffix = this.status !== undefined ? ` (HTTP ${this.status})` : "";
     return `Session box '${this.boxId}' ${this.operation} failed${statusSuffix}: ${this.reason}`;
   }
+}
+
+export function isBoxNotBootstrappedError(error: unknown): boolean {
+  const isRemoteTransportError = Schema.is(RemoteSessionTransportError);
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    if (isRemoteTransportError(current) && current.isBoxNotBootstrapped) {
+      return true;
+    }
+    if (typeof current !== "object") return false;
+    const obj = current as {
+      readonly _tag?: unknown;
+      readonly status?: unknown;
+      readonly reason?: unknown;
+      readonly cause?: unknown;
+    };
+    if (
+      obj._tag === "RemoteSessionTransportError" &&
+      obj.status === 412 &&
+      typeof obj.reason === "string" &&
+      obj.reason.toLowerCase().includes("box_not_bootstrapped")
+    ) {
+      return true;
+    }
+    if (
+      typeof obj.reason === "object" &&
+      obj.reason !== null &&
+      "cause" in obj.reason &&
+      (obj.reason as { readonly cause?: unknown }).cause !== undefined
+    ) {
+      current = (obj.reason as { readonly cause?: unknown }).cause;
+      continue;
+    }
+    if (obj.cause !== undefined) {
+      current = obj.cause;
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 export interface SessionBoxTarget {
@@ -164,6 +211,8 @@ export interface RemoteHealthResponse {
   readonly codexLoginEqualAt?: string | null;
   readonly lastActiveAt?: string | null;
   readonly spotReclaimAt?: string | null;
+  readonly bootstrapped?: boolean;
+  readonly bootId?: string | null;
 }
 
 export interface RemoteBootstrapRequest {
@@ -680,6 +729,11 @@ export interface RemoteStdioCallbacks {
   readonly onError: (error: Error) => void;
 }
 
+export interface RemoteStdioRetryOptions {
+  /** Called once on HTTP 412 `box_not_bootstrapped` from `/proc/spawn`; returns refreshed target to retry. */
+  readonly onNotBootstrapped?: () => Promise<SessionBoxTarget | null>;
+}
+
 /**
  * Low-level multiplexed process connection over `/proc/spawn` + `Upgrade: t4-stdio/1`.
  * Buffers stdin/resize/signal calls made before the upgrade completes so callers can
@@ -693,21 +747,25 @@ export class RemoteStdioConnection {
   private stdinClosed = false;
   private exited = false;
   private sigkillSent = false;
+  private preSpawnSignal: NodeJS.Signals | null = null;
   private intentionallyClosed = false;
   private unrefed = false;
   private readonly decoder = new StdioFrameDecoder();
-  private readonly target: SessionBoxTarget;
+  private target: SessionBoxTarget;
   private readonly spawnRequest: RemoteProcSpawnRequest;
   private readonly callbacks: RemoteStdioCallbacks;
+  private readonly retryOptions: RemoteStdioRetryOptions | undefined;
 
   constructor(
     target: SessionBoxTarget,
     spawnRequest: RemoteProcSpawnRequest,
     callbacks: RemoteStdioCallbacks,
+    retryOptions?: RemoteStdioRetryOptions,
   ) {
     this.target = target;
     this.spawnRequest = spawnRequest;
     this.callbacks = callbacks;
+    this.retryOptions = retryOptions;
   }
 
   get pid(): number | undefined {
@@ -742,11 +800,44 @@ export class RemoteStdioConnection {
 
   private async connect(): Promise<void> {
     try {
-      const { data } = await requestJson<RemoteProcSpawnResponse>(this.target, {
-        method: "POST",
-        path: "/proc/spawn",
-        body: this.spawnRequest,
-      });
+      let data: RemoteProcSpawnResponse;
+      try {
+        ({ data } = await requestJson<RemoteProcSpawnResponse>(this.target, {
+          method: "POST",
+          path: "/proc/spawn",
+          body: this.spawnRequest,
+        }));
+      } catch (err) {
+        const onNotBootstrapped = this.retryOptions?.onNotBootstrapped;
+        if (
+          !isBoxNotBootstrappedError(err) ||
+          onNotBootstrapped === undefined ||
+          this.exited ||
+          this.intentionallyClosed ||
+          this.preSpawnSignal !== null
+        ) {
+          throw err;
+        }
+        const refreshedTarget = await onNotBootstrapped();
+        if (this.exited || this.intentionallyClosed || this.preSpawnSignal !== null) {
+          if (!this.exited) {
+            this.finishExit(
+              null,
+              this.preSpawnSignal ?? (this.sigkillSent ? "SIGKILL" : "SIGTERM"),
+            );
+          }
+          return;
+        }
+        if (refreshedTarget === null) {
+          throw err;
+        }
+        this.target = refreshedTarget;
+        ({ data } = await requestJson<RemoteProcSpawnResponse>(this.target, {
+          method: "POST",
+          path: "/proc/spawn",
+          body: this.spawnRequest,
+        }));
+      }
       this.procId = data.procId;
       this.pidValue = data.pid;
 
@@ -877,6 +968,31 @@ export class RemoteStdioConnection {
     if (signal === "SIGKILL" || signal === "9") {
       this.sigkillSent = true;
     }
+    if (
+      this.procId === null &&
+      this.preSpawnSignal === null &&
+      (signal === "SIGTERM" ||
+        signal === "SIGKILL" ||
+        signal === "SIGINT" ||
+        signal === "SIGHUP" ||
+        signal === "SIGQUIT" ||
+        signal === "SIGABRT" ||
+        signal === "9" ||
+        signal === "15" ||
+        signal === "2" ||
+        signal === "1")
+    ) {
+      this.preSpawnSignal =
+        signal === "9"
+          ? "SIGKILL"
+          : signal === "15"
+            ? "SIGTERM"
+            : signal === "2"
+              ? "SIGINT"
+              : signal === "1"
+                ? "SIGHUP"
+                : (signal as NodeJS.Signals);
+    }
     if (this.socket !== null && !this.socket.destroyed) {
       this.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.SIGNAL, signal));
       return;
@@ -936,7 +1052,12 @@ export class RemoteNodeChildProcess extends NodeEvents.EventEmitter {
   private readonly connection: RemoteStdioConnection;
   private abortCleanup: (() => void) | undefined;
 
-  constructor(target: SessionBoxTarget, request: RemoteProcSpawnRequest, signal?: AbortSignal) {
+  constructor(
+    target: SessionBoxTarget,
+    request: RemoteProcSpawnRequest,
+    signal?: AbortSignal,
+    retryOptions?: RemoteStdioRetryOptions,
+  ) {
     super();
     this.stdout = new NodeStream.PassThrough();
     this.stderr = new NodeStream.PassThrough();
@@ -956,40 +1077,45 @@ export class RemoteNodeChildProcess extends NodeEvents.EventEmitter {
     });
     this.stdio = [this.stdin, this.stdout, this.stderr] as const;
 
-    this.connection = new RemoteStdioConnection(target, request, {
-      onSpawn: ({ pid }) => {
-        this.pid = pid;
-        this.emit("spawn");
+    this.connection = new RemoteStdioConnection(
+      target,
+      request,
+      {
+        onSpawn: ({ pid }) => {
+          this.pid = pid;
+          this.emit("spawn");
+        },
+        onStdout: (chunk) => {
+          this.stdout.write(chunk);
+        },
+        onStderr: (chunk) => {
+          this.stderr.write(chunk);
+        },
+        onExit: (code, exitSignal) => {
+          this.abortCleanup?.();
+          this.exitCode = code;
+          this.signalCode = exitSignal;
+          this.stdout.end();
+          this.stderr.end();
+          this.emit("exit", code, exitSignal);
+          this.emit("close", code, exitSignal);
+        },
+        onError: (err) => {
+          this.abortCleanup?.();
+          if (this.exitCode === null && this.signalCode === null) {
+            this.exitCode = 1;
+          }
+          this.stdout.end();
+          this.stderr.end();
+          if (this.listenerCount("error") > 0) {
+            this.emit("error", err);
+          }
+          this.emit("exit", this.exitCode, this.signalCode);
+          this.emit("close", this.exitCode, this.signalCode);
+        },
       },
-      onStdout: (chunk) => {
-        this.stdout.write(chunk);
-      },
-      onStderr: (chunk) => {
-        this.stderr.write(chunk);
-      },
-      onExit: (code, exitSignal) => {
-        this.abortCleanup?.();
-        this.exitCode = code;
-        this.signalCode = exitSignal;
-        this.stdout.end();
-        this.stderr.end();
-        this.emit("exit", code, exitSignal);
-        this.emit("close", code, exitSignal);
-      },
-      onError: (err) => {
-        this.abortCleanup?.();
-        if (this.exitCode === null && this.signalCode === null) {
-          this.exitCode = 1;
-        }
-        this.stdout.end();
-        this.stderr.end();
-        if (this.listenerCount("error") > 0) {
-          this.emit("error", err);
-        }
-        this.emit("exit", this.exitCode, this.signalCode);
-        this.emit("close", this.exitCode, this.signalCode);
-      },
-    });
+      retryOptions,
+    );
 
     if (signal !== undefined) {
       if (signal.aborted) {
@@ -1040,8 +1166,9 @@ export function spawnRemoteNodeChildProcess(
   target: SessionBoxTarget,
   request: RemoteProcSpawnRequest,
   signal?: AbortSignal,
+  retryOptions?: RemoteStdioRetryOptions,
 ): RemoteNodeChildProcess {
-  return new RemoteNodeChildProcess(target, request, signal);
+  return new RemoteNodeChildProcess(target, request, signal, retryOptions);
 }
 
 /**
