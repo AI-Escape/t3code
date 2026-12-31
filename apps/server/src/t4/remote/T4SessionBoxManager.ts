@@ -2713,7 +2713,7 @@ export class T4SessionBoxManager extends Context.Service<
     >(
       options: SweepSpotReclaimResumesOptions<TThread>,
     ) => Effect.Effect<SweepSpotReclaimResumesResult>;
-    readonly remoteSecretsDir: string;
+    readonly remoteSecretsDir?: string;
     readonly stageInboundAttachments: (
       threadId: string,
       localPaths: ReadonlyArray<string>,
