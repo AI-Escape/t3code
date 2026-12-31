@@ -2689,6 +2689,7 @@ it.effect(
 
       // Read-only token is rejected with 403.
       expect((yield* post("/api/t4/usage/ingest", {}, "read")).status).toBe(403);
+      expect((yield* post("/api/t4/usage/ingest-delta", {}, "read")).status).toBe(403);
       expect((yield* post("/api/t4/cold-archive/rehearse", {}, "read")).status).toBe(403);
 
       // Invalid ingest payload returns 400.
@@ -2696,8 +2697,15 @@ it.effect(
         (yield* post("/api/t4/usage/ingest", { sourceKey: "", provider: "claude", records: [] }))
           .status,
       ).toBe(400);
+      expect(
+        (yield* post("/api/t4/usage/ingest-delta", {
+          sourceKey: "",
+          provider: "claude",
+          records: [],
+        })).status,
+      ).toBe(400);
 
-      // Valid ingest payload forwards normalized UsageRecord[] to T4Usage.ingestUsage.
+      // Valid ingest payload forwards normalized UsageRecord[] to T4Usage.ingestUsage in replace mode.
       const okIngest = yield* post("/api/t4/usage/ingest", {
         sourceKey: "box-7/session-1",
         provider: "claude",
@@ -2726,7 +2734,40 @@ it.effect(
         inserted: 1,
       });
       expect(ingested).toHaveLength(1);
+      expect(ingested[0]?.mode).toBe("replace");
       expect(ingested[0]?.records[0]?.totals.uncachedInputTokens).toBe(100);
+
+      // Valid ingest-delta payload forwards normalized UsageRecord[] in append mode.
+      const okDelta = yield* post("/api/t4/usage/ingest-delta", {
+        sourceKey: "box-7/session-1",
+        provider: "claude",
+        records: [
+          {
+            sessionId: "sess-1",
+            timestampMs: 1797789905000,
+            model: "claude-opus-5-5",
+            totals: {
+              uncachedInputTokens: 25,
+              cachedInputTokens: 0,
+              cacheCreationTokens: 0,
+              outputTokens: 15,
+              reasoningTokens: 0,
+            },
+            speed: "standard",
+            dedupeKey: "k2",
+          },
+        ],
+      });
+      expect(okDelta.status).toBe(200);
+      expect(yield* Effect.promise(() => okDelta.json())).toEqual({
+        ok: true,
+        sourcePath: "remote:box-7/session-1",
+        provider: "claude",
+        inserted: 1,
+      });
+      expect(ingested).toHaveLength(2);
+      expect(ingested[1]?.mode).toBe("append");
+      expect(ingested[1]?.records[0]?.dedupeKey).toBe("k2");
 
       // Cold archive rehearse returns structured summary.
       const okRehearse = yield* post("/api/t4/cold-archive/rehearse", { days: 14, limit: 10 });

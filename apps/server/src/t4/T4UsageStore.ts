@@ -11,6 +11,7 @@ import * as NodeWorkerThreads from "node:worker_threads";
 import type { UsageProviderKind } from "@t3tools/contracts";
 import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
 
+import { mergeUsageCopies } from "../usage/usageAggregation.ts";
 import type { CachedFile } from "../usage/usageScanCache.ts";
 import type { TranscriptParsePosition } from "../usage/usageTranscriptReader.ts";
 
@@ -18,11 +19,23 @@ export const USAGE_DB_FILE_NAME = "t4-usage.sqlite";
 export const LEGACY_SCOPED_CACHE_FILE_NAME = "t4-usage-scan-cache-v1.json";
 export const USAGE_LEDGER_SCHEMA_VERSION = "1";
 export const USAGE_LEDGER_CACHE_VERSION = "21";
+export const DEDUPE_COMPACTED_META_KEY = "dedupe_compacted_v1";
 
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 const READ_BATCH_SIZE = 4_000;
+const DEFAULT_COMPACT_BATCH_FILES = 25;
+const DEFAULT_COMPACT_VACUUM_PAGES = 200;
 
 export type UsageFileOrigin = "local-scan" | "remote-ingest" | "cwd-probe";
+export type IngestRemoteMode = "replace" | "append";
+
+export interface UsageCompactionBatchResult {
+  readonly done: boolean;
+  readonly filesScanned: number;
+  readonly filesCompacted: number;
+  readonly rowsRemoved: number;
+  readonly vacuumed: boolean;
+}
 
 export interface UsageFileMeta {
   readonly path: string;
@@ -271,6 +284,144 @@ function shouldMigrateLegacyJson(dbPath: string, legacyJsonPath: string): boolea
   }
 }
 
+function normalizeForStore(record: UsageRecord): UsageRecord {
+  const cacheCreation1hTokens = Math.trunc(record.cacheCreation1hTokens ?? 0);
+  const modelCalls = Math.max(1, Math.trunc(record.modelCalls ?? 1));
+  const reportedCostUsd =
+    typeof record.reportedCostUsd === "number" && Number.isFinite(record.reportedCostUsd)
+      ? record.reportedCostUsd
+      : null;
+  return {
+    provider: record.provider,
+    timestampMs: Math.trunc(record.timestampMs),
+    model: record.model,
+    ...(record.rateModel !== undefined ? { rateModel: record.rateModel } : {}),
+    sessionId: record.sessionId,
+    totals: {
+      uncachedInputTokens: Math.trunc(record.totals.uncachedInputTokens),
+      cachedInputTokens: Math.trunc(record.totals.cachedInputTokens),
+      cacheCreationTokens: Math.trunc(record.totals.cacheCreationTokens),
+      outputTokens: Math.trunc(record.totals.outputTokens),
+      reasoningTokens: Math.trunc(record.totals.reasoningTokens),
+    },
+    ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
+    reportedCostUsd,
+    speed: SPEEDS.includes(record.speed) ? record.speed : "standard",
+    ...(modelCalls > 1 ? { modelCalls } : {}),
+    ...(record.unresolvedServiceTierTurnId !== undefined
+      ? { unresolvedServiceTierTurnId: record.unresolvedServiceTierTurnId }
+      : {}),
+    dedupeKey: record.dedupeKey ?? null,
+  };
+}
+
+function usageRecordsEqual(a: UsageRecord, b: UsageRecord): boolean {
+  const costA =
+    typeof a.reportedCostUsd === "number" && Number.isFinite(a.reportedCostUsd)
+      ? a.reportedCostUsd
+      : null;
+  const costB =
+    typeof b.reportedCostUsd === "number" && Number.isFinite(b.reportedCostUsd)
+      ? b.reportedCostUsd
+      : null;
+  return (
+    a.provider === b.provider &&
+    a.sessionId === b.sessionId &&
+    Math.trunc(a.timestampMs) === Math.trunc(b.timestampMs) &&
+    a.model === b.model &&
+    (a.rateModel ?? null) === (b.rateModel ?? null) &&
+    Math.trunc(a.totals.uncachedInputTokens) === Math.trunc(b.totals.uncachedInputTokens) &&
+    Math.trunc(a.totals.cachedInputTokens) === Math.trunc(b.totals.cachedInputTokens) &&
+    Math.trunc(a.totals.cacheCreationTokens) === Math.trunc(b.totals.cacheCreationTokens) &&
+    Math.trunc(a.cacheCreation1hTokens ?? 0) === Math.trunc(b.cacheCreation1hTokens ?? 0) &&
+    Math.trunc(a.totals.outputTokens) === Math.trunc(b.totals.outputTokens) &&
+    Math.trunc(a.totals.reasoningTokens) === Math.trunc(b.totals.reasoningTokens) &&
+    (a.dedupeKey ?? null) === (b.dedupeKey ?? null) &&
+    costA === costB &&
+    speedToInt(a.speed) === speedToInt(b.speed) &&
+    (a.unresolvedServiceTierTurnId ?? null) === (b.unresolvedServiceTierTurnId ?? null) &&
+    Math.max(1, Math.trunc(a.modelCalls ?? 1)) === Math.max(1, Math.trunc(b.modelCalls ?? 1))
+  );
+}
+
+/** Collapse duplicate non-null dedupeKey copies before persisting so streaming chunks stay 1 row/key. */
+function collapseUsageRecords(records: readonly UsageRecord[]): UsageRecord[] {
+  const out: UsageRecord[] = [];
+  const keyedIndex = new Map<string, number>();
+  for (const raw of records) {
+    const rec = normalizeForStore(raw);
+    if (rec.dedupeKey === null) {
+      out.push(rec);
+      continue;
+    }
+    const existingIdx = keyedIndex.get(rec.dedupeKey);
+    if (existingIdx === undefined) {
+      keyedIndex.set(rec.dedupeKey, out.length);
+      out.push(rec);
+    } else {
+      out[existingIdx] = mergeUsageCopies(out[existingIdx]!, rec);
+    }
+  }
+  return out;
+}
+
+type CompactionState =
+  | {
+      readonly phase: "scan";
+      readonly cursor: string;
+      readonly filesScanned: number;
+      readonly filesCompacted: number;
+      readonly rowsRemoved: number;
+    }
+  | {
+      readonly phase: "vacuum";
+      readonly filesScanned: number;
+      readonly filesCompacted: number;
+      readonly rowsRemoved: number;
+    }
+  | {
+      readonly phase: "done";
+      readonly filesScanned: number;
+      readonly filesCompacted: number;
+      readonly rowsRemoved: number;
+    };
+
+function parseCompactionState(raw: string | null): CompactionState {
+  if (raw === null) {
+    return { phase: "scan", cursor: "", filesScanned: 0, filesCompacted: 0, rowsRemoved: 0 };
+  }
+  if (raw === "done") {
+    return { phase: "done", filesScanned: 0, filesCompacted: 0, rowsRemoved: 0 };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const filesScanned =
+      typeof parsed["filesScanned"] === "number" && Number.isFinite(parsed["filesScanned"])
+        ? parsed["filesScanned"]
+        : 0;
+    const filesCompacted =
+      typeof parsed["filesCompacted"] === "number" && Number.isFinite(parsed["filesCompacted"])
+        ? parsed["filesCompacted"]
+        : 0;
+    const rowsRemoved =
+      typeof parsed["rowsRemoved"] === "number" && Number.isFinite(parsed["rowsRemoved"])
+        ? parsed["rowsRemoved"]
+        : 0;
+    if (parsed["phase"] === "done") {
+      return { phase: "done", filesScanned, filesCompacted, rowsRemoved };
+    }
+    if (parsed["phase"] === "vacuum") {
+      return { phase: "vacuum", filesScanned, filesCompacted, rowsRemoved };
+    }
+    if (parsed["phase"] === "scan" && typeof parsed["cursor"] === "string") {
+      return { phase: "scan", cursor: parsed["cursor"], filesScanned, filesCompacted, rowsRemoved };
+    }
+  } catch {
+    // Malformed state restarts safely from the beginning.
+  }
+  return { phase: "scan", cursor: "", filesScanned: 0, filesCompacted: 0, rowsRemoved: 0 };
+}
+
 function runInsertRecord(
   stmt: NodeSqlite.StatementSync,
   sourcePath: string,
@@ -293,11 +444,43 @@ function runInsertRecord(
     Math.trunc(record.totals.outputTokens),
     Math.trunc(record.totals.reasoningTokens),
     record.dedupeKey ?? null,
-    record.reportedCostUsd ?? null,
+    typeof record.reportedCostUsd === "number" && Number.isFinite(record.reportedCostUsd)
+      ? record.reportedCostUsd
+      : null,
     speedToInt(record.speed),
     record.unresolvedServiceTierTurnId ?? null,
-    Math.trunc(record.modelCalls ?? 1),
+    Math.max(1, Math.trunc(record.modelCalls ?? 1)),
     origin,
+  );
+}
+
+function runUpdateRecord(
+  stmt: NodeSqlite.StatementSync,
+  id: number,
+  record: UsageRecord,
+  origin: UsageFileOrigin,
+): void {
+  stmt.run(
+    record.provider,
+    record.sessionId,
+    Math.trunc(record.timestampMs),
+    record.model,
+    record.rateModel ?? null,
+    Math.trunc(record.totals.uncachedInputTokens),
+    Math.trunc(record.totals.cachedInputTokens),
+    Math.trunc(record.totals.cacheCreationTokens),
+    Math.trunc(record.cacheCreation1hTokens ?? 0),
+    Math.trunc(record.totals.outputTokens),
+    Math.trunc(record.totals.reasoningTokens),
+    record.dedupeKey ?? null,
+    typeof record.reportedCostUsd === "number" && Number.isFinite(record.reportedCostUsd)
+      ? record.reportedCostUsd
+      : null,
+    speedToInt(record.speed),
+    record.unresolvedServiceTierTurnId ?? null,
+    Math.max(1, Math.trunc(record.modelCalls ?? 1)),
+    origin,
+    id,
   );
 }
 
@@ -330,6 +513,29 @@ const INSERT_RECORD_SQL = `
     cache_creation_1h, output_tokens, reasoning_tokens, dedupe_key,
     reported_cost_usd, speed, unresolved_tier_turn_id, model_calls, origin
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
+const UPDATE_RECORD_BY_ID_SQL = `
+  UPDATE usage_records
+  SET
+    provider = ?,
+    session_id = ?,
+    timestamp_ms = ?,
+    model = ?,
+    rate_model = ?,
+    uncached_input = ?,
+    cached_input = ?,
+    cache_creation = ?,
+    cache_creation_1h = ?,
+    output_tokens = ?,
+    reasoning_tokens = ?,
+    dedupe_key = ?,
+    reported_cost_usd = ?,
+    speed = ?,
+    unresolved_tier_turn_id = ?,
+    model_calls = ?,
+    origin = ?
+  WHERE id = ?
 `;
 
 // Mirrors initializeV2Database's inline worker so migrating a 300+ MB legacy JSON cache never
@@ -787,11 +993,18 @@ export class T4UsageStore {
   private readonly stmtUpsertCwdProbe: NodeSqlite.StatementSync;
   private readonly stmtDeleteRecordsBySource: NodeSqlite.StatementSync;
   private readonly stmtDeleteTailRecordsBySource: NodeSqlite.StatementSync;
+  private readonly stmtDeleteRecordById: NodeSqlite.StatementSync;
   private readonly stmtInsertRecord: NodeSqlite.StatementSync;
+  private readonly stmtUpdateRecordById: NodeSqlite.StatementSync;
   private readonly stmtReadRecordsBySource: NodeSqlite.StatementSync;
+  private readonly stmtReadCommittedRecordsBySource: NodeSqlite.StatementSync;
+  private readonly stmtHasDuplicateKeysBySource: NodeSqlite.StatementSync;
+  private readonly stmtListCompactionPaths: NodeSqlite.StatementSync;
+  private readonly stmtUpdateRemoteFileSize: NodeSqlite.StatementSync;
   private readonly stmtWindowRecordsFirst: NodeSqlite.StatementSync;
   private readonly stmtWindowRecordsNext: NodeSqlite.StatementSync;
   private readonly stmtGetMeta: NodeSqlite.StatementSync;
+  private readonly stmtSetMeta: NodeSqlite.StatementSync;
   private closed = false;
 
   readonly dbPath: string;
@@ -834,10 +1047,35 @@ export class T4UsageStore {
     this.stmtDeleteTailRecordsBySource = this.db.prepare(
       "DELETE FROM usage_records WHERE source_path = ? AND is_tail = 1",
     );
+    this.stmtDeleteRecordById = this.db.prepare("DELETE FROM usage_records WHERE id = ?");
     this.stmtInsertRecord = this.db.prepare(INSERT_RECORD_SQL);
+    this.stmtUpdateRecordById = this.db.prepare(UPDATE_RECORD_BY_ID_SQL);
     this.stmtReadRecordsBySource = this.db.prepare(
       "SELECT * FROM usage_records WHERE source_path = ? ORDER BY is_tail ASC, id ASC",
     );
+    this.stmtReadCommittedRecordsBySource = this.db.prepare(
+      "SELECT * FROM usage_records WHERE source_path = ? AND is_tail = 0 ORDER BY id ASC",
+    );
+    this.stmtHasDuplicateKeysBySource = this.db.prepare(`
+      SELECT 1 AS has_dup
+      FROM usage_records
+      WHERE source_path = ? AND is_tail = 0 AND dedupe_key IS NOT NULL
+      GROUP BY dedupe_key
+      HAVING COUNT(*) > 1
+      LIMIT 1
+    `);
+    this.stmtListCompactionPaths = this.db.prepare(`
+      SELECT path, origin
+      FROM usage_files
+      WHERE origin IN ('local-scan', 'remote-ingest') AND path > ?
+      ORDER BY path ASC
+      LIMIT ?
+    `);
+    this.stmtUpdateRemoteFileSize = this.db.prepare(`
+      UPDATE usage_files
+      SET size = (SELECT COUNT(*) FROM usage_records WHERE source_path = ?)
+      WHERE path = ? AND origin = 'remote-ingest'
+    `);
     this.stmtWindowRecordsFirst = this.db.prepare(`
       SELECT
         id, source_path, is_tail, provider, session_id, timestamp_ms,
@@ -861,6 +1099,9 @@ export class T4UsageStore {
       LIMIT ?
     `);
     this.stmtGetMeta = this.db.prepare("SELECT value FROM usage_meta WHERE key = ?");
+    this.stmtSetMeta = this.db.prepare(
+      "INSERT INTO usage_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    );
   }
 
   private withTransaction<A>(fn: () => A): A {
@@ -920,12 +1161,14 @@ export class T4UsageStore {
     readonly nowIso: string;
   }): void {
     const origin = input.origin ?? "local-scan";
+    const records = collapseUsageRecords(input.records);
+    const tailRecords = collapseUsageRecords(input.tailRecords);
     this.withTransaction(() => {
       this.stmtDeleteRecordsBySource.run(input.path);
-      for (const rec of input.records) {
+      for (const rec of records) {
         runInsertRecord(this.stmtInsertRecord, input.path, 0, rec, origin);
       }
-      for (const rec of input.tailRecords) {
+      for (const rec of tailRecords) {
         runInsertRecord(this.stmtInsertRecord, input.path, 1, rec, origin);
       }
       this.stmtUpsertFile.run(
@@ -962,6 +1205,9 @@ export class T4UsageStore {
     readonly expectedByteOffset?: number;
     readonly nowIso: string;
   }): boolean {
+    const appended = collapseUsageRecords(input.appendedRecords);
+    const tailRecords = collapseUsageRecords(input.tailRecords);
+    const hasKeyedAppends = appended.some((rec) => rec.dedupeKey !== null);
     return this.withTransaction(() => {
       if (input.expectedByteOffset !== undefined) {
         const current = this.stmtGetFileOffset.get(input.path) as
@@ -972,10 +1218,62 @@ export class T4UsageStore {
         }
       }
       this.stmtDeleteTailRecordsBySource.run(input.path);
-      for (const rec of input.appendedRecords) {
-        runInsertRecord(this.stmtInsertRecord, input.path, 0, rec, "local-scan");
+      if (hasKeyedAppends) {
+        const existingRows = this.stmtReadCommittedRecordsBySource.all(
+          input.path,
+        ) as unknown as RawRecordRow[];
+        const existingByKey = new Map<
+          string,
+          {
+            readonly id: number;
+            storedRecord: UsageRecord;
+            mergedRecord: UsageRecord;
+            duplicateIds: number[];
+          }
+        >();
+        for (const row of existingRows) {
+          if (row.dedupe_key === null || row.id === undefined) continue;
+          const decoded = decodeRecordRow(row);
+          const held = existingByKey.get(row.dedupe_key);
+          if (held === undefined) {
+            existingByKey.set(row.dedupe_key, {
+              id: row.id,
+              storedRecord: decoded,
+              mergedRecord: decoded,
+              duplicateIds: [],
+            });
+          } else {
+            held.mergedRecord = mergeUsageCopies(held.mergedRecord, decoded);
+            held.duplicateIds.push(row.id);
+          }
+        }
+        for (const rec of appended) {
+          if (rec.dedupeKey === null) {
+            runInsertRecord(this.stmtInsertRecord, input.path, 0, rec, "local-scan");
+            continue;
+          }
+          const existing = existingByKey.get(rec.dedupeKey);
+          if (existing === undefined) {
+            runInsertRecord(this.stmtInsertRecord, input.path, 0, rec, "local-scan");
+            continue;
+          }
+          for (const dupId of existing.duplicateIds) {
+            this.stmtDeleteRecordById.run(dupId);
+          }
+          const merged = mergeUsageCopies(existing.mergedRecord, rec);
+          if (!usageRecordsEqual(existing.storedRecord, merged)) {
+            runUpdateRecord(this.stmtUpdateRecordById, existing.id, merged, "local-scan");
+          }
+          existing.storedRecord = merged;
+          existing.mergedRecord = merged;
+          existing.duplicateIds = [];
+        }
+      } else {
+        for (const rec of appended) {
+          runInsertRecord(this.stmtInsertRecord, input.path, 0, rec, "local-scan");
+        }
       }
-      for (const rec of input.tailRecords) {
+      for (const rec of tailRecords) {
         runInsertRecord(this.stmtInsertRecord, input.path, 1, rec, "local-scan");
       }
       this.stmtUpsertFile.run(
@@ -1008,11 +1306,13 @@ export class T4UsageStore {
     let added = 0;
     this.withTransaction(() => {
       for (const [filePath, entry] of entries) {
+        const records = collapseUsageRecords(entry.records);
+        const tailRecords = collapseUsageRecords(entry.tailRecords);
         this.stmtDeleteRecordsBySource.run(filePath);
-        for (const rec of entry.records) {
+        for (const rec of records) {
           runInsertRecord(this.stmtInsertRecord, filePath, 0, rec, "local-scan");
         }
-        for (const rec of entry.tailRecords) {
+        for (const rec of tailRecords) {
           runInsertRecord(this.stmtInsertRecord, filePath, 1, rec, "local-scan");
         }
         this.stmtUpsertFile.run(
@@ -1043,29 +1343,174 @@ export class T4UsageStore {
     readonly sourceKey: string;
     readonly provider: "claude" | "codex" | "antigravity";
     readonly records: readonly UsageRecord[];
+    readonly mode?: IngestRemoteMode;
     readonly nowIso: string;
     readonly nowMs: number;
   }): IngestRemoteResult {
+    const mode: IngestRemoteMode = input.mode ?? "replace";
     const sourcePath = `remote:${input.sourceKey}`;
-    let maxTs = input.records.length > 0 ? input.records[0]!.timestampMs : input.nowMs;
-    for (const rec of input.records) {
-      if (rec.timestampMs > maxTs) maxTs = rec.timestampMs;
+    const collapsed = collapseUsageRecords(
+      input.records.map((rec) => ({ ...rec, provider: input.provider })),
+    );
+    const existingFile = this.getFile(sourcePath);
+    const existingRows = this.stmtReadRecordsBySource.all(sourcePath) as unknown as RawRecordRow[];
+
+    const existingKeyed = new Map<
+      string,
+      {
+        readonly id: number;
+        readonly storedRecord: UsageRecord;
+        mergedRecord: UsageRecord;
+        readonly duplicateIds: number[];
+      }
+    >();
+    const existingUnkeyed: Array<{ readonly id: number; readonly record: UsageRecord }> = [];
+    const toDeleteIds: number[] = [];
+    const toUpdate: Array<{ readonly id: number; readonly record: UsageRecord }> = [];
+    const toInsert: UsageRecord[] = [];
+
+    for (const row of existingRows) {
+      if (row.id === undefined) continue;
+      if (row.is_tail === 1) {
+        if (mode === "replace") toDeleteIds.push(row.id);
+        continue;
+      }
+      const decoded = decodeRecordRow(row);
+      if (row.dedupe_key === null) {
+        existingUnkeyed.push({ id: row.id, record: decoded });
+        continue;
+      }
+      const held = existingKeyed.get(row.dedupe_key);
+      if (held === undefined) {
+        existingKeyed.set(row.dedupe_key, {
+          id: row.id,
+          storedRecord: decoded,
+          mergedRecord: decoded,
+          duplicateIds: [],
+        });
+      } else {
+        held.mergedRecord = mergeUsageCopies(held.mergedRecord, decoded);
+        held.duplicateIds.push(row.id);
+      }
     }
+
+    const incomingKeyed: UsageRecord[] = [];
+    const incomingUnkeyed: UsageRecord[] = [];
+    for (const rec of collapsed) {
+      if (rec.dedupeKey === null) incomingUnkeyed.push(rec);
+      else incomingKeyed.push(rec);
+    }
+
+    let finalSize: number;
+    let maxTs: number;
+
+    if (mode === "append") {
+      for (const rec of incomingKeyed) {
+        const existing = existingKeyed.get(rec.dedupeKey!);
+        if (existing === undefined) {
+          toInsert.push(rec);
+          continue;
+        }
+        toDeleteIds.push(...existing.duplicateIds);
+        const merged = mergeUsageCopies(existing.mergedRecord, rec);
+        if (!usageRecordsEqual(existing.storedRecord, merged)) {
+          toUpdate.push({ id: existing.id, record: merged });
+        }
+      }
+      for (const rec of incomingUnkeyed) {
+        toInsert.push(rec);
+      }
+      finalSize = existingRows.length - toDeleteIds.length + toInsert.length;
+      maxTs =
+        existingFile !== null
+          ? existingFile.mtimeMs
+          : collapsed.length > 0
+            ? collapsed[0]!.timestampMs
+            : input.nowMs;
+      for (const rec of collapsed) {
+        if (rec.timestampMs > maxTs) maxTs = rec.timestampMs;
+      }
+    } else {
+      const seenKeys = new Set<string>();
+      for (const rec of incomingKeyed) {
+        const key = rec.dedupeKey!;
+        seenKeys.add(key);
+        const existing = existingKeyed.get(key);
+        if (existing === undefined) {
+          toInsert.push(rec);
+          continue;
+        }
+        toDeleteIds.push(...existing.duplicateIds);
+        if (!usageRecordsEqual(existing.storedRecord, rec)) {
+          toUpdate.push({ id: existing.id, record: rec });
+        }
+      }
+      for (const [key, existing] of existingKeyed) {
+        if (!seenKeys.has(key)) {
+          toDeleteIds.push(existing.id, ...existing.duplicateIds);
+        }
+      }
+      let prefix = 0;
+      while (
+        prefix < existingUnkeyed.length &&
+        prefix < incomingUnkeyed.length &&
+        usageRecordsEqual(existingUnkeyed[prefix]!.record, incomingUnkeyed[prefix]!)
+      ) {
+        prefix += 1;
+      }
+      for (let i = prefix; i < existingUnkeyed.length; i += 1) {
+        toDeleteIds.push(existingUnkeyed[i]!.id);
+      }
+      for (let i = prefix; i < incomingUnkeyed.length; i += 1) {
+        toInsert.push(incomingUnkeyed[i]!);
+      }
+      finalSize = collapsed.length;
+      if (collapsed.length > 0) {
+        maxTs = collapsed[0]!.timestampMs;
+        for (const rec of collapsed) {
+          if (rec.timestampMs > maxTs) maxTs = rec.timestampMs;
+        }
+      } else if (existingFile !== null && toDeleteIds.length === 0) {
+        maxTs = existingFile.mtimeMs;
+      } else {
+        maxTs = input.nowMs;
+      }
+    }
+
+    const fileMetaChanged =
+      existingFile === null ||
+      existingFile.provider !== input.provider ||
+      existingFile.origin !== "remote-ingest" ||
+      existingFile.size !== finalSize ||
+      existingFile.mtimeMs !== maxTs;
+
+    if (
+      toInsert.length === 0 &&
+      toUpdate.length === 0 &&
+      toDeleteIds.length === 0 &&
+      !fileMetaChanged
+    ) {
+      return {
+        sourcePath,
+        provider: input.provider,
+        inserted: 0,
+      };
+    }
+
     this.withTransaction(() => {
-      this.stmtDeleteRecordsBySource.run(sourcePath);
-      for (const rec of input.records) {
-        runInsertRecord(
-          this.stmtInsertRecord,
-          sourcePath,
-          0,
-          { ...rec, provider: input.provider },
-          "remote-ingest",
-        );
+      for (const id of toDeleteIds) {
+        this.stmtDeleteRecordById.run(id);
+      }
+      for (const entry of toUpdate) {
+        runUpdateRecord(this.stmtUpdateRecordById, entry.id, entry.record, "remote-ingest");
+      }
+      for (const rec of toInsert) {
+        runInsertRecord(this.stmtInsertRecord, sourcePath, 0, rec, "remote-ingest");
       }
       this.stmtUpsertFile.run(
         sourcePath,
         input.provider,
-        input.records.length,
+        finalSize,
         maxTs,
         0,
         0,
@@ -1082,7 +1527,257 @@ export class T4UsageStore {
     return {
       sourcePath,
       provider: input.provider,
-      inserted: input.records.length,
+      inserted: toInsert.length,
+    };
+  }
+
+  isDedupeCompactionDone(): boolean {
+    if (this.closed) return true;
+    return parseCompactionState(this.getMeta(DEDUPE_COMPACTED_META_KEY)).phase === "done";
+  }
+
+  private getAutoVacuumMode(): number {
+    const row = this.db.prepare("PRAGMA auto_vacuum").get() as
+      | { readonly auto_vacuum?: number }
+      | undefined;
+    return Number(row?.auto_vacuum ?? 0);
+  }
+
+  private getFreelistCount(): number {
+    const row = this.db.prepare("PRAGMA freelist_count").get() as
+      | { readonly freelist_count?: number }
+      | undefined;
+    return Number(row?.freelist_count ?? 0);
+  }
+
+  /**
+   * Incremental, resumable, bounded duplicate-row compactor tracked in `usage_meta`
+   * (`dedupe_compacted_v1`). Yields between files and uses short per-file transactions plus
+   * small `PRAGMA incremental_vacuum` steps so live reads/ingests never stall.
+   */
+  async compactDuplicatesBatchAsync(options?: {
+    readonly maxFiles?: number;
+    readonly vacuumPages?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<UsageCompactionBatchResult> {
+    if (this.closed || options?.signal?.aborted) {
+      return { done: true, filesScanned: 0, filesCompacted: 0, rowsRemoved: 0, vacuumed: false };
+    }
+    const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const maxFiles = Math.max(1, Math.trunc(options?.maxFiles ?? DEFAULT_COMPACT_BATCH_FILES));
+    const vacuumPages = Math.max(
+      1,
+      Math.trunc(options?.vacuumPages ?? DEFAULT_COMPACT_VACUUM_PAGES),
+    );
+    const state = parseCompactionState(this.getMeta(DEDUPE_COMPACTED_META_KEY));
+    if (state.phase === "done") {
+      return { done: true, filesScanned: 0, filesCompacted: 0, rowsRemoved: 0, vacuumed: false };
+    }
+
+    if (state.phase === "vacuum") {
+      const autoVacuum = this.getAutoVacuumMode();
+      const prevFreelist = this.getFreelistCount();
+      if (autoVacuum !== 2 || prevFreelist <= 0) {
+        this.stmtSetMeta.run(
+          DEDUPE_COMPACTED_META_KEY,
+          JSON.stringify({
+            phase: "done",
+            filesScanned: state.filesScanned,
+            filesCompacted: state.filesCompacted,
+            rowsRemoved: state.rowsRemoved,
+          }),
+        );
+        return { done: true, filesScanned: 0, filesCompacted: 0, rowsRemoved: 0, vacuumed: false };
+      }
+      this.db.exec(`PRAGMA incremental_vacuum(${vacuumPages})`);
+      const nextFreelist = this.getFreelistCount();
+      const finished = nextFreelist <= 0 || nextFreelist >= prevFreelist;
+      if (finished) {
+        this.stmtSetMeta.run(
+          DEDUPE_COMPACTED_META_KEY,
+          JSON.stringify({
+            phase: "done",
+            filesScanned: state.filesScanned,
+            filesCompacted: state.filesCompacted,
+            rowsRemoved: state.rowsRemoved,
+          }),
+        );
+      }
+      return {
+        done: finished,
+        filesScanned: 0,
+        filesCompacted: 0,
+        rowsRemoved: 0,
+        vacuumed: true,
+      };
+    }
+
+    const batch = this.stmtListCompactionPaths.all(state.cursor, maxFiles) as unknown as Array<{
+      readonly path: string;
+      readonly origin: string;
+    }>;
+    if (batch.length === 0) {
+      const needsVacuum =
+        state.rowsRemoved > 0 && this.getAutoVacuumMode() === 2 && this.getFreelistCount() > 0;
+      const nextPhase = needsVacuum ? "vacuum" : "done";
+      this.stmtSetMeta.run(
+        DEDUPE_COMPACTED_META_KEY,
+        JSON.stringify({
+          phase: nextPhase,
+          filesScanned: state.filesScanned,
+          filesCompacted: state.filesCompacted,
+          rowsRemoved: state.rowsRemoved,
+        }),
+      );
+      return {
+        done: nextPhase === "done",
+        filesScanned: 0,
+        filesCompacted: 0,
+        rowsRemoved: 0,
+        vacuumed: false,
+      };
+    }
+
+    let batchScanned = 0;
+    let batchCompacted = 0;
+    let batchRowsRemoved = 0;
+    let lastProcessedPath = state.cursor;
+
+    for (let i = 0; i < batch.length; i += 1) {
+      if (i > 0) {
+        await yieldTick();
+        if (this.closed || options?.signal?.aborted) {
+          return {
+            done: true,
+            filesScanned: batchScanned,
+            filesCompacted: batchCompacted,
+            rowsRemoved: batchRowsRemoved,
+            vacuumed: false,
+          };
+        }
+      }
+      const entry = batch[i]!;
+      const hasDup = this.stmtHasDuplicateKeysBySource.get(entry.path);
+      if (hasDup !== undefined) {
+        const rows = this.stmtReadCommittedRecordsBySource.all(
+          entry.path,
+        ) as unknown as RawRecordRow[];
+        const byKey = new Map<
+          string,
+          {
+            readonly id: number;
+            readonly origin: UsageFileOrigin;
+            readonly storedRecord: UsageRecord;
+            mergedRecord: UsageRecord;
+            readonly duplicateIds: number[];
+          }
+        >();
+        for (const row of rows) {
+          if (row.dedupe_key === null || row.id === undefined) continue;
+          const decoded = decodeRecordRow(row);
+          const origin: UsageFileOrigin =
+            row.origin === "remote-ingest" || row.origin === "cwd-probe"
+              ? row.origin
+              : "local-scan";
+          const held = byKey.get(row.dedupe_key);
+          if (held === undefined) {
+            byKey.set(row.dedupe_key, {
+              id: row.id,
+              origin,
+              storedRecord: decoded,
+              mergedRecord: decoded,
+              duplicateIds: [],
+            });
+          } else {
+            held.mergedRecord = mergeUsageCopies(held.mergedRecord, decoded);
+            held.duplicateIds.push(row.id);
+          }
+        }
+        const deleteIds: number[] = [];
+        const updates: Array<{
+          readonly id: number;
+          readonly record: UsageRecord;
+          readonly origin: UsageFileOrigin;
+        }> = [];
+        for (const group of byKey.values()) {
+          if (group.duplicateIds.length === 0) continue;
+          deleteIds.push(...group.duplicateIds);
+          if (!usageRecordsEqual(group.storedRecord, group.mergedRecord)) {
+            updates.push({ id: group.id, record: group.mergedRecord, origin: group.origin });
+          }
+        }
+        if (deleteIds.length > 0) {
+          this.withTransaction(() => {
+            for (const id of deleteIds) {
+              this.stmtDeleteRecordById.run(id);
+            }
+            for (const upd of updates) {
+              runUpdateRecord(this.stmtUpdateRecordById, upd.id, upd.record, upd.origin);
+            }
+            if (entry.origin === "remote-ingest") {
+              this.stmtUpdateRemoteFileSize.run(entry.path, entry.path);
+            }
+          });
+          batchCompacted += 1;
+          batchRowsRemoved += deleteIds.length;
+        }
+      }
+      batchScanned += 1;
+      lastProcessedPath = entry.path;
+    }
+
+    let vacuumed = false;
+    if (batchRowsRemoved > 0 && this.getAutoVacuumMode() === 2 && this.getFreelistCount() > 0) {
+      await yieldTick();
+      if (this.closed || options?.signal?.aborted) {
+        return {
+          done: true,
+          filesScanned: batchScanned,
+          filesCompacted: batchCompacted,
+          rowsRemoved: batchRowsRemoved,
+          vacuumed: false,
+        };
+      }
+      this.db.exec(`PRAGMA incremental_vacuum(${vacuumPages})`);
+      vacuumed = true;
+    }
+
+    const totalScanned = state.filesScanned + batchScanned;
+    const totalCompacted = state.filesCompacted + batchCompacted;
+    const totalRemoved = state.rowsRemoved + batchRowsRemoved;
+    let nextState: CompactionState;
+    if (batch.length < maxFiles) {
+      const needsVacuum =
+        totalRemoved > 0 && this.getAutoVacuumMode() === 2 && this.getFreelistCount() > 0;
+      nextState = needsVacuum
+        ? {
+            phase: "vacuum",
+            filesScanned: totalScanned,
+            filesCompacted: totalCompacted,
+            rowsRemoved: totalRemoved,
+          }
+        : {
+            phase: "done",
+            filesScanned: totalScanned,
+            filesCompacted: totalCompacted,
+            rowsRemoved: totalRemoved,
+          };
+    } else {
+      nextState = {
+        phase: "scan",
+        cursor: lastProcessedPath,
+        filesScanned: totalScanned,
+        filesCompacted: totalCompacted,
+        rowsRemoved: totalRemoved,
+      };
+    }
+    this.stmtSetMeta.run(DEDUPE_COMPACTED_META_KEY, JSON.stringify(nextState));
+    return {
+      done: nextState.phase === "done",
+      filesScanned: batchScanned,
+      filesCompacted: batchCompacted,
+      rowsRemoved: batchRowsRemoved,
+      vacuumed,
     };
   }
 

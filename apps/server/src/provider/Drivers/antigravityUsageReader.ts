@@ -911,6 +911,8 @@ interface DiscoveredDb {
 interface StattedDb extends DiscoveredDb {
   readonly fingerprint: string | null;
   readonly mtimeMs: number;
+  readonly effectiveSize: number;
+  readonly effectiveMtimeMs: number;
 }
 
 async function statDatabases(discovered: readonly DiscoveredDb[]): Promise<readonly StattedDb[]> {
@@ -922,18 +924,32 @@ async function statDatabases(discovered: readonly DiscoveredDb[]): Promise<reado
         const stat = await statFile(item.path);
         const mainPart = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
         let walPart = "-";
+        let effectiveSize = stat.size;
+        let effectiveMtimeMs = stat.mtimeMs;
         try {
           const wal = await statFile(`${item.path}-wal`);
           // Our own read-only open creates an empty WAL; it holds no commits, so match a missing one.
-          if (wal.size > 0) walPart = `${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
+          if (wal.size > 0) {
+            walPart = `${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
+            effectiveSize += wal.size;
+            if (wal.mtimeMs > effectiveMtimeMs) effectiveMtimeMs = wal.mtimeMs;
+          }
         } catch {}
         results[index] = {
           ...item,
           fingerprint: `${mainPart}/${walPart}`,
           mtimeMs: stat.mtimeMs,
+          effectiveSize,
+          effectiveMtimeMs,
         };
       } catch {
-        results[index] = { ...item, fingerprint: null, mtimeMs: 0 };
+        results[index] = {
+          ...item,
+          fingerprint: null,
+          mtimeMs: 0,
+          effectiveSize: 0,
+          effectiveMtimeMs: 0,
+        };
       }
     }
   };
@@ -1016,18 +1032,11 @@ export const readAntigravityUsageFromCache = Effect.fn("readAntigravityUsageFrom
   };
 });
 
-export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* (
-  conversationsDirectories: string | readonly string[],
-  sinceMs: number,
-  cache?: AntigravityUsageCache,
+const discoverDatabases = Effect.fn("antigravityUsageReader.discoverDatabases")(function* (
+  roots: readonly string[],
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
-  const roots =
-    typeof conversationsDirectories === "string"
-      ? [conversationsDirectories]
-      : conversationsDirectories;
-  const rootsKey = roots.join("\0");
   const errors: string[] = [];
   const existingDirs = new Set<string>();
   const visited = new Set<string>();
@@ -1132,6 +1141,170 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     const canonicalRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
     yield* walk(root, root, canonicalRoot);
   }
+  return { discovered, errors, existingDirs, visited };
+});
+
+export interface AntigravityChangedFile extends AntigravityUsageFile {
+  readonly fingerprint: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+export interface AntigravityEmptyDb {
+  readonly path: string;
+  readonly fingerprint: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+/**
+ * Additive helper for external stores (e.g. `t4-usage.sqlite`) that persist per-DB fingerprints:
+ * stats all `.db` files under `conversationsDirectories` and only opens/decodes those for which
+ * `isUnchanged` returns false. Upstream `readAntigravityUsage` stays unchanged.
+ */
+export const readAntigravityUsageChanged = Effect.fn("readAntigravityUsageChanged")(function* (
+  conversationsDirectories: string | readonly string[],
+  sinceMs: number,
+  isUnchanged: (entry: {
+    readonly path: string;
+    readonly canonical: string;
+    readonly fingerprint: string;
+    readonly size: number;
+    readonly mtimeMs: number;
+  }) => boolean,
+  cache?: AntigravityUsageCache,
+) {
+  const pathService = yield* Path.Path;
+  const roots =
+    typeof conversationsDirectories === "string"
+      ? [conversationsDirectories]
+      : conversationsDirectories;
+  const { discovered, errors, existingDirs, visited } = yield* discoverDatabases(roots);
+  const statted = yield* Effect.promise(() => statDatabases(discovered));
+
+  if (cache !== undefined) {
+    for (const key of cache.databases.keys()) {
+      if (!visited.has(key)) {
+        cache.databases.delete(key);
+        cache.dirty = true;
+      }
+    }
+  }
+
+  let skipped = 0;
+  const emptyFiles: AntigravityEmptyDb[] = [];
+  const pending: Array<{
+    readonly root: string;
+    readonly path: string;
+    readonly data: NonNullable<AntigravityDatabaseData>;
+    readonly fingerprint: string;
+    readonly size: number;
+    readonly mtimeMs: number;
+  }> = [];
+
+  for (const item of statted) {
+    if (item.fingerprint === null) {
+      errors.push(item.path);
+      if (cache?.databases.delete(item.canonical)) cache.dirty = true;
+      continue;
+    }
+    if (
+      isUnchanged({
+        path: item.path,
+        canonical: item.canonical,
+        fingerprint: item.fingerprint,
+        size: item.effectiveSize,
+        mtimeMs: item.effectiveMtimeMs,
+      })
+    ) {
+      skipped += 1;
+      continue;
+    }
+    const cached = cache?.databases.get(item.canonical);
+    let data: AntigravityDatabaseData;
+    if (cached?.fingerprint === item.fingerprint) {
+      data = cached.data;
+    } else {
+      const read = yield* readDatabase(
+        item.path,
+        pathService.basename(item.path, ".db"),
+        item.mtimeMs,
+      ).pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catch(() => {
+          errors.push(item.path);
+          return Effect.succeed({ ok: false as const });
+        }),
+      );
+      if (!read.ok) {
+        if (cache?.databases.delete(item.canonical)) cache.dirty = true;
+        continue;
+      }
+      data = read.value;
+      if (cache !== undefined) {
+        cache.databases.set(item.canonical, { fingerprint: item.fingerprint, data });
+        cache.dirty = true;
+      }
+    }
+    if (data === null) {
+      emptyFiles.push({
+        path: item.path,
+        fingerprint: item.fingerprint,
+        size: item.effectiveSize,
+        mtimeMs: item.effectiveMtimeMs,
+      });
+    } else {
+      pending.push({
+        root: item.root,
+        path: item.path,
+        data,
+        fingerprint: item.fingerprint,
+        size: item.effectiveSize,
+        mtimeMs: item.effectiveMtimeMs,
+      });
+    }
+  }
+
+  if (pending.length === 0) {
+    return {
+      files: [] as readonly AntigravityChangedFile[],
+      emptyFiles: emptyFiles as readonly AntigravityEmptyDb[],
+      skipped,
+      errors: errors as readonly string[],
+      existingDirs,
+    };
+  }
+  const resolved = filterFilesBySinceMs(yield* resolveCandidates(pending), sinceMs);
+  const files: AntigravityChangedFile[] = resolved.map((file, index) => {
+    const meta = pending[index]!;
+    return {
+      ...file,
+      fingerprint: meta.fingerprint,
+      size: meta.size,
+      mtimeMs: meta.mtimeMs,
+    };
+  });
+  return {
+    files: files as readonly AntigravityChangedFile[],
+    emptyFiles: emptyFiles as readonly AntigravityEmptyDb[],
+    skipped,
+    errors: errors as readonly string[],
+    existingDirs,
+  };
+});
+
+export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* (
+  conversationsDirectories: string | readonly string[],
+  sinceMs: number,
+  cache?: AntigravityUsageCache,
+) {
+  const pathService = yield* Path.Path;
+  const roots =
+    typeof conversationsDirectories === "string"
+      ? [conversationsDirectories]
+      : conversationsDirectories;
+  const rootsKey = roots.join("\0");
+  const { discovered, errors, existingDirs, visited } = yield* discoverDatabases(roots);
 
   const statted = yield* Effect.promise(() => statDatabases(discovered));
 
