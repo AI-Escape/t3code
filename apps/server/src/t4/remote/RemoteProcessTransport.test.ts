@@ -7,8 +7,10 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
+import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
+import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 
 import {
   agentBootstrap,
@@ -20,6 +22,7 @@ import {
   agentSyncSecrets,
   encodeStdioFrame,
   isBoxNotBootstrappedError,
+  isTransientRelayConnectError,
   RemoteSessionTransportError,
   runRemoteCommand,
   spawnRemoteEffectHandle,
@@ -833,6 +836,500 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
         expect(hRebooted.bootId).not.toBe(hAfter.bootId);
         expect(hRebooted.uptimeMs).toBeLessThan(hAfter.uptimeMs);
         expect(hRebooted.codexLoginEqualAt).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "detects transient pre-spawn relay/connect errors and retries strictly pre-spawn once across runRemoteCommand, spawnRemoteNodeChildProcess, spawnRemoteEffectHandle, and spawnRemotePtyProcess (AI-802)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Predicate matches direct and wrapped pre-spawn transient relay/connect failures only.
+        const err502 = new RemoteSessionTransportError({
+          operation: "POST /proc/spawn",
+          boxId: "box-tr-502",
+          reason: "Relay CONNECT rejected with 'HTTP/1.1 502 Bad Gateway'",
+        });
+        const err504 = new RemoteSessionTransportError({
+          operation: "POST /proc/spawn",
+          boxId: "box-tr-502",
+          reason: "Relay CONNECT rejected with 'HTTP/1.1 504 Gateway Timeout'",
+        });
+        const errTimeout = new RemoteSessionTransportError({
+          operation: "POST /proc/spawn",
+          boxId: "box-tr-502",
+          reason: "Relay CONNECT timeout via 127.0.0.1:7050 to 172.31.10.20:7051",
+        });
+        const connRefusedCause = Object.assign(new Error("socket hang up"), {
+          code: "ECONNRESET",
+        });
+        const errConnReset = new RemoteSessionTransportError({
+          operation: "POST /proc/spawn",
+          boxId: "box-tr-502",
+          reason: "socket hang up",
+          cause: connRefusedCause,
+        });
+        const aggCause = new AggregateError(
+          [Object.assign(new Error("refused"), { code: "ECONNREFUSED" })],
+          "connect failed",
+        );
+        const errAggRefused = new RemoteSessionTransportError({
+          operation: "POST /proc/spawn",
+          boxId: "box-tr-502",
+          reason: "connect failed",
+          cause: aggCause,
+        });
+        expect(isTransientRelayConnectError(err502)).toBe(true);
+        expect(isTransientRelayConnectError(err504)).toBe(true);
+        expect(isTransientRelayConnectError(errTimeout)).toBe(true);
+        expect(isTransientRelayConnectError(errConnReset)).toBe(true);
+        expect(isTransientRelayConnectError(errAggRefused)).toBe(true);
+        expect(
+          isTransientRelayConnectError(
+            PlatformError.systemError({
+              _tag: "Unknown",
+              module: "ChildProcess",
+              method: "spawn",
+              pathOrDescriptor: "codex",
+              cause: err502,
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          isTransientRelayConnectError(
+            new PtyAdapter.PtySpawnError({
+              adapter: "t4-session-box",
+              shell: "/bin/sh",
+              cause: err504,
+            }),
+          ),
+        ).toBe(true);
+
+        // Rejects non-transient HTTP statuses, 403 relay rejects, post-connect HTTP timeouts, and raw non-transport errors.
+        expect(
+          isTransientRelayConnectError(
+            new RemoteSessionTransportError({
+              operation: "POST /proc/spawn",
+              boxId: "box-tr-502",
+              status: 412,
+              reason: "box_not_bootstrapped",
+            }),
+          ),
+        ).toBe(false);
+        expect(
+          isTransientRelayConnectError(
+            new RemoteSessionTransportError({
+              operation: "POST /proc/spawn",
+              boxId: "box-tr-502",
+              status: 500,
+              reason: "internal error",
+            }),
+          ),
+        ).toBe(false);
+        expect(
+          isTransientRelayConnectError(
+            new RemoteSessionTransportError({
+              operation: "POST /proc/spawn",
+              boxId: "box-tr-502",
+              reason: "Relay CONNECT rejected with 'HTTP/1.1 403 Forbidden'",
+            }),
+          ),
+        ).toBe(false);
+        expect(
+          isTransientRelayConnectError(
+            new RemoteSessionTransportError({
+              operation: "POST /proc/spawn",
+              boxId: "box-tr-502",
+              reason: "HTTP POST /proc/spawn timed out after 30000ms",
+            }),
+          ),
+        ).toBe(false);
+        expect(isTransientRelayConnectError(new Error("connect ECONNREFUSED 127.0.0.1:7051"))).toBe(
+          false,
+        );
+
+        // 2. Live mock relay returning 502 / 504 on first CONNECT retries strictly once across all 4 spawn paths.
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-502-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-tr-502",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "box-root"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentPort = Number.parseInt(new URL(agent.url).port, 10);
+        const scriptedRejects: Array<string | null> = [];
+        const relay = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockRelayConnectProxy({
+              onConnect: () => {
+                const next = scriptedRejects.shift();
+                if (typeof next === "string") {
+                  return { rejectStatusLine: next };
+                }
+                return { targetHost: "127.0.0.1", targetPort: agentPort };
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const target: SessionBoxTarget = {
+          boxId: "box-tr-502",
+          client: "usa-rs",
+          privateIp: "127.0.0.1",
+          directEndpoint: null,
+          relayProxyUrl: relay.url,
+          privateKey: pair.privateKey,
+          agentPort,
+        };
+
+        // 2a. runRemoteCommand recovers from 502 and preserves stdin.
+        scriptedRejects.push("HTTP/1.1 502 Bad Gateway");
+        let cmdRetries = 0;
+        const cmdRes = yield* Effect.promise(() =>
+          runRemoteCommand(
+            target,
+            {
+              command: "sh",
+              args: ["-c", "read line; echo cmd:$line"],
+              cwd: "/t3/worktrees/w1",
+              cgroup: "work",
+              stdin: "via-502\n",
+            },
+            {
+              onTransientConnectError: async () => {
+                cmdRetries += 1;
+                return target;
+              },
+            },
+          ),
+        );
+        expect(cmdRetries).toBe(1);
+        expect(cmdRes.code).toBe(0);
+        expect(cmdRes.stdout.trim()).toBe("cmd:via-502");
+
+        // 2b. spawnRemoteNodeChildProcess recovers from 504 and preserves buffered stdin.
+        scriptedRejects.push("HTTP/1.1 504 Gateway Timeout");
+        let nodeRetries = 0;
+        const child = spawnRemoteNodeChildProcess(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "read line; echo node:$line"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "ai-cli",
+          },
+          undefined,
+          {
+            onTransientConnectError: async () => {
+              nodeRetries += 1;
+              return target;
+            },
+          },
+        );
+        child.stdin.end("after-504\n");
+        const nodeOut = yield* Effect.promise(
+          () =>
+            new Promise<{ readonly stdout: string; readonly code: number | null }>(
+              (resolve, reject) => {
+                let out = "";
+                child.stdout.on("data", (c: Buffer) => {
+                  out += c.toString("utf8");
+                });
+                child.once("error", reject);
+                child.once("exit", (code) => resolve({ stdout: out.trim(), code }));
+              },
+            ),
+        );
+        expect(nodeRetries).toBe(1);
+        expect(nodeOut).toEqual({ stdout: "node:after-504", code: 0 });
+
+        // 2c. spawnRemoteEffectHandle recovers from 502.
+        scriptedRejects.push("HTTP/1.1 502 Bad Gateway");
+        let effRetries = 0;
+        const effOut = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* spawnRemoteEffectHandle(
+              target,
+              {
+                command: "sh",
+                args: ["-c", "echo eff-after-502"],
+                cwd: "/t3/worktrees/w1",
+                cgroup: "ai-cli",
+              },
+              {
+                onTransientConnectError: async () => {
+                  effRetries += 1;
+                  return target;
+                },
+              },
+            );
+            const chunks = yield* Stream.runCollect(handle.stdout);
+            const code = yield* handle.exitCode;
+            return {
+              text: Buffer.concat([...chunks])
+                .toString("utf8")
+                .trim(),
+              code,
+            };
+          }),
+        );
+        expect(effRetries).toBe(1);
+        expect(effOut).toEqual({ text: "eff-after-502", code: 0 });
+
+        // 2d. spawnRemotePtyProcess recovers from 504.
+        scriptedRejects.push("HTTP/1.1 504 Gateway Timeout");
+        let ptyRetries = 0;
+        const pty = yield* spawnRemotePtyProcess(
+          target,
+          {
+            shell: "/bin/sh",
+            args: ["-c", "echo pty-after-504"],
+            cwd: "/t3/worktrees/w1",
+            cols: 80,
+            rows: 24,
+            env: {},
+          },
+          {
+            onTransientConnectError: async () => {
+              ptyRetries += 1;
+              return target;
+            },
+          },
+        );
+        const ptyOut = yield* Effect.promise(
+          () =>
+            new Promise<{ readonly out: string; readonly exitCode: number }>((resolve) => {
+              let out = "";
+              pty.onData((d) => {
+                out += d;
+              });
+              pty.onExit((ev) => resolve({ out: out.trim(), exitCode: ev.exitCode }));
+            }),
+        );
+        expect(ptyRetries).toBe(1);
+        expect(ptyOut).toEqual({ out: "pty-after-504", exitCode: 0 });
+
+        // 2e. Max 1 recovery retry (two consecutive 502s fail cleanly without looping).
+        scriptedRejects.push("HTTP/1.1 502 Bad Gateway", "HTTP/1.1 502 Bad Gateway");
+        let boundedRetries = 0;
+        const boundedErr = yield* Effect.promise(() =>
+          runRemoteCommand(
+            target,
+            {
+              command: "sh",
+              args: ["-c", "echo never"],
+              cwd: "/t3/worktrees/w1",
+              cgroup: "work",
+            },
+            {
+              onTransientConnectError: async () => {
+                boundedRetries += 1;
+                return target;
+              },
+            },
+          ).then(
+            () => null,
+            (err: unknown) => err,
+          ),
+        );
+        expect(boundedRetries).toBe(1);
+        expect(isTransientRelayConnectError(boundedErr)).toBe(true);
+
+        // 2f. Pre-spawn signal/abort during recovery suppresses retry (never spawns after cancel).
+        scriptedRejects.push("HTTP/1.1 502 Bad Gateway");
+        const recoveryEntered = Promise.withResolvers<void>();
+        const releaseRecovery = Promise.withResolvers<void>();
+        const spawnsBeforeAbort = agent.state.spawns.length;
+        const abortedChild = spawnRemoteNodeChildProcess(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "echo must-not-spawn"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "ai-cli",
+          },
+          undefined,
+          {
+            onTransientConnectError: async () => {
+              recoveryEntered.resolve();
+              await releaseRecovery.promise;
+              return target;
+            },
+          },
+        );
+        const abortedExit = new Promise<{
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+        }>((resolve) => {
+          abortedChild.once("exit", (code, signal) => resolve({ code, signal }));
+        });
+        yield* Effect.promise(() => recoveryEntered.promise);
+        abortedChild.kill("SIGTERM");
+        releaseRecovery.resolve();
+        const abortResult = yield* Effect.promise(() => abortedExit);
+        expect(abortResult.signal).toBe("SIGTERM");
+        expect(agent.state.spawns.length).toBe(spawnsBeforeAbort);
+
+        // Already-aborted AbortSignal exits without calling recovery or spawning.
+        const alreadyAbortedChild = spawnRemoteNodeChildProcess(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "echo never-aborted"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "ai-cli",
+          },
+          AbortSignal.abort(),
+          {
+            onTransientConnectError: async () => {
+              throw new Error("should not invoke recovery on aborted signal");
+            },
+          },
+        );
+        const alreadyAbortedExit = yield* Effect.promise(
+          () =>
+            new Promise<{ readonly signal: NodeJS.Signals | null }>((resolve) => {
+              alreadyAbortedChild.once("error", () => {});
+              alreadyAbortedChild.once("exit", (_code, signal) => resolve({ signal }));
+            }),
+        );
+        expect(alreadyAbortedExit.signal).toBe("SIGTERM");
+        expect(agent.state.spawns.length).toBe(spawnsBeforeAbort);
+
+        // 2g. Post-spawn upgrade 502 (after procId was already created) NEVER retries /proc/spawn.
+        scriptedRejects.push(null, "HTTP/1.1 502 Bad Gateway");
+        let postSpawnRetries = 0;
+        const spawnsBeforePostFail = agent.state.spawns.length;
+        const postSpawnErr = yield* Effect.promise(() =>
+          runRemoteCommand(
+            target,
+            {
+              command: "sh",
+              args: ["-c", "echo once-only"],
+              cwd: "/t3/worktrees/w1",
+              cgroup: "work",
+            },
+            {
+              onTransientConnectError: async () => {
+                postSpawnRetries += 1;
+                return target;
+              },
+            },
+          ).then(
+            () => null,
+            (err: unknown) => err,
+          ),
+        );
+        expect(postSpawnErr).toBeInstanceOf(Error);
+        expect(postSpawnRetries).toBe(0);
+        expect(agent.state.spawns.length).toBe(spawnsBeforePostFail + 1);
+
+        // 2h. runRemoteCommand pauses timeoutMs during 412 and 502 recovery and restarts a fresh
+        //     timer for the retried spawn (prevents slow re-bootstrap/EC2 start from triggering SIGKILL).
+        yield* Effect.acquireRelease(
+          Effect.sync(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })),
+          () => Effect.sync(() => vi.useRealTimers()),
+        );
+
+        // 412 recovery longer than timeoutMs=200 still succeeds with exit code 0.
+        agent.simulateReboot();
+        const rec412Entered = Promise.withResolvers<void>();
+        const release412 = Promise.withResolvers<void>();
+        const cmd412Promise = runRemoteCommand(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "echo slow-412-ok"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "work",
+            timeoutMs: 200,
+          },
+          {
+            onNotBootstrapped: async () => {
+              rec412Entered.resolve();
+              await release412.promise;
+              await agentBootstrap(target, { secrets: { "ai-proxy.token": "tok-412" } });
+              return target;
+            },
+          },
+        );
+        yield* Effect.promise(() => rec412Entered.promise);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(500));
+        release412.resolve();
+        const slow412Res = yield* Effect.promise(() => cmd412Promise);
+        expect(slow412Res.timedOut).toBe(false);
+        expect(slow412Res.code).toBe(0);
+        expect(slow412Res.stdout.trim()).toBe("slow-412-ok");
+
+        // 502 recovery longer than timeoutMs=200 still succeeds with exit code 0.
+        scriptedRejects.push("HTTP/1.1 502 Bad Gateway");
+        const rec502Entered = Promise.withResolvers<void>();
+        const release502 = Promise.withResolvers<void>();
+        const cmd502Promise = runRemoteCommand(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "echo slow-502-ok"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "work",
+            timeoutMs: 200,
+          },
+          {
+            onTransientConnectError: async () => {
+              rec502Entered.resolve();
+              await release502.promise;
+              return target;
+            },
+          },
+        );
+        yield* Effect.promise(() => rec502Entered.promise);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(500));
+        release502.resolve();
+        const slow502Res = yield* Effect.promise(() => cmd502Promise);
+        expect(slow502Res.timedOut).toBe(false);
+        expect(slow502Res.code).toBe(0);
+        expect(slow502Res.stdout.trim()).toBe("slow-502-ok");
+
+        // Fresh restarted timer still enforces timeoutMs on a genuinely hung retried command.
+        scriptedRejects.push("HTTP/1.1 502 Bad Gateway");
+        const recHangEntered = Promise.withResolvers<void>();
+        const releaseHang = Promise.withResolvers<void>();
+        const retrySpawned = Promise.withResolvers<void>();
+        const hangPromise = runRemoteCommand(
+          target,
+          {
+            command: "sh",
+            args: ["-c", "sleep 60"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "work",
+            timeoutMs: 200,
+            onSpawn: () => retrySpawned.resolve(),
+          },
+          {
+            onTransientConnectError: async () => {
+              recHangEntered.resolve();
+              await releaseHang.promise;
+              return target;
+            },
+          },
+        );
+        yield* Effect.promise(() => recHangEntered.promise);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(500));
+        releaseHang.resolve();
+        yield* Effect.promise(() => retrySpawned.promise);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(250));
+        const hangRes = yield* Effect.promise(() => hangPromise);
+        expect(hangRes.timedOut).toBe(true);
+        expect(hangRes.signal).toBe("SIGKILL");
       }),
   );
 });

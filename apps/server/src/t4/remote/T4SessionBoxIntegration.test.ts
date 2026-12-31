@@ -769,6 +769,7 @@ exit 0
 
         // Seed one box for box-event and action tests.
         const store = Context.get(services, T4SessionBoxStore.T4SessionBoxStore);
+        const mgr = Context.get(services, T4SessionBoxManager.T4SessionBoxManager);
         const now = "2026-12-29T10:00:00.000Z";
         yield* store.upsertBox({
           boxId: "box-http-1",
@@ -820,13 +821,15 @@ exit 0
         expect(listed.boxes.map((b) => b.boxId)).toEqual(["box-http-1"]);
         expect(listed.ports.map((p) => p.portLo)).toEqual([10420]);
 
-        // 3. Spot reclaim & idle_poweroff accept object `detail` payloads (matching t4-session-agent).
+        // 3. Spot reclaim & idle_poweroff detach onto background fibers (202 Accepted) and accept object `detail` payloads.
         const evRes = yield* call("POST", "/api/t4/internal/box-event", {
           boxId: "box-http-1",
           event: "spot_reclaim",
           detail: { action: "stop", time: "2026-12-29T12:02:00Z" },
         });
-        expect(evRes.status).toBe(200);
+        expect(evRes.status).toBe(202);
+        expect(yield* Effect.promise(() => evRes.json())).toEqual({ ok: true, accepted: true });
+        yield* mgr.drainBoxEvents();
         const reclaimed = yield* store.getByBoxId("box-http-1");
         expect(reclaimed?.pricingMode).toBe("on-demand");
         expect(reclaimed?.state).toBe("hibernated");
@@ -865,7 +868,9 @@ exit 0
           event: "idle_poweroff",
           detail: { idleMs: 600000, thresholdMs: 600000 },
         });
-        expect(idleRes.status).toBe(200);
+        expect(idleRes.status).toBe(202);
+        expect(yield* Effect.promise(() => idleRes.json())).toEqual({ ok: true, accepted: true });
+        yield* mgr.drainBoxEvents();
         const poweredOff = yield* store.getByBoxId("box-http-idle");
         expect(poweredOff?.state).toBe("stopped");
         expect(poweredOff?.stoppedAt).not.toBeNull();
@@ -912,7 +917,12 @@ exit 0
           event: "spot_reclaim",
           detail: { action: "stop", time: "2026-12-29T12:02:00Z" },
         });
-        expect(reclaim413Res.status).toBe(200);
+        expect(reclaim413Res.status).toBe(202);
+        expect(yield* Effect.promise(() => reclaim413Res.json())).toEqual({
+          ok: true,
+          accepted: true,
+        });
+        yield* mgr.drainBoxEvents();
         const reclaimed413 = yield* store.getByBoxId("box-http-reclaim-413");
         expect(reclaimed413?.state).toBe("stopped");
         expect(reclaimed413?.instanceId).toBe("i-reclaim-413");
@@ -952,7 +962,12 @@ exit 0
           event: "spot_reclaim",
           detail: { action: "stop", time: "2026-12-29T12:02:00Z" },
         });
-        expect(reclaimErrRes.status).toBe(200);
+        expect(reclaimErrRes.status).toBe(202);
+        expect(yield* Effect.promise(() => reclaimErrRes.json())).toEqual({
+          ok: true,
+          accepted: true,
+        });
+        yield* mgr.drainBoxEvents();
         const reclaimedErr = yield* store.getByBoxId("box-http-reclaim-err");
         expect(reclaimedErr?.state).toBe("stopped");
         expect(reclaimedErr?.instanceId).toBe("i-reclaim-err");
@@ -1052,7 +1067,6 @@ exit 0
           instanceId: "i-http-stale",
         });
 
-        const mgr = Context.get(services, T4SessionBoxManager.T4SessionBoxManager);
         yield* store.upsertBox({
           boxId: "box-http-stop",
           threadId: "t-http-stop",
@@ -5004,6 +5018,194 @@ exit 0
             Layer.mergeAll(Layer.fresh(layerPersistence), serverConfigLayer, managerLayer),
           ),
         );
+      }),
+  );
+
+  it.effect(
+    "HTTP POST /api/t4/internal/box-event returns 202 immediately while snapshot export runs detached, coalesces retries, and completes snapshot + terminate + hibernation (AI-802)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-30T18:00:00.000Z"));
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-ai802-http-")),
+          ),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const keyPath = NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem");
+        const pair = ensureSessionBoxKeyPair(keyPath);
+        const exportEntered = Promise.withResolvers<void>();
+        const releaseExport = Promise.withResolvers<void>();
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-ai802-http",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "agent-ai802"),
+              initialBootstrapped: true,
+              onBeforeSnapshotExport: async () => {
+                exportEntered.resolve();
+                await releaseExport.promise;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 5,
+          maxSnapshotBytes: 500 * 1024 * 1024,
+          pricingMode: "spot-first",
+          instanceType: "r8i.large",
+          relayIp: "172.31.0.5",
+          sgId: "sg-ai802",
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          devPortRange: null,
+          mopePublicHost: null,
+          relayAz: null,
+          relayAzId: null,
+          ed25519KeyPath: keyPath,
+          snapshotDir: NodePath.join(tmp, "snapshots"),
+          worktreesDir: "/t3/worktrees",
+          activeIndexPath: NodePath.join(tmp, "active"),
+          devboxBin: "devbox",
+          mockEndpoint: null,
+        };
+
+        const terminated: Array<{ readonly boxId: string; readonly instanceId: string }> = [];
+        const clock = yield* Clock.Clock;
+        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          homeDir,
+          env: {
+            T4_SECRETS_DIR: NodePath.join(tmp, "no-sec"),
+            T4_CLIENT_DIR: NodePath.join(tmp, "no-cli"),
+            T4_DEFAULTS_DIR: NodePath.join(tmp, "no-def"),
+          },
+          isThreadActive: (tid) => Effect.succeed(tid === "t-ai802-http"),
+          awsDriver: {
+            launch: async () => ({ instanceId: "i-od", privateIp: "172.31.1.9" }),
+            start: async () => ({ instanceId: "i-od", privateIp: "172.31.1.9" }),
+            stop: async () => {},
+            terminate: async (input) => {
+              terminated.push(input);
+            },
+            describe: async () => ({ state: "running" }),
+          },
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        const layerConfig = ServerConfig.layerTest(tmp, {
+          prefix: "t4-sb-ai802-auth-",
+        }).pipe(Layer.provide(layerNode));
+        const layerAuth = EnvironmentAuth.layer.pipe(
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(
+            ServerSecretStore.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
+          ),
+          Layer.provide(ServerEnvironment.layerIdentity),
+          Layer.provide(layerConfig),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(layerNode),
+        );
+
+        const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+        const services = yield* Layer.build(
+          Layer.mergeAll(managerLayer, layerAuth, layerNode, Layer.succeed(Clock.Clock, clock)),
+        );
+        const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+        const session = yield* auth.issueSession({
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        });
+        const store = Context.get(services, T4SessionBoxStore.T4SessionBoxStore);
+        const mgr = Context.get(services, T4SessionBoxManager.T4SessionBoxManager);
+        const now = "2026-12-30T18:00:00.000Z";
+        yield* store.upsertBox({
+          boxId: "box-ai802-http",
+          threadId: "t-ai802-http",
+          projectId: "p-usa-rs",
+          worktreePath: "/t3/worktrees/ai802-http",
+          branch: "fix/ai-802",
+          instanceId: "i-sir-ai802",
+          privateIp: "127.0.0.1",
+          directEndpoint: agent.url,
+          az: null,
+          instanceType: null,
+          pricingMode: "spot-first",
+          state: "running",
+          lastActiveAt: now,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        const postSpotReclaim = (detail: Record<string, string>) =>
+          Effect.promise(() =>
+            handler(
+              new Request("http://t4.local/api/t4/internal/box-event", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${session.token}`,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify({
+                  boxId: "box-ai802-http",
+                  event: "spot_reclaim",
+                  detail,
+                }),
+              }),
+              Context.makeUnsafe(services.mapUnsafe),
+            ),
+          );
+
+        // 1. First HTTP request returns 202 IMMEDIATELY even though snapshot export is still blocked!
+        const res1 = yield* postSpotReclaim({ action: "stop", attempt: "1" });
+        expect(res1.status).toBe(202);
+        expect(yield* Effect.promise(() => res1.json())).toEqual({ ok: true, accepted: true });
+
+        // Wait until the detached fiber has entered snapshot export, then send a duplicate retry.
+        yield* Effect.promise(() => exportEntered.promise);
+        const res2 = yield* postSpotReclaim({ action: "stop", attempt: "2" });
+        expect(res2.status).toBe(202);
+        expect(yield* Effect.promise(() => res2.json())).toEqual({ ok: true, accepted: true });
+
+        // Release snapshot export and drain the detached fiber -> verify snapshot, terminate, DB & resume metadata.
+        releaseExport.resolve();
+        yield* mgr.drainBoxEvents();
+
+        expect(agent.state.snapshotExports).toHaveLength(1);
+        expect(terminated).toEqual([{ boxId: "box-ai802-http", instanceId: "i-sir-ai802" }]);
+        const finalBox = yield* store.getByBoxId("box-ai802-http");
+        expect(finalBox?.state).toBe("hibernated");
+        expect(finalBox?.pricingMode).toBe("on-demand");
+        expect(finalBox?.instanceId).toBeNull();
+        expect(finalBox?.snapshotPath).not.toBeNull();
+        const meta = JSON.parse(
+          finalBox?.sessionMetadataJson ?? "{}",
+        ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+        expect(meta.pendingSpotReclaimResume?.threadIds).toEqual(["t-ai802-http"]);
       }),
   );
 });

@@ -690,8 +690,17 @@ export async function startMockSessionAgent(
   };
 }
 
+export type MockRelayConnectAction =
+  | { readonly rejectStatusLine: string }
+  | { readonly closeImmediately: true }
+  | { readonly targetHost?: string; readonly targetPort?: number }
+  | null
+  | undefined;
+
 /** Real local HTTP `CONNECT` proxy for testing relay tunnel transport (`t4-relay-link-<c>:7050`). */
-export async function startMockRelayConnectProxy(): Promise<{
+export async function startMockRelayConnectProxy(options?: {
+  readonly onConnect?: (req: NodeHttp.IncomingMessage, attempt: number) => MockRelayConnectAction;
+}): Promise<{
   readonly url: string;
   readonly connectCount: () => number;
   readonly close: () => Promise<void>;
@@ -704,11 +713,30 @@ export async function startMockRelayConnectProxy(): Promise<{
   });
   server.on("connect", (req, clientSocket, head) => {
     connects += 1;
+    const attempt = connects;
     openSockets.add(clientSocket);
     clientSocket.on("close", () => openSockets.delete(clientSocket));
+
+    const action = options?.onConnect?.(req, attempt);
+    if (action && "rejectStatusLine" in action) {
+      clientSocket.end(`${action.rejectStatusLine}\r\nConnection: close\r\n\r\n`);
+      return;
+    }
+    if (action && "closeImmediately" in action) {
+      clientSocket.destroy();
+      return;
+    }
+
     const [host, portStr] = (req.url ?? "").split(":");
-    const port = Number.parseInt(portStr ?? "7051", 10);
-    const upstream = NodeNet.connect(port, host || "127.0.0.1", () => {
+    const targetHost =
+      action && "targetHost" in action && action.targetHost
+        ? action.targetHost
+        : host || "127.0.0.1";
+    const targetPort =
+      action && "targetPort" in action && action.targetPort !== undefined
+        ? action.targetPort
+        : Number.parseInt(portStr ?? "7051", 10);
+    const upstream = NodeNet.connect(targetPort, targetHost, () => {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.byteLength > 0) upstream.write(head);
       upstream.pipe(clientSocket);

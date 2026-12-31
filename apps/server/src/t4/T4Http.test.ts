@@ -3070,3 +3070,104 @@ it.effect(
       expect(yield* capturedChecker!("thread:reap-subagent")).toBe(true);
     }),
 );
+
+it.effect(
+  "POST /api/t4/internal/box-event detaches spot_reclaim and idle_poweroff with 202 Accepted while keeping heartbeat synchronous 200 (AI-802)",
+  () =>
+    Effect.gen(function* () {
+      const enqueued: Array<T4SessionBoxManager.BoxEventInput> = [];
+      const recorded: Array<T4SessionBoxManager.BoxEventInput> = [];
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("box-agent"),
+                subject: "box-agent",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(T4SessionBoxManager.T4SessionBoxManager)({
+            getConfig: () =>
+              ({}) as ReturnType<T4SessionBoxManager.T4SessionBoxManager["Service"]["getConfig"]>,
+            isProjectOptedIn: () => true,
+            targetForRunningBox: () => null,
+            setThreadActivityChecker: () => {},
+            spawnNodeChildProcess: (() => {
+              throw new Error("unused");
+            }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
+            enqueueBoxEvent: (input) =>
+              Effect.sync(() => {
+                enqueued.push(input);
+                return { ok: true as const, accepted: true as const };
+              }),
+            recordBoxEvent: (input) =>
+              Effect.sync(() => {
+                recorded.push(input);
+                return { ok: true as const, box: null };
+              }),
+          }),
+        ),
+      );
+
+      const postEvent = (body: unknown) =>
+        Effect.promise(() =>
+          handler(
+            new Request("http://t4.local/api/t4/internal/box-event", {
+              method: "POST",
+              headers: {
+                authorization: "Bearer operate",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      const spotRes = yield* postEvent({
+        boxId: "box-spot-1",
+        event: "spot_reclaim",
+        detail: { action: "stop", time: "2026-12-30T18:00:00Z" },
+      });
+      expect(spotRes.status).toBe(202);
+      expect(yield* Effect.promise(() => spotRes.json())).toEqual({ ok: true, accepted: true });
+
+      const idleRes = yield* postEvent({
+        boxId: "box-idle-1",
+        event: "idle_poweroff",
+        detail: { idleMs: 600_000 },
+      });
+      expect(idleRes.status).toBe(202);
+      expect(yield* Effect.promise(() => idleRes.json())).toEqual({ ok: true, accepted: true });
+
+      const hbRes = yield* postEvent({
+        boxId: "box-hb-1",
+        event: "heartbeat",
+      });
+      expect(hbRes.status).toBe(200);
+      expect(yield* Effect.promise(() => hbRes.json())).toEqual({ ok: true, box: null });
+
+      const badRes = yield* postEvent({ boxId: "", event: "unknown" });
+      expect(badRes.status).toBe(400);
+
+      expect(enqueued).toEqual([
+        {
+          boxId: "box-spot-1",
+          event: "spot_reclaim",
+          detail: '{"action":"stop","time":"2026-12-30T18:00:00Z"}',
+        },
+        {
+          boxId: "box-idle-1",
+          event: "idle_poweroff",
+          detail: '{"idleMs":600000}',
+        },
+      ]);
+      expect(recorded).toEqual([{ boxId: "box-hb-1", event: "heartbeat" }]);
+    }),
+);
