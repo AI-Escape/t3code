@@ -1,6 +1,15 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as T4Config from "./T4Config.ts";
+import * as T4Delivery from "./T4Delivery.ts";
+import * as T4Sql from "./T4Sql.ts";
+import * as T4Stalls from "./T4Stalls.ts";
+import * as T4Store from "./T4Store.ts";
 import {
   SUPERSEDED_COMMAND_SILENCE_MINUTES,
   isStallEligible,
@@ -222,5 +231,36 @@ describe("turnSilentMinutes (AI-424)", () => {
         },
       }),
     ).toBe(false);
+  });
+});
+
+describe("T4Stalls.sweep scoping (AI-770)", () => {
+  it.effect("queries only active activityCandidatesOnly threads", () => {
+    const calls: Array<unknown> = [];
+    const storeLayer = T4Store.layer.pipe(
+      Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer)),
+    );
+    const layer = Layer.mergeAll(
+      Layer.succeed(T4Config.T4ServerConfig, {
+        ...T4Config.defaultT4ServerConfig,
+        stallRecovery: { ...T4Config.defaultT4ServerConfig.stallRecovery, enabled: true },
+      }),
+      storeLayer,
+      Layer.succeed(T4Delivery.T4Delivery, {} as T4Delivery.T4DeliveryShape),
+      Layer.succeed(ThreadManagementService.ThreadManagementService, {
+        getShellSnapshot: (options: unknown) =>
+          Effect.sync(() => {
+            calls.push(options);
+            return { threads: [], archivedThreads: [] } as never;
+          }),
+      } as unknown as ThreadManagementService.ThreadManagementServiceShape),
+      NodeCrypto.layer,
+    );
+    return T4Stalls.sweep.pipe(
+      Effect.provide(layer),
+      Effect.map(() => {
+        expect(calls).toEqual([{ location: "active", activityCandidatesOnly: true }]);
+      }),
+    );
   });
 });

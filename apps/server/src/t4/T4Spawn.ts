@@ -2,7 +2,7 @@
  * t4 fork: launch coordination, issue ownership, live-thread guards, and branch selection.
  * Serializes overlapping starts per issue/project branch so concurrent callers see the winner.
  */
-import type { OrchestrationV2ThreadShell, ProjectId, ThreadId } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell, type ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -258,13 +258,41 @@ export const beforeLaunch = Effect.fn("t4.beforeLaunch")(function* (input: {
   const ledger = yield* T4Ledger.T4Ledger;
   const store = yield* T4Store.T4Store;
   const now = yield* Clock.currentTimeMillis;
-  const world = yield* ledger.world();
   const issues = normalizeIssues(input.issues);
+  const issueLinksByIdentifier = new Map<string, ReadonlyArray<T4Store.T4IssueLink>>();
+  const issueHolderIds: Array<ThreadId> = [];
+  if (!input.anyway) {
+    for (const identifier of issues) {
+      const links = yield* store.issueLinksFor("linear", identifier);
+      issueLinksByIdentifier.set(identifier, links);
+      for (const link of links) {
+        issueHolderIds.push(ThreadId.make(link.threadId));
+      }
+    }
+  }
+  const world = yield* ledger.world({
+    location: "active",
+    projectId: input.projectId,
+    unsettledOnly: true,
+    excludeSubagents: true,
+  });
+  const holderById = new Map(world.byId);
+  const missingHolderIds = [...new Set(issueHolderIds.filter((id) => !holderById.has(id)))];
+  if (missingHolderIds.length > 0) {
+    const extraHolders = yield* ledger.world({
+      location: "active",
+      unsettledOnly: true,
+      threadIds: missingHolderIds,
+    });
+    for (const [id, shell] of extraHolders.byId) {
+      holderById.set(id, shell);
+    }
+  }
 
   if (!input.anyway) {
     for (const identifier of issues) {
-      const owner = (yield* store.issueLinksFor("linear", identifier))
-        .map((link) => world.byId.get(link.threadId))
+      const owner = (issueLinksByIdentifier.get(identifier) ?? [])
+        .map((link) => holderById.get(link.threadId))
         .find((thread): thread is Shell => thread !== undefined && !isRetired(thread));
       if (owner !== undefined) {
         return {

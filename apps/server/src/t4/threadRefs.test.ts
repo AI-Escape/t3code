@@ -1,7 +1,9 @@
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { resolveThreadRef, shortId } from "./T4Threads.ts";
@@ -69,5 +71,50 @@ describe("t4 thread refs", () => {
         yield* resolveThreadIdParam({ projectId: "p" }).pipe(Effect.provide(services)),
       ).toEqual({ projectId: "p" });
     }),
+  );
+
+  it.effect(
+    "resolves short ids, titles, and archived threads via SqlClient without calling getShellSnapshot (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          archived_at TEXT,
+          deleted_at TEXT
+        )`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
+          ('t4-1c558f0a-1111-4222-8333-444455556666', 'USA-1520 Backorder status', NULL, NULL),
+          ('t4-99887766-aaaa-4bbb-8ccc-dddd00001111', 'USA-9999 Archived task', '2026-12-01T00:00:00.000Z', NULL),
+          ('t4-deadbeef-aaaa-4bbb-8ccc-dddd00001111', 'USA-0000 Deleted task', NULL, '2026-12-01T00:00:00.000Z')`;
+
+        let snapshotCalls = 0;
+        const noSnapshotThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(null),
+          getShellSnapshot: () =>
+            Effect.sync(() => {
+              snapshotCalls += 1;
+              return { threads: [], archivedThreads: [] } as never;
+            }),
+        });
+
+        const resolvedActive = yield* resolveThreadIdParam({ threadId: "1c558f0a" }).pipe(
+          Effect.provide(noSnapshotThreads),
+        );
+        expect(resolvedActive.threadId).toBe("t4-1c558f0a-1111-4222-8333-444455556666");
+
+        const resolvedArchived = yield* resolveThreadIdParam({ threadId: "USA-9999" }).pipe(
+          Effect.provide(noSnapshotThreads),
+        );
+        expect(resolvedArchived.threadId).toBe("t4-99887766-aaaa-4bbb-8ccc-dddd00001111");
+
+        const deletedIgnored = yield* resolveThreadIdParam({ threadId: "USA-0000" }).pipe(
+          Effect.provide(noSnapshotThreads),
+        );
+        expect(deletedIgnored.threadId).toBe("USA-0000");
+
+        expect(snapshotCalls).toBe(0);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

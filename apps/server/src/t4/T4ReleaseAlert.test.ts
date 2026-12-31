@@ -160,6 +160,14 @@ const makeEnvHarness = (
         }
         return out;
       }),
+    metaByPrefix: (prefix) =>
+      Effect.sync(() => {
+        const out = new Map<string, string>();
+        for (const [k, v] of meta) {
+          if (k.startsWith(prefix)) out.set(k, v);
+        }
+        return out;
+      }),
     setMeta: (key, value) => Effect.sync(() => void meta.set(key, value)),
     deleteMeta: (prefix) =>
       Effect.sync(() => {
@@ -171,6 +179,7 @@ const makeEnvHarness = (
 
   const ledgerMock = Layer.mock(T4Ledger.T4Ledger)({
     world: () => Effect.succeed(world() as never),
+    worldForOpenHandoffs: () => Effect.succeed(world() as never),
     isReleaseManager: (_w, t) => t.id === rm.id,
     facts: () => ({ isReleaseManager: true, owes: 1, owedBy: 0 }),
   });

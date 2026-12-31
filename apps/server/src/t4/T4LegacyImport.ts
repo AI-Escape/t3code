@@ -71,7 +71,7 @@ export const run = Effect.gen(function* () {
   const ledger = yield* T4Ledger.T4Ledger;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const world = yield* ledger.world();
+  const world = yield* ledger.world({ includeArchived: true });
   const counts = {
     handoffs: 0,
     notices: 0,

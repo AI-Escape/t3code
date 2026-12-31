@@ -17,7 +17,6 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
-import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ProviderActivity from "./providerActivity.ts";
 import * as T4Store from "./T4Store.ts";
 import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
@@ -180,13 +179,15 @@ const behindWarnedAt = new Map<string, number>();
 export const sweep = Effect.gen(function* () {
   const config = yield* T4Config.T4ServerConfig;
   if (!config.stallRecovery.enabled) return;
-  const ledger = yield* T4Ledger.T4Ledger;
   const store = yield* T4Store.T4Store;
   const delivery = yield* T4Delivery.T4Delivery;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const crypto = yield* SecureRandom.SecureRandom;
-  const world = yield* ledger.world();
-  for (const thread of world.threads.filter((t) => isRunning(t))) {
+  const snapshot = yield* threads.getShellSnapshot({
+    location: "active",
+    activityCandidatesOnly: true,
+  });
+  for (const thread of snapshot.threads.filter((t) => t.deletedAt === null && isRunning(t))) {
     const minutes = yield* silentMinutes(thread, config.stallRecovery.silenceMinutes);
     if (minutes === undefined) continue;
     const now = yield* Clock.currentTimeMillis;

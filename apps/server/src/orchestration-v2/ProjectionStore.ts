@@ -699,6 +699,10 @@ export interface ShellSnapshotOptions {
   readonly unsettledOnly?: boolean;
   /** Includes queued and silent runs. Check activityRunStatus on the resulting shells. */
   readonly activityCandidatesOnly?: boolean;
+  readonly excludeSubagents?: boolean;
+  /** Restricts to threads with a pending runtime, secret, or link request via partial indexes. */
+  readonly pendingRuntimeRequestOnly?: boolean;
+  readonly titlePrefix?: string;
   /**
    * Only the threads sharing this thread's `lineage.rootThreadId`: the root, its forks, and their
    * subagent trees. The thread may be deleted: forks keep a deleted source's root.
@@ -11875,6 +11879,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       WHERE n.status IN ('pending', 'starting', 'running', 'waiting')
         AND n.kind = 'root_turn' AND n.run_id IS NULL
     `;
+    // Every source of shell.pendingRuntimeRequest, each backed by its existing partial index.
+    const pendingRuntimeRequestThreadIds = sql`
+      SELECT request.thread_id
+      FROM orchestration_v2_projection_runtime_requests request
+        INDEXED BY orchestration_v2_projection_requests_recovery_idx
+      WHERE request.status = 'pending'
+      UNION ALL
+      SELECT secret.thread_id
+      FROM orchestration_v2_projection_turn_items secret
+        INDEXED BY orchestration_v2_projection_turn_items_active_ordinal_idx
+      WHERE secret.status IN ('pending', 'running', 'waiting')
+        AND secret.type = 'secret_request'
+        AND secret.status = 'waiting'
+      UNION ALL
+      SELECT link.thread_id
+      FROM orchestration_v2_projection_turn_items link
+        INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+      WHERE link.type = 'link_request'
+        AND link.status = 'waiting'
+    `;
 
     const latestUserMessage = (authored: boolean) => sql`(
       SELECT message.updated_at
@@ -11907,6 +11931,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         projectId,
         unsettledOnly = false,
         activityCandidatesOnly = false,
+        excludeSubagents = false,
+        pendingRuntimeRequestOnly = false,
+        titlePrefix,
         familyOf,
         worktreePath,
         threadIds,
@@ -12094,6 +12121,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               activityCandidatesOnly
                 ? sql` AND t.thread_id IN (${liveRunThreadIds} UNION ALL ${runlessWorkThreadIds})`
                 : sql``
+            }${
+              excludeSubagents
+                ? sql` AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'`
+                : sql``
+            }${
+              pendingRuntimeRequestOnly
+                ? sql` AND t.thread_id IN (${pendingRuntimeRequestThreadIds})`
+                : sql``
+            }${
+              titlePrefix === undefined || titlePrefix.length === 0
+                ? sql``
+                : sql` AND substr(t.title, 1, length(${titlePrefix})) = ${titlePrefix}`
             }${
               location === "active"
                 ? sql` AND t.archived_at IS NULL`

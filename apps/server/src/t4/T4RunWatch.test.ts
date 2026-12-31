@@ -1,14 +1,20 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
+import { ProjectId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
+import * as T4Ledger from "./T4Ledger.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
+import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 
 /** Test runs name a short commit; GitHub knows it by this full SHA. */
@@ -733,5 +739,133 @@ it.effect(
       const watched = yield* h.use((w) => w.watchCommit({ ...input, commit: pushed }));
       expect(watched.commit).toBe(pushed);
       expect(h.calls.some((path) => path.includes("/commits/"))).toBe(false);
+    }),
+);
+
+it.effect(
+  "skips getShellSnapshot for non-RM workflow completions and scopes RM briefs to direct peers (AI-770)",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("proj-1");
+      const ownerShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("t4-owner")),
+        projectId,
+        title: "USA-100 Feature",
+      };
+      const rmShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("t4-rm")),
+        projectId,
+        title: "Release manager — app",
+      };
+      const byId = new Map<string, OrchestrationV2ThreadShell>([
+        [ownerShell.id, ownerShell],
+        [rmShell.id, rmShell],
+      ]);
+      const snapshotCalls: Array<unknown> = [];
+      const delivered: Array<{ readonly threadId: string; readonly text: string }> = [];
+      const runStates = new Map<string, Record<string, unknown>>([
+        ["501", { name: "CI", status: "in_progress", jobs: [] }],
+        ["502", { name: "Deploy", status: "in_progress", jobs: [] }],
+      ]);
+
+      const storeLayer = T4Store.layer.pipe(
+        Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer)),
+      );
+      const threadMgmt = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(byId.get(id) ?? null),
+        getShellSnapshot: (options) =>
+          Effect.sync(() => {
+            snapshotCalls.push(options);
+            const wanted = options?.threadIds ? new Set<string>(options.threadIds) : null;
+            return {
+              threads: [...byId.values()].filter((t) => !wanted || wanted.has(t.id)),
+              archivedThreads: [],
+            } as never;
+          }),
+      });
+      const base = Layer.mergeAll(
+        storeLayer,
+        threadMgmt,
+        Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+        Layer.mock(T4Delivery.T4Delivery)({
+          deliver: (d) =>
+            Effect.sync(() => {
+              delivered.push({ threadId: d.target.id, text: d.text });
+              return { delivery: "started", how: "" } as never;
+            }),
+        }),
+        Layer.mock(ProcessRunner.ProcessRunner)({
+          run: (cmd) => {
+            const path = String(cmd.args[1]);
+            const [, id] = /\/actions\/runs\/(\d+)/.exec(path) ?? [];
+            return Effect.succeed({
+              stdout: JSON.stringify(apiRun(String(id), runStates.get(String(id)) ?? {})),
+              stderr: "",
+              code: 0,
+              timedOut: false,
+            } as never);
+          },
+        }),
+      );
+      const ledgerLayer = T4Ledger.layer.pipe(Layer.provide(base));
+      const fullLayer = Layer.mergeAll(
+        base,
+        ledgerLayer,
+        T4RunWatch.layer.pipe(Layer.provide(Layer.merge(base, ledgerLayer))),
+      );
+
+      yield* Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const watch = yield* T4RunWatch.T4RunWatch;
+        yield* store.setReleaseManager(projectId, rmShell.id);
+        yield* store.recordHandoff({
+          kind: "handoff",
+          fromThreadId: ownerShell.id,
+          fromTitle: ownerShell.title,
+          toThreadId: rmShell.id,
+          projectId,
+          summary: "PR #99 ready",
+        });
+
+        // 1. Non-RM watch completes: 0 getShellSnapshot calls, no RM brief prepended.
+        yield* watch.watch({
+          threadId: ownerShell.id,
+          repository: null,
+          cwd: "/srv/Code/app",
+          note: null,
+          runId: "501",
+        });
+        runStates.set("501", {
+          name: "CI",
+          status: "completed",
+          conclusion: "success",
+          jobs: [],
+        });
+        yield* watch.sweep;
+        expect(snapshotCalls).toEqual([]);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.threadId).toBe(ownerShell.id);
+        expect(delivered[0]!.text).not.toContain("Your queue");
+
+        // 2. RM watch completes: only fetches direct open-handoff peer (ownerShell), prepends brief.
+        yield* watch.watch({
+          threadId: rmShell.id,
+          repository: null,
+          cwd: "/srv/Code/app",
+          note: null,
+          runId: "502",
+        });
+        runStates.set("502", {
+          name: "Deploy",
+          status: "completed",
+          conclusion: "success",
+          jobs: [],
+        });
+        yield* watch.sweep;
+        expect(snapshotCalls).toEqual([{ location: "active", threadIds: [ownerShell.id] }]);
+        expect(delivered).toHaveLength(2);
+        expect(delivered[1]!.threadId).toBe(rmShell.id);
+        expect(delivered[1]!.text).toContain("You owe 1 thread an answer");
+      }).pipe(Effect.provide(fullLayer));
     }),
 );

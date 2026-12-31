@@ -3,6 +3,7 @@
  * (reading them thread by thread through the projection held T3's one database reader for ~30 s). A
  * request and its question item share a node id, which is indexed on both tables.
  */
+import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -64,6 +65,25 @@ const decodeItem = Schema.decodeUnknownOption(
   ),
 );
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
+/** Non-deleted thread IDs with a resolved user-input request at or after `sinceIso`. */
+export const candidateThreadIds = Effect.fn("t4.T4Decisions.candidateThreadIds")(function* (
+  sinceIso: string,
+  projectId?: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly thread_id: string }>`
+    SELECT DISTINCT r.thread_id
+    FROM orchestration_v2_projection_runtime_requests r
+    JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+    WHERE r.kind = 'user_input'
+      AND r.status = 'resolved'
+      AND r.resolved_at >= ${sinceIso}
+      AND t.deleted_at IS NULL
+      ${projectId === undefined ? sql`` : sql`AND t.project_id = ${projectId}`}
+  `.pipe(NodeSqliteClient.readOnly);
+  return rows.map((row) => ThreadId.make(row.thread_id));
+});
 
 /** Resolved user-input requests in `threadIds` answered at or after `sinceIso`. */
 export const answeredQuestions = Effect.fn("t4.T4Decisions.answeredQuestions")(function* (

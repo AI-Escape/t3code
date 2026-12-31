@@ -91,4 +91,38 @@ describe("T4Decisions.answeredQuestions", () => {
       assert.equal((yield* T4Decisions.answeredQuestions([], "2026-01-01")).length, 0);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "candidateThreadIds returns only non-deleted threads with resolved user_input in window and project",
+    () =>
+      Effect.gen(function* () {
+        yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          archived_at TEXT,
+          deleted_at TEXT
+        )`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
+          ('t1', 'p1', 'Active p1', NULL, NULL),
+          ('t2', 'p2', 'Archived p2', '2026-11-05T00:00:00.000Z', NULL),
+          ('t3', 'p1', 'Deleted p1', NULL, '2026-11-05T00:00:00.000Z'),
+          ('t4', 'p1', 'Idle p1 without decisions', NULL, NULL)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests VALUES (
+          'r-del', 't3', 'node:r-del', 'user_input', 'resolved', '2026-11-03T00:00:00.000Z',
+          ${JSON.stringify({ id: "r-del", answers: { "0": "Yes" } })}
+        )`;
+
+        const all = yield* T4Decisions.candidateThreadIds("2026-10-20T00:00:00.000Z");
+        assert.deepStrictEqual([...all].toSorted(), ["t1", "t2"]);
+
+        const p1Only = yield* T4Decisions.candidateThreadIds("2026-10-20T00:00:00.000Z", "p1");
+        assert.deepStrictEqual([...p1Only], ["t1"]);
+
+        const noneAfter = yield* T4Decisions.candidateThreadIds("2026-12-01T00:00:00.000Z");
+        assert.deepStrictEqual([...noneAfter], []);
+      }).pipe(Effect.provide(layer)),
+  );
 });

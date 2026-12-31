@@ -3,7 +3,7 @@
  * actionable PRs waiting. Stored in `t4_meta` (not `pendingRuntimeRequest`) so T3's limit recovery
  * still auto-resumes the release manager at reset even if the card goes unanswered.
  */
-import { type OrchestrationV2ThreadShell, type ProjectId } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell, type ProjectId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -22,7 +22,7 @@ import { ago, hasBlockingRuntimeRequest, isRetired, isRunning, isSnoozed } from 
 type Shell = OrchestrationV2ThreadShell;
 type Row = T4Store.T4ReleaseRow;
 
-const RM_ALERT_META_PREFIX = "rm-alert:";
+export const RM_ALERT_META_PREFIX = "rm-alert:";
 const RM_BLOCKED_REQUEST_PREFIX = "t4:rm-blocked:";
 
 /** Continuous stoppage before alerting the user (avoids transient blips and 1-min hand-offs). */
@@ -515,14 +515,27 @@ export const pendingBlockedAlerts = Effect.fn("t4.T4ReleaseAlert.pending")(funct
   });
   if (active.length === 0) return [] as ReadonlyArray<Record<string, unknown>>;
 
-  const world = yield* ledger.world().pipe(Effect.orElseSucceed(() => null));
+  const queues = new Map<string, ReadonlyArray<Row>>();
+  const extraThreadIds = new Set<ThreadId>();
+  for (const { rm } of active) {
+    extraThreadIds.add(rm.id);
+    const queue = yield* store
+      .releaseQueue({ projectId: rm.projectId })
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Row>));
+    queues.set(rm.id, queue);
+    for (const row of queue) {
+      if (row.ownerThreadId != null) extraThreadIds.add(ThreadId.make(row.ownerThreadId));
+    }
+  }
+
+  const world = yield* ledger
+    .worldForOpenHandoffs({ extraThreadIds: [...extraThreadIds] })
+    .pipe(Effect.orElseSucceed(() => null));
   if (world === null) return [] as ReadonlyArray<Record<string, unknown>>;
 
   const rows: Array<Record<string, unknown>> = [];
   for (const { rm, state } of active) {
-    const queue = yield* store
-      .releaseQueue({ projectId: rm.projectId })
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Row>));
+    const queue = queues.get(rm.id) ?? [];
     const work = collectActionableWork(rm.id, queue, world, now);
     if (work.length === 0) continue;
     const projectTitle = yield* lookupProjectTitle(projects, rm.projectId);
@@ -563,11 +576,19 @@ export const readBlockedAlertQuestion = Effect.fn("t4.T4ReleaseAlert.readQuestio
     if (!isAlertActiveForThread(thread, state, now)) return null;
     if (requestId !== null && state.requestId !== requestId) return null;
 
-    const world = yield* ledger.world().pipe(Effect.orElseSucceed(() => null));
-    if (world === null) return null;
     const queue = yield* store
       .releaseQueue({ projectId: thread.projectId })
       .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Row>));
+    const extraThreadIds = [
+      thread.id,
+      ...queue.flatMap((row) =>
+        row.ownerThreadId == null ? [] : [ThreadId.make(row.ownerThreadId)],
+      ),
+    ];
+    const world = yield* ledger
+      .worldForOpenHandoffs({ projectId: thread.projectId, extraThreadIds })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (world === null) return null;
     const work = collectActionableWork(thread.id, queue, world, now);
     if (work.length === 0) return null;
 

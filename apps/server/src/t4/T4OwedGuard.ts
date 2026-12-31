@@ -170,7 +170,7 @@ export const sweepWith = Effect.fn("t4.T4OwedGuard.sweepWith")(
       }
       return eff;
     };
-    const world = yield* ledger.world();
+    const world = yield* ledger.worldForOpenHandoffs();
     const now = yield* Clock.currentTimeMillis;
 
     const incomingByTarget = new Map<string, Array<T4Store.T4Handoff>>();
@@ -226,11 +226,11 @@ export const sweepWith = Effect.fn("t4.T4OwedGuard.sweepWith")(
 
       const stillStalled = Effect.fn("t4.T4OwedGuard.stillStalled")(
         function* (requiredSender?: string) {
-          const freshWorld = yield* ledger.world();
           const fresh = yield* threads
             .getThreadShell(ThreadId.make(thread.id))
             .pipe(Effect.orElseSucceed(() => null));
           if (fresh === null) return false;
+          const freshWorld = yield* ledger.world([fresh]);
           if (
             !isOwedGuardEligible({
               thread: fresh,

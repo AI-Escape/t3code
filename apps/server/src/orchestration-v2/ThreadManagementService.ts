@@ -509,6 +509,9 @@ export interface ThreadManagementServiceShape {
       | "projectId"
       | "unsettledOnly"
       | "activityCandidatesOnly"
+      | "excludeSubagents"
+      | "pendingRuntimeRequestOnly"
+      | "titlePrefix"
       | "worktreePath"
       | "threadIds"
     >,

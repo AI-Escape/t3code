@@ -26,6 +26,7 @@ import {
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -38,6 +39,7 @@ import * as Option from "effect/Option";
 import { Tool } from "effect/ai";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
@@ -3282,5 +3284,337 @@ it.effect(
 
       const badPayloadRes = yield* postArtifact({ boxId: "", relPath: "" });
       expect(badPayloadRes.status).toBe(400);
+    }),
+);
+
+it.effect(
+  "GET /api/t4/pending uses pendingRuntimeRequestOnly and metaByPrefix without extra RM snapshot calls when no alert exists (AI-770)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const snapshotCalls: Array<unknown> = [];
+      const rmAlertsMeta = new Map<string, string>();
+      const rmShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("t4-rm-alert")),
+        projectId: ProjectId.make("proj-1"),
+        title: "Release manager — usa-rs",
+        status: "failed",
+        activeRunId: null,
+        lastErrorClass: "usage_limit",
+        pendingRuntimeRequest: null,
+      };
+      const ownerShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(ThreadId.make("t4-owner-1")),
+        projectId: ProjectId.make("proj-1"),
+        title: "USA-770 Fix",
+      };
+
+      const world = {
+        threads: [rmShell, ownerShell],
+        byId: new Map([
+          [rmShell.id, rmShell],
+          [ownerShell.id, ownerShell],
+        ]),
+        releaseManagers: new Set([rmShell.id]),
+        open: [],
+        live: [
+          {
+            id: "h-1",
+            kind: "handoff",
+            fromThreadId: ownerShell.id,
+            fromTitle: ownerShell.title,
+            toThreadId: rmShell.id,
+            projectId: "proj-1",
+            summary: "PR #999",
+            createdAt: "2026-12-28T00:00:00.000Z",
+            updatedAt: "2026-12-28T00:00:00.000Z",
+            settledAt: null,
+          },
+        ],
+      };
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getShellSnapshot: (options) =>
+              Effect.sync(() => {
+                snapshotCalls.push(options);
+                const threads =
+                  options?.threadIds !== undefined
+                    ? [rmShell].filter((t) => options.threadIds!.includes(t.id))
+                    : [];
+                return { schemaVersion: 1, snapshotSequence: 1, threads, archivedThreads: [] };
+              }),
+          }),
+          Layer.mock(T4Store.T4Store)({
+            metaByPrefix: (prefix) =>
+              Effect.sync(
+                () => new Map([...rmAlertsMeta.entries()].filter(([k]) => k.startsWith(prefix))),
+              ),
+            metaValues: (keys) =>
+              Effect.sync(
+                () =>
+                  new Map(
+                    keys.flatMap((k) =>
+                      rmAlertsMeta.has(k) ? [[k, rmAlertsMeta.get(k)!] as const] : [],
+                    ),
+                  ),
+              ),
+            releaseManagers: () => Effect.succeed(new Map([["proj-1", rmShell.id]])),
+            releaseQueue: () =>
+              Effect.succeed([
+                {
+                  projectId: "proj-1",
+                  pr: 999,
+                  state: "queued",
+                  title: "PR #999",
+                  ownerThreadId: ownerShell.id,
+                  ownerTitle: ownerShell.title,
+                  queuedAt: "2026-12-28T00:00:00.000Z",
+                  updatedAt: "2026-12-28T00:00:00.000Z",
+                } as never,
+              ]),
+          }),
+          Layer.mock(T4Ledger.T4Ledger)({
+            world: () => Effect.succeed(world as never),
+            worldForOpenHandoffs: () => Effect.succeed(world as never),
+            isReleaseManager: (_w, t) => t.id === rmShell.id,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+          }),
+        ),
+      );
+      const getPending = () =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request("http://t4.local/api/t4/pending", {
+              headers: { authorization: "Bearer fixture" },
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return (await res.json()) as { pending: ReadonlyArray<Record<string, unknown>> };
+        });
+
+      // 1. No rm-alert meta: exactly 1 getShellSnapshot call with pendingRuntimeRequestOnly: true.
+      expect((yield* getPending()).pending).toEqual([]);
+      expect(snapshotCalls).toEqual([{ location: "active", pendingRuntimeRequestOnly: true }]);
+
+      // 2. Active rm-alert meta: targeted second getShellSnapshot fetches only the alerted RM threadId.
+      snapshotCalls.length = 0;
+      rmAlertsMeta.set(
+        `rm-alert:${rmShell.id}`,
+        JSON.stringify({
+          blockedSince: Date.parse("2026-12-28T00:00:00.000Z"),
+          requestId: `t4:rm-blocked:${rmShell.id}:1`,
+          openedAt: Date.parse("2026-12-28T00:15:00.000Z"),
+          providerInstanceId: "codex",
+          model: "gpt-6.2-sol",
+          reason: "usage_limit",
+          resetAt: null,
+          errorSnippet: "limit",
+          acknowledgedAt: null,
+          ackUntil: null,
+          lastSubmissionId: null,
+        }),
+      );
+      const withAlert = yield* getPending();
+      expect(withAlert.pending).toHaveLength(1);
+      expect(withAlert.pending[0]?.requestId).toBe(`t4:rm-blocked:${rmShell.id}:1`);
+      expect(snapshotCalls).toEqual([
+        { location: "active", pendingRuntimeRequestOnly: true },
+        { location: "active", threadIds: [rmShell.id] },
+      ]);
+    }),
+);
+
+it.effect(
+  "GET /api/t4/archived pre-selects at most 500 newest archived threadIds via SqlClient before building shells (AI-770)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        updated_at TEXT NOT NULL,
+        archived_at TEXT,
+        deleted_at TEXT,
+        payload_json TEXT NOT NULL
+      )`;
+
+      const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+      const shells = new Map<string, OrchestrationV2ThreadShell>();
+      // Seed 510 archived normal threads + 15 newer archived subagents + 2 deleted threads.
+      for (let i = 0; i < 510; i += 1) {
+        const id = ThreadId.make(`arch-${String(i).padStart(3, "0")}`);
+        const at = DateTime.formatIso(DateTime.makeUnsafe(baseMs + i * 1_000));
+        shells.set(id, {
+          ...liveThreadShell(id),
+          title: `Archived ${i}`,
+          archivedAt: DateTime.makeUnsafe(baseMs + i * 1_000),
+          updatedAt: DateTime.makeUnsafe(baseMs + i * 1_000),
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${id}, ${at}, ${at}, NULL, ${JSON.stringify({ lineage: { relationshipToParent: null } })})`;
+      }
+      for (let i = 0; i < 15; i += 1) {
+        const id = ThreadId.make(`sub-${String(i).padStart(2, "0")}`);
+        const at = DateTime.formatIso(DateTime.makeUnsafe(baseMs + (600 + i) * 1_000));
+        shells.set(id, {
+          ...liveThreadShell(id),
+          title: `Sub ${i}`,
+          archivedAt: DateTime.makeUnsafe(baseMs + (600 + i) * 1_000),
+          updatedAt: DateTime.makeUnsafe(baseMs + (600 + i) * 1_000),
+          lineage: {
+            rootThreadId: ThreadId.make("arch-509"),
+            parentThreadId: ThreadId.make("arch-509"),
+            relationshipToParent: "subagent",
+          },
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${id}, ${at}, ${at}, NULL, ${JSON.stringify({ lineage: { relationshipToParent: "subagent" } })})`;
+      }
+      yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('del-1', '2026-12-30T00:00:00.000Z', '2026-12-30T00:00:00.000Z', '2026-12-30T00:00:00.000Z', '{}')`;
+
+      const snapshotCalls: Array<{ location?: string; threadIds?: ReadonlyArray<ThreadId> }> = [];
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.succeed(SqlClient.SqlClient, sql),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getShellSnapshot: (options) =>
+              Effect.sync(() => {
+                snapshotCalls.push(options ?? {});
+                const wanted = options?.threadIds ?? [];
+                return {
+                  schemaVersion: 1,
+                  snapshotSequence: 1,
+                  threads: [],
+                  archivedThreads: wanted.flatMap((id) => {
+                    const s = shells.get(id);
+                    return s === undefined ? [] : [s];
+                  }),
+                };
+              }),
+          }),
+        ),
+      );
+      const get = (path: string) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(`http://t4.local${path}`, {
+              headers: { authorization: "Bearer fixture" },
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return (await res.json()) as { threads: ReadonlyArray<{ id: string }> };
+        });
+
+      const withoutSubs = yield* get("/api/t4/archived");
+      expect(snapshotCalls).toHaveLength(1);
+      expect(snapshotCalls[0]?.location).toBe("archive");
+      expect(snapshotCalls[0]?.threadIds).toHaveLength(500);
+      expect(withoutSubs.threads).toHaveLength(500);
+      expect(withoutSubs.threads[0]?.id).toBe("arch-509");
+      expect(withoutSubs.threads[499]?.id).toBe("arch-010");
+
+      const withSubs = yield* get("/api/t4/archived?includeSubagents=1");
+      expect(snapshotCalls).toHaveLength(2);
+      expect(snapshotCalls[1]?.threadIds).toHaveLength(500);
+      expect(withSubs.threads).toHaveLength(500);
+      expect(withSubs.threads[0]?.id).toBe("sub-14");
+      expect(withSubs.threads[15]?.id).toBe("arch-509");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "GET /api/t4/threads/:id/context scopes ledger.world to active unsettled non-subagent project threads (AI-770)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const projectId = ProjectId.make("proj-ctx");
+      const threadId = ThreadId.make("t4-ctx-target");
+      const targetShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(threadId),
+        projectId,
+        title: "USA-770 Performance audit",
+      };
+      const worldCalls: Array<unknown> = [];
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === threadId ? targetShell : null),
+            getProjectThreadRecords: () =>
+              Effect.succeed({ messages: [], runtimeRequests: [], turnItems: [] } as never),
+          }),
+          Layer.mock(T4Store.T4Store)({
+            spawnParents: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(T4Ledger.T4Ledger)({
+            world: (arg) =>
+              Effect.sync(() => {
+                worldCalls.push(arg);
+                return {
+                  threads: [targetShell],
+                  byId: new Map([[targetShell.id, targetShell]]),
+                  releaseManagers: new Set<string>(),
+                  standingRoles: new Map(),
+                  open: [],
+                  live: [],
+                };
+              }),
+            isReleaseManager: () => false,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+          }),
+        ),
+      );
+
+      const res = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://t4.local/api/t4/threads/${threadId}/context`, {
+            headers: { authorization: "Bearer fixture" },
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(worldCalls).toEqual([
+        {
+          location: "active",
+          projectId,
+          unsettledOnly: true,
+          excludeSubagents: true,
+        },
+      ]);
     }),
 );

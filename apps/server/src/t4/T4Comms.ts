@@ -3,6 +3,7 @@
  * closes it; the guard nudges an idle comms thread whose answered card is still open, or that
  * missed a weekday card while waits are overdue. docs/t4/DESIGN.md has the why.
  */
+import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -101,16 +102,27 @@ const missedNote = (overdue: number) =>
   `t4: ${overdue} wait${overdue === 1 ? " is" : "s are"} overdue and you have not posted a waiting-on-people card in over 30 hours. Run your daily check-in now: \`waits\` with \`digest: true\`, then the one card. Then end your turn.`;
 
 export const sweep = Effect.gen(function* () {
+  const store = yield* T4Store.T4Store;
   const ledger = yield* T4Ledger.T4Ledger;
   const delivery = yield* T4Delivery.T4Delivery;
   const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
-  const world = yield* ledger.world();
+  const roles = yield* store.roles();
+  const commsIds = roles.flatMap((role) =>
+    role.enabled && role.kind === COMMS_KIND && role.threadId !== null
+      ? [ThreadId.make(role.threadId)]
+      : [],
+  );
+  if (commsIds.length === 0) return;
+  const watches = yield* replyWatch.watches;
+  const threadIds = [
+    ...new Set([...commsIds, ...watches.map((watch) => ThreadId.make(watch.threadId))]),
+  ];
+  const world = yield* ledger.world({ location: "active", threadIds });
   const comms = world.threads.filter((thread) => isComms(world, thread.id) && !isRetired(thread));
   if (comms.length === 0) return;
   const now = yield* Clock.currentTimeMillis;
   const all = yield* load;
   let changed = false;
-  const watches = yield* replyWatch.watches;
   const overdue = watches.filter((w) => {
     const thread = world.byId.get(w.threadId);
     return thread !== undefined && !isRetired(thread) && T4ReplyWatch.isOverdue(w, now);

@@ -868,12 +868,20 @@ const make = Effect.gen(function* () {
   const briefFor = (target: OrchestrationV2ThreadShell) =>
     ledger === undefined
       ? Effect.succeed("")
-      : ledger.world().pipe(
-          Effect.flatMap((world) =>
-            ledger.isReleaseManager(world, target)
-              ? T4Releases.releaseManagerBriefFor(target, world)
-              : Effect.succeed(""),
-          ),
+      : Effect.gen(function* () {
+          // Fast check: 99% of workflow watches belong to non-RM threads and need no snapshot.
+          const rms = yield* store.releaseManagers();
+          const probeWorld: T4Ledger.T4World = {
+            threads: [target],
+            byId: new Map([[target.id, target]]),
+            releaseManagers: new Set(rms.values()),
+            open: [],
+            live: [],
+          };
+          if (!ledger.isReleaseManager(probeWorld, target)) return "";
+          const world = yield* ledger.world([target]);
+          return yield* T4Releases.releaseManagerBriefFor(target, world);
+        }).pipe(
           Effect.provideService(T4Store.T4Store, store),
           Effect.orElseSucceed(() => ""),
         );
