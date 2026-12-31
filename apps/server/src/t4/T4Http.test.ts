@@ -847,6 +847,260 @@ it.effect(
 );
 
 it.effect(
+  "resumeOnPace attaches t4:brief-resume and open-card prompt only when the open question briefStatus is interrupted (AI-803)",
+  () =>
+    Effect.gen(function* () {
+      resetResumePace();
+      try {
+        const start = Date.UTC(2026, 11, 30, 18, 30);
+        yield* TestClock.setTime(start);
+        const at = (sec: number) => DateTime.makeUnsafe(start - 600_000 + sec * 1_000);
+        const pace = { batch: 10, gapMs: 60_000 };
+        const threadId = ThreadId.make("thread:usa-6117-resume");
+        const requestId = RuntimeRequestId.make("req-ui-6117");
+        const askRunId = RunId.make("run-26");
+        const bgLimitRunId = RunId.make("run-30");
+        const instanceId = ProviderInstanceId.make("antigravity");
+
+        const makeQueued = (latestRunId: RunId): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(threadId, { activeRunId: null }),
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "gemini-4-neon" },
+          status: "failed",
+          latestRunId,
+          latestRunCompletedAt: at(120),
+          lastErrorClass: "usage_limit",
+          pendingRuntimeRequest: {
+            id: requestId,
+            kind: "user_input",
+            createdAt: at(10),
+            blocking: false,
+          },
+        });
+
+        const runCase = (mode: "ready" | "interrupted" | "missing") =>
+          Effect.gen(function* () {
+            const queued = makeQueued(mode === "ready" ? bgLimitRunId : askRunId);
+            const delivered: Array<Parameters<T4Delivery.T4DeliveryShape["deliver"]>[0]> = [];
+            const recordReads: Array<{
+              readonly fields: ReadonlyArray<string>;
+              readonly options: unknown;
+            }> = [];
+
+            const runs =
+              mode === "ready"
+                ? [
+                    {
+                      id: askRunId,
+                      threadId,
+                      ordinal: 26,
+                      status: "completed" as const,
+                      providerInstanceId: instanceId,
+                      modelSelection: queued.modelSelection,
+                      userMessageId: MessageId.make("u-26"),
+                      rootNodeId: NodeId.make("n-26"),
+                      activeAttemptId: null,
+                      providerThreadId: null,
+                      requestedAt: at(0),
+                      startedAt: at(1),
+                      completedAt: at(30),
+                      checkpointId: null,
+                      contextHandoffId: null,
+                    },
+                    {
+                      id: bgLimitRunId,
+                      threadId,
+                      ordinal: 30,
+                      status: "failed" as const,
+                      providerInstanceId: instanceId,
+                      modelSelection: queued.modelSelection,
+                      userMessageId: MessageId.make("u-30"),
+                      rootNodeId: NodeId.make("n-30"),
+                      activeAttemptId: null,
+                      providerThreadId: null,
+                      requestedAt: at(100),
+                      startedAt: at(101),
+                      completedAt: at(120),
+                      checkpointId: null,
+                      contextHandoffId: null,
+                    },
+                  ]
+                : [
+                    {
+                      id: askRunId,
+                      threadId,
+                      ordinal: 26,
+                      status: "failed" as const,
+                      providerInstanceId: instanceId,
+                      modelSelection: queued.modelSelection,
+                      userMessageId: MessageId.make("u-26"),
+                      rootNodeId: NodeId.make("n-26"),
+                      activeAttemptId: null,
+                      providerThreadId: null,
+                      requestedAt: at(0),
+                      startedAt: at(1),
+                      completedAt: at(15),
+                      checkpointId: null,
+                      contextHandoffId: null,
+                    },
+                  ];
+
+            const messages =
+              mode === "ready"
+                ? [
+                    {
+                      id: MessageId.make("m-26-ready"),
+                      threadId,
+                      runId: askRunId,
+                      nodeId: null,
+                      role: "assistant" as const,
+                      text: "Ready for review.\n\n![Desktop](/home/max/artifacts/usa-6117/proof/after.png)",
+                      attachments: [],
+                      streaming: false,
+                      createdBy: "agent" as const,
+                      creationSource: "provider" as const,
+                      createdAt: at(25),
+                      updatedAt: at(25),
+                    },
+                  ]
+                : [
+                    {
+                      id: MessageId.make("m-26-limit"),
+                      threadId,
+                      runId: askRunId,
+                      nodeId: null,
+                      role: "assistant" as const,
+                      text: "You've hit your usage limit",
+                      attachments: [],
+                      streaming: false,
+                      createdBy: "agent" as const,
+                      creationSource: "provider" as const,
+                      createdAt: at(14),
+                      updatedAt: at(14),
+                    },
+                  ];
+
+            const resumed = yield* T4Http.resumeOnPace(queued, pace).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  NodeCrypto.layer,
+                  Layer.mock(T4Delivery.T4Delivery)({
+                    deliver: (input) =>
+                      Effect.sync(() => {
+                        delivered.push(input);
+                        return {
+                          messageId: input.messageId ?? MessageId.make(`msg-${delivered.length}`),
+                          delivery: "started" as const,
+                          how: "delivered",
+                        };
+                      }),
+                  }),
+                  Layer.mock(ThreadManagementService)({
+                    getThreadShell: () => Effect.succeed(queued),
+                    getProjectThreadRecords: (_target, fields, options) => {
+                      recordReads.push({ fields, options });
+                      return Effect.succeed({
+                        ...idleThreadProjection(queued),
+                        runs,
+                        messages,
+                        runtimeRequests:
+                          mode === "missing"
+                            ? []
+                            : [
+                                {
+                                  id: requestId,
+                                  nodeId: NodeId.make("node-ask"),
+                                  kind: "user_input" as const,
+                                  status: "pending" as const,
+                                  createdAt: at(10),
+                                  resolvedAt: null,
+                                  providerTurnId: null,
+                                  nativeRequestRef: null,
+                                  responseCapability: { type: "message" as const },
+                                },
+                              ],
+                        turnItems:
+                          mode === "missing" || options?.turnItemTypes?.includes("dynamic_tool")
+                            ? []
+                            : [
+                                {
+                                  type: "user_input_request" as const,
+                                  id: TurnItemId.make("item-ask-6117"),
+                                  threadId,
+                                  runId: askRunId,
+                                  nodeId: NodeId.make("node-ask"),
+                                  providerThreadId: null,
+                                  providerTurnId: null,
+                                  nativeItemRef: null,
+                                  parentItemId: null,
+                                  ordinal: 1,
+                                  status: "running" as const,
+                                  title: null,
+                                  requestId,
+                                  questions: [
+                                    {
+                                      id: "q1",
+                                      header: "UI",
+                                      question: "Approve the updated screen?",
+                                      options: [
+                                        { label: "Approve", description: "Ship it" },
+                                        { label: "Changes needed", description: "Revise" },
+                                      ],
+                                    },
+                                  ],
+                                  responseMode: "message" as const,
+                                  startedAt: at(10),
+                                  completedAt: null,
+                                  updatedAt: at(10),
+                                },
+                              ],
+                      });
+                    },
+                  }),
+                ),
+              ),
+            );
+            return { resumed, delivered, recordReads };
+          });
+
+        // (a) Ready open card: plain RESUME_NOTE, NO t4:brief-resume: messageId, bounded read.
+        const readyCase = yield* runCase("ready");
+        expect(readyCase.resumed).toBe(true);
+        expect(readyCase.delivered).toHaveLength(1);
+        expect(readyCase.delivered[0]!.messageId).toBeUndefined();
+        expect(readyCase.delivered[0]!.text).toContain("stopped on the provider's usage limit");
+        expect(readyCase.delivered[0]!.text).not.toContain("stopped before its full brief landed");
+        expect(readyCase.recordReads[0]).toEqual({
+          fields: ["turnItems", "runtimeRequests"],
+          options: { turnItemTypes: ["user_input_request"] },
+        });
+
+        // (b) Interrupted open card: t4:brief-resume:<requestId>: messageId + RESUME_OPEN_CARD_NOTE.
+        const interruptedCase = yield* runCase("interrupted");
+        expect(interruptedCase.resumed).toBe(true);
+        expect(interruptedCase.delivered).toHaveLength(1);
+        expect(interruptedCase.delivered[0]!.messageId).toMatch(
+          new RegExp(`^t4:brief-resume:${requestId}:`),
+        );
+        expect(interruptedCase.delivered[0]!.text).toContain(
+          "stopped before its full brief landed",
+        );
+
+        // (c) Unverifiable open question record: fail safe to plain RESUME_NOTE with no brief-resume id.
+        const missingCase = yield* runCase("missing");
+        expect(missingCase.resumed).toBe(true);
+        expect(missingCase.delivered).toHaveLength(1);
+        expect(missingCase.delivered[0]!.messageId).toBeUndefined();
+        expect(missingCase.delivered[0]!.text).not.toContain(
+          "stopped before its full brief landed",
+        );
+      } finally {
+        resetResumePace();
+      }
+    }),
+);
+
+it.effect(
   "POST /api/t4/resume-limited filters exhausted providers independently so a blocked Claude account does not block Codex",
   () =>
     Effect.gen(function* () {

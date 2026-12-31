@@ -200,6 +200,7 @@ function buildManagerLayer(
     readonly healthPollIntervalMs?: number;
     readonly healthTimeoutMs?: number;
     readonly runningHealthRecheckMs?: number;
+    readonly maxArtifactsBundleBytes?: number;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -222,6 +223,9 @@ function buildManagerLayer(
     healthTimeoutMs: overrides.healthTimeoutMs ?? 5_000,
     ...(overrides.runningHealthRecheckMs !== undefined
       ? { runningHealthRecheckMs: overrides.runningHealthRecheckMs }
+      : {}),
+    ...(overrides.maxArtifactsBundleBytes !== undefined
+      ? { maxArtifactsBundleBytes: overrides.maxArtifactsBundleBytes }
       : {}),
     slotPollIntervalMs: 25,
     slotWaitTimeoutMs: 2_000,
@@ -5512,6 +5516,273 @@ if (op === "launch") {
           expect(listArchiveEntries(switchedBoot!.artifactsBundleB64!)).toEqual([
             "USA-6148/report.md",
             "usa-6014/notes.md",
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "bundles both lowercase and uppercase ~/artifacts/<issue> directories in lowercase-first order while excluding symlinks, secrets, and unrelated issues (AI-803)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const listArchiveEntriesInOrder = (b64: string): ReadonlyArray<string> => {
+          const buf = Buffer.from(b64, "base64");
+          const flag =
+            buf.length >= 4 &&
+            buf[0] === 0x28 &&
+            buf[1] === 0xb5 &&
+            buf[2] === 0x2f &&
+            buf[3] === 0xfd
+              ? "--zstd"
+              : buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
+                ? "-z"
+                : "";
+          const out = NodeChildProcess.execFileSync("tar", [...(flag ? [flag] : []), "-tf", "-"], {
+            input: buf,
+            encoding: "utf8",
+          });
+          return out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        };
+
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-dual-case",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-dual-case"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-dual-case", agent);
+
+        const outsideDir = NodePath.join(f.tmp, "outside-symlink-target");
+        NodeFS.mkdirSync(outsideDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(outsideDir, "escaped.md"), "SECRET\n");
+
+        const artifactsRoot = NodePath.join(f.homeDir, "artifacts");
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "USA-6117", "ai-proof"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(
+          NodePath.join(artifactsRoot, "usa-6117", "proof", "887baa766e4ebd3a", "tiles"),
+          { recursive: true },
+        );
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "Usa-6117"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "USA-9999"), { recursive: true });
+
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "USA-6117", "ai-proof", "verdict.json"),
+          '{"verdict":"pass"}\n',
+        );
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "USA-6117", ".env"), "SECRET=1\n");
+        NodeFS.writeFileSync(
+          NodePath.join(
+            artifactsRoot,
+            "usa-6117",
+            "proof",
+            "887baa766e4ebd3a",
+            "tiles",
+            "tracker-lapsed-plan-1280-1.png",
+          ),
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        );
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "usa-6117", "tokens.json"), "{}\n");
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "Usa-6117", "notes.md"), "# mixed\n");
+        NodeFS.symlinkSync(outsideDir, NodePath.join(artifactsRoot, "uSa-6117"));
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "USA-9999", "unrelated.md"),
+          "# unrelated\n",
+        );
+
+        const layer = buildManagerLayer(f, {
+          config: { previewProxyUrl: null },
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-dual-case",
+              threadId: "t-artifacts-dual-case",
+              worktreePath: "/t3/worktrees/usa-6117",
+              branch: "fix/usa-6117-ui",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const ready = yield* mgr.ensureBoxReady("box-artifacts-dual-case");
+          expect(ready.box.state).toBe("running");
+          const boot = agent.state.bootstraps[0];
+          expect(boot?.artifactsBundleB64).toBeDefined();
+          expect(listArchiveEntriesInOrder(boot!.artifactsBundleB64!)).toEqual([
+            "usa-6117/proof/887baa766e4ebd3a/tiles/tracker-lapsed-plan-1280-1.png",
+            "USA-6117/ai-proof/verdict.json",
+            "Usa-6117/notes.md",
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "skips an oversized ~/artifacts/<issue> case-variant folder instead of dropping smaller sibling folders (AI-803)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const listArchiveEntriesInOrder = (b64: string): ReadonlyArray<string> => {
+          const buf = Buffer.from(b64, "base64");
+          const flag =
+            buf.length >= 4 &&
+            buf[0] === 0x28 &&
+            buf[1] === 0xb5 &&
+            buf[2] === 0x2f &&
+            buf[3] === 0xfd
+              ? "--zstd"
+              : buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
+                ? "-z"
+                : "";
+          const out = NodeChildProcess.execFileSync("tar", [...(flag ? [flag] : []), "-tf", "-"], {
+            input: buf,
+            encoding: "utf8",
+          });
+          return out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        };
+
+        const agentLowerOversized = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-lower-oversized",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-lower-oversized"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-lower-oversized", agentLowerOversized);
+
+        const agentUpperOversized = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-artifacts-upper-oversized",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-artifacts-upper-oversized"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-artifacts-upper-oversized", agentUpperOversized);
+
+        const artifactsRoot = NodePath.join(f.homeDir, "artifacts");
+        // Deterministic incompressible 4 KiB payload exceeds the 2 KiB test cap even after zstd/gzip.
+        const incompressible4k = NodeCrypto.randomBytes(4_096);
+
+        // Case 1: oversized lowercase folder (e.g. >50 MiB ui-proof video) + small uppercase/mixed folders.
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "ai-676", "proof"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "AI-676", "ai-proof"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "Ai-676"), { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "ai-676", "proof", "walkthrough.mp4"),
+          incompressible4k,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "AI-676", "ai-proof", "verdict.json"),
+          '{"verdict":"pass"}\n',
+        );
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "Ai-676", "notes.md"), "# notes\n");
+
+        // Case 2: small lowercase folder + oversized uppercase folder + small mixed-case folder.
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "ai-677", "proof"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "AI-677", "logs"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "Ai-677"), { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "ai-677", "proof", "screen.png"),
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(artifactsRoot, "AI-677", "logs", "dump.bin"),
+          incompressible4k,
+        );
+        NodeFS.writeFileSync(NodePath.join(artifactsRoot, "Ai-677", "notes.md"), "# kept\n");
+
+        const layer = buildManagerLayer(f, {
+          config: { previewProxyUrl: null },
+          maxArtifactsBundleBytes: 2_048,
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-lower-oversized",
+              threadId: "t-artifacts-lower-oversized",
+              worktreePath: "/t3/worktrees/ai-676",
+              branch: "fix/ai-676",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyLower = yield* mgr.ensureBoxReady("box-artifacts-lower-oversized");
+          expect(readyLower.box.state).toBe("running");
+          const lowerBoot = agentLowerOversized.state.bootstraps[0];
+          expect(lowerBoot?.artifactsBundleB64).toBeDefined();
+          expect(listArchiveEntriesInOrder(lowerBoot!.artifactsBundleB64!)).toEqual([
+            "AI-676/ai-proof/verdict.json",
+            "Ai-676/notes.md",
+          ]);
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-artifacts-upper-oversized",
+              threadId: "t-artifacts-upper-oversized",
+              worktreePath: "/t3/worktrees/ai-677",
+              branch: "fix/ai-677",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyUpper = yield* mgr.ensureBoxReady("box-artifacts-upper-oversized");
+          expect(readyUpper.box.state).toBe("running");
+          const upperBoot = agentUpperOversized.state.bootstraps[0];
+          expect(upperBoot?.artifactsBundleB64).toBeDefined();
+          expect(listArchiveEntriesInOrder(upperBoot!.artifactsBundleB64!)).toEqual([
+            "ai-677/proof/screen.png",
+            "Ai-677/notes.md",
           ]);
         }).pipe(Effect.provide(layer));
       }),

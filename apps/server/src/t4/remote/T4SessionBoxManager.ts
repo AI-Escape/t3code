@@ -441,6 +441,7 @@ export interface T4SessionBoxManagerOptions {
   readonly runningHealthRecheckMs?: number;
   readonly slotWaitTimeoutMs?: number;
   readonly slotPollIntervalMs?: number;
+  readonly maxArtifactsBundleBytes?: number;
   readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
 }
 
@@ -2905,6 +2906,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     options.runningHealthRecheckMs ?? DEFAULT_RUNNING_HEALTH_RECHECK_MS;
   const slotWaitTimeoutMs = options.slotWaitTimeoutMs ?? 60_000;
   const slotPollIntervalMs = options.slotPollIntervalMs ?? 500;
+  const maxArtifactsBundleBytes = options.maxArtifactsBundleBytes ?? MAX_BUNDLE_BYTES;
 
   let cachedKeyPair: SessionBoxKeyPair | null = null;
   const getKeyPair = (): SessionBoxKeyPair => {
@@ -5907,44 +5909,63 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return false;
       }
     };
+    let rootEntries: Array<NodeFS.Dirent>;
+    try {
+      rootEntries = NodeFS.readdirSync(artifactsRoot, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    const dirsByUpperIssueId = new Map<string, Array<string>>();
+    for (const entry of rootEntries) {
+      if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
+      if (!/^[A-Za-z]+-\d+$/.test(entry.name)) continue;
+      if (!isRealDir(NodePath.join(artifactsRoot, entry.name))) continue;
+      const upperKey = entry.name.toUpperCase();
+      const bucket = dirsByUpperIssueId.get(upperKey);
+      if (bucket === undefined) {
+        dirsByUpperIssueId.set(upperKey, [entry.name]);
+      } else {
+        bucket.push(entry.name);
+      }
+    }
     const seenFolders = new Set<string>();
     const folderRelPathGroups: Array<ReadonlyArray<string>> = [];
     for (const issueId of issueIds) {
       const upper = issueId.toUpperCase();
       const lower = issueId.toLowerCase();
-      const folderName = isRealDir(NodePath.join(artifactsRoot, upper))
-        ? upper
-        : isRealDir(NodePath.join(artifactsRoot, lower))
-          ? lower
-          : null;
-      if (folderName === null || seenFolders.has(folderName)) continue;
-      seenFolders.add(folderName);
-      const relPaths = collectSafeArtifactRelPaths(artifactsRoot, folderName);
-      if (relPaths.length > 0) {
-        folderRelPathGroups.push(relPaths);
+      const candidates = dirsByUpperIssueId.get(upper);
+      if (candidates === undefined) continue;
+      // Order lowercase first so ui-proof screenshots get priority if the bundle cap skips folders.
+      const rank = (name: string): number => (name === lower ? 0 : name === upper ? 1 : 2);
+      const matchingFolders = candidates.toSorted(
+        (a, b) => rank(a) - rank(b) || a.localeCompare(b),
+      );
+      for (const folderName of matchingFolders) {
+        if (seenFolders.has(folderName)) continue;
+        seenFolders.add(folderName);
+        const relPaths = collectSafeArtifactRelPaths(artifactsRoot, folderName);
+        if (relPaths.length > 0) {
+          folderRelPathGroups.push(relPaths);
+        }
       }
     }
     if (folderRelPathGroups.length === 0) return undefined;
 
-    // Archive all matching folders together; if the combined archive exceeds MAX_BUNDLE_BYTES,
-    // drop lowest-priority folders from the tail so the current branch's artifacts still hydrate.
-    for (let count = folderRelPathGroups.length; count >= 1; count -= 1) {
-      const relPaths = folderRelPathGroups.slice(0, count).flat();
+    const bundleGroups = async (
+      groups: ReadonlyArray<ReadonlyArray<string>>,
+    ): Promise<Buffer | null> => {
+      const relPaths = groups.flat();
+      if (relPaths.length === 0) return null;
       const tmpListPath = NodePath.join(
         NodeOS.tmpdir(),
         `t4-artifacts-list-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}.lst`,
       );
       try {
         NodeFS.writeFileSync(tmpListPath, `${relPaths.join("\0")}\0`, { mode: 0o600 });
-        const bytes = await createTarZstOrGz(
+        return await createTarZstOrGz(
           ["-C", artifactsRoot, "--no-recursion", "--null", "-T", tmpListPath],
-          MAX_BUNDLE_BYTES,
+          maxArtifactsBundleBytes,
         );
-        if (bytes !== null) {
-          return bytes.toString("base64");
-        }
-      } catch {
-        return undefined;
       } finally {
         try {
           NodeFS.unlinkSync(tmpListPath);
@@ -5952,8 +5973,31 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           // Temp list file already removed or never created.
         }
       }
+    };
+
+    try {
+      const allBytes = await bundleGroups(folderRelPathGroups);
+      if (allBytes !== null) {
+        return allBytes.toString("base64");
+      }
+      if (folderRelPathGroups.length <= 1) return undefined;
+      // Combined archive exceeded the cap: greedily add folders in priority order, skipping any
+      // folder that pushes the archive over budget so smaller folders behind it still hydrate.
+      const keptGroups: Array<ReadonlyArray<string>> = [];
+      let bestBytes: Buffer | null = null;
+      for (let i = 0; i < folderRelPathGroups.length; i += 1) {
+        if (keptGroups.length === i && i === folderRelPathGroups.length - 1) break;
+        const group = folderRelPathGroups[i]!;
+        const candidateBytes = await bundleGroups([...keptGroups, group]);
+        if (candidateBytes !== null) {
+          keptGroups.push(group);
+          bestBytes = candidateBytes;
+        }
+      }
+      return bestBytes !== null ? bestBytes.toString("base64") : undefined;
+    } catch {
+      return undefined;
     }
-    return undefined;
   };
 
   const collectDefaultsBundle = async (): Promise<{

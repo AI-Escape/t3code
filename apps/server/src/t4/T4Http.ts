@@ -624,11 +624,46 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
         return yield* threads.dispatch(due).pipe(Effect.isSuccess);
     }
     const delivery = yield* T4Delivery.T4Delivery;
-    const openQuestionId = isNonBlockingMessageQuestion(fresh.pendingRuntimeRequest)
-      ? fresh.pendingRuntimeRequest?.id
-      : undefined;
+    const pendingQuestion = fresh.pendingRuntimeRequest;
+    let interruptedQuestionId: OrchestrationV2RuntimeRequest["id"] | undefined;
+    if (pendingQuestion !== null && isNonBlockingMessageQuestion(pendingQuestion)) {
+      const records = yield* threads
+        .getProjectThreadRecords(
+          { projectId: fresh.projectId, threadId: fresh.id },
+          ["turnItems", "runtimeRequests"],
+          { turnItemTypes: ["user_input_request"] },
+        )
+        .pipe(Effect.orElseSucceed(() => null));
+      const open = records?.runtimeRequests.find(
+        (candidate) => candidate.status === "pending" && candidate.id === pendingQuestion.id,
+      );
+      const item =
+        open === undefined
+          ? undefined
+          : records?.turnItems.find(
+              (candidate) =>
+                candidate.type === "user_input_request" && candidate.requestId === open.id,
+            );
+      if (
+        records !== null &&
+        open !== undefined &&
+        open.responseCapability.type === "message" &&
+        item?.type === "user_input_request"
+      ) {
+        const { briefStatus } = yield* readOpenQuestionBrief({
+          threads,
+          thread: fresh,
+          open,
+          item,
+          requestItems: records.turnItems,
+          runtimeRequests: records.runtimeRequests,
+        });
+        if (briefStatus === "interrupted") interruptedQuestionId = open.id;
+      }
+    }
+    const briefResumeQuestionId = interruptedQuestionId;
     const briefResumeMessageId =
-      openQuestionId === undefined
+      briefResumeQuestionId === undefined
         ? undefined
         : yield* Effect.serviceOption(SecureRandom.SecureRandom).pipe(
             Effect.flatMap((cryptoOpt) =>
@@ -637,14 +672,16 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
                 : Effect.succeed(String(nowMs)),
             ),
             Effect.map((suffix) =>
-              MessageId.make(`${briefResumeMessagePrefix(openQuestionId)}${suffix}`),
+              MessageId.make(`${briefResumeMessagePrefix(briefResumeQuestionId)}${suffix}`),
             ),
           );
     return yield* delivery
       .deliver({
         target: fresh,
         text:
-          openQuestionId === undefined ? RESUME_NOTE : `${RESUME_NOTE}\n\n${RESUME_OPEN_CARD_NOTE}`,
+          briefResumeQuestionId === undefined
+            ? RESUME_NOTE
+            : `${RESUME_NOTE}\n\n${RESUME_OPEN_CARD_NOTE}`,
         ...(briefResumeMessageId === undefined ? {} : { messageId: briefResumeMessageId }),
         force: true,
         createdBy: "system",

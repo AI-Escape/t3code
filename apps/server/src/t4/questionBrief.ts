@@ -593,7 +593,9 @@ export const assembleQuestionBrief = (input: {
 
   const activeEligible = eligibleRuns.some((r) => ACTIVE_RUN_STATUSES.has(r.status));
 
-  // Prefer the newest completed continuation run that delivered a valid non-error brief.
+  // Prefer the newest completed continuation that delivered a ready brief; never let a non-ready
+  // continuation demote an earlier ready brief (an earlier continuation or askedRun).
+  let fallbackContinuationBrief: QuestionBrief<RunId | null> | undefined;
   for (let i = eligibleRuns.length - 1; i >= 1; i--) {
     const continuation = eligibleRuns[i]!;
     if (continuation.status !== "completed") continue;
@@ -605,12 +607,16 @@ export const assembleQuestionBrief = (input: {
       allowPreAskFallback: false,
       ...(continuationErrors === undefined ? {} : { errorTexts: continuationErrors }),
     });
-    if (resumedBrief !== undefined) {
+    if (resumedBrief === undefined) continue;
+    if (readinessFor(resumedBrief) === "ready") {
       return {
         said,
         brief: resumedBrief,
-        briefStatus: activeEligible ? "pending" : readinessFor(resumedBrief),
+        briefStatus: activeEligible ? "pending" : "ready",
       };
+    }
+    if (fallbackContinuationBrief === undefined) {
+      fallbackContinuationBrief = resumedBrief;
     }
   }
 
@@ -625,28 +631,39 @@ export const assembleQuestionBrief = (input: {
       allowPreAskFallback: false,
       ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
     });
-    return { said, brief: postAskBrief, briefStatus: "pending" };
+    return { said, brief: fallbackContinuationBrief ?? postAskBrief, briefStatus: "pending" };
   }
 
-  if (askedRun.status !== "completed" || splitAdopted) {
-    // Ended in usage_limit, network error, cancellation, restart, or a split continuation without a
-    // completed brief: never attach pre-ask progress notes or error messages as the brief.
-    const postAskBrief = questionBrief({
+  if (askedRun.status === "completed" && !splitAdopted) {
+    const askedBrief = questionBrief({
       said,
       askedAt: input.askedAt,
       askedRunId: askedRun.id,
-      allowPreAskFallback: false,
+      ...(prevAskAt === undefined ? {} : { prevAskAt }),
       ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
     });
-    return { said, brief: postAskBrief, briefStatus: "interrupted" };
+    if (readinessFor(askedBrief) === "ready") {
+      return { said, brief: askedBrief, briefStatus: "ready" };
+    }
+    return {
+      said,
+      brief: fallbackContinuationBrief ?? askedBrief,
+      briefStatus: "interrupted",
+    };
   }
 
-  const brief = questionBrief({
+  // Ended in usage_limit, network error, cancellation, restart, or a split continuation without a
+  // completed brief: never attach pre-ask progress notes or error messages as the brief.
+  const postAskBrief = questionBrief({
     said,
     askedAt: input.askedAt,
     askedRunId: askedRun.id,
-    ...(prevAskAt === undefined ? {} : { prevAskAt }),
+    allowPreAskFallback: false,
     ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
   });
-  return { said, brief, briefStatus: readinessFor(brief) };
+  return {
+    said,
+    brief: fallbackContinuationBrief ?? postAskBrief,
+    briefStatus: "interrupted",
+  };
 };
