@@ -318,7 +318,7 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   release_queue: "stopWaiting mirrors waitFor.",
   schedule_task: "For a wake, set schedule.type to 'once' with delayMs. Update by id.",
   t3_handoff:
-    "Send a handoff. Use check to find the release manager. With to, done answers a handoff, ask requests a reply, and fyi changes no obligations. Without to, send finished work to the release manager.",
+    "Send a handoff. Omit to to hand finished work to the release manager (queues PR). With to (even an RM), sends a direct message (done/ask/fyi) without queuing. Use check to find the RM.",
   t3_thread_launch:
     "Launch a thread with its task in message; workspaceStrategy: {type:'worktree', baseRef, branch}.",
   t3_thread_list:

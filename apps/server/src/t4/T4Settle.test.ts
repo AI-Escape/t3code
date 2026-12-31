@@ -211,8 +211,27 @@ describe("T4Settle (AI-451 clean 5-rule settle)", () => {
         projectId: PROJECT_ID,
         summary: "Please verify",
       });
-      assert.include((yield* settle.refusal(owner)) ?? "", "you still owe an answer to");
+      const nonRmOwedRefusal = (yield* settle.refusal(owner)) ?? "";
+      assert.include(nonRmOwedRefusal, "you still owe an answer to");
+      assert.include(nonRmOwedRefusal, "answer with `t3_handoff` (to that thread, done) first");
       yield* store.settleHandoffs({ fromThreadId: requester.id, toThreadId: owner.id });
+      assert.isUndefined(yield* settle.refusal(owner));
+
+      // Rule 4b: owing a release manager teaches omitting `to` to hand off a PR vs passing `to`.
+      yield* store.recordHandoff({
+        kind: "handoff",
+        fromThreadId: rm.id,
+        fromTitle: rm.title,
+        toThreadId: owner.id,
+        projectId: PROJECT_ID,
+        summary: "PR #999 needs rebase",
+      });
+      const rmOwedRefusal = (yield* settle.refusal(owner)) ?? "";
+      assert.include(
+        rmOwedRefusal,
+        "answer with `t3_handoff` (omit `to` with `done: true` to hand off a PR to the release manager; otherwise pass `to` and `done: true`) first (`t3_owed`)",
+      );
+      yield* store.settleHandoffs({ fromThreadId: rm.id, toThreadId: owner.id });
       assert.isUndefined(yield* settle.refusal(owner));
 
       // Outgoing handoff to a non-RM peer does NOT block settle.
@@ -236,9 +255,11 @@ describe("T4Settle (AI-451 clean 5-rule settle)", () => {
         projectId: PROJECT_ID,
         summary: "PR #999 green",
       });
+      const pendingReleaseRefusal = (yield* settle.refusal(owner)) ?? "";
+      assert.include(pendingReleaseRefusal, "the release manager still owes you `shipped:`");
       assert.include(
-        (yield* settle.refusal(owner)) ?? "",
-        "the release manager still owes you `shipped:`",
+        pendingReleaseRefusal,
+        "tell the release manager with `t3_handoff` (`to` the release manager, `ask: true`) and wait for its answer",
       );
       yield* store.settleHandoffs({ fromThreadId: owner.id, toThreadId: rm.id });
       assert.isUndefined(yield* settle.refusal(owner));

@@ -130,7 +130,7 @@ const nudgeText = (
     `run watch, reply watch, background job, or scheduled wake).\n\n` +
     `Check where things stand (for a PR, check CI/conflicts and call \`watch_pull_request\` if ` +
     `checks are running), set the matching watch if you are waiting on something outside this ` +
-    `thread, or answer with \`t3_handoff\` (\`done: true\`).`
+    `thread, or answer with \`t3_handoff\` (\`done: true\`; omit \`to\` to hand off a PR to the release manager, or pass \`to\` for a direct reply).`
   );
 };
 

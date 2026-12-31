@@ -337,14 +337,29 @@ const parseIssue = (input: {
   return Effect.succeed({ provider: "linear", identifier, url: input.url ?? null });
 };
 
+const openLinkedPrsOf = (me: Shell): ReadonlySet<number> =>
+  new Set(
+    threadPullRequestsOf(me)
+      .filter(
+        (link) =>
+          link.source !== "stack-dismissed" &&
+          link.snapshot?.state !== "merged" &&
+          link.snapshot?.state !== "closed",
+      )
+      .map((link) => link.number),
+  );
+
 /** An owner's handoff to the release manager queues the PR it names (AI-71, AI-558). */
 const queueHandedOffPr = Effect.fn("t4.queueHandedOffPr")(function* (me: Shell, body: string) {
+  const openLinkedPrs = openLinkedPrsOf(me);
   const linkedPrs = new Set(
     threadPullRequestsOf(me)
       .filter((link) => link.source !== "stack-dismissed")
       .map((link) => link.number),
   );
-  const pr = T4Releases.releasePrForOwner(body, linkedPrs);
+  const pr =
+    T4Releases.prsOfHandoff(body).find((n) => openLinkedPrs.has(n)) ??
+    T4Releases.releasePrForOwner(body, linkedPrs);
   if (pr === undefined) return undefined;
   const store = yield* T4Store.T4Store;
   yield* store
@@ -432,10 +447,17 @@ const handoffOnce = Effect.fn("t4.handoffOnce")(function* (input: HandoffInput) 
 /**
  * A handoff to the release manager ends the sender's PR watches: the release manager rides the PR
  * from here, and 405 unwatches a week came right before such a handoff (AI-125).
+ * When a specific PR was queued, unwatch only that PR so sibling PRs stay watched (AI-806).
  */
-const dropPrWatches = Effect.fn("t4.dropPrWatches")(function* (me: OrchestrationV2ThreadShell) {
+const dropPrWatches = Effect.fn("t4.dropPrWatches")(function* (
+  me: OrchestrationV2ThreadShell,
+  pr?: number,
+) {
   const watched = threadPullRequestsOf(me).filter(
-    (link) => link.watch !== undefined && link.source !== "stack-dismissed",
+    (link) =>
+      link.watch !== undefined &&
+      link.source !== "stack-dismissed" &&
+      (pr === undefined || link.number === pr),
   );
   if (watched.length === 0) return undefined;
   const { threads } = yield* readCaller();
@@ -488,9 +510,9 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     };
   }
 
-  let done = input.done === true;
+  const done = input.done === true;
   let ask = input.ask === true;
-  let fyi = input.fyi === true;
+  const fyi = input.fyi === true;
   if (fyi && ask)
     return yield* invalid("`fyi` asks for nothing; `ask` asks for a reply - pick one");
   if (input.to !== undefined && !(done || ask || fyi)) {
@@ -504,7 +526,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   }
   if (input.to === undefined && fyi) {
     return yield* invalid(
-      "a handoff to the release manager asks it to release - for information only, use `t3_thread_send`",
+      "a handoff to the release manager without `to` asks it to release - for information only, pass `to` with `fyi: true` or use `t3_thread_send`",
     );
   }
   const body = input.message?.trim() ?? "";
@@ -530,28 +552,16 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   const world = yield* ledger
     .world(target === undefined ? [me] : [me, target])
     .pipe(Effect.mapError(ledgerUnavailable));
-  if (
-    input.to !== undefined &&
-    target !== undefined &&
-    ledger.isReleaseManager(world, target) &&
-    !meIsRm &&
-    !ask
-  ) {
-    // Anything an owner hands the release manager is a release request.
-    notes.push(
-      "a handoff to the release manager always asks it to release - recorded as a request",
-    );
-    ask = true;
-    fyi = false;
-  }
+  const targetIsRm = !meIsRm && (target === undefined || ledger.isReleaseManager(world, target));
+  const isReleaseHandoff = !meIsRm && input.to === undefined;
+  const directToRm = targetIsRm && !isReleaseHandoff;
 
   const labels = [
+    ...(directToRm ? ["direct message (not a release handoff; no PR queued)"] : []),
     ...(done ? ["answers your handoff"] : []),
     ask ? "reply expected" : "no reply needed",
   ];
-  const toReleaseManager =
-    !meIsRm && (target === undefined || ledger.isReleaseManager(world, target));
-  if (toReleaseManager) {
+  if (isReleaseHandoff) {
     const refused = yield* handoffGuard({
       threadId: me.id,
       cwd: me.worktreePath ?? project.workspaceRoot,
@@ -562,15 +572,39 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     });
     if (refused !== undefined) return yield* invalid(refused);
   }
-  const userWord = toReleaseManager ? yield* T4Releases.latestUserWordFor(me, world, now) : "";
+  const userWord = isReleaseHandoff ? yield* T4Releases.latestUserWordFor(me, world, now) : "";
   // t4 fork: a release manager's queue and debts ride on the handoff, and it answers through
   // release_queue, so it gets no footer (AI-93: 984 queue reads and 514 t3_owed in 98 h).
   // Queued first, so the brief the release manager reads already lists it.
   const queuedPr =
-    toReleaseManager && target !== undefined ? yield* queueHandedOffPr(me, body) : undefined;
+    isReleaseHandoff && target !== undefined ? yield* queueHandedOffPr(me, body) : undefined;
   if (queuedPr !== undefined) notes.push(`PR #${queuedPr} is in the release manager's queue`);
+  if (directToRm) {
+    const bodyPrs = T4Releases.prsOfHandoff(body);
+    const openLinkedPrs = openLinkedPrsOf(me);
+    const targetPr = bodyPrs.find((pr) => openLinkedPrs.has(pr)) ?? bodyPrs[0];
+    if (targetPr !== undefined) {
+      const queueProjectId =
+        openLinkedPrs.has(targetPr) || target === undefined ? me.projectId : target.projectId;
+      const states = yield* store
+        .releaseStates(queueProjectId, [targetPr])
+        .pipe(Effect.orElseSucceed(() => new Map<number, string>()));
+      const existingState = states.get(targetPr);
+      if (existingState === undefined || existingState === "failed") {
+        notes.push(
+          openLinkedPrs.has(targetPr)
+            ? `PR #${targetPr} was NOT queued or handed off for release (explicit \`to\` sends a direct message); to hand off PR #${targetPr} for release, call \`t3_handoff\` without \`to\`.`
+            : `PR #${targetPr} was NOT queued (explicit \`to\` sends a direct message, and PR #${targetPr} is not linked to this thread); to release a PR, link it and call \`t3_handoff\` without \`to\`.`,
+        );
+      }
+    } else if (ask) {
+      notes.push(
+        "Sent as a direct ask to the release manager (no PR queued); omit `to` to hand off a PR for release.",
+      );
+    }
+  }
   const rmBrief =
-    toReleaseManager && target !== undefined
+    targetIsRm && target !== undefined
       ? yield* T4Releases.releaseManagerBriefFor(target, world, ask ? me : undefined)
       : "";
   const header = rmBrief + handoffHeader(me, labels) + userWord;
@@ -621,8 +655,13 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       ? ""
       : `\nNote: PR #${unwatchedPr.number} is not currently watched (t4 stopped watching it when you handed off). Call \`watch_pull_request\` after you push so CI wakes you.`;
   const footer =
-    ask && !toReleaseManager
-      ? `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
+    ask && !targetIsRm
+      ? meIsRm &&
+        target !== undefined &&
+        !ledger.isReleaseManager(world, target) &&
+        target.projectId === me.projectId
+        ? `\n\n---\nWhen ready to hand off a PR for release, call \`t3_handoff\` without \`to\` (pass \`done: true\` to settle this request). To reply or ask a question without releasing, call \`t3_handoff\` with \`to: "${shortId(me.id)}"\` (\`done: true\`; add \`fyi: true\` if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
+        : `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
       : "";
 
   if (target === undefined) {
@@ -688,11 +727,12 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
         summary,
       })
       .pipe(Effect.mapError(ledgerUnavailable));
-    yield* queueHandedOffPr(me, body);
+    const launchedPr = yield* queueHandedOffPr(me, body);
+    if (launchedPr !== undefined) notes.push(`PR #${launchedPr} is in the release manager's queue`);
     notes.push(
       `no release manager for ${project.title} - started "${title}", pinned, and handed it this`,
     );
-    const unwatched = yield* dropPrWatches(me);
+    const unwatched = yield* dropPrWatches(me, launchedPr);
     if (unwatched !== undefined) notes.push(unwatched);
     const rmShell = yield* threads.getThreadShell(rmId).pipe(Effect.mapError(unavailable));
     return {
@@ -727,6 +767,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       youStillOweThem: false,
       notes: [
         `"${target.title}" is ${target.archivedAt === null ? "settled" : "archived"} - its work is closed, so nothing was delivered and anything you owed it is void`,
+        ...notes,
       ],
     };
   }
@@ -751,6 +792,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       youStillOweThem: false,
       notes: [
         `bundled: "${target.title}" gets your no-reply-needed updates at most every 10 minutes, as one message - send fyi only for changes it acts on`,
+        ...notes,
       ],
     };
   }
@@ -773,8 +815,8 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     })
     .pipe(Effect.mapError((error) => invalid(error.message)));
   if (pureFyi) yield* FyiDigest.noteDelivered(me.id, target.id);
-  if (toReleaseManager) {
-    const unwatched = yield* dropPrWatches(me);
+  if (isReleaseHandoff) {
+    const unwatched = yield* dropPrWatches(me, queuedPr);
     if (unwatched !== undefined) notes.push(unwatched);
   } else if (ask) {
     const watched = threadPullRequestsOf(me).filter(
@@ -799,7 +841,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       })
       .pipe(Effect.mapError(ledgerUnavailable));
   }
-  const targetIsRm = ledger.isReleaseManager(world, target);
+  const isTargetReleaseManager = ledger.isReleaseManager(world, target);
   if (done) {
     notes.push(
       settled > 0
@@ -818,7 +860,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   }
   return {
     to: summaryOf(target, now),
-    isReleaseManager: targetIsRm,
+    isReleaseManager: isTargetReleaseManager,
     createdReleaseManager: false,
     delivery: delivered.how,
     settled,
