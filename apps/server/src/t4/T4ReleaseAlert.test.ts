@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -21,12 +22,14 @@ import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Http from "./T4Http.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
 import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
+import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 
 const MIN = 60_000;
@@ -160,6 +163,14 @@ const makeEnvHarness = (
         }
         return out;
       }),
+    metaByPrefix: (prefix) =>
+      Effect.sync(() => {
+        const out = new Map<string, string>();
+        for (const [k, v] of meta) {
+          if (k.startsWith(prefix)) out.set(k, v);
+        }
+        return out;
+      }),
     setMeta: (key, value) => Effect.sync(() => void meta.set(key, value)),
     deleteMeta: (prefix) =>
       Effect.sync(() => {
@@ -171,6 +182,7 @@ const makeEnvHarness = (
 
   const ledgerMock = Layer.mock(T4Ledger.T4Ledger)({
     world: () => Effect.succeed(world() as never),
+    worldForOpenHandoffs: () => Effect.succeed(world() as never),
     isReleaseManager: (_w, t) => t.id === rm.id,
     facts: () => ({ isReleaseManager: true, owes: 1, owedBy: 0 }),
   });
@@ -491,6 +503,223 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         expect(retryRes).toEqual({ status: 200, body: { ok: true } });
         expect(h.delivered).toHaveLength(2);
         expect(h.delivered[1]?.text).toContain("retry now");
+      }),
+  );
+
+  it.effect(
+    "treats archived PR owners as paused with real T4Store and T4Ledger (no follow-ups or blocked-RM cards) while keeping snapshots scoped (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        const rm = makeShell({
+          status: "failed",
+          lastErrorClass: "provider_error",
+          usageLimitResetAt: null,
+          limitRecovery: null,
+        });
+        const healthyRm = makeShell({
+          id: ThreadId.make("t4-rm-healthy"),
+          projectId: ProjectId.make("proj-2"),
+          title: "Release manager — proj-2",
+          status: "completed",
+          lastError: null,
+          lastErrorClass: null,
+          usageLimitResetAt: null,
+          limitRecovery: null,
+        });
+        const archivedOwner = makeShell({
+          id: ThreadId.make("t4-archived-owner"),
+          title: "USA-770 Archived PR owner",
+          status: "completed",
+          lastError: null,
+          lastErrorClass: null,
+          usageLimitResetAt: null,
+          limitRecovery: null,
+          archivedAt: DateTime.makeUnsafe(BASE_MS - HOUR),
+        });
+        const soonArchivedOwner = makeShell({
+          id: ThreadId.make("t4-soon-archived-owner"),
+          projectId: ProjectId.make("proj-2"),
+          title: "USA-771 Soon archived PR owner",
+          status: "completed",
+          lastError: null,
+          lastErrorClass: null,
+          usageLimitResetAt: null,
+          limitRecovery: null,
+          archivedAt: null,
+        });
+        const unrelatedArchived = makeShell({
+          id: ThreadId.make("t4-unrelated-archived"),
+          title: "USA-1 Unrelated archived",
+          status: "completed",
+          archivedAt: DateTime.makeUnsafe(BASE_MS - 10 * HOUR),
+        });
+        const byId = new Map<string, OrchestrationV2ThreadShell>(
+          [rm, healthyRm, archivedOwner, soonArchivedOwner, unrelatedArchived].map((s) => [
+            s.id,
+            s,
+          ]),
+        );
+        const snapshotCalls: Array<unknown> = [];
+        const delivered: Array<{
+          readonly targetId: string;
+          readonly text: string;
+          readonly stillCurrent?: Effect.Effect<boolean>;
+        }> = [];
+
+        const storeLayer = T4Store.layer.pipe(
+          Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer)),
+        );
+        const threadsLayer = Layer.mock(ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(byId.get(id) ?? null),
+          getShellSnapshot: (options) =>
+            Effect.sync(() => {
+              snapshotCalls.push(options);
+              const wanted = options?.threadIds ? new Set<string>(options.threadIds) : null;
+              const shells = [...byId.values()];
+              const match = (s: OrchestrationV2ThreadShell) =>
+                (wanted === null || wanted.has(s.id)) &&
+                (options?.titlePrefix === undefined || s.title.startsWith(options.titlePrefix));
+              const active = shells.filter((s) => s.archivedAt === null && match(s));
+              const archived = shells.filter((s) => s.archivedAt !== null && match(s));
+              return {
+                threads: options?.location === "archive" ? [] : active,
+                archivedThreads: options?.location === "active" ? [] : archived,
+              } as never;
+            }),
+        });
+        const base = Layer.mergeAll(
+          storeLayer,
+          threadsLayer,
+          Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+          Layer.mock(T4Delivery.T4Delivery)({
+            deliver: (d) =>
+              Effect.sync(() => {
+                delivered.push({
+                  targetId: d.target.id,
+                  text: d.text,
+                  ...(d.stillCurrent === undefined ? {} : { stillCurrent: d.stillCurrent }),
+                });
+                return { delivery: "started", how: "delivered" } as never;
+              }),
+          }),
+          Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
+          Layer.mock(ScheduledTasks.ScheduledTaskService)({
+            list: () => Effect.succeed({ tasks: [] } as never),
+          }),
+          TestClock.layer(),
+        );
+        const fullLayer = Layer.mergeAll(base, T4Ledger.layer.pipe(Layer.provide(base)));
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_MS);
+          const store = yield* T4Store.T4Store;
+          const ledger = yield* T4Ledger.T4Ledger;
+          yield* store.setReleaseManager("proj-1", rm.id);
+          yield* store.setReleaseManager("proj-2", healthyRm.id);
+          // Seed one queued PR and one held PR owned by the archived thread across failed + healthy RMs.
+          yield* store.updateRelease({
+            projectId: "proj-1",
+            pr: 8101,
+            state: "queued",
+            ownerThreadId: archivedOwner.id,
+            ownerTitle: archivedOwner.title,
+            title: "PR #8101 queued",
+            at: "2026-12-19T08:00:00.000Z",
+          });
+          yield* store.updateRelease({
+            projectId: "proj-2",
+            pr: 8102,
+            state: "held",
+            ownerThreadId: archivedOwner.id,
+            ownerTitle: archivedOwner.title,
+            title: "PR #8102 held",
+            dependency: {
+              blockedBy: { event: "migration-window" },
+              nextAction: "Rebase and merge",
+              managerThreadId: healthyRm.id,
+            },
+            at: "2026-12-19T08:00:00.000Z",
+          });
+
+          // T4ReleaseGuard.sweep must emit 0 follow-ups (healthy RM) and 0 rm-alert records (failed RM).
+          yield* T4ReleaseGuard.sweep;
+          yield* TestClock.adjust(3 * HOUR);
+          yield* T4ReleaseGuard.sweep;
+          expect(delivered).toEqual([]);
+          expect((yield* store.metaByPrefix(T4ReleaseAlert.RM_ALERT_META_PREFIX)).size).toBe(0);
+
+          // Verify stillCurrent drops a follow-up if the PR owner is archived while waiting to deliver.
+          yield* store.updateRelease({
+            projectId: "proj-2",
+            pr: 8103,
+            state: "held",
+            ownerThreadId: soonArchivedOwner.id,
+            ownerTitle: soonArchivedOwner.title,
+            title: "PR #8103 held",
+            dependency: {
+              blockedBy: { event: "deploy-window" },
+              nextAction: "Merge when ready",
+              managerThreadId: healthyRm.id,
+            },
+            at: "2026-12-19T08:00:00.000Z",
+          });
+          yield* T4ReleaseGuard.sweep;
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]?.targetId).toBe(healthyRm.id);
+          expect(delivered[0]?.stillCurrent).toBeDefined();
+          expect(yield* delivered[0]!.stillCurrent!).toBe(true);
+          byId.set(soonArchivedOwner.id, {
+            ...soonArchivedOwner,
+            archivedAt: DateTime.makeUnsafe(BASE_MS + 3 * HOUR),
+          });
+          expect(yield* delivered[0]!.stillCurrent!).toBe(false);
+
+          // Even if a pre-existing rm-alert meta exists, pendingBlockedAlerts & readBlockedAlertQuestion return empty/null.
+          const staleReqId = `t4:rm-blocked:${rm.id}:${BASE_MS}`;
+          yield* store.setMeta(
+            T4ReleaseAlert.rmAlertKey(rm.id),
+            JSON.stringify({
+              blockedSince: BASE_MS,
+              requestId: staleReqId,
+              openedAt: BASE_MS + 15 * MIN,
+              providerInstanceId: "codex",
+              model: "gpt-6.2-sol",
+              reason: "error",
+              resetAt: null,
+              errorSnippet: "boom",
+              acknowledgedAt: null,
+              ackUntil: null,
+              lastSubmissionId: null,
+            }),
+          );
+          const cards = yield* T4ReleaseAlert.pendingBlockedAlerts({
+            threads: [rm],
+            store,
+            ledger,
+            projects: Option.none(),
+            now: BASE_MS + 3 * HOUR,
+          });
+          expect(cards).toEqual([]);
+          const question = yield* T4ReleaseAlert.readBlockedAlertQuestion({
+            thread: rm,
+            requestId: staleReqId,
+            store,
+            ledger,
+            projects: Option.none(),
+            now: BASE_MS + 3 * HOUR,
+          });
+          expect(question).toBeNull();
+
+          // Every getShellSnapshot call was scoped (never an unscoped archive scan).
+          expect(snapshotCalls.length).toBeGreaterThan(0);
+          for (const call of snapshotCalls) {
+            const opts = call as { titlePrefix?: string; threadIds?: ReadonlyArray<string> };
+            expect(opts.titlePrefix !== undefined || opts.threadIds !== undefined).toBe(true);
+            if (opts.threadIds !== undefined) {
+              expect(opts.threadIds).not.toContain(unrelatedArchived.id);
+            }
+          }
+        }).pipe(Effect.provide(fullLayer));
       }),
   );
 });

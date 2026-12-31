@@ -8,8 +8,10 @@ import {
   MessageId,
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
+  ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -18,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type { Tool } from "effect/ai";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Project from "../../../project/ProjectService.ts";
@@ -105,6 +108,123 @@ const callerThread = Effect.gen(function* () {
     return yield* invalid("This tool acts as a T3 thread; call it from inside one.");
   }
   return caller;
+});
+
+const probeWorldFor = (thread: Shell, rms: ReadonlyMap<string, string>): T4Ledger.T4World => ({
+  threads: [thread],
+  byId: new Map([[thread.id, thread]]),
+  releaseManagers: new Set(rms.values()),
+  open: [],
+  live: [],
+});
+
+/** Resolves a thread reference without scanning full archived snapshots. */
+const resolveTargetThread = Effect.fn("t4.resolveTargetThread")(function* (
+  ref: string | undefined,
+) {
+  if (ref === undefined) return yield* callerThread;
+  const wanted = ref.trim();
+  const { threads } = yield* readCaller();
+  if (wanted.length > 0) {
+    const exact = yield* threads
+      .getThreadShell(ThreadId.make(wanted))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (exact !== null && exact.deletedAt === null) return exact;
+  }
+  const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+  if (Option.isSome(sqlOpt)) {
+    const rows = yield* sqlOpt.value<{
+      readonly thread_id: string;
+      readonly title: string;
+      readonly archived_at: string | null;
+    }>`
+      SELECT thread_id, title, archived_at
+      FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL
+    `.pipe(NodeSqliteClient.readOnly, Effect.option);
+    if (Option.isSome(rows)) {
+      const found = resolveThreadRef(
+        ref,
+        rows.value.map((row) => ({
+          id: ThreadId.make(row.thread_id),
+          title: row.title,
+          archivedAt:
+            row.archived_at === null
+              ? null
+              : Option.getOrElse(DateTime.make(row.archived_at), () => DateTime.makeUnsafe(0)),
+        })),
+      );
+      switch (found.type) {
+        case "found": {
+          const shell = yield* threads
+            .getThreadShell(found.thread.id)
+            .pipe(Effect.mapError(unavailable));
+          if (shell !== null && shell.deletedAt === null) return shell;
+          return yield* new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: `no thread matches '${ref}' (see \`t3_thread_list\`)`,
+          });
+        }
+        case "none":
+          return yield* new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: `no thread matches '${ref}' (see \`t3_thread_list\`)`,
+          });
+        case "ambiguous":
+          return yield* invalid(
+            `'${ref}' matches several threads - use an id:\n` +
+              found.matches
+                .slice(0, 8)
+                .map((thread) => `  ${shortId(thread.id)}  ${thread.title}`)
+                .join("\n"),
+          );
+      }
+    }
+  }
+  const ledger = yield* T4Ledger.T4Ledger;
+  const activeWorld = yield* ledger
+    .world({ location: "active" })
+    .pipe(Effect.mapError(ledgerUnavailable));
+  const activeFound = resolveThreadRef(ref, activeWorld.threads);
+  if (activeFound.type === "found") return activeFound.thread;
+  if (activeFound.type === "ambiguous") return yield* resolveRef(ref, activeWorld);
+  const allWorld = yield* ledger
+    .world({ includeArchived: true })
+    .pipe(Effect.mapError(ledgerUnavailable));
+  return yield* resolveRef(ref, allWorld);
+});
+
+/** Finds a project's release manager via direct lookup, falling back to a title-prefix scan. */
+const findProjectReleaseManager = Effect.fn("t4.findProjectReleaseManager")(function* (
+  projectId: ProjectId,
+  includeRetired: boolean,
+) {
+  const ledger = yield* T4Ledger.T4Ledger;
+  const store = yield* T4Store.T4Store;
+  const config = yield* T4Config.T4ServerConfig;
+  const { threads } = yield* readCaller();
+  const recorded = (yield* store.releaseManagers().pipe(Effect.mapError(ledgerUnavailable))).get(
+    projectId,
+  );
+  if (recorded !== undefined) {
+    const known = yield* threads
+      .getThreadShell(ThreadId.make(recorded))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (known !== null && known.deletedAt === null && (includeRetired || !isRetired(known))) {
+      return known;
+    }
+  }
+  const rmWorld = yield* ledger
+    .world({
+      ...(includeRetired ? { includeArchived: true } : { location: "active" }),
+      projectId,
+      titlePrefix: config.releaseManagerTitlePrefix,
+      excludeSubagents: true,
+    })
+    .pipe(Effect.mapError(ledgerUnavailable));
+  return yield* ledger
+    .findReleaseManager(rmWorld, projectId, includeRetired)
+    .pipe(Effect.mapError(ledgerUnavailable));
 });
 
 const nowMs = Clock.currentTimeMillis;
@@ -346,7 +466,6 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   const projects = yield* Project.ProjectService;
   const now = yield* nowMs;
   const me = yield* callerThread;
-  const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
   const project = Option.getOrUndefined(
     yield* projects.getById(me.projectId).pipe(Effect.mapError(unavailable)),
   );
@@ -354,9 +473,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   const includeRetired = input.includeRetired === true;
 
   if (input.check === true) {
-    const rm = yield* ledger
-      .findReleaseManager(world, project.id, includeRetired)
-      .pipe(Effect.mapError(ledgerUnavailable));
+    const rm = yield* findProjectReleaseManager(project.id, includeRetired);
     return {
       to: rm === undefined ? null : summaryOf(rm, now),
       isReleaseManager: rm !== undefined,
@@ -394,29 +511,38 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   if (body.length === 0) return yield* invalid("empty handoff: pass `message`");
 
   const notes: Array<string> = [];
-  const meIsRm = ledger.isReleaseManager(world, me);
+  const rms = yield* store.releaseManagers().pipe(Effect.mapError(ledgerUnavailable));
+  const meIsRm = ledger.isReleaseManager(probeWorldFor(me, rms), me);
   let target: Shell | undefined;
   if (input.to !== undefined) {
-    target = yield* resolveRef(input.to, world);
+    target = yield* resolveTargetThread(input.to);
     if (target.id === me.id) return yield* invalid("that is this thread");
-    if (ledger.isReleaseManager(world, target) && !meIsRm && !ask) {
-      // Anything an owner hands the release manager is a release request.
-      notes.push(
-        "a handoff to the release manager always asks it to release - recorded as a request",
-      );
-      ask = true;
-      fyi = false;
-    }
   } else {
     if (meIsRm) {
       return yield* invalid(
         "you are the release manager - answer owners with `t3_handoff` and `to`",
       );
     }
-    target = yield* ledger
-      .findReleaseManager(world, project.id, includeRetired)
-      .pipe(Effect.mapError(ledgerUnavailable));
+    target = yield* findProjectReleaseManager(project.id, includeRetired);
     ask = true;
+  }
+
+  const world = yield* ledger
+    .world(target === undefined ? [me] : [me, target])
+    .pipe(Effect.mapError(ledgerUnavailable));
+  if (
+    input.to !== undefined &&
+    target !== undefined &&
+    ledger.isReleaseManager(world, target) &&
+    !meIsRm &&
+    !ask
+  ) {
+    // Anything an owner hands the release manager is a release request.
+    notes.push(
+      "a handoff to the release manager always asks it to release - recorded as a request",
+    );
+    ask = true;
+    fyi = false;
   }
 
   const labels = [
@@ -710,12 +836,25 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const ledger = yield* T4Ledger.T4Ledger;
       const now = yield* nowMs;
       const { caller } = yield* readCaller();
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+      const scopeProjectId =
+        input.all === true || caller === undefined
+          ? (input.projectId ?? caller?.projectId)
+          : undefined;
+      const world = yield* (
+        input.all === true || caller === undefined
+          ? ledger.worldForOpenHandoffs(
+              scopeProjectId === undefined
+                ? undefined
+                : { projectId: ProjectId.make(scopeProjectId) },
+            )
+          : ledger.world([caller])
+      ).pipe(Effect.mapError(ledgerUnavailable));
       let entries = world.live;
       if (input.all === true || caller === undefined) {
-        const projectId = input.projectId ?? caller?.projectId;
         entries =
-          projectId === undefined ? entries : entries.filter((e) => e.projectId === projectId);
+          scopeProjectId === undefined
+            ? entries
+            : entries.filter((e) => e.projectId === scopeProjectId);
       } else {
         entries = entries.filter((entry) => entry.toThreadId === caller.id);
       }
@@ -752,7 +891,22 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const canSpill = canReadToolOutputFile(invocation);
       const days = input.days ?? 14;
       const cutoffMs = now - days * 86_400_000;
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+      const cutoffIso = DateTime.formatIso(DateTime.makeUnsafe(cutoffMs));
+      const projectId = input.all === true || caller === undefined ? undefined : caller.projectId;
+      const candidateIdsOpt = yield* T4Decisions.candidateThreadIds(cutoffIso, projectId).pipe(
+        Effect.option,
+      );
+      if (Option.isSome(candidateIdsOpt) && candidateIdsOpt.value.length === 0) {
+        return { decisions: [], omittedPicks: 0, truncated: false };
+      }
+      const world = yield* (
+        Option.isSome(candidateIdsOpt)
+          ? ledger.world({ includeArchived: true, threadIds: candidateIdsOpt.value })
+          : ledger.world({
+              includeArchived: true,
+              ...(projectId === undefined ? {} : { projectId }),
+            })
+      ).pipe(Effect.mapError(ledgerUnavailable));
       const scope = world.threads.filter(
         (thread) =>
           (input.all === true || caller === undefined || thread.projectId === caller.projectId) &&
@@ -898,17 +1052,30 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const issue = yield* parseIssue(input);
       const runLink = Effect.gen(function* () {
         const now = yield* nowMs;
-        const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
-        const thread =
-          input.thread === undefined ? yield* callerThread : yield* resolveRef(input.thread, world);
-        const holders = (yield* store
+        const thread = yield* resolveTargetThread(input.thread);
+        const existingLinks = yield* store
           .issueLinksFor(issue.provider, issue.identifier)
-          .pipe(Effect.mapError(ledgerUnavailable)))
-          .map((link) => world.byId.get(link.threadId))
-          .filter(
-            (holder): holder is Shell =>
-              holder !== undefined && holder.id !== thread.id && !isRetired(holder),
-          );
+          .pipe(Effect.mapError(ledgerUnavailable));
+        const otherHolderIds = [
+          ...new Set(
+            existingLinks.map((link) => link.threadId).filter((threadId) => threadId !== thread.id),
+          ),
+        ].map((threadId) => ThreadId.make(threadId));
+        const holderWorld =
+          otherHolderIds.length === 0
+            ? undefined
+            : yield* ledger
+                .world({ location: "active", threadIds: otherHolderIds })
+                .pipe(Effect.mapError(ledgerUnavailable));
+        const holders =
+          holderWorld === undefined
+            ? []
+            : existingLinks
+                .map((link) => holderWorld.byId.get(link.threadId))
+                .filter(
+                  (holder): holder is Shell =>
+                    holder !== undefined && holder.id !== thread.id && !isRetired(holder),
+                );
         const owner = holders[0];
         if (owner !== undefined && input.force !== true) {
           return yield* invalid(
@@ -949,9 +1116,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
     Effect.gen(function* () {
       const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
-      const thread =
-        input.thread === undefined ? yield* callerThread : yield* resolveRef(input.thread, world);
+      const thread = yield* resolveTargetThread(input.thread);
+      const world = yield* ledger.world([thread]).pipe(Effect.mapError(ledgerUnavailable));
       if (ledger.isReleaseManager(world, thread)) {
         return yield* invalid(
           `"${thread.title}" is this project's release manager; that is its role`,
@@ -964,12 +1130,9 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
 
   unlink_issue: McpToolAccess.writes((input) =>
     Effect.gen(function* () {
-      const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
       const issue = yield* parseIssue(input);
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
-      const thread =
-        input.thread === undefined ? yield* callerThread : yield* resolveRef(input.thread, world);
+      const thread = yield* resolveTargetThread(input.thread);
       const wasLinked = yield* store
         .unlinkIssue({
           threadId: thread.id,
@@ -983,11 +1146,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
 
   list_thread_issues: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
-      const thread =
-        input.thread === undefined ? yield* callerThread : yield* resolveRef(input.thread, world);
+      const thread = yield* resolveTargetThread(input.thread);
       const links = yield* store.issueLinks(thread.id).pipe(Effect.mapError(ledgerUnavailable));
       return {
         owner: !isRetired(thread),
@@ -1201,10 +1361,16 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const ledger = yield* T4Ledger.T4Ledger;
       const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
       const now = yield* nowMs;
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+      const allWatches = yield* replyWatch.watches;
+      const threadIds = [
+        ...new Set([me.id, ...allWatches.map((watch) => ThreadId.make(watch.threadId))]),
+      ];
+      const world = yield* ledger
+        .world({ location: "active", threadIds })
+        .pipe(Effect.mapError(ledgerUnavailable));
       if (input.digest === true && !T4Comms.isComms(world, me.id))
         return yield* invalid("only the comms role posts the daily waiting-on-people card");
-      const open = (yield* replyWatch.watches)
+      const open = allWatches
         .filter((w) => input.all === true || w.follow !== true)
         .flatMap((w) => {
           const thread = world.byId.get(w.threadId);
@@ -1275,7 +1441,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const me = yield* callerThread;
       const ledger = yield* T4Ledger.T4Ledger;
       const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
+      const world = yield* ledger.world([me]).pipe(Effect.mapError(ledgerUnavailable));
       if (!T4Comms.isComms(world, me.id))
         return yield* invalid(
           "only the comms role resolves waits - tell it what the user decided, or act on your own wait",
@@ -1337,8 +1503,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const delivery = yield* T4Delivery.T4Delivery;
       const now = yield* nowMs;
       const me = yield* callerThread;
-      const world = yield* ledger.world().pipe(Effect.mapError(ledgerUnavailable));
-      const meIsRm = ledger.isReleaseManager(world, me);
+      const rms = yield* store.releaseManagers().pipe(Effect.mapError(ledgerUnavailable));
+      const meIsRm = ledger.isReleaseManager(probeWorldFor(me, rms), me);
       const notes: Array<string> = [];
       const notified: Array<string> = [];
 
@@ -1346,12 +1512,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const cleared = input.clearedEvent?.trim();
       const dependencies = new Map<number, T4Store.T4ReleaseUpdate["dependency"]>();
       if (updates.length || input.clearedEvent !== undefined) {
-        if (
-          !meIsRm ||
-          (yield* ledger
-            .findReleaseManager(world, me.projectId, false)
-            .pipe(Effect.mapError(ledgerUnavailable)))?.id !== me.id
-        )
+        if (!meIsRm || (yield* findProjectReleaseManager(me.projectId, false))?.id !== me.id)
           return yield* invalid("Only this project's current release manager can record releases.");
         if (input.clearedEvent !== undefined && (!cleared || cleared.length > 200))
           return yield* invalid("Use a unique event name of 1–200 characters.");
@@ -1523,7 +1684,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             continue;
           }
           const owner =
-            update.owner === undefined ? undefined : yield* resolveRef(update.owner, world);
+            update.owner === undefined ? undefined : yield* resolveTargetThread(update.owner);
           const row = yield* store
             .updateRelease({
               projectId: me.projectId,
@@ -1548,6 +1709,16 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           written.push(row);
           if (before.get(row.pr) !== row.state) changed.push(row);
         }
+        const writtenOwnerIds = [
+          ...new Set(
+            written.flatMap((row) =>
+              row.ownerThreadId == null ? [] : [ThreadId.make(row.ownerThreadId)],
+            ),
+          ),
+        ];
+        const ownerWorld = yield* ledger
+          .world({ includeArchived: true, threadIds: writtenOwnerIds })
+          .pipe(Effect.mapError(ledgerUnavailable));
         if (input.notify !== false) {
           const sent = yield* T4Releases.deliverReleases({
             batch: batch.releaseId,
@@ -1567,7 +1738,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           for (const row of changed) {
             if (row.state !== "merged") continue;
             const owner =
-              row.ownerThreadId === null ? undefined : world.byId.get(row.ownerThreadId);
+              row.ownerThreadId === null ? undefined : ownerWorld.byId.get(row.ownerThreadId);
             const base = T4Releases.baseBranchOf(owner, row.pr);
             if (base === undefined || !T4Releases.isFeatureBranch(base, me.branch)) continue;
             merges.set(base, [...(merges.get(base) ?? []), row]);
@@ -1579,8 +1750,39 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             const given = yield* store
               .threadRoles()
               .pipe(Effect.orElseSucceed(() => new Map<string, T4Store.T4SetRole>()));
+            const branchWorld = yield* ledger
+              .world({ location: "active", projectId: me.projectId })
+              .pipe(Effect.mapError(ledgerUnavailable));
+            const mergeById = new Map<string, Shell>([...ownerWorld.byId, ...branchWorld.byId]);
+            const waitersByRow = new Map<string, ReadonlyArray<T4Store.T4ReleaseWaiter>>();
+            const extraMergeIds = new Set<ThreadId>();
+            for (const rows of merges.values()) {
+              for (const row of rows) {
+                const waiters = yield* store
+                  .releaseWaiters({ projectId: row.projectId, pr: row.pr })
+                  .pipe(Effect.orElseSucceed(() => []));
+                waitersByRow.set(`${row.projectId}:${row.pr}`, waiters);
+                for (const waiter of waiters) {
+                  if (!mergeById.has(waiter.threadId)) {
+                    extraMergeIds.add(ThreadId.make(waiter.threadId));
+                  }
+                }
+                let parentId =
+                  row.ownerThreadId === null ? undefined : parents.get(row.ownerThreadId);
+                for (let hops = 0; parentId !== undefined && hops < 6; hops++) {
+                  if (!mergeById.has(parentId)) extraMergeIds.add(ThreadId.make(parentId));
+                  parentId = parents.get(parentId);
+                }
+              }
+            }
+            if (extraMergeIds.size > 0) {
+              const extraWorld = yield* ledger
+                .world({ location: "active", threadIds: [...extraMergeIds] })
+                .pipe(Effect.mapError(ledgerUnavailable));
+              for (const [id, shell] of extraWorld.byId) mergeById.set(id, shell);
+            }
             const live = (id: string | null | undefined) => {
-              const thread = id == null ? undefined : world.byId.get(id);
+              const thread = id == null ? undefined : mergeById.get(id);
               return thread === undefined || isRetired(thread) ? undefined : thread;
             };
             // No thread on the branch: the nearest PM above the owner in who launched whom.
@@ -1590,7 +1792,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 const thread = live(id);
                 if (
                   thread !== undefined &&
-                  T4Facts.roleOf(thread, ledger.isReleaseManager(world, thread), given) === "pm"
+                  T4Facts.roleOf(thread, ledger.isReleaseManager(branchWorld, thread), given) ===
+                    "pm"
                 ) {
                   return thread;
                 }
@@ -1646,14 +1849,14 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 );
               }
               let onBranch: ReadonlyArray<Shell> = T4Releases.branchThreads(
-                world.threads,
+                branchWorld.threads,
                 me.projectId,
                 base,
               ).filter(
                 (thread) =>
                   !told.has(thread.id) &&
                   !isRetired(thread) &&
-                  !ledger.isReleaseManager(world, thread),
+                  !ledger.isReleaseManager(branchWorld, thread),
               );
               if (onBranch.length === 0) {
                 const above = new Map<string, Shell>();
@@ -1676,9 +1879,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 );
               }
               for (const row of rows) {
-                const waiters = yield* store
-                  .releaseWaiters({ projectId: row.projectId, pr: row.pr })
-                  .pipe(Effect.orElseSucceed(() => []));
+                const waiters = waitersByRow.get(`${row.projectId}:${row.pr}`) ?? [];
                 for (const waiter of waiters) {
                   const target = live(waiter.threadId);
                   if (target === undefined || told.has(target.id)) continue;
@@ -1693,11 +1894,8 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             }
           }
         }
-      }
-
-      // A write answers with the rows it wrote and a count, not the queue again: the echoed queue
-      // was 94% of the tool's output, 10.3 MB a week (AI-125).
-      if (updates.length > 0) {
+        // A write answers with the rows it wrote and a count, not the queue again: the echoed queue
+        // was 94% of the tool's output, 10.3 MB a week (AI-125).
         const open = (yield* store
           .releaseQueue({ projectId: me.projectId })
           .pipe(Effect.mapError(ledgerUnavailable))).filter((row) => row.state !== "shipped");
@@ -1711,7 +1909,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
             : `your queue: ${open.length} open (${counts.join(", ")})`,
         );
         return {
-          entries: written.map((row) => T4Releases.compactEntry(row, world, now, undefined)),
+          entries: written.map((row) => T4Releases.compactEntry(row, ownerWorld, now, undefined)),
           notified,
           notes,
         };
@@ -1756,16 +1954,26 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           `${hidden} other PR${hidden === 1 ? "" : "s"} in this project's queue not shown - pass \`all\` to see the whole queue`,
         );
       }
+      const ownerIds = [
+        ...new Set(
+          rows.flatMap((row) =>
+            row.ownerThreadId == null ? [] : [ThreadId.make(row.ownerThreadId)],
+          ),
+        ),
+      ];
+      const readWorld = yield* ledger
+        .world({ includeArchived: true, threadIds: ownerIds })
+        .pipe(Effect.mapError(ledgerUnavailable));
       const lastReadAt = lastReads.get(me.id);
       lastReads.set(me.id, DateTime.formatIso(DateTime.makeUnsafe(now)));
       if (input.detail === true) {
         return {
-          entries: rows.map((row) => releaseEntryOf(row, world, now)),
+          entries: rows.map((row) => releaseEntryOf(row, readWorld, now)),
           notified,
           notes,
         };
       }
-      const entries = rows.map((row) => T4Releases.compactEntry(row, world, now, lastReadAt));
+      const entries = rows.map((row) => T4Releases.compactEntry(row, readWorld, now, lastReadAt));
       if (
         lastReadAt !== undefined &&
         entries.length > 0 &&

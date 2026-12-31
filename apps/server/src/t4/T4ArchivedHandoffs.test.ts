@@ -41,12 +41,17 @@ const makeHarness = (initial: ReadonlyArray<OrchestrationV2ThreadShell>) => {
     readonly notice: boolean;
   }> = [];
 
+  const snapshotCalls: Array<unknown> = [];
+
   const threadMgmt = Layer.mock(ThreadManagement.ThreadManagementService)({
-    getShellSnapshot: () =>
-      Effect.succeed({
-        threads: [...byId.values()].filter((t) => t.archivedAt === null),
-        archivedThreads: [...byId.values()].filter((t) => t.archivedAt !== null),
-      } as never),
+    getShellSnapshot: (options) =>
+      Effect.sync(() => {
+        snapshotCalls.push(options);
+        return {
+          threads: [...byId.values()].filter((t) => t.archivedAt === null),
+          archivedThreads: [...byId.values()].filter((t) => t.archivedAt !== null),
+        } as never;
+      }),
     getThreadShell: (id) => Effect.succeed(byId.get(id) ?? null),
   });
 
@@ -71,7 +76,7 @@ const makeHarness = (initial: ReadonlyArray<OrchestrationV2ThreadShell>) => {
   );
 
   const layer = Layer.mergeAll(base, T4Ledger.layer.pipe(Layer.provide(base)));
-  return { byId, delivered, layer };
+  return { byId, delivered, snapshotCalls, layer };
 };
 
 const archivedEvent = (thread: OrchestrationV2ThreadShell): OrchestrationV2DomainEvent =>
@@ -248,6 +253,57 @@ describe("T4ArchivedHandoffs and T4Ledger targetClosed (AI-232)", () => {
         expect(yield* store.openHandoffs()).toEqual([]);
         expect(h.delivered).toHaveLength(1);
         expect(h.delivered[0]!.text).toContain("USA-3811 Recent");
+      }).pipe(Effect.provide(h.layer));
+    },
+  );
+
+  it.effect(
+    "skips getShellSnapshot when no open handoffs exist and scopes world/reconcile calls without full archive scans (AI-770)",
+    () => {
+      const sender = shell("t4-sender", "Active PM");
+      const activeTarget = shell("t4-target", "Active Target");
+      const unrelatedActive = shell("t4-unrelated-active", "Unrelated Active");
+      const unrelatedArchived = shell("t4-unrelated-archived", "Unrelated Archived", {
+        archivedAt: DateTime.makeUnsafe(NOW - 10 * DAY_MS),
+      });
+      const h = makeHarness([sender, activeTarget, unrelatedActive, unrelatedArchived]);
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const store = yield* T4Store.T4Store;
+        const ledger = yield* T4Ledger.T4Ledger;
+
+        // 0 open handoffs: sweep, handleEvent, and worldForOpenHandoffs make 0 getShellSnapshot calls.
+        yield* T4ArchivedHandoffs.sweep;
+        yield* T4ArchivedHandoffs.handleEvent(archivedEvent(unrelatedArchived));
+        const emptyWorld = yield* ledger.worldForOpenHandoffs();
+        expect(emptyWorld.threads).toEqual([]);
+        expect(h.snapshotCalls).toEqual([]);
+
+        // Bare ledger.world() defaults to location: "active" and never includes archived threads.
+        const defaultWorld = yield* ledger.world();
+        expect(defaultWorld.byId.has(unrelatedArchived.id)).toBe(false);
+        expect(h.snapshotCalls).toEqual([{ location: "active" }]);
+        h.snapshotCalls.length = 0;
+
+        // With one open handoff, archiving the target only fetches the 2 participating threadIds.
+        yield* store.recordHandoff({
+          kind: "handoff",
+          fromThreadId: sender.id,
+          fromTitle: sender.title,
+          toThreadId: activeTarget.id,
+          projectId: sender.projectId,
+          summary: "Finish fix",
+        });
+        const archivedTarget = { ...activeTarget, archivedAt: DateTime.makeUnsafe(NOW) };
+        h.byId.set(activeTarget.id, archivedTarget);
+        yield* T4ArchivedHandoffs.handleEvent(archivedEvent(archivedTarget));
+        expect(h.snapshotCalls).toHaveLength(1);
+        expect(h.snapshotCalls[0]).toEqual({
+          threadIds: expect.arrayContaining([sender.id, activeTarget.id]),
+        });
+        expect((h.snapshotCalls[0] as { threadIds: ReadonlyArray<string> }).threadIds).toHaveLength(
+          2,
+        );
       }).pipe(Effect.provide(h.layer));
     },
   );

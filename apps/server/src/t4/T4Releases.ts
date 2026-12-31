@@ -514,8 +514,14 @@ export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
     const parentId = parents.get(cursor.id) ?? cursor.lineage.parentThreadId;
     if (parentId === null || visited.has(parentId)) break;
     visited.add(parentId);
-    const parent = world.byId.get(parentId);
-    if (parent === undefined || ledger.isReleaseManager(world, parent)) break;
+    const parent =
+      world.byId.get(parentId) ??
+      (yield* threads
+        .getThreadShell(ThreadId.make(parentId))
+        .pipe(Effect.orElseSucceed(() => null))) ??
+      undefined;
+    if (parent === undefined || parent.deletedAt !== null || ledger.isReleaseManager(world, parent))
+      break;
     const parentLines = yield* readLines(parent);
     if (parentLines.length > 0) {
       const relation = hop === 0 ? "parent" : "ancestor";

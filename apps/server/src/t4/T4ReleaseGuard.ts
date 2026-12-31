@@ -2,9 +2,11 @@
 import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
@@ -236,18 +238,48 @@ export const sweep = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const runWatch = yield* T4RunWatch.T4RunWatch;
   const scheduled = yield* ScheduledTasks.ScheduledTaskService;
-  const world = yield* ledger.world();
+  const config = Option.getOrElse(
+    yield* Effect.serviceOption(T4Config.T4ServerConfig),
+    () => T4Config.defaultT4ServerConfig,
+  );
   const now = yield* Clock.currentTimeMillis;
   const assigned = yield* store.releaseManagers();
-  const managers = world.threads.filter(
+  const titledWorld = yield* ledger.world({
+    location: "active",
+    titlePrefix: config.releaseManagerTitlePrefix,
+    excludeSubagents: true,
+  });
+  const candidateById = new Map(titledWorld.byId);
+  const missingRmIds = [...new Set(assigned.values())]
+    .filter((id) => !candidateById.has(id))
+    .map((id) => ThreadId.make(id));
+  if (missingRmIds.length > 0) {
+    const extraRms = yield* ledger.world({ location: "active", threadIds: missingRmIds });
+    for (const thread of extraRms.threads) candidateById.set(thread.id, thread);
+  }
+  const managers = [...candidateById.values()].filter(
     (thread) =>
-      ledger.isReleaseManager(world, thread) &&
+      ledger.isReleaseManager(titledWorld, thread) &&
       (assigned.get(thread.projectId) ?? thread.id) === thread.id &&
       !isRetired(thread) &&
       !rmHasNonSecretCard(thread) &&
       !isSnoozed(thread, now),
   );
   if (!managers.length) return;
+  const queues = new Map<string, ReadonlyArray<Row>>();
+  const extraThreadIds = new Set<ThreadId>();
+  for (const rm of managers) {
+    extraThreadIds.add(rm.id);
+    const queue = yield* store.releaseQueue({ projectId: rm.projectId });
+    queues.set(rm.id, queue);
+    for (const row of queue) {
+      if (row.ownerThreadId != null) extraThreadIds.add(ThreadId.make(row.ownerThreadId));
+    }
+  }
+  const world = yield* ledger.worldForOpenHandoffs({
+    includeArchived: true,
+    extraThreadIds: [...extraThreadIds],
+  });
   const watching = yield* runWatch.watchingThreads;
   const { tasks } = yield* scheduled.list();
   const upcoming = (list: typeof tasks) =>
@@ -262,7 +294,7 @@ export const sweep = Effect.gen(function* () {
       .map((task) => ({ threadId: task.threadId!, text: `${task.title} ${task.prompt}` }));
   const future = upcoming(tasks);
   for (const rm of managers) {
-    const queue = yield* store.releaseQueue({ projectId: rm.projectId });
+    const queue = queues.get(rm.id) ?? [];
     const reconciled = yield* T4ReleaseAlert.reconcileReleaseManager({
       rm,
       queue,
@@ -348,10 +380,17 @@ export const sweep = Effect.gen(function* () {
     )
       continue;
     const stillCurrent = Effect.gen(function* () {
-      const latest = yield* ledger.world();
       const current = yield* store.releaseQueue({ projectId: rm.projectId });
       const currentBlockers = yield* loadBlockers(rm.projectId, current);
       const assignedTo = (yield* store.releaseManagers()).get(rm.projectId);
+      const ownerIds = current.flatMap((row) =>
+        row.ownerThreadId == null ? [] : [ThreadId.make(row.ownerThreadId)],
+      );
+      const latest = yield* ledger.worldForOpenHandoffs({
+        includeArchived: true,
+        ...(rm.projectId === undefined ? {} : { projectId: rm.projectId }),
+        extraThreadIds: [fresh.id, ...ownerIds],
+      });
       if (!ledger.isReleaseManager(latest, fresh) || (assignedTo && assignedTo !== rm.id))
         return false;
       const valid = obligations(

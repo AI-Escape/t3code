@@ -3,7 +3,7 @@
  * settle/void those dead rows immediately (never reopening the archived thread) and notify active
  * senders whose target closed before answering.
  */
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import { type OrchestrationV2DomainEvent, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -53,7 +53,21 @@ const reconcile = Effect.fn("t4.T4ArchivedHandoffs.reconcile")(function* (
   const store = yield* T4Store.T4Store;
   const delivery = yield* T4Delivery.T4Delivery;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const world = yield* ledger.world();
+  const open = yield* store.openHandoffs(
+    closedThread === undefined ? undefined : [closedThread.id],
+  );
+  if (open.length === 0) return;
+  let world: T4Ledger.T4World;
+  if (closedThread !== undefined) {
+    const idSet = new Set<ThreadId>([ThreadId.make(closedThread.id)]);
+    for (const entry of open) {
+      idSet.add(ThreadId.make(entry.fromThreadId));
+      idSet.add(ThreadId.make(entry.toThreadId));
+    }
+    world = yield* ledger.world({ includeArchived: true, threadIds: [...idSet] });
+  } else {
+    world = yield* ledger.worldForOpenHandoffs({ includeArchived: true });
+  }
   const now = yield* Clock.currentTimeMillis;
 
   const candidates =

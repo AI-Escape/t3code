@@ -1488,7 +1488,10 @@ export const layer = Layer.mergeAll(
   route("GET", "/api/t4/pending", AuthOrchestrationReadScope, () =>
     Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;
-      const snapshot = yield* threads.getShellSnapshot({ location: "active" });
+      const snapshot = yield* threads.getShellSnapshot({
+        location: "active",
+        pendingRuntimeRequestOnly: true,
+      });
       const waiting = snapshot.threads.filter(
         (thread) =>
           thread.pendingRuntimeRequest !== null &&
@@ -1639,18 +1642,43 @@ export const layer = Layer.mergeAll(
       }
 
       // t4 fork (AI-556): append server-managed blocked-release-manager alert cards.
+      // Prefilter via indexed t4_meta prefix scan so normal polls never load RM shells.
       const storeOpt = yield* Effect.serviceOption(T4Store.T4Store);
       const ledgerOpt = yield* Effect.serviceOption(T4Ledger.T4Ledger);
       if (Option.isSome(storeOpt) && Option.isSome(ledgerOpt)) {
-        const projectsOpt = yield* Effect.serviceOption(Project.ProjectService);
-        const rmAlerts = yield* T4ReleaseAlert.pendingBlockedAlerts({
-          threads: snapshot.threads,
-          store: storeOpt.value,
-          ledger: ledgerOpt.value,
-          projects: projectsOpt,
-          now,
-        });
-        all.push(...rmAlerts);
+        const alertMeta = yield* storeOpt.value
+          .metaByPrefix(T4ReleaseAlert.RM_ALERT_META_PREFIX)
+          .pipe(Effect.orElseSucceed(() => new Map<string, string>()));
+        const alertThreadIds: Array<ThreadId> = [];
+        for (const [key, raw] of alertMeta) {
+          const state = T4ReleaseAlert.parseBlockedState(raw);
+          if (
+            state === null ||
+            state.requestId === null ||
+            state.openedAt === null ||
+            state.acknowledgedAt !== null
+          ) {
+            continue;
+          }
+          const tid = key.slice(T4ReleaseAlert.RM_ALERT_META_PREFIX.length);
+          if (tid.length > 0) alertThreadIds.push(ThreadId.make(tid));
+        }
+        if (alertThreadIds.length > 0) {
+          const rmSnapshot = yield* threads
+            .getShellSnapshot({ location: "active", threadIds: alertThreadIds })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (rmSnapshot !== null && rmSnapshot.threads.length > 0) {
+            const projectsOpt = yield* Effect.serviceOption(Project.ProjectService);
+            const rmAlerts = yield* T4ReleaseAlert.pendingBlockedAlerts({
+              threads: rmSnapshot.threads,
+              store: storeOpt.value,
+              ledger: ledgerOpt.value,
+              projects: projectsOpt,
+              now,
+            });
+            all.push(...rmAlerts);
+          }
+        }
       }
 
       return json({ pending: all });
@@ -1664,7 +1692,37 @@ export const layer = Layer.mergeAll(
       const includeSubagents =
         new URL(request.url, "http://t4.local").searchParams.get("includeSubagents") === "1";
       const threads = yield* ThreadManagementService.ThreadManagementService;
-      const snapshot = yield* threads.getShellSnapshot({ location: "archive" });
+      const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+      const preselectedIds = Option.isSome(sqlOpt)
+        ? yield* sqlOpt.value<{ readonly thread_id: string }>`
+            SELECT t.thread_id
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NOT NULL
+              ${
+                includeSubagents
+                  ? sqlOpt.value``
+                  : sqlOpt.value`AND CASE WHEN json_valid(t.payload_json)
+                      THEN json_extract(t.payload_json, '$.lineage.relationshipToParent') END IS NOT 'subagent'`
+              }
+            ORDER BY julianday(COALESCE(t.archived_at, t.updated_at)) DESC, t.thread_id DESC
+            LIMIT 500
+          `.pipe(NodeSqliteClient.readOnly, Effect.option)
+        : Option.none();
+      if (Option.isSome(preselectedIds) && preselectedIds.value.length === 0) {
+        return json({ threads: [] });
+      }
+      const snapshot = yield* threads.getShellSnapshot(
+        Option.isSome(preselectedIds)
+          ? {
+              location: "archive",
+              threadIds: preselectedIds.value.map((row) => ThreadId.make(row.thread_id)),
+            }
+          : {
+              location: "archive",
+              ...(includeSubagents ? {} : { excludeSubagents: true }),
+            },
+      );
       const archived = [...snapshot.archivedThreads, ...snapshot.threads]
         .filter(
           (thread) =>
@@ -1881,7 +1939,7 @@ export const layer = Layer.mergeAll(
         const thread = yield* threads.getThreadShell(ThreadId.make(params.threadId ?? ""));
         if (thread === null) return json({ error: "thread not found" }, 404);
         const stopped = thread.status === "failed" && thread.lastErrorClass === "usage_limit";
-        if (!stopped || ledger.isReleaseManager(yield* ledger.world(), thread))
+        if (!stopped || ledger.isReleaseManager(yield* ledger.world([thread]), thread))
           return json({ threadId: thread.id, settled: false });
         const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
         yield* threads.dispatch({
@@ -2088,7 +2146,12 @@ export const layer = Layer.mergeAll(
       // hook names them before a plan card goes up ("another session is working on same thing").
       const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
-      const world = yield* ledger.world();
+      const world = yield* ledger.world({
+        location: "active",
+        projectId: thread.projectId,
+        unsettledOnly: true,
+        excludeSubagents: true,
+      });
       const parents = yield* store.spawnParents();
       const related = relatedThreads({
         me: thread,
@@ -2466,7 +2529,7 @@ export const layer = Layer.mergeAll(
       );
       const ledger = yield* T4Ledger.T4Ledger;
       const threads = yield* ThreadManagementService.ThreadManagementService;
-      const world = yield* ledger.world();
+      const world = yield* ledger.world({ location: "active", unsettledOnly: true });
       const todo = limitedThreads(world, ledger, yield* Clock.currentTimeMillis);
       const listed = todo.map((thread) => ({
         threadId: thread.id,

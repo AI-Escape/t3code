@@ -461,6 +461,7 @@ export interface T4StoreShape {
   readonly metaValues: (
     keys: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
+  readonly metaByPrefix: (prefix: string) => Effect.Effect<ReadonlyMap<string, string>, StoreError>;
   readonly setMeta: (key: string, value: string) => Effect.Effect<void, StoreError>;
   readonly deleteMeta: (keyPrefix: string) => Effect.Effect<void, StoreError>;
   readonly roles: (
@@ -1394,6 +1395,27 @@ const make = Effect.gen(function* () {
       Effect.map((rows) => new Map(rows.map(({ key, value }) => [key, value]))),
     );
 
+  const metaByPrefix: T4StoreShape["metaByPrefix"] = (prefix) => {
+    if (prefix.length === 0) {
+      return sql<{ readonly key: string; readonly value: string }>`
+        SELECT key, value FROM t4_meta
+      `.pipe(Effect.map((rows) => new Map(rows.map(({ key, value }) => [key, value]))));
+    }
+    const lastCode = prefix.charCodeAt(prefix.length - 1);
+    const query =
+      lastCode < 0x7f
+        ? sql<{ readonly key: string; readonly value: string }>`
+            SELECT key, value FROM t4_meta
+            WHERE key >= ${prefix}
+              AND key < ${prefix.slice(0, -1) + String.fromCharCode(lastCode + 1)}
+          `
+        : sql<{ readonly key: string; readonly value: string }>`
+            SELECT key, value FROM t4_meta
+            WHERE substr(key, 1, length(${prefix})) = ${prefix}
+          `;
+    return query.pipe(Effect.map((rows) => new Map(rows.map(({ key, value }) => [key, value]))));
+  };
+
   const deleteMeta: T4StoreShape["deleteMeta"] = (keyPrefix) =>
     sql`DELETE FROM t4_meta WHERE substr(key, 1, ${keyPrefix.length}) = ${keyPrefix}`.pipe(
       Effect.asVoid,
@@ -1558,6 +1580,7 @@ const make = Effect.gen(function* () {
     takeRestartToolCalls,
     meta,
     metaValues,
+    metaByPrefix,
     setMeta,
     deleteMeta,
     roles,

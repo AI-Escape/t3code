@@ -50,6 +50,7 @@ import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequest
 import * as PullRequestService from "../../../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as T4Ledger from "../../../t4/T4Ledger.ts";
 import * as WorkspaceFolders from "../../../workspace/WorkspaceFolders.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -2040,6 +2041,77 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
           .pipe(Effect.flip);
         expect(unknown.message).toContain("No reviewer named nobody");
       }),
+    );
+
+    it.effect(
+      "scopes T4Ledger.world([thread]) in link_pull_request and pull_request_merge without scanning all threads (AI-770)",
+      () =>
+        Effect.gen(function* () {
+          const worldCalls: Array<unknown> = [];
+          const rmThread = makeThread([makeLink(42, { headBranch: "feat/x" })]);
+          const harness = yield* makeHarness({
+            thread: { ...rmThread, branch: "feat/x" },
+            pullRequests: {
+              runAction: () => Effect.undefined,
+              summary: () =>
+                Effect.succeed({
+                  reference: {
+                    host: "github.com",
+                    repository: "t3tools/t3code",
+                    number: 42,
+                    url: "https://github.com/t3tools/t3code/pull/42",
+                  },
+                  state: "merged",
+                  title: "PR 42",
+                  headBranch: "feat/x",
+                  baseBranch: "main",
+                  isDraft: false,
+                  headSha: "abc",
+                  mergeable: "mergeable",
+                  reviewDecision: "approved",
+                  checks: { summary: "passed", failed: [], pending: [] },
+                  updatedAt: "2026-08-27T00:00:00.000Z",
+                } as never),
+            },
+          });
+          const ledger = T4Ledger.T4Ledger.of({
+            world: (arg) =>
+              Effect.sync(() => {
+                worldCalls.push(arg);
+                return {
+                  threads: [],
+                  byId: new Map(),
+                  releaseManagers: new Set<string>([THREAD_ID]),
+                  open: [],
+                  live: [],
+                };
+              }),
+            worldForOpenHandoffs: () => Effect.die("unused"),
+            isReleaseManager: (w, t) => w.releaseManagers.has(t.id),
+            findReleaseManager: () => Effect.undefined,
+            facts: () => ({ isReleaseManager: true, owes: 0, owedBy: 0 }),
+          });
+
+          const linked = yield* harness
+            .call("link_pull_request", {
+              url: "https://github.com/t3tools/t3code/pull/42",
+            })
+            .pipe(Effect.provideService(T4Ledger.T4Ledger, ledger));
+          expect(linked.next).toContain("Not linked: a release manager");
+
+          yield* harness
+            .call("pull_request_merge", {
+              number: 42,
+              expectedHeadSha: "abc",
+            })
+            .pipe(Effect.provideService(T4Ledger.T4Ledger, ledger));
+
+          expect(worldCalls).toHaveLength(2);
+          for (const arg of worldCalls) {
+            expect(Array.isArray(arg)).toBe(true);
+            expect((arg as ReadonlyArray<{ id: string }>).map((t) => t.id)).toEqual([THREAD_ID]);
+          }
+        }),
     );
   });
 });

@@ -62,34 +62,36 @@ const harness = (input: {
   } as never;
   const meta = new Map<string, string>();
   const delivered: Array<string> = [];
+  const makeWorld = () =>
+    Effect.succeed({
+      threads: [rm, owner],
+      byId: new Map([
+        ["t4-rm", rm],
+        ["t4-owner", owner],
+      ]),
+      releaseManagers: new Set(["t4-rm"]),
+      open: [],
+      live: input.answered
+        ? (input.outgoing ?? [])
+        : [
+            {
+              id: "ask1",
+              createdAt: "1970-01-01T00:00:00Z",
+              summary: "Release",
+              toThreadId: "t4-rm",
+              fromThreadId: "t4-owner",
+              fromTitle: "APP-1 Fix it",
+            },
+            ...(input.outgoing ?? []),
+            ...(input.awaiting
+              ? [{ toThreadId: "t4-diag", fromThreadId: "t4-rm", fromTitle: "Release manager" }]
+              : []),
+          ],
+    } as never);
   const layer = Layer.mergeAll(
     Layer.mock(T4Ledger.T4Ledger)({
-      world: () =>
-        Effect.succeed({
-          threads: [rm, owner],
-          byId: new Map([
-            ["t4-rm", rm],
-            ["t4-owner", owner],
-          ]),
-          releaseManagers: new Set(["t4-rm"]),
-          open: [],
-          live: input.answered
-            ? (input.outgoing ?? [])
-            : [
-                {
-                  id: "ask1",
-                  createdAt: "1970-01-01T00:00:00Z",
-                  summary: "Release",
-                  toThreadId: "t4-rm",
-                  fromThreadId: "t4-owner",
-                  fromTitle: "APP-1 Fix it",
-                },
-                ...(input.outgoing ?? []),
-                ...(input.awaiting
-                  ? [{ toThreadId: "t4-diag", fromThreadId: "t4-rm", fromTitle: "Release manager" }]
-                  : []),
-              ],
-        } as never),
+      world: makeWorld,
+      worldForOpenHandoffs: makeWorld,
       isReleaseManager: (_world, thread) => thread.id === "t4-rm",
       facts: () => ({ isReleaseManager: true, owes: 1, owedBy: 0 }),
     }),

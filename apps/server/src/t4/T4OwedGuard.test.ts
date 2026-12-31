@@ -3,8 +3,9 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
-import { type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,11 +13,14 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as T4Comms from "./T4Comms.ts";
+import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4OwedGuard from "./T4OwedGuard.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
+import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 
 const makeThread = (
@@ -110,17 +114,20 @@ const harness = (input: {
     notice: boolean;
   }> = [];
 
+  const makeWorld = () =>
+    Effect.succeed({
+      threads: [...byId.values()],
+      byId,
+      releaseManagers: new Set(input.senderIsRm ? [sender.id] : []),
+      standingRoles: input.standingRoles ?? new Map(),
+      open: handoffs,
+      live: handoffs,
+    } as never);
+
   const layer = Layer.mergeAll(
     Layer.mock(T4Ledger.T4Ledger)({
-      world: () =>
-        Effect.succeed({
-          threads: [...byId.values()],
-          byId,
-          releaseManagers: new Set(input.senderIsRm ? [sender.id] : []),
-          standingRoles: input.standingRoles ?? new Map(),
-          open: handoffs,
-          live: handoffs,
-        } as never),
+      world: makeWorld,
+      worldForOpenHandoffs: makeWorld,
       isReleaseManager: (_world, thread) => input.senderIsRm === true && thread.id === sender.id,
       facts: () => ({ isReleaseManager: false, owes: 1, owedBy: 0 }),
     }),
@@ -433,6 +440,102 @@ describe("T4OwedGuard (AI-558)", () => {
           expect(h.delivered[0]!.to).toBe("t4-target");
         }) as never,
       );
+    },
+  );
+
+  it.effect(
+    "T4OwedGuard and T4Comms scope getShellSnapshot to open-handoff / role participants without scanning unrelated threads (AI-770)",
+    () => {
+      const sender = makeThread("t4-sender", "Parent PM");
+      const target = makeThread("t4-target", "Stalled owner");
+      const unrelated = makeThread("t4-unrelated", "Unrelated active");
+      const archived = makeThread("t4-archived", "Unrelated archived", {
+        archivedAt: DateTime.makeUnsafe(1000),
+      });
+      const byId = new Map<string, OrchestrationV2ThreadShell>([
+        [sender.id, sender],
+        [target.id, target],
+        [unrelated.id, unrelated],
+        [archived.id, archived],
+      ]);
+      const snapshotCalls: Array<unknown> = [];
+      const delivered: Array<string> = [];
+
+      const storeLayer = T4Store.layer.pipe(
+        Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer)),
+      );
+      const threadMgmt = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getShellSnapshot: (options) =>
+          Effect.sync(() => {
+            snapshotCalls.push(options);
+            const wanted = options?.threadIds ? new Set<string>(options.threadIds) : null;
+            return {
+              threads: [...byId.values()].filter(
+                (t) => t.archivedAt === null && (!wanted || wanted.has(t.id)),
+              ),
+              archivedThreads: [...byId.values()].filter(
+                (t) => t.archivedAt !== null && (!wanted || wanted.has(t.id)),
+              ),
+            } as never;
+          }),
+        getThreadShell: (id) => Effect.succeed(byId.get(id) ?? null),
+        getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+      });
+      const base = Layer.mergeAll(
+        storeLayer,
+        threadMgmt,
+        Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+        Layer.mock(T4Delivery.T4Delivery)({
+          deliver: (d) =>
+            Effect.gen(function* () {
+              if (d.stillCurrent && !(yield* d.stillCurrent)) {
+                return yield* new T4Delivery.T4DeliveryError({ message: "changed" });
+              }
+              delivered.push(d.target.id);
+              return { delivery: "started", how: "" } as never;
+            }),
+        }),
+        Layer.mock(ScheduledTasks.ScheduledTaskService)({
+          list: () => Effect.succeed({ tasks: [] } as never),
+        }),
+        Layer.mock(T4RunWatch.T4RunWatch)({ watches: Effect.succeed([] as never) }),
+        Layer.mock(T4ReplyWatch.T4ReplyWatch)({ watches: Effect.succeed([] as never) }),
+        TestClock.layer(),
+      );
+      const fullLayer = Layer.mergeAll(base, T4Ledger.layer.pipe(Layer.provide(base)));
+
+      return Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        // T4Comms with no comms role enabled makes 0 getShellSnapshot calls.
+        yield* T4Comms.sweep;
+        expect(snapshotCalls).toEqual([]);
+
+        // T4OwedGuard with 0 open handoffs makes 0 getShellSnapshot calls.
+        yield* T4OwedGuard.sweepWith({ escalationCachePath: "/nonexistent/open.json" });
+        expect(snapshotCalls).toEqual([]);
+
+        // Record one open handoff and advance 30 minutes: sweepWith + stillStalled only fetch participants.
+        yield* store.recordHandoff({
+          kind: "handoff",
+          fromThreadId: sender.id,
+          fromTitle: sender.title,
+          toThreadId: target.id,
+          projectId: "proj-1",
+          summary: "Finish PR",
+          at: "1970-01-01T00:00:00.000Z",
+        });
+        yield* TestClock.adjust("30 minutes");
+        yield* T4OwedGuard.sweepWith({ escalationCachePath: "/nonexistent/open.json" });
+        expect(delivered).toEqual([target.id]);
+        expect(snapshotCalls.length).toBeGreaterThanOrEqual(2);
+        for (const call of snapshotCalls) {
+          const opts = call as { location?: string; threadIds?: ReadonlyArray<ThreadId> };
+          expect(opts.location).toBe("active");
+          expect(opts.threadIds).toBeDefined();
+          expect(opts.threadIds).not.toContain(unrelated.id);
+          expect(opts.threadIds).not.toContain(archived.id);
+        }
+      }).pipe(Effect.provide(fullLayer));
     },
   );
 });

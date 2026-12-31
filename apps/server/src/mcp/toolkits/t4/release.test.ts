@@ -268,6 +268,7 @@ const ledgerLayer = Layer.effect(
       );
     return T4Ledger.T4Ledger.of({
       world,
+      worldForOpenHandoffs: world,
       isReleaseManager: (_world: unknown, thread: { readonly id: string }) => thread.id === RM,
       findReleaseManager: () => Effect.succeed(shells.get(RM)),
     } as never);
@@ -1310,21 +1311,23 @@ const makeWaitsHarness = () => {
     T4Ledger.T4Ledger,
     Effect.gen(function* () {
       const store = yield* T4Store.T4Store;
+      const localWorld = () =>
+        store.openHandoffs().pipe(
+          Effect.orDie,
+          Effect.map((open) => ({
+            threads: [...localShells.values()],
+            byId: new Map([...localShells.entries()].map(([id, shell]) => [id as string, shell])),
+            releaseManagers: new Set<string>(),
+            standingRoles: new Map([
+              [commsId as string, { id: "role-comms", kind: "comms", title: "Comms — usa-rs" }],
+            ]),
+            open,
+            live: open,
+          })),
+        );
       return T4Ledger.T4Ledger.of({
-        world: () =>
-          store.openHandoffs().pipe(
-            Effect.orDie,
-            Effect.map((open) => ({
-              threads: [...localShells.values()],
-              byId: new Map([...localShells.entries()].map(([id, shell]) => [id as string, shell])),
-              releaseManagers: new Set<string>(),
-              standingRoles: new Map([
-                [commsId as string, { id: "role-comms", kind: "comms", title: "Comms — usa-rs" }],
-              ]),
-              open,
-              live: open,
-            })),
-          ),
+        world: localWorld,
+        worldForOpenHandoffs: localWorld,
         isReleaseManager: () => false,
         findReleaseManager: () => Effect.undefined,
       } as never);
@@ -1707,6 +1710,170 @@ describe("t4 waits, wait_for_reply, and resolve_wait (AI-695)", () => {
           // No extra delivery happened for bundled or skipped waits.
           expect(h.sentMessages).toHaveLength(2);
         }).pipe(Effect.provide(h.layer));
+      }),
+  );
+});
+
+describe("t3_decisions candidateThreadIds scoping (AI-770)", () => {
+  it.effect(
+    "loads only threads with resolved user_input in window and skips ledger.world when none exist",
+    () =>
+      Effect.gen(function* () {
+        const now = Date.parse("2026-01-10T00:00:00.000Z");
+        yield* TestClock.setTime(now);
+        const projectId = ProjectId.make("project:decisions-scope");
+        const callerId = ThreadId.make("t4-dec-caller");
+        const matchedArchivedId = ThreadId.make("t4-dec-archived-hit");
+        const unrelatedArchivedId = ThreadId.make("t4-dec-archived-miss");
+
+        const mkShell = (id: ThreadId, title: string, archivedAt: DateTime.Utc | null) =>
+          ({
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            projectId,
+            title,
+            archivedAt,
+            updatedAt: DateTime.makeUnsafe(now - 3600_000),
+            latestRunCompletedAt: DateTime.makeUnsafe(now - 3600_000),
+          }) as OrchestrationV2ThreadShell;
+
+        const localShells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [callerId, mkShell(callerId, "Caller", null)],
+          [
+            matchedArchivedId,
+            mkShell(matchedArchivedId, "Archived with decision", DateTime.makeUnsafe(now - 1000)),
+          ],
+          [
+            unrelatedArchivedId,
+            mkShell(
+              unrelatedArchivedId,
+              "Archived without decision",
+              DateTime.makeUnsafe(now - 1000),
+            ),
+          ],
+        ]);
+        const worldArgs: Array<unknown> = [];
+
+        const sqlLayer = T4Sql.layerMemory;
+        const storeLayer = T4Store.layer.pipe(
+          Layer.provideMerge(sqlLayer),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const scopedLedgerLayer = Layer.succeed(
+          T4Ledger.T4Ledger,
+          T4Ledger.T4Ledger.of({
+            world: (arg?: unknown) =>
+              Effect.sync(() => {
+                worldArgs.push(arg);
+                const opts = arg as { threadIds?: ReadonlyArray<ThreadId> } | undefined;
+                const list =
+                  opts?.threadIds === undefined
+                    ? [...localShells.values()]
+                    : opts.threadIds.flatMap((id) => {
+                        const found = localShells.get(id);
+                        return found === undefined ? [] : [found];
+                      });
+                return {
+                  threads: list,
+                  byId: new Map(list.map((s) => [s.id as string, s])),
+                  releaseManagers: new Set<string>(),
+                  open: [],
+                  live: [],
+                };
+              }),
+            worldForOpenHandoffs: () => Effect.die("unused"),
+            isReleaseManager: () => false,
+            findReleaseManager: () => Effect.undefined,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+          }),
+        );
+        const testLayer = McpHttpServer.layerT4Toolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(scopedLedgerLayer),
+          Layer.provideMerge(storeLayer),
+          Layer.provideMerge(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(localShells.get(id as ThreadId) ?? null),
+              }),
+              Layer.mock(T4Delivery.T4Delivery)({}),
+              Layer.mock(Project.ProjectService)({}),
+              Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+              Layer.mock(T4RunWatch.T4RunWatch)({}),
+              Layer.mock(T4ReplyWatch.T4ReplyWatch)({}),
+              Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
+              Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-decisions-scope-" }).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            archived_at TEXT,
+            deleted_at TEXT
+          )`;
+          yield* sql`CREATE TABLE orchestration_v2_projection_runtime_requests (
+            thread_id TEXT, node_id TEXT, kind TEXT, status TEXT, resolved_at TEXT, payload_json TEXT
+          )`;
+          yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (
+            node_id TEXT, type TEXT, payload_json TEXT
+          )`;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
+            (${callerId}, ${projectId}, 'Caller', NULL, NULL),
+            (${matchedArchivedId}, ${projectId}, 'Archived with decision', '2026-01-09T00:00:00.000Z', NULL),
+            (${unrelatedArchivedId}, ${projectId}, 'Archived without decision', '2026-01-09T00:00:00.000Z', NULL)`;
+
+          const invokeDecisions = (args: Record<string, unknown>) =>
+            Effect.gen(function* () {
+              const server = yield* McpServer.McpServer;
+              const result = yield* server
+                .callTool({ name: "t3_decisions", arguments: args })
+                .pipe(
+                  Effect.provideService(
+                    McpInvocationContext.McpInvocationContext,
+                    scopeOf(callerId),
+                  ),
+                  Effect.provideService(McpSchema.McpServerClient, client),
+                );
+              const text = result.content[0];
+              return (result.structuredContent ??
+                (text?.type === "text" ? JSON.parse(text.text) : undefined)) as {
+                decisions: ReadonlyArray<{ threadId: string; answer: string }>;
+              };
+            });
+
+          // 1. No resolved requests in window -> 0 ledger.world calls.
+          const empty = yield* invokeDecisions({ days: 7 });
+          expect(empty.decisions).toEqual([]);
+          expect(worldArgs).toEqual([]);
+
+          // 2. Seed one resolved request on the archived thread -> ledger.world loads ONLY that 1 threadId.
+          yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests VALUES (
+            ${matchedArchivedId}, 'n1', 'user_input', 'resolved', '2026-01-09T12:00:00.000Z',
+            ${JSON.stringify({ id: "req1", answers: { "0": "Ship Monday only" } })}
+          )`;
+          yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES (
+            'n1', 'user_input_request',
+            ${JSON.stringify({ requestId: "req1", questions: [{ id: "0", question: "When to ship?", options: [{ label: "Today" }] }] })}
+          )`;
+
+          const found = yield* invokeDecisions({ days: 7 });
+          expect(found.decisions).toEqual([
+            expect.objectContaining({
+              threadId: matchedArchivedId,
+              answer: "Ship Monday only",
+            }),
+          ]);
+          expect(worldArgs).toEqual([{ includeArchived: true, threadIds: [matchedArchivedId] }]);
+        }).pipe(Effect.provide(testLayer));
       }),
   );
 });

@@ -718,4 +718,22 @@ describe("T4Store", () => {
         assert.isUndefined(resumed.userPause);
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("metaByPrefix returns only keys matching the prefix via PK range scan", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      yield* store.setMeta("rm-alert:t1", "v1");
+      yield* store.setMeta("rm-alert:t2", "v2");
+      yield* store.setMeta("rm-alert;sibling", "nope");
+      yield* store.setMeta("rm-aler", "nope");
+      yield* store.setMeta("other:t1", "nope");
+
+      const matched = yield* store.metaByPrefix("rm-alert:");
+      assert.deepEqual([...matched.entries()].toSorted(), [
+        ["rm-alert:t1", "v1"],
+        ["rm-alert:t2", "v2"],
+      ]);
+      assert.equal((yield* store.metaByPrefix("missing:")).size, 0);
+    }).pipe(Effect.provide(layer)),
+  );
 });

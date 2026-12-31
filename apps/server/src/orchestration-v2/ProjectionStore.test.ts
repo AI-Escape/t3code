@@ -17695,3 +17695,293 @@ it.effect(
       ),
     ),
 );
+
+it.effect(
+  "filters shell snapshots by pendingRuntimeRequestOnly (using all 3 partial indexes), excludeSubagents, and titlePrefix",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:pending-filter");
+
+      const seedThread = (
+        id: string,
+        title: string,
+        overrides: Partial<Parameters<typeof makeThread>[2]> = {},
+      ) =>
+        store.apply(
+          threadCreatedEvent(
+            `event:pf:create:${id}`,
+            makeThread(ThreadId.make(id), now, {
+              projectId,
+              title,
+              providerInstanceId,
+              modelSelection,
+              ...overrides,
+            }),
+            now,
+          ),
+        );
+
+      // Seed 60 idle active threads with distinct timestamps so ANALYZE matches production stats.
+      for (let i = 0; i < 60; i += 1) {
+        const at = DateTime.subtract(now, { seconds: i + 10 });
+        yield* seedThread(`thread:pf:idle:${i}`, `Idle thread ${i}`, {
+          createdAt: at,
+          updatedAt: at,
+        });
+      }
+
+      const rmId = ThreadId.make("thread:pf:rm");
+      yield* seedThread(rmId, "Release manager — usa-rs");
+      const subagentId = ThreadId.make("thread:pf:sub");
+      yield* seedThread(subagentId, "Release manager — subagent", {
+        lineage: {
+          parentThreadId: rmId,
+          relationshipToParent: "subagent",
+          rootThreadId: rmId,
+        },
+      });
+
+      const userInputId = ThreadId.make("thread:pf:user-input");
+      const approvalId = ThreadId.make("thread:pf:approval");
+      const secretId = ThreadId.make("thread:pf:secret");
+      const linkId = ThreadId.make("thread:pf:link");
+      const resolvedId = ThreadId.make("thread:pf:resolved");
+      const archivedPendingId = ThreadId.make("thread:pf:archived-pending");
+
+      for (const [id, title] of [
+        [userInputId, "Waiting user input"],
+        [approvalId, "Waiting approval"],
+        [secretId, "Waiting secret"],
+        [linkId, "Waiting link"],
+        [resolvedId, "Resolved request"],
+        [archivedPendingId, "Archived pending"],
+      ] as const) {
+        yield* seedThread(id, title, id === archivedPendingId ? { archivedAt: now } : {});
+      }
+
+      const runOf = (tid: ThreadId) => RunId.make(`run:${tid}`);
+      const nodeOf = (tid: ThreadId) => NodeId.make(`node:${tid}`);
+
+      // 1. Pending user_input runtime request
+      yield* store.apply({
+        id: EventId.make("event:pf:req:user-input"),
+        type: "runtime-request.updated",
+        threadId: userInputId,
+        runId: runOf(userInputId),
+        nodeId: nodeOf(userInputId),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("req:pf:user-input"),
+          nodeId: nodeOf(userInputId),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+
+      // 2. Pending command approval runtime request
+      yield* store.apply({
+        id: EventId.make("event:pf:req:approval"),
+        type: "runtime-request.updated",
+        threadId: approvalId,
+        runId: runOf(approvalId),
+        nodeId: nodeOf(approvalId),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("req:pf:approval"),
+          nodeId: nodeOf(approvalId),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: {
+            type: "live",
+            providerSessionId: ProviderSessionId.make("session:pf:approval"),
+          },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+
+      // 3. Waiting secret_request turn item
+      yield* store.apply({
+        id: EventId.make("event:pf:item:secret"),
+        type: "turn-item.updated",
+        threadId: secretId,
+        runId: runOf(secretId),
+        nodeId: nodeOf(secretId),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("item:pf:secret"),
+          threadId: secretId,
+          runId: runOf(secretId),
+          nodeId: nodeOf(secretId),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "secret_request",
+          label: "API Key",
+          reason: "Need API key",
+          secretStatus: "pending",
+        },
+      });
+
+      // 4. Waiting link_request turn item
+      yield* store.apply({
+        id: EventId.make("event:pf:item:link"),
+        type: "turn-item.updated",
+        threadId: linkId,
+        runId: runOf(linkId),
+        nodeId: nodeOf(linkId),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("item:pf:link"),
+          threadId: linkId,
+          runId: runOf(linkId),
+          nodeId: nodeOf(linkId),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "link_request",
+          reason: "Link VPS",
+          linkStatus: "pending",
+        },
+      });
+
+      // 5. Resolved runtime request (must NOT appear)
+      yield* store.apply({
+        id: EventId.make("event:pf:req:resolved"),
+        type: "runtime-request.updated",
+        threadId: resolvedId,
+        runId: runOf(resolvedId),
+        nodeId: nodeOf(resolvedId),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("req:pf:resolved"),
+          nodeId: nodeOf(resolvedId),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "resolved",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: now,
+        },
+      });
+
+      // 6. Pending request on an archived thread (must NOT appear with location: "active")
+      yield* store.apply({
+        id: EventId.make("event:pf:req:archived"),
+        type: "runtime-request.updated",
+        threadId: archivedPendingId,
+        runId: runOf(archivedPendingId),
+        nodeId: nodeOf(archivedPendingId),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("req:pf:archived"),
+          nodeId: nodeOf(archivedPendingId),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+
+      yield* sql`ANALYZE`;
+
+      const { statements, tracer } = traceSqlStatements();
+      const pendingOnly = yield* store
+        .getShellSnapshot({ location: "active", pendingRuntimeRequestOnly: true })
+        .pipe(Effect.withTracer(tracer));
+      const allActive = yield* store.getShellSnapshot({ location: "active" });
+
+      const expectedIds = allActive.threads
+        .filter((thread) => thread.pendingRuntimeRequest !== null)
+        .map((thread) => thread.id)
+        .toSorted();
+      assert.deepEqual(
+        pendingOnly.threads.map((thread) => thread.id).toSorted(),
+        [approvalId, linkId, secretId, userInputId].toSorted(),
+      );
+      assert.deepEqual(pendingOnly.threads.map((thread) => thread.id).toSorted(), expectedIds);
+
+      // Verify EXPLAIN QUERY PLAN uses all 3 partial indexes with no full table scan.
+      const shellQuery = statements.find((statement) =>
+        statement.includes("orchestration_v2_projection_requests_recovery_idx"),
+      );
+      assert.isDefined(shellQuery);
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${shellQuery}`,
+      ))
+        .map((row) => row.detail)
+        .join("\n");
+      assert.include(
+        plan,
+        "SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 (thread_id=?)",
+      );
+      assert.include(plan, "orchestration_v2_projection_requests_recovery_idx");
+      assert.include(plan, "orchestration_v2_projection_turn_items_active_ordinal_idx");
+      assert.include(plan, "orchestration_v2_projection_turn_items_waiting_link_idx");
+      assert.notInclude(plan, "SCAN t ");
+      assert.notInclude(plan, "SCAN request\n");
+      assert.notInclude(plan, "SCAN secret\n");
+      assert.notInclude(plan, "SCAN link\n");
+
+      // Verify titlePrefix + excludeSubagents composition.
+      const rmWithSubs = yield* store.getShellSnapshot({
+        location: "active",
+        titlePrefix: "Release manager",
+      });
+      assert.deepEqual(
+        rmWithSubs.threads.map((thread) => thread.id).toSorted(),
+        [rmId, subagentId].toSorted(),
+      );
+
+      const rmWithoutSubs = yield* store.getShellSnapshot({
+        location: "active",
+        titlePrefix: "Release manager",
+        excludeSubagents: true,
+      });
+      assert.deepEqual(
+        rmWithoutSubs.threads.map((thread) => thread.id),
+        [rmId],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
