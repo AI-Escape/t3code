@@ -3133,7 +3133,12 @@ it.effect(
       const spotRes = yield* postEvent({
         boxId: "box-spot-1",
         event: "spot_reclaim",
-        detail: { action: "stop", time: "2026-12-30T18:00:00Z" },
+        detail: {
+          emergencyFlushIncomplete: true,
+          emergencyFlushTimedOut: true,
+          action: "stop",
+          time: "2026-12-30T18:00:00Z",
+        },
       });
       expect(spotRes.status).toBe(202);
       expect(yield* Effect.promise(() => spotRes.json())).toEqual({ ok: true, accepted: true });
@@ -3160,7 +3165,8 @@ it.effect(
         {
           boxId: "box-spot-1",
           event: "spot_reclaim",
-          detail: '{"action":"stop","time":"2026-12-30T18:00:00Z"}',
+          detail:
+            '{"emergencyFlushIncomplete":true,"emergencyFlushTimedOut":true,"action":"stop","time":"2026-12-30T18:00:00Z"}',
         },
         {
           boxId: "box-idle-1",
@@ -3169,5 +3175,112 @@ it.effect(
         },
       ]);
       expect(recorded).toEqual([{ boxId: "box-hb-1", event: "heartbeat" }]);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/internal/artifact-sync returns 500 on artifact-sync-write failure and 400 on validation errors (AI-802)",
+  () =>
+    Effect.gen(function* () {
+      let nextResult: Effect.Effect<
+        { readonly ok: true; readonly path: string; readonly size: number },
+        T4SessionBoxManager.T4SessionBoxError
+      > = Effect.succeed({ ok: true, path: "/home/max/artifacts/AI-802/out.txt", size: 4 });
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("box-agent"),
+                subject: "box-agent",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(T4SessionBoxManager.T4SessionBoxManager)({
+            getConfig: () =>
+              ({}) as ReturnType<T4SessionBoxManager.T4SessionBoxManager["Service"]["getConfig"]>,
+            isProjectOptedIn: () => true,
+            targetForRunningBox: () => null,
+            setThreadActivityChecker: () => {},
+            spawnNodeChildProcess: (() => {
+              throw new Error("unused");
+            }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
+            syncArtifactFromBox: () => nextResult,
+          }),
+        ),
+      );
+
+      const postArtifact = (body: unknown) =>
+        Effect.promise(() =>
+          handler(
+            new Request("http://t4.local/api/t4/internal/artifact-sync", {
+              method: "POST",
+              headers: {
+                authorization: "Bearer operate",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      const validPayload = {
+        boxId: "box-art-1",
+        relPath: "AI-802/out.txt",
+        sha256: "a".repeat(64),
+        contentB64: Buffer.from("test").toString("base64"),
+      };
+
+      const okRes = yield* postArtifact(validPayload);
+      expect(okRes.status).toBe(200);
+      expect(yield* Effect.promise(() => okRes.json())).toEqual({
+        ok: true,
+        path: "/home/max/artifacts/AI-802/out.txt",
+        size: 4,
+      });
+
+      nextResult = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "artifact-sync-write",
+          boxId: "box-art-1",
+          reason: "failed writing artifact file",
+          cause: new Error("ENOSPC: no space left on device"),
+        }),
+      );
+      const writeErrRes = yield* postArtifact(validPayload);
+      expect(writeErrRes.status).toBe(500);
+      expect(yield* Effect.promise(() => writeErrRes.json())).toEqual({
+        error: "Session box artifact-sync-write failed (box-art-1): failed writing artifact file",
+      });
+
+      nextResult = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "artifact-sync",
+          boxId: "box-art-1",
+          reason: "rejected unsafe artifact path '../.env'",
+        }),
+      );
+      const unsafePathRes = yield* postArtifact(validPayload);
+      expect(unsafePathRes.status).toBe(400);
+
+      nextResult = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "artifact-sync",
+          boxId: "box-art-1",
+          reason: "sha256 mismatch (expected aaa, got bbb)",
+        }),
+      );
+      const shaErrRes = yield* postArtifact(validPayload);
+      expect(shaErrRes.status).toBe(400);
+
+      const badPayloadRes = yield* postArtifact({ boxId: "", relPath: "" });
+      expect(badPayloadRes.status).toBe(400);
     }),
 );
