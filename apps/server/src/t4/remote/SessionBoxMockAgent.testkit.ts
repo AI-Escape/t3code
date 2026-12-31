@@ -52,6 +52,8 @@ export interface MockAgentState {
     readonly paths: ReadonlyArray<unknown>;
   }>;
   readonly fsStatCalls: Array<string>;
+  readonly fsListCalls: Array<string>;
+  readonly fsReadCalls: Array<string>;
   readonly fsWriteCalls: Array<{
     readonly path: string;
     readonly size: number;
@@ -61,6 +63,7 @@ export interface MockAgentState {
   bootstrapped: boolean;
   bootId: string;
   uptimeMs: number;
+  privateSync: boolean | undefined;
   codexLoginEqualAt: string | null;
   keepNullCodexLoginEqualAt: boolean;
   omitBootstrappedHealthFields: boolean;
@@ -73,6 +76,9 @@ export interface MockAgentState {
   pongReceived: Array<string>;
   maxFsWriteBytes: number | null;
   failFsStatPaths: Set<string>;
+  failFsListPaths: Set<string>;
+  failFsReadPaths: Set<string>;
+  fsReadDelayMs: number;
   fsWriteErrorStatus: number | null;
   secretSyncErrorStatus: number | null;
 }
@@ -81,6 +87,11 @@ export interface StartedMockSessionAgent {
   readonly url: string;
   readonly port: number;
   readonly state: MockAgentState;
+  readonly writePrivateFile: (
+    relPath: string,
+    content: Buffer | string,
+    opts?: { readonly mode?: number; readonly mtimeMs?: number },
+  ) => string;
   readonly simulateReboot: (opts?: {
     readonly uptimeMs?: number;
     readonly rotateBootId?: boolean;
@@ -117,6 +128,40 @@ function mapPath(fsRoot: string, requestedPath: string): string {
   return NodePath.join(normRoot, stripped);
 }
 
+function unpackPrivateBundleToDir(bundleB64: string, destDir: string): void {
+  const archive = Buffer.from(bundleB64, "base64");
+  NodeFS.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+  NodeFS.chmodSync(destDir, 0o700);
+  const zst = NodeChildProcess.spawnSync("tar", ["--zstd", "-xf", "-", "-C", destDir], {
+    input: archive,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  if (zst.status !== 0) {
+    const gz = NodeChildProcess.spawnSync("tar", ["-xzf", "-", "-C", destDir], {
+      input: archive,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    if (gz.status !== 0) {
+      throw new Error(`failed to unpack privateBundleB64 (exit ${gz.status ?? -1})`);
+    }
+  }
+  const tighten = (dir: string) => {
+    NodeFS.chmodSync(dir, 0o700);
+    for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+      const full = NodePath.join(dir, entry.name);
+      const st = NodeFS.lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        tighten(full);
+      } else if (st.isFile()) {
+        const mode = (st.mode & 0o100) !== 0 ? 0o700 : 0o600;
+        NodeFS.chmodSync(full, mode);
+      }
+    }
+  };
+  tighten(destDir);
+}
+
 export interface MockSessionAgentOptions {
   readonly boxId: string;
   readonly client: string;
@@ -127,6 +172,10 @@ export interface MockSessionAgentOptions {
   readonly initialBootstrapped?: boolean;
   /** Initial uptimeMs returned by `/health` (defaults to `60_000` so reboots show uptime regression). */
   readonly initialUptimeMs?: number;
+  /** Value returned for `privateSync` on `/health` (defaults to `true`; set `omitPrivateSync: true` for pre-bake AMI). */
+  readonly privateSync?: boolean;
+  /** When true, omits `privateSync` from `/health` to simulate a pre-bake AMI. */
+  readonly omitPrivateSync?: boolean;
   /** When true, `/health` includes live spawned procs in `activeProcs` (additive with `state.activeProcs`). */
   readonly trackLiveProcs?: boolean;
   readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
@@ -151,11 +200,14 @@ export async function startMockSessionAgent(
     signals: [],
     probes: [],
     fsStatCalls: [],
+    fsListCalls: [],
+    fsReadCalls: [],
     fsWriteCalls: [],
     activeProcs: 0,
     bootstrapped: initialBootstrapped,
     bootId: NodeCrypto.randomUUID(),
     uptimeMs: input.initialUptimeMs ?? 60_000,
+    privateSync: input.omitPrivateSync ? undefined : (input.privateSync ?? true),
     codexLoginEqualAt: initialBootstrapped ? DateTime.formatIso(DateTime.nowUnsafe()) : null,
     keepNullCodexLoginEqualAt: false,
     omitBootstrappedHealthFields: false,
@@ -168,6 +220,9 @@ export async function startMockSessionAgent(
     pongReceived: [],
     maxFsWriteBytes: null,
     failFsStatPaths: new Set(),
+    failFsListPaths: new Set(),
+    failFsReadPaths: new Set(),
+    fsReadDelayMs: 0,
     fsWriteErrorStatus: null,
     secretSyncErrorStatus: null,
   };
@@ -223,6 +278,7 @@ export async function startMockSessionAgent(
           ...(state.omitBootstrappedHealthFields
             ? {}
             : { bootstrapped: state.bootstrapped, bootId: state.bootId }),
+          ...(state.privateSync !== undefined ? { privateSync: state.privateSync } : {}),
         });
         return;
       }
@@ -235,6 +291,12 @@ export async function startMockSessionAgent(
         if (!state.keepNullCodexLoginEqualAt) {
           state.codexLoginEqualAt = DateTime.formatIso(DateTime.nowUnsafe());
         }
+        if (body.privateBundleB64) {
+          unpackPrivateBundleToDir(
+            body.privateBundleB64,
+            mapPath(state.fsRoot, "/home/max/private"),
+          );
+        }
         if (input.onBootstrap) {
           await input.onBootstrap(body, state.fsRoot);
         }
@@ -243,6 +305,7 @@ export async function startMockSessionAgent(
           secretsApplied: Object.keys(body.secrets ?? {}).length,
           hydratedSnapshot: Boolean(body.snapshotB64),
           restoredArtifacts: Boolean(body.artifactsBundleB64),
+          restoredPrivate: Boolean(body.privateBundleB64),
         });
         return;
       }
@@ -389,6 +452,11 @@ export async function startMockSessionAgent(
           return;
         }
         if (req.method === "GET" && pathname === "/fs/list") {
+          state.fsListCalls.push(target);
+          if (state.failFsListPaths.has(target)) {
+            sendJson(500, { error: "list_failed" });
+            return;
+          }
           if (!NodeFS.existsSync(localPath)) {
             sendJson(200, { entries: [] });
             return;
@@ -413,6 +481,15 @@ export async function startMockSessionAgent(
           return;
         }
         if (req.method === "GET" && pathname === "/fs/read") {
+          state.fsReadCalls.push(target);
+          if (state.fsReadDelayMs > 0) {
+            // oxlint-disable-next-line effecttsgo/global-timers -- mock server simulated slow /fs/read latency
+            await new Promise((r) => setTimeout(r, state.fsReadDelayMs));
+          }
+          if (state.failFsReadPaths.has(target)) {
+            sendJson(500, { error: "read_failed" });
+            return;
+          }
           if (!NodeFS.existsSync(localPath)) {
             sendJson(404, { error: "not_found" });
             return;
@@ -662,6 +739,19 @@ export async function startMockSessionAgent(
     url: `http://127.0.0.1:${address.port}`,
     port: address.port,
     state,
+    writePrivateFile: (relPath, content, opts) => {
+      const privateRoot = mapPath(state.fsRoot, "/home/max/private");
+      const fullPath = NodePath.join(privateRoot, relPath);
+      NodeFS.mkdirSync(NodePath.dirname(fullPath), { recursive: true, mode: 0o700 });
+      const fileMode = opts?.mode ?? 0o600;
+      NodeFS.writeFileSync(fullPath, content, { mode: fileMode });
+      NodeFS.chmodSync(fullPath, fileMode);
+      if (opts?.mtimeMs !== undefined) {
+        const sec = opts.mtimeMs / 1000;
+        NodeFS.utimesSync(fullPath, sec, sec);
+      }
+      return fullPath;
+    },
     simulateReboot: (opts) => {
       state.bootstrapped = false;
       state.codexLoginEqualAt = null;

@@ -27,6 +27,7 @@ import {
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -38,6 +39,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Tool } from "effect/ai";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -3578,6 +3580,143 @@ it.effect(
       expect(shaErrRes.status).toBe(400);
 
       const badPayloadRes = yield* postArtifact({ boxId: "", relPath: "" });
+      expect(badPayloadRes.status).toBe(400);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/internal/private-sync maps 200, 400 validation, 413 too-large, 500 write errors, and overrides small outer body limits (AI-807)",
+  () =>
+    Effect.gen(function* () {
+      let lastInput: T4SessionBoxManager.PrivateSyncInput | null = null;
+      let nextResult: Effect.Effect<
+        { readonly ok: true; readonly path: string; readonly size: number },
+        T4SessionBoxManager.T4SessionBoxError
+      > = Effect.succeed({ ok: true, path: "/home/max/private/AI-807/tokens.json", size: 4 });
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeServices.layer,
+          // Simulate an outer 1 MiB API body limit to prove private-sync's 48 MiB override wins.
+          Layer.succeed(HttpServerRequest.MaxBodySize, ByteSize.bytes(1024 * 1024)),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("box-agent"),
+                subject: "box-agent",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationOperateScope],
+              }),
+          }),
+          Layer.mock(T4SessionBoxManager.T4SessionBoxManager)({
+            getConfig: () =>
+              ({}) as ReturnType<T4SessionBoxManager.T4SessionBoxManager["Service"]["getConfig"]>,
+            isProjectOptedIn: () => true,
+            targetForRunningBox: () => null,
+            setThreadActivityChecker: () => {},
+            spawnNodeChildProcess: (() => {
+              throw new Error("unused");
+            }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
+            syncPrivateFromBox: (input) => {
+              lastInput = input;
+              return nextResult;
+            },
+          }),
+        ),
+      );
+
+      const postPrivate = (body: unknown, extraHeaders?: Record<string, string>) =>
+        Effect.promise(() =>
+          handler(
+            new Request("http://t4.local/api/t4/internal/private-sync", {
+              method: "POST",
+              headers: {
+                authorization: "Bearer operate",
+                "content-type": "application/json",
+                ...extraHeaders,
+              },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          ),
+        );
+
+      const validPayload = {
+        boxId: "box-priv-1",
+        relPath: "AI-807/tokens.json",
+        sha256: "a".repeat(64),
+        contentB64: Buffer.from("test").toString("base64"),
+        mode: 0o755,
+        mtimeMs: 1_700_000_000_000,
+      };
+
+      const okRes = yield* postPrivate(validPayload);
+      expect(okRes.status).toBe(200);
+      expect(yield* Effect.promise(() => okRes.json())).toEqual({
+        ok: true,
+        path: "/home/max/private/AI-807/tokens.json",
+        size: 4,
+      });
+      expect(lastInput).toEqual(validPayload);
+
+      // Accepts >1 MiB raw payload (~2.7 MiB base64 JSON) well past API_MAX_BODY_BYTES.
+      const largeRaw = Buffer.alloc(2 * 1024 * 1024, 0x61);
+      nextResult = Effect.succeed({
+        ok: true,
+        path: "/home/max/private/AI-807/large.bin",
+        size: largeRaw.byteLength,
+      });
+      const largeRes = yield* postPrivate({
+        boxId: "box-priv-1",
+        relPath: "AI-807/large.bin",
+        sha256: "b".repeat(64),
+        contentB64: largeRaw.toString("base64"),
+      });
+      expect(largeRes.status).toBe(200);
+
+      // Rejects declared Content-Length above 48 MiB with 413 before invoking service.
+      lastInput = null;
+      const hugeHeaderRes = yield* postPrivate(validPayload, {
+        "content-length": String(48 * 1024 * 1024 + 1),
+      });
+      expect(hugeHeaderRes.status).toBe(413);
+      expect(lastInput).toBeNull();
+
+      nextResult = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "private-sync-too-large",
+          boxId: "box-priv-1",
+          reason: "private file exceeds 32 MiB limit",
+        }),
+      );
+      const tooLargeRes = yield* postPrivate(validPayload);
+      expect(tooLargeRes.status).toBe(413);
+
+      nextResult = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "private-sync-write",
+          boxId: "box-priv-1",
+          reason: "failed writing private file",
+          cause: new Error("ENOSPC"),
+        }),
+      );
+      const writeErrRes = yield* postPrivate(validPayload);
+      expect(writeErrRes.status).toBe(500);
+
+      nextResult = Effect.fail(
+        new T4SessionBoxManager.T4SessionBoxError({
+          operation: "private-sync",
+          boxId: "box-priv-1",
+          reason: "rejected unsafe private path 'AI-807/.env'",
+        }),
+      );
+      const validationErrRes = yield* postPrivate(validPayload);
+      expect(validationErrRes.status).toBe(400);
+
+      const badPayloadRes = yield* postPrivate({ boxId: "", relPath: "", mode: -1 });
       expect(badPayloadRes.status).toBe(400);
     }),
 );
