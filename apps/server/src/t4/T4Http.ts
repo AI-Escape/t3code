@@ -350,6 +350,32 @@ const decodeBoxEventBody = Schema.decodeUnknownOption(
     detail: Schema.optional(Schema.Unknown),
   }),
 );
+const decodeDevboxJobBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    boxId: TrimmedNonEmptyString,
+    action: Schema.Literals([
+      "start",
+      "status",
+      "heartbeat",
+      "started",
+      "list",
+      "log",
+      "finish",
+      "cancel",
+    ]),
+    jobId: Schema.optional(Schema.NullOr(Schema.String)),
+    sshPublicKey: Schema.optional(Schema.NullOr(Schema.String)),
+    cpus: Schema.optional(Schema.NullOr(Schema.Number)),
+    diskGb: Schema.optional(Schema.NullOr(Schema.Number)),
+    maxHours: Schema.optional(Schema.NullOr(Schema.Number)),
+    cmd: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+    cwd: Schema.optional(Schema.NullOr(Schema.String)),
+    exitCode: Schema.optional(Schema.NullOr(Schema.Number)),
+    fetched: Schema.optional(Schema.NullOr(Schema.String)),
+    offset: Schema.optional(Schema.NullOr(Schema.Number)),
+    maxBytes: Schema.optional(Schema.NullOr(Schema.Number)),
+  }),
+);
 
 function normalizeBoxEventDetail(detail: unknown): string | null {
   if (detail === null || detail === undefined) return null;
@@ -983,6 +1009,63 @@ export const layer = Layer.mergeAll(
       if ("error" in result) return json({ error: result.error }, result.status);
       return json(result);
     }),
+  ),
+
+  route("POST", "/api/t4/internal/devbox-job", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeDevboxJobBody);
+      if (Option.isNone(decoded)) {
+        return json({ ok: false, error: "invalid devbox-job payload" }, 400);
+      }
+      const body = decoded.value;
+      const result = yield* boxesOpt.value.handleDevboxJob({
+        boxId: body.boxId,
+        action: body.action,
+        ...(body.jobId != null ? { jobId: body.jobId } : {}),
+        ...(body.sshPublicKey != null ? { sshPublicKey: body.sshPublicKey } : {}),
+        ...(body.cpus != null ? { cpus: body.cpus } : {}),
+        ...(body.diskGb != null ? { diskGb: body.diskGb } : {}),
+        ...(body.maxHours != null ? { maxHours: body.maxHours } : {}),
+        ...(body.cmd != null ? { cmd: body.cmd } : {}),
+        ...(body.cwd != null ? { cwd: body.cwd } : {}),
+        ...(body.exitCode != null ? { exitCode: body.exitCode } : {}),
+        ...(body.fetched != null ? { fetched: body.fetched } : {}),
+        ...(body.offset != null ? { offset: body.offset } : {}),
+        ...(body.maxBytes != null ? { maxBytes: body.maxBytes } : {}),
+      });
+      return json(result.body, result.status);
+    }),
+  ),
+
+  route(
+    "GET",
+    "/api/t4/internal/devbox-job/:jobId/fetch",
+    AuthOrchestrationOperateScope,
+    (params) =>
+      Effect.gen(function* () {
+        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const boxId =
+          new URL(request.url, "http://t4.local").searchParams.get("boxId")?.trim() ?? "";
+        const jobId = params.jobId?.trim() ?? "";
+        const opened = yield* boxesOpt.value.openDevboxJobFetch({ boxId, jobId });
+        if (!opened.ok) {
+          return json({ ok: false, error: opened.error }, opened.status);
+        }
+        return HttpServerResponse.stream(opened.stream, {
+          status: 200,
+          contentType: "application/octet-stream",
+          headers: {
+            "content-length": String(opened.size),
+            "x-job-archive-format": opened.format,
+            "cache-control": "no-store",
+          },
+        });
+      }),
   ),
 
   route("GET", "/api/t4/session-boxes", AuthOrchestrationReadScope, () =>

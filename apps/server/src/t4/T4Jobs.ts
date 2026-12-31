@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as FyiDigest from "./fyiDigest.ts";
@@ -96,6 +97,7 @@ export const layer = Layer.effectDiscard(
     const sessionBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
     if (Option.isSome(sessionBoxesOpt)) {
       const threads = yield* ThreadManagementService.ThreadManagementService;
+      const threadLaunchOpt = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
       const delivery = yield* T4Delivery.T4Delivery;
       const isThreadActive = (threadId: string) =>
         threads.getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0]).pipe(
@@ -178,42 +180,67 @@ export const layer = Layer.effectDiscard(
                         }),
                     ),
                   ),
-              getLatestFailureMessage: Effect.fn("t4.T4Jobs.getLatestFailureMessage")(
-                function* (thread) {
-                  const parts: Array<string> = [];
-                  if (typeof thread.lastError === "string" && thread.lastError.trim().length > 0) {
-                    parts.push(thread.lastError.trim());
-                  }
-                  if (thread.latestRunId !== null) {
-                    const records = yield* threads
-                      .getProjectThreadRecords(
-                        { projectId: thread.projectId, threadId: thread.id },
-                        ["turnItems"],
-                        {
-                          turnItemTypes: ["error"],
-                          turnItemRunIds: [thread.latestRunId],
-                        },
-                      )
-                      .pipe(Effect.orElseSucceed(() => ({ turnItems: [] })));
-                    let latestErrorMsg: string | null = null;
-                    let latestOrdinal = -1;
-                    for (const item of records.turnItems) {
-                      if (
-                        item.type === "error" &&
-                        item.ordinal >= latestOrdinal &&
-                        item.failure.message.trim().length > 0
-                      ) {
-                        latestOrdinal = item.ordinal;
-                        latestErrorMsg = item.failure.message.trim();
-                      }
+              getLatestFailureInfo: Effect.fn("t4.T4Jobs.getLatestFailureInfo")(function* (thread) {
+                const parts: Array<string> = [];
+                if (typeof thread.lastError === "string" && thread.lastError.trim().length > 0) {
+                  parts.push(thread.lastError.trim());
+                }
+                let latestCode: string | null = null;
+                if (thread.latestRunId !== null) {
+                  const records = yield* threads
+                    .getProjectThreadRecords(
+                      { projectId: thread.projectId, threadId: thread.id },
+                      ["turnItems"],
+                      {
+                        turnItemTypes: ["error"],
+                        turnItemRunIds: [thread.latestRunId],
+                      },
+                    )
+                    .pipe(Effect.orElseSucceed(() => ({ turnItems: [] })));
+                  let latestErrorMsg: string | null = null;
+                  let latestOrdinal = -1;
+                  let latestIsFailed = false;
+                  for (const item of records.turnItems) {
+                    if (item.type !== "error") continue;
+                    const isFailed = item.status === "failed";
+                    // Prefer failed error items over cancelled ones from earlier retried setup attempts.
+                    if (
+                      (isFailed && !latestIsFailed) ||
+                      (isFailed === latestIsFailed && item.ordinal >= latestOrdinal)
+                    ) {
+                      latestIsFailed = isFailed;
+                      latestOrdinal = item.ordinal;
+                      latestCode = item.failure.code ?? null;
+                      latestErrorMsg =
+                        item.failure.message.trim().length > 0 ? item.failure.message.trim() : null;
                     }
-                    if (latestErrorMsg !== null && !parts.includes(latestErrorMsg)) {
-                      parts.push(latestErrorMsg);
-                    }
                   }
-                  return parts.length > 0 ? parts.join("\n") : null;
-                },
-              ),
+                  if (latestErrorMsg !== null && !parts.includes(latestErrorMsg)) {
+                    parts.push(latestErrorMsg);
+                  }
+                }
+                return {
+                  message: parts.length > 0 ? parts.join("\n") : null,
+                  code: latestCode,
+                };
+              }),
+              ...(Option.isSome(threadLaunchOpt)
+                ? {
+                    retryPreparation: (input) =>
+                      threadLaunchOpt.value.retryPreparation(input).pipe(
+                        Effect.asVoid,
+                        Effect.mapError(
+                          (cause) =>
+                            new T4SessionBoxManager.T4SessionBoxError({
+                              operation: "infra-recovery-retry-preparation",
+                              threadId: input.threadId,
+                              reason: "failed to retry workspace preparation",
+                              cause,
+                            }),
+                        ),
+                      ),
+                  }
+                : {}),
               deliver: (input) =>
                 delivery.deliver(input).pipe(
                   Effect.asVoid,

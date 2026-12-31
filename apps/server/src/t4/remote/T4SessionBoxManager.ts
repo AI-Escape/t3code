@@ -25,7 +25,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import * as Stream from "effect/Stream";
+import {
+  CommandId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  type OrchestrationV2ThreadShell,
+  type RunId,
+} from "@t3tools/contracts";
 import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ServerConfig from "../../config.ts";
 import { hasBlockingRuntimeRequest, isRunning, isSettled, isSnoozed } from "../T4Threads.ts";
@@ -285,6 +291,66 @@ export interface BoxEventInput {
   readonly detail?: string | null | undefined;
 }
 
+export type DevboxJobAction =
+  | "start"
+  | "status"
+  | "heartbeat"
+  | "started"
+  | "list"
+  | "log"
+  | "finish"
+  | "cancel";
+
+export interface DevboxJobInput {
+  readonly boxId: string;
+  readonly action: DevboxJobAction;
+  readonly jobId?: string | undefined;
+  readonly sshPublicKey?: string | undefined;
+  readonly cpus?: number | undefined;
+  readonly diskGb?: number | undefined;
+  readonly maxHours?: number | undefined;
+  readonly cmd?: ReadonlyArray<string> | undefined;
+  readonly cwd?: string | undefined;
+  readonly exitCode?: number | undefined;
+  readonly fetched?: string | undefined;
+  readonly offset?: number | undefined;
+  readonly maxBytes?: number | undefined;
+}
+
+export interface DevboxJobDriverInput {
+  readonly action: DevboxJobAction;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly timeoutMs: number;
+}
+
+export interface DevboxJobDriverResult {
+  readonly ok: boolean;
+  readonly status?: number;
+  readonly [key: string]: unknown;
+}
+
+export type SessionBoxDevboxJobDriver = (
+  input: DevboxJobDriverInput,
+) => Promise<DevboxJobDriverResult>;
+
+export interface DevboxJobHttpResult {
+  readonly status: number;
+  readonly body: Readonly<Record<string, unknown>>;
+}
+
+export type DevboxJobFetchResult =
+  | {
+      readonly ok: true;
+      readonly format: "zstd" | "gzip";
+      readonly size: number;
+      readonly stream: Stream.Stream<Uint8Array, T4SessionBoxError>;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 400 | 403 | 404 | 500;
+      readonly error: string;
+    };
+
 export interface PendingSpotReclaimResume {
   readonly at: string;
   readonly threadIds: ReadonlyArray<string>;
@@ -417,7 +483,13 @@ export type SessionBoxInfraFailureThreadShell = Pick<
   | "updatedAt"
 > & {
   readonly pendingRuntimeRequest?: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
+  readonly worktreePath?: OrchestrationV2ThreadShell["worktreePath"];
 };
+
+export interface SessionBoxInfraFailureInfo {
+  readonly message: string | null;
+  readonly code?: string | null;
+}
 
 export interface SweepSessionBoxInfraFailuresOptions<
   TThread extends SessionBoxInfraFailureThreadShell = OrchestrationV2ThreadShell,
@@ -427,6 +499,14 @@ export interface SweepSessionBoxInfraFailuresOptions<
   readonly getLatestFailureMessage?: (
     thread: TThread,
   ) => Effect.Effect<string | null, T4SessionBoxError>;
+  readonly getLatestFailureInfo?: (
+    thread: TThread,
+  ) => Effect.Effect<SessionBoxInfraFailureInfo | null, T4SessionBoxError>;
+  readonly retryPreparation?: (input: {
+    readonly commandId: CommandId;
+    readonly threadId: TThread["id"];
+    readonly runId: RunId;
+  }) => Effect.Effect<void, T4SessionBoxError>;
   readonly deliver: (input: {
     readonly target: TThread;
     readonly text: string;
@@ -500,6 +580,7 @@ export interface T4SessionBoxManagerOptions {
   readonly config?: () => SessionBoxConfig;
   readonly env?: NodeJS.ProcessEnv;
   readonly awsDriver?: SessionBoxAwsDriver;
+  readonly devboxJobDriver?: SessionBoxDevboxJobDriver;
   readonly previewProxyDriver?: PreviewProxyDriver;
   readonly homeDir?: string;
   readonly clientDir?: string;
@@ -538,7 +619,26 @@ const BOX_INFRA_RECOVERY_MAX_ATTEMPTS = 3;
 const BOX_INFRA_RECOVERY_BACKOFF_MS = [15_000, 45_000, 120_000] as const;
 const BOX_INFRA_RECOVERY_MAX_FAILURE_AGE_MS = 24 * 60 * 60_000;
 const MAX_BOX_INFRA_RECOVERY_ENTRIES = 64;
+const MAX_SETUP_INFRA_RECOVERY_ENTRIES = 512;
 const MAX_LOGGED_INFRA_CAP_RUN_IDS = 512;
+const DEVBOX_JOB_ACTIONS: ReadonlySet<string> = new Set<DevboxJobAction>([
+  "start",
+  "status",
+  "heartbeat",
+  "started",
+  "list",
+  "log",
+  "finish",
+  "cancel",
+]);
+const DEVBOX_JOB_ID_RE = /^[0-9a-f]{12}$/;
+const DEVBOX_SSH_ED25519_PUBKEY_RE = /^ssh-ed25519 [A-Za-z0-9+/=]{40,128}(?: [^\r\n\0]{1,120})?$/;
+const DEVBOX_JOB_START_TIMEOUT_MS = 180_000;
+const DEVBOX_JOB_DEFAULT_TIMEOUT_MS = 30_000;
+const DEVBOX_JOB_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const DEVBOX_JOB_FETCH_CHUNK_BYTES = 64 * 1024;
+const DEVBOX_JOB_MAX_LOG_BYTES = 4_194_304;
+const DEVBOX_JOB_MAX_CMD_ARGS = 64;
 const SPOT_RECLAIM_RESUME_NOTE =
   "(Thread tools: AWS Spot reclaimed the previous Session Box mid-turn, so your session is resuming " +
   "on an on-demand EC2 Session Box. Check `git status` and `git diff`, rebuild `.venv` or " +
@@ -898,6 +998,696 @@ export function createDefaultAwsDriver(getConfig: () => SessionBoxConfig): Sessi
       return { cleaned };
     },
   };
+}
+
+function clampBoundedInt(raw: unknown, min: number, max: number): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string" && raw.trim().length === 0) return null;
+  const parsed = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(parsed)) return null;
+  return Math.min(max, Math.max(min, Math.trunc(parsed)));
+}
+
+function matchesProjectListTokens(raw: string, repoName: string): boolean {
+  const target = repoName.trim().toLowerCase();
+  const tokens = raw
+    .split(/[\s,]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.length > 0);
+  if (tokens.includes("*")) return true;
+  if (target.length === 0) return false;
+  return tokens.includes(target);
+}
+
+function isRepoEnabledInDevboxJsonProjects(
+  projects: unknown,
+  repoName: string,
+): boolean | undefined {
+  const target = repoName.trim().toLowerCase();
+  if (Array.isArray(projects)) {
+    for (const entry of projects) {
+      if (typeof entry !== "string") continue;
+      const lowered = entry.trim().toLowerCase();
+      if (lowered === "*" || (target.length > 0 && lowered === target)) {
+        return true;
+      }
+    }
+    return undefined;
+  }
+  if (typeof projects === "object" && projects !== null) {
+    const record = projects as Record<string, unknown>;
+    let matched: unknown = undefined;
+    if (Object.hasOwn(record, repoName)) {
+      matched = record[repoName];
+    } else if (target.length > 0) {
+      for (const [key, val] of Object.entries(record)) {
+        if (key.trim().toLowerCase() === target) {
+          matched = val;
+          break;
+        }
+      }
+    }
+    if (matched === undefined && Object.hasOwn(record, "*")) {
+      matched = record["*"];
+    }
+    if (matched === undefined) return undefined;
+    if (typeof matched === "boolean") return matched;
+    if (typeof matched === "object" && matched !== null && !Array.isArray(matched)) {
+      const obj = matched as Record<string, unknown>;
+      if (typeof obj.enabled === "boolean") return obj.enabled;
+      return Boolean(obj.setup || obj.prep || obj.bake);
+    }
+  }
+  return undefined;
+}
+
+function isRepoEnabledInDevboxModeFile(modePath: string, repoName: string): boolean {
+  let content: string;
+  try {
+    content = NodeFS.readFileSync(modePath, "utf8");
+  } catch {
+    return false;
+  }
+  const lines = content.split(/\r?\n/);
+  const firstLine = (lines[0] ?? "").trim().toLowerCase();
+  if (!firstLine.startsWith("aws")) return false;
+  const secondLine = lines[1];
+  if (secondLine === undefined || !secondLine.trimStart().startsWith("projects:")) {
+    return true;
+  }
+  const projectsPart = secondLine.slice(secondLine.indexOf("projects:") + "projects:".length);
+  return matchesProjectListTokens(projectsPart, repoName);
+}
+
+function resolveDevboxJobBootstrapSettings(
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+  repoName: string,
+): { readonly jobsEnabled: boolean; readonly jobCpus: number; readonly maxJobs: number } {
+  const devboxConfigPath =
+    env.T4_SESSION_BOX_DEVBOX_CONFIG?.trim() ||
+    env.T4_DEVBOX_CONFIG?.trim() ||
+    NodePath.join(homeDir, ".config", "t4", "devbox.json");
+  const devboxModePath = NodePath.join(NodePath.dirname(devboxConfigPath), "devbox.mode");
+
+  let devboxJson: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(NodeFS.readFileSync(devboxConfigPath, "utf8"));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      devboxJson = parsed as Record<string, unknown>;
+    }
+  } catch {
+    devboxJson = null;
+  }
+
+  const jobCpus =
+    clampBoundedInt(env.T4_DEVBOX_JOB_CPUS, 2, 96) ??
+    clampBoundedInt(devboxJson?.jobCpus, 2, 96) ??
+    16;
+  const maxJobs =
+    clampBoundedInt(env.T4_DEVBOX_MAX_JOBS, 1, 50) ??
+    clampBoundedInt(devboxJson?.maxJobs, 1, 50) ??
+    6;
+
+  const envMode = env.T4_DEVBOX?.trim().toLowerCase() ?? "";
+  let jobsEnabled = false;
+  if (envMode.length > 0) {
+    if (envMode === "aws" || envMode === "aws-opt-in") {
+      const envProjects = env.T4_DEVBOX_PROJECTS?.trim() ?? "";
+      jobsEnabled =
+        envProjects.length === 0 ? true : matchesProjectListTokens(envProjects, repoName);
+    } else {
+      jobsEnabled = false;
+    }
+  } else if (devboxJson?.enabled === false) {
+    jobsEnabled = false;
+  } else if (devboxJson?.enabled === true) {
+    const repoStatus = isRepoEnabledInDevboxJsonProjects(devboxJson.projects, repoName);
+    if (repoStatus === true) {
+      jobsEnabled = true;
+    } else if (repoStatus === false) {
+      jobsEnabled = false;
+    } else if (
+      devboxJson.scope === "all" ||
+      (devboxJson.scope === undefined && devboxJson.projects === undefined)
+    ) {
+      jobsEnabled = true;
+    } else {
+      jobsEnabled = isRepoEnabledInDevboxModeFile(devboxModePath, repoName);
+    }
+  } else {
+    jobsEnabled = isRepoEnabledInDevboxModeFile(devboxModePath, repoName);
+  }
+
+  return { jobsEnabled, jobCpus, maxJobs };
+}
+
+function resolveDevboxJobsDir(env: NodeJS.ProcessEnv, homeDir: string): string {
+  const rawState = env.T4_DEVBOX_STATE?.trim();
+  if (rawState && rawState.length > 0) {
+    const expanded =
+      rawState === "~"
+        ? homeDir
+        : rawState.startsWith("~/")
+          ? NodePath.join(homeDir, rawState.slice(2))
+          : rawState;
+    return NodePath.join(NodePath.resolve(expanded), "jobs");
+  }
+  return NodePath.join(homeDir, ".cache", "t4-devbox", "jobs");
+}
+
+function normalizeHttpErrorStatus(rawStatus: unknown, fallback: number): number {
+  if (
+    typeof rawStatus === "number" &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 400 &&
+    rawStatus <= 599
+  ) {
+    return rawStatus;
+  }
+  return fallback;
+}
+
+function runDevboxJobChildWithStdin(
+  command: string,
+  args: ReadonlyArray<string>,
+  stdinText: string,
+  options: { readonly timeoutMs: number; readonly env: NodeJS.ProcessEnv },
+): Promise<DevboxJobDriverResult> {
+  return new Promise((resolve) => {
+    const child = NodeChildProcess.spawn(command, [...args], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: options.env,
+    });
+    const stdoutChunks: Array<Buffer> = [];
+    const stderrChunks: Array<Buffer> = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let outputOverflow = false;
+    let killTimer: NodeJS.Timeout | null = null;
+
+    const finish = (result: DevboxJobDriverResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killTimer !== null) clearTimeout(killTimer);
+      resolve(result);
+    };
+
+    const terminateChild = (reason: "timeout" | "overflow") => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      if (killTimer === null) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(
+            reason === "timeout"
+              ? {
+                  ok: false,
+                  status: 504,
+                  error: `devbox session-box-job timed out after ${options.timeoutMs}ms`,
+                }
+              : {
+                  ok: false,
+                  status: 502,
+                  error: "devbox session-box-job output exceeded size limit",
+                },
+          );
+        }, 2_000);
+        killTimer.unref();
+      }
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      terminateChild("timeout");
+    }, options.timeoutMs);
+    timeoutTimer.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > DEVBOX_JOB_MAX_OUTPUT_BYTES) {
+        outputOverflow = true;
+        terminateChild("overflow");
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes < 64 * 1024) {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.byteLength;
+      }
+    });
+    child.on("error", (err) => {
+      finish({
+        ok: false,
+        status: 500,
+        error: `failed to execute devbox session-box-job: ${err.message}`,
+      });
+    });
+    child.on("close", (code) => {
+      if (timedOut) {
+        finish({
+          ok: false,
+          status: 504,
+          error: `devbox session-box-job timed out after ${options.timeoutMs}ms`,
+        });
+        return;
+      }
+      if (outputOverflow) {
+        finish({
+          ok: false,
+          status: 502,
+          error: "devbox session-box-job output exceeded size limit",
+        });
+        return;
+      }
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+      if (stdout.length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(stdout);
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>;
+            if (typeof record.ok === "boolean") {
+              finish(record as DevboxJobDriverResult);
+              return;
+            }
+            finish(
+              code === 0
+                ? ({ ok: true, ...record } as DevboxJobDriverResult)
+                : ({
+                    ok: false,
+                    status: normalizeHttpErrorStatus(record.status, 500),
+                    ...record,
+                  } as DevboxJobDriverResult),
+            );
+            return;
+          }
+        } catch {
+          // Fall through to non-JSON error handling below.
+        }
+      }
+      if (code === 0) {
+        finish({
+          ok: false,
+          status: 500,
+          error: "devbox session-box-job returned invalid JSON",
+        });
+        return;
+      }
+      const detail = (stderr || stdout).slice(0, 400);
+      finish({
+        ok: false,
+        status: 500,
+        error: detail
+          ? `devbox session-box-job exited ${code ?? 1}: ${detail}`
+          : `devbox session-box-job exited ${code ?? 1}`,
+      });
+    });
+
+    child.stdin.on("error", () => {
+      // Child may exit before consuming stdin; close handler reports the outcome.
+    });
+    child.stdin.end(stdinText, "utf8");
+  });
+}
+
+function createDefaultDevboxJobDriver(
+  getConfig: () => SessionBoxConfig,
+  env: NodeJS.ProcessEnv,
+): SessionBoxDevboxJobDriver {
+  return async ({ action, payload, timeoutMs }) => {
+    const config = getConfig();
+    return runDevboxJobChildWithStdin(
+      config.devboxBin,
+      ["session-box-job", action],
+      JSON.stringify(payload),
+      { timeoutMs, env },
+    );
+  };
+}
+
+function validateDevboxJobActionPayload(
+  input: DevboxJobInput,
+):
+  | { readonly ok: true; readonly fields: Record<string, unknown> }
+  | { readonly ok: false; readonly error: string } {
+  const action = input.action;
+  if (!DEVBOX_JOB_ACTIONS.has(action)) {
+    return { ok: false, error: "invalid devbox-job action" };
+  }
+  const requiresJobId =
+    action === "status" ||
+    action === "heartbeat" ||
+    action === "started" ||
+    action === "log" ||
+    action === "finish" ||
+    action === "cancel";
+  const fields: Record<string, unknown> = {};
+
+  if (requiresJobId) {
+    const jobId = typeof input.jobId === "string" ? input.jobId : "";
+    if (!DEVBOX_JOB_ID_RE.test(jobId)) {
+      return { ok: false, error: "invalid or missing jobId" };
+    }
+    fields.jobId = jobId;
+  } else if (input.jobId !== undefined) {
+    if (typeof input.jobId !== "string" || !DEVBOX_JOB_ID_RE.test(input.jobId)) {
+      return { ok: false, error: "invalid jobId" };
+    }
+  }
+
+  if (action === "start") {
+    const sshPublicKey = typeof input.sshPublicKey === "string" ? input.sshPublicKey : "";
+    if (
+      sshPublicKey.includes("\n") ||
+      sshPublicKey.includes("\r") ||
+      sshPublicKey.includes("\0") ||
+      !DEVBOX_SSH_ED25519_PUBKEY_RE.test(sshPublicKey)
+    ) {
+      return { ok: false, error: "invalid or missing sshPublicKey" };
+    }
+    fields.sshPublicKey = sshPublicKey;
+
+    if (input.cpus !== undefined) {
+      if (
+        typeof input.cpus !== "number" ||
+        !Number.isInteger(input.cpus) ||
+        input.cpus < 2 ||
+        input.cpus > 96
+      ) {
+        return { ok: false, error: "cpus must be an integer between 2 and 96" };
+      }
+      fields.cpus = input.cpus;
+    }
+    if (input.diskGb !== undefined) {
+      if (
+        typeof input.diskGb !== "number" ||
+        !Number.isInteger(input.diskGb) ||
+        input.diskGb < 20 ||
+        input.diskGb > 2000
+      ) {
+        return { ok: false, error: "diskGb must be an integer between 20 and 2000" };
+      }
+      fields.diskGb = input.diskGb;
+    }
+    if (input.maxHours !== undefined) {
+      if (
+        typeof input.maxHours !== "number" ||
+        !Number.isFinite(input.maxHours) ||
+        input.maxHours < 0.1 ||
+        input.maxHours > 24
+      ) {
+        return { ok: false, error: "maxHours must be a number between 0.1 and 24" };
+      }
+      fields.maxHours = input.maxHours;
+    }
+    if (input.cmd !== undefined) {
+      if (
+        !Array.isArray(input.cmd) ||
+        input.cmd.length > DEVBOX_JOB_MAX_CMD_ARGS ||
+        input.cmd.some((arg) => typeof arg !== "string" || arg.includes("\0"))
+      ) {
+        return { ok: false, error: "cmd must be a string array with at most 64 entries" };
+      }
+      fields.cmd = [...input.cmd];
+    }
+    if (input.cwd !== undefined) {
+      if (
+        typeof input.cwd !== "string" ||
+        input.cwd.includes("\0") ||
+        input.cwd.includes("\r") ||
+        input.cwd.includes("\n")
+      ) {
+        return { ok: false, error: "invalid cwd" };
+      }
+      fields.cwd = input.cwd;
+    }
+  } else if (action === "finish") {
+    if (input.exitCode !== undefined) {
+      if (typeof input.exitCode !== "number" || !Number.isInteger(input.exitCode)) {
+        return { ok: false, error: "exitCode must be an integer" };
+      }
+      fields.exitCode = input.exitCode;
+    }
+    if (input.fetched !== undefined) {
+      if (typeof input.fetched !== "string" || input.fetched.includes("\0")) {
+        return { ok: false, error: "invalid fetched" };
+      }
+      fields.fetched = input.fetched;
+    }
+  } else if (action === "log") {
+    if (input.offset !== undefined) {
+      if (typeof input.offset !== "number" || !Number.isInteger(input.offset) || input.offset < 0) {
+        return { ok: false, error: "offset must be a non-negative integer" };
+      }
+      fields.offset = input.offset;
+    }
+    if (input.maxBytes !== undefined) {
+      if (
+        typeof input.maxBytes !== "number" ||
+        !Number.isInteger(input.maxBytes) ||
+        input.maxBytes < 1 ||
+        input.maxBytes > DEVBOX_JOB_MAX_LOG_BYTES
+      ) {
+        return { ok: false, error: "maxBytes must be an integer between 1 and 4194304" };
+      }
+      fields.maxBytes = input.maxBytes;
+    }
+  }
+
+  return { ok: true, fields };
+}
+
+type OpenDevboxJobArchiveSyncResult =
+  | {
+      readonly ok: true;
+      readonly archivePath: string;
+      readonly dev: number;
+      readonly ino: number;
+      readonly size: number;
+      readonly format: "zstd" | "gzip";
+      readonly metaPath: string;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 403 | 404 | 500;
+      readonly error: string;
+    };
+
+function openDevboxJobArchiveSync(input: {
+  readonly jobsDir: string;
+  readonly jobId: string;
+  readonly boxId: string;
+  readonly threadId: string;
+  readonly attachedThreads: ReadonlySet<string>;
+}): OpenDevboxJobArchiveSyncResult {
+  let realJobsDir: string;
+  try {
+    const dirStat = NodeFS.lstatSync(input.jobsDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return { ok: false, status: 403, error: "invalid jobs directory" };
+    }
+    realJobsDir = NodeFS.realpathSync(input.jobsDir);
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { ok: false, status: 404, error: "job not found" };
+    }
+    return { ok: false, status: 500, error: "failed to inspect jobs directory" };
+  }
+
+  const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+  const metaPath = NodePath.join(realJobsDir, `${input.jobId}.json`);
+  let rec: Record<string, unknown>;
+  try {
+    const metaLstat = NodeFS.lstatSync(metaPath);
+    if (metaLstat.isSymbolicLink() || !metaLstat.isFile()) {
+      return { ok: false, status: 403, error: "invalid job metadata" };
+    }
+    const metaFd = NodeFS.openSync(metaPath, openFlags);
+    let rawMeta: string;
+    try {
+      const metaStat = NodeFS.fstatSync(metaFd);
+      if (!metaStat.isFile()) {
+        return { ok: false, status: 403, error: "invalid job metadata" };
+      }
+      const realMeta = NodeFS.realpathSync(metaPath);
+      if (NodePath.dirname(realMeta) !== realJobsDir) {
+        return { ok: false, status: 403, error: "invalid job metadata" };
+      }
+      rawMeta = NodeFS.readFileSync(metaFd, "utf8");
+    } finally {
+      NodeFS.closeSync(metaFd);
+    }
+    const parsed: unknown = JSON.parse(rawMeta);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, status: 403, error: "invalid job metadata" };
+    }
+    rec = parsed as Record<string, unknown>;
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { ok: false, status: 404, error: "job not found" };
+    }
+    return { ok: false, status: 403, error: "invalid job metadata" };
+  }
+
+  const recBoxId =
+    typeof rec.session_box_id === "string" && rec.session_box_id.trim().length > 0
+      ? rec.session_box_id.trim()
+      : null;
+  const recThread =
+    typeof rec.thread === "string" && rec.thread.trim().length > 0 ? rec.thread.trim() : null;
+  const authorized =
+    recBoxId === input.boxId ||
+    (recThread !== null && (recThread === input.threadId || input.attachedThreads.has(recThread)));
+  if (!authorized) {
+    return {
+      ok: false,
+      status: 403,
+      error: "job does not belong to this session box or thread",
+    };
+  }
+
+  const candidates = [
+    { fileName: `${input.jobId}.fetched.tar.zst`, format: "zstd" as const },
+    { fileName: `${input.jobId}.fetched.tar.gz`, format: "gzip" as const },
+  ] as const;
+
+  for (const candidate of candidates) {
+    const candidatePath = NodePath.join(realJobsDir, candidate.fileName);
+    if (NodePath.dirname(NodePath.resolve(candidatePath)) !== realJobsDir) {
+      return { ok: false, status: 403, error: "archive path outside jobs directory" };
+    }
+    try {
+      const lstat = NodeFS.lstatSync(candidatePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return {
+          ok: false,
+          status: 403,
+          error: "refusing symlink or non-regular archive",
+        };
+      }
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        continue;
+      }
+      return { ok: false, status: 500, error: "failed to stat job archive" };
+    }
+
+    let fd: number;
+    try {
+      fd = NodeFS.openSync(candidatePath, openFlags);
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        continue;
+      }
+      if (code === "ELOOP") {
+        return { ok: false, status: 403, error: "refusing symlink archive" };
+      }
+      return { ok: false, status: 500, error: "failed to open job archive" };
+    }
+
+    try {
+      const stat = NodeFS.fstatSync(fd);
+      const realArchive = NodeFS.realpathSync(candidatePath);
+      if (!stat.isFile() || NodePath.dirname(realArchive) !== realJobsDir) {
+        return {
+          ok: false,
+          status: 403,
+          error: "refusing non-regular or escaped archive",
+        };
+      }
+      return {
+        ok: true,
+        archivePath: realArchive,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        format: candidate.format,
+        metaPath,
+      };
+    } catch {
+      return { ok: false, status: 500, error: "failed to inspect job archive" };
+    } finally {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+
+  return { ok: false, status: 404, error: "fetched archive not found" };
+}
+
+function openVerifiedDevboxJobArchiveFdSync(input: {
+  readonly archivePath: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+}): number {
+  const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+  const fd = NodeFS.openSync(input.archivePath, openFlags);
+  try {
+    const stat = NodeFS.fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.dev !== input.dev ||
+      stat.ino !== input.ino ||
+      stat.size !== input.size
+    ) {
+      throw new Error("job archive changed before streaming began");
+    }
+    return fd;
+  } catch (err) {
+    try {
+      NodeFS.closeSync(fd);
+    } catch {
+      // Already closed.
+    }
+    throw err;
+  }
+}
+
+function markDevboxJobFetchedSync(metaPath: string, nowMs: number): void {
+  const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+  const lstat = NodeFS.lstatSync(metaPath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) return;
+  const mfd = NodeFS.openSync(metaPath, openFlags);
+  let currentRaw: string;
+  try {
+    const st = NodeFS.fstatSync(mfd);
+    if (!st.isFile()) return;
+    currentRaw = NodeFS.readFileSync(mfd, "utf8");
+  } finally {
+    NodeFS.closeSync(mfd);
+  }
+  const parsed: unknown = JSON.parse(currentRaw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+  const updated = {
+    ...(parsed as Record<string, unknown>),
+    fetched_by_box: true,
+    fetched_by_box_at: nowMs / 1000,
+  };
+  writeFileAtomicallySync(metaPath, `${JSON.stringify(updated, null, 1)}\n`, 0o600);
 }
 
 function postJsonHttp(url: string, body: unknown, timeoutMs = 10_000): Promise<number> {
@@ -3364,6 +4154,11 @@ export class T4SessionBoxManager extends Context.Service<
       input: BoxEventInput,
     ) => Effect.Effect<{ readonly ok: true; readonly accepted: true }>;
     readonly drainBoxEvents: () => Effect.Effect<void>;
+    readonly handleDevboxJob: (input: DevboxJobInput) => Effect.Effect<DevboxJobHttpResult>;
+    readonly openDevboxJobFetch: (input: {
+      readonly boxId: string;
+      readonly jobId: string;
+    }) => Effect.Effect<DevboxJobFetchResult>;
     readonly stopBox: (
       boxId: string,
       options?: {
@@ -3438,6 +4233,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const store = yield* T4SessionBoxStore.T4SessionBoxStore;
   const capturedServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const managerScope = yield* Effect.scope;
+  const managerClock = yield* Clock.Clock;
   const managerContext = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(managerContext);
   const env = options.env ?? process.env;
@@ -3447,6 +4243,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     DEFAULT_REMOTE_SECRETS_DIR;
   const getConfig = options.config ?? (() => loadSessionBoxConfig(env));
   const awsDriver = options.awsDriver ?? createDefaultAwsDriver(getConfig);
+  const devboxJobDriver = options.devboxJobDriver ?? createDefaultDevboxJobDriver(getConfig, env);
   const previewProxyDriver = options.previewProxyDriver ?? defaultPreviewProxyDriver;
   const healthPollIntervalMs = options.healthPollIntervalMs ?? 500;
   const healthTimeoutMs = options.healthTimeoutMs ?? 180_000;
@@ -3521,6 +4318,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return lock.withPermit(effect);
   };
 
+  const devboxJobMetaLocks = new Map<string, Semaphore.Semaphore>();
+  const withDevboxJobMetaLock = <A, E, R>(jobId: string, effect: Effect.Effect<A, E, R>) => {
+    let lock = devboxJobMetaLocks.get(jobId);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      devboxJobMetaLocks.set(jobId, lock);
+    }
+    return lock.withPermit(effect);
+  };
+
   const previewPortLock = yield* Semaphore.make(1);
   const slotClaimLock = yield* Semaphore.make(1);
 
@@ -3549,6 +4356,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const reconcilingBoxes = new Set<string>();
   const bootstrapCompletionsByBox = new Map<string, number>();
   const inFlightInfraRecoveries = new Set<string>();
+  interface SetupInfraRecoveryRecord extends BoxInfraRecoveryRecord {
+    readonly pendingBoxTerminated?: boolean;
+    readonly lastBoxId?: string | null;
+    readonly lastBoxState?: SessionBoxState;
+    readonly lastBoxError?: string | null;
+  }
+  const setupInfraRecoveryByThread = new Map<string, SetupInfraRecoveryRecord>();
   const loggedInfraRecoveryCapRunIds = new Set<string>();
   const inFlightBoxEvents = new Map<
     string,
@@ -8409,6 +9223,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
     }
     const sharedHome = collectSharedHomeForBootstrap();
+    const jobSettings = resolveDevboxJobBootstrapSettings(
+      env,
+      homeDir,
+      resolveRepoNameForLaunch(boxBeforeBootstrap, cfg),
+    );
     const bootstrapEnv: Record<string, string> = {
       T4_CLIENT: cfg.client,
       T4_SESSION_BOX: "1",
@@ -8416,6 +9235,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       T4_UI_URL: "http://127.0.0.1:7040",
       T4_TOKEN_FILE: "/run/t4-secrets/t3-agents/token",
       DEV_HOST: "127.0.0.1",
+      T4_SESSION_BOX_JOBS_ENABLED: jobSettings.jobsEnabled ? "1" : "0",
+      T4_SESSION_BOX_JOB_CPUS: String(jobSettings.jobCpus),
+      T4_SESSION_BOX_JOB_MAX_JOBS: String(jobSettings.maxJobs),
       ...(cfg.mopePublicHost ? { MOPE_PUBLIC_HOST: cfg.mopePublicHost } : {}),
     };
     const existingLease = yield* store
@@ -11782,6 +12604,233 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     ).pipe(Effect.ignore);
   });
 
+  const setSetupInfraRecoveryRecord = (
+    threadId: string,
+    record: SetupInfraRecoveryRecord,
+  ): void => {
+    setupInfraRecoveryByThread.delete(threadId);
+    setupInfraRecoveryByThread.set(threadId, record);
+    if (setupInfraRecoveryByThread.size > MAX_SETUP_INFRA_RECOVERY_ENTRIES) {
+      const oldest = setupInfraRecoveryByThread.keys().next().value;
+      if (oldest !== undefined) setupInfraRecoveryByThread.delete(oldest);
+    }
+  };
+
+  const releaseSetupInfraRecoveryClaim = (
+    threadId: string,
+    claimedRunKey: string,
+    claimedAtIso: string,
+    extra?: {
+      readonly pendingBoxTerminated?: boolean;
+      readonly lastBoxId?: string | null;
+      readonly lastBoxState?: SessionBoxState;
+      readonly lastBoxError?: string | null;
+    },
+  ): void => {
+    const current = setupInfraRecoveryByThread.get(threadId);
+    if (
+      current === undefined ||
+      current.lastRunId !== claimedRunKey ||
+      current.lastAttemptAt !== claimedAtIso
+    ) {
+      return;
+    }
+    setSetupInfraRecoveryRecord(threadId, {
+      ...current,
+      ...extra,
+      lastRunId: null,
+    });
+  };
+
+  const handleDevboxJob: T4SessionBoxManager["Service"]["handleDevboxJob"] = Effect.fn(
+    "T4SessionBoxManager.handleDevboxJob",
+  )(function* (input) {
+    const boxId = typeof input.boxId === "string" ? input.boxId.trim() : "";
+    if (boxId.length === 0) {
+      return { status: 400, body: { ok: false, error: "missing boxId" } };
+    }
+    const validated = validateDevboxJobActionPayload(input);
+    if (!validated.ok) {
+      return { status: 400, body: { ok: false, error: validated.error } };
+    }
+    const box = yield* getBoxById(boxId).pipe(Effect.orElseSucceed(() => null));
+    if (box === null || box.state === "terminated") {
+      return { status: 404, body: { ok: false, error: "session box not found" } };
+    }
+    const cfg = getConfig();
+    const repoName = resolveRepoNameForLaunch(box, cfg);
+    // Server-verified identity fields always override any client-supplied values.
+    const payload: Readonly<Record<string, unknown>> = {
+      ...validated.fields,
+      boxId: box.boxId,
+      threadId: box.threadId,
+      worktree: box.worktreePath,
+      repo: repoName,
+      client: cfg.client,
+    };
+    const timeoutMs =
+      input.action === "start" ? DEVBOX_JOB_START_TIMEOUT_MS : DEVBOX_JOB_DEFAULT_TIMEOUT_MS;
+    const result = yield* Effect.tryPromise({
+      try: () => devboxJobDriver({ action: input.action, payload, timeoutMs }),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "devbox-job",
+          boxId: box.boxId,
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    }).pipe(
+      Effect.catch((err) =>
+        Effect.logWarning("t4 session box devbox-job driver failed", {
+          boxId: box.boxId,
+          action: input.action,
+          cause: err,
+        }).pipe(
+          Effect.as<DevboxJobDriverResult>({
+            ok: false,
+            status: 500,
+            error: err.reason,
+          }),
+        ),
+      ),
+    );
+    if (result.ok) {
+      return { status: 200, body: result };
+    }
+    return {
+      status: normalizeHttpErrorStatus(result.status, 500),
+      body: result,
+    };
+  });
+
+  const openDevboxJobFetch: T4SessionBoxManager["Service"]["openDevboxJobFetch"] = Effect.fn(
+    "T4SessionBoxManager.openDevboxJobFetch",
+  )(function* (input) {
+    const jobId = input.jobId.trim();
+    if (!DEVBOX_JOB_ID_RE.test(jobId)) {
+      return { ok: false, status: 400, error: "invalid jobId" } as const;
+    }
+    const boxId = input.boxId.trim();
+    if (boxId.length === 0) {
+      return { ok: false, status: 400, error: "missing boxId" } as const;
+    }
+    const box = yield* getBoxById(boxId).pipe(Effect.orElseSucceed(() => null));
+    if (box === null || box.state === "terminated") {
+      return { ok: false, status: 404, error: "session box not found" } as const;
+    }
+
+    const opened = openDevboxJobArchiveSync({
+      jobsDir: resolveDevboxJobsDir(env, homeDir),
+      jobId,
+      boxId: box.boxId,
+      threadId: box.threadId,
+      attachedThreads: getAttachedThreadsForBox(box),
+    });
+    if (!opened.ok) {
+      return opened;
+    }
+
+    const totalSize = opened.size;
+    const metaPath = opened.metaPath;
+    const archiveIdentity = {
+      archivePath: opened.archivePath,
+      dev: opened.dev,
+      ino: opened.ino,
+      size: opened.size,
+    };
+
+    const markFetched = withDevboxJobMetaLock(
+      jobId,
+      Effect.gen(function* () {
+        const nowMs = yield* managerClock.currentTimeMillis;
+        yield* Effect.sync(() => {
+          markDevboxJobFetchedSync(metaPath, nowMs);
+        });
+      }),
+    ).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("t4 session box devbox-job mark-fetched failed", {
+          boxId: box.boxId,
+          jobId,
+          cause,
+        }),
+      ),
+    );
+
+    const stream = Stream.unwrap(
+      Effect.acquireRelease(
+        Effect.try({
+          try: () => openVerifiedDevboxJobArchiveFdSync(archiveIdentity),
+          catch: (cause) =>
+            new T4SessionBoxError({
+              operation: "devbox-job-fetch-open",
+              boxId: box.boxId,
+              reason: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
+        }),
+        (fd) =>
+          Effect.sync(() => {
+            try {
+              NodeFS.closeSync(fd);
+            } catch {
+              // Already closed.
+            }
+          }),
+      ).pipe(
+        Effect.map((fd) =>
+          Stream.unfold(0, (offset) => {
+            if (offset >= totalSize) {
+              return Effect.undefined;
+            }
+            const toRead = Math.min(DEVBOX_JOB_FETCH_CHUNK_BYTES, totalSize - offset);
+            return Effect.callback<readonly [Uint8Array, number] | undefined, T4SessionBoxError>(
+              (resume) => {
+                const buf = Buffer.allocUnsafe(toRead);
+                NodeFS.read(fd, buf, 0, toRead, offset, (err, bytesRead) => {
+                  if (err) {
+                    resume(
+                      Effect.fail(
+                        new T4SessionBoxError({
+                          operation: "devbox-job-fetch-read",
+                          boxId: box.boxId,
+                          reason: err.message,
+                          cause: err,
+                        }),
+                      ),
+                    );
+                    return;
+                  }
+                  if (bytesRead === 0) {
+                    resume(
+                      Effect.fail(
+                        new T4SessionBoxError({
+                          operation: "devbox-job-fetch-read",
+                          boxId: box.boxId,
+                          reason: "unexpected EOF while reading job archive",
+                        }),
+                      ),
+                    );
+                    return;
+                  }
+                  const chunk = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+                  resume(Effect.succeed([chunk, offset + bytesRead] as const));
+                });
+              },
+            );
+          }).pipe(Stream.concat(Stream.fromEffectDrain(markFetched))),
+        ),
+      ),
+    );
+
+    return {
+      ok: true,
+      format: opened.format,
+      size: totalSize,
+      stream,
+    } as const;
+  });
+
   const sweepSessionBoxInfraFailures: T4SessionBoxManager["Service"]["sweepSessionBoxInfraFailures"] =
     Effect.fn("T4SessionBoxManager.sweepSessionBoxInfraFailures")(function* <
       TThread extends SessionBoxInfraFailureThreadShell = OrchestrationV2ThreadShell,
@@ -11789,7 +12838,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const boxes = yield* store
         .listAll({ includeTerminated: false })
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
-      if (boxes.length === 0) {
+      const hasPendingTerminatedSetupRetries = [...setupInfraRecoveryByThread.values()].some(
+        (rec) => rec.pendingBoxTerminated === true,
+      );
+      if (boxes.length === 0 && !hasPendingTerminatedSetupRetries) {
         return { ok: true, recovered: [], skipped: [], failed: [] } as const;
       }
 
@@ -11861,23 +12913,57 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             continue;
           }
           const runKey = shell.latestRunId ?? `at:${failedAtMs}`;
-          const rec = parsedMeta.boxInfraRecovery?.[threadId] ?? null;
+          // Workspace preparation retry reuses the same ordinal-1 runId; key setup dedup on runId + failedAtMs.
+          const setupRunKey = `${shell.latestRunId ?? "none"}:${failedAtMs}`;
+          const isPreWorktreeShell = shell.worktreePath === null;
 
-          if (rec !== null && rec.lastRunId === runKey) {
-            skipped.push({ threadId, reason: "already_retried_run" });
-            continue;
-          }
+          const checkRateLimitAndBackoff = (
+            rec: BoxInfraRecoveryRecord | null,
+            dedupKey: string,
+          ) => {
+            if (rec !== null && rec.lastRunId === dedupKey) {
+              return { ok: false as const, reason: "already_retried_run" as const };
+            }
+            const recWindowMs = rec !== null ? Date.parse(rec.windowStartedAt) : NaN;
+            const windowExpired =
+              rec === null ||
+              !Number.isFinite(recWindowMs) ||
+              nowMs - recWindowMs > BOX_INFRA_RECOVERY_WINDOW_MS;
+            const effectiveAttempts = windowExpired ? 0 : rec.attempts;
+            const effectiveWindowStartedAt = windowExpired ? nowIsoStr : rec.windowStartedAt;
+            if (effectiveAttempts >= BOX_INFRA_RECOVERY_MAX_ATTEMPTS) {
+              return {
+                ok: false as const,
+                reason: "rate_limited" as const,
+                effectiveAttempts,
+                effectiveWindowStartedAt,
+              };
+            }
+            const requiredBackoffMs =
+              BOX_INFRA_RECOVERY_BACKOFF_MS[
+                Math.min(effectiveAttempts, BOX_INFRA_RECOVERY_BACKOFF_MS.length - 1)
+              ]!;
+            const recLastAttemptMs = rec !== null ? Date.parse(rec.lastAttemptAt) : NaN;
+            const backoffAnchorMs =
+              !windowExpired && rec !== null && Number.isFinite(recLastAttemptMs)
+                ? Math.max(failedAtMs, recLastAttemptMs)
+                : failedAtMs;
+            if (nowMs - backoffAnchorMs < requiredBackoffMs) {
+              return { ok: false as const, reason: "backoff" as const };
+            }
+            return {
+              ok: true as const,
+              effectiveAttempts,
+              effectiveWindowStartedAt,
+            };
+          };
 
-          const recWindowMs = rec !== null ? Date.parse(rec.windowStartedAt) : NaN;
-          const windowExpired =
-            rec === null ||
-            !Number.isFinite(recWindowMs) ||
-            nowMs - recWindowMs > BOX_INFRA_RECOVERY_WINDOW_MS;
-          const effectiveAttempts = windowExpired ? 0 : rec.attempts;
-          const effectiveWindowStartedAt = windowExpired ? nowIsoStr : rec.windowStartedAt;
-
-          if (effectiveAttempts >= BOX_INFRA_RECOVERY_MAX_ATTEMPTS) {
-            const capLogKey = `${threadId}:${runKey}`;
+          const logRateLimitOnce = Effect.fnUntraced(function* (
+            dedupKey: string,
+            attempts: number,
+            windowStartedAt: string,
+          ) {
+            const capLogKey = `${threadId}:${dedupKey}`;
             if (!loggedInfraRecoveryCapRunIds.has(capLogKey)) {
               loggedInfraRecoveryCapRunIds.add(capLogKey);
               if (loggedInfraRecoveryCapRunIds.size > MAX_LOGGED_INFRA_CAP_RUN_IDS) {
@@ -11890,35 +12976,46 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   boxId: box.boxId,
                   threadId,
                   latestRunId: shell.latestRunId,
-                  attempts: effectiveAttempts,
-                  windowStartedAt: effectiveWindowStartedAt,
+                  attempts,
+                  windowStartedAt,
                 },
               );
             }
-            skipped.push({ threadId, reason: "rate_limited" });
+          });
+
+          // For pre-worktree shells, check the in-memory setup tracker before querying turnItems;
+          // for normal post-setup shells, preserve the existing box-metadata check order.
+          const initialCheck = isPreWorktreeShell
+            ? checkRateLimitAndBackoff(
+                setupInfraRecoveryByThread.get(threadId) ?? null,
+                setupRunKey,
+              )
+            : checkRateLimitAndBackoff(parsedMeta.boxInfraRecovery?.[threadId] ?? null, runKey);
+          if (!initialCheck.ok) {
+            if (initialCheck.reason === "rate_limited") {
+              yield* logRateLimitOnce(
+                isPreWorktreeShell ? setupRunKey : runKey,
+                initialCheck.effectiveAttempts,
+                initialCheck.effectiveWindowStartedAt,
+              );
+            }
+            skipped.push({ threadId, reason: initialCheck.reason });
             continue;
           }
 
-          const requiredBackoffMs =
-            BOX_INFRA_RECOVERY_BACKOFF_MS[
-              Math.min(effectiveAttempts, BOX_INFRA_RECOVERY_BACKOFF_MS.length - 1)
-            ]!;
-          const recLastAttemptMs = rec !== null ? Date.parse(rec.lastAttemptAt) : NaN;
-          const backoffAnchorMs =
-            !windowExpired && rec !== null && Number.isFinite(recLastAttemptMs)
-              ? Math.max(failedAtMs, recLastAttemptMs)
-              : failedAtMs;
-          if (nowMs - backoffAnchorMs < requiredBackoffMs) {
-            skipped.push({ threadId, reason: "backoff" });
-            continue;
+          let callbackFailureMsg: string | null = null;
+          let callbackFailureCode: string | null = null;
+          if (sweepOptions.getLatestFailureInfo !== undefined) {
+            const info = yield* sweepOptions
+              .getLatestFailureInfo(shell)
+              .pipe(Effect.orElseSucceed(() => null));
+            callbackFailureMsg = info?.message ?? null;
+            callbackFailureCode = info?.code ?? null;
+          } else if (sweepOptions.getLatestFailureMessage !== undefined) {
+            callbackFailureMsg = yield* sweepOptions
+              .getLatestFailureMessage(shell)
+              .pipe(Effect.orElseSucceed(() => null));
           }
-
-          const callbackFailureMsg =
-            sweepOptions.getLatestFailureMessage !== undefined
-              ? yield* sweepOptions
-                  .getLatestFailureMessage(shell)
-                  .pipe(Effect.orElseSucceed(() => null))
-              : null;
           const combinedFailureParts: Array<string> = [];
           if (typeof shell.lastError === "string" && shell.lastError.trim().length > 0) {
             combinedFailureParts.push(shell.lastError.trim());
@@ -11942,6 +13039,177 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (matched === null) {
             skipped.push({ threadId, reason: "non_infra_failure" });
             continue;
+          }
+
+          const isWorkspacePreparationFailure =
+            isPreWorktreeShell &&
+            callbackFailureCode === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE;
+
+          if (isWorkspacePreparationFailure) {
+            if (sweepOptions.retryPreparation === undefined) {
+              skipped.push({ threadId, reason: "retry_preparation_unavailable" });
+              continue;
+            }
+            if (shell.latestRunId === null) {
+              skipped.push({ threadId, reason: "missing_latest_run_id" });
+              continue;
+            }
+            const retryPreparation = sweepOptions.retryPreparation;
+            const latestRunId = shell.latestRunId;
+
+            inFlightInfraRecoveries.add(threadId);
+            yield* Effect.gen(function* () {
+              const currentSetupCheck = checkRateLimitAndBackoff(
+                setupInfraRecoveryByThread.get(threadId) ?? null,
+                setupRunKey,
+              );
+              if (!currentSetupCheck.ok) {
+                skipped.push({ threadId, reason: currentSetupCheck.reason });
+                return;
+              }
+              const attemptNumber = currentSetupCheck.effectiveAttempts + 1;
+              setSetupInfraRecoveryRecord(threadId, {
+                windowStartedAt: currentSetupCheck.effectiveWindowStartedAt,
+                attempts: attemptNumber,
+                lastRunId: setupRunKey,
+                lastAttemptAt: nowIsoStr,
+              });
+
+              const latestBox = (yield* getBoxById(box.boxId)) ?? box;
+              const attachedThreads = getAttachedThreadsForBox(latestBox);
+              let terminatedEmptyBox = false;
+              if (
+                latestBox.state !== "terminated" &&
+                latestBox.threadId === threadId &&
+                latestBox.snapshotPath === null &&
+                attachedThreads.size === 0
+              ) {
+                const termOutcome = yield* terminateBox(latestBox.boxId, { force: true }).pipe(
+                  Effect.map((res) =>
+                    res.ok
+                      ? { ok: true as const }
+                      : { ok: false as const, reason: res.reason ?? "terminate_failed" },
+                  ),
+                  Effect.catch((err) => Effect.succeed({ ok: false as const, reason: err.reason })),
+                );
+                if (!termOutcome.ok) {
+                  releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr);
+                  yield* Effect.logWarning(
+                    "t4 session box setup-failed auto-recovery could not terminate empty box; skipping preparation retry",
+                    { boxId: latestBox.boxId, threadId, reason: termOutcome.reason },
+                  );
+                  failed.push({ threadId, reason: termOutcome.reason });
+                  return;
+                }
+                terminatedEmptyBox = true;
+              }
+
+              const freshShell = yield* sweepOptions
+                .getThreadShell(threadId)
+                .pipe(Effect.orElseSucceed(() => undefined));
+              if (
+                freshShell === undefined ||
+                freshShell === null ||
+                freshShell.deletedAt !== null ||
+                freshShell.archivedAt !== null ||
+                isSettled(freshShell) ||
+                isSnoozed(freshShell, nowMs) ||
+                hasBlockingRuntimeRequest(freshShell) ||
+                freshShell.status !== "failed" ||
+                freshShell.activeRunId !== null ||
+                freshShell.latestRunStopRequested === true ||
+                freshShell.lastErrorClass === "usage_limit" ||
+                freshShell.worktreePath !== null ||
+                freshShell.latestRunId !== latestRunId
+              ) {
+                // Keep the thread sweepable when we already terminated its empty box (or on transient
+                // lookup/snooze/blocking skips) so it is never stranded without an active box row.
+                if (terminatedEmptyBox) {
+                  releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr, {
+                    pendingBoxTerminated: true,
+                    lastBoxId: box.boxId,
+                    lastBoxState: box.state,
+                    lastBoxError: box.error,
+                  });
+                } else if (
+                  freshShell === undefined ||
+                  (freshShell !== null &&
+                    (isSnoozed(freshShell, nowMs) || hasBlockingRuntimeRequest(freshShell)))
+                ) {
+                  releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr);
+                }
+                skipped.push({ threadId, reason: "thread_changed_during_heal" });
+                return;
+              }
+
+              const commandId = CommandId.make(
+                `cmd:box-setup-recovery:${threadId}:${latestRunId}:${failedAtMs}:${attemptNumber}`,
+              );
+              const retried = yield* retryPreparation({
+                commandId,
+                threadId: freshShell.id,
+                runId: latestRunId,
+              }).pipe(
+                Effect.as(true),
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4 session box setup-failed retryPreparation failed", {
+                    boxId: box.boxId,
+                    threadId,
+                    latestRunId,
+                    cause,
+                  }),
+                ),
+                Effect.orElseSucceed(() => false),
+              );
+              if (retried) {
+                yield* Effect.logInfo(
+                  "t4 session box auto-retried workspace preparation after setup infra failure",
+                  {
+                    boxId: box.boxId,
+                    threadId,
+                    latestRunId,
+                    attempt: attemptNumber,
+                    reason: matched.shortReason,
+                  },
+                );
+                recovered.push(threadId);
+              } else {
+                releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr, {
+                  pendingBoxTerminated: terminatedEmptyBox,
+                  lastBoxId: box.boxId,
+                  lastBoxState: box.state,
+                  lastBoxError: box.error,
+                });
+                failed.push({ threadId, reason: "retry_preparation_failed" });
+              }
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  inFlightInfraRecoveries.delete(threadId);
+                }),
+              ),
+            );
+            continue;
+          }
+
+          // For a pre-worktree shell whose failure is NOT workspace_preparation_failed, also apply
+          // box-metadata rate limit/backoff before falling through to normal heal + deliver.
+          if (isPreWorktreeShell) {
+            const normalCheck = checkRateLimitAndBackoff(
+              parsedMeta.boxInfraRecovery?.[threadId] ?? null,
+              runKey,
+            );
+            if (!normalCheck.ok) {
+              if (normalCheck.reason === "rate_limited") {
+                yield* logRateLimitOnce(
+                  runKey,
+                  normalCheck.effectiveAttempts,
+                  normalCheck.effectiveWindowStartedAt,
+                );
+              }
+              skipped.push({ threadId, reason: normalCheck.reason });
+              continue;
+            }
           }
 
           const priorSweepHealFailure = failedHealsInSweep.get(box.boxId);
@@ -12139,6 +13407,209 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ),
           );
         }
+      }
+
+      // Retry setup-failed threads whose empty pre-worktree box was already terminated in an earlier
+      // attempt whose `retryPreparation` call failed (so the box row is no longer returned by listAll).
+      for (const [threadId, pendingRec] of Array.from(setupInfraRecoveryByThread.entries())) {
+        if (pendingRec.pendingBoxTerminated !== true || seenThreads.has(threadId)) continue;
+        seenThreads.add(threadId);
+        if (inFlightInfraRecoveries.has(threadId)) {
+          skipped.push({ threadId, reason: "in_flight" });
+          continue;
+        }
+        const shell = yield* sweepOptions
+          .getThreadShell(threadId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (shell === undefined) {
+          skipped.push({ threadId, reason: "lookup_failed" });
+          continue;
+        }
+        if (
+          shell === null ||
+          shell.deletedAt !== null ||
+          shell.archivedAt !== null ||
+          isSettled(shell) ||
+          shell.status !== "failed" ||
+          shell.activeRunId !== null ||
+          shell.latestRunStopRequested === true ||
+          shell.lastErrorClass === "usage_limit" ||
+          shell.worktreePath !== null ||
+          shell.latestRunId === null
+        ) {
+          setSetupInfraRecoveryRecord(threadId, { ...pendingRec, pendingBoxTerminated: false });
+          continue;
+        }
+        if (isSnoozed(shell, nowMs)) {
+          skipped.push({ threadId, reason: "snoozed" });
+          continue;
+        }
+        if (hasBlockingRuntimeRequest(shell)) {
+          skipped.push({ threadId, reason: "blocking_runtime_request" });
+          continue;
+        }
+        const failedAtMs =
+          shell.latestRunCompletedAt != null
+            ? DateTime.toEpochMillis(shell.latestRunCompletedAt)
+            : DateTime.toEpochMillis(shell.updatedAt);
+        if (nowMs - failedAtMs > BOX_INFRA_RECOVERY_MAX_FAILURE_AGE_MS) {
+          setSetupInfraRecoveryRecord(threadId, { ...pendingRec, pendingBoxTerminated: false });
+          skipped.push({ threadId, reason: "failure_too_old" });
+          continue;
+        }
+        const setupRunKey = `${shell.latestRunId}:${failedAtMs}`;
+        if (pendingRec.lastRunId === setupRunKey) {
+          skipped.push({ threadId, reason: "already_retried_run" });
+          continue;
+        }
+        const recWindowMs = Date.parse(pendingRec.windowStartedAt);
+        const windowExpired =
+          !Number.isFinite(recWindowMs) || nowMs - recWindowMs > BOX_INFRA_RECOVERY_WINDOW_MS;
+        const effectiveAttempts = windowExpired ? 0 : pendingRec.attempts;
+        const effectiveWindowStartedAt = windowExpired ? nowIsoStr : pendingRec.windowStartedAt;
+        if (effectiveAttempts >= BOX_INFRA_RECOVERY_MAX_ATTEMPTS) {
+          const capLogKey = `${threadId}:${setupRunKey}`;
+          if (!loggedInfraRecoveryCapRunIds.has(capLogKey)) {
+            loggedInfraRecoveryCapRunIds.add(capLogKey);
+            if (loggedInfraRecoveryCapRunIds.size > MAX_LOGGED_INFRA_CAP_RUN_IDS) {
+              const oldest = loggedInfraRecoveryCapRunIds.values().next().value;
+              if (oldest !== undefined) loggedInfraRecoveryCapRunIds.delete(oldest);
+            }
+            yield* Effect.logWarning(
+              "t4 session box infra auto-recovery cap reached (3 attempts per 30m); skipping thread",
+              {
+                boxId: pendingRec.lastBoxId ?? null,
+                threadId,
+                latestRunId: shell.latestRunId,
+                attempts: effectiveAttempts,
+                windowStartedAt: effectiveWindowStartedAt,
+              },
+            );
+          }
+          skipped.push({ threadId, reason: "rate_limited" });
+          continue;
+        }
+        const requiredBackoffMs =
+          BOX_INFRA_RECOVERY_BACKOFF_MS[
+            Math.min(effectiveAttempts, BOX_INFRA_RECOVERY_BACKOFF_MS.length - 1)
+          ]!;
+        const recLastAttemptMs = Date.parse(pendingRec.lastAttemptAt);
+        const backoffAnchorMs =
+          !windowExpired && Number.isFinite(recLastAttemptMs)
+            ? Math.max(failedAtMs, recLastAttemptMs)
+            : failedAtMs;
+        if (nowMs - backoffAnchorMs < requiredBackoffMs) {
+          skipped.push({ threadId, reason: "backoff" });
+          continue;
+        }
+
+        let callbackFailureMsg: string | null = null;
+        let callbackFailureCode: string | null = null;
+        if (sweepOptions.getLatestFailureInfo !== undefined) {
+          const info = yield* sweepOptions
+            .getLatestFailureInfo(shell)
+            .pipe(Effect.orElseSucceed(() => null));
+          callbackFailureMsg = info?.message ?? null;
+          callbackFailureCode = info?.code ?? null;
+        } else if (sweepOptions.getLatestFailureMessage !== undefined) {
+          callbackFailureMsg = yield* sweepOptions
+            .getLatestFailureMessage(shell)
+            .pipe(Effect.orElseSucceed(() => null));
+        }
+        const combinedFailureParts: Array<string> = [];
+        if (typeof shell.lastError === "string" && shell.lastError.trim().length > 0) {
+          combinedFailureParts.push(shell.lastError.trim());
+        }
+        if (
+          typeof callbackFailureMsg === "string" &&
+          callbackFailureMsg.trim().length > 0 &&
+          !combinedFailureParts.includes(callbackFailureMsg.trim())
+        ) {
+          combinedFailureParts.push(callbackFailureMsg.trim());
+        }
+        const failureMessage =
+          combinedFailureParts.length > 0 ? combinedFailureParts.join("\n") : null;
+        const matched = classifySessionBoxInfraFailure({
+          message: failureMessage,
+          boxState: pendingRec.lastBoxState ?? "error",
+          boxError: pendingRec.lastBoxError ?? null,
+          secretSyncFailCount: 0,
+        });
+        if (
+          matched === null ||
+          callbackFailureCode !== ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE
+        ) {
+          setSetupInfraRecoveryRecord(threadId, { ...pendingRec, pendingBoxTerminated: false });
+          skipped.push({ threadId, reason: "non_infra_failure" });
+          continue;
+        }
+        if (sweepOptions.retryPreparation === undefined) {
+          skipped.push({ threadId, reason: "retry_preparation_unavailable" });
+          continue;
+        }
+        const retryPreparation = sweepOptions.retryPreparation;
+        const latestRunId = shell.latestRunId;
+
+        inFlightInfraRecoveries.add(threadId);
+        yield* Effect.gen(function* () {
+          const attemptNumber = effectiveAttempts + 1;
+          setSetupInfraRecoveryRecord(threadId, {
+            windowStartedAt: effectiveWindowStartedAt,
+            attempts: attemptNumber,
+            lastRunId: setupRunKey,
+            lastAttemptAt: nowIsoStr,
+            pendingBoxTerminated: false,
+            lastBoxId: pendingRec.lastBoxId ?? null,
+            lastBoxState: pendingRec.lastBoxState ?? "error",
+            lastBoxError: pendingRec.lastBoxError ?? null,
+          });
+          const commandId = CommandId.make(
+            `cmd:box-setup-recovery:${threadId}:${latestRunId}:${failedAtMs}:${attemptNumber}`,
+          );
+          const retried = yield* retryPreparation({
+            commandId,
+            threadId: shell.id,
+            runId: latestRunId,
+          }).pipe(
+            Effect.as(true),
+            Effect.tapError((cause) =>
+              Effect.logWarning("t4 session box setup-failed retryPreparation failed", {
+                boxId: pendingRec.lastBoxId ?? null,
+                threadId,
+                latestRunId,
+                cause,
+              }),
+            ),
+            Effect.orElseSucceed(() => false),
+          );
+          if (retried) {
+            yield* Effect.logInfo(
+              "t4 session box auto-retried workspace preparation after setup infra failure",
+              {
+                boxId: pendingRec.lastBoxId ?? null,
+                threadId,
+                latestRunId,
+                attempt: attemptNumber,
+                reason: matched.shortReason,
+              },
+            );
+            recovered.push(threadId);
+          } else {
+            releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr, {
+              pendingBoxTerminated: true,
+              lastBoxId: pendingRec.lastBoxId ?? null,
+              lastBoxState: pendingRec.lastBoxState ?? "error",
+              lastBoxError: pendingRec.lastBoxError ?? null,
+            });
+            failed.push({ threadId, reason: "retry_preparation_failed" });
+          }
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlightInfraRecoveries.delete(threadId);
+            }),
+          ),
+        );
       }
 
       return { ok: true, recovered, skipped, failed } as const;
@@ -13250,6 +14721,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     recordBoxEvent,
     enqueueBoxEvent,
     drainBoxEvents,
+    handleDevboxJob,
+    openDevboxJobFetch,
     stopBox,
     hibernateBox,
     terminateBox,
