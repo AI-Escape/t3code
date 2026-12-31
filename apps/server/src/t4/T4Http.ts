@@ -838,6 +838,14 @@ export const layer = Layer.mergeAll(
       if (Option.isNone(decoded)) return json({ error: "invalid box-event payload" }, 400);
       const body = decoded.value;
       const detail = normalizeBoxEventDetail(body.detail);
+      if (body.event === "spot_reclaim" || body.event === "idle_poweroff") {
+        const accepted = yield* boxesOpt.value.enqueueBoxEvent({
+          boxId: body.boxId,
+          event: body.event,
+          ...(detail !== null ? { detail } : {}),
+        });
+        return json(accepted, 202);
+      }
       const result = yield* boxesOpt.value
         .recordBoxEvent({
           boxId: body.boxId,

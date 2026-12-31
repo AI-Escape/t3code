@@ -104,6 +104,51 @@ export class StdioFrameDecoder {
   }
 }
 
+function hasTransientConnectCauseCode(cause: unknown, depth = 0): boolean {
+  if (depth >= 4 || cause === null || cause === undefined || typeof cause !== "object") {
+    return false;
+  }
+  const obj = cause as {
+    readonly code?: unknown;
+    readonly errors?: unknown;
+    readonly cause?: unknown;
+  };
+  if (obj.code === "ECONNREFUSED" || obj.code === "ECONNRESET") {
+    return true;
+  }
+  if (Array.isArray(obj.errors)) {
+    for (const inner of obj.errors) {
+      if (hasTransientConnectCauseCode(inner, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  if (obj.cause !== undefined && obj.cause !== cause) {
+    return hasTransientConnectCauseCode(obj.cause, depth + 1);
+  }
+  return false;
+}
+
+function isTransientRelayConnectDetail(
+  status: number | undefined,
+  reason: string,
+  cause: unknown,
+): boolean {
+  if (status !== undefined) {
+    return status === 502 || status === 504;
+  }
+  if (
+    /Relay CONNECT rejected with 'HTTP\/\d+\.\d+\s+(?:502|504)\b/i.test(reason) ||
+    /Relay CONNECT timeout\b/i.test(reason) ||
+    /Connect timeout to\b/i.test(reason) ||
+    /Relay socket closed before CONNECT completed/i.test(reason) ||
+    /\b(?:ECONNREFUSED|ECONNRESET)\b/i.test(reason)
+  ) {
+    return true;
+  }
+  return hasTransientConnectCauseCode(cause);
+}
+
 export class RemoteSessionTransportError extends Schema.TaggedError<RemoteSessionTransportError>()(
   "RemoteSessionTransportError",
   {
@@ -116,6 +161,10 @@ export class RemoteSessionTransportError extends Schema.TaggedError<RemoteSessio
 ) {
   get isBoxNotBootstrapped(): boolean {
     return this.status === 412 && this.reason.toLowerCase().includes("box_not_bootstrapped");
+  }
+
+  get isTransientRelayConnect(): boolean {
+    return isTransientRelayConnectDetail(this.status, this.reason, this.cause);
   }
 
   override get message(): string {
@@ -146,6 +195,52 @@ export function isBoxNotBootstrappedError(error: unknown): boolean {
       obj.status === 412 &&
       typeof obj.reason === "string" &&
       obj.reason.toLowerCase().includes("box_not_bootstrapped")
+    ) {
+      return true;
+    }
+    if (
+      typeof obj.reason === "object" &&
+      obj.reason !== null &&
+      "cause" in obj.reason &&
+      (obj.reason as { readonly cause?: unknown }).cause !== undefined
+    ) {
+      current = (obj.reason as { readonly cause?: unknown }).cause;
+      continue;
+    }
+    if (obj.cause !== undefined) {
+      current = obj.cause;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+export function isTransientRelayConnectError(error: unknown): boolean {
+  const isRemoteTransportError = Schema.is(RemoteSessionTransportError);
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    if (isRemoteTransportError(current) && current.isTransientRelayConnect) {
+      return true;
+    }
+    if (typeof current !== "object") return false;
+    const obj = current as {
+      readonly _tag?: unknown;
+      readonly status?: unknown;
+      readonly reason?: unknown;
+      readonly cause?: unknown;
+    };
+    if (
+      obj._tag === "RemoteSessionTransportError" &&
+      typeof obj.reason === "string" &&
+      isTransientRelayConnectDetail(
+        typeof obj.status === "number" ? obj.status : undefined,
+        obj.reason,
+        obj.cause,
+      )
     ) {
       return true;
     }
@@ -723,6 +818,8 @@ async function upgradeProcStdio(
 
 export interface RemoteStdioCallbacks {
   readonly onSpawn?: (info: RemoteProcSpawnResponse) => void;
+  readonly onRecoveryStart?: () => void;
+  readonly onRecoveryEnd?: () => void;
   readonly onStdout: (chunk: Buffer) => void;
   readonly onStderr: (chunk: Buffer) => void;
   readonly onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
@@ -732,6 +829,8 @@ export interface RemoteStdioCallbacks {
 export interface RemoteStdioRetryOptions {
   /** Called once on HTTP 412 `box_not_bootstrapped` from `/proc/spawn`; returns refreshed target to retry. */
   readonly onNotBootstrapped?: () => Promise<SessionBoxTarget | null>;
+  /** Called once on pre-spawn relay/connect failures (502/504/timeout/ECONNREFUSED/ECONNRESET) from `/proc/spawn`; returns refreshed target to retry. */
+  readonly onTransientConnectError?: (error: unknown) => Promise<SessionBoxTarget | null>;
 }
 
 /**
@@ -808,17 +907,21 @@ export class RemoteStdioConnection {
           body: this.spawnRequest,
         }));
       } catch (err) {
-        const onNotBootstrapped = this.retryOptions?.onNotBootstrapped;
+        const recoveryCallback = isBoxNotBootstrappedError(err)
+          ? this.retryOptions?.onNotBootstrapped
+          : isTransientRelayConnectError(err)
+            ? this.retryOptions?.onTransientConnectError
+            : undefined;
         if (
-          !isBoxNotBootstrappedError(err) ||
-          onNotBootstrapped === undefined ||
+          recoveryCallback === undefined ||
           this.exited ||
           this.intentionallyClosed ||
           this.preSpawnSignal !== null
         ) {
           throw err;
         }
-        const refreshedTarget = await onNotBootstrapped();
+        this.callbacks.onRecoveryStart?.();
+        const refreshedTarget = await recoveryCallback(err);
         if (this.exited || this.intentionallyClosed || this.preSpawnSignal !== null) {
           if (!this.exited) {
             this.finishExit(
@@ -832,6 +935,7 @@ export class RemoteStdioConnection {
           throw err;
         }
         this.target = refreshedTarget;
+        this.callbacks.onRecoveryEnd?.();
         ({ data } = await requestJson<RemoteProcSpawnResponse>(this.target, {
           method: "POST",
           path: "/proc/spawn",
@@ -1180,6 +1284,7 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
   function* (
     target: SessionBoxTarget,
     request: RemoteProcSpawnRequest,
+    retryOptions?: RemoteStdioRetryOptions,
   ): Effect.fn.Return<
     ChildProcessSpawner.ChildProcessHandle,
     PlatformError.PlatformError,
@@ -1286,35 +1391,40 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
       }
     };
 
-    const conn = new RemoteStdioConnection(target, request, {
-      onSpawn: (info) => {
-        Deferred.doneUnsafe(spawnedDeferred, Exit.succeed(info));
+    const conn = new RemoteStdioConnection(
+      target,
+      request,
+      {
+        onSpawn: (info) => {
+          Deferred.doneUnsafe(spawnedDeferred, Exit.succeed(info));
+        },
+        onStdout: pushStdout,
+        onStderr: pushStderr,
+        onExit: (code, signal) => {
+          running = false;
+          endStreams();
+          Deferred.doneUnsafe(exitDeferred, Exit.succeed({ code, signal }));
+        },
+        onError: (err) => {
+          running = false;
+          endStreams();
+          Deferred.doneUnsafe(spawnedDeferred, Exit.fail(err));
+          Deferred.doneUnsafe(
+            exitDeferred,
+            Exit.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "ChildProcess",
+                method: "exitCode",
+                pathOrDescriptor: request.command,
+                cause: err,
+              }),
+            ),
+          );
+        },
       },
-      onStdout: pushStdout,
-      onStderr: pushStderr,
-      onExit: (code, signal) => {
-        running = false;
-        endStreams();
-        Deferred.doneUnsafe(exitDeferred, Exit.succeed({ code, signal }));
-      },
-      onError: (err) => {
-        running = false;
-        endStreams();
-        Deferred.doneUnsafe(spawnedDeferred, Exit.fail(err));
-        Deferred.doneUnsafe(
-          exitDeferred,
-          Exit.fail(
-            PlatformError.systemError({
-              _tag: "Unknown",
-              module: "ChildProcess",
-              method: "exitCode",
-              pathOrDescriptor: request.command,
-              cause: err,
-            }),
-          ),
-        );
-      },
-    });
+      retryOptions,
+    );
     conn.start();
 
     const spawned = yield* Deferred.await(spawnedDeferred).pipe(
@@ -1473,6 +1583,7 @@ export const spawnRemoteEffectHandle = Effect.fn("RemoteProcessTransport.spawnEf
 export const spawnRemotePtyProcess = Effect.fn("RemoteProcessTransport.spawnPtyProcess")(function* (
   target: SessionBoxTarget,
   input: PtyAdapter.PtySpawnInput,
+  retryOptions?: RemoteStdioRetryOptions,
 ): Effect.fn.Return<PtyAdapter.PtyProcess, PtyAdapter.PtySpawnError> {
   const spawnedDeferred = yield* Deferred.make<RemoteProcSpawnResponse, Error>();
   const dataListeners = new Set<(data: string) => void>();
@@ -1539,10 +1650,17 @@ export const spawnRemotePtyProcess = Effect.fn("RemoteProcessTransport.spawnPtyP
         }
       },
     },
+    retryOptions,
   );
   conn.start();
 
   const spawned = yield* Deferred.await(spawnedDeferred).pipe(
+    Effect.onInterrupt(() =>
+      Effect.sync(() => {
+        conn.sendSignal("SIGTERM");
+        conn.close();
+      }),
+    ),
     Effect.mapError(
       (cause) =>
         new PtyAdapter.PtySpawnError({
@@ -1617,6 +1735,7 @@ export async function runRemoteCommand(
     readonly onStdoutChunk?: (chunk: Uint8Array) => void;
     readonly onSpawn?: () => void;
   },
+  retryOptions?: RemoteStdioRetryOptions,
 ): Promise<RemoteCommandRunResult> {
   const maxBytes = input.maxOutputBytes ?? 4 * 1024 * 1024;
   return await new Promise<RemoteCommandRunResult>((resolve, reject) => {
@@ -1630,10 +1749,17 @@ export async function runRemoteCommand(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
+    const clearCommandTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
     const finish = (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) return;
       settled = true;
-      if (timer !== undefined) clearTimeout(timer);
+      clearCommandTimer();
       resolve({
         code,
         signal,
@@ -1658,6 +1784,12 @@ export async function runRemoteCommand(
       {
         onSpawn: () => {
           input.onSpawn?.();
+        },
+        onRecoveryStart: () => {
+          clearCommandTimer();
+        },
+        onRecoveryEnd: () => {
+          armCommandTimer();
         },
         onStdout: (chunk) => {
           input.onStdoutChunk?.(chunk);
@@ -1684,19 +1816,24 @@ export async function runRemoteCommand(
         onError: (err) => {
           if (settled) return;
           settled = true;
-          if (timer !== undefined) clearTimeout(timer);
+          clearCommandTimer();
           reject(err);
         },
       },
+      retryOptions,
     );
 
-    if (input.timeoutMs !== undefined && input.timeoutMs > 0) {
+    const armCommandTimer = () => {
+      clearCommandTimer();
+      if (settled || input.timeoutMs === undefined || input.timeoutMs <= 0) return;
       timer = setTimeout(() => {
         timedOut = true;
         conn.sendSignal("SIGKILL");
         finish(null, "SIGKILL");
       }, input.timeoutMs);
-    }
+    };
+
+    armCommandTimer();
 
     conn.start();
     if (input.stdin !== undefined) {
