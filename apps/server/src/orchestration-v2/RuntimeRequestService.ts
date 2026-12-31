@@ -7,14 +7,19 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../config.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { stageRuntimeRequestResponseForSessionBox } from "./sessionBoxInboundStaging.ts";
+import {
+  needsSessionBoxInboundStaging,
+  stageRuntimeRequestResponseForSessionBox,
+} from "./sessionBoxInboundStaging.ts";
 
 export class RuntimeRequestResponseExecutionError extends Schema.TaggedError<RuntimeRequestResponseExecutionError>()(
   "RuntimeRequestResponseExecutionError",
@@ -78,6 +83,8 @@ export const layer: Layer.Layer<
     const capturedSessionBoxes = yield* Effect.serviceOption(
       T4SessionBoxManager.T4SessionBoxManager,
     );
+    const capturedServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const capturedFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
@@ -122,32 +129,43 @@ export const layer: Layer.Layer<
           }
           let effectiveFeedback = input.feedback;
           let effectiveAnswers = input.answers;
-          // t4 fork (AI-796): stage referenced ~/artifacts paths in live card answers and approval feedback.
+          // t4 fork (AI-796, AI-798): stage referenced ~/artifacts and secret file paths in live card answers and approval feedback.
           const liveBoxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
           const boxesOpt = Option.isSome(liveBoxesOpt) ? liveBoxesOpt : capturedSessionBoxes;
           if (Option.isSome(boxesOpt)) {
-            const hasArtifactText =
-              (typeof input.feedback === "string" && input.feedback.includes("/artifacts/")) ||
+            const hasStageableText =
+              (typeof input.feedback === "string" &&
+                needsSessionBoxInboundStaging(input.feedback)) ||
               (input.answers !== undefined &&
                 Object.values(input.answers).some(
                   (value) =>
-                    (typeof value === "string" && value.includes("/artifacts/")) ||
+                    (typeof value === "string" && needsSessionBoxInboundStaging(value)) ||
                     (Array.isArray(value) &&
                       value.some(
-                        (item) => typeof item === "string" && item.includes("/artifacts/"),
+                        (item) => typeof item === "string" && needsSessionBoxInboundStaging(item),
                       )),
                 ));
-            if (hasArtifactText) {
+            if (hasStageableText) {
               const worktreePath = yield* projections.getThreadRecords(input.threadId, []).pipe(
                 Effect.map(({ thread }) => thread.worktreePath),
                 Effect.orElseSucceed(() => null),
               );
+              const liveServerConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+              const serverConfigOpt = Option.isSome(liveServerConfigOpt)
+                ? liveServerConfigOpt
+                : capturedServerConfig;
+              const liveFileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+              const fileSystemOpt = Option.isSome(liveFileSystemOpt)
+                ? liveFileSystemOpt
+                : capturedFileSystem;
               const staged = yield* stageRuntimeRequestResponseForSessionBox({
                 manager: boxesOpt.value,
                 threadId: input.threadId,
                 worktreePath,
                 feedback: effectiveFeedback,
                 answers: effectiveAnswers,
+                serverConfigOpt,
+                fileSystemOpt,
               });
               effectiveFeedback = staged.feedback;
               effectiveAnswers = staged.answers;

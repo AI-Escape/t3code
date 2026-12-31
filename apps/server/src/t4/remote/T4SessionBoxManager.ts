@@ -20,11 +20,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
+import * as ServerConfig from "../../config.ts";
 import { isRunning } from "../T4Threads.ts";
 
 import {
@@ -259,6 +261,23 @@ export interface StageReferencedArtifactsResult {
   readonly diverged: ReadonlyArray<string>;
 }
 
+export interface StageSecretFileFailure {
+  readonly fileName: string;
+  readonly reason: string;
+}
+
+export interface StageSecretFilesResult {
+  readonly isSessionBox: boolean;
+  readonly staged: ReadonlyMap<string, string>;
+  readonly missing: ReadonlyArray<string>;
+  readonly failed: ReadonlyArray<StageSecretFileFailure>;
+}
+
+export interface StageTempToolFileResult {
+  readonly isSessionBox: boolean;
+  readonly remotePath: string | null;
+}
+
 export interface SessionBoxProviderMetadata {
   readonly provider?: string | null;
   readonly nativeSessionId?: string | null;
@@ -270,6 +289,7 @@ export interface SessionBoxProviderMetadata {
   readonly needsOnDemandMigration?: boolean;
   readonly stagedArtifactPaths?: ReadonlyArray<string>;
   readonly stagedNativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
+  readonly stagedRequestSecretFiles?: ReadonlyArray<string>;
 }
 
 export type SpotReclaimResumeThreadShell = Pick<
@@ -366,6 +386,8 @@ export interface T4SessionBoxManagerOptions {
   readonly previewProxyDriver?: PreviewProxyDriver;
   readonly homeDir?: string;
   readonly clientDir?: string;
+  readonly secretsDir?: string;
+  readonly remoteSecretsDir?: string;
   readonly healthPollIntervalMs?: number;
   readonly healthTimeoutMs?: number;
   readonly slotWaitTimeoutMs?: number;
@@ -397,6 +419,10 @@ const DEVBOX_EXEC_TIMEOUT_MS = 360_000;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
 const MAX_PERSISTED_STAGED_ARTIFACTS = 200;
 const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
+const MAX_PERSISTED_STAGED_REQUEST_SECRETS = 200;
+const REQUEST_SECRET_FILE_RE = /^[0-9a-f]{32}$/;
+const DEFAULT_REMOTE_SECRETS_DIR = "/run/t4-secrets";
+const REQUEST_SECRETS_SUBDIR = "request-secrets";
 const MAX_IN_MEMORY_STAGED_UPLOAD_CACHE = 2_000;
 const ARTIFACT_DIVERGENCE_MTIME_TOLERANCE_MS = 1_000;
 const PTY_ACTIVITY_TOUCH_THROTTLE_MS = 15_000;
@@ -1016,6 +1042,115 @@ function mergeBoundedStagedNativeAttachments(
   return parseStagedNativeAttachments([...current, ...added]);
 }
 
+function parseStagedRequestSecretFiles(raw: unknown): ReadonlyArray<string> {
+  if (!Array.isArray(raw)) return [];
+  const ordered: Array<string> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !REQUEST_SECRET_FILE_RE.test(item)) continue;
+    if (seen.has(item)) {
+      const idx = ordered.indexOf(item);
+      if (idx !== -1) ordered.splice(idx, 1);
+    } else {
+      seen.add(item);
+    }
+    ordered.push(item);
+  }
+  return ordered.length > MAX_PERSISTED_STAGED_REQUEST_SECRETS
+    ? ordered.slice(-MAX_PERSISTED_STAGED_REQUEST_SECRETS)
+    : ordered;
+}
+
+function mergeBoundedStagedRequestSecretFiles(
+  existing: ReadonlyArray<string> | undefined,
+  added: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const current = existing ?? [];
+  if (current.length < MAX_PERSISTED_STAGED_REQUEST_SECRETS) {
+    const existingSet = new Set(current);
+    const missing = added.filter(
+      (item) => REQUEST_SECRET_FILE_RE.test(item) && !existingSet.has(item),
+    );
+    if (missing.length === 0) return current;
+    return parseStagedRequestSecretFiles([...current, ...missing]);
+  }
+  return parseStagedRequestSecretFiles([...current, ...added]);
+}
+
+function isSafeSingleSegmentFileName(fileName: string): boolean {
+  return (
+    fileName.length > 0 && fileName !== "." && fileName !== ".." && !/[/\\\0\r\n]/.test(fileName)
+  );
+}
+
+type HostRequestSecretReadResult =
+  | { readonly kind: "ok"; readonly content: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "invalid"; readonly reason: string }
+  | { readonly kind: "error"; readonly reason: string };
+
+function readHostRequestSecretFile(
+  secretsDir: string,
+  fileName: string,
+): HostRequestSecretReadResult {
+  if (!REQUEST_SECRET_FILE_RE.test(fileName)) {
+    return { kind: "invalid", reason: "invalid secret filename" };
+  }
+  const filesDir = NodePath.join(secretsDir, "files");
+  try {
+    const dirStat = NodeFS.lstatSync(filesDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return {
+        kind: "invalid",
+        reason: "host secrets files directory is not a regular non-symlink directory",
+      };
+    }
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing" };
+    }
+    return { kind: "error", reason: code ? `stat failed (${code})` : "stat failed" };
+  }
+
+  const localPath = NodePath.join(filesDir, fileName);
+  try {
+    const fileStat = NodeFS.lstatSync(localPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      return { kind: "invalid", reason: "secret file is not a regular non-symlink file" };
+    }
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing" };
+    }
+    return { kind: "error", reason: code ? `stat failed (${code})` : "stat failed" };
+  }
+
+  try {
+    const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+    const fd = NodeFS.openSync(localPath, openFlags);
+    try {
+      const fdStat = NodeFS.fstatSync(fd);
+      if (!fdStat.isFile()) {
+        return { kind: "invalid", reason: "secret file is not a regular file" };
+      }
+      return { kind: "ok", content: NodeFS.readFileSync(fd, "utf8") };
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing" };
+    }
+    if (code === "ELOOP") {
+      return { kind: "invalid", reason: "secret file is a symlink" };
+    }
+    return { kind: "error", reason: code ? `read failed (${code})` : "read failed" };
+  }
+}
+
 function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxProviderMetadata {
   if (!raw) return {};
   try {
@@ -1025,6 +1160,7 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
     const pendingSpotReclaimResume = parsePendingSpotReclaimResume(obj.pendingSpotReclaimResume);
     const stagedArtifactPaths = parseStagedArtifactPaths(obj.stagedArtifactPaths);
     const stagedNativeAttachments = parseStagedNativeAttachments(obj.stagedNativeAttachments);
+    const stagedRequestSecretFiles = parseStagedRequestSecretFiles(obj.stagedRequestSecretFiles);
     return {
       provider: typeof obj.provider === "string" ? obj.provider : null,
       nativeSessionId: typeof obj.nativeSessionId === "string" ? obj.nativeSessionId : null,
@@ -1039,6 +1175,7 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
       ...(obj.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
       ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
       ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
+      ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
     };
   } catch {
     return {};
@@ -1082,7 +1219,15 @@ function extractDistinctIssueIds(
 }
 
 function serializeSessionMetadataJson(meta: SessionBoxProviderMetadata): string {
-  return JSON.stringify(meta);
+  if (meta.stagedRequestSecretFiles === undefined) {
+    return JSON.stringify(meta);
+  }
+  const cleanSecrets = parseStagedRequestSecretFiles(meta.stagedRequestSecretFiles);
+  if (cleanSecrets.length === 0) {
+    const { stagedRequestSecretFiles: _omitted, ...rest } = meta;
+    return JSON.stringify(rest);
+  }
+  return JSON.stringify({ ...meta, stagedRequestSecretFiles: cleanSecrets });
 }
 
 function parseAttachedThreadsJson(raw: string | null | undefined): ReadonlyArray<string> {
@@ -2626,6 +2771,7 @@ export class T4SessionBoxManager extends Context.Service<
     >(
       options: SweepSpotReclaimResumesOptions<TThread>,
     ) => Effect.Effect<SweepSpotReclaimResumesResult>;
+    readonly remoteSecretsDir?: string;
     readonly stageInboundAttachments: (
       threadId: string,
       localPaths: ReadonlyArray<string>,
@@ -2636,6 +2782,28 @@ export class T4SessionBoxManager extends Context.Service<
       texts: ReadonlyArray<string>,
       worktreePath?: string | null,
     ) => Effect.Effect<StageReferencedArtifactsResult>;
+    readonly stageSecretFilesForThread: (
+      threadId: string,
+      fileNames: ReadonlyArray<string>,
+      worktreePath?: string | null,
+      options?: {
+        readonly wakeIfStopped?: boolean;
+        readonly secretsDir?: string;
+      },
+    ) => Effect.Effect<StageSecretFilesResult>;
+    readonly removeExpiredSecretFiles: (
+      fileNames: ReadonlyArray<string>,
+      options?: { readonly reconcileMissingFromDir?: string },
+    ) => Effect.Effect<{ readonly boxesUpdated: number; readonly filesRemoved: number }>;
+    readonly stageTempToolFile: (
+      threadId: string,
+      input: {
+        readonly subDir: "t3-mcp-tool-output" | "t3-browser-artifacts";
+        readonly fileName: string;
+        readonly content: Buffer | Uint8Array | string;
+        readonly mode: number;
+      },
+    ) => Effect.Effect<StageTempToolFileResult>;
     readonly collectAndPersistRemoteMedia: (
       threadId: string,
       markdown: string,
@@ -2648,11 +2816,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   options: T4SessionBoxManagerOptions = {},
 ) {
   const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+  const capturedServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const managerScope = yield* Effect.scope;
   const managerContext = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(managerContext);
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? (env.HOME?.trim() || NodeOS.homedir());
+  const remoteSecretsDir =
+    (options.remoteSecretsDir?.trim() || DEFAULT_REMOTE_SECRETS_DIR).replace(/\/+$/, "") ||
+    DEFAULT_REMOTE_SECRETS_DIR;
   const getConfig = options.config ?? (() => loadSessionBoxConfig(env));
   const awsDriver = options.awsDriver ?? createDefaultAwsDriver(getConfig);
   const previewProxyDriver = options.previewProxyDriver ?? defaultPreviewProxyDriver;
@@ -2976,6 +3148,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
   });
 
+  // Untraced: lightweight config lookup inside already-traced secret staging and bootstrap spans.
+  const resolveHostSecretsDir = Effect.fnUntraced(function* (override?: string) {
+    const explicit = override?.trim();
+    if (explicit) return explicit;
+    const optDir = options.secretsDir?.trim();
+    if (optDir) return optDir;
+    const liveConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const cfgOpt = Option.isSome(liveConfig) ? liveConfig : capturedServerConfig;
+    return Option.isSome(cfgOpt) ? cfgOpt.value.secretsDir : null;
+  });
+
   const withPreservedStagedMetadata = (
     persisted: SessionBoxProviderMetadata,
     target: SessionBoxProviderMetadata,
@@ -2994,6 +3177,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     ...(persisted.stagedNativeAttachments !== undefined &&
     persisted.stagedNativeAttachments.length > 0
       ? { stagedNativeAttachments: persisted.stagedNativeAttachments }
+      : {}),
+    ...(persisted.stagedRequestSecretFiles !== undefined &&
+    persisted.stagedRequestSecretFiles.length > 0
+      ? { stagedRequestSecretFiles: persisted.stagedRequestSecretFiles }
       : {}),
   });
 
@@ -3024,6 +3211,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       ...(persisted.stagedNativeAttachments !== undefined &&
       persisted.stagedNativeAttachments.length > 0
         ? { stagedNativeAttachments: persisted.stagedNativeAttachments }
+        : {}),
+      ...(persisted.stagedRequestSecretFiles !== undefined &&
+      persisted.stagedRequestSecretFiles.length > 0
+        ? { stagedRequestSecretFiles: persisted.stagedRequestSecretFiles }
         : {}),
     };
     return serializeSessionMetadataJson(mergedForDb);
@@ -3085,11 +3276,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       addition: {
         readonly artifactRelPaths?: ReadonlyArray<string>;
         readonly nativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
+        readonly requestSecretFiles?: ReadonlyArray<string>;
       },
     ) {
       const addArtifacts = addition.artifactRelPaths ?? [];
       const addNative = addition.nativeAttachments ?? [];
-      if (addArtifacts.length === 0 && addNative.length === 0) return;
+      const addRequestSecrets = addition.requestSecretFiles ?? [];
+      if (addArtifacts.length === 0 && addNative.length === 0 && addRequestSecrets.length === 0) {
+        return;
+      }
 
       yield* withBoxMetaLock(
         boxId,
@@ -3105,6 +3300,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             addNative.length > 0
               ? mergeBoundedStagedNativeAttachments(persisted.stagedNativeAttachments, addNative)
               : (persisted.stagedNativeAttachments ?? []);
+          const nextRequestSecrets =
+            addRequestSecrets.length > 0
+              ? mergeBoundedStagedRequestSecretFiles(
+                  persisted.stagedRequestSecretFiles,
+                  addRequestSecrets,
+                )
+              : (persisted.stagedRequestSecretFiles ?? []);
 
           const sameArtifacts =
             nextArtifacts.length === (persisted.stagedArtifactPaths?.length ?? 0) &&
@@ -3116,7 +3318,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 v.localPath === persisted.stagedNativeAttachments?.[i]?.localPath &&
                 v.remotePath === persisted.stagedNativeAttachments?.[i]?.remotePath,
             );
-          if (sameArtifacts && sameNative) return;
+          const sameRequestSecrets =
+            nextRequestSecrets.length === (persisted.stagedRequestSecretFiles?.length ?? 0) &&
+            nextRequestSecrets.every((v, i) => v === persisted.stagedRequestSecretFiles?.[i]);
+          if (sameArtifacts && sameNative && sameRequestSecrets) return;
 
           const cached = sessionMetadataByThread.get(freshBox.threadId);
           const base = cached ?? persisted;
@@ -3135,6 +3340,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
             ...(nextArtifacts.length > 0 ? { stagedArtifactPaths: nextArtifacts } : {}),
             ...(nextNative.length > 0 ? { stagedNativeAttachments: nextNative } : {}),
+            ...(nextRequestSecrets.length > 0
+              ? { stagedRequestSecretFiles: nextRequestSecrets }
+              : {}),
           };
           const now = yield* nowIso;
           yield* store
@@ -3147,6 +3355,59 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       );
     },
   );
+
+  const pruneStagedRequestSecretFilesFromMetadata = Effect.fn(
+    "T4SessionBoxManager.pruneStagedRequestSecretFilesFromMetadata",
+  )(function* (boxId: string, removedNames: ReadonlyArray<string>) {
+    if (removedNames.length === 0) return false;
+    const removedSet = new Set(removedNames);
+    return yield* withBoxMetaLock(
+      boxId,
+      Effect.gen(function* () {
+        const freshBox = yield* getBoxById(boxId);
+        if (freshBox === null || freshBox.state === "terminated") return false;
+        const persisted = parseSessionMetadataJson(freshBox.sessionMetadataJson);
+        const current = persisted.stagedRequestSecretFiles ?? [];
+        if (current.length === 0) return false;
+        const remaining = current.filter((name) => !removedSet.has(name));
+        if (remaining.length === current.length) return false;
+
+        const cached = sessionMetadataByThread.get(freshBox.threadId);
+        const base = cached ?? persisted;
+        const pendingSnapshotHydration =
+          persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
+        const nextMeta: SessionBoxProviderMetadata = {
+          provider: base.provider ?? null,
+          nativeSessionId: base.nativeSessionId ?? null,
+          claudeProjectSlug: base.claudeProjectSlug ?? null,
+          antigravityProfileDir: base.antigravityProfileDir ?? null,
+          repoName: base.repoName ?? persisted.repoName ?? null,
+          ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
+          ...(persisted.pendingSpotReclaimResume != null
+            ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
+            : {}),
+          ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
+          ...(persisted.stagedArtifactPaths !== undefined &&
+          persisted.stagedArtifactPaths.length > 0
+            ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
+            : {}),
+          ...(persisted.stagedNativeAttachments !== undefined &&
+          persisted.stagedNativeAttachments.length > 0
+            ? { stagedNativeAttachments: persisted.stagedNativeAttachments }
+            : {}),
+          ...(remaining.length > 0 ? { stagedRequestSecretFiles: remaining } : {}),
+        };
+        const now = yield* nowIso;
+        yield* store
+          .updateBox(boxId, {
+            sessionMetadataJson: serializeSessionMetadataJson(nextMeta),
+            updatedAt: now,
+          })
+          .pipe(Effect.ignore);
+        return true;
+      }),
+    );
+  });
 
   const setSessionMetadata: T4SessionBoxManager["Service"]["setSessionMetadata"] = Effect.fn(
     "T4SessionBoxManager.setSessionMetadata",
@@ -3189,6 +3450,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         meta.stagedNativeAttachments !== undefined
           ? parseStagedNativeAttachments(meta.stagedNativeAttachments)
           : (persisted.stagedNativeAttachments ?? []);
+      const stagedRequestSecretFiles =
+        meta.stagedRequestSecretFiles !== undefined
+          ? parseStagedRequestSecretFiles(meta.stagedRequestSecretFiles)
+          : (persisted.stagedRequestSecretFiles ?? []);
       const mergedForCache: SessionBoxProviderMetadata = {
         provider: normalizedProvider,
         nativeSessionId: providerSwitched
@@ -3219,6 +3484,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
         ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
         ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
+        ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
       };
       return mergedForDb;
     };
@@ -5574,6 +5840,28 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       });
     }
     const secrets = collectSecretsForBootstrap();
+    const boxBeforeBootstrap = (yield* getBoxById(box.boxId)) ?? box;
+    const preBootstrapMeta = parseSessionMetadataJson(boxBeforeBootstrap.sessionMetadataJson);
+    const persistedRequestSecrets = preBootstrapMeta.stagedRequestSecretFiles ?? [];
+    const expiredRequestSecretsToPrune: Array<string> = [];
+    if (persistedRequestSecrets.length > 0) {
+      const hostSecretsDir = yield* resolveHostSecretsDir();
+      if (hostSecretsDir !== null) {
+        for (const fileName of persistedRequestSecrets) {
+          const read = readHostRequestSecretFile(hostSecretsDir, fileName);
+          if (read.kind === "ok") {
+            secrets[`${REQUEST_SECRETS_SUBDIR}/${fileName}`] = read.content;
+          } else if (read.kind === "missing" || read.kind === "invalid") {
+            expiredRequestSecretsToPrune.push(fileName);
+          } else {
+            yield* Effect.logWarning(
+              "t4 session box bootstrap could not read persisted request secret file",
+              { boxId: box.boxId, fileName, reason: read.reason },
+            );
+          }
+        }
+      }
+    }
     const sharedHome = collectSharedHomeForBootstrap();
     const bootstrapEnv: Record<string, string> = {
       T4_CLIENT: cfg.client,
@@ -5626,6 +5914,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     // ONLY when `GET /fs/stat` reports `exists: false` (restores replacement boxes and ephemeral
     // `/tmp/t3-attachments`, while leaving intact EBS files and unsent local edits untouched).
     clearStagedUploadCacheForBox(box.boxId);
+    if (expiredRequestSecretsToPrune.length > 0) {
+      yield* pruneStagedRequestSecretFilesFromMetadata(box.boxId, expiredRequestSecretsToPrune);
+    }
     const latestBox = (yield* getBoxById(box.boxId)) ?? box;
     const persistedMeta = parseSessionMetadataJson(latestBox.sessionMetadataJson);
     const persistedArtifacts = persistedMeta.stagedArtifactPaths ?? [];
@@ -8406,6 +8697,354 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       },
     );
 
+  const stageSecretFilesForThread: T4SessionBoxManager["Service"]["stageSecretFilesForThread"] =
+    Effect.fn("T4SessionBoxManager.stageSecretFilesForThread")(
+      function* (threadId, fileNames, worktreePath, opts) {
+        const box =
+          (yield* getBoxForThread(threadId)) ??
+          (worktreePath ? yield* getBoxForPath(worktreePath) : null);
+        if (box === null || box.state === "terminated") {
+          return {
+            isSessionBox: false,
+            staged: new Map<string, string>(),
+            missing: [],
+            failed: [],
+          };
+        }
+
+        const staged = new Map<string, string>();
+        const missing: Array<string> = [];
+        const failed: Array<StageSecretFileFailure> = [];
+        const seen = new Set<string>();
+        const uniqueNames: Array<string> = [];
+        for (const rawName of fileNames) {
+          if (seen.has(rawName)) continue;
+          seen.add(rawName);
+          if (!REQUEST_SECRET_FILE_RE.test(rawName)) {
+            failed.push({ fileName: rawName, reason: "invalid secret filename" });
+            continue;
+          }
+          uniqueNames.push(rawName);
+        }
+
+        if (uniqueNames.length === 0) {
+          return { isSessionBox: true, staged, missing, failed };
+        }
+
+        const hostSecretsDir = yield* resolveHostSecretsDir(opts?.secretsDir);
+        if (hostSecretsDir === null) {
+          for (const fileName of uniqueNames) {
+            failed.push({ fileName, reason: "host secrets directory unavailable" });
+          }
+          return { isSessionBox: true, staged, missing, failed };
+        }
+
+        const toPush: Array<{ readonly fileName: string; readonly content: string }> = [];
+        for (const fileName of uniqueNames) {
+          const read = readHostRequestSecretFile(hostSecretsDir, fileName);
+          if (read.kind === "ok") {
+            toPush.push({ fileName, content: read.content });
+          } else if (read.kind === "missing") {
+            missing.push(fileName);
+          } else {
+            failed.push({ fileName, reason: read.reason });
+          }
+        }
+
+        if (toPush.length === 0) {
+          return { isSessionBox: true, staged, missing, failed };
+        }
+
+        const wakeIfStopped = opts?.wakeIfStopped !== false;
+        const readyOutcome = wakeIfStopped
+          ? yield* ensureBoxReady(box.boxId).pipe(
+              Effect.map((ready) => ({ ok: true as const, ready })),
+              Effect.catch((cause) =>
+                Effect.logWarning("t4 session box stageSecretFilesForThread failed to ready box", {
+                  boxId: box.boxId,
+                  threadId,
+                  fileCount: toPush.length,
+                  reason: cause.reason,
+                }).pipe(Effect.as({ ok: false as const, reason: cause.reason })),
+              ),
+            )
+          : yield* resolveTargetForOperation(box, false).pipe(
+              Effect.map((ready) =>
+                ready !== null
+                  ? ({ ok: true as const, ready } as const)
+                  : ({
+                      ok: false as const,
+                      reason: `session box is not running (${box.state})`,
+                    } as const),
+              ),
+              Effect.catch((cause) =>
+                Effect.logWarning(
+                  "t4 session box stageSecretFilesForThread could not resolve running box",
+                  {
+                    boxId: box.boxId,
+                    threadId,
+                    fileCount: toPush.length,
+                    reason: cause.reason,
+                  },
+                ).pipe(Effect.as({ ok: false as const, reason: cause.reason })),
+              ),
+            );
+
+        if (!readyOutcome.ok) {
+          for (const entry of toPush) {
+            failed.push({ fileName: entry.fileName, reason: readyOutcome.reason });
+          }
+          return { isSessionBox: true, staged, missing, failed };
+        }
+
+        const { ready } = readyOutcome;
+        const envFiles: Record<string, string> = {};
+        for (const entry of toPush) {
+          envFiles[`${REQUEST_SECRETS_SUBDIR}/${entry.fileName}`] = entry.content;
+        }
+
+        const syncOutcome = yield* withActiveRef(
+          ready.box.boxId,
+          Effect.tryPromise({
+            try: () => agentSyncSecrets(ready.target, { envFiles }),
+            catch: (cause) => {
+              const httpStatus =
+                typeof cause === "object" &&
+                cause !== null &&
+                "status" in cause &&
+                typeof (cause as { readonly status?: unknown }).status === "number"
+                  ? (cause as { readonly status: number }).status
+                  : undefined;
+              return {
+                err: new T4SessionBoxError({
+                  operation: "stage-request-secrets",
+                  boxId: ready.box.boxId,
+                  threadId,
+                  reason: cause instanceof Error ? cause.message : "secret sync failed",
+                }),
+                uncertainWrite: httpStatus === undefined,
+              };
+            },
+          }),
+        ).pipe(
+          Effect.as({ ok: true as const }),
+          Effect.catch(({ err, uncertainWrite }) =>
+            Effect.logWarning("t4 session box failed to sync request secret files", {
+              boxId: ready.box.boxId,
+              threadId,
+              fileCount: toPush.length,
+              reason: err.reason,
+            }).pipe(Effect.as({ ok: false as const, reason: err.reason, uncertainWrite })),
+          ),
+        );
+
+        if (!syncOutcome.ok) {
+          // If the request timed out or dropped without an HTTP status, the box may have written
+          // the secret before the socket failed; track the filename so 24h cleanup still removes it.
+          if (syncOutcome.uncertainWrite) {
+            yield* recordStagedFilesInMetadata(ready.box.boxId, {
+              requestSecretFiles: toPush.map((entry) => entry.fileName),
+            });
+          }
+          for (const entry of toPush) {
+            failed.push({ fileName: entry.fileName, reason: syncOutcome.reason });
+          }
+          return { isSessionBox: true, staged, missing, failed };
+        }
+
+        const stagedNames: Array<string> = [];
+        for (const entry of toPush) {
+          const remotePath = NodePath.posix.join(
+            remoteSecretsDir,
+            REQUEST_SECRETS_SUBDIR,
+            entry.fileName,
+          );
+          staged.set(entry.fileName, remotePath);
+          stagedNames.push(entry.fileName);
+        }
+
+        if (stagedNames.length > 0) {
+          yield* recordStagedFilesInMetadata(ready.box.boxId, {
+            requestSecretFiles: stagedNames,
+          });
+        }
+
+        return { isSessionBox: true, staged, missing, failed };
+      },
+    );
+
+  const isHostSecretFileDefinitelyMissing = (filesDir: string, fileName: string): boolean => {
+    try {
+      const dirStat = NodeFS.lstatSync(filesDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | null)?.code;
+      return code === "ENOENT" || code === "ENOTDIR";
+    }
+    try {
+      NodeFS.lstatSync(NodePath.join(filesDir, fileName));
+      return false;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | null)?.code;
+      return code === "ENOENT" || code === "ENOTDIR";
+    }
+  };
+
+  const removeExpiredSecretFiles: T4SessionBoxManager["Service"]["removeExpiredSecretFiles"] =
+    Effect.fn("T4SessionBoxManager.removeExpiredSecretFiles")(function* (fileNames, opts) {
+      const expiredNames = [
+        ...new Set(fileNames.filter((name) => REQUEST_SECRET_FILE_RE.test(name))),
+      ];
+      const reconcileDir = opts?.reconcileMissingFromDir?.trim() || undefined;
+      if (expiredNames.length === 0 && reconcileDir === undefined) {
+        return { boxesUpdated: 0, filesRemoved: 0 };
+      }
+      const expiredSet = new Set(expiredNames);
+      const boxes = yield* store
+        .listAll({ includeTerminated: false })
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
+      const matchingBoxes = boxes.flatMap((box) => {
+        const persisted = parseSessionMetadataJson(box.sessionMetadataJson);
+        const matched = (persisted.stagedRequestSecretFiles ?? []).filter(
+          (name) =>
+            expiredSet.has(name) ||
+            (reconcileDir !== undefined && isHostSecretFileDefinitelyMissing(reconcileDir, name)),
+        );
+        return matched.length > 0 ? [{ box, matched }] : [];
+      });
+      if (matchingBoxes.length === 0) {
+        return { boxesUpdated: 0, filesRemoved: 0 };
+      }
+
+      const outcomes = yield* Effect.forEach(
+        matchingBoxes,
+        ({ box, matched }) =>
+          Effect.gen(function* () {
+            if (box.state === "stopped" || box.state === "hibernated") {
+              if (inFlightWakes.has(box.boxId)) {
+                return 0;
+              }
+              const pruned = yield* pruneStagedRequestSecretFilesFromMetadata(box.boxId, matched);
+              return pruned ? matched.length : 0;
+            }
+            if (box.state !== "running" || stoppingBoxes.has(box.boxId)) {
+              return 0;
+            }
+            const target = buildTarget(box);
+            if (target === null) {
+              yield* Effect.logWarning(
+                "t4 session box skipping expired request secret prune because running target is unavailable",
+                { boxId: box.boxId, fileCount: matched.length },
+              );
+              return 0;
+            }
+            const envFiles: Record<string, null> = {};
+            for (const fileName of matched) {
+              envFiles[`${REQUEST_SECRETS_SUBDIR}/${fileName}`] = null;
+            }
+            const synced = yield* Effect.tryPromise({
+              try: () => agentSyncSecrets(target, { envFiles }, 5_000),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "remove-expired-request-secrets",
+                  boxId: box.boxId,
+                  reason: cause instanceof Error ? cause.message : "secret removal sync failed",
+                }),
+            }).pipe(
+              Effect.as(true),
+              Effect.catch((err) =>
+                Effect.logWarning(
+                  "t4 session box failed to remove expired request secret files from running box; retaining metadata for retry",
+                  { boxId: box.boxId, fileCount: matched.length, reason: err.reason },
+                ).pipe(Effect.as(false)),
+              ),
+            );
+            if (!synced) {
+              return 0;
+            }
+            const pruned = yield* pruneStagedRequestSecretFilesFromMetadata(box.boxId, matched);
+            return pruned ? matched.length : 0;
+          }),
+        { concurrency: BROADCAST_CONCURRENCY },
+      );
+
+      let boxesUpdated = 0;
+      let filesRemoved = 0;
+      for (const removedCount of outcomes) {
+        if (removedCount > 0) {
+          boxesUpdated += 1;
+          filesRemoved += removedCount;
+        }
+      }
+      return { boxesUpdated, filesRemoved };
+    });
+
+  const stageTempToolFile: T4SessionBoxManager["Service"]["stageTempToolFile"] = Effect.fn(
+    "T4SessionBoxManager.stageTempToolFile",
+  )(function* (threadId, input) {
+    const box = yield* getBoxForThread(threadId);
+    if (box === null || box.state === "terminated") {
+      return { isSessionBox: false, remotePath: null };
+    }
+    if (
+      (input.subDir !== "t3-mcp-tool-output" && input.subDir !== "t3-browser-artifacts") ||
+      !isSafeSingleSegmentFileName(input.fileName)
+    ) {
+      yield* Effect.logWarning("t4 session box rejected unsafe temp tool file name", {
+        boxId: box.boxId,
+        threadId,
+        subDir: input.subDir,
+      });
+      return { isSessionBox: true, remotePath: null };
+    }
+    const ready = yield* resolveTargetForOperation(box, false).pipe(
+      Effect.tapError((err) =>
+        Effect.logWarning("t4 session box stageTempToolFile could not resolve running box", {
+          boxId: box.boxId,
+          threadId,
+          subDir: input.subDir,
+          reason: err.reason,
+        }),
+      ),
+      Effect.orElseSucceed(() => null),
+    );
+    if (ready === null) {
+      return { isSessionBox: true, remotePath: null };
+    }
+    const remotePath = NodePath.posix.join("/tmp", input.subDir, input.fileName);
+    const written = yield* withActiveRef(
+      ready.box.boxId,
+      Effect.tryPromise({
+        try: () =>
+          agentFsWrite(ready.target, {
+            path: remotePath,
+            content: input.content,
+            mode: input.mode,
+          }),
+        catch: (cause) =>
+          new T4SessionBoxError({
+            operation: "stage-temp-tool-file",
+            boxId: ready.box.boxId,
+            threadId,
+            reason: cause instanceof Error ? cause.message : String(cause),
+            cause,
+          }),
+      }),
+    ).pipe(
+      Effect.as(true),
+      Effect.tapError((err) =>
+        Effect.logWarning("t4 session box failed to write temp tool file", {
+          boxId: ready.box.boxId,
+          threadId,
+          remotePath,
+          reason: err.reason,
+        }),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+    return { isSessionBox: true, remotePath: written ? remotePath : null };
+  });
+
   const collectAndPersistRemoteMedia: T4SessionBoxManager["Service"]["collectAndPersistRemoteMedia"] =
     Effect.fn("T4SessionBoxManager.collectAndPersistRemoteMedia")(
       function* (threadId, markdown, worktreePath) {
@@ -8679,8 +9318,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     terminateBox,
     reap,
     sweepSpotReclaimResumes,
+    remoteSecretsDir,
     stageInboundAttachments,
     stageReferencedArtifacts,
+    stageSecretFilesForThread,
+    removeExpiredSecretFiles,
+    stageTempToolFile,
     collectAndPersistRemoteMedia,
   });
 });

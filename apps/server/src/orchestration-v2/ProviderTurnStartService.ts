@@ -47,7 +47,12 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
 // t4 fork (AI-770, AI-796): stage inbound user attachments and referenced ~/artifacts onto the Session Box.
-import { stageMessageForSessionBox } from "./sessionBoxInboundStaging.ts";
+import {
+  hasSecretFileReferenceText,
+  needsSessionBoxInboundStaging,
+  stageMessageForSessionBox,
+  stageSecretFilesForTexts,
+} from "./sessionBoxInboundStaging.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import {
   CLAUDE_PROVIDER,
@@ -3207,7 +3212,7 @@ export const layer: Layer.Layer<
               (missed) => !promptAttachments.some((current) => current.id === missed.id),
             )),
       ];
-      if (attachmentsToStage.length > 0 || deliveredUserText.includes("/artifacts/")) {
+      if (needsSessionBoxInboundStaging(deliveredUserText, attachmentsToStage)) {
         const resolvedOpt = yield* resolveSessionBoxServices();
         if (Option.isSome(resolvedOpt)) {
           deliveredUserText = yield* stageMessageForSessionBox({
@@ -3231,7 +3236,9 @@ export const layer: Layer.Layer<
         readonly targetThread: OrchestrationV2ProviderThread;
         readonly deferInline: boolean;
       }) {
-        if (inputHandoffs.deferInline && session.injectHistory === undefined) return;
+        if (inputHandoffs.deferInline && session.injectHistory === undefined) {
+          return inputHandoffs.outgoingHandoffs;
+        }
         const nativeThreadId = inputHandoffs.targetThread.nativeThreadRef?.nativeId ?? undefined;
         const pendingHandoffs = inputHandoffs.outgoingHandoffs.filter(
           (handoff) =>
@@ -3239,7 +3246,26 @@ export const layer: Layer.Layer<
             handoff.delivery?.nativeThreadId !== nativeThreadId ||
             handoff.delivery.status === "pending",
         );
-        if (pendingHandoffs.length === 0) return;
+        if (pendingHandoffs.length === 0) return inputHandoffs.outgoingHandoffs;
+
+        const worktreePath = projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd;
+        let cachedResolved:
+          | Option.Option<{
+              readonly manager: T4SessionBoxManager.T4SessionBoxManager["Service"];
+              readonly serverConfigOpt: Option.Option<ServerConfig.ServerConfig["Service"]>;
+              readonly fileSystemOpt: Option.Option<FileSystem.FileSystem>;
+            }>
+          | undefined;
+        const getResolvedSessionBoxServices = () =>
+          cachedResolved !== undefined
+            ? Effect.succeed(cachedResolved)
+            : resolveSessionBoxServices().pipe(
+                Effect.tap((resolved) =>
+                  Effect.sync(() => {
+                    cachedResolved = resolved;
+                  }),
+                ),
+              );
 
         const droppedAttemptIds = new Set(
           projection.providerTurns
@@ -3255,104 +3281,160 @@ export const layer: Layer.Layer<
                 (source.startedAt !== null || droppedAttemptIds.has(source.activeAttemptId)))) &&
             !deliveredAttemptIds.has(source.activeAttemptId),
         );
-        if (undeliveredRuns.length === 0) return;
-
-        const allUndeliveredRunIds = new Set(undeliveredRuns.map((source) => source.id));
-        const runsById = new Map(projection.runs.map((source) => [source.id, source]));
-        const messagesById = new Map(projection.messages.map((m) => [m.id, m]));
-        let lastDeliveredPromptOrdinal = 0;
-        for (const sourceAttempt of projection.attempts) {
-          if (!deliveredAttemptIds.has(sourceAttempt.id)) continue;
-          const source = runsById.get(sourceAttempt.runId);
-          if (source === undefined || source.ordinal >= run.ordinal) continue;
-          if (source.freshContext === true || allUndeliveredRunIds.has(source.id)) continue;
-          const sourceMsg = messagesById.get(source.userMessageId);
-          if (
-            sourceMsg !== undefined &&
-            (isSlashCommandMessage(sourceMsg) || isCompactionCommandMessage(sourceMsg))
-          ) {
-            continue;
+        if (undeliveredRuns.length > 0) {
+          const allUndeliveredRunIds = new Set(undeliveredRuns.map((source) => source.id));
+          const runsById = new Map(projection.runs.map((source) => [source.id, source]));
+          const messagesById = new Map(projection.messages.map((m) => [m.id, m]));
+          let lastDeliveredPromptOrdinal = 0;
+          for (const sourceAttempt of projection.attempts) {
+            if (!deliveredAttemptIds.has(sourceAttempt.id)) continue;
+            const source = runsById.get(sourceAttempt.runId);
+            if (source === undefined || source.ordinal >= run.ordinal) continue;
+            if (source.freshContext === true || allUndeliveredRunIds.has(source.id)) continue;
+            const sourceMsg = messagesById.get(source.userMessageId);
+            if (
+              sourceMsg !== undefined &&
+              (isSlashCommandMessage(sourceMsg) || isCompactionCommandMessage(sourceMsg))
+            ) {
+              continue;
+            }
+            lastDeliveredPromptOrdinal = Math.max(lastDeliveredPromptOrdinal, source.ordinal);
           }
-          lastDeliveredPromptOrdinal = Math.max(lastDeliveredPromptOrdinal, source.ordinal);
-        }
 
-        const coveredUndeliveredRunIds = new Set(
-          undeliveredRuns
-            .filter((source) => {
-              if (stagedUndeliveredRunIds.has(source.id)) return false;
-              if (source.ordinal <= lastDeliveredPromptOrdinal) return false;
-              return pendingHandoffs.some((handoff) => {
-                if (handoff.history?.messages.some((msg) => msg.runId === source.id)) {
-                  return true;
-                }
-                if (
-                  source.ordinal < handoff.coveredRunOrdinals.from ||
-                  source.ordinal > handoff.coveredRunOrdinals.to
-                ) {
-                  return false;
-                }
-                return (
-                  handoff.fromProviderThreadIds.length === 0 ||
-                  (source.providerThreadId !== null &&
-                    handoff.fromProviderThreadIds.includes(source.providerThreadId))
-                );
-              });
-            })
-            .map((source) => source.id),
-        );
-        if (coveredUndeliveredRunIds.size === 0) return;
-
-        const resolvedOpt = yield* resolveSessionBoxServices();
-        if (Option.isNone(resolvedOpt)) return;
-
-        for (const coveredRunId of coveredUndeliveredRunIds) {
-          stagedUndeliveredRunIds.add(coveredRunId);
-        }
-        const historyItems = yield* projectionStore.getTurnStartHistory(input.threadId, [
-          ...coveredUndeliveredRunIds,
-        ]);
-        const artifactTexts = historyItems.flatMap((item) =>
-          item.type === "user_message" &&
-          item.runId !== null &&
-          coveredUndeliveredRunIds.has(item.runId) &&
-          item.text.includes("/artifacts/")
-            ? [item.text]
-            : [],
-        );
-        if (artifactTexts.length === 0) return;
-
-        const artifactResult = yield* resolvedOpt.value.manager
-          .stageReferencedArtifacts(
-            input.threadId,
-            artifactTexts,
-            projection.thread.worktreePath ?? resolvedRuntimePolicy.cwd,
-          )
-          .pipe(
-            Effect.orElseSucceed((): T4SessionBoxManager.StageReferencedArtifactsResult => ({
-              staged: [],
-              skipped: [],
-              failed: [],
-              diverged: [],
-            })),
+          const coveredUndeliveredRunIds = new Set(
+            undeliveredRuns
+              .filter((source) => {
+                if (stagedUndeliveredRunIds.has(source.id)) return false;
+                if (source.ordinal <= lastDeliveredPromptOrdinal) return false;
+                return pendingHandoffs.some((handoff) => {
+                  if (handoff.history?.messages.some((msg) => msg.runId === source.id)) {
+                    return true;
+                  }
+                  if (
+                    source.ordinal < handoff.coveredRunOrdinals.from ||
+                    source.ordinal > handoff.coveredRunOrdinals.to
+                  ) {
+                    return false;
+                  }
+                  return (
+                    handoff.fromProviderThreadIds.length === 0 ||
+                    (source.providerThreadId !== null &&
+                      handoff.fromProviderThreadIds.includes(source.providerThreadId))
+                  );
+                });
+              })
+              .map((source) => source.id),
           );
-        const artifactNote = T4SessionBoxManager.formatArtifactStagingNotes(artifactResult);
-        if (artifactNote !== null && !handoffArtifactNotes.includes(artifactNote)) {
-          handoffArtifactNotes.push(artifactNote);
+          if (coveredUndeliveredRunIds.size > 0) {
+            const resolvedOpt = yield* getResolvedSessionBoxServices();
+            if (Option.isSome(resolvedOpt)) {
+              for (const coveredRunId of coveredUndeliveredRunIds) {
+                stagedUndeliveredRunIds.add(coveredRunId);
+              }
+              const historyItems = yield* projectionStore.getTurnStartHistory(input.threadId, [
+                ...coveredUndeliveredRunIds,
+              ]);
+              const artifactTexts = historyItems.flatMap((item) =>
+                item.type === "user_message" &&
+                item.runId !== null &&
+                coveredUndeliveredRunIds.has(item.runId) &&
+                item.text.includes("/artifacts/")
+                  ? [item.text]
+                  : [],
+              );
+              if (artifactTexts.length > 0) {
+                const artifactResult = yield* resolvedOpt.value.manager
+                  .stageReferencedArtifacts(input.threadId, artifactTexts, worktreePath)
+                  .pipe(
+                    Effect.orElseSucceed(
+                      (): T4SessionBoxManager.StageReferencedArtifactsResult => ({
+                        staged: [],
+                        skipped: [],
+                        failed: [],
+                        diverged: [],
+                      }),
+                    ),
+                  );
+                const artifactNote = T4SessionBoxManager.formatArtifactStagingNotes(artifactResult);
+                if (artifactNote !== null && !handoffArtifactNotes.includes(artifactNote)) {
+                  handoffArtifactNotes.push(artifactNote);
+                }
+              }
+            }
+          }
         }
+
+        const pendingHandoffIds = new Set(pendingHandoffs.map((handoff) => handoff.id));
+        const secretHandoffTexts: Array<string> = [];
+        for (const handoff of pendingHandoffs) {
+          if (handoff.history !== undefined) {
+            for (const msg of handoff.history.messages) {
+              if (hasSecretFileReferenceText(msg.text)) {
+                secretHandoffTexts.push(msg.text);
+              }
+            }
+          } else if (hasSecretFileReferenceText(handoff.summaryText)) {
+            secretHandoffTexts.push(handoff.summaryText);
+          }
+        }
+        if (secretHandoffTexts.length === 0) {
+          return inputHandoffs.outgoingHandoffs;
+        }
+
+        const resolvedOpt = yield* getResolvedSessionBoxServices();
+        if (Option.isNone(resolvedOpt)) {
+          return inputHandoffs.outgoingHandoffs;
+        }
+
+        const secretStage = yield* stageSecretFilesForTexts({
+          manager: resolvedOpt.value.manager,
+          threadId: input.threadId,
+          worktreePath,
+          texts: secretHandoffTexts,
+          serverConfigOpt: resolvedOpt.value.serverConfigOpt,
+          fileSystemOpt: resolvedOpt.value.fileSystemOpt,
+        });
+        if (secretStage.fullNote !== null && !handoffArtifactNotes.includes(secretStage.fullNote)) {
+          handoffArtifactNotes.push(secretStage.fullNote);
+        }
+
+        return inputHandoffs.outgoingHandoffs.map((handoff) => {
+          if (!pendingHandoffIds.has(handoff.id)) return handoff;
+          if (handoff.history !== undefined) {
+            let changed = false;
+            const rewrittenMessages = handoff.history.messages.map((msg) => {
+              if (!hasSecretFileReferenceText(msg.text)) return msg;
+              const rewritten = secretStage.rewrite(msg.text);
+              if (rewritten !== msg.text) changed = true;
+              return rewritten === msg.text ? msg : { ...msg, text: rewritten };
+            });
+            return changed
+              ? { ...handoff, history: { ...handoff.history, messages: rewrittenMessages } }
+              : handoff;
+          }
+          if (!hasSecretFileReferenceText(handoff.summaryText)) return handoff;
+          const rewrittenSummary = secretStage.rewrite(handoff.summaryText);
+          return rewrittenSummary === handoff.summaryText
+            ? handoff
+            : { ...handoff, summaryText: rewrittenSummary };
+        });
       });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const outgoingHandoffs = [...effectiveHandoffs, ...retryHandoff.handoffs];
-          yield* stagePendingHandoffUndeliveredArtifacts({
+          const originalHandoffsById = new Map(
+            outgoingHandoffs.map((handoff) => [handoff.id, handoff]),
+          );
+          const stagedOutgoingHandoffs = yield* stagePendingHandoffUndeliveredArtifacts({
             outgoingHandoffs,
             targetThread,
             deferInline: compact || slashCommand,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const delivery = yield* deliverContextHandoffs({
-            handoffs: outgoingHandoffs,
+            handoffs: stagedOutgoingHandoffs,
             deferInline: compact || slashCommand,
             providerThread: targetThread,
             runId: run.id,
@@ -3367,7 +3449,19 @@ export const layer: Layer.Layer<
                       ...history,
                     }),
                 }),
-            persist: persistHandoff,
+            persist: (deliveredHandoff) => {
+              const original = originalHandoffsById.get(deliveredHandoff.id);
+              return persistHandoff(
+                original === undefined
+                  ? deliveredHandoff
+                  : {
+                      ...original,
+                      ...(deliveredHandoff.delivery === undefined
+                        ? {}
+                        : { delivery: deliveredHandoff.delivery }),
+                    },
+              );
+            },
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const start = compact ? session.compactThread! : session.startTurn;
@@ -3392,11 +3486,12 @@ export const layer: Layer.Layer<
               : activeSideChatHandoff.summaryText;
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
           inlineDeliveredHandoffs = [
-            ...delivery.inlineHandoffs.map((handoff) =>
-              retryHandoffIds.has(handoff.id)
-                ? { ...handoff, status: "superseded" as const }
-                : handoff,
-            ),
+            ...delivery.inlineHandoffs.map((handoff) => {
+              const original = originalHandoffsById.get(handoff.id) ?? handoff;
+              return retryHandoffIds.has(original.id)
+                ? { ...original, status: "superseded" as const }
+                : original;
+            }),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
           const context = [

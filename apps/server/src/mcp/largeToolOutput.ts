@@ -9,10 +9,12 @@ import * as Schedule from "effect/Schedule";
 import { McpSchema } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 
 export const MAX_INLINE_TOOL_OUTPUT_BYTES = 30_000;
 const TTL_MS = 24 * 60 * 60 * 1_000;
+const SESSION_BOX_TOOL_OUTPUT_PREFIX = "/tmp/t3-mcp-tool-output/";
 
 export const SPILLED_TOOL_NAMES = new Set([
   "pull_request_read",
@@ -50,23 +52,53 @@ export interface SavedOutput {
   readonly lines: number;
 }
 
-const save = Effect.fn("McpOutput.save")(function* (tool: string, text: string) {
+const save = Effect.fn("McpOutput.save")(function* (tool: string, text: string, threadId?: string) {
+  const random = yield* SecureRandom.SecureRandom;
+  const fileName = `${tool}-${yield* random.uuidV4()}.txt`;
+  const bytes = Buffer.byteLength(text);
+  const lines = text.split("\n").length - 1;
+
+  if (threadId !== undefined) {
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isSome(boxesOpt)) {
+      const staged = yield* boxesOpt.value.stageTempToolFile(threadId, {
+        subDir: "t3-mcp-tool-output",
+        fileName,
+        content: text,
+        mode: 0o600,
+      });
+      if (staged.isSessionBox) {
+        if (staged.remotePath === null) {
+          yield* Effect.logWarning(
+            "Could not stage full MCP tool output onto Session Box; falling back to inline output",
+            { tool, threadId, fileName },
+          );
+          return undefined;
+        }
+        return {
+          path: staged.remotePath,
+          bytes,
+          lines,
+        } satisfies SavedOutput;
+      }
+    }
+  }
+
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const random = yield* SecureRandom.SecureRandom;
   const dir = yield* outputDirectory;
   yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
-  const file = path.join(dir, `${tool}-${yield* random.uuidV4()}.txt`);
+  const file = path.join(dir, fileName);
   yield* fs.writeFileString(file, text, { mode: 0o600, flag: "wx" });
   return {
     path: file,
-    bytes: Buffer.byteLength(text),
-    lines: text.split("\n").length - 1,
+    bytes,
+    lines,
   } satisfies SavedOutput;
 });
 
-const saveOrLog = (tool: string, text: string) =>
-  save(tool, text).pipe(
+const saveOrLog = (tool: string, text: string, threadId?: string) =>
+  save(tool, text, threadId).pipe(
     Effect.catch((error) =>
       Effect.logWarning("Could not save full MCP tool output", {
         tool,
@@ -75,11 +107,13 @@ const saveOrLog = (tool: string, text: string) =>
     ),
   );
 
-export const saveFullToolOutput = (tool: string, value: unknown) =>
-  saveOrLog(tool, storedOutput(value));
+export const saveFullToolOutput = (tool: string, value: unknown, threadId?: string) =>
+  saveOrLog(tool, storedOutput(value), threadId);
 
 export const fullOutputNotice = (saved: SavedOutput) =>
-  `Full output (${saved.bytes} bytes, ${saved.lines} lines) is saved at ${saved.path}. The file is kept for 24 hours.`;
+  saved.path.startsWith(SESSION_BOX_TOOL_OUTPUT_PREFIX)
+    ? `Full output (${saved.bytes} bytes, ${saved.lines} lines) is saved at ${saved.path}. The file is kept while this session machine stays running (up to 24 hours).`
+    : `Full output (${saved.bytes} bytes, ${saved.lines} lines) is saved at ${saved.path}. The file is kept for 24 hours.`;
 
 export const previewSavedToolOutput = (
   result: McpSchema.CallToolResult,
@@ -110,11 +144,12 @@ export const previewSavedToolOutput = (
 export const spillOversizedToolOutput = Effect.fn("McpOutput.spillOversizedToolOutput")(function* (
   tool: string,
   result: McpSchema.CallToolResult,
+  threadId?: string,
 ) {
   if (inlineToolOutputBytes(result) <= MAX_INLINE_TOOL_OUTPUT_BYTES) return result;
   // Toolkit tools encode the same value in text and structuredContent.
   const value = result.structuredContent ?? result.content;
-  const saved = yield* saveFullToolOutput(tool, value);
+  const saved = yield* saveFullToolOutput(tool, value, threadId);
   return saved === undefined ? result : previewSavedToolOutput(result, value, saved);
 });
 
