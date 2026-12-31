@@ -17,7 +17,9 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -31,7 +33,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   antigravityRateModel,
   makeAntigravityUsageCache,
-  readAntigravityUsage,
+  readAntigravityUsageChanged,
 } from "../provider/Drivers/antigravityUsageReader.ts";
 import { CLAUDE_SYNTHETIC_MODEL, claudeUsageFormat } from "../provider/Drivers/claudeUsage.ts";
 import { codexUsageFormat } from "../provider/Drivers/codexUsage.ts";
@@ -52,6 +54,7 @@ import {
   migrateJsonUsageCacheInWorker,
   T4UsageStore,
   USAGE_DB_FILE_NAME,
+  type IngestRemoteMode,
   type IngestRemoteResult,
   type UsageFileMeta,
 } from "./T4UsageStore.ts";
@@ -70,11 +73,19 @@ const DAY_MS = 24 * HOUR_MS;
 const RESPONSE_TTL_MS = 2 * 60 * 1000;
 const RESPONSE_STALE_MS = 30 * 60 * 1000;
 const TRANSCRIPT_READ_CONCURRENCY = 4;
+const AGGREGATE_YIELD_EVERY = 8_000;
+const COMPACT_INITIAL_DELAY_MS = 5_000;
+const COMPACT_TICK_INTERVAL_MS = 2_000;
+const COMPACT_BATCH_FILES = 25;
+const COMPACT_VACUUM_PAGES = 200;
 const MAX_ROLE_TOP_THREADS = 25;
 const MAX_PM_CHILDREN = 100;
 const MAX_ISSUES = 1000;
 const MAX_ISSUE_THREADS = 15;
 const DEFAULT_TIME_ZONE = "America/Los_Angeles";
+const REMOTE_SESSION_BOX_PREFIX = "remote:session-box:";
+
+const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRAILING_UUID_RE =
@@ -361,6 +372,7 @@ export interface ClientAttribution {
   readonly threads: ReadonlyMap<string, ThreadMeta>;
   readonly sessions: ReadonlyMap<string, SessionOwner>;
   readonly claudeAgents: ReadonlyMap<string, string>; // nativeTaskRef -> parent threadId
+  readonly boxOwners?: ReadonlyMap<string, T4Store.T4SessionBoxOwner>;
 }
 
 export interface AttributedFileRecords {
@@ -453,6 +465,77 @@ export function classifyTranscriptFile(
     return { matched: false };
   }
   return { matched: true };
+}
+
+function parseRemoteSessionBoxPath(
+  storedPath: string,
+): { readonly boxId: string; readonly relPath: string } | null {
+  if (!storedPath.startsWith(REMOTE_SESSION_BOX_PREFIX)) return null;
+  const rest = storedPath.slice(REMOTE_SESSION_BOX_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return null;
+  const boxId = rest.slice(0, sep);
+  const relPath = rest
+    .slice(sep + 1)
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "");
+  if (!relPath) return null;
+  return { boxId, relPath };
+}
+
+/**
+ * Attribute a `remote-ingest` file (`remote:session-box:<boxId>:<relPath>`) so remote Claude
+ * subagent transcripts keep `forceSubagentKind: "native"` and unmapped Session Box rows fall
+ * back to their box owner `(threadId, projectId)` instead of `(unassigned)`.
+ */
+export function resolveRemoteIngestAttribution(
+  provider: UsageProviderKind,
+  storedPath: string,
+  attribution: ClientAttribution,
+): Pick<AttributedFileRecords, "fallbackThreadId" | "fallbackProject" | "forceSubagentKind"> {
+  const parsed = parseRemoteSessionBoxPath(storedPath);
+  const relPath = parsed
+    ? parsed.relPath
+    : storedPath
+        .replace(/^remote:/, "")
+        .replaceAll("\\", "/")
+        .replace(/^\/+/, "");
+  const virtualPath = `/${relPath}`;
+  const match = classifyTranscriptFile(provider, virtualPath, attribution);
+
+  let fallbackThreadId: string | null | undefined = match.matched
+    ? match.fallbackThreadId
+    : undefined;
+  let fallbackProject: { readonly id: string; readonly title: string } | null | undefined =
+    match.matched ? match.fallbackProject : undefined;
+  let forceSubagentKind: "native" | "delegated" | null | undefined = match.matched
+    ? match.forceSubagentKind
+    : undefined;
+
+  if (
+    provider === "claude" &&
+    (forceSubagentKind === undefined || forceSubagentKind === null) &&
+    CLAUDE_SUBAGENT_RE.test(virtualPath)
+  ) {
+    forceSubagentKind = "native";
+  }
+
+  if ((fallbackThreadId === undefined || fallbackThreadId === null) && parsed !== null) {
+    const boxOwner = attribution.boxOwners?.get(parsed.boxId);
+    if (boxOwner !== undefined) {
+      fallbackThreadId = boxOwner.threadId;
+      if (fallbackProject === undefined || fallbackProject === null) {
+        const projectTitle = attribution.projects.get(boxOwner.projectId) ?? boxOwner.projectId;
+        fallbackProject = { id: boxOwner.projectId, title: projectTitle };
+      }
+    }
+  }
+
+  return {
+    ...(fallbackThreadId !== undefined ? { fallbackThreadId } : {}),
+    ...(fallbackProject !== undefined ? { fallbackProject } : {}),
+    ...(forceSubagentKind !== undefined ? { forceSubagentKind } : {}),
+  };
 }
 
 /** Read only the first 4 KB of a Codex rollout to extract `session_meta.payload.cwd`. */
@@ -703,6 +786,30 @@ function sharedCodexSessions(files: readonly AttributedFileRecords[]): ReadonlyS
   return shared;
 }
 
+async function sharedCodexSessionsAsync(
+  files: readonly AttributedFileRecords[],
+): Promise<ReadonlySet<string>> {
+  const firstFile = new Map<string, number>();
+  const shared = new Set<string>();
+  let seen = 0;
+  for (const [index, file] of files.entries()) {
+    if (file.provider !== "codex") continue;
+    let prev = "";
+    for (const { sessionId } of file.records) {
+      seen += 1;
+      if (seen % AGGREGATE_YIELD_EVERY === 0) {
+        await yieldToEventLoop();
+      }
+      if (!sessionId || sessionId === prev) continue;
+      prev = sessionId;
+      const first = firstFile.get(sessionId);
+      if (first === undefined) firstFile.set(sessionId, index);
+      else if (first !== index) shared.add(sessionId);
+    }
+  }
+  return shared;
+}
+
 export interface AggregateClientOptions {
   readonly window: ResolvedWindow;
   readonly attribution: ClientAttribution;
@@ -755,12 +862,13 @@ function mapModel(
     : { ...rest, model: mapped, rateModel };
 }
 
-/** Pure aggregation: deduplicates, prices with T3's rate table, and builds Overview + Role + PM + Issue views. */
-export function aggregateClientUsage(options: AggregateClientOptions): T4UsageReport {
+function createClientUsageAggregator(
+  options: AggregateClientOptions,
+  crossFileCodex: ReadonlySet<string>,
+) {
   const { window, attribution, files, rates, priceOverrides, modelAliases } = options;
   const projectFilter = options.projectId?.trim() || null;
 
-  const crossFileCodex = sharedCodexSessions(files);
   const keyed = new Map<string, PendingContribution>();
   const unkeyed: PendingContribution[] = [];
 
@@ -783,86 +891,85 @@ export function aggregateClientUsage(options: AggregateClientOptions): T4UsageRe
     return { slotKey: day, day };
   };
 
-  for (const file of files) {
-    const eventOccurrences = new Map<string, number>();
-    for (const raw of file.records) {
-      if (raw.provider === "claude" && raw.model === CLAUDE_SYNTHETIC_MODEL) continue;
-      const mapped = mapModel(raw, rates, modelAliases);
-      let dedupeKey = mapped.dedupeKey;
-      if (mapped.provider === "codex" && crossFileCodex.has(mapped.sessionId)) {
-        const key = JSON.stringify([
-          mapped.provider,
-          mapped.sessionId,
-          mapped.timestampMs,
-          mapped.model,
-          mapped.totals,
-        ]);
-        const occ = (eventOccurrences.get(key) ?? 0) + 1;
-        eventOccurrences.set(key, occ);
-        dedupeKey = `${key}:${occ}`;
-      }
-
-      if (dedupeKey !== null) {
-        const held = keyed.get(dedupeKey);
-        if (held !== undefined) {
-          if (held.inWindow) held.record = mergeUsageCopies(held.record, mapped);
-          continue;
-        }
-      }
-
-      const placed = placeSlot(mapped.timestampMs);
-      if (placed === null) {
-        // Still claim keyed copies before/outside the window so resumed transcripts aren't counted twice.
-        if (dedupeKey !== null) {
-          keyed.set(dedupeKey, {
-            record: mapped,
-            inWindow: false,
-            slotKey: "",
-            day: "",
-            rootThreadId: null,
-            projectId: "",
-            projectTitle: "",
-            subagentKind: "main",
-          });
-        }
-        continue;
-      }
-
-      const sessionOwner = mapped.sessionId
-        ? attribution.sessions.get(mapped.sessionId)
-        : undefined;
-      const rawThreadId = sessionOwner?.threadId ?? file.fallbackThreadId ?? null;
-      const rootTid = rawThreadId ? rootOwnerThreadId(attribution, rawThreadId) : null;
-      const meta = rootTid ? attribution.threads.get(rootTid) : undefined;
-      const subagentKind: "main" | "native" | "delegated" =
-        file.forceSubagentKind ??
-        (sessionOwner && sessionOwner.subagentKind !== "main"
-          ? sessionOwner.subagentKind
-          : rawThreadId && rootTid && rawThreadId !== rootTid
-            ? "native"
-            : "main");
-
-      const projId = meta?.projectId ?? file.fallbackProject?.id ?? "(unassigned)";
-      const projTitle =
-        meta?.projectTitle ??
-        file.fallbackProject?.title ??
-        attribution.projects.get(projId) ??
-        "(unassigned)";
-
-      const contrib: PendingContribution = {
-        record: mapped,
-        inWindow: true,
-        slotKey: placed.slotKey,
-        day: placed.day,
-        rootThreadId: rootTid,
-        projectId: projId,
-        projectTitle: projTitle,
-        subagentKind,
-      };
-      if (dedupeKey !== null) keyed.set(dedupeKey, contrib);
-      else unkeyed.push(contrib);
+  const ingestRecord = (
+    file: AttributedFileRecords,
+    raw: UsageRecord,
+    eventOccurrences: Map<string, number>,
+  ): void => {
+    if (raw.provider === "claude" && raw.model === CLAUDE_SYNTHETIC_MODEL) return;
+    const mapped = mapModel(raw, rates, modelAliases);
+    let dedupeKey = mapped.dedupeKey;
+    if (mapped.provider === "codex" && crossFileCodex.has(mapped.sessionId)) {
+      const key = JSON.stringify([
+        mapped.provider,
+        mapped.sessionId,
+        mapped.timestampMs,
+        mapped.model,
+        mapped.totals,
+      ]);
+      const occ = (eventOccurrences.get(key) ?? 0) + 1;
+      eventOccurrences.set(key, occ);
+      dedupeKey = `${key}:${occ}`;
     }
-  }
+
+    if (dedupeKey !== null) {
+      const held = keyed.get(dedupeKey);
+      if (held !== undefined) {
+        if (held.inWindow) held.record = mergeUsageCopies(held.record, mapped);
+        return;
+      }
+    }
+
+    const placed = placeSlot(mapped.timestampMs);
+    if (placed === null) {
+      // Still claim keyed copies before/outside the window so resumed transcripts aren't counted twice.
+      if (dedupeKey !== null) {
+        keyed.set(dedupeKey, {
+          record: mapped,
+          inWindow: false,
+          slotKey: "",
+          day: "",
+          rootThreadId: null,
+          projectId: "",
+          projectTitle: "",
+          subagentKind: "main",
+        });
+      }
+      return;
+    }
+
+    const sessionOwner = mapped.sessionId ? attribution.sessions.get(mapped.sessionId) : undefined;
+    const rawThreadId = sessionOwner?.threadId ?? file.fallbackThreadId ?? null;
+    const rootTid = rawThreadId ? rootOwnerThreadId(attribution, rawThreadId) : null;
+    const meta = rootTid ? attribution.threads.get(rootTid) : undefined;
+    const subagentKind: "main" | "native" | "delegated" =
+      file.forceSubagentKind ??
+      (sessionOwner && sessionOwner.subagentKind !== "main"
+        ? sessionOwner.subagentKind
+        : rawThreadId && rootTid && rawThreadId !== rootTid
+          ? "native"
+          : "main");
+
+    const projId = meta?.projectId ?? file.fallbackProject?.id ?? "(unassigned)";
+    const projTitle =
+      meta?.projectTitle ??
+      file.fallbackProject?.title ??
+      attribution.projects.get(projId) ??
+      "(unassigned)";
+
+    const contrib: PendingContribution = {
+      record: mapped,
+      inWindow: true,
+      slotKey: placed.slotKey,
+      day: placed.day,
+      rootThreadId: rootTid,
+      projectId: projId,
+      projectTitle: projTitle,
+      subagentKind,
+    };
+    if (dedupeKey !== null) keyed.set(dedupeKey, contrib);
+    else unkeyed.push(contrib);
+  };
 
   // Mutable accumulators
   const seriesMap = new Map<
@@ -1171,471 +1278,527 @@ export function aggregateClientUsage(options: AggregateClientOptions): T4UsageRe
     }
   };
 
-  for (const c of keyed.values()) consume(c);
-  for (const c of unkeyed) consume(c);
-
-  const makeThreadItem = (tid: string, splitCount?: number): T4UsageThreadItem => {
-    const meta = attribution.threads.get(tid);
-    const tt = threadTotals.get(tid)!;
-    const divisor = splitCount && splitCount > 1 ? splitCount : 1;
-    return {
-      id: tid,
-      title: meta?.title || tid,
-      projectId: meta?.projectId ?? "(unassigned)",
-      projectTitle: meta?.projectTitle ?? "(unassigned)",
-      role: meta?.roleKey ?? "owner",
-      roleTitle: meta?.roleTitle ?? null,
-      costUsd: roundUsd(tt.costUsd / divisor),
-      totalTokens: Math.round(tt.totalTokens / divisor),
-      mainCostUsd: roundUsd(tt.mainCostUsd / divisor),
-      subagentCostUsd: roundUsd(tt.subagentCostUsd / divisor),
-      issues: meta ? meta.issues.map((i) => i.identifier) : [],
-      ...(splitCount && splitCount > 1 ? { splitCount } : {}),
-    };
-  };
-
-  // Spawn tree adjacency: parent -> direct spawned children
-  const childrenByParent = new Map<string, string[]>();
-  for (const meta of attribution.threads.values()) {
-    if (!meta.spawnParent || meta.spawnParent === meta.id) continue;
-    let list = childrenByParent.get(meta.spawnParent);
-    if (!list) {
-      list = [];
-      childrenByParent.set(meta.spawnParent, list);
-    }
-    list.push(meta.id);
-  }
-
-  const descendantsOf = (rootId: string): string[] => {
-    const result: string[] = [];
-    const seen = new Set<string>([rootId]);
-    const queue = [...(childrenByParent.get(rootId) ?? [])];
-    while (queue.length > 0) {
-      const next = queue.shift()!;
-      if (seen.has(next)) continue;
-      seen.add(next);
-      result.push(next);
-      const kids = childrenByParent.get(next);
-      if (kids) queue.push(...kids);
-    }
-    return result;
-  };
-
-  // Roles breakdown
-  const roleMap = new Map<
-    string,
-    {
-      key: string;
-      label: string;
-      group: "owner" | "pm" | "release-manager" | "standing";
-      costUsd: number;
-      totalTokens: number;
-      mainCostUsd: number;
-      mainTokens: number;
-      subagentCostUsd: number;
-      subagentTokens: number;
-      threadIds: string[];
-    }
-  >();
-
-  const ensureRole = (key: string, group: "owner" | "pm" | "release-manager" | "standing") => {
-    let entry = roleMap.get(key);
-    if (!entry) {
-      entry = {
-        key,
-        label: labelForRole(key),
-        group,
-        costUsd: 0,
-        totalTokens: 0,
-        mainCostUsd: 0,
-        mainTokens: 0,
-        subagentCostUsd: 0,
-        subagentTokens: 0,
-        threadIds: [],
+  const finalize = (): T4UsageReport => {
+    const makeThreadItem = (tid: string, splitCount?: number): T4UsageThreadItem => {
+      const meta = attribution.threads.get(tid);
+      const tt = threadTotals.get(tid)!;
+      const divisor = splitCount && splitCount > 1 ? splitCount : 1;
+      return {
+        id: tid,
+        title: meta?.title || tid,
+        projectId: meta?.projectId ?? "(unassigned)",
+        projectTitle: meta?.projectTitle ?? "(unassigned)",
+        role: meta?.roleKey ?? "owner",
+        roleTitle: meta?.roleTitle ?? null,
+        costUsd: roundUsd(tt.costUsd / divisor),
+        totalTokens: Math.round(tt.totalTokens / divisor),
+        mainCostUsd: roundUsd(tt.mainCostUsd / divisor),
+        subagentCostUsd: roundUsd(tt.subagentCostUsd / divisor),
+        issues: meta ? meta.issues.map((i) => i.identifier) : [],
+        ...(splitCount && splitCount > 1 ? { splitCount } : {}),
       };
-      roleMap.set(key, entry);
+    };
+
+    // Spawn tree adjacency: parent -> direct spawned children
+    const childrenByParent = new Map<string, string[]>();
+    for (const meta of attribution.threads.values()) {
+      if (!meta.spawnParent || meta.spawnParent === meta.id) continue;
+      let list = childrenByParent.get(meta.spawnParent);
+      if (!list) {
+        list = [];
+        childrenByParent.set(meta.spawnParent, list);
+      }
+      list.push(meta.id);
     }
-    return entry;
-  };
 
-  for (const [tid, tt] of threadTotals) {
-    const meta = attribution.threads.get(tid);
-    const roleKey = meta?.roleKey ?? "owner";
-    const group = meta?.role ?? "owner";
-    const entry = ensureRole(roleKey, group);
-    entry.costUsd += tt.costUsd;
-    entry.totalTokens += tt.totalTokens;
-    entry.mainCostUsd += tt.mainCostUsd;
-    entry.mainTokens += tt.mainTokens;
-    entry.subagentCostUsd += tt.subagentCostUsd;
-    entry.subagentTokens += tt.subagentTokens;
-    entry.threadIds.push(tid);
-  }
+    const descendantsOf = (rootId: string): string[] => {
+      const result: string[] = [];
+      const seen = new Set<string>([rootId]);
+      const queue = [...(childrenByParent.get(rootId) ?? [])];
+      while (queue.length > 0) {
+        const next = queue.shift()!;
+        if (seen.has(next)) continue;
+        seen.add(next);
+        result.push(next);
+        const kids = childrenByParent.get(next);
+        if (kids) queue.push(...kids);
+      }
+      return result;
+    };
 
-  // Legacy cwd-matched / unlinked Antigravity records without a T3 thread id count under owner so totals match.
-  if (unlinkedThreadlessTokens > 0 || unlinkedThreadlessCost > 0) {
-    const ownerRole = ensureRole("owner", "owner");
-    ownerRole.costUsd += unlinkedThreadlessCost;
-    ownerRole.totalTokens += unlinkedThreadlessTokens;
-    ownerRole.mainCostUsd += unlinkedThreadlessMainCost;
-    ownerRole.subagentCostUsd += unlinkedThreadlessSubCost;
-    // Approximate split for tokens if threadless had subagents (legacy Codex rollouts are main).
-    if (unlinkedThreadlessCost > 0) {
-      const mainFrac = unlinkedThreadlessMainCost / unlinkedThreadlessCost;
-      ownerRole.mainTokens += Math.round(unlinkedThreadlessTokens * mainFrac);
-      ownerRole.subagentTokens += Math.round(unlinkedThreadlessTokens * (1 - mainFrac));
-    } else {
-      ownerRole.mainTokens += unlinkedThreadlessTokens;
+    // Roles breakdown
+    const roleMap = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        group: "owner" | "pm" | "release-manager" | "standing";
+        costUsd: number;
+        totalTokens: number;
+        mainCostUsd: number;
+        mainTokens: number;
+        subagentCostUsd: number;
+        subagentTokens: number;
+        threadIds: string[];
+      }
+    >();
+
+    const ensureRole = (key: string, group: "owner" | "pm" | "release-manager" | "standing") => {
+      let entry = roleMap.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          label: labelForRole(key),
+          group,
+          costUsd: 0,
+          totalTokens: 0,
+          mainCostUsd: 0,
+          mainTokens: 0,
+          subagentCostUsd: 0,
+          subagentTokens: 0,
+          threadIds: [],
+        };
+        roleMap.set(key, entry);
+      }
+      return entry;
+    };
+
+    for (const [tid, tt] of threadTotals) {
+      const meta = attribution.threads.get(tid);
+      const roleKey = meta?.roleKey ?? "owner";
+      const group = meta?.role ?? "owner";
+      const entry = ensureRole(roleKey, group);
+      entry.costUsd += tt.costUsd;
+      entry.totalTokens += tt.totalTokens;
+      entry.mainCostUsd += tt.mainCostUsd;
+      entry.mainTokens += tt.mainTokens;
+      entry.subagentCostUsd += tt.subagentCostUsd;
+      entry.subagentTokens += tt.subagentTokens;
+      entry.threadIds.push(tid);
     }
-  }
 
-  const roles = [...roleMap.values()]
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-    .map((entry) => ({
-      key: entry.key,
-      label: entry.label,
-      group: entry.group,
-      costUsd: roundUsd(entry.costUsd),
-      totalTokens: entry.totalTokens,
-      mainCostUsd: roundUsd(entry.mainCostUsd),
-      mainTokens: entry.mainTokens,
-      subagentCostUsd: roundUsd(entry.subagentCostUsd),
-      subagentTokens: entry.subagentTokens,
-      threads: entry.threadIds.length,
-      topThreads: entry.threadIds
-        .map((tid) => makeThreadItem(tid))
-        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-        .slice(0, MAX_ROLE_TOP_THREADS),
-    }));
-
-  // PM trees (every PM thread that spent tokens itself OR had spawned descendants with spend)
-  const pmTrees: Array<T4UsageReport["pmTrees"][number]> = [];
-  for (const meta of attribution.threads.values()) {
-    if (meta.role !== "pm") continue;
-    const selfTt = threadTotals.get(meta.id);
-    const descIds = descendantsOf(meta.id).filter((id) => threadTotals.has(id));
-    if (!selfTt && descIds.length === 0) continue;
-
-    let childrenCost = 0;
-    let childrenMainCost = 0;
-    let childrenSubCost = 0;
-    let childrenTokens = 0;
-    for (const cid of descIds) {
-      const ctt = threadTotals.get(cid)!;
-      childrenCost += ctt.costUsd;
-      childrenMainCost += ctt.mainCostUsd;
-      childrenSubCost += ctt.subagentCostUsd;
-      childrenTokens += ctt.totalTokens;
+    // Legacy cwd-matched / unlinked Antigravity records without a T3 thread id count under owner so totals match.
+    if (unlinkedThreadlessTokens > 0 || unlinkedThreadlessCost > 0) {
+      const ownerRole = ensureRole("owner", "owner");
+      ownerRole.costUsd += unlinkedThreadlessCost;
+      ownerRole.totalTokens += unlinkedThreadlessTokens;
+      ownerRole.mainCostUsd += unlinkedThreadlessMainCost;
+      ownerRole.subagentCostUsd += unlinkedThreadlessSubCost;
+      // Approximate split for tokens if threadless had subagents (legacy Codex rollouts are main).
+      if (unlinkedThreadlessCost > 0) {
+        const mainFrac = unlinkedThreadlessMainCost / unlinkedThreadlessCost;
+        ownerRole.mainTokens += Math.round(unlinkedThreadlessTokens * mainFrac);
+        ownerRole.subagentTokens += Math.round(unlinkedThreadlessTokens * (1 - mainFrac));
+      } else {
+        ownerRole.mainTokens += unlinkedThreadlessTokens;
+      }
     }
-    const selfCost = selfTt?.costUsd ?? 0;
-    const selfMainCost = selfTt?.mainCostUsd ?? 0;
-    const selfSubCost = selfTt?.subagentCostUsd ?? 0;
-    const selfTok = selfTt?.totalTokens ?? 0;
-    if (selfCost + childrenCost <= 0 && selfTok + childrenTokens <= 0) continue;
 
-    pmTrees.push({
-      id: meta.id,
-      title: meta.title || meta.id,
-      projectId: meta.projectId,
-      projectTitle: meta.projectTitle,
-      issues: meta.issues,
-      selfCostUsd: roundUsd(selfCost),
-      selfMainCostUsd: roundUsd(selfMainCost),
-      selfSubagentCostUsd: roundUsd(selfSubCost),
-      selfTokens: selfTok,
-      childrenCostUsd: roundUsd(childrenCost),
-      childrenMainCostUsd: roundUsd(childrenMainCost),
-      childrenSubagentCostUsd: roundUsd(childrenSubCost),
-      childrenTokens,
-      totalCostUsd: roundUsd(selfCost + childrenCost),
-      totalTokens: selfTok + childrenTokens,
-      childCount: descIds.length,
-      children: descIds
-        .map((cid) => makeThreadItem(cid))
-        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-        .slice(0, MAX_PM_CHILDREN),
-    });
-  }
-  pmTrees.sort((a, b) => b.totalCostUsd - a.totalCostUsd || b.totalTokens - a.totalTokens);
+    const roles = [...roleMap.values()]
+      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+      .map((entry) => ({
+        key: entry.key,
+        label: entry.label,
+        group: entry.group,
+        costUsd: roundUsd(entry.costUsd),
+        totalTokens: entry.totalTokens,
+        mainCostUsd: roundUsd(entry.mainCostUsd),
+        mainTokens: entry.mainTokens,
+        subagentCostUsd: roundUsd(entry.subagentCostUsd),
+        subagentTokens: entry.subagentTokens,
+        threads: entry.threadIds.length,
+        topThreads: entry.threadIds
+          .map((tid) => makeThreadItem(tid))
+          .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+          .slice(0, MAX_ROLE_TOP_THREADS),
+      }));
 
-  // Linear issues breakdown (multi-issue threads split evenly for directCost so direct + unlinked === total)
-  const issueMap = new Map<
-    string,
-    {
-      identifier: string;
-      url: string | null;
-      title: string | null;
-      projectId: string;
-      projectTitle: string;
-      isPm: boolean;
-      directCostUsd: number;
-      directTokens: number;
-      directMainCostUsd: number;
-      directSubagentCostUsd: number;
-      directThreads: Array<{ tid: string; splitCount: number }>;
+    // PM trees (every PM thread that spent tokens itself OR had spawned descendants with spend)
+    const pmTrees: Array<T4UsageReport["pmTrees"][number]> = [];
+    for (const meta of attribution.threads.values()) {
+      if (meta.role !== "pm") continue;
+      const selfTt = threadTotals.get(meta.id);
+      const descIds = descendantsOf(meta.id).filter((id) => threadTotals.has(id));
+      if (!selfTt && descIds.length === 0) continue;
+
+      let childrenCost = 0;
+      let childrenMainCost = 0;
+      let childrenSubCost = 0;
+      let childrenTokens = 0;
+      for (const cid of descIds) {
+        const ctt = threadTotals.get(cid)!;
+        childrenCost += ctt.costUsd;
+        childrenMainCost += ctt.mainCostUsd;
+        childrenSubCost += ctt.subagentCostUsd;
+        childrenTokens += ctt.totalTokens;
+      }
+      const selfCost = selfTt?.costUsd ?? 0;
+      const selfMainCost = selfTt?.mainCostUsd ?? 0;
+      const selfSubCost = selfTt?.subagentCostUsd ?? 0;
+      const selfTok = selfTt?.totalTokens ?? 0;
+      if (selfCost + childrenCost <= 0 && selfTok + childrenTokens <= 0) continue;
+
+      pmTrees.push({
+        id: meta.id,
+        title: meta.title || meta.id,
+        projectId: meta.projectId,
+        projectTitle: meta.projectTitle,
+        issues: meta.issues,
+        selfCostUsd: roundUsd(selfCost),
+        selfMainCostUsd: roundUsd(selfMainCost),
+        selfSubagentCostUsd: roundUsd(selfSubCost),
+        selfTokens: selfTok,
+        childrenCostUsd: roundUsd(childrenCost),
+        childrenMainCostUsd: roundUsd(childrenMainCost),
+        childrenSubagentCostUsd: roundUsd(childrenSubCost),
+        childrenTokens,
+        totalCostUsd: roundUsd(selfCost + childrenCost),
+        totalTokens: selfTok + childrenTokens,
+        childCount: descIds.length,
+        children: descIds
+          .map((cid) => makeThreadItem(cid))
+          .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+          .slice(0, MAX_PM_CHILDREN),
+      });
     }
-  >();
+    pmTrees.sort((a, b) => b.totalCostUsd - a.totalCostUsd || b.totalTokens - a.totalTokens);
 
-  let unlinkedCost = unlinkedThreadlessCost;
-  let unlinkedTokens = unlinkedThreadlessTokens;
-  let unlinkedMainCost = unlinkedThreadlessMainCost;
-  let unlinkedSubCost = unlinkedThreadlessSubCost;
-  let unlinkedThreadCount = 0;
+    // Linear issues breakdown (multi-issue threads split evenly for directCost so direct + unlinked === total)
+    const issueMap = new Map<
+      string,
+      {
+        identifier: string;
+        url: string | null;
+        title: string | null;
+        projectId: string;
+        projectTitle: string;
+        isPm: boolean;
+        directCostUsd: number;
+        directTokens: number;
+        directMainCostUsd: number;
+        directSubagentCostUsd: number;
+        directThreads: Array<{ tid: string; splitCount: number }>;
+      }
+    >();
 
-  for (const [tid, tt] of threadTotals) {
-    const meta = attribution.threads.get(tid);
-    const linked = meta?.issues ?? [];
-    if (linked.length === 0) {
-      unlinkedCost += tt.costUsd;
-      unlinkedTokens += tt.totalTokens;
-      unlinkedMainCost += tt.mainCostUsd;
-      unlinkedSubCost += tt.subagentCostUsd;
-      unlinkedThreadCount += 1;
-      continue;
+    let unlinkedCost = unlinkedThreadlessCost;
+    let unlinkedTokens = unlinkedThreadlessTokens;
+    let unlinkedMainCost = unlinkedThreadlessMainCost;
+    let unlinkedSubCost = unlinkedThreadlessSubCost;
+    let unlinkedThreadCount = 0;
+
+    for (const [tid, tt] of threadTotals) {
+      const meta = attribution.threads.get(tid);
+      const linked = meta?.issues ?? [];
+      if (linked.length === 0) {
+        unlinkedCost += tt.costUsd;
+        unlinkedTokens += tt.totalTokens;
+        unlinkedMainCost += tt.mainCostUsd;
+        unlinkedSubCost += tt.subagentCostUsd;
+        unlinkedThreadCount += 1;
+        continue;
+      }
+      const split = linked.length;
+      for (const iss of linked) {
+        let row = issueMap.get(iss.identifier);
+        if (!row) {
+          row = {
+            identifier: iss.identifier,
+            url: iss.url,
+            title: iss.title,
+            projectId: meta?.projectId ?? "(unassigned)",
+            projectTitle: meta?.projectTitle ?? "(unassigned)",
+            isPm: meta?.role === "pm",
+            directCostUsd: 0,
+            directTokens: 0,
+            directMainCostUsd: 0,
+            directSubagentCostUsd: 0,
+            directThreads: [],
+          };
+          issueMap.set(iss.identifier, row);
+        } else {
+          if (!row.url && iss.url) row.url = iss.url;
+          if (!row.title && iss.title) row.title = iss.title;
+          if (meta?.role === "pm") row.isPm = true;
+        }
+        row.directCostUsd += tt.costUsd / split;
+        row.directTokens += tt.totalTokens / split;
+        row.directMainCostUsd += tt.mainCostUsd / split;
+        row.directSubagentCostUsd += tt.subagentCostUsd / split;
+        row.directThreads.push({ tid, splitCount: split });
+      }
     }
-    const split = linked.length;
-    for (const iss of linked) {
-      let row = issueMap.get(iss.identifier);
-      if (!row) {
-        row = {
+
+    // Also include PM issues that had 0 direct spend in this window if their spawned children spent in this window.
+    for (const pm of pmTrees) {
+      for (const iss of pm.issues) {
+        if (issueMap.has(iss.identifier)) continue;
+        issueMap.set(iss.identifier, {
           identifier: iss.identifier,
           url: iss.url,
           title: iss.title,
-          projectId: meta?.projectId ?? "(unassigned)",
-          projectTitle: meta?.projectTitle ?? "(unassigned)",
-          isPm: meta?.role === "pm",
+          projectId: pm.projectId,
+          projectTitle: pm.projectTitle,
+          isPm: true,
           directCostUsd: 0,
           directTokens: 0,
           directMainCostUsd: 0,
           directSubagentCostUsd: 0,
           directThreads: [],
-        };
-        issueMap.set(iss.identifier, row);
-      } else {
-        if (!row.url && iss.url) row.url = iss.url;
-        if (!row.title && iss.title) row.title = iss.title;
-        if (meta?.role === "pm") row.isPm = true;
+        });
       }
-      row.directCostUsd += tt.costUsd / split;
-      row.directTokens += tt.totalTokens / split;
-      row.directMainCostUsd += tt.mainCostUsd / split;
-      row.directSubagentCostUsd += tt.subagentCostUsd / split;
-      row.directThreads.push({ tid, splitCount: split });
     }
-  }
 
-  // Also include PM issues that had 0 direct spend in this window if their spawned children spent in this window.
-  for (const pm of pmTrees) {
-    for (const iss of pm.issues) {
-      if (issueMap.has(iss.identifier)) continue;
-      issueMap.set(iss.identifier, {
-        identifier: iss.identifier,
-        url: iss.url,
-        title: iss.title,
-        projectId: pm.projectId,
-        projectTitle: pm.projectTitle,
-        isPm: true,
-        directCostUsd: 0,
-        directTokens: 0,
-        directMainCostUsd: 0,
-        directSubagentCostUsd: 0,
-        directThreads: [],
-      });
-    }
-  }
-
-  // Compute rolled-up totals (direct thread(s) + unique spawned descendants with spend).
-  const pmByIssue = new Map<string, string[]>();
-  for (const meta of attribution.threads.values()) {
-    for (const iss of meta.issues) {
-      let list = pmByIssue.get(iss.identifier);
-      if (!list) {
-        list = [];
-        pmByIssue.set(iss.identifier, list);
+    // Compute rolled-up totals (direct thread(s) + unique spawned descendants with spend).
+    const pmByIssue = new Map<string, string[]>();
+    for (const meta of attribution.threads.values()) {
+      for (const iss of meta.issues) {
+        let list = pmByIssue.get(iss.identifier);
+        if (!list) {
+          list = [];
+          pmByIssue.set(iss.identifier, list);
+        }
+        list.push(meta.id);
       }
-      list.push(meta.id);
     }
-  }
 
-  const issues = [...issueMap.values()]
-    .map((row) => {
-      const directSet = new Set(row.directThreads.map((x) => x.tid));
-      const allOwners = pmByIssue.get(row.identifier) ?? [];
-      const extraDesc = new Set<string>();
-      for (const ownerTid of allOwners) {
-        for (const descId of descendantsOf(ownerTid)) {
-          if (!directSet.has(descId) && threadTotals.has(descId)) {
-            extraDesc.add(descId);
+    const issues = [...issueMap.values()]
+      .map((row) => {
+        const directSet = new Set(row.directThreads.map((x) => x.tid));
+        const allOwners = pmByIssue.get(row.identifier) ?? [];
+        const extraDesc = new Set<string>();
+        for (const ownerTid of allOwners) {
+          for (const descId of descendantsOf(ownerTid)) {
+            if (!directSet.has(descId) && threadTotals.has(descId)) {
+              extraDesc.add(descId);
+            }
           }
         }
-      }
-      let extraCost = 0;
-      let extraTok = 0;
-      for (const did of extraDesc) {
-        const dtt = threadTotals.get(did)!;
-        extraCost += dtt.costUsd;
-        extraTok += dtt.totalTokens;
-      }
-      return {
-        identifier: row.identifier,
-        url: row.url,
-        title: row.title,
-        projectId: row.projectId,
-        projectTitle: row.projectTitle,
-        isPm: row.isPm || extraDesc.size > 0,
-        directCostUsd: roundUsd(row.directCostUsd),
-        directTokens: Math.round(row.directTokens),
-        directMainCostUsd: roundUsd(row.directMainCostUsd),
-        directSubagentCostUsd: roundUsd(row.directSubagentCostUsd),
-        rolledUpCostUsd: roundUsd(row.directCostUsd + extraCost),
-        rolledUpTokens: Math.round(row.directTokens + extraTok),
-        threadCount: row.directThreads.length,
-        rolledUpThreadCount: row.directThreads.length + extraDesc.size,
-        threads: row.directThreads
-          .map(({ tid, splitCount }) => makeThreadItem(tid, splitCount))
-          .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-          .slice(0, MAX_ISSUE_THREADS),
-      };
-    })
-    .sort(
-      (a, b) =>
-        Math.max(b.directCostUsd, b.rolledUpCostUsd) -
-          Math.max(a.directCostUsd, a.rolledUpCostUsd) ||
-        Math.max(b.directTokens, b.rolledUpTokens) - Math.max(a.directTokens, a.rolledUpTokens),
-    )
-    .slice(0, MAX_ISSUES);
+        let extraCost = 0;
+        let extraTok = 0;
+        for (const did of extraDesc) {
+          const dtt = threadTotals.get(did)!;
+          extraCost += dtt.costUsd;
+          extraTok += dtt.totalTokens;
+        }
+        return {
+          identifier: row.identifier,
+          url: row.url,
+          title: row.title,
+          projectId: row.projectId,
+          projectTitle: row.projectTitle,
+          isPm: row.isPm || extraDesc.size > 0,
+          directCostUsd: roundUsd(row.directCostUsd),
+          directTokens: Math.round(row.directTokens),
+          directMainCostUsd: roundUsd(row.directMainCostUsd),
+          directSubagentCostUsd: roundUsd(row.directSubagentCostUsd),
+          rolledUpCostUsd: roundUsd(row.directCostUsd + extraCost),
+          rolledUpTokens: Math.round(row.directTokens + extraTok),
+          threadCount: row.directThreads.length,
+          rolledUpThreadCount: row.directThreads.length + extraDesc.size,
+          threads: row.directThreads
+            .map(({ tid, splitCount }) => makeThreadItem(tid, splitCount))
+            .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+            .slice(0, MAX_ISSUE_THREADS),
+        };
+      })
+      .sort(
+        (a, b) =>
+          Math.max(b.directCostUsd, b.rolledUpCostUsd) -
+            Math.max(a.directCostUsd, a.rolledUpCostUsd) ||
+          Math.max(b.directTokens, b.rolledUpTokens) - Math.max(a.directTokens, a.rolledUpTokens),
+      )
+      .slice(0, MAX_ISSUES);
 
-  const claudeFiles = files.filter((f) => f.provider === "claude").length;
-  const codexFiles = files.filter((f) => f.provider === "codex").length;
-  const antigravityFiles = files.filter((f) => f.provider === "antigravity").length;
+    const claudeFiles = files.filter((f) => f.provider === "claude").length;
+    const codexFiles = files.filter((f) => f.provider === "codex").length;
+    const antigravityFiles = files.filter((f) => f.provider === "antigravity").length;
 
-  const totalTokens = uncachedInputTokens + cachedInputTokens + cacheCreationTokens + outputTokens;
+    const totalTokens =
+      uncachedInputTokens + cachedInputTokens + cacheCreationTokens + outputTokens;
 
-  return {
-    readAt: options.readAt,
-    timeZone: window.timeZone,
-    days: window.days,
-    resolution: window.resolution,
-    sinceDay: window.sinceDay,
-    untilDay: window.untilDay,
-    ...(window.sinceTime ? { sinceTime: window.sinceTime } : {}),
-    ...(window.untilTime ? { untilTime: window.untilTime } : {}),
-    projectId: projectFilter,
-    scanDurationMs: options.scanDurationMs,
-    cached: options.cached,
-    pricing: options.pricing,
-    totals: {
-      costUsd: roundUsd(costUsd),
-      cacheSavingsUsd: roundUsd(savingsUsd),
-      totalTokens,
-      uncachedInputTokens,
-      cachedInputTokens,
-      cacheCreationTokens,
-      outputTokens,
-      reasoningTokens,
-      records,
-      unpricedRecords,
-      unpricedTokens,
-      sessions: totalSessions.size,
-      threads: totalThreads.size,
-      activeDays: activeDaySet.size,
-      mainCostUsd: roundUsd(mainCostUsd),
-      mainTokens,
-      subagentCostUsd: roundUsd(subagentCostUsd),
-      subagentTokens,
-      nativeSubagentCostUsd: roundUsd(nativeSubagentCostUsd),
-      nativeSubagentTokens,
-      delegatedSubagentCostUsd: roundUsd(delegatedSubagentCostUsd),
-      delegatedSubagentTokens,
-      categoryCost: roundCat(totalCat),
-    },
-    series: window.slots.map((slot) => {
-      const s = seriesMap.get(slot.key)!;
-      const byProvider: Record<string, { costUsd: number; totalTokens: number }> = {};
-      for (const [pk, pv] of s.byProvider) {
-        byProvider[pk] = { costUsd: roundUsd(pv.costUsd), totalTokens: pv.totalTokens };
-      }
-      return {
-        key: slot.key,
-        day: s.day,
-        costUsd: roundUsd(s.costUsd),
-        totalTokens: s.totalTokens,
-        byProvider,
-      };
-    }),
-    providers: [...providerMap.entries()]
-      .sort((a, b) => b[1].costUsd - a[1].costUsd || b[1].totalTokens - a[1].totalTokens)
-      .map(([provider, p]) => ({
-        provider,
-        costUsd: roundUsd(p.costUsd),
-        cacheSavingsUsd: roundUsd(p.cacheSavingsUsd),
-        totalTokens: p.totalTokens,
-        uncachedInputTokens: p.uncachedInputTokens,
-        cachedInputTokens: p.cachedInputTokens,
-        cacheCreationTokens: p.cacheCreationTokens,
-        outputTokens: p.outputTokens,
-        reasoningTokens: p.reasoningTokens,
-        records: p.records,
-        unpricedRecords: p.unpricedRecords,
-        unpricedTokens: p.unpricedTokens,
-        sessions: p.sessions.size,
-        categoryCost: roundCat(p.categoryCost),
-      })),
-    models: [...modelMap.values()]
-      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-      .map((m) => ({
-        provider: m.provider,
-        model: m.model,
-        costUsd: roundUsd(m.costUsd),
-        cacheSavingsUsd: roundUsd(m.cacheSavingsUsd),
-        totalTokens: m.totalTokens,
-        uncachedInputTokens: m.uncachedInputTokens,
-        cachedInputTokens: m.cachedInputTokens,
-        cacheCreationTokens: m.cacheCreationTokens,
-        outputTokens: m.outputTokens,
-        reasoningTokens: m.reasoningTokens,
-        records: m.records,
-        unpricedRecords: m.unpricedRecords,
-        unpricedTokens: m.unpricedTokens,
-        categoryCost: roundCat(m.categoryCost),
-      })),
-    projects: [...projectMap.values()]
-      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-      .map((proj) => {
+    return {
+      readAt: options.readAt,
+      timeZone: window.timeZone,
+      days: window.days,
+      resolution: window.resolution,
+      sinceDay: window.sinceDay,
+      untilDay: window.untilDay,
+      ...(window.sinceTime ? { sinceTime: window.sinceTime } : {}),
+      ...(window.untilTime ? { untilTime: window.untilTime } : {}),
+      projectId: projectFilter,
+      scanDurationMs: options.scanDurationMs,
+      cached: options.cached,
+      pricing: options.pricing,
+      totals: {
+        costUsd: roundUsd(costUsd),
+        cacheSavingsUsd: roundUsd(savingsUsd),
+        totalTokens,
+        uncachedInputTokens,
+        cachedInputTokens,
+        cacheCreationTokens,
+        outputTokens,
+        reasoningTokens,
+        records,
+        unpricedRecords,
+        unpricedTokens,
+        sessions: totalSessions.size,
+        threads: totalThreads.size,
+        activeDays: activeDaySet.size,
+        mainCostUsd: roundUsd(mainCostUsd),
+        mainTokens,
+        subagentCostUsd: roundUsd(subagentCostUsd),
+        subagentTokens,
+        nativeSubagentCostUsd: roundUsd(nativeSubagentCostUsd),
+        nativeSubagentTokens,
+        delegatedSubagentCostUsd: roundUsd(delegatedSubagentCostUsd),
+        delegatedSubagentTokens,
+        categoryCost: roundCat(totalCat),
+      },
+      series: window.slots.map((slot) => {
+        const s = seriesMap.get(slot.key)!;
         const byProvider: Record<string, { costUsd: number; totalTokens: number }> = {};
-        for (const [pk, pv] of proj.byProvider) {
+        for (const [pk, pv] of s.byProvider) {
           byProvider[pk] = { costUsd: roundUsd(pv.costUsd), totalTokens: pv.totalTokens };
         }
         return {
-          id: proj.id,
-          title: proj.title,
-          costUsd: roundUsd(proj.costUsd),
-          totalTokens: proj.totalTokens,
-          mainCostUsd: roundUsd(proj.mainCostUsd),
-          subagentCostUsd: roundUsd(proj.subagentCostUsd),
-          threads: proj.threads.size,
+          key: slot.key,
+          day: s.day,
+          costUsd: roundUsd(s.costUsd),
+          totalTokens: s.totalTokens,
           byProvider,
         };
       }),
-    roles,
-    pmTrees,
-    issues,
-    unlinkedIssues: {
-      costUsd: roundUsd(unlinkedCost),
-      totalTokens: Math.round(unlinkedTokens),
-      mainCostUsd: roundUsd(unlinkedMainCost),
-      subagentCostUsd: roundUsd(unlinkedSubCost),
-      threadCount: unlinkedThreadCount,
-    },
-    sources: {
-      scannedFiles: files.length,
-      claudeFiles,
-      codexFiles,
-      antigravityFiles,
-      legacyCwdMatches: options.legacyCwdMatches ?? 0,
-      unattributedRecords,
-    },
+      providers: [...providerMap.entries()]
+        .sort((a, b) => b[1].costUsd - a[1].costUsd || b[1].totalTokens - a[1].totalTokens)
+        .map(([provider, p]) => ({
+          provider,
+          costUsd: roundUsd(p.costUsd),
+          cacheSavingsUsd: roundUsd(p.cacheSavingsUsd),
+          totalTokens: p.totalTokens,
+          uncachedInputTokens: p.uncachedInputTokens,
+          cachedInputTokens: p.cachedInputTokens,
+          cacheCreationTokens: p.cacheCreationTokens,
+          outputTokens: p.outputTokens,
+          reasoningTokens: p.reasoningTokens,
+          records: p.records,
+          unpricedRecords: p.unpricedRecords,
+          unpricedTokens: p.unpricedTokens,
+          sessions: p.sessions.size,
+          categoryCost: roundCat(p.categoryCost),
+        })),
+      models: [...modelMap.values()]
+        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+        .map((m) => ({
+          provider: m.provider,
+          model: m.model,
+          costUsd: roundUsd(m.costUsd),
+          cacheSavingsUsd: roundUsd(m.cacheSavingsUsd),
+          totalTokens: m.totalTokens,
+          uncachedInputTokens: m.uncachedInputTokens,
+          cachedInputTokens: m.cachedInputTokens,
+          cacheCreationTokens: m.cacheCreationTokens,
+          outputTokens: m.outputTokens,
+          reasoningTokens: m.reasoningTokens,
+          records: m.records,
+          unpricedRecords: m.unpricedRecords,
+          unpricedTokens: m.unpricedTokens,
+          categoryCost: roundCat(m.categoryCost),
+        })),
+      projects: [...projectMap.values()]
+        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+        .map((proj) => {
+          const byProvider: Record<string, { costUsd: number; totalTokens: number }> = {};
+          for (const [pk, pv] of proj.byProvider) {
+            byProvider[pk] = { costUsd: roundUsd(pv.costUsd), totalTokens: pv.totalTokens };
+          }
+          return {
+            id: proj.id,
+            title: proj.title,
+            costUsd: roundUsd(proj.costUsd),
+            totalTokens: proj.totalTokens,
+            mainCostUsd: roundUsd(proj.mainCostUsd),
+            subagentCostUsd: roundUsd(proj.subagentCostUsd),
+            threads: proj.threads.size,
+            byProvider,
+          };
+        }),
+      roles,
+      pmTrees,
+      issues,
+      unlinkedIssues: {
+        costUsd: roundUsd(unlinkedCost),
+        totalTokens: Math.round(unlinkedTokens),
+        mainCostUsd: roundUsd(unlinkedMainCost),
+        subagentCostUsd: roundUsd(unlinkedSubCost),
+        threadCount: unlinkedThreadCount,
+      },
+      sources: {
+        scannedFiles: files.length,
+        claudeFiles,
+        codexFiles,
+        antigravityFiles,
+        legacyCwdMatches: options.legacyCwdMatches ?? 0,
+        unattributedRecords,
+      },
+    };
   };
+
+  return { keyed, unkeyed, ingestRecord, consume, finalize };
+}
+
+/** Pure aggregation: deduplicates, prices with T3's rate table, and builds Overview + Role + PM + Issue views. */
+export function aggregateClientUsage(options: AggregateClientOptions): T4UsageReport {
+  const crossFileCodex = sharedCodexSessions(options.files);
+  const agg = createClientUsageAggregator(options, crossFileCodex);
+  for (const file of options.files) {
+    const eventOccurrences = new Map<string, number>();
+    for (const raw of file.records) {
+      agg.ingestRecord(file, raw, eventOccurrences);
+    }
+  }
+  for (const c of agg.keyed.values()) agg.consume(c);
+  for (const c of agg.unkeyed) agg.consume(c);
+  return agg.finalize();
+}
+
+/**
+ * Chunked async variant of `aggregateClientUsage` that yields with `setImmediate` every
+ * `AGGREGATE_YIELD_EVERY` records across Codex session discovery, dedupe, and pricing/consume
+ * loops so large ledgers never freeze the event loop. Output is identical to `aggregateClientUsage`.
+ */
+export async function aggregateClientUsageAsync(
+  options: AggregateClientOptions,
+): Promise<T4UsageReport> {
+  const crossFileCodex = await sharedCodexSessionsAsync(options.files);
+  const agg = createClientUsageAggregator(options, crossFileCodex);
+  let processed = 0;
+  for (const file of options.files) {
+    const eventOccurrences = new Map<string, number>();
+    for (const raw of file.records) {
+      agg.ingestRecord(file, raw, eventOccurrences);
+      processed += 1;
+      if (processed % AGGREGATE_YIELD_EVERY === 0) {
+        await yieldToEventLoop();
+      }
+    }
+  }
+  let consumed = 0;
+  for (const c of agg.keyed.values()) {
+    agg.consume(c);
+    consumed += 1;
+    if (consumed % AGGREGATE_YIELD_EVERY === 0) {
+      await yieldToEventLoop();
+    }
+  }
+  for (const c of agg.unkeyed) {
+    agg.consume(c);
+    consumed += 1;
+    if (consumed % AGGREGATE_YIELD_EVERY === 0) {
+      await yieldToEventLoop();
+    }
+  }
+  return agg.finalize();
 }
 
 const RatesCacheFile = Schema.Struct({
@@ -1653,6 +1816,11 @@ const FORMATS: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>> = 
   ["codex", codexUsageFormat],
 ]);
 
+class T4UsageCompactionError extends Schema.TaggedError<T4UsageCompactionError>()(
+  "T4UsageCompactionError",
+  { cause: Schema.Defect() },
+) {}
+
 export class T4UsageMigrationError extends Schema.TaggedError<T4UsageMigrationError>()(
   "T4UsageMigrationError",
   { cause: Schema.Defect() },
@@ -1662,6 +1830,7 @@ export interface IngestUsageInput {
   readonly sourceKey: string;
   readonly provider: "claude" | "codex" | "antigravity";
   readonly records: readonly UsageRecord[];
+  readonly mode?: IngestRemoteMode;
 }
 
 export class T4Usage extends Context.Service<
@@ -1692,16 +1861,66 @@ const make = Effect.gen(function* () {
   const sharedUpstreamCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
 
   let usageStore: T4UsageStore | null = null;
+  let compactorFiber: Fiber.Fiber<void> | null = null;
   let upstreamSeedChecked = false;
   const antigravityCache = makeAntigravityUsageCache();
   const storeLoadLock = yield* Semaphore.make(1);
   const syncLock = yield* Semaphore.make(1);
   yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
+      const fiber = compactorFiber;
+      compactorFiber = null;
+      if (fiber !== null) {
+        yield* Fiber.interrupt(fiber);
+      }
       usageStore?.close();
       usageStore = null;
     }),
   );
+
+  const maybeStartCompactor = Effect.fn("T4Usage.maybeStartCompactor")(function* (
+    activeStore: T4UsageStore,
+  ) {
+    if (compactorFiber !== null || activeStore.isDedupeCompactionDone()) return;
+    compactorFiber = yield* Effect.gen(function* () {
+      yield* Effect.sleep(Duration.millis(COMPACT_INITIAL_DELAY_MS));
+      while (true) {
+        const step = yield* Effect.tryPromise({
+          try: (signal) =>
+            activeStore.compactDuplicatesBatchAsync({
+              maxFiles: COMPACT_BATCH_FILES,
+              vacuumPages: COMPACT_VACUUM_PAGES,
+              signal,
+            }),
+          catch: (cause) => new T4UsageCompactionError({ cause }),
+        }).pipe(
+          Effect.catchTags({
+            T4UsageCompactionError: (error) =>
+              Effect.logWarning("t4: background usage dedupe compaction paused", {
+                cause: error.cause,
+              }).pipe(
+                Effect.as({
+                  done: true,
+                  filesScanned: 0,
+                  filesCompacted: 0,
+                  rowsRemoved: 0,
+                  vacuumed: false,
+                }),
+              ),
+          }),
+        );
+        if (step.done) break;
+        yield* Effect.sleep(Duration.millis(COMPACT_TICK_INTERVAL_MS));
+      }
+    }).pipe(
+      Effect.onExit(() =>
+        Effect.sync(() => {
+          compactorFiber = null;
+        }),
+      ),
+      Effect.forkDetach,
+    );
+  });
 
   let rates: RateTable = new Map();
   let ratesFetchedAtMs: number | null = null;
@@ -1798,6 +2017,7 @@ const make = Effect.gen(function* () {
       givenRoles,
       spawnParents,
       issueLinks,
+      boxOwners,
     ] = yield* Effect.all([
       sql<{
         readonly project_id: string;
@@ -1866,6 +2086,9 @@ const make = Effect.gen(function* () {
       store.threadRoles().pipe(Effect.orElseSucceed(() => new Map<string, "pm" | "owner">())),
       store.spawnParents().pipe(Effect.orElseSucceed(() => new Map<string, string>())),
       store.issueLinks().pipe(Effect.orElseSucceed(() => [])),
+      store
+        .sessionBoxOwners()
+        .pipe(Effect.orElseSucceed(() => new Map<string, T4Store.T4SessionBoxOwner>())),
     ]);
 
     const projects = new Map<string, string>();
@@ -2024,6 +2247,7 @@ const make = Effect.gen(function* () {
       threads,
       sessions,
       claudeAgents,
+      boxOwners,
     } satisfies ClientAttribution;
   });
 
@@ -2068,6 +2292,7 @@ const make = Effect.gen(function* () {
           }
           usageStore = new T4UsageStore(usageDbPath);
         }
+        yield* maybeStartCompactor(usageStore);
 
         if (attribution !== undefined && !upstreamSeedChecked) {
           upstreamSeedChecked = true;
@@ -2284,33 +2509,8 @@ const make = Effect.gen(function* () {
       });
 
     // 2. Scan THIS client's Antigravity profile conversation DBs and persist into t4-usage.sqlite.
-    const statAntigravityDb = (filePath: string) => {
-      try {
-        const st = NodeFS.statSync(filePath);
-        const mainPart = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-        let walPart = "-";
-        let effectiveSize = st.size;
-        let effectiveMtimeMs = st.mtimeMs;
-        try {
-          const wal = NodeFS.statSync(`${filePath}-wal`);
-          if (wal.size > 0) {
-            walPart = `${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
-            effectiveSize += wal.size;
-            if (wal.mtimeMs > effectiveMtimeMs) effectiveMtimeMs = wal.mtimeMs;
-          }
-        } catch {
-          // No WAL sidecar yet.
-        }
-        return {
-          fingerprint: `${mainPart}/${walPart}`,
-          size: effectiveSize,
-          mtimeMs: effectiveMtimeMs,
-        };
-      } catch {
-        return null;
-      }
-    };
-
+    // Compare on-disk (main + wal) fingerprints against t4-usage.sqlite BEFORE opening any `.db`
+    // so cold restarts after reboot/deploy skip decoding unchanged DBs completely.
     const scanAntigravity = Effect.gen(function* () {
       const profilesDir = path.join(config.stateDir, "providers", "antigravity");
       const profiles = yield* fileSystem
@@ -2322,47 +2522,66 @@ const make = Effect.gen(function* () {
         if (NodeFS.existsSync(conv)) convDirs.add(conv);
       }
       if (convDirs.size === 0) return;
+      const existingByPath = new Map(
+        activeStore.listFiles("antigravity").map((entry) => [entry.path, entry] as const),
+      );
       // Read full per-conversation DB history (sinceMs = 0) so a short window query never
       // overwrites older rows in t4-usage.sqlite.
-      const result = yield* readAntigravityUsage([...convDirs], 0, antigravityCache).pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.catchCause(() => Effect.succeed({ files: [], errors: [] })),
-      );
-      yield* Effect.sync(() => {
-        for (const file of result.files) {
-          if (file.records.length === 0) continue;
-          const statted = statAntigravityDb(file.path);
-          let size = statted?.size ?? 0;
-          let mtimeMs = statted?.mtimeMs ?? 0;
-          if (statted === null) {
-            for (const rec of file.records) {
-              if (rec.timestampMs > mtimeMs) mtimeMs = rec.timestampMs;
-            }
-          }
-          const existing = activeStore.getFile(file.path);
-          if (
-            statted !== null &&
+      const result = yield* readAntigravityUsageChanged(
+        [...convDirs],
+        0,
+        (entry) => {
+          const existing = existingByPath.get(entry.path);
+          return Boolean(
             existing &&
             existing.origin === "local-scan" &&
             existing.provider === "antigravity" &&
-            existing.fileId === statted.fingerprint
-          ) {
-            continue;
-          }
+            existing.fileId === entry.fingerprint,
+          );
+        },
+        antigravityCache,
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.catchCause(() =>
+          Effect.succeed({ files: [], emptyFiles: [], skipped: 0, errors: [] }),
+        ),
+      );
+      yield* Effect.sync(() => {
+        for (const file of result.files) {
           activeStore.replaceFileRecords({
             path: file.path,
             provider: "antigravity",
-            size,
-            mtimeMs,
+            size: file.size,
+            mtimeMs: file.mtimeMs,
             position: {
-              ...(statted !== null ? { fileId: statted.fingerprint } : {}),
-              resumeOffset: size,
+              fileId: file.fingerprint,
+              resumeOffset: file.size,
               guardLength: 0,
               guardHash: 0,
               state: null,
             },
             records: file.records,
+            tailRecords: [],
+            malformedRecords: [],
+            origin: "local-scan",
+            nowIso,
+          });
+        }
+        for (const empty of result.emptyFiles) {
+          activeStore.replaceFileRecords({
+            path: empty.path,
+            provider: "antigravity",
+            size: empty.size,
+            mtimeMs: empty.mtimeMs,
+            position: {
+              fileId: empty.fingerprint,
+              resumeOffset: empty.size,
+              guardLength: 0,
+              guardHash: 0,
+              state: null,
+            },
+            records: [],
             tailRecords: [],
             malformedRecords: [],
             origin: "local-scan",
@@ -2393,10 +2612,16 @@ const make = Effect.gen(function* () {
     for (const stored of storedFiles) {
       if (stored.records.length === 0) continue;
       if (stored.origin === "remote-ingest") {
+        const remoteAttribution = resolveRemoteIngestAttribution(
+          stored.provider,
+          stored.path,
+          attribution,
+        );
         attributedFiles.push({
           provider: stored.provider,
           filePath: stored.path,
           records: stored.records,
+          ...remoteAttribution,
         });
         continue;
       }
@@ -2447,22 +2672,34 @@ const make = Effect.gen(function* () {
       });
     }
 
-    // Refresh LiteLLM rates once if an unlisted model appeared.
+    // Refresh LiteLLM rates once if an unlisted model appeared (yielding on large ledgers).
     const priceOverrides = settings
       ? createOverrideRateTable(settings.usagePriceOverrides)
       : undefined;
     const modelAliases = settings ? resolveModelAliases(settings.usageModelAliases) : undefined;
-    const unlisted: string[] = [];
-    for (const file of attributedFiles) {
-      for (const rec of file.records) {
-        const mapped = mapModel(rec, rates, modelAliases);
-        if (priceOverrides?.has(mapped.model.trim())) continue;
-        const key = mapped.rateModel ?? mapped.model;
-        if (!checkedUnlisted.has(key) && isUnlistedModel(rates, key)) {
-          unlisted.push(key);
+    const unlisted = yield* Effect.promise(async () => {
+      const found = new Set<string>();
+      const seenRaw = new Set<string>();
+      let scanned = 0;
+      for (const file of attributedFiles) {
+        for (const rec of file.records) {
+          scanned += 1;
+          if (scanned % AGGREGATE_YIELD_EVERY === 0) {
+            await yieldToEventLoop();
+          }
+          const rawKey = `${rec.provider}\0${rec.model}\0${rec.rateModel ?? ""}`;
+          if (seenRaw.has(rawKey)) continue;
+          seenRaw.add(rawKey);
+          const mapped = mapModel(rec, rates, modelAliases);
+          if (priceOverrides?.has(mapped.model.trim())) continue;
+          const key = mapped.rateModel ?? mapped.model;
+          if (!checkedUnlisted.has(key) && isUnlistedModel(rates, key)) {
+            found.add(key);
+          }
         }
       }
-    }
+      return [...found];
+    });
     if (unlisted.length > 0) {
       yield* ensureRates(true);
       const now = yield* Clock.currentTimeMillis;
@@ -2473,20 +2710,22 @@ const make = Effect.gen(function* () {
 
     const finishedMs = yield* Clock.currentTimeMillis;
     const readAt = DateTime.formatIso(yield* DateTime.now);
-    return aggregateClientUsage({
-      window,
-      attribution,
-      files: attributedFiles,
-      rates,
-      ...(priceOverrides ? { priceOverrides } : {}),
-      ...(modelAliases ? { modelAliases } : {}),
-      projectId: input.projectId ?? null,
-      pricing: pricingInfo(),
-      scanDurationMs: Math.max(0, finishedMs - startedMs),
-      readAt,
-      cached: false,
-      legacyCwdMatches,
-    });
+    return yield* Effect.promise(() =>
+      aggregateClientUsageAsync({
+        window,
+        attribution,
+        files: attributedFiles,
+        rates,
+        ...(priceOverrides ? { priceOverrides } : {}),
+        ...(modelAliases ? { modelAliases } : {}),
+        projectId: input.projectId ?? null,
+        pricing: pricingInfo(),
+        scanDurationMs: Math.max(0, finishedMs - startedMs),
+        readAt,
+        cached: false,
+        legacyCwdMatches,
+      }),
+    );
   });
 
   const runSingleFlight = (key: string, input: UsageQueryInput, window: ResolvedWindow) =>
@@ -2550,15 +2789,14 @@ const make = Effect.gen(function* () {
     const activeStore = yield* ensureStoreOpen();
     const nowMs = yield* Clock.currentTimeMillis;
     const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-    const result = activeStore.ingestRemoteRecords({
+    return activeStore.ingestRemoteRecords({
       sourceKey: input.sourceKey,
       provider: input.provider,
       records: input.records,
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
       nowIso,
       nowMs,
     });
-    responseCache.clear();
-    return result;
   });
 
   return T4Usage.of({ readUsage, ingestUsage });

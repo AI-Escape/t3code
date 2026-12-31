@@ -10,6 +10,7 @@ import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import { initialCodexScanState } from "../provider/Drivers/codexUsage.ts";
 import { makeScanCacheWriter, type ScanCache } from "../usage/usageScanCache.ts";
 import {
+  DEDUPE_COMPACTED_META_KEY,
   LEGACY_SCOPED_CACHE_FILE_NAME,
   migrateJsonUsageCacheInWorker,
   T4UsageStore,
@@ -570,6 +571,433 @@ describe("T4UsageStore", () => {
         expect(asyncRows[0]!.records.map((r) => r.dedupeKey)).toEqual(["w2", "w3"]);
       } finally {
         store.close();
+      }
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("collapses duplicate dedupeKey copies on replaceFileRecords and updates in place on appendFileRecords", () => {
+    const dir = makeTempDir();
+    try {
+      const dbPath = NodePath.join(dir, USAGE_DB_FILE_NAME);
+      const store = new T4UsageStore(dbPath);
+      try {
+        const localPath = "/claude/streaming.jsonl";
+        const ts = Date.parse("2026-12-25T10:00:00Z");
+        store.replaceFileRecords({
+          path: localPath,
+          provider: "claude",
+          size: 400,
+          mtimeMs: ts,
+          position: { resumeOffset: 400, guardLength: 16, guardHash: 11, state: null },
+          records: [
+            sampleRecord({
+              dedupeKey: "msg-1:req-1",
+              timestampMs: ts,
+              totals: {
+                uncachedInputTokens: 1_000,
+                cachedInputTokens: 2_000,
+                cacheCreationTokens: 0,
+                outputTokens: 50,
+                reasoningTokens: 0,
+              },
+            }),
+            sampleRecord({
+              dedupeKey: "msg-1:req-1",
+              timestampMs: ts + 500,
+              totals: {
+                uncachedInputTokens: 1_000,
+                cachedInputTokens: 2_000,
+                cacheCreationTokens: 0,
+                outputTokens: 250,
+                reasoningTokens: 0,
+              },
+            }),
+          ],
+          tailRecords: [],
+          malformedRecords: [],
+          nowIso: "2026-12-25T10:00:01.000Z",
+        });
+
+        const afterReplace = store.readFileRecords(localPath);
+        expect(afterReplace.records).toHaveLength(1);
+        expect(afterReplace.records[0]!.totals.outputTokens).toBe(250);
+        // Preserves first copy's timestampMs while taking max outputTokens.
+        expect(afterReplace.records[0]!.timestampMs).toBe(ts);
+
+        const raw = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+        let initialRowId: number;
+        try {
+          initialRowId = (
+            raw.prepare("SELECT id FROM usage_records WHERE source_path = ?").get(localPath) as {
+              id: number;
+            }
+          ).id;
+        } finally {
+          raw.close();
+        }
+
+        // Incremental append with the same dedupeKey and larger outputTokens updates in place.
+        const appended = store.appendFileRecords({
+          path: localPath,
+          provider: "claude",
+          size: 800,
+          mtimeMs: ts + 2_000,
+          position: { resumeOffset: 800, guardLength: 16, guardHash: 22, state: null },
+          appendedRecords: [
+            sampleRecord({
+              dedupeKey: "msg-1:req-1",
+              timestampMs: ts + 1_000,
+              totals: {
+                uncachedInputTokens: 1_000,
+                cachedInputTokens: 2_000,
+                cacheCreationTokens: 0,
+                outputTokens: 600,
+                reasoningTokens: 0,
+              },
+            }),
+            sampleRecord({
+              dedupeKey: "msg-2:req-2",
+              timestampMs: ts + 2_000,
+              totals: {
+                uncachedInputTokens: 500,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 100,
+                reasoningTokens: 0,
+              },
+            }),
+          ],
+          tailRecords: [],
+          malformedRecords: [],
+          expectedByteOffset: 400,
+          nowIso: "2026-12-25T10:00:02.000Z",
+        });
+        expect(appended).toBe(true);
+        const afterAppend = store.readFileRecords(localPath);
+        expect(afterAppend.records).toHaveLength(2);
+        expect(afterAppend.records[0]!.dedupeKey).toBe("msg-1:req-1");
+        expect(afterAppend.records[0]!.totals.outputTokens).toBe(600);
+        expect(afterAppend.records[1]!.dedupeKey).toBe("msg-2:req-2");
+
+        const verify = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const updatedRowId = (
+            verify
+              .prepare(
+                "SELECT id FROM usage_records WHERE source_path = ? AND dedupe_key = 'msg-1:req-1'",
+              )
+              .get(localPath) as { id: number }
+          ).id;
+          expect(updatedRowId).toBe(initialRowId);
+        } finally {
+          verify.close();
+        }
+      } finally {
+        store.close();
+      }
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("smart-diffs remote replace ingests without deleting unchanged rows and supports append delta mode", () => {
+    const dir = makeTempDir();
+    try {
+      const dbPath = NodePath.join(dir, USAGE_DB_FILE_NAME);
+      const store = new T4UsageStore(dbPath);
+      try {
+        const ts = Date.parse("2026-12-26T12:00:00Z");
+        const k1 = sampleRecord({
+          provider: "claude",
+          timestampMs: ts,
+          dedupeKey: "rem-k1",
+          totals: {
+            uncachedInputTokens: 1_000,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 100,
+            reasoningTokens: 0,
+          },
+        });
+        const k2 = sampleRecord({
+          provider: "claude",
+          timestampMs: ts + 1_000,
+          dedupeKey: "rem-k2",
+          totals: {
+            uncachedInputTokens: 2_000,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 200,
+            reasoningTokens: 0,
+          },
+        });
+
+        const first = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.claude/projects/p/s.jsonl",
+          provider: "claude",
+          records: [k1, k1, k2],
+          nowIso: "2026-12-26T12:01:00.000Z",
+          nowMs: ts + 60_000,
+        });
+        expect(first.inserted).toBe(2);
+
+        const inspectIds = (sourcePath: string) => {
+          const raw = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+          try {
+            const rows = raw
+              .prepare(
+                "SELECT id, dedupe_key, output_tokens FROM usage_records WHERE source_path = ? ORDER BY id ASC",
+              )
+              .all(sourcePath) as Array<{
+              id: number;
+              dedupe_key: string | null;
+              output_tokens: number;
+            }>;
+            const seq = (
+              raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'usage_records'").get() as {
+                seq: number;
+              }
+            ).seq;
+            return { rows, seq };
+          } finally {
+            raw.close();
+          }
+        };
+
+        const sp = first.sourcePath;
+        const beforeNoop = inspectIds(sp);
+        expect(beforeNoop.rows).toHaveLength(2);
+
+        // Identical re-POST skips SQLite writes completely (updated_at, row IDs, and sqlite_sequence unchanged).
+        const noop = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.claude/projects/p/s.jsonl",
+          provider: "claude",
+          records: [k1, k2],
+          nowIso: "2026-12-26T12:02:00.000Z",
+          nowMs: ts + 120_000,
+        });
+        expect(noop.inserted).toBe(0);
+        expect(store.getFile(sp)?.updatedAt).toBe("2026-12-26T12:01:00.000Z");
+        expect(inspectIds(sp)).toEqual(beforeNoop);
+
+        // Changing k2 and adding k3 updates k2 in place, leaves k1 untouched, inserts only k3.
+        const k2Updated = sampleRecord({
+          ...k2,
+          totals: { ...k2.totals, outputTokens: 450 },
+        });
+        const k3 = sampleRecord({
+          provider: "claude",
+          timestampMs: ts + 2_000,
+          dedupeKey: "rem-k3",
+          totals: {
+            uncachedInputTokens: 500,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 50,
+            reasoningTokens: 0,
+          },
+        });
+        const diffed = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.claude/projects/p/s.jsonl",
+          provider: "claude",
+          records: [k1, k2Updated, k3],
+          nowIso: "2026-12-26T12:03:00.000Z",
+          nowMs: ts + 180_000,
+        });
+        expect(diffed.inserted).toBe(1);
+        const afterDiff = inspectIds(sp);
+        expect(afterDiff.seq).toBe(beforeNoop.seq + 1);
+        expect(afterDiff.rows.map((r) => [r.id, r.dedupe_key, r.output_tokens])).toEqual([
+          [beforeNoop.rows[0]!.id, "rem-k1", 100],
+          [beforeNoop.rows[1]!.id, "rem-k2", 450],
+          [beforeNoop.seq + 1, "rem-k3", 50],
+        ]);
+
+        // Delta append mode merges overlapping keys in place and appends new rows without deleting older ones.
+        const k3Delta = sampleRecord({
+          ...k3,
+          totals: { ...k3.totals, outputTokens: 90 },
+        });
+        const k4 = sampleRecord({
+          provider: "claude",
+          timestampMs: ts + 3_000,
+          dedupeKey: "rem-k4",
+          totals: {
+            uncachedInputTokens: 300,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 30,
+            reasoningTokens: 0,
+          },
+        });
+        const delta = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.claude/projects/p/s.jsonl",
+          provider: "claude",
+          records: [k3Delta, k4],
+          mode: "append",
+          nowIso: "2026-12-26T12:04:00.000Z",
+          nowMs: ts + 240_000,
+        });
+        expect(delta.inserted).toBe(1);
+        const afterDelta = inspectIds(sp);
+        expect(afterDelta.rows.map((r) => [r.dedupe_key, r.output_tokens])).toEqual([
+          ["rem-k1", 100],
+          ["rem-k2", 450],
+          ["rem-k3", 90],
+          ["rem-k4", 30],
+        ]);
+
+        // Unkeyed Codex replace ingest preserves identical prefix without churning row IDs.
+        const c1 = sampleRecord({
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          dedupeKey: null,
+          timestampMs: ts,
+        });
+        const c2 = sampleRecord({
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          dedupeKey: null,
+          timestampMs: ts + 5_000,
+        });
+        const codexFirst = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.codex/sessions/2026/12/26/rollout.jsonl",
+          provider: "codex",
+          records: [c1],
+          nowIso: "2026-12-26T12:05:00.000Z",
+          nowMs: ts + 300_000,
+        });
+        const codexBefore = inspectIds(codexFirst.sourcePath);
+        const codexNoop = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.codex/sessions/2026/12/26/rollout.jsonl",
+          provider: "codex",
+          records: [c1],
+          nowIso: "2026-12-26T12:06:00.000Z",
+          nowMs: ts + 360_000,
+        });
+        expect(codexNoop.inserted).toBe(0);
+        expect(inspectIds(codexFirst.sourcePath)).toEqual(codexBefore);
+
+        const codexGrow = store.ingestRemoteRecords({
+          sourceKey: "session-box:box-1:.codex/sessions/2026/12/26/rollout.jsonl",
+          provider: "codex",
+          records: [c1, c2],
+          nowIso: "2026-12-26T12:07:00.000Z",
+          nowMs: ts + 420_000,
+        });
+        expect(codexGrow.inserted).toBe(1);
+        const codexAfter = inspectIds(codexFirst.sourcePath);
+        expect(codexAfter.rows).toHaveLength(2);
+        expect(codexAfter.rows[0]!.id).toBe(codexBefore.rows[0]!.id);
+      } finally {
+        store.close();
+      }
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("compacts historical duplicate dedupeKey rows incrementally and resumingly across restarts", async () => {
+    const dir = makeTempDir();
+    try {
+      const dbPath = NodePath.join(dir, USAGE_DB_FILE_NAME);
+      const store1 = new T4UsageStore(dbPath);
+      store1.close();
+
+      // Seed historical pre-fix duplicates directly into SQLite across 3 files.
+      const raw = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        const ts = Date.parse("2026-12-20T12:00:00Z");
+        const insertFile = raw.prepare(`
+          INSERT INTO usage_files (
+            path, provider, size, mtime_ms, byte_offset, guard_len, guard_hash,
+            parser_state_json, malformed_count, malformed_timestamps_json,
+            file_id, codex_cwd, origin, updated_at
+          ) VALUES (?, 'claude', ?, ?, 100, 0, 0, NULL, 0, NULL, NULL, NULL, ?, '2026-12-20T12:00:00.000Z')
+        `);
+        const insertRow = raw.prepare(`
+          INSERT INTO usage_records (
+            source_path, is_tail, provider, session_id, timestamp_ms,
+            model, rate_model, uncached_input, cached_input, cache_creation,
+            cache_creation_1h, output_tokens, reasoning_tokens, dedupe_key,
+            reported_cost_usd, speed, unresolved_tier_turn_id, model_calls, origin
+          ) VALUES (?, 0, 'claude', 'sess-1', ?, 'claude-opus-5-5', NULL, 1000, 0, 0, 0, ?, 0, ?, NULL, 0, NULL, 1, ?)
+        `);
+
+        insertFile.run("/a-local.jsonl", 9876, ts, "local-scan");
+        insertRow.run("/a-local.jsonl", ts, 10, "k1", "local-scan");
+        insertRow.run("/a-local.jsonl", ts + 100, 50, "k1", "local-scan");
+        insertRow.run("/a-local.jsonl", ts + 200, 50, "k1", "local-scan");
+
+        insertFile.run("/b-clean.jsonl", 4321, ts, "local-scan");
+        insertRow.run("/b-clean.jsonl", ts, 80, "k-only", "local-scan");
+
+        insertFile.run(
+          "remote:session-box:box-1:.claude/projects/p/c.jsonl",
+          2,
+          ts,
+          "remote-ingest",
+        );
+        insertRow.run(
+          "remote:session-box:box-1:.claude/projects/p/c.jsonl",
+          ts,
+          20,
+          "rk1",
+          "remote-ingest",
+        );
+        insertRow.run(
+          "remote:session-box:box-1:.claude/projects/p/c.jsonl",
+          ts + 100,
+          95,
+          "rk1",
+          "remote-ingest",
+        );
+      } finally {
+        raw.close();
+      }
+
+      // First process runs one bounded batch of maxFiles=2 and shuts down before finishing.
+      const storeA = new T4UsageStore(dbPath);
+      try {
+        expect(storeA.isDedupeCompactionDone()).toBe(false);
+        const batch1 = await storeA.compactDuplicatesBatchAsync({ maxFiles: 2, vacuumPages: 50 });
+        expect(batch1.done).toBe(false);
+        expect(batch1.filesScanned).toBe(2);
+        expect(batch1.filesCompacted).toBe(1);
+        expect(batch1.rowsRemoved).toBe(2);
+        expect(storeA.getMeta(DEDUPE_COMPACTED_META_KEY)).not.toBeNull();
+      } finally {
+        storeA.close();
+      }
+
+      // Second process resumes from persisted cursor and completes scan + vacuum.
+      const storeB = new T4UsageStore(dbPath);
+      try {
+        let totalRemoved = 0;
+        let safety = 0;
+        while (!storeB.isDedupeCompactionDone() && safety < 10) {
+          const step = await storeB.compactDuplicatesBatchAsync({ maxFiles: 2, vacuumPages: 50 });
+          totalRemoved += step.rowsRemoved;
+          safety += 1;
+        }
+        expect(storeB.isDedupeCompactionDone()).toBe(true);
+        expect(totalRemoved).toBe(1);
+
+        // Local-scan keeps byte size; remote-ingest updates stored row count; merged max totals preserved.
+        expect(storeB.getFile("/a-local.jsonl")?.size).toBe(9876);
+        const aRows = storeB.readFileRecords("/a-local.jsonl").records;
+        expect(aRows).toHaveLength(1);
+        expect(aRows[0]!.totals.outputTokens).toBe(50);
+
+        const remotePath = "remote:session-box:box-1:.claude/projects/p/c.jsonl";
+        expect(storeB.getFile(remotePath)?.size).toBe(1);
+        const cRows = storeB.readFileRecords(remotePath).records;
+        expect(cRows).toHaveLength(1);
+        expect(cRows[0]!.totals.outputTokens).toBe(95);
+      } finally {
+        storeB.close();
       }
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });

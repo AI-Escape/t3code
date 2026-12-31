@@ -295,6 +295,12 @@ type StoreError = SqlError.SqlError;
 export type T4SetRole = "owner" | "pm";
 const isSetRole = (role: unknown): role is T4SetRole => role === "owner" || role === "pm";
 
+/** Minimal ownership info for attributing remote Session Box usage rows (AI-804). */
+export interface T4SessionBoxOwner {
+  readonly threadId: string;
+  readonly projectId: string;
+}
+
 export interface T4StoreShape {
   readonly openHandoffs: (
     threadIds?: ReadonlyArray<string>,
@@ -483,6 +489,12 @@ export interface T4StoreShape {
     threadId: string,
     restoredAt: string,
   ) => Effect.Effect<void, StoreError>;
+
+  /** Box ownership map (`boxId -> { threadId, projectId }`) for remote usage attribution. */
+  readonly sessionBoxOwners: () => Effect.Effect<
+    ReadonlyMap<string, T4SessionBoxOwner>,
+    StoreError
+  >;
 }
 
 export class T4Store extends Context.Service<T4Store, T4StoreShape>()("t3/t4/T4Store") {}
@@ -1529,6 +1541,37 @@ const make = Effect.gen(function* () {
       WHERE thread_id = ${threadId} AND restored_at IS NULL
     `.pipe(Effect.asVoid);
 
+  const isMissingTableError = (error: StoreError): boolean => {
+    const reason = error.reason as
+      | { readonly cause?: unknown; readonly message?: unknown }
+      | undefined;
+    const candidates = [
+      error.message,
+      reason?.message,
+      reason?.cause instanceof Error ? reason.cause.message : reason?.cause,
+      error.cause instanceof Error ? error.cause.message : error.cause,
+    ];
+    return candidates.some((part) => typeof part === "string" && part.includes("no such table"));
+  };
+
+  const sessionBoxOwners: T4StoreShape["sessionBoxOwners"] = () =>
+    sql<{
+      readonly box_id: string;
+      readonly thread_id: string;
+      readonly project_id: string;
+    }>`SELECT box_id, thread_id, project_id FROM t4_session_boxes`.pipe(
+      Effect.map(
+        (rows) =>
+          new Map<string, T4SessionBoxOwner>(
+            rows.map((row) => [row.box_id, { threadId: row.thread_id, projectId: row.project_id }]),
+          ),
+      ),
+      // Tolerate older test DBs that predate Migration0013 (t4_session_boxes).
+      Effect.catchIf(isMissingTableError, () =>
+        Effect.succeed(new Map<string, T4SessionBoxOwner>()),
+      ),
+    );
+
   return T4Store.of({
     openHandoffs,
     allHandoffs,
@@ -1591,6 +1634,7 @@ const make = Effect.gen(function* () {
     recentlyRestoredColdArchiveThreadIds,
     recordColdArchive,
     markColdArchiveRestored,
+    sessionBoxOwners,
   });
 });
 

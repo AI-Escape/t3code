@@ -736,4 +736,28 @@ describe("T4Store", () => {
       assert.equal((yield* store.metaByPrefix("missing:")).size, 0);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "sessionBoxOwners reads box ownership from t4_session_boxes and tolerates a missing table",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO t4_session_boxes (
+            box_id, thread_id, project_id, worktree_path, pricing_mode, state,
+            last_active_at, created_at, updated_at
+          ) VALUES (
+            'box-42', 't-owner', 'p-usa', '/t3/worktrees/x', 'spot-first', 'running',
+            '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'
+          )
+        `;
+        const owners = yield* store.sessionBoxOwners();
+        assert.deepEqual(owners.get("box-42"), { threadId: "t-owner", projectId: "p-usa" });
+
+        // Older test DBs lacking t4_session_boxes return an empty map without failing.
+        yield* sql`DROP TABLE t4_session_boxes`;
+        assert.equal((yield* store.sessionBoxOwners()).size, 0);
+      }).pipe(Effect.provide(layer)),
+  );
 });

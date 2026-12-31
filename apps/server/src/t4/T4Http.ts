@@ -694,6 +694,25 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
   }
 });
 
+const handleUsageIngest = Effect.fn("t4.T4Http.handleUsageIngest")(function* (
+  mode: "replace" | "append",
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const decoded = Option.flatMap(yield* Effect.option(request.json), decodeIngestUsageBody);
+  if (Option.isNone(decoded)) {
+    return json({ error: "invalid usage ingest payload" }, 400);
+  }
+  const input = decoded.value;
+  const usage = yield* T4Usage.T4Usage;
+  const result = yield* usage.ingestUsage({
+    sourceKey: input.sourceKey,
+    provider: input.provider,
+    records: input.records.map((rec) => normalizeIngestRecord(input.provider, rec)),
+    mode,
+  });
+  return json({ ok: true, ...result });
+});
+
 export const layer = Layer.mergeAll(
   route("GET", "/api/t4/tool-descriptions", AuthOrchestrationReadScope, () =>
     Effect.map(McpHttpServer.registeredAgentTools, (tools) => json({ tools })),
@@ -728,21 +747,10 @@ export const layer = Layer.mergeAll(
   ),
 
   route("POST", "/api/t4/usage/ingest", AuthOrchestrationOperateScope, () =>
-    Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeIngestUsageBody);
-      if (Option.isNone(decoded)) {
-        return json({ error: "invalid usage ingest payload" }, 400);
-      }
-      const input = decoded.value;
-      const usage = yield* T4Usage.T4Usage;
-      const result = yield* usage.ingestUsage({
-        sourceKey: input.sourceKey,
-        provider: input.provider,
-        records: input.records.map((rec) => normalizeIngestRecord(input.provider, rec)),
-      });
-      return json({ ok: true, ...result });
-    }),
+    handleUsageIngest("replace"),
+  ),
+  route("POST", "/api/t4/usage/ingest-delta", AuthOrchestrationOperateScope, () =>
+    handleUsageIngest("append"),
   ),
 
   // t4 fork (AI-770): Session Box internal & operator routes (session-box-contract.md §4).
