@@ -33,6 +33,7 @@ export interface LocalSnapshotExportInput {
   readonly worktreePath: string;
   readonly destPath: string;
   readonly threadId: string;
+  readonly attachedThreadIds?: ReadonlyArray<string>;
   readonly homeDir: string;
   readonly provider: LocalSnapshotProvider;
   readonly nativeSessionId?: string | null;
@@ -128,6 +129,7 @@ interface ProviderFileEntry {
   readonly absPath: string;
   readonly stageRel: string;
   readonly sizeBytes: number;
+  readonly skipIfMissing?: boolean;
 }
 
 interface SnapshotManifest {
@@ -224,6 +226,20 @@ const GIT_REBASE_OID_FILES = [
 
 const GIT_SUBPROCESS_TIMEOUT_MS = 120_000;
 const TAR_SUBPROCESS_TIMEOUT_MS = 180_000;
+const REVIEW_CACHE_SCAN_MAX_BYTES = 256 * 1024;
+const UI_PROOF_WORKTREE_BUCKETS = [
+  "gate",
+  "gate-branch",
+  "last-round",
+  "latest",
+  "failures",
+  "preflight",
+] as const;
+const UI_PROOF_THREAD_BUCKETS = ["threads", "asked"] as const;
+const REVIEW_CODE_AI_KINDS = ["code", "ai"] as const;
+const REVIEW_CODE_AI_BUCKETS = ["gate", "latest", "failures", "base"] as const;
+const REVIEW_THREAD_KINDS = ["plan", "prod", "comms"] as const;
+const REVIEW_THREAD_SCOPE_BUCKETS = ["gate", "latest", "failures"] as const;
 
 let cachedZstdAvailable: boolean | null = null;
 const commonGitLocks = new Map<string, Promise<void>>();
@@ -291,6 +307,415 @@ function isSafeSingleSegment(raw: string): boolean {
     !raw.includes("\\") &&
     !raw.includes("\0")
   );
+}
+
+function sha256Hex(content: string): string {
+  return NodeCrypto.createHash("sha256").update(content).digest("hex");
+}
+
+function sanitizeUiProofId(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 120);
+}
+
+function isUiProofAuthRelPath(relPath: string): boolean {
+  const norm = relPath.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+  return norm === ".cache/t4-ui-proof/auth" || norm.startsWith(".cache/t4-ui-proof/auth/");
+}
+
+function isRealDirSync(dirPath: string): boolean {
+  try {
+    return NodeFS.lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isEnoentError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { readonly code?: unknown }).code === "ENOENT"
+  );
+}
+
+function tryReadSmallJson(absPath: string): unknown {
+  try {
+    const st = NodeFS.lstatSync(absPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > REVIEW_CACHE_SCAN_MAX_BYTES) {
+      return null;
+    }
+    return JSON.parse(NodeFS.readFileSync(absPath, "utf8")) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function stringMentionsWorktree(value: string, worktreePaths: ReadonlyArray<string>): boolean {
+  for (const wt of worktreePaths) {
+    if (!wt) continue;
+    if (value === wt || value.startsWith(`${wt}/`)) return true;
+    let idx = value.indexOf(wt);
+    while (idx !== -1) {
+      const before = idx > 0 ? value[idx - 1] : undefined;
+      const after = value[idx + wt.length];
+      const beforeOk = before === undefined || /[\s"'`:,(]/.test(before);
+      const afterOk = after === undefined || /[/\s"'`:,)@]/.test(after);
+      if (beforeOk && afterOk) return true;
+      idx = value.indexOf(wt, idx + 1);
+    }
+  }
+  return false;
+}
+
+function stringMentionsThreadInLabel(label: string, threadIds: ReadonlyArray<string>): boolean {
+  for (const tid of threadIds) {
+    if (!tid) continue;
+    if (label === tid) return true;
+    // plan-proof truncates long thread IDs to 28 chars in `<tid[:28]>:plan-round-<n>`.
+    if (tid.length > 28 && label.startsWith(`${tid.slice(0, 28)}:`)) return true;
+    let idx = label.indexOf(tid);
+    while (idx !== -1) {
+      const before = idx > 0 ? label[idx - 1] : undefined;
+      const after = label[idx + tid.length];
+      const beforeOk = before === undefined || /[:/@\s[\](),"']/.test(before);
+      const afterOk = after === undefined || /[:/@\s[\](),"']/.test(after);
+      if (beforeOk && afterOk) return true;
+      idx = label.indexOf(tid, idx + 1);
+    }
+  }
+  return false;
+}
+
+function jsonMentionsWorktree(
+  value: unknown,
+  worktreePaths: ReadonlyArray<string>,
+  depth = 0,
+): boolean {
+  if (depth > 4 || value === null || value === undefined) return false;
+  if (typeof value === "string") {
+    return stringMentionsWorktree(value, worktreePaths);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => jsonMentionsWorktree(item, worktreePaths, depth + 1));
+  }
+  if (typeof value === "object") {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      if (jsonMentionsWorktree(v, worktreePaths, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function recordMatchesReviewThreadOrWorktree(
+  record: Record<string, unknown>,
+  threadIds: ReadonlyArray<string>,
+  worktreePaths: ReadonlyArray<string>,
+): boolean {
+  for (const key of ["threadId", "thread"] as const) {
+    const val = record[key];
+    if (typeof val === "string" && threadIds.includes(val.trim())) return true;
+  }
+  if (typeof record.scopeLabel === "string") {
+    if (stringMentionsThreadInLabel(record.scopeLabel, threadIds)) return true;
+  }
+  for (const key of ["cwd", "repo", "proofDir"] as const) {
+    const val = record[key];
+    if (typeof val === "string" && stringMentionsWorktree(val, worktreePaths)) return true;
+  }
+  return false;
+}
+
+function jsonMatchesReviewThreadOrWorktree(
+  parsed: unknown,
+  threadIds: ReadonlyArray<string>,
+  worktreePaths: ReadonlyArray<string>,
+): boolean {
+  if (Array.isArray(parsed)) {
+    return parsed.some(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        !Array.isArray(item) &&
+        recordMatchesReviewThreadOrWorktree(
+          item as Record<string, unknown>,
+          threadIds,
+          worktreePaths,
+        ),
+    );
+  }
+  if (typeof parsed === "object" && parsed !== null) {
+    return recordMatchesReviewThreadOrWorktree(
+      parsed as Record<string, unknown>,
+      threadIds,
+      worktreePaths,
+    );
+  }
+  return false;
+}
+
+function collectReviewCacheFiles(input: {
+  readonly homeDir: string;
+  readonly threadIds: ReadonlyArray<string>;
+  readonly worktreePaths: ReadonlyArray<string>;
+  readonly branch: string;
+  readonly seenRelPaths: Set<string>;
+}): ReadonlyArray<ProviderFileEntry> {
+  const results: Array<ProviderFileEntry> = [];
+  const cacheRoot = NodePath.join(input.homeDir, ".cache");
+  if (!isRealDirSync(cacheRoot)) return results;
+
+  const tryPushCacheFile = (absPath: string, relUnderCacheSpec: string): boolean => {
+    const innerSegments = relUnderCacheSpec.replaceAll("\\", "/").split("/").filter(Boolean);
+    if (innerSegments.length === 0) return false;
+    if (innerSegments.some((seg) => seg.startsWith(".") || seg === ".." || seg.includes("\0"))) {
+      return false;
+    }
+    if (!relUnderCacheSpec.endsWith(".json")) return false;
+    const relPath = NodePath.relative(input.homeDir, absPath).split(NodePath.sep).join("/");
+    if (!relPath || relPath.startsWith("..") || NodePath.isAbsolute(relPath)) return false;
+    if (isUiProofAuthRelPath(relPath) || isPlaudRelPath(relPath)) return false;
+    if (EXPLICIT_SECRET_BASENAMES.has(NodePath.basename(relPath).toLowerCase())) return false;
+    let st: NodeFS.Stats;
+    try {
+      st = NodeFS.lstatSync(absPath);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    const key = `home:${relPath}`;
+    if (input.seenRelPaths.has(key)) return true;
+    input.seenRelPaths.add(key);
+    results.push({
+      base: "home",
+      relPath,
+      absPath,
+      stageRel: `home/${relPath}`,
+      sizeBytes: st.size,
+      skipIfMissing: true,
+    });
+    return true;
+  };
+
+  // 1. Worktree- and thread-scoped `.cache/t4-ui-proof` JSON files (strictly excluding `auth/**`).
+  const uiProofRoot = NodePath.join(cacheRoot, "t4-ui-proof");
+  if (isRealDirSync(uiProofRoot)) {
+    const worktreeHashes = [...new Set(input.worktreePaths.map((wt) => sha256Hex(wt)))];
+    for (const bucket of UI_PROOF_WORKTREE_BUCKETS) {
+      const bucketDir = NodePath.join(uiProofRoot, bucket);
+      if (!isRealDirSync(bucketDir)) continue;
+      for (const wtHash of worktreeHashes) {
+        const wtDir = NodePath.join(bucketDir, wtHash);
+        if (!isRealDirSync(wtDir)) continue;
+        let entries: Array<NodeFS.Dirent>;
+        try {
+          entries = NodeFS.readdirSync(wtDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+          if (
+            entry.isSymbolicLink() ||
+            entry.name.startsWith(".") ||
+            !entry.name.endsWith(".json")
+          ) {
+            continue;
+          }
+          tryPushCacheFile(NodePath.join(wtDir, entry.name), `${bucket}/${wtHash}/${entry.name}`);
+        }
+      }
+    }
+    for (const tid of input.threadIds) {
+      const sanitizedTid = sanitizeUiProofId(tid);
+      if (!sanitizedTid || sanitizedTid.startsWith(".") || !isSafeSingleSegment(sanitizedTid)) {
+        continue;
+      }
+      const fileName = `${sanitizedTid}.json`;
+      for (const bucket of UI_PROOF_THREAD_BUCKETS) {
+        const bucketDir = NodePath.join(uiProofRoot, bucket);
+        if (!isRealDirSync(bucketDir)) continue;
+        tryPushCacheFile(NodePath.join(bucketDir, fileName), `${bucket}/${fileName}`);
+      }
+    }
+  }
+
+  // 2. Worktree- and thread-scoped `.cache/t4-review` JSON files.
+  const reviewRoot = NodePath.join(cacheRoot, "t4-review");
+  if (isRealDirSync(reviewRoot)) {
+    const listSafeBucketDirs = (kindDir: string): ReadonlyArray<string> => {
+      let entries: Array<NodeFS.Dirent>;
+      try {
+        entries = NodeFS.readdirSync(kindDir, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+      const dirs: Array<string> = [];
+      for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.isSymbolicLink() || entry.name.startsWith(".")) continue;
+        if (SENSITIVE_DIR_SEGMENTS.has(entry.name.toLowerCase())) continue;
+        if (!isRealDirSync(NodePath.join(kindDir, entry.name))) continue;
+        dirs.push(entry.name);
+      }
+      return dirs;
+    };
+
+    const listSafeJsonFiles = (bucketDir: string): ReadonlyArray<string> => {
+      let entries: Array<NodeFS.Dirent>;
+      try {
+        entries = NodeFS.readdirSync(bucketDir, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+      return entries
+        .filter(
+          (entry) =>
+            !entry.isSymbolicLink() && !entry.name.startsWith(".") && entry.name.endsWith(".json"),
+        )
+        .map((entry) => entry.name)
+        .toSorted((a, b) => a.localeCompare(b));
+    };
+
+    const recordMatchedScopeId = (
+      matchedScopeIds: Set<string>,
+      fileName: string,
+      parsed: unknown,
+    ): void => {
+      const stem = fileName.slice(0, -".json".length);
+      if (stem && !stem.startsWith(".") && isSafeSingleSegment(stem)) {
+        matchedScopeIds.add(stem);
+      }
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as Record<string, unknown>).scopeId === "string"
+      ) {
+        const sid = ((parsed as Record<string, unknown>).scopeId as string).trim();
+        if (sid && !sid.startsWith(".") && isSafeSingleSegment(sid)) {
+          matchedScopeIds.add(sid);
+        }
+      }
+    };
+
+    for (const kind of REVIEW_CODE_AI_KINDS) {
+      const kindDir = NodePath.join(reviewRoot, kind);
+      if (!isRealDirSync(kindDir)) continue;
+      const matchedScopeIds = new Set<string>();
+      if (input.branch) {
+        for (const wt of input.worktreePaths) {
+          matchedScopeIds.add(sha256Hex(`${kind}:${wt}:${input.branch}`).slice(0, 16));
+        }
+      }
+      for (const bucket of listSafeBucketDirs(kindDir)) {
+        const bucketDir = NodePath.join(kindDir, bucket);
+        for (const fileName of listSafeJsonFiles(bucketDir)) {
+          const fileAbs = NodePath.join(bucketDir, fileName);
+          const parsed = tryReadSmallJson(fileAbs);
+          if (parsed !== null && jsonMentionsWorktree(parsed, input.worktreePaths)) {
+            tryPushCacheFile(fileAbs, `${kind}/${bucket}/${fileName}`);
+            recordMatchedScopeId(matchedScopeIds, fileName, parsed);
+          }
+        }
+      }
+      for (const scopeId of matchedScopeIds) {
+        for (const bucket of REVIEW_CODE_AI_BUCKETS) {
+          const bucketDir = NodePath.join(kindDir, bucket);
+          if (!isRealDirSync(bucketDir)) continue;
+          tryPushCacheFile(
+            NodePath.join(bucketDir, `${scopeId}.json`),
+            `${kind}/${bucket}/${scopeId}.json`,
+          );
+        }
+      }
+    }
+
+    const anchors = [...new Set([...input.threadIds, ...input.worktreePaths].filter(Boolean))];
+    for (const kind of REVIEW_THREAD_KINDS) {
+      const kindDir = NodePath.join(reviewRoot, kind);
+      if (!isRealDirSync(kindDir)) continue;
+      const matchedScopeIds = new Set<string>();
+
+      if (kind === "plan") {
+        const lastRoundDir = NodePath.join(kindDir, "last-round");
+        for (const anchor of anchors) {
+          const anchorHash = sha256Hex(anchor).slice(0, 16);
+          if (isRealDirSync(lastRoundDir)) {
+            const absPath = NodePath.join(lastRoundDir, `${anchorHash}.json`);
+            if (tryPushCacheFile(absPath, `plan/last-round/${anchorHash}.json`)) {
+              const parsed = tryReadSmallJson(absPath);
+              if (
+                typeof parsed === "object" &&
+                parsed !== null &&
+                !Array.isArray(parsed) &&
+                typeof (parsed as Record<string, unknown>).roundKey === "string"
+              ) {
+                const roundKey = ((parsed as Record<string, unknown>).roundKey as string).trim();
+                if (roundKey) {
+                  matchedScopeIds.add(sha256Hex(`plan:${anchor}:${roundKey}`).slice(0, 16));
+                }
+              }
+            }
+          }
+          matchedScopeIds.add(sha256Hex(`plan:${anchor}:initial`).slice(0, 16));
+        }
+      } else if (kind === "prod") {
+        const lastApprovalDir = NodePath.join(kindDir, "last-approval");
+        for (const anchor of anchors) {
+          const anchorHash = sha256Hex(anchor).slice(0, 16);
+          if (isRealDirSync(lastApprovalDir)) {
+            const absPath = NodePath.join(lastApprovalDir, `${anchorHash}.json`);
+            if (tryPushCacheFile(absPath, `prod/last-approval/${anchorHash}.json`)) {
+              const parsed = tryReadSmallJson(absPath);
+              if (
+                typeof parsed === "object" &&
+                parsed !== null &&
+                !Array.isArray(parsed) &&
+                typeof (parsed as Record<string, unknown>).approvalId === "string"
+              ) {
+                const approvalId = (
+                  (parsed as Record<string, unknown>).approvalId as string
+                ).trim();
+                if (approvalId) {
+                  matchedScopeIds.add(sha256Hex(`prod:${anchor}:${approvalId}`).slice(0, 16));
+                }
+              }
+            }
+          }
+          matchedScopeIds.add(sha256Hex(`prod:${anchor}:current`).slice(0, 16));
+        }
+      }
+
+      for (const bucket of listSafeBucketDirs(kindDir)) {
+        const bucketDir = NodePath.join(kindDir, bucket);
+        for (const fileName of listSafeJsonFiles(bucketDir)) {
+          const fileAbs = NodePath.join(bucketDir, fileName);
+          const parsed = tryReadSmallJson(fileAbs);
+          if (
+            parsed !== null &&
+            jsonMatchesReviewThreadOrWorktree(parsed, input.threadIds, input.worktreePaths)
+          ) {
+            tryPushCacheFile(fileAbs, `${kind}/${bucket}/${fileName}`);
+            if (bucket !== "last-round" && bucket !== "last-approval") {
+              recordMatchedScopeId(matchedScopeIds, fileName, parsed);
+            }
+          }
+        }
+      }
+
+      for (const scopeId of matchedScopeIds) {
+        for (const bucket of REVIEW_THREAD_SCOPE_BUCKETS) {
+          const bucketDir = NodePath.join(kindDir, bucket);
+          if (!isRealDirSync(bucketDir)) continue;
+          tryPushCacheFile(
+            NodePath.join(bucketDir, `${scopeId}.json`),
+            `${kind}/${bucket}/${scopeId}.json`,
+          );
+        }
+      }
+    }
+  }
+
+  return results;
 }
 
 function execFileBuffer(
@@ -1101,7 +1526,8 @@ export async function exportLocalWorktreeSnapshot(
       worktreeReal,
       gitState.isGit,
     );
-    const providerFiles = collectProviderFiles({
+    const seenProviderRelPaths = new Set<string>();
+    const rawProviderFiles = collectProviderFiles({
       homeDir: input.homeDir,
       worktreePath: normalizedWorktree,
       provider: input.provider,
@@ -1110,6 +1536,28 @@ export async function exportLocalWorktreeSnapshot(
       claudeProjectSlug: input.claudeProjectSlug ?? null,
       antigravityProfileDir: input.antigravityProfileDir ?? null,
     });
+    for (const pf of rawProviderFiles) {
+      seenProviderRelPaths.add(`${pf.base}:${pf.relPath}`);
+    }
+    const threadIds = [
+      ...new Set(
+        [input.threadId, ...(input.attachedThreadIds ?? [])]
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0),
+      ),
+    ];
+    const worktreePaths = [...new Set([normalizedWorktree, worktreeReal].filter(Boolean))];
+    const reviewCacheFiles = collectReviewCacheFiles({
+      homeDir: input.homeDir,
+      threadIds,
+      worktreePaths,
+      branch: gitState.branch,
+      seenRelPaths: seenProviderRelPaths,
+    });
+    const providerFiles: ReadonlyArray<ProviderFileEntry> = [
+      ...rawProviderFiles,
+      ...reviewCacheFiles,
+    ];
 
     const allSized: ReadonlyArray<SizedItem> = [
       ...gitState.items,
@@ -1136,13 +1584,24 @@ export async function exportLocalWorktreeSnapshot(
 
     const untrackedRoot = NodePath.join(stageDir, "untracked");
     for (const node of untracked) copyNodeToDest(node, untrackedRoot);
+    const copiedProviderFiles: Array<ProviderFileEntry> = [];
     for (const pf of providerFiles) {
-      copyFilePreservingMode(pf.absPath, NodePath.join(stageDir, "provider", pf.stageRel));
+      try {
+        copyFilePreservingMode(pf.absPath, NodePath.join(stageDir, "provider", pf.stageRel));
+        copiedProviderFiles.push(pf);
+      } catch (err) {
+        if (pf.skipIfMissing && isEnoentError(err)) continue;
+        throw err;
+      }
     }
     NodeFS.writeFileSync(
       NodePath.join(stageDir, "provider-manifest.json"),
       JSON.stringify(
-        providerFiles.map((pf) => ({ base: pf.base, relPath: pf.relPath, stageRel: pf.stageRel })),
+        copiedProviderFiles.map((pf) => ({
+          base: pf.base,
+          relPath: pf.relPath,
+          stageRel: pf.stageRel,
+        })),
         null,
         2,
       ),
@@ -1222,7 +1681,7 @@ export async function exportLocalWorktreeSnapshot(
       hasBundle: gitState.hasBundle,
       untrackedCount: untracked.filter((u) => u.kind !== "dir").length,
       skippedPlaudCount,
-      providerFileCount: providerFiles.length,
+      providerFileCount: copiedProviderFiles.length,
     };
   } catch (err) {
     if (isT4LocalSnapshotTooLargeError(err) || isT4LocalSnapshotError(err)) {

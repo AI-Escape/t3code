@@ -2191,6 +2191,8 @@ export const layer = Layer.mergeAll(
       // hook names them before a plan card goes up ("another session is working on same thing").
       const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
+      const linkedIssues = yield* store.issueLinks(threadId);
+      const issues = linkedIssues.map((link) => link.identifier);
       const world = yield* ledger.world({
         location: "active",
         projectId: thread.projectId,
@@ -2218,6 +2220,7 @@ export const layer = Layer.mergeAll(
       return json({
         threadId,
         title: thread.title,
+        issues,
         ...context,
         related,
       });

@@ -3874,6 +3874,7 @@ it.effect(
           }),
           Layer.mock(T4Store.T4Store)({
             spawnParents: () => Effect.succeed(new Map()),
+            issueLinks: () => Effect.succeed([]),
           }),
           Layer.mock(T4Ledger.T4Ledger)({
             world: (arg) =>
@@ -3903,6 +3904,10 @@ it.effect(
         ),
       );
       expect(res.status).toBe(200);
+      const body = (yield* Effect.promise(() => res.json())) as {
+        readonly issues?: ReadonlyArray<string>;
+      };
+      expect(body.issues).toEqual([]);
       expect(worldCalls).toEqual([
         {
           location: "active",
@@ -3911,5 +3916,104 @@ it.effect(
           excludeSubagents: true,
         },
       ]);
+    }),
+);
+
+it.effect(
+  "GET /api/t4/threads/:id/context returns linked issues from t4_issue_links (AI-805)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const projectId = ProjectId.make("proj-ctx-issues");
+      const threadId = ThreadId.make("t4-ctx-issues-target");
+      const otherThreadId = ThreadId.make("t4-ctx-issues-other");
+      const targetShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(threadId),
+        projectId,
+        title: "Session box review durability",
+      };
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          T4Store.layer.pipe(
+            Layer.provide(T4Sql.layerMemory),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === threadId ? targetShell : null),
+            getProjectThreadRecords: () =>
+              Effect.succeed({ messages: [], runtimeRequests: [], turnItems: [] } as never),
+          }),
+          Layer.mock(T4Ledger.T4Ledger)({
+            world: () =>
+              Effect.succeed({
+                threads: [targetShell],
+                byId: new Map([[targetShell.id, targetShell]]),
+                releaseManagers: new Set<string>(),
+                standingRoles: new Map(),
+                open: [],
+                live: [],
+              }),
+            isReleaseManager: () => false,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+          }),
+        ),
+      );
+
+      const store = Context.get(services, T4Store.T4Store);
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier: "USA-6166",
+        url: null,
+        title: "First linked issue",
+        linkedAt: "2026-12-30T10:00:00.000Z",
+      });
+      yield* store.linkIssue({
+        threadId,
+        provider: "linear",
+        identifier: "AI-805",
+        url: null,
+        title: "Second linked issue",
+        linkedAt: "2026-12-30T10:05:00.000Z",
+      });
+      yield* store.linkIssue({
+        threadId: otherThreadId,
+        provider: "linear",
+        identifier: "USA-9999",
+        url: null,
+        title: "Other thread issue",
+        linkedAt: "2026-12-30T10:01:00.000Z",
+      });
+
+      const res = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://t4.local/api/t4/threads/${threadId}/context`, {
+            headers: { authorization: "Bearer fixture" },
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+      expect(res.status).toBe(200);
+      const body = (yield* Effect.promise(() => res.json())) as {
+        readonly threadId: string;
+        readonly title: string;
+        readonly issues: ReadonlyArray<string>;
+      };
+      expect(body.threadId).toBe(threadId);
+      expect(body.title).toBe("Session box review durability");
+      expect(body.issues).toEqual(["USA-6166", "AI-805"]);
     }),
 );

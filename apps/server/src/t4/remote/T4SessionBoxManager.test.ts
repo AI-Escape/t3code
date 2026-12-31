@@ -7,6 +7,9 @@ import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -22,6 +25,7 @@ import { describe, expect, it, vi } from "@effect/vitest";
 import { RunId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 
 import * as T4Sql from "../T4Sql.ts";
+import * as T4Store from "../T4Store.ts";
 import { isSessionBoxThreadActive } from "../T4Threads.ts";
 import {
   ensureSessionBoxKeyPair,
@@ -5785,6 +5789,295 @@ if (op === "launch") {
             "Ai-677/notes.md",
           ]);
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "hydrates linked-issue artifacts ahead of branch regex matches, preserves Priority #0 review gates and bounded proof verdicts under cap overflow or zero issues, and tolerates missing t4_issue_links (AI-805)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+
+        const sha16 = (raw: string) =>
+          NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+
+        const listArchiveEntriesInOrder = (bundleB64: string): Array<string> => {
+          const buf = Buffer.from(bundleB64, "base64");
+          const flag =
+            buf.length >= 4 &&
+            buf[0] === 0x28 &&
+            buf[1] === 0xb5 &&
+            buf[2] === 0x2f &&
+            buf[3] === 0xfd
+              ? "--zstd"
+              : buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
+                ? "-z"
+                : "";
+          const out = NodeChildProcess.execFileSync("tar", [...(flag ? [flag] : []), "-tf", "-"], {
+            input: buf,
+            encoding: "utf8",
+          });
+          return out
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        };
+
+        const startAgentFor = (boxId: string) =>
+          Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, `agent-${boxId}`),
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+
+        const agentLinked = yield* startAgentFor("box-linked-issue");
+        f.agentByBoxId.set("box-linked-issue", agentLinked);
+        const agentOversized = yield* startAgentFor("box-oversized-proof");
+        f.agentByBoxId.set("box-oversized-proof", agentOversized);
+        const agentZero = yield* startAgentFor("box-zero-issues");
+        f.agentByBoxId.set("box-zero-issues", agentZero);
+
+        const artifactsRoot = NodePath.join(f.homeDir, "artifacts");
+        const writeArt = (rel: string, content: string | Buffer) => {
+          const full = NodePath.join(artifactsRoot, rel);
+          NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+          NodeFS.writeFileSync(full, content);
+          return full;
+        };
+        // Incompressible 4 KiB payload exceeds the 2 KiB cap even after compression.
+        const incompressible4k = NodeCrypto.randomBytes(4_096);
+
+        // Case 1: false branch regex match (`ZIELINSKI-9`) vs linked `USA-6166` (owner) & `USA-6167` (attached).
+        const wtLinked = "/t3/worktrees/session-kinslee-zielinski-9-42-am";
+        writeArt("usa-6166/proof/scope-a/summary.json", '{"ok":true}\n');
+        writeArt("usa-6166/proof/scope-a/review.json", '{"pass":true}\n');
+        writeArt(
+          "usa-6166/proof/scope-a/screen.png",
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        );
+        writeArt("USA-6166/notes.md", "# owner issue\n");
+        writeArt("USA-6167/attached-note.md", "# attached issue\n");
+        writeArt("ZIELINSKI-9/huge.bin", incompressible4k);
+        writeArt(`t4-review-gates/wt-${sha16(wtLinked)}/code/gate/abc123.json`, '{"pass":true}\n');
+        writeArt(
+          `t4-review-gates/wt-${sha16(wtLinked)}/api-token.json`,
+          '{"secret":"must-skip"}\n',
+        );
+        writeArt(
+          `t4-review-gates/th-${sha16("t-linked-owner")}/plan/gate/owner.json`,
+          '{"pass":true}\n',
+        );
+        writeArt(
+          `t4-review-gates/th-${sha16("t-linked-attached")}/plan/gate/attached.json`,
+          '{"pass":true}\n',
+        );
+
+        // Case 2: oversized issue folders where Priority #0 review gates + bounded proof metadata still hydrate.
+        const wtOversized = "/t3/worktrees/usa-7001";
+        for (const kind of ["code", "ai", "plan", "prod", "comms"] as const) {
+          writeArt(`USA-7001/${kind}-proof/run-1/summary.json`, `{"kind":"${kind}"}\n`);
+          writeArt(`USA-7001/${kind}-proof/run-1/review.json`, '{"pass":true}\n');
+        }
+        writeArt("usa-7001/proof/scope-1/summary.json", '{"kind":"ui"}\n');
+        writeArt("usa-7001/proof/scope-1/review.json", '{"pass":true}\n');
+        writeArt("USA-7001/code-proof/run-1/nested/summary.json", '{"tooDeep":true}\n');
+        const symlinkTarget = writeArt("USA-7001/target.json", '{"symlinked":true}\n');
+        NodeFS.mkdirSync(NodePath.join(artifactsRoot, "USA-7001", "code-proof", "run-2"), {
+          recursive: true,
+        });
+        NodeFS.symlinkSync(
+          symlinkTarget,
+          NodePath.join(artifactsRoot, "USA-7001", "code-proof", "run-2", "review.json"),
+        );
+        writeArt("USA-7001/huge-upper.mp4", incompressible4k);
+        writeArt("usa-7001/huge-lower.mp4", incompressible4k);
+        writeArt(`t4-review-gates/wt-${sha16(wtOversized)}/code/gate/g1.json`, '{"pass":true}\n');
+        writeArt(
+          `t4-review-gates/th-${sha16("t-oversized-proof")}/prod/gate/p1.json`,
+          '{"pass":true}\n',
+        );
+
+        // Case 3: zero issue IDs (no linked issues, plain branch/worktree) still hydrates t4-review-gates.
+        const wtZero = "/t3/worktrees/plain-workspace";
+        writeArt(`t4-review-gates/wt-${sha16(wtZero)}/code/gate/g0.json`, '{"pass":true}\n');
+        writeArt(
+          `t4-review-gates/th-${sha16("t-zero-issues")}/plan/gate/p0.json`,
+          '{"pass":true}\n',
+        );
+
+        const cfg: SessionBoxConfig = { ...f.baseConfig, previewProxyUrl: null };
+        const sharedStores = Layer.mergeAll(
+          T4SessionBoxStore.layerWithOptions({ activeIndexPath: cfg.activeIndexPath }),
+          T4Store.layer.pipe(
+            Layer.provide(Layer.mergeAll(PlatformNodeServices.layer, PlatformNodeCrypto.layer)),
+          ),
+        ).pipe(Layer.provide(T4Sql.layerMemory));
+        const layer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          env: {
+            T4_SECRETS_DIR: NodePath.join(f.tmp, "missing-secrets"),
+            T4_CLIENT_DIR: NodePath.join(f.tmp, "missing-client"),
+            T4_DEFAULTS_DIR: NodePath.join(f.tmp, "missing-defaults"),
+          },
+          awsDriver: f.awsDriver,
+          previewProxyDriver: f.previewProxyDriver,
+          homeDir: f.homeDir,
+          healthPollIntervalMs: 25,
+          healthTimeoutMs: 5_000,
+          maxArtifactsBundleBytes: 2_048,
+          slotPollIntervalMs: 25,
+          slotWaitTimeoutMs: 2_000,
+        }).pipe(Layer.provideMerge(sharedStores));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const t4Store = yield* T4Store.T4Store;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* t4Store.linkIssue({
+            threadId: "t-linked-owner",
+            provider: "linear",
+            identifier: "USA-6166",
+            url: null,
+            title: "Owner issue",
+            linkedAt: "2026-12-29T12:00:01.000Z",
+          });
+          yield* t4Store.linkIssue({
+            threadId: "t-linked-attached",
+            provider: "linear",
+            identifier: "USA-6167",
+            url: null,
+            title: "Attached issue",
+            linkedAt: "2026-12-29T12:00:02.000Z",
+          });
+          yield* t4Store.linkIssue({
+            threadId: "t-linked-attached",
+            provider: "linear",
+            identifier: "usa-6166",
+            url: null,
+            title: "Duplicate case variant",
+            linkedAt: "2026-12-29T12:00:03.000Z",
+          });
+
+          expect(
+            yield* store.listLinkedIssuesForThreads([
+              " t-linked-owner ",
+              "t-linked-attached",
+              "t-linked-owner",
+              "",
+            ]),
+          ).toEqual(["USA-6166", "USA-6167"]);
+          expect(yield* store.listLinkedIssuesForThreads(["", "   "])).toEqual([]);
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-linked-issue",
+              threadId: "t-linked-owner",
+              attachedThreadsJson: JSON.stringify(["t-linked-attached"]),
+              worktreePath: wtLinked,
+              branch: "session/kinslee-zielinski-9-42-am-73929a",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyLinked = yield* mgr.ensureBoxReady("box-linked-issue");
+          expect(readyLinked.box.state).toBe("running");
+          const linkedEntries = listArchiveEntriesInOrder(
+            agentLinked.state.bootstraps[0]!.artifactsBundleB64!,
+          );
+          expect(linkedEntries).toEqual([
+            `t4-review-gates/wt-${sha16(wtLinked)}/code/gate/abc123.json`,
+            `t4-review-gates/th-${sha16("t-linked-owner")}/plan/gate/owner.json`,
+            `t4-review-gates/th-${sha16("t-linked-attached")}/plan/gate/attached.json`,
+            "usa-6166/proof/scope-a/review.json",
+            "usa-6166/proof/scope-a/summary.json",
+            "usa-6166/proof/scope-a/screen.png",
+            "USA-6166/notes.md",
+            "USA-6167/attached-note.md",
+          ]);
+          expect(new Set(linkedEntries).size).toBe(linkedEntries.length);
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-oversized-proof",
+              threadId: "t-oversized-proof",
+              worktreePath: wtOversized,
+              branch: "fix/usa-7001",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyOversized = yield* mgr.ensureBoxReady("box-oversized-proof");
+          expect(readyOversized.box.state).toBe("running");
+          const oversizedEntries = listArchiveEntriesInOrder(
+            agentOversized.state.bootstraps[0]!.artifactsBundleB64!,
+          );
+          expect(oversizedEntries).toEqual([
+            `t4-review-gates/wt-${sha16(wtOversized)}/code/gate/g1.json`,
+            `t4-review-gates/th-${sha16("t-oversized-proof")}/prod/gate/p1.json`,
+            "usa-7001/proof/scope-1/review.json",
+            "usa-7001/proof/scope-1/summary.json",
+            "USA-7001/code-proof/run-1/review.json",
+            "USA-7001/code-proof/run-1/summary.json",
+            "USA-7001/ai-proof/run-1/review.json",
+            "USA-7001/ai-proof/run-1/summary.json",
+            "USA-7001/plan-proof/run-1/review.json",
+            "USA-7001/plan-proof/run-1/summary.json",
+            "USA-7001/prod-proof/run-1/review.json",
+            "USA-7001/prod-proof/run-1/summary.json",
+            "USA-7001/comms-proof/run-1/review.json",
+            "USA-7001/comms-proof/run-1/summary.json",
+          ]);
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-zero-issues",
+              threadId: "t-zero-issues",
+              worktreePath: wtZero,
+              branch: "main",
+              state: "hibernated",
+              lastActiveAt: nowIso,
+              hibernatedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyZero = yield* mgr.ensureBoxReady("box-zero-issues");
+          expect(readyZero.box.state).toBe("running");
+          const zeroEntries = listArchiveEntriesInOrder(
+            agentZero.state.bootstraps[0]!.artifactsBundleB64!,
+          );
+          expect(zeroEntries).toEqual([
+            `t4-review-gates/wt-${sha16(wtZero)}/code/gate/g0.json`,
+            `t4-review-gates/th-${sha16("t-zero-issues")}/plan/gate/p0.json`,
+          ]);
+        }).pipe(Effect.provide(layer));
+
+        // Minimal SQLite DB without t4_issue_links table gracefully returns [].
+        const minimalStoreLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+        yield* Effect.gen(function* () {
+          const minimalStore = yield* T4SessionBoxStore.T4SessionBoxStore;
+          expect(yield* minimalStore.listLinkedIssuesForThreads(["t-missing-table"])).toEqual([]);
+        }).pipe(Effect.provide(minimalStoreLayer));
       }),
   );
 
