@@ -1057,4 +1057,139 @@ describe("briefStatus and interrupted-brief handling (AI-561)", () => {
     expect(unrelatedWakeInterrupted.brief).toBeUndefined();
     expect(unrelatedWakeInterrupted.briefStatus).toBe("interrupted");
   });
+
+  it("never lets a non-ready continuation demote an earlier ready brief (AI-803)", () => {
+    const uiQuestions = [
+      {
+        id: "q1",
+        header: "UI",
+        options: [{ label: "Approve" }, { label: "Changes needed" }],
+      },
+    ];
+    const askedAtMs = DateTime.toEpochMillis(ts(80));
+    const readyAskText =
+      "Updated screen.\n\n:::media\n![Desktop](/home/max/artifacts/usa-6117/proof/after-1280.png)\n:::";
+    const updatedReadyText =
+      "Re-captured screen.\n\n:::media\n![Desktop v2](/home/max/artifacts/usa-6117/proof/after-v2.png)\n:::";
+    const textOnlyFollowup = "All background checks finished; no UI changes.";
+
+    // 1. askedRun completed with UI media (ready) + later t4:brief-resume continuation completed text-only
+    //    -> keeps askedRun's ready brief instead of demoting to interrupted.
+    const run26Ready = makeRun("run-26", 26, "completed");
+    const run31TextOnly = makeRun("run-31", 31, "completed", {
+      userMessageId: MessageId.make(`${briefResumeMessagePrefix(reqId)}uuid-1`),
+    });
+    const healedFromAsked = assembleQuestionBrief({
+      messages: [
+        makeMessage("m-26", "run-26", 90, readyAskText),
+        makeMessage("m-31", "run-31", 200, textOnlyFollowup),
+      ],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(80)],
+      askedAt: askedAtMs,
+      askedRunId: run26Ready.id,
+      openRequestId: reqId,
+      runs: [run26Ready, run31TextOnly],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(healedFromAsked.brief?.runId).toBe(run26Ready.id);
+    expect(healedFromAsked.brief?.text).toContain("after-1280.png");
+    expect(healedFromAsked.briefStatus).toBe("ready");
+
+    // 2. askedRun completed with UI media (ready) + later continuation completed with updated UI media (ready)
+    //    -> picks the newer ready continuation brief.
+    const run31UpdatedReady = makeRun("run-31-v2", 31, "completed", {
+      userMessageId: MessageId.make(`${briefResumeMessagePrefix(reqId)}uuid-2`),
+    });
+    const newerReadyWins = assembleQuestionBrief({
+      messages: [
+        makeMessage("m-26", "run-26", 90, readyAskText),
+        makeMessage("m-31-v2", "run-31-v2", 200, updatedReadyText),
+      ],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(80)],
+      askedAt: askedAtMs,
+      askedRunId: run26Ready.id,
+      openRequestId: reqId,
+      runs: [run26Ready, run31UpdatedReady],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(newerReadyWins.brief?.runId).toBe(run31UpdatedReady.id);
+    expect(newerReadyWins.brief?.text).toContain("after-v2.png");
+    expect(newerReadyWins.briefStatus).toBe("ready");
+
+    // 3. askedRun interrupted -> cont1 completed with UI media (ready) -> cont2 completed text-only
+    //    -> keeps cont1's ready brief.
+    const runAskFailed = makeRun("run-ask-failed", 1, "failed");
+    const cont1Ready = makeRun("run-cont-1", 2, "completed", {
+      usageLimitContinuationOfRunId: runAskFailed.id,
+    });
+    const cont2TextOnly = makeRun("run-cont-2", 3, "completed", {
+      userMessageId: MessageId.make(`${briefResumeMessagePrefix(reqId)}uuid-3`),
+    });
+    const keepsEarlierReadyCont = assembleQuestionBrief({
+      messages: [
+        makeMessage("m-cont-1", "run-cont-1", 140, readyAskText),
+        makeMessage("m-cont-2", "run-cont-2", 220, textOnlyFollowup),
+      ],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(80)],
+      askedAt: askedAtMs,
+      askedRunId: runAskFailed.id,
+      openRequestId: reqId,
+      runs: [runAskFailed, cont1Ready, cont2TextOnly],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(keepsEarlierReadyCont.brief?.runId).toBe(cont1Ready.id);
+    expect(keepsEarlierReadyCont.brief?.text).toContain("after-1280.png");
+    expect(keepsEarlierReadyCont.briefStatus).toBe("ready");
+
+    // 4. askedRun interrupted (or completed without UI media) -> cont1 completed without UI media
+    //    -> still returns cont1 with briefStatus "interrupted".
+    const cont1NoMedia = makeRun("run-cont-nomedia", 2, "completed", {
+      usageLimitContinuationOfRunId: runAskFailed.id,
+    });
+    const stillInterruptedFromFailed = assembleQuestionBrief({
+      messages: [makeMessage("m-cont-nomedia", "run-cont-nomedia", 140, textOnlyFollowup)],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(80)],
+      askedAt: askedAtMs,
+      askedRunId: runAskFailed.id,
+      openRequestId: reqId,
+      runs: [runAskFailed, cont1NoMedia],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(stillInterruptedFromFailed.brief?.runId).toBe(cont1NoMedia.id);
+    expect(stillInterruptedFromFailed.briefStatus).toBe("interrupted");
+
+    const runAskNoMedia = makeRun("run-ask-nomedia", 1, "completed");
+    const cont1NoMedia2 = makeRun("run-cont-nomedia-2", 2, "completed", {
+      userMessageId: MessageId.make(`${briefResumeMessagePrefix(reqId)}uuid-4`),
+    });
+    const stillInterruptedFromCompletedNoMedia = assembleQuestionBrief({
+      messages: [
+        makeMessage("m-ask-nomedia", "run-ask-nomedia", 90, "No screenshots yet."),
+        makeMessage("m-cont-nomedia-2", "run-cont-nomedia-2", 140, textOnlyFollowup),
+      ],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(80)],
+      askedAt: askedAtMs,
+      askedRunId: runAskNoMedia.id,
+      openRequestId: reqId,
+      runs: [runAskNoMedia, cont1NoMedia2],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(stillInterruptedFromCompletedNoMedia.brief?.runId).toBe(cont1NoMedia2.id);
+    expect(stillInterruptedFromCompletedNoMedia.briefStatus).toBe("interrupted");
+  });
 });
