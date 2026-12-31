@@ -520,6 +520,7 @@ const CLAUDE_BOOT_TIMEOUT = "5 minutes";
 // Claude can consume a subagent result before the launching turn ends, leaving
 // its notification with no native wake turn to answer the continuation.
 const CLAUDE_WAKE_TURN_START_DEADLINE = "2 minutes";
+const CLAUDE_PENDING_WAKE_CALLBACK_TIMEOUT_MS = 10 * 60_000;
 // Claude Code flushes transcript writes every 100 ms, so a workflow member's
 // reply can land after the progress frame that settles it. Its transcript
 // stays the source of its answer this long after it settles.
@@ -5653,6 +5654,16 @@ function toSessionPermissionUpdates(
   ];
 }
 
+const awaitAbortSignal = (signal: AbortSignal): Effect.Effect<void> =>
+  Effect.callback<void>((resume) => {
+    const abort = () => resume(Effect.void);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) {
+      abort();
+    }
+    return Effect.sync(() => signal.removeEventListener("abort", abort));
+  });
+
 const awaitClaudeApprovalDecision = Effect.fn("awaitClaudeApprovalDecision")(function* (
   decision: Deferred.Deferred<ClaudeApprovalResponse>,
   signal: AbortSignal,
@@ -7301,6 +7312,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         );
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const activeTurn = yield* Ref.make<ActiveClaudeTurnContext | null>(null);
+        // Broadcast latch replaced on activeTurn, queryContext, or wake-state changes.
+        const turnWaitSignal = yield* Ref.make(yield* Deferred.make<void>());
+        const notifyTurnWaiters = Effect.gen(function* () {
+          const next = yield* Deferred.make<void>();
+          const previous = yield* Ref.getAndSet(turnWaitSignal, next);
+          yield* Deferred.succeed(previous, undefined);
+        });
         const taskOutputTails = new Map<
           string,
           { readonly fiber: Fiber.Fiber<void>; readonly stop: Deferred.Deferred<void> }
@@ -7628,12 +7646,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             else updatedReports.set(nativeThreadId, kept);
             return { userTurns: updatedTurns, reports: updatedReports };
           });
-        const takeWakeReports = (nativeThreadId: string) =>
+        const takeWakeReports = (nativeThreadId: string, excludeTaskIds?: ReadonlySet<string>) =>
           Ref.modify(wakeReportsByNativeThread, (current) => {
-            const taken = current.reports.get(nativeThreadId);
-            if (taken === undefined) return [taken, current] as const;
+            const existing = current.reports.get(nativeThreadId);
+            if (existing === undefined) return [existing, current] as const;
+            if (excludeTaskIds === undefined || excludeTaskIds.size === 0) {
+              const reports = new Map(current.reports);
+              reports.delete(nativeThreadId);
+              return [existing, { userTurns: current.userTurns, reports }] as const;
+            }
+            const taken = new Map<
+              string,
+              { readonly report: BackgroundWorkReport; readonly turn: number }
+            >();
+            const kept = new Map<
+              string,
+              { readonly report: BackgroundWorkReport; readonly turn: number }
+            >();
+            for (const [taskId, entry] of existing) {
+              if (excludeTaskIds.has(taskId)) kept.set(taskId, entry);
+              else taken.set(taskId, entry);
+            }
+            if (taken.size === 0) return [undefined, current] as const;
             const reports = new Map(current.reports);
-            reports.delete(nativeThreadId);
+            if (kept.size === 0) reports.delete(nativeThreadId);
+            else reports.set(nativeThreadId, kept);
             return [taken, { userTurns: current.userTurns, reports }] as const;
           });
         const clearWakeReports = (nativeThreadId: string) =>
@@ -7850,6 +7887,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           >(),
         );
         const absorbedWakes = yield* Ref.make(new Set<string>());
+        // Frames left behind a split wake while the current wake drains and finalizes, so
+        // owedWakeTasksForNativeThread still reports split-off finished subagents before
+        // offerBufferedWake re-latches requestedContinuations.
+        const deferredSplitWakeMessages = new Map<string, ReadonlyArray<SDKMessage>>();
         // t4 fork (AI-104): the last usage-limit stop per native thread, while this CLI
         // process still holds it. After a limit the CLI answers later task notifications
         // with empty results and no API call; their continuation runs carry the stop.
@@ -7932,6 +7973,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           moveMapKey(settledTurnByNativeThread, fromId, toId);
           moveMapKey(scheduledWakeupsByNativeThread, fromId, toId);
           moveMapKey(modelLedgers, fromId, toId);
+          moveMapKey(deferredSplitWakeMessages, fromId, toId);
           if (sessionCronNativeThreads.delete(fromId)) sessionCronNativeThreads.add(toId);
           if (possibleEarlyWakeNativeThreads.delete(fromId)) {
             possibleEarlyWakeNativeThreads.add(toId);
@@ -8362,6 +8404,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
           if (!ownedLiveQuery) return;
           liveQuery.stopping = true;
+          yield* notifyTurnWaiters;
           yield* liveQuery.query.close.pipe(
             Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
             Effect.ignore,
@@ -8579,9 +8622,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // A background subagent's notice reaches the agent only through the continuation it
           // requested, so the thread still has work until that continuation starts.
           const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
-          if (latch !== undefined && latch.retired === null) {
+          const pendingSubagentWakeMessages =
+            latch !== undefined && latch.retired === null
+              ? ((yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [])
+              : (deferredSplitWakeMessages.get(nativeThreadId) ?? []);
+          if (pendingSubagentWakeMessages.length > 0) {
             const subagents = yield* Ref.get(sessionSubagentsByTaskId);
-            for (const entry of (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? []) {
+            for (const entry of pendingSubagentWakeMessages) {
               if (entry.type !== "system" || entry.subtype !== "task_notification") continue;
               const registered = subagents.get(entry.task_id);
               if (registered === undefined || tasks.some((owed) => owed.taskId === entry.task_id))
@@ -8915,6 +8962,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               return updated;
             });
             yield* forgetAbsorbedWake(nativeThreadId);
+            deferredSplitWakeMessages.delete(nativeThreadId);
+            yield* notifyTurnWaiters;
           });
 
         const releaseContinuationLatch = (nativeThreadId: string) =>
@@ -8923,7 +8972,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             const updated = new Map(current);
             updated.delete(nativeThreadId);
             return updated;
-          });
+          }).pipe(Effect.andThen(notifyTurnWaiters));
 
         // Claude runs one root turn at a time, so a user turn's result also ends a wake turn it
         // folded in. The continuation replays that wake's buffered frames but gets no result of its own.
@@ -12169,6 +12218,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           yield* Ref.update(activeTurn, (current) =>
             current?.providerTurnId === input.context.providerTurnId ? null : current,
           );
+          yield* notifyTurnWaiters;
           yield* Deferred.succeed(input.context.canPrepareCompaction, input.status === "completed");
           const providerThreadId = input.context.input.providerThread.id;
           if (
@@ -12633,11 +12683,38 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return;
           }
           const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId);
+          const messages = buffered?.messages ?? [];
+          const firstEndIndex = messages.findIndex(
+            (entry) => entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
+          );
+          const ownMessages =
+            firstEndIndex === -1 ? messages : messages.slice(0, firstEndIndex + 1);
+          const laterMessages = firstEndIndex === -1 ? [] : messages.slice(firstEndIndex + 1);
+          const ownTaskIds = new Set(
+            ownMessages.flatMap((entry) =>
+              entry.type === "system" && entry.subtype === "task_notification"
+                ? [entry.task_id]
+                : [],
+            ),
+          );
+          const deferredTaskIds = new Set(
+            laterMessages.flatMap((entry) =>
+              entry.type === "system" &&
+              entry.subtype === "task_notification" &&
+              !ownTaskIds.has(entry.task_id)
+                ? [entry.task_id]
+                : [],
+            ),
+          );
+          const currentReports = (yield* Ref.get(wakeReportsByNativeThread)).reports.get(
+            nativeThreadId,
+          );
+          const hasOwnWakeReport =
+            currentReports !== undefined &&
+            [...currentReports.keys()].some((taskId) => !deferredTaskIds.has(taskId));
           const token = Symbol(nativeThreadId);
           // A recorded report names finished work, which outranks Monitor progress.
-          const monitorEvent =
-            ((yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId)?.size ?? 0) ===
-              0 && isClaudeMonitorEventWake(buffered?.messages ?? []);
+          const monitorEvent = !hasOwnWakeReport && isClaudeMonitorEventWake(ownMessages);
           const shouldOffer = yield* Ref.modify(requestedContinuations, (current) => {
             if (current.has(nativeThreadId)) {
               return [false, current] as const;
@@ -12645,9 +12722,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             const updated = new Map(current);
             updated.set(nativeThreadId, {
               token,
-              end: buffered?.messages.find(
-                (entry) => entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
-              ),
+              end: firstEndIndex === -1 ? undefined : messages[firstEndIndex],
               retired: null,
               monitorEvent,
             });
@@ -12656,12 +12731,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (!shouldOffer) {
             return;
           }
-          const reports = yield* takeWakeReports(nativeThreadId);
+          const reports = yield* takeWakeReports(nativeThreadId, deferredTaskIds);
           const notification = backgroundWorkNotification(
             monitorEvent
               ? [{ kind: "monitor", outcome: "updated" }]
               : [...(reports?.values() ?? [])].map((entry) => entry.report),
           );
+          const detail =
+            laterMessages.length === 0
+              ? (buffered?.detail ?? null)
+              : claudeWakeBufferDetail(ownMessages);
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12674,7 +12753,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
             driver: CLAUDE_PROVIDER,
-            detail: buffered?.detail ?? null,
+            detail,
             ...(notification === null ? {} : { notification }),
             clearIfCurrent: retire,
             onRunEndedWithoutStarting: retire,
@@ -12758,7 +12837,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return latch === undefined || latch.retired === retired
               ? current
               : new Map(current).set(nativeThreadId, { ...latch, retired });
-          });
+          }).pipe(Effect.andThen(notifyTurnWaiters));
 
         // Compare-and-set: a process reset clears the buffer without the SDK message lock, and must not be undone.
         const replaceWakeBuffer = Effect.fnUntraced(function* (
@@ -12788,6 +12867,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             else updatedReports.set(nativeThreadId, remaining);
             return { userTurns, reports: updatedReports };
           });
+          yield* notifyTurnWaiters;
           return true;
         });
 
@@ -13405,6 +13485,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               plugin: focusedPlugin,
             });
             liveQuery.stopping = true;
+            yield* notifyTurnWaiters;
             yield* finalizeActiveTurn({
               context,
               status: "failed",
@@ -15010,6 +15091,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* Ref.update(queryContext, (current) =>
                 current?.query === liveQuery.query ? null : current,
               );
+              yield* notifyTurnWaiters;
               yield* liveQuery.query.close.pipe(Effect.ignore);
             }
             yield* finalizeActiveTurn({
@@ -15284,17 +15366,120 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           yield* handleRoutedSdkMessage(input);
         });
 
+        // Serialize the turn snapshot under sdkMessageLock (releasing immediately) so a live
+        // wake tool/elicitation callback cannot transiently bind to an earlier finished wake
+        // mid-drain, and waits while its own wake continuation attaches.
+        const awaitActiveTurnForCallback = Effect.fnUntraced(function* (
+          signal: AbortSignal,
+        ): Effect.fn.Return<ActiveClaudeTurnContext | null> {
+          if (signal.aborted) return null;
+          let initialQuery: ClaudeLiveQueryContext | null = null;
+          let deadlineMs: number | null = null;
+          const raceCancel = <A>(effect: Effect.Effect<A>, remainingMs: number | null) => {
+            const aborted = awaitAbortSignal(signal).pipe(Effect.as(null));
+            const racedAbort = Effect.raceFirst(effect, aborted);
+            if (remainingMs === null) return racedAbort;
+            if (remainingMs <= 0) return Effect.succeed(null);
+            return Effect.raceFirst(
+              racedAbort,
+              Effect.sleep(Duration.millis(remainingMs)).pipe(Effect.as(null)),
+            );
+          };
+          while (true) {
+            const remainingMs =
+              deadlineMs === null ? null : deadlineMs - (yield* Clock.currentTimeMillis);
+            if (remainingMs !== null && remainingMs <= 0) return null;
+            const snapshot = yield* raceCancel(
+              sdkMessageLock.withPermits(1)(
+                Effect.uninterruptible(
+                  Effect.gen(function* () {
+                    if (signal.aborted) return { status: "denied" as const };
+                    const turnSignal = yield* Ref.get(turnWaitSignal);
+                    const active = yield* Ref.get(activeTurn);
+                    const liveQuery = yield* Ref.get(queryContext);
+                    if (active !== null) {
+                      if (initialQuery !== null && liveQuery !== initialQuery) {
+                        return { status: "denied" as const };
+                      }
+                      return { status: "ready" as const, context: active };
+                    }
+                    if (liveQuery === null || liveQuery.stopping) {
+                      return { status: "denied" as const };
+                    }
+                    if (initialQuery !== null && liveQuery !== initialQuery) {
+                      return { status: "denied" as const };
+                    }
+                    if (yield* Deferred.isDone(liveQuery.closed)) {
+                      return { status: "denied" as const };
+                    }
+                    const nativeThreadId = liveQuery.nativeThreadId;
+                    const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
+                    const hasActiveLatch = latch !== undefined && latch.retired === null;
+                    const bufferedMessages =
+                      (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
+                    const hasBufferedWake =
+                      bufferedMessages.length > 0 &&
+                      (yield* holdsBufferedWake(nativeThreadId, bufferedMessages));
+                    if (!hasActiveLatch && !hasBufferedWake) {
+                      return { status: "denied" as const };
+                    }
+                    if (!hasActiveLatch && hasBufferedWake) {
+                      yield* offerBufferedWake(nativeThreadId);
+                    }
+                    const activeLatch = (yield* Ref.get(requestedContinuations)).get(
+                      nativeThreadId,
+                    );
+                    if (activeLatch === undefined || activeLatch.retired !== null) {
+                      return { status: "denied" as const };
+                    }
+                    return {
+                      status: "wait" as const,
+                      liveQuery,
+                      turnSignal,
+                    };
+                  }),
+                ),
+              ),
+              remainingMs,
+            );
+            if (snapshot === null || snapshot.status === "denied") return null;
+            if (snapshot.status === "ready") return snapshot.context;
+            if (initialQuery === null) {
+              initialQuery = snapshot.liveQuery;
+              deadlineMs =
+                (yield* Clock.currentTimeMillis) + CLAUDE_PENDING_WAKE_CALLBACK_TIMEOUT_MS;
+            }
+            const waitRemainingMs = deadlineMs! - (yield* Clock.currentTimeMillis);
+            if (waitRemainingMs <= 0) return null;
+            const outcome = yield* Effect.raceFirst(
+              Deferred.await(snapshot.turnSignal).pipe(Effect.as("changed" as const)),
+              Effect.raceFirst(
+                Deferred.await(initialQuery.closed).pipe(Effect.as("closed" as const)),
+                Effect.raceFirst(
+                  awaitAbortSignal(signal).pipe(Effect.as("aborted" as const)),
+                  Effect.sleep(Duration.millis(waitRemainingMs)).pipe(
+                    Effect.as("timeout" as const),
+                  ),
+                ),
+              ),
+            );
+            if (outcome !== "changed") return null;
+          }
+        });
+
         const canUseToolEffect = Effect.fn("ClaudeAdapter.canUseTool")(function* (
           toolName: Parameters<CanUseTool>[0],
           toolInput: Parameters<CanUseTool>[1],
           callbackOptions: Parameters<CanUseTool>[2],
           options?: { readonly startToolCall?: boolean },
         ) {
-          const context = yield* Ref.get(activeTurn);
+          const context = yield* awaitActiveTurnForCallback(callbackOptions.signal);
           if (context === null) {
             return {
               behavior: "deny",
-              message: "Claude V2 adapter has no active turn for this tool request.",
+              message: callbackOptions.signal.aborted
+                ? "User cancelled tool execution."
+                : "Claude V2 adapter has no active turn for this tool request.",
               toolUseID: callbackOptions.toolUseID,
             } satisfies PermissionResult;
           }
@@ -15652,7 +15837,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (callbackOptions.signal.aborted)
             return { action: "cancel" } satisfies ElicitationResult;
           const acceptance = claudeMcpElicitationAcceptance(request);
-          const context = yield* Ref.get(activeTurn);
+          const context =
+            acceptance === undefined
+              ? yield* Ref.get(activeTurn)
+              : yield* awaitActiveTurnForCallback(callbackOptions.signal);
           if (acceptance === undefined || context === null) {
             yield* Effect.logWarning(
               "Cancelled an MCP elicitation the approval card cannot answer.",
@@ -16350,6 +16538,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             )
           ) {
             existing.stopping = true;
+            yield* notifyTurnWaiters;
           }
 
           // Replacing this thread's process kills its background work, even with a new native identity.
@@ -16409,6 +16598,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
           if (closingExisting !== null) {
             closingExisting.stopping = true;
+            yield* notifyTurnWaiters;
             yield* closingExisting.query.close.pipe(Effect.ignore);
             if (closingExisting.nativeThreadId !== nativeThreadId) {
               yield* clearWakeStateForNativeThread(closingExisting.nativeThreadId);
@@ -16631,6 +16821,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             return context;
           });
+          yield* notifyTurnWaiters;
           if (shouldResume) {
             yield* markOpenedNativeThread(nativeThreadId);
           }
@@ -16797,7 +16988,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
               }),
             ),
-            Effect.ensuring(Deferred.succeed(closed, undefined)),
+            Effect.ensuring(
+              Deferred.succeed(closed, undefined).pipe(Effect.andThen(notifyTurnWaiters)),
+            ),
             Effect.forkIn(sessionScope),
           );
           return context;
@@ -17087,6 +17280,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               });
               if (!attached) {
                 yield* Ref.update(activeTurn, (current) => (current === context ? null : current));
+                yield* notifyTurnWaiters;
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: CLAUDE_PROVIDER,
                   detail: CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -17176,183 +17370,218 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   );
             if (userMessage !== null && !turnInput.resume) {
               yield* attachTurn;
+              yield* notifyTurnWaiters;
               yield* offerUserMessage;
               return;
             }
             // Transcript reads suspend replay; hold SDK frames until the buffer is applied to preserve order.
-            yield* sdkMessageLock.withPermits(1)(
-              Effect.gen(function* () {
-                yield* attachTurn;
-                const nativeThreadId = context.nativeThreadId;
-                const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
-                const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
-                // This run carries the Monitor tag, which starts no delegated follow-up, so a wake
-                // buffered behind the Monitor event is left for a continuation of its own.
-                const ownEndIndex =
-                  latch?.monitorEvent === true && latch.end !== undefined
-                    ? buffered.indexOf(latch.end)
-                    : -1;
-                const leavesLaterWake =
-                  ownEndIndex !== -1 &&
-                  (yield* holdsBufferedWake(nativeThreadId, buffered.slice(ownEndIndex + 1)));
-                const drained = leavesLaterWake ? buffered.slice(0, ownEndIndex + 1) : buffered;
-                yield* Ref.update(requestedContinuations, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(nativeThreadId);
-                  return updated;
-                });
-                // The subagent wakes this continuation owed are now its run's work.
-                const subagents = yield* Ref.get(sessionSubagentsByTaskId);
-                if (
-                  (yield* Ref.get(lastProviderThreadByNativeThread))
-                    .get(nativeThreadId)
-                    ?.pendingBackgroundTasks?.some((task) => subagents.has(task.taskId))
-                ) {
-                  yield* emitRosterUpdate(nativeThreadId, context);
-                }
-                // A root frame clears the absorbed marker, so behind a split it is the later wake's
-                // and stays; the split wake was absorbed when its end is not a result.
-                const wakeAbsorbed = leavesLaterWake
-                  ? latch?.end?.type !== "result"
-                  : (yield* Ref.get(absorbedWakes)).has(nativeThreadId);
-                if (!leavesLaterWake) yield* forgetAbsorbedWake(nativeThreadId);
-                if (drained.length === 0) {
-                  if (turnInput.resume) return;
-                  if (yield* failWithUsageLimitStop(context, nativeThreadId, drained)) return;
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                  return;
-                }
-                // Replay results last to avoid rebuffering later frames. An empty turn's result must not settle a newer running turn.
-                const lastResultIndex = drained.findLastIndex((entry) => entry.type === "result");
-                const tailResult = drained[lastResultIndex];
-                const emptyTurnBeforeNextTurn =
-                  tailResult?.type === "result" &&
-                  tailResult.num_turns === 0 &&
-                  !tailResult.is_error &&
-                  terminalStatusFromResult(tailResult) === "completed" &&
-                  drained
-                    .slice(lastResultIndex + 1)
-                    .some((entry) => isClaudeTurnStartMessage(entry));
-                // The CLI can append empty task successes after a failure. Filter
-                // those for replay without changing the raw-tail successor guard.
-                const replayResultIndex = drained.findLastIndex(
-                  (entry) =>
-                    entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
-                );
-                const lastResult =
-                  drained[replayResultIndex === -1 ? lastResultIndex : replayResultIndex];
-                const opaqueReplayTombstones = taskIdSetForNativeThread(
-                  yield* Ref.get(opaqueBackgroundTaskReplayTombstonesByNativeThread),
-                  nativeThreadId,
-                );
-                const hasOpaqueTaskNotification = drained.some(
-                  (entry) =>
-                    entry.type === "system" &&
-                    entry.subtype === "task_notification" &&
-                    opaqueReplayTombstones.has(entry.task_id),
-                );
-                for (const entry of drained) {
-                  if (
-                    !(yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages.includes(entry)
-                  ) {
-                    continue;
+            yield* sdkMessageLock
+              .withPermits(1)(
+                Effect.gen(function* () {
+                  yield* attachTurn;
+                  const nativeThreadId = context.nativeThreadId;
+                  const buffered =
+                    (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
+                  const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
+                  // Split at the finished wake's end whenever another wake is already buffered behind it.
+                  const latchEndIndex = latch?.end === undefined ? -1 : buffered.indexOf(latch.end);
+                  const ownEndIndex =
+                    latchEndIndex !== -1
+                      ? latchEndIndex
+                      : buffered.findIndex(
+                          (entry) =>
+                            entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
+                        );
+                  const ownEnd = ownEndIndex === -1 ? undefined : buffered[ownEndIndex];
+                  const laterSlice = ownEndIndex === -1 ? [] : buffered.slice(ownEndIndex + 1);
+                  const leavesLaterWake =
+                    ownEndIndex !== -1 && (yield* holdsBufferedWake(nativeThreadId, laterSlice));
+                  const drained = leavesLaterWake ? buffered.slice(0, ownEndIndex + 1) : buffered;
+                  if (leavesLaterWake) {
+                    deferredSplitWakeMessages.set(nativeThreadId, laterSlice);
                   }
-                  if (entry.type !== "result") {
-                    yield* handleSdkMessage({ query: querySession.query, message: entry });
-                  }
-                  yield* Ref.update(wakeBuffers, (current) => {
-                    const buffered = current.get(nativeThreadId);
-                    if (buffered === undefined) return current;
-                    const index = buffered.messages.indexOf(entry);
-                    if (index === -1) return current;
-                    const messages = [
-                      ...buffered.messages.slice(0, index),
-                      ...buffered.messages.slice(index + 1),
-                    ];
-                    const next = new Map(current);
-                    if (messages.length === 0) next.delete(nativeThreadId);
-                    else next.set(nativeThreadId, { ...buffered, messages });
-                    return next;
-                  });
-                }
-                if (
-                  !emptyTurnBeforeNextTurn &&
-                  (lastResult !== undefined || wakeAbsorbed) &&
-                  (yield* failWithUsageLimitStop(context, nativeThreadId, drained))
-                ) {
-                  return;
-                }
-                if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
-                  yield* handleSdkMessage({ query: querySession.query, message: lastResult });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
-                  return;
-                }
-                const wakeStart = drained.findLast((entry) => isClaudeRootTurnFrame(entry));
-                const wakeSource =
-                  wakeStart === undefined ? undefined : bufferedWakeSources.get(wakeStart);
-                if (wakeAbsorbed || (hasOpaqueTaskNotification && !context.nativeWakeStarted)) {
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
-                } else if (
-                  context.nativeWakeStarted &&
-                  !turnInput.resume &&
-                  wakeSource !== undefined &&
-                  wakeSource !== querySession.query
-                ) {
-                  // The query that wrote this partial reply is gone and never sends its result.
-                  // Settle replayed subagents here so finalize sends no stopTask to this query.
-                  for (const [taskId, subagent] of yield* Ref.get(sessionSubagentsByTaskId)) {
-                    if (
-                      subagent.task.status !== "running" ||
-                      subagent.task.runId !== context.input.runId
-                    ) {
-                      continue;
-                    }
-                    yield* updateClaudeSubagentNode({
-                      context,
-                      taskId,
-                      status: "cancelled",
-                      processExited: true,
-                      onlyIfRunningInRun: context.input.runId,
+                  const offerSplitLaterWake = () => {
+                    deferredSplitWakeMessages.delete(nativeThreadId);
+                    deferredSplitWakeMessages.delete(context.nativeThreadId);
+                    return offerBufferedWake(nativeThreadId);
+                  };
+                  yield* Effect.gen(function* () {
+                    yield* Ref.update(requestedContinuations, (current) => {
+                      const updated = new Map(current);
+                      updated.delete(nativeThreadId);
+                      return updated;
                     });
-                  }
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
-                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
-                } else if (!context.nativeWakeStarted && !turnInput.resume) {
-                  yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
-                    Effect.andThen(
-                      sdkMessageLock.withPermits(1)(
-                        Effect.gen(function* () {
-                          if (
-                            (yield* Ref.get(activeTurn)) !== context ||
-                            (yield* Ref.get(queryContext)) !== querySession ||
-                            querySession.stopping ||
-                            context.nativeWakeStarted ||
-                            (yield* Ref.get(interruptedTurns)).has(context.providerTurnId)
-                          )
-                            return;
-                          yield* Effect.logWarning(
-                            "orchestration-v2.claude-wake-turn-never-opened",
-                            {
-                              providerTurnId: context.providerTurnId,
-                              nativeThreadId: context.nativeThreadId,
-                            },
-                          );
-                          if (yield* failWithUsageLimitStop(context, nativeThreadId, drained))
-                            return;
-                          const completedAt = yield* DateTime.now;
-                          yield* finalizeActiveTurn({ context, status: "completed", completedAt });
-                        }),
-                      ),
+                    // The subagent wakes this continuation owed are now its run's work.
+                    const subagents = yield* Ref.get(sessionSubagentsByTaskId);
+                    if (
+                      (yield* Ref.get(lastProviderThreadByNativeThread))
+                        .get(nativeThreadId)
+                        ?.pendingBackgroundTasks?.some((task) => subagents.has(task.taskId))
+                    ) {
+                      yield* emitRosterUpdate(nativeThreadId, context);
+                    }
+                    // A root frame clears the absorbed marker, so behind a split it stays only when
+                    // the later slice has an unclosed root turn; the split wake was absorbed when its end is not a result.
+                    const wakeAbsorbed = leavesLaterWake
+                      ? ownEnd?.type !== "result"
+                      : (yield* Ref.get(absorbedWakes)).has(nativeThreadId);
+                    const laterHasUnclosedRootTurn =
+                      leavesLaterWake &&
+                      laterSlice
+                        .slice(laterSlice.findLastIndex((entry) => entry.type === "result") + 1)
+                        .some(isClaudeRootTurnFrame);
+                    if (!laterHasUnclosedRootTurn) yield* forgetAbsorbedWake(nativeThreadId);
+                    if (drained.length === 0) {
+                      if (turnInput.resume) return;
+                      if (yield* failWithUsageLimitStop(context, nativeThreadId, drained)) return;
+                      const completedAt = yield* DateTime.now;
+                      yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                      return;
+                    }
+                    // Replay results last to avoid rebuffering later frames. No earlier result may settle a newer started turn.
+                    const lastResultIndex = drained.findLastIndex(
+                      (entry) => entry.type === "result",
+                    );
+                    const turnStartedAfterLastResult =
+                      lastResultIndex !== -1 &&
+                      drained.slice(lastResultIndex + 1).some(isClaudeRootTurnFrame);
+                    // The CLI can append empty task successes after a failure. Filter
+                    // those for replay without changing the raw-tail successor guard.
+                    const replayResultIndex = drained.findLastIndex(
+                      (entry) =>
+                        entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
+                    );
+                    const lastResult =
+                      drained[replayResultIndex === -1 ? lastResultIndex : replayResultIndex];
+                    const opaqueReplayTombstones = taskIdSetForNativeThread(
+                      yield* Ref.get(opaqueBackgroundTaskReplayTombstonesByNativeThread),
+                      nativeThreadId,
+                    );
+                    const hasOpaqueTaskNotification = drained.some(
+                      (entry) =>
+                        entry.type === "system" &&
+                        entry.subtype === "task_notification" &&
+                        opaqueReplayTombstones.has(entry.task_id),
+                    );
+                    for (const entry of drained) {
+                      if (
+                        !(yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages.includes(entry)
+                      ) {
+                        continue;
+                      }
+                      if (entry.type !== "result") {
+                        yield* handleSdkMessage({ query: querySession.query, message: entry });
+                      }
+                      yield* Ref.update(wakeBuffers, (current) => {
+                        const buffered = current.get(nativeThreadId);
+                        if (buffered === undefined) return current;
+                        const index = buffered.messages.indexOf(entry);
+                        if (index === -1) return current;
+                        const messages = [
+                          ...buffered.messages.slice(0, index),
+                          ...buffered.messages.slice(index + 1),
+                        ];
+                        const next = new Map(current);
+                        if (messages.length === 0) next.delete(nativeThreadId);
+                        else
+                          next.set(nativeThreadId, {
+                            messages,
+                            detail: claudeWakeBufferDetail(messages),
+                          });
+                        return next;
+                      });
+                    }
+                    if (
+                      !turnStartedAfterLastResult &&
+                      (lastResult !== undefined || wakeAbsorbed) &&
+                      (yield* failWithUsageLimitStop(context, nativeThreadId, drained))
+                    ) {
+                      if (leavesLaterWake) yield* offerSplitLaterWake();
+                      return;
+                    }
+                    if (lastResult !== undefined && !turnStartedAfterLastResult) {
+                      yield* handleSdkMessage({ query: querySession.query, message: lastResult });
+                      if (leavesLaterWake) yield* offerSplitLaterWake();
+                      return;
+                    }
+                    const wakeStart = drained.findLast((entry) => isClaudeRootTurnFrame(entry));
+                    const wakeSource =
+                      wakeStart === undefined ? undefined : bufferedWakeSources.get(wakeStart);
+                    if (wakeAbsorbed || (hasOpaqueTaskNotification && !context.nativeWakeStarted)) {
+                      const completedAt = yield* DateTime.now;
+                      yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                      if (leavesLaterWake) yield* offerSplitLaterWake();
+                    } else if (
+                      context.nativeWakeStarted &&
+                      !turnInput.resume &&
+                      wakeSource !== undefined &&
+                      wakeSource !== querySession.query
+                    ) {
+                      // The query that wrote this partial reply is gone and never sends its result.
+                      // Settle replayed subagents here so finalize sends no stopTask to this query.
+                      for (const [taskId, subagent] of yield* Ref.get(sessionSubagentsByTaskId)) {
+                        if (
+                          subagent.task.status !== "running" ||
+                          subagent.task.runId !== context.input.runId
+                        ) {
+                          continue;
+                        }
+                        yield* updateClaudeSubagentNode({
+                          context,
+                          taskId,
+                          status: "cancelled",
+                          processExited: true,
+                          onlyIfRunningInRun: context.input.runId,
+                        });
+                      }
+                      const completedAt = yield* DateTime.now;
+                      yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
+                      if (leavesLaterWake) yield* offerSplitLaterWake();
+                    } else if (!context.nativeWakeStarted && !turnInput.resume) {
+                      yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
+                        Effect.andThen(
+                          sdkMessageLock.withPermits(1)(
+                            Effect.gen(function* () {
+                              if (
+                                (yield* Ref.get(activeTurn)) !== context ||
+                                (yield* Ref.get(queryContext)) !== querySession ||
+                                querySession.stopping ||
+                                context.nativeWakeStarted ||
+                                (yield* Ref.get(interruptedTurns)).has(context.providerTurnId)
+                              )
+                                return;
+                              yield* Effect.logWarning(
+                                "orchestration-v2.claude-wake-turn-never-opened",
+                                {
+                                  providerTurnId: context.providerTurnId,
+                                  nativeThreadId: context.nativeThreadId,
+                                },
+                              );
+                              if (yield* failWithUsageLimitStop(context, nativeThreadId, drained))
+                                return;
+                              const completedAt = yield* DateTime.now;
+                              yield* finalizeActiveTurn({
+                                context,
+                                status: "completed",
+                                completedAt,
+                              });
+                            }),
+                          ),
+                        ),
+                        Effect.forkIn(sessionScope),
+                      );
+                    }
+                  }).pipe(
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        deferredSplitWakeMessages.delete(nativeThreadId);
+                        deferredSplitWakeMessages.delete(context.nativeThreadId);
+                      }),
                     ),
-                    Effect.forkIn(sessionScope),
                   );
-                }
-              }),
-            );
+                }),
+              )
+              .pipe(Effect.ensuring(notifyTurnWaiters));
             if (userMessage !== null) {
               yield* sdkMessageLock.withPermits(1)(
                 Effect.gen(function* () {
@@ -17666,6 +17895,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             // Marked first so a concurrent Stop skips or tolerates writes to the closing CLI;
             // the scope interrupts the stream fiber, so it may never mark its query closed.
             yield* Deferred.succeed(existing.closed, undefined);
+            yield* notifyTurnWaiters;
             yield* existing.query.close.pipe(Effect.ignore);
           }
           yield* Effect.yieldNow;
@@ -17689,6 +17919,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
 
           existing.stopping = true;
+          yield* notifyTurnWaiters;
           yield* existing.query.close.pipe(Effect.ignore);
           const closed = yield* Deferred.await(existing.closed).pipe(
             Effect.timeoutOption("10 seconds"),
@@ -17704,6 +17935,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const ownedLiveQuery = yield* Ref.modify(queryContext, (current) =>
             current?.query === existing.query ? [true, null] : [false, current],
           );
+          yield* notifyTurnWaiters;
           if (ownedLiveQuery) {
             yield* finalizeActiveTurnAfterQueryExit(existing);
             yield* endSubagentCallsOfClosedQuery(existing.nativeThreadId, "interrupted");

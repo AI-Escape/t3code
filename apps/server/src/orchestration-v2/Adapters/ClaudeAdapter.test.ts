@@ -101,6 +101,7 @@ import {
 } from "../../provider/ClaudeModelCatalog.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { QUESTION_POSTED_NOTE } from "../../t4/questionsAsMessages.ts";
 import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
@@ -9079,6 +9080,865 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         h.harness.eventsOf("message.updated").some((e) => e.message.text === WAKE_ASSISTANT_TEXT),
       );
     }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "splits a finished multi-turn wake from a live buffered wake without losing tool names (AI-800)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const task1Id = "bg-wake-1";
+        const task2Id = "bg-wake-2";
+        const askToolUseId = "toolu_wake2_ask_async";
+
+        yield* h.startTurn("Kick off two background checks.");
+        yield* h.claude.emitAll([
+          F.taskStarted({
+            taskId: task1Id,
+            toolUseId: "toolu_bg_1",
+            description: "First build",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.taskStarted({
+            taskId: task2Id,
+            toolUseId: "toolu_bg_2",
+            description: "UI capture",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(1);
+
+        // Wake 1 finishes with num_turns > 0 while no continuation run has attached yet.
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: task1Id,
+            toolUseId: "toolu_bg_1",
+            summary: 'Background command "First build" completed (exit code 0)',
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Wake 1 completed its checks."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Wake 1 completed its checks.",
+            numTurns: 14,
+            origin: { kind: "task-notification" },
+          }),
+        );
+        const cont1 = yield* h.awaitContinuation(1);
+        assert.include(cont1.notification?.summary, "First build");
+
+        // Wake 2 starts and calls request_user_input_async (still running, no result yet).
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: task2Id,
+            toolUseId: "toolu_bg_2",
+            summary: 'Background command "UI capture" completed (exit code 0)',
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(
+          F.assistantToolUse({
+            id: askToolUseId,
+            name: "mcp__t3-code__request_user_input_async",
+            input: {
+              questions: [
+                {
+                  header: "UI",
+                  question: "Approve UI?",
+                  options: [{ label: "Approve" }, { label: "Changes needed" }],
+                },
+              ],
+            },
+          }),
+        );
+
+        // Run 2 drains ONLY Wake 1 and closes cleanly, leaving Wake 2 buffered for Run 3.
+        const wakeRun1 = yield* h.startWakeTurn("First build completed.", {
+          providerTurnOrdinal: 2,
+        });
+        assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+        const cont2 = yield* h.awaitContinuation(2);
+        assert.include(cont2.notification?.summary, "UI capture");
+        assert.isFalse(
+          h.harness
+            .eventsOf("turn_item.updated")
+            .some(
+              (e) =>
+                e.turnItem.runId === wakeRun1.runId &&
+                e.turnItem.nativeItemRef?.nativeId === askToolUseId,
+            ),
+        );
+
+        // Run 3 drains Wake 2's partial frames and stays open until Wake 2's real result arrives.
+        const wakeRun2 = yield* h.startWakeTurn("UI capture completed.", {
+          providerTurnOrdinal: 3,
+        });
+        assert.lengthOf(h.harness.terminals(), 2);
+
+        yield* h.claude.emitAndWait(
+          F.toolResult({
+            toolUseId: askToolUseId,
+            content: JSON.stringify({ message: QUESTION_POSTED_NOTE }),
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.assistantText("Full UI brief.\n\n![Desktop](/home/max/artifacts/ui/shot-1.png)"),
+        );
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Full UI brief.\n\n![Desktop](/home/max/artifacts/ui/shot-1.png)",
+            numTurns: 2,
+            origin: { kind: "task-notification" },
+          }),
+        );
+        assert.equal((yield* h.awaitTerminal(3)).status, "completed");
+
+        const askToolItems = h.harness
+          .eventsOf("turn_item.updated")
+          .filter(
+            (e) =>
+              e.turnItem.type === "dynamic_tool" &&
+              e.turnItem.nativeItemRef?.nativeId === askToolUseId,
+          )
+          .map((e) => e.turnItem);
+        const finalAskTool = askToolItems.at(-1);
+        assert.isDefined(finalAskTool);
+        if (finalAskTool?.type === "dynamic_tool") {
+          assert.equal(finalAskTool.runId, wakeRun2.runId);
+          assert.equal(finalAskTool.toolName, "mcp__t3-code__request_user_input_async");
+          assert.equal(finalAskTool.status, "completed");
+        }
+        assert.isTrue(
+          h.harness
+            .eventsOf("message.updated")
+            .some(
+              (e) =>
+                e.message.runId === wakeRun2.runId &&
+                e.message.role === "assistant" &&
+                e.message.text.includes("shot-1.png"),
+            ),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "splits 3+ buffered wakes preserving per-run notifications, Monitor tags, and usage-limit propagation (AI-800)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const monitorTaskId = "mon-split-1";
+        const monitorToolUseId = "toolu_mon_split_1";
+        const task1Id = "bg-three-1";
+        const task3Id = "bg-three-3";
+
+        yield* h.startTurn("Start monitor and background tasks.");
+        yield* h.claude.emitAll([
+          F.assistantToolUse({
+            id: monitorToolUseId,
+            name: "Monitor",
+            input: { description: "watch deploys", command: "./watch.sh" },
+          }),
+          F.taskStarted({
+            taskId: monitorTaskId,
+            toolUseId: monitorToolUseId,
+            description: "watch deploys",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.toolResult(
+            {
+              toolUseId: monitorToolUseId,
+              content: `Monitor started (task ${monitorTaskId}). You will be notified on each event.`,
+            },
+            { toolUseResult: { taskId: monitorTaskId, persistent: false } },
+          ),
+          F.taskStarted({
+            taskId: task1Id,
+            toolUseId: "toolu_three_1",
+            description: "Build one",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.taskStarted({
+            taskId: task3Id,
+            toolUseId: "toolu_three_3",
+            description: "Build three",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(1);
+
+        // Buffer 3 wakes back-to-back: task1 -> Monitor event -> task3.
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: task1Id,
+            toolUseId: "toolu_three_1",
+            summary: "Build one passed",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Wake one summary."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Wake one summary.",
+            numTurns: 2,
+            origin: { kind: "task-notification" },
+          }),
+        );
+
+        // Wake 2: bare Monitor event wake (no task_notification).
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Monitor event summary."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Monitor event summary.",
+            numTurns: 1,
+            origin: { kind: "task-notification" },
+          }),
+        );
+
+        // Wake 3: task3 completion.
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: task3Id,
+            toolUseId: "toolu_three_3",
+            summary: "Build three passed",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Wake three summary."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Wake three summary.",
+            numTurns: 3,
+            origin: { kind: "task-notification" },
+          }),
+        );
+
+        const cont1 = yield* h.awaitContinuation(1);
+        assert.include(cont1.notification?.summary, "Build one");
+        assert.equal(cont1.detail, "Build one passed");
+
+        const run2 = yield* h.startWakeTurn("Wake 1", { providerTurnOrdinal: 2 });
+        assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+
+        const cont2 = yield* h.awaitContinuation(2);
+        assert.deepEqual(
+          { source: cont2.notification?.source, outcome: cont2.notification?.outcome },
+          { source: { kind: "monitor" }, outcome: "updated" },
+        );
+        assert.isNull(cont2.detail);
+
+        const run3 = yield* h.startWakeTurn("Wake 2", { providerTurnOrdinal: 3 });
+        assert.equal((yield* h.awaitTerminal(3)).status, "completed");
+
+        const cont3 = yield* h.awaitContinuation(3);
+        assert.include(cont3.notification?.summary, "Build three");
+        assert.equal(cont3.detail, "Build three passed");
+
+        const run4 = yield* h.startWakeTurn("Wake 3", { providerTurnOrdinal: 4 });
+        assert.equal((yield* h.awaitTerminal(4)).status, "completed");
+
+        const textForRun = (runId: RunId) =>
+          h.harness
+            .eventsOf("message.updated")
+            .filter((e) => e.message.runId === runId && e.message.role === "assistant")
+            .map((e) => e.message.text);
+        assert.include(textForRun(run2.runId), "Wake one summary.");
+        assert.notInclude(textForRun(run2.runId), "Monitor event summary.");
+        assert.include(textForRun(run3.runId), "Monitor event summary.");
+        assert.notInclude(textForRun(run3.runId), "Wake three summary.");
+        assert.include(textForRun(run4.runId), "Wake three summary.");
+
+        // Usage-limit stop propagation across two split wakes: Wake A fails with usage_limit,
+        // Wake B is a buffered subagent wake with an empty 0-turn lifecycle result.
+        const limTaskA = "bg-lim-a";
+        const limSubagentId = "subagent-lim-b";
+        const resetsAt = 1790298600;
+        yield* h.startTurn("Kick off limit test tasks.", { providerTurnOrdinal: 5 });
+        yield* h.claude.emitAll([
+          F.taskStarted({
+            taskId: limTaskA,
+            toolUseId: "toolu_lim_a",
+            description: "Limit command",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.assistantToolUse({
+            id: "toolu_lim_subagent",
+            name: "Agent",
+            input: { description: "Limit helper", prompt: "Inspect logs" },
+          }),
+          F.taskStarted({
+            taskId: limSubagentId,
+            toolUseId: "toolu_lim_subagent",
+            description: "Limit helper",
+            isBackgrounded: true,
+            subagentType: "Explore",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(5);
+
+        yield* h.claude.emitAndWait(
+          F.taskNotification({ taskId: limTaskA, toolUseId: "toolu_lim_a", summary: "Done A" }),
+        );
+        yield* h.claude.emitAndWait(
+          F.rateLimit({
+            status: "rejected",
+            rateLimitType: "five_hour",
+            resetsAt,
+            overageStatus: "rejected",
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.assistantError("rate_limit", {
+            apiErrorParams: {
+              rate_limit_info: {
+                status: "rejected",
+                rateLimitType: "five_hour",
+                resetsAt: resetsAt + 3_600,
+              },
+            },
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "You've hit your session limit",
+            isError: true,
+            apiErrorStatus: 429,
+            terminalReason: "api_error",
+            origin: { kind: "task-notification" },
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: limSubagentId,
+            toolUseId: "toolu_lim_subagent",
+            summary: "Helper done",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "",
+            numTurns: 0,
+            origin: { kind: "task-notification" },
+            terminalReason: null,
+          }),
+        );
+
+        yield* h.awaitContinuation(4);
+        yield* h.startWakeTurn("Limit wake A", { providerTurnOrdinal: 6 });
+        const term6 = yield* h.awaitTerminal(6);
+        assert.equal(term6.status, "failed");
+        if (term6.status === "failed") assert.equal(term6.failure.class, "usage_limit");
+
+        yield* h.awaitContinuation(5);
+        yield* h.startWakeTurn("Limit wake B", { providerTurnOrdinal: 7 });
+        const term7 = yield* h.awaitTerminal(7);
+        assert.equal(term7.status, "failed");
+        if (term7.status === "failed") assert.equal(term7.failure.class, "usage_limit");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "keeps a split-off finished background subagent owed across drain and finalization until its own wake attaches (AI-800)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const cmdTaskId = "bg-split-cmd";
+        const sub1TaskId = "subagent-split-1";
+        const sub2TaskId = "subagent-split-2";
+
+        // Part A: command wake 1 + finished background subagent wake 2.
+        yield* h.startTurn("Start command and background subagent.");
+        yield* h.claude.emitAll([
+          F.taskStarted({
+            taskId: cmdTaskId,
+            toolUseId: "toolu_split_cmd",
+            description: "Build step",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.assistantToolUse({
+            id: "toolu_split_sub2",
+            name: "Agent",
+            input: { description: "Research helper", prompt: "Inspect API" },
+          }),
+          F.taskStarted({
+            taskId: sub2TaskId,
+            toolUseId: "toolu_split_sub2",
+            description: "Research helper",
+            isBackgrounded: true,
+            subagentType: "Explore",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(1);
+
+        // Buffer finished command wake 1 and finished subagent wake 2 back-to-back.
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: cmdTaskId,
+            toolUseId: "toolu_split_cmd",
+            summary: "Build step done",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Wake 1 command reply."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Wake 1 command reply.",
+            numTurns: 2,
+            origin: { kind: "task-notification" },
+          }),
+        );
+        yield* h.awaitContinuation(1);
+
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: sub2TaskId,
+            toolUseId: "toolu_split_sub2",
+            summary: "Research helper finished",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Wake 2 subagent reply."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Wake 2 subagent reply.",
+            numTurns: 1,
+            origin: { kind: "task-notification" },
+          }),
+        );
+
+        const threadEventsBeforeRun2 = h.harness.eventsOf("provider_thread.updated").length;
+        yield* h.startWakeTurn("Wake 1", { providerTurnOrdinal: 2 });
+        assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+        yield* h.awaitContinuation(2);
+
+        const run2ThreadEvents = h.harness
+          .eventsOf("provider_thread.updated")
+          .slice(threadEventsBeforeRun2);
+        assert.isNotEmpty(run2ThreadEvents);
+        // Both drain roster updates and the final snapshot keep sub2 owed with pendingBackgroundWork=true.
+        for (const event of run2ThreadEvents) {
+          assert.isTrue(
+            event.providerThread.pendingBackgroundTasks?.some((t) => t.taskId === sub2TaskId),
+          );
+        }
+        const finalRun2ThreadEvent = run2ThreadEvents.at(-1)!;
+        assert.equal(finalRun2ThreadEvent.pendingBackgroundWork, true);
+        assert.isTrue(yield* h.hasPendingBackgroundWork);
+
+        // Once Wake 2's own continuation runs, sub2 leaves the roster and pendingBackgroundWork clears.
+        yield* h.startWakeTurn("Wake 2", { providerTurnOrdinal: 3 });
+        assert.equal((yield* h.awaitTerminal(3)).status, "completed");
+        const finalRun3ThreadEvent = h.harness.eventsOf("provider_thread.updated").at(-1)!;
+        assert.deepEqual(finalRun3ThreadEvent.providerThread.pendingBackgroundTasks, []);
+        assert.equal(finalRun3ThreadEvent.pendingBackgroundWork, false);
+        assert.isFalse(yield* h.hasPendingBackgroundWork);
+
+        // Part B: two finished background subagents buffered back-to-back (sub1 claimed by run 5, sub2 stays owed until run 6).
+        yield* h.startTurn("Start two background subagents.", { providerTurnOrdinal: 4 });
+        yield* h.claude.emitAll([
+          F.assistantToolUse({
+            id: "toolu_split_sub_a",
+            name: "Agent",
+            input: { description: "First helper", prompt: "Step A" },
+          }),
+          F.taskStarted({
+            taskId: sub1TaskId,
+            toolUseId: "toolu_split_sub_a",
+            description: "First helper",
+            isBackgrounded: true,
+            subagentType: "Explore",
+          }),
+          F.assistantToolUse({
+            id: "toolu_split_sub_b",
+            name: "Agent",
+            input: { description: "Second helper", prompt: "Step B" },
+          }),
+          F.taskStarted({
+            taskId: "subagent-split-3",
+            toolUseId: "toolu_split_sub_b",
+            description: "Second helper",
+            isBackgrounded: true,
+            subagentType: "Explore",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(4);
+
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: sub1TaskId,
+            toolUseId: "toolu_split_sub_a",
+            summary: "First helper done",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Sub1 wake reply."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Sub1 wake reply.",
+            numTurns: 1,
+            origin: { kind: "task-notification" },
+          }),
+        );
+        yield* h.awaitContinuation(3);
+
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: "subagent-split-3",
+            toolUseId: "toolu_split_sub_b",
+            summary: "Second helper done",
+          }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Sub3 wake reply."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Sub3 wake reply.",
+            numTurns: 1,
+            origin: { kind: "task-notification" },
+          }),
+        );
+
+        const threadEventsBeforeRun5 = h.harness.eventsOf("provider_thread.updated").length;
+        yield* h.startWakeTurn("Subagent wake 1", { providerTurnOrdinal: 5 });
+        assert.equal((yield* h.awaitTerminal(5)).status, "completed");
+        yield* h.awaitContinuation(4);
+
+        const run5ThreadEvents = h.harness
+          .eventsOf("provider_thread.updated")
+          .slice(threadEventsBeforeRun5);
+        assert.isNotEmpty(run5ThreadEvents);
+        // Sub1 left the roster as run 5's work while sub3 stayed owed with pendingBackgroundWork=true.
+        for (const event of run5ThreadEvents) {
+          assert.deepEqual(
+            event.providerThread.pendingBackgroundTasks?.map((t) => t.taskId),
+            ["subagent-split-3"],
+          );
+        }
+        assert.equal(run5ThreadEvents.at(-1)?.pendingBackgroundWork, true);
+
+        yield* h.startWakeTurn("Subagent wake 2", { providerTurnOrdinal: 6 });
+        assert.equal((yield* h.awaitTerminal(6)).status, "completed");
+        const finalRun6ThreadEvent = h.harness.eventsOf("provider_thread.updated").at(-1)!;
+        assert.deepEqual(finalRun6ThreadEvent.providerThread.pendingBackgroundTasks, []);
+        assert.equal(finalRun6ThreadEvent.pendingBackgroundWork, false);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "waits for pending wake activeTurn in canUseTool behind a finished wake, resume dialog, and elicitation (AI-800)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const task1Id = "bg-wait-1";
+        const task2Id = "bg-wait-2";
+        const askToolUseId = "toolu_wake2_ask_wait";
+        const askInput = {
+          questions: [
+            {
+              header: "UI",
+              question: "Approve dashboard update?",
+              options: [
+                { label: "Approve", description: "Ship the change." },
+                { label: "Changes needed", description: "Revise first." },
+              ],
+              multiSelect: false,
+            },
+          ],
+        };
+
+        yield* h.startTurn("Start two background tasks.");
+        yield* h.claude.emitAll([
+          F.taskStarted({
+            taskId: task1Id,
+            toolUseId: "toolu_wait_1",
+            description: "Task 1",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          F.taskStarted({
+            taskId: task2Id,
+            toolUseId: "toolu_wait_2",
+            description: "Task 2",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(1);
+
+        // Immediate deny when no wake is buffered or requested.
+        const idleDeny = yield* h.claude.requestToolPermission({
+          toolName: "AskUserQuestion",
+          toolInput: askInput,
+          toolUseID: "toolu_idle_deny",
+        });
+        assert.equal(idleDeny?.behavior, "deny");
+
+        // Buffer finished Wake 1 (num_turns: 14) AND live Wake 2 calling AskUserQuestion.
+        yield* h.claude.emitAndWait(
+          F.taskNotification({ taskId: task1Id, toolUseId: "toolu_wait_1", summary: "Task 1 ok" }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(F.assistantText("Wake 1 done."));
+        yield* h.claude.emitAndWait(
+          F.result({
+            result: "Wake 1 done.",
+            numTurns: 14,
+            origin: { kind: "task-notification" },
+          }),
+        );
+        yield* h.awaitContinuation(1);
+
+        yield* h.claude.emitAndWait(
+          F.taskNotification({ taskId: task2Id, toolUseId: "toolu_wait_2", summary: "Task 2 ok" }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.emitAndWait(
+          F.assistantToolUse({ id: askToolUseId, name: "AskUserQuestion", input: askInput }),
+        );
+
+        // Call canUseTool while activeTurn is null behind finished Wake 1.
+        const askFiber = yield* h.claude
+          .requestToolPermission({
+            toolName: "AskUserQuestion",
+            toolInput: askInput,
+            toolUseID: askToolUseId,
+          })
+          .pipe(Effect.forkScoped);
+
+        // Survives USA-6102's ~187s gap without prematurely timing out.
+        yield* TestClock.adjust("187 seconds");
+        assert.isUndefined(askFiber.pollUnsafe());
+
+        // Starting Run 2 drains and finalizes Wake 1: AskUserQuestion MUST NOT bind to Run 2.
+        const wakeRun1 = yield* h.startWakeTurn("Wake 1", { providerTurnOrdinal: 2 });
+        assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+        yield* h.awaitContinuation(2);
+        assert.isEmpty(h.harness.eventsOf("runtime_request.updated"));
+        assert.isUndefined(askFiber.pollUnsafe());
+
+        // Starting Run 3 attaches Wake 2's activeTurn: AskUserQuestion binds cleanly to Run 3.
+        const wakeRun2 = yield* h.startWakeTurn("Wake 2", { providerTurnOrdinal: 3 });
+        const req = yield* h.harness.awaitRequest((r) => r.kind === "user_input");
+        const reqItem = yield* h.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "user_input_request" && e.turnItem.requestId === req.id,
+        );
+        assert.equal(reqItem.turnItem.runId, wakeRun2.runId);
+        assert.notEqual(reqItem.turnItem.runId, wakeRun1.runId);
+
+        yield* h.runtime.respondToRuntimeRequest({
+          requestId: req.id,
+          answers: { "Approve dashboard update?": "Approve" },
+        });
+        assert.equal((yield* Fiber.join(askFiber))?.behavior, "allow");
+        yield* h.claude.emitAndWait(
+          F.result({ result: "Approved.", numTurns: 2, origin: { kind: "task-notification" } }),
+        );
+        assert.equal((yield* h.awaitTerminal(3)).status, "completed");
+
+        // Sibling callers: onUserDialog (startToolCall: false) and onElicitation wait during buffered wakes.
+        const task3Id = "bg-wait-3";
+        yield* h.startTurn("Start task 3.", { providerTurnOrdinal: 4 });
+        yield* h.claude.emitAll([
+          F.taskStarted({
+            taskId: task3Id,
+            toolUseId: "toolu_wait_3",
+            description: "Task 3",
+            isBackgrounded: true,
+            taskType: "local_bash",
+          }),
+          turnOneResult,
+        ]);
+        yield* h.awaitTerminal(4);
+
+        yield* h.claude.emitAndWait(
+          F.taskNotification({ taskId: task3Id, toolUseId: "toolu_wait_3", summary: "Task 3 ok" }),
+        );
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.awaitContinuation(3);
+
+        const dialogFiber = yield* h.claude
+          .requestUserDialog(
+            {
+              dialogKind: "resume_return",
+              payload: { sessionAgeMinutes: 45, estimatedTokens: 80000 },
+            },
+            { requestId: "dialog-wake-1" },
+          )
+          .pipe(Effect.forkScoped);
+        const elicitationRequest: ElicitationRequest = {
+          serverName: "deploys",
+          mode: "form",
+          message: "Confirm release?",
+          requestedSchema: { type: "object", properties: {} },
+          title: "Deploy",
+        };
+        const elicitationFiber = yield* h.claude
+          .requestElicitation(elicitationRequest, { requestId: "elicit-wake-1" })
+          .pipe(Effect.forkScoped);
+
+        yield* TestClock.adjust("5 seconds");
+        assert.isUndefined(dialogFiber.pollUnsafe());
+        assert.isUndefined(elicitationFiber.pollUnsafe());
+
+        const wakeRun3 = yield* h.startWakeTurn("Wake 3", { providerTurnOrdinal: 5 });
+        const dialogReq = yield* h.harness.awaitRequest(
+          (r) => r.kind === "user_input" && r.id !== req.id,
+        );
+        const elicitReq = yield* h.harness.awaitRequest((r) => r.kind === "mcp-elicitation");
+        const dialogItem = yield* h.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "user_input_request" && e.turnItem.requestId === dialogReq.id,
+        );
+        const elicitItem = yield* h.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "approval_request" && e.turnItem.requestId === elicitReq.id,
+        );
+        assert.equal(dialogItem.turnItem.runId, wakeRun3.runId);
+        assert.equal(elicitItem.turnItem.runId, wakeRun3.runId);
+
+        const resumeQuestion = formatClaudeResumeCompactionQuestion({
+          ageMinutes: 45,
+          estimatedTokens: 80000,
+        });
+        yield* h.runtime.respondToRuntimeRequest({
+          requestId: dialogReq.id,
+          answers: { [resumeQuestion]: "Keep full history" },
+        });
+        yield* h.runtime.respondToRuntimeRequest({
+          requestId: elicitReq.id,
+          decision: "accept",
+        });
+        assert.deepEqual(yield* Fiber.join(dialogFiber), {
+          behavior: "completed",
+          result: "continue",
+        });
+        assert.equal((yield* Fiber.join(elicitationFiber))?.action, "accept");
+        yield* h.claude.emitAndWait(
+          F.result({ result: "Done 3.", numTurns: 1, origin: { kind: "task-notification" } }),
+        );
+        assert.equal((yield* h.awaitTerminal(5)).status, "completed");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "cancels pending wake callback waits on abort signal, wake retirement, timeout backstop, and query exit (AI-800)",
+    () =>
+      Effect.gen(function* () {
+        const askInput = {
+          questions: [
+            {
+              header: "Question",
+              question: "Proceed?",
+              options: [{ label: "Yes" }, { label: "No" }],
+              multiSelect: false,
+            },
+          ],
+        };
+        const setupBufferedWake = (h: Effect.Success<ReturnType<typeof makeClaudeHarness>>) =>
+          Effect.gen(function* () {
+            yield* h.startTurn("Start background job.");
+            yield* h.claude.emitAll([wakeTaskStarted, turnOneResult]);
+            yield* h.awaitTerminal(1);
+            yield* h.claude.emitAndWait(wakeNotification);
+            yield* h.claude.emitAndWait(wakeTurnInit);
+            return yield* h.awaitContinuation(1);
+          });
+
+        // 1. AbortSignal cancels immediately.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* makeClaudeHarness();
+            yield* setupBufferedWake(h);
+            // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- Claude withdraws the tool call via AbortController.
+            const controller = new AbortController();
+            const perm = yield* h.claude
+              .requestToolPermission({
+                toolName: "AskUserQuestion",
+                toolInput: askInput,
+                signal: controller.signal,
+              })
+              .pipe(Effect.forkScoped);
+            yield* TestClock.adjust("1 second");
+            assert.isUndefined(perm.pollUnsafe());
+            controller.abort();
+            const res = yield* Fiber.join(perm);
+            assert.equal(res?.behavior, "deny");
+          }),
+        );
+
+        // 2. Retiring/clearing the offered wake ends the wait immediately with deny.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* makeClaudeHarness();
+            const cont = yield* setupBufferedWake(h);
+            const perm = yield* h.claude
+              .requestToolPermission({
+                toolName: "AskUserQuestion",
+                toolInput: askInput,
+              })
+              .pipe(Effect.forkScoped);
+            yield* TestClock.adjust("1 second");
+            assert.isUndefined(perm.pollUnsafe());
+            yield* cont.clearIfCurrent!();
+            const res = yield* Fiber.join(perm);
+            assert.equal(res?.behavior, "deny");
+          }),
+        );
+
+        // 3. 10-minute backstop ends the wait with deny.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* makeClaudeHarness();
+            yield* setupBufferedWake(h);
+            const perm = yield* h.claude
+              .requestToolPermission({
+                toolName: "AskUserQuestion",
+                toolInput: askInput,
+              })
+              .pipe(Effect.forkScoped);
+            yield* TestClock.adjust("9 minutes");
+            assert.isUndefined(perm.pollUnsafe());
+            yield* TestClock.adjust("1 minute");
+            const res = yield* Fiber.join(perm);
+            assert.equal(res?.behavior, "deny");
+          }),
+        );
+
+        // 4. Query exit ends the wait immediately with deny.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* makeClaudeHarness();
+            yield* setupBufferedWake(h);
+            const perm = yield* h.claude
+              .requestToolPermission({
+                toolName: "AskUserQuestion",
+                toolInput: askInput,
+              })
+              .pipe(Effect.forkScoped);
+            yield* TestClock.adjust("1 second");
+            assert.isUndefined(perm.pollUnsafe());
+            yield* h.claude.endProcess(0);
+            const res = yield* Fiber.join(perm);
+            assert.equal(res?.behavior, "deny");
+          }),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each(["before", "after"] as const)(

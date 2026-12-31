@@ -13,6 +13,7 @@ import type {
 } from "@t3tools/contracts";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
+import { isBufferedProviderNotification } from "../orchestration-v2/NotificationMailbox.ts";
 
 export const PRE_ASK_SEND_GAP_MS = 2 * 60_000;
 
@@ -139,6 +140,21 @@ const hasQuestionPostedNote = (output: unknown): boolean => {
   }
 };
 
+const isQuestionOrUnnamedToolName = (toolName: string | null): boolean =>
+  toolName === null || toolName === "tool" || QUESTION_TOOL_RE.test(toolName);
+
+const isPostedQuestionToolItem = (
+  item: OrchestrationV2TurnItem,
+  runId: RunId,
+  minAt: number,
+): boolean => {
+  if (item.type !== "dynamic_tool" || item.runId !== runId) return false;
+  if (!isQuestionOrUnnamedToolName(item.toolName)) return false;
+  if (!hasQuestionPostedNote(item.output)) return false;
+  const at = DateTime.toEpochMillis(item.completedAt ?? item.updatedAt);
+  return at >= minAt;
+};
+
 export interface QuestionMessage<RunId = string> {
   readonly role: string;
   readonly text: string;
@@ -154,22 +170,30 @@ export interface QuestionBrief<RunId = string> extends QuestionMessage<RunId> {
   readonly parts?: ReadonlyArray<QuestionMessage<RunId>>;
 }
 
-/**
- * The asking run followed by any explicit continuation runs (restart, usage-limit, manual, or
- * brief-resume) belonging to `openRequestId`, stopping before any later `user_input_request`.
- * Stray handoffs, wakes, or unrelated turns never join the chain.
- */
-export const briefContinuationRuns = (input: {
+interface BriefContinuationResolution {
+  readonly eligibleRuns: ReadonlyArray<OrchestrationV2Run>;
+  readonly splitAdopted: boolean;
+  readonly pendingProviderWake: boolean;
+}
+
+const resolveBriefContinuationRuns = (input: {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly askedRunId: RunId | null;
   readonly openRequestId: RuntimeRequestId;
   readonly askedAt: number;
   readonly requestItems?: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly runtimeRequests?: ReadonlyArray<OrchestrationV2RuntimeRequest>;
-}): ReadonlyArray<OrchestrationV2Run> => {
-  if (input.askedRunId === null) return [];
+  readonly dynamicTools?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
+  readonly askedRunHasPostAskBrief?: boolean;
+}): BriefContinuationResolution => {
+  if (input.askedRunId === null) {
+    return { eligibleRuns: [], splitAdopted: false, pendingProviderWake: false };
+  }
   const asked = input.runs.find((r) => r.id === input.askedRunId);
-  if (asked === undefined) return [];
+  if (asked === undefined) {
+    return { eligibleRuns: [], splitAdopted: false, pendingProviderWake: false };
+  }
   const sorted = input.runs
     .filter((r) => r.ordinal >= asked.ordinal)
     .toSorted((a, b) => a.ordinal - b.ordinal);
@@ -191,9 +215,19 @@ export const briefContinuationRuns = (input: {
       DateTime.toEpochMillis(item.startedAt ?? item.completedAt ?? item.updatedAt);
     if (at > input.askedAt) laterAskRunIds.add(item.runId);
   }
+  const askedHasPostedTool = (input.dynamicTools ?? []).some((item) =>
+    isPostedQuestionToolItem(item, asked.id, input.askedAt),
+  );
+  const canAdoptSplitRun = !askedHasPostedTool && input.askedRunHasPostAskBrief !== true;
+  const triggerMessageById =
+    input.messages === undefined
+      ? undefined
+      : new Map(input.messages.map((message) => [message.id, message]));
   const resumePrefix = briefResumeMessagePrefix(input.openRequestId);
   const eligible: Array<OrchestrationV2Run> = [asked];
   const eligibleIds = new Set<RunId>([asked.id]);
+  let splitAdopted = false;
+  let pendingProviderWake = false;
   for (const run of sorted) {
     if (run.id === asked.id) continue;
     if (laterAskRunIds.has(run.id)) break;
@@ -208,10 +242,56 @@ export const briefContinuationRuns = (input: {
     if (continues) {
       eligible.push(run);
       eligibleIds.add(run.id);
+      continue;
+    }
+    if (
+      !splitAdopted &&
+      canAdoptSplitRun &&
+      (input.dynamicTools ?? []).some((item) =>
+        isPostedQuestionToolItem(item, run.id, input.askedAt),
+      )
+    ) {
+      splitAdopted = true;
+      eligible.push(run);
+      eligibleIds.add(run.id);
+      continue;
+    }
+    if (
+      !splitAdopted &&
+      canAdoptSplitRun &&
+      asked.status === "completed" &&
+      ACTIVE_RUN_STATUSES.has(run.status) &&
+      triggerMessageById !== undefined
+    ) {
+      const trigger = triggerMessageById.get(run.userMessageId);
+      if (trigger !== undefined && isBufferedProviderNotification(trigger)) {
+        pendingProviderWake = true;
+      }
     }
   }
-  return eligible;
+  return {
+    eligibleRuns: eligible,
+    splitAdopted,
+    pendingProviderWake: !splitAdopted && pendingProviderWake,
+  };
 };
+
+/**
+ * The asking run followed by any explicit continuation runs (restart, usage-limit, manual, or
+ * brief-resume) belonging to `openRequestId`, plus the first split-run wake carrying the posted
+ * question tool result when the asking run missed it, stopping before any later `user_input_request`.
+ * Stray handoffs, unrelated wakes, or unrelated turns never join the chain.
+ */
+export const briefContinuationRuns = (input: {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly askedRunId: RunId | null;
+  readonly openRequestId: RuntimeRequestId;
+  readonly askedAt: number;
+  readonly requestItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly runtimeRequests?: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+  readonly dynamicTools?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly askedRunHasPostAskBrief?: boolean;
+}): ReadonlyArray<OrchestrationV2Run> => resolveBriefContinuationRuns(input).eligibleRuns;
 
 /** Latest earlier ask or refused question tool call in `askedRunId` before `askedAt`. */
 export const previousAskAt = <RunId, RequestId>(input: {
@@ -475,16 +555,29 @@ export const assembleQuestionBrief = (input: {
     return { said, brief, briefStatus: "ready" };
   }
 
-  const eligibleRuns =
+  const askedRunHasPostAskBrief =
+    input.askedRunId !== null &&
+    questionBrief({
+      said,
+      askedAt: input.askedAt,
+      askedRunId: input.askedRunId,
+      allowPreAskFallback: false,
+      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
+    }) !== undefined;
+
+  const { eligibleRuns, splitAdopted, pendingProviderWake } =
     input.runs === undefined
-      ? []
-      : briefContinuationRuns({
+      ? { eligibleRuns: [], splitAdopted: false, pendingProviderWake: false }
+      : resolveBriefContinuationRuns({
           runs: input.runs,
           askedRunId: input.askedRunId,
           openRequestId: input.openRequestId,
           askedAt: input.askedAt,
           requestItems: input.requestItems,
           runtimeRequests: input.runtimeRequests,
+          dynamicTools: input.dynamicTools,
+          messages: input.messages,
+          askedRunHasPostAskBrief,
         });
 
   if (eligibleRuns.length === 0) {
@@ -522,8 +615,9 @@ export const assembleQuestionBrief = (input: {
   }
 
   const askedRun = eligibleRuns[0]!;
-  if (activeEligible) {
-    // While the asking turn or its continuation is still running, never surface stale pre-ask notes.
+  if (activeEligible || pendingProviderWake) {
+    // While the asking turn, its continuation, or a buffered wake after an empty ask is still
+    // running, never surface stale pre-ask notes.
     const postAskBrief = questionBrief({
       said,
       askedAt: input.askedAt,
@@ -534,9 +628,9 @@ export const assembleQuestionBrief = (input: {
     return { said, brief: postAskBrief, briefStatus: "pending" };
   }
 
-  if (askedRun.status !== "completed") {
-    // Ended in usage_limit, network error, cancellation, or restart without a completed continuation:
-    // never attach pre-ask progress notes or error messages as the brief.
+  if (askedRun.status !== "completed" || splitAdopted) {
+    // Ended in usage_limit, network error, cancellation, restart, or a split continuation without a
+    // completed brief: never attach pre-ask progress notes or error messages as the brief.
     const postAskBrief = questionBrief({
       said,
       askedAt: input.askedAt,
