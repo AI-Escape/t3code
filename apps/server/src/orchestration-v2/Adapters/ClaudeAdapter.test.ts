@@ -9519,14 +9519,33 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           }),
         );
 
-        const threadEventsBeforeRun2 = h.harness.eventsOf("provider_thread.updated").length;
-        yield* h.startWakeTurn("Wake 1", { providerTurnOrdinal: 2 });
+        const threadEventsDuringRun = (run: ProviderAdapter.ProviderAdapterTurnInput) => {
+          const allEvents = h.harness.events();
+          const startIndex = allEvents.findIndex(
+            (e) =>
+              e.type === "provider_turn.updated" && e.providerTurn.runAttemptId === run.attemptId,
+          );
+          assert.isAbove(startIndex, -1);
+          const startEvent = allEvents[startIndex]!;
+          assert.equal(startEvent.type, "provider_turn.updated");
+          if (startEvent.type !== "provider_turn.updated") return [];
+          const endIndex = allEvents.findIndex(
+            (e, index) =>
+              index > startIndex &&
+              e.type === "turn.terminal" &&
+              e.providerTurnId === startEvent.providerTurn.id,
+          );
+          assert.isAbove(endIndex, startIndex);
+          return allEvents
+            .slice(startIndex, endIndex)
+            .filter((e) => e.type === "provider_thread.updated");
+        };
+
+        const run2 = yield* h.startWakeTurn("Wake 1", { providerTurnOrdinal: 2 });
         assert.equal((yield* h.awaitTerminal(2)).status, "completed");
         yield* h.awaitContinuation(2);
 
-        const run2ThreadEvents = h.harness
-          .eventsOf("provider_thread.updated")
-          .slice(threadEventsBeforeRun2);
+        const run2ThreadEvents = threadEventsDuringRun(run2);
         assert.isNotEmpty(run2ThreadEvents);
         // Both drain roster updates and the final snapshot keep sub2 owed with pendingBackgroundWork=true.
         for (const event of run2ThreadEvents) {
@@ -9612,14 +9631,11 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           }),
         );
 
-        const threadEventsBeforeRun5 = h.harness.eventsOf("provider_thread.updated").length;
-        yield* h.startWakeTurn("Subagent wake 1", { providerTurnOrdinal: 5 });
+        const run5 = yield* h.startWakeTurn("Subagent wake 1", { providerTurnOrdinal: 5 });
         assert.equal((yield* h.awaitTerminal(5)).status, "completed");
         yield* h.awaitContinuation(4);
 
-        const run5ThreadEvents = h.harness
-          .eventsOf("provider_thread.updated")
-          .slice(threadEventsBeforeRun5);
+        const run5ThreadEvents = threadEventsDuringRun(run5);
         assert.isNotEmpty(run5ThreadEvents);
         // Sub1 left the roster as run 5's work while sub3 stayed owed with pendingBackgroundWork=true.
         for (const event of run5ThreadEvents) {
