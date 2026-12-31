@@ -771,7 +771,11 @@ export const layer = Layer.mergeAll(
       if (Option.isNone(decoded)) return json({ error: "invalid artifact-sync payload" }, 400);
       const result = yield* boxesOpt.value.syncArtifactFromBox(decoded.value).pipe(
         Effect.catchTags({
-          T4SessionBoxError: (err) => Effect.succeed({ error: err.message, status: 400 as const }),
+          T4SessionBoxError: (err) =>
+            Effect.succeed({
+              error: err.message,
+              status: err.operation === "artifact-sync" ? (400 as const) : (500 as const),
+            }),
         }),
       );
       if ("error" in result) return json({ error: result.error }, result.status);

@@ -148,6 +148,25 @@ export function isAwsSpotInstance(
   );
 }
 
+const EMERGENCY_FLUSH_INCOMPLETE_RE =
+  /\bemergencyFlush(?:Incomplete|TimedOut)\b["']?\s*[:=]\s*true\b/;
+
+export function isEmergencyFlushIncompleteDetail(detail: string | null | undefined): boolean {
+  if (!detail) return false;
+  const trimmed = detail.trim();
+  if (trimmed.length === 0) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      return record.emergencyFlushIncomplete === true || record.emergencyFlushTimedOut === true;
+    }
+    return false;
+  } catch {
+    return EMERGENCY_FLUSH_INCOMPLETE_RE.test(trimmed);
+  }
+}
+
 export interface SessionBoxAwsDriver {
   readonly launch: (input: AwsLaunchInput) => Promise<AwsInstanceInfo>;
   readonly start: (input: {
@@ -4401,7 +4420,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       try: () => writeFileAtomicallySync(destPath, bytes, 0o644),
       catch: (cause) =>
         new T4SessionBoxError({
-          operation: "artifact-sync",
+          operation: "artifact-sync-write",
           boxId: input.boxId,
           reason: "failed writing artifact file",
           cause,
@@ -4822,18 +4841,28 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     },
   );
 
+  const FAIL_CLOSED_HIBERNATION_ERROR_PREFIXES = [
+    "snapshot_too_large",
+    "spot_reclaim_snapshot_failed",
+    "spot_reclaim_artifacts_unsynced",
+    "snapshot_export_failed",
+  ] as const;
+
+  const failClosedHibernationErrorReason = (error: string | null | undefined): string | null => {
+    if (!error) return null;
+    for (const prefix of FAIL_CLOSED_HIBERNATION_ERROR_PREFIXES) {
+      if (error.startsWith(prefix)) return prefix;
+    }
+    return null;
+  };
+
   /** Verifies all fail-closed invariants required before EBS deletion (State 2 -> State 3). */
   const verifySnapshotSafeForHibernation = (
     box: T4SessionBoxRow,
   ): { readonly safe: true } | { readonly safe: false; readonly reason: string } => {
-    if (box.error?.startsWith("snapshot_too_large")) {
-      return { safe: false, reason: "snapshot_too_large" };
-    }
-    if (box.error?.startsWith("spot_reclaim_snapshot_failed")) {
-      return { safe: false, reason: "spot_reclaim_snapshot_failed" };
-    }
-    if (box.error?.startsWith("snapshot_export_failed")) {
-      return { safe: false, reason: "snapshot_export_failed" };
+    const failClosedReason = failClosedHibernationErrorReason(box.error);
+    if (failClosedReason !== null) {
+      return { safe: false, reason: failClosedReason };
     }
     if (!box.snapshotPath || !box.snapshotSha256 || !box.snapshotCreatedAt) {
       return { safe: false, reason: "missing_snapshot" };
@@ -6663,6 +6692,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const keyPair = getKeyPair();
             const previousState = box.state;
             const previousInstanceId = box.instanceId;
+            const previousFailClosedError = failClosedHibernationErrorReason(box.error);
+            const preserveLocalArtifactsOnWake =
+              previousFailClosedError === "spot_reclaim_artifacts_unsynced" ||
+              previousFailClosedError === "spot_reclaim_snapshot_failed";
+            const withPreservedFailClosedError = (message: string): string =>
+              previousFailClosedError !== null ? `${previousFailClosedError}: ${message}` : message;
             let updated: T4SessionBoxRow = (yield* getBoxById(box.boxId)) ?? box;
             let hydrateSnapshot = false;
             let includeArtifactsBundle = true;
@@ -6765,13 +6800,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     : recoveredExistingInstance
                       ? recoveredExistingInstanceId
                       : null);
+              const rollbackError =
+                restoreState === "stopped" || restoreState === "provisioning"
+                  ? withPreservedFailClosedError(err.message)
+                  : err.message;
               yield* store
                 .updateBox(box.boxId, {
                   state: restoreState,
                   instanceId: restoreInstanceId,
                   privateIp: null,
                   directEndpoint: null,
-                  error: err.message,
+                  error: rollbackError,
                   updatedAt: rollbackNow,
                 })
                 .pipe(Effect.ignore);
@@ -6816,15 +6855,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     ),
                     Effect.orElseSucceed(() => null),
                   );
-                  if (isAwsSpotInstance(wakeDescribed)) {
+                  const wakeEc2State = wakeDescribed?.state.trim().toLowerCase() ?? "";
+                  const instanceAlreadyGone =
+                    wakeEc2State === "terminated" ||
+                    wakeEc2State === "shutting-down" ||
+                    wakeEc2State === "gone";
+                  if (isAwsSpotInstance(wakeDescribed) || instanceAlreadyGone) {
                     const safety = verifySnapshotSafeForHibernation(box);
-                    if (safety.safe) {
-                      const wakeEc2State = wakeDescribed?.state.trim().toLowerCase() ?? "";
-                      if (
-                        wakeEc2State !== "terminated" &&
-                        wakeEc2State !== "shutting-down" &&
-                        wakeEc2State !== "gone"
-                      ) {
+                    const canRecoverGoneArtifactsOnly =
+                      instanceAlreadyGone &&
+                      !safety.safe &&
+                      safety.reason === "spot_reclaim_artifacts_unsynced" &&
+                      verifySnapshotSafeForHibernation({ ...box, error: null }).safe;
+                    if (safety.safe || canRecoverGoneArtifactsOnly) {
+                      if (!instanceAlreadyGone) {
                         yield* Effect.tryPromise({
                           try: () =>
                             awsDriver.terminate({
@@ -6878,17 +6922,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         }),
                       );
                       yield* Effect.logInfo(
-                        "t4 session box retired stopped persistent spot instance during wake; launching fresh on-demand instance from verified snapshot",
+                        canRecoverGoneArtifactsOnly
+                          ? "t4 session box preserved EBS instance was already terminated/gone; launching fresh on-demand instance from verified snapshot"
+                          : "t4 session box retired stopped persistent spot instance during wake; launching fresh on-demand instance from verified snapshot",
                         {
                           boxId: box.boxId,
                           previousInstanceId: box.instanceId,
                           spotRequestId: wakeDescribed?.spotRequestId ?? null,
+                          ec2State: wakeDescribed?.state ?? null,
                         },
                       );
                       migratedStoppedSpotToFreshLaunch = true;
                       needFreshLaunch = true;
                       startExisting = false;
-                    } else {
+                    } else if (isAwsSpotInstance(wakeDescribed)) {
                       updated = yield* markPersistentSpotForOnDemandMigration(
                         updated,
                         wakeDescribed,
@@ -6908,6 +6955,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     NodeFS.existsSync(box.snapshotPath)
                   ) {
                     hydrateSnapshot = true;
+                  } else if (preserveLocalArtifactsOnWake) {
+                    // Preserved EBS after an incomplete spot_reclaim flush/snapshot may hold newer
+                    // local ~/artifacts edits; omit the server bundle so tar -xf does not clobber them.
+                    includeArtifactsBundle = false;
                   }
                   yield* emitStatus(
                     hydrateSnapshot
@@ -6946,7 +6997,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         az: info.az ?? box.az,
                         state: "provisioning",
                         stoppedAt: null,
-                        error: null,
+                        ...(previousFailClosedError !== null ? {} : { error: null }),
                         updatedAt: now,
                       })
                       .pipe(Effect.orElseSucceed(() => null))) ?? updated;
@@ -6968,7 +7019,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     Effect.gen(function* () {
                       const errNow = yield* nowIso;
                       yield* store
-                        .updateBox(box.boxId, { error: err.message, updatedAt: errNow })
+                        .updateBox(box.boxId, {
+                          error: withPreservedFailClosedError(err.message),
+                          updatedAt: errNow,
+                        })
                         .pipe(Effect.ignore);
                     }),
                   ),
@@ -6983,6 +7037,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     NodeFS.existsSync(box.snapshotPath)
                   ) {
                     hydrateSnapshot = true;
+                  } else if (preserveLocalArtifactsOnWake) {
+                    includeArtifactsBundle = false;
                   }
                   const now = yield* nowIso;
                   updated =
@@ -6990,7 +7046,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       .updateBox(box.boxId, {
                         privateIp: described.privateIp ?? box.privateIp,
                         state: "provisioning",
-                        error: null,
+                        ...(previousFailClosedError !== null ? {} : { error: null }),
                         updatedAt: now,
                       })
                       .pipe(Effect.orElseSucceed(() => null))) ?? box;
@@ -7007,6 +7063,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     NodeFS.existsSync(box.snapshotPath)
                   ) {
                     hydrateSnapshot = true;
+                  } else if (preserveLocalArtifactsOnWake) {
+                    includeArtifactsBundle = false;
                   }
                   yield* emitStatus(
                     hydrateSnapshot
@@ -7045,7 +7103,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         az: info.az ?? box.az,
                         state: "provisioning",
                         stoppedAt: null,
-                        error: null,
+                        ...(previousFailClosedError !== null ? {} : { error: null }),
                         updatedAt: now,
                       })
                       .pipe(Effect.orElseSucceed(() => null))) ?? box;
@@ -7063,7 +7121,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   });
                   const errNow = yield* nowIso;
                   yield* store
-                    .updateBox(box.boxId, { error: err.message, updatedAt: errNow })
+                    .updateBox(box.boxId, {
+                      error: withPreservedFailClosedError(err.message),
+                      updatedAt: errNow,
+                    })
                     .pipe(Effect.ignore);
                   return yield* err;
                 }
@@ -8589,10 +8650,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             clearStagedUploadCacheForBox(box.boxId);
 
             const latestPreUpdate = (yield* getBoxById(box.boxId)) ?? box;
-            // Hibernate only if this emergency export succeeded fresh and passes fail-closed check;
-            // on failure preserve instanceId so GC keeps the stopped spot EBS volume and wake restarts it.
-            const canHibernate =
+            const emergencyFlushIncomplete = isEmergencyFlushIncompleteDetail(input.detail);
+            const snapshotSafe =
               emergencyExportOk && verifySnapshotSafeForHibernation(latestPreUpdate).safe;
+            // Hibernate only if this emergency export succeeded fresh, passes fail-closed checks,
+            // and ~/artifacts finished flushing; otherwise preserve instanceId so EBS survives wake.
+            const canHibernate = snapshotSafe && !emergencyFlushIncomplete;
             if (canHibernate && latestPreUpdate.instanceId) {
               // Cancel persistent `sir-*` Spot request and terminate old EC2 before clearing instanceId
               // so AWS Spot cannot auto-restart zombie copies 70s later.
@@ -8629,7 +8692,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               Effect.gen(function* () {
                 const latest = (yield* getBoxById(box.boxId)) ?? latestPreUpdate;
                 const nextState: SessionBoxState = canHibernate ? "hibernated" : "stopped";
-                const finalError = canHibernate ? errorDetail : "spot_reclaim_snapshot_failed";
+                const finalError = canHibernate
+                  ? errorDetail
+                  : snapshotSafe
+                    ? "spot_reclaim_artifacts_unsynced"
+                    : "spot_reclaim_snapshot_failed";
                 const finalNow = yield* nowIso;
                 let nextMetaJson = latest.sessionMetadataJson ?? null;
                 let metaChanged = false;

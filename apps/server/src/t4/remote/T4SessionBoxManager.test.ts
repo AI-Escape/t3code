@@ -8181,4 +8181,584 @@ if (id === "i-camel") {
         }).pipe(Effect.provide(acpiLayer));
       }),
   );
+
+  it.effect(
+    "preserves EBS on spot_reclaim with incomplete emergency flush, stays fail-closed across reap/wake, and differentiates artifact-sync write errors (AI-802)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        expect(
+          T4SessionBoxManager.isEmergencyFlushIncompleteDetail(
+            '{"emergencyFlushIncomplete":true,"action":"stop"}',
+          ),
+        ).toBe(true);
+        expect(
+          T4SessionBoxManager.isEmergencyFlushIncompleteDetail(
+            '{"emergencyFlushTimedOut":true,"action":"stop"}',
+          ),
+        ).toBe(true);
+        expect(
+          T4SessionBoxManager.isEmergencyFlushIncompleteDetail(
+            '{"emergencyFlushIncomplete":false,"emergencyFlushTimedOut":false,"action":"stop"}',
+          ),
+        ).toBe(false);
+        expect(T4SessionBoxManager.isEmergencyFlushIncompleteDetail('{"action":"stop"}')).toBe(
+          false,
+        );
+        expect(T4SessionBoxManager.isEmergencyFlushIncompleteDetail(undefined)).toBe(false);
+        expect(T4SessionBoxManager.isEmergencyFlushIncompleteDetail("")).toBe(false);
+        expect(
+          T4SessionBoxManager.isEmergencyFlushIncompleteDetail(
+            '{"emergencyFlushIncomplete":true,"action":"st',
+          ),
+        ).toBe(true);
+        expect(
+          T4SessionBoxManager.isEmergencyFlushIncompleteDetail("emergencyFlushTimedOut=true"),
+        ).toBe(true);
+        expect(
+          T4SessionBoxManager.isEmergencyFlushIncompleteDetail("emergencyFlushIncomplete=false"),
+        ).toBe(false);
+
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const describeByInstance = new Map<string, T4SessionBoxManager.AwsDescribeResult>();
+        let failStartOnceForBox: string | null = null;
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          start: async (input) => {
+            f.awsCalls.push({ op: "start", boxId: input.boxId, instanceId: input.instanceId });
+            if (failStartOnceForBox === input.boxId) {
+              failStartOnceForBox = null;
+              throw new Error("InsufficientInstanceCapacity");
+            }
+            const agent = f.agentByBoxId.get(input.boxId);
+            return {
+              instanceId: input.instanceId,
+              privateIp: "172.31.10.40",
+              directEndpoint: agent?.url ?? null,
+            };
+          },
+          stop: async (input) => {
+            describeByInstance.set(input.instanceId, {
+              state: "stopped",
+              privateIp: "172.31.10.40",
+              lifecycle: "spot",
+              spotRequestId: `sir-${input.boxId}`,
+            });
+            await f.awsDriver.stop(input);
+          },
+          terminate: async (input) => {
+            describeByInstance.set(input.instanceId, {
+              state: "terminated",
+              privateIp: null,
+              lifecycle: "spot",
+              spotRequestId: `sir-${input.boxId}`,
+            });
+            await f.awsDriver.terminate(input);
+          },
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            return (
+              describeByInstance.get(input.instanceId) ?? {
+                state: "stopped",
+                privateIp: "172.31.10.40",
+                lifecycle: "spot",
+                spotRequestId: `sir-${input.boxId}`,
+              }
+            );
+          },
+        };
+
+        const agentUnsynced = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-unsynced",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-unsynced"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentTimedOut = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-timedout",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-timedout"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentBothFail = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-both-fail",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-both-fail"),
+              onBeforeSnapshotExport: async () => {
+                throw new Error("snapshot export failed");
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentNormal = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-normal",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-normal"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentProvRecovery = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov-unsynced",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov-unsynced"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentProvStoppedRecovery = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-prov-stopped-snapfail",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-prov-stopped-snapfail"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentCleanStop = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-clean-stop-wake",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-clean-stop-wake"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentGoneRecover = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-gone",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-gone"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-spot-unsynced", agentUnsynced);
+        f.agentByBoxId.set("box-prov-unsynced", agentProvRecovery);
+        f.agentByBoxId.set("box-prov-stopped-snapfail", agentProvStoppedRecovery);
+        f.agentByBoxId.set("box-clean-stop-wake", agentCleanStop);
+        f.agentByBoxId.set("box-spot-gone", agentGoneRecover);
+
+        // Seed a server-side artifact for AI-802 so wake tests catch accidental artifactsBundleB64 overwrites.
+        const serverIssueArtifact = NodePath.join(f.homeDir, "artifacts", "AI-802", "report.md");
+        NodeFS.mkdirSync(NodePath.dirname(serverIssueArtifact), { recursive: true });
+        NodeFS.writeFileSync(serverIssueArtifact, "OLD SERVER COPY", "utf8");
+
+        const layer = buildManagerLayer(f, { awsDriver: customAwsDriver });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // 1. emergencyFlushIncomplete=true: takes snapshot & records resume, but skips terminate and preserves EBS.
+          mgr.setThreadActivityChecker((tid) => Effect.succeed(tid === "t-spot-unsynced"));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-unsynced",
+              threadId: "t-spot-unsynced",
+              worktreePath: "/t3/worktrees/ai-802-unsynced",
+              branch: "fix/ai-802-spot-reclaim",
+              instanceId: "i-spot-unsynced",
+              privateIp: "172.31.10.41",
+              directEndpoint: agentUnsynced.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const unsyncedReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-unsynced",
+            event: "spot_reclaim",
+            detail: '{"emergencyFlushIncomplete":true,"action":"stop"}',
+          });
+          expect(agentUnsynced.state.snapshotExports).toHaveLength(1);
+          expect(unsyncedReclaim.box?.snapshotSha256).toBeTruthy();
+          expect(unsyncedReclaim.box?.state).toBe("stopped");
+          expect(unsyncedReclaim.box?.instanceId).toBe("i-spot-unsynced");
+          expect(unsyncedReclaim.box?.pricingMode).toBe("on-demand");
+          expect(unsyncedReclaim.box?.error).toBe("spot_reclaim_artifacts_unsynced");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toBe(false);
+          const unsyncedMeta = JSON.parse(
+            unsyncedReclaim.box?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(unsyncedMeta.needsOnDemandMigration).toBe(true);
+          expect(unsyncedMeta.pendingSpotReclaimResume?.threadIds).toEqual(["t-spot-unsynced"]);
+
+          // Reap on stopped persistent Spot, ghost-running Spot, and past deleteStoppedAfterHours MUST stay fail-closed.
+          describeByInstance.set("i-spot-unsynced", {
+            state: "stopped",
+            privateIp: "172.31.10.41",
+            lifecycle: "spot",
+            spotRequestId: "sir-unsynced",
+          });
+          const reapStopped = yield* mgr.reap();
+          expect(reapStopped.hibernated).not.toContain("box-spot-unsynced");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toBe(false);
+
+          describeByInstance.set("i-spot-unsynced", {
+            state: "running",
+            privateIp: "172.31.10.41",
+            lifecycle: "spot",
+            spotRequestId: "sir-unsynced",
+          });
+          const reapGhost = yield* mgr.reap();
+          expect(reapGhost.stopped).toContain("box-spot-unsynced");
+          expect(reapGhost.hibernated).not.toContain("box-spot-unsynced");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toBe(false);
+
+          yield* TestClock.adjust("5 hours");
+          const reapPastTtl = yield* mgr.reap();
+          expect(reapPastTtl.hibernated).not.toContain("box-spot-unsynced");
+          expect(reapPastTtl.skipped).toContainEqual({
+            boxId: "box-spot-unsynced",
+            reason: "spot_reclaim_artifacts_unsynced",
+          });
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toBe(false);
+
+          // Transient wake start failure rolls back while keeping the fail-closed prefix intact.
+          failStartOnceForBox = "box-spot-unsynced";
+          const failedWake = yield* Effect.result(mgr.ensureBoxReady("box-spot-unsynced"));
+          expect(failedWake._tag).toBe("Failure");
+          const afterFailedWake = yield* store.getByBoxId("box-spot-unsynced");
+          expect(afterFailedWake?.state).toBe("stopped");
+          expect(afterFailedWake?.instanceId).toBe("i-spot-unsynced");
+          expect(afterFailedWake?.error).toMatch(/^spot_reclaim_artifacts_unsynced:/);
+          const reapAfterFailedWake = yield* mgr.reap();
+          expect(reapAfterFailedWake.hibernated).not.toContain("box-spot-unsynced");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toBe(false);
+
+          // Next wake starts the preserved EBS instance (never terminates/launches fresh, and omits
+          // artifactsBundleB64 so unsynced edits on disk are not overwritten by older server copies),
+          // then a clean stop migrates to hibernated on-demand.
+          mgr.setThreadActivityChecker(() => Effect.succeed(false));
+          const woken = yield* mgr.ensureBoxReady("box-spot-unsynced");
+          expect(woken.box.instanceId).toBe("i-spot-unsynced");
+          expect(woken.box.error).toBeNull();
+          expect(agentUnsynced.state.bootstraps).toHaveLength(1);
+          expect(agentUnsynced.state.bootstraps[0]?.snapshotB64).toBeUndefined();
+          expect(agentUnsynced.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+          expect(f.awsCalls.some((c) => c.op === "launch" && c.boxId === "box-spot-unsynced")).toBe(
+            false,
+          );
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toBe(false);
+
+          const cleanStop = yield* mgr.stopBox("box-spot-unsynced");
+          expect(cleanStop).toEqual({ ok: true });
+          const migrated = yield* store.getByBoxId("box-spot-unsynced");
+          expect(migrated?.state).toBe("hibernated");
+          expect(migrated?.instanceId).toBeNull();
+          expect(
+            f.awsCalls.filter((c) => c.op === "terminate" && c.boxId === "box-spot-unsynced"),
+          ).toEqual([
+            { op: "terminate", boxId: "box-spot-unsynced", instanceId: "i-spot-unsynced" },
+          ]);
+
+          // Mid-wake provisioning recovery of preserved boxes (both running & stopped EC2 states,
+          // where the fail-closed error marker stayed intact across provisioning) omits artifactsBundleB64.
+          describeByInstance.set("i-prov-unsynced", {
+            state: "running",
+            privateIp: "172.31.10.45",
+            lifecycle: "spot",
+            spotRequestId: "sir-prov-unsynced",
+          });
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-prov-unsynced",
+              threadId: "t-prov-unsynced",
+              worktreePath: "/t3/worktrees/ai-802-prov",
+              branch: "fix/ai-802-spot-reclaim",
+              instanceId: "i-prov-unsynced",
+              privateIp: "172.31.10.45",
+              directEndpoint: agentProvRecovery.url,
+              pricingMode: "on-demand",
+              state: "provisioning",
+              error: "spot_reclaim_artifacts_unsynced",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const recoveredProv = yield* mgr.ensureBoxReady("box-prov-unsynced");
+          expect(recoveredProv.box.state).toBe("running");
+          expect(recoveredProv.box.instanceId).toBe("i-prov-unsynced");
+          expect(recoveredProv.box.error).toBeNull();
+          expect(agentProvRecovery.state.bootstraps).toHaveLength(1);
+          expect(agentProvRecovery.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+
+          describeByInstance.set("i-prov-stopped-snapfail", {
+            state: "stopped",
+            privateIp: "172.31.10.47",
+            lifecycle: "spot",
+            spotRequestId: "sir-prov-stopped-snapfail",
+          });
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-prov-stopped-snapfail",
+              threadId: "t-prov-stopped-snapfail",
+              worktreePath: "/t3/worktrees/ai-802-prov-stop",
+              branch: "fix/ai-802-spot-reclaim",
+              instanceId: "i-prov-stopped-snapfail",
+              privateIp: "172.31.10.47",
+              directEndpoint: agentProvStoppedRecovery.url,
+              pricingMode: "on-demand",
+              state: "provisioning",
+              error: "spot_reclaim_snapshot_failed",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const recoveredProvStopped = yield* mgr.ensureBoxReady("box-prov-stopped-snapfail");
+          expect(recoveredProvStopped.box.state).toBe("running");
+          expect(recoveredProvStopped.box.error).toBeNull();
+          expect(agentProvStoppedRecovery.state.bootstraps).toHaveLength(1);
+          expect(agentProvStoppedRecovery.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+
+          // Ordinary clean stop + wake MUST still send artifactsBundleB64 so the woken agent
+          // receives newer server copies and seeds its baseline instead of uploading stale V1 files.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-clean-stop-wake",
+              threadId: "t-clean-stop-wake",
+              worktreePath: "/t3/worktrees/ai-802-clean",
+              branch: "fix/ai-802-spot-reclaim",
+              instanceId: "i-clean-stop-wake",
+              privateIp: "172.31.10.48",
+              directEndpoint: agentCleanStop.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          expect(yield* mgr.stopBox("box-clean-stop-wake")).toEqual({ ok: true });
+          const cleanStoppedRow = yield* store.getByBoxId("box-clean-stop-wake");
+          expect(cleanStoppedRow?.state).toBe("stopped");
+          expect(cleanStoppedRow?.error).toBeNull();
+          const wokenClean = yield* mgr.ensureBoxReady("box-clean-stop-wake");
+          expect(wokenClean.box.state).toBe("running");
+          expect(wokenClean.box.instanceId).toBe("i-clean-stop-wake");
+          expect(agentCleanStop.state.bootstraps).toHaveLength(1);
+          expect(agentCleanStop.state.bootstraps[0]?.artifactsBundleB64).toBeTruthy();
+
+          // If a preserved spot_reclaim_artifacts_unsynced instance is later terminated/gone on AWS
+          // while its snapshot is valid, wake recovers by launching a fresh on-demand box from the snapshot
+          // (and restores server-side artifacts onto the fresh disk) rather than wedging forever.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-gone",
+              threadId: "t-spot-gone",
+              worktreePath: "/t3/worktrees/ai-802-gone",
+              branch: "fix/ai-802-spot-reclaim",
+              instanceId: "i-spot-gone",
+              privateIp: "172.31.10.46",
+              directEndpoint: agentGoneRecover.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const goneReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-gone",
+            event: "spot_reclaim",
+            detail: '{"emergencyFlushIncomplete":true,"action":"stop"}',
+          });
+          expect(goneReclaim.box?.state).toBe("stopped");
+          expect(goneReclaim.box?.error).toBe("spot_reclaim_artifacts_unsynced");
+          describeByInstance.set("i-spot-gone", {
+            state: "terminated",
+            privateIp: null,
+            lifecycle: "spot",
+            spotRequestId: "sir-spot-gone",
+          });
+          const recoveredGone = yield* mgr.ensureBoxReady("box-spot-gone");
+          expect(recoveredGone.box.state).toBe("running");
+          expect(recoveredGone.box.instanceId).not.toBe("i-spot-gone");
+          expect(f.awsCalls.some((c) => c.op === "launch" && c.boxId === "box-spot-gone")).toBe(
+            true,
+          );
+          expect(f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-gone")).toBe(
+            false,
+          );
+          expect(agentGoneRecover.state.bootstraps).toHaveLength(1);
+          expect(agentGoneRecover.state.bootstraps[0]?.snapshotB64).toBeTruthy();
+          expect(agentGoneRecover.state.bootstraps[0]?.artifactsBundleB64).toBeTruthy();
+
+          // 2. emergencyFlushTimedOut=true also preserves EBS with spot_reclaim_artifacts_unsynced.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-timedout",
+              threadId: "t-spot-timedout",
+              worktreePath: "/t3/worktrees/spot-timedout",
+              instanceId: "i-spot-timedout",
+              privateIp: "172.31.10.42",
+              directEndpoint: agentTimedOut.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const timedOutReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-timedout",
+            event: "spot_reclaim",
+            detail: '{"emergencyFlushTimedOut":true,"action":"stop"}',
+          });
+          expect(agentTimedOut.state.snapshotExports).toHaveLength(1);
+          expect(timedOutReclaim.box?.state).toBe("stopped");
+          expect(timedOutReclaim.box?.instanceId).toBe("i-spot-timedout");
+          expect(timedOutReclaim.box?.pricingMode).toBe("on-demand");
+          expect(timedOutReclaim.box?.error).toBe("spot_reclaim_artifacts_unsynced");
+          expect(
+            (
+              JSON.parse(
+                timedOutReclaim.box?.sessionMetadataJson ?? "{}",
+              ) as T4SessionBoxManager.SessionBoxProviderMetadata
+            ).needsOnDemandMigration,
+          ).toBe(true);
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-timedout"),
+          ).toBe(false);
+
+          // 3. If snapshot export ALSO fails when emergencyFlushIncomplete=true, error stays spot_reclaim_snapshot_failed.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-both-fail",
+              threadId: "t-spot-both-fail",
+              worktreePath: "/t3/worktrees/spot-both-fail",
+              instanceId: "i-spot-both-fail",
+              privateIp: "172.31.10.43",
+              directEndpoint: agentBothFail.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const bothFailReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-both-fail",
+            event: "spot_reclaim",
+            detail: '{"emergencyFlushIncomplete":true,"action":"stop"}',
+          });
+          expect(bothFailReclaim.box?.state).toBe("stopped");
+          expect(bothFailReclaim.box?.instanceId).toBe("i-spot-both-fail");
+          expect(bothFailReclaim.box?.error).toBe("spot_reclaim_snapshot_failed");
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-both-fail"),
+          ).toBe(false);
+
+          // 4. Normal spot_reclaim detail still terminates and hibernates cleanly.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-normal",
+              threadId: "t-spot-normal",
+              worktreePath: "/t3/worktrees/spot-normal",
+              instanceId: "i-spot-normal",
+              privateIp: "172.31.10.44",
+              directEndpoint: agentNormal.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const normalReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-normal",
+            event: "spot_reclaim",
+            detail: '{"action":"stop"}',
+          });
+          expect(agentNormal.state.snapshotExports).toHaveLength(1);
+          expect(normalReclaim.box?.state).toBe("hibernated");
+          expect(normalReclaim.box?.instanceId).toBeNull();
+          expect(normalReclaim.box?.pricingMode).toBe("on-demand");
+          expect(
+            f.awsCalls.filter((c) => c.op === "terminate" && c.boxId === "box-spot-normal"),
+          ).toEqual([{ op: "terminate", boxId: "box-spot-normal", instanceId: "i-spot-normal" }]);
+
+          // 5. syncArtifactFromBox uses operation "artifact-sync-write" on disk write failure vs "artifact-sync" on validation errors.
+          const payload = Buffer.from("artifact-body", "utf8");
+          const payloadSha = NodeCrypto.createHash("sha256").update(payload).digest("hex");
+          const blockedParent = NodePath.join(f.homeDir, "artifacts", "blocked-parent");
+          NodeFS.mkdirSync(NodePath.dirname(blockedParent), { recursive: true });
+          NodeFS.writeFileSync(blockedParent, "not-a-directory", "utf8");
+
+          const writeErr = yield* Effect.result(
+            mgr.syncArtifactFromBox({
+              boxId: "box-spot-normal",
+              relPath: "blocked-parent/report.txt",
+              sha256: payloadSha,
+              contentB64: payload.toString("base64"),
+            }),
+          );
+          expect(writeErr._tag).toBe("Failure");
+          if (writeErr._tag === "Failure") {
+            expect(writeErr.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
+            expect(writeErr.failure.operation).toBe("artifact-sync-write");
+          }
+
+          const badShaErr = yield* Effect.result(
+            mgr.syncArtifactFromBox({
+              boxId: "box-spot-normal",
+              relPath: "AI-802/report.txt",
+              sha256: "0".repeat(64),
+              contentB64: payload.toString("base64"),
+            }),
+          );
+          expect(badShaErr._tag).toBe("Failure");
+          if (badShaErr._tag === "Failure") {
+            expect(badShaErr.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
+            expect(badShaErr.failure.operation).toBe("artifact-sync");
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });
