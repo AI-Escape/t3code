@@ -3934,6 +3934,229 @@ exit 0
   );
 
   it.effect(
+    "end-to-end Spot reclaim incident replay: failed emergency snapshot -> reboot inside 15s window -> 412 re-bootstrap recovery -> clean stop migrates off persistent Spot onto on-demand",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_767_000_000_000);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-int-spot-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const ramSecretsDir = NodePath.join(tmp, "ram-secrets");
+        NodeFS.mkdirSync(ramSecretsDir, { recursive: true });
+        const aiProxyTokenFile = NodePath.join(ramSecretsDir, "ai-proxy.token");
+        NodeFS.writeFileSync(aiProxyTokenFile, "proxy-tok-1", "utf8");
+        NodeFS.writeFileSync(NodePath.join(ramSecretsDir, "gen"), "gen-1", "utf8");
+        const pair = ensureSessionBoxKeyPair(
+          NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+        );
+
+        let failEmergencySnap = true;
+        const spotAgent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-inc-6063",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "spot-agent"),
+              onBeforeSnapshotExport: async () => {
+                if (failEmergencySnap) throw new Error("spot_reclaim snapshot timeout");
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const onDemandAgent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-inc-6063",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "od-agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const awsOps: Array<{
+          readonly op: string;
+          readonly instanceId?: string;
+          readonly pricingMode?: string;
+        }> = [];
+        const ec2States = new Map<string, string>([["i-sir-6063", "running"]]);
+        const awsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          launch: async (input) => {
+            awsOps.push({ op: "launch", pricingMode: input.pricingMode });
+            ec2States.set("i-od-6063", "running");
+            return {
+              instanceId: "i-od-6063",
+              privateIp: "172.31.40.220",
+              directEndpoint: onDemandAgent.url,
+            };
+          },
+          start: async (input) => {
+            awsOps.push({ op: "start", instanceId: input.instanceId });
+            ec2States.set(input.instanceId, "running");
+            return {
+              instanceId: input.instanceId,
+              privateIp: "172.31.40.215",
+              directEndpoint: spotAgent.url,
+            };
+          },
+          stop: async (input) => {
+            awsOps.push({ op: "stop", instanceId: input.instanceId });
+            ec2States.set(input.instanceId, "stopped");
+          },
+          terminate: async (input) => {
+            awsOps.push({ op: "terminate", instanceId: input.instanceId });
+            ec2States.set(input.instanceId, "terminated");
+          },
+          describe: async (input) => {
+            awsOps.push({ op: "describe", instanceId: input.instanceId });
+            return {
+              state: ec2States.get(input.instanceId) ?? "stopped",
+              privateIp: "172.31.40.215",
+            };
+          },
+        };
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          relayIp: "172.31.0.5",
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 10,
+          maxSnapshotBytes: 524_288_000,
+          instanceType: "r8i.large",
+          pricingMode: "spot-first",
+          ed25519KeyPath: pair.privateKeyPath,
+          snapshotDir: NodePath.join(tmp, "snaps"),
+          activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+          mockEndpoint: null,
+          devboxBin: "/defaults/bin/devbox",
+          devPortRange: null,
+          mopePublicHost: null,
+          worktreesDir: "/t3/worktrees",
+        };
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          env: {
+            T4_SECRETS_DIR: ramSecretsDir,
+            T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile,
+          },
+          homeDir,
+          awsDriver,
+          healthPollIntervalMs: 10,
+          healthTimeoutMs: 5_000,
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+
+          yield* store.upsertBox({
+            boxId: "box-inc-6063",
+            threadId: "t-inc-6063",
+            projectId: "p-usa-rs",
+            worktreePath: "/t3/worktrees/inc-6063",
+            branch: "fix/usa-6063",
+            instanceId: "i-sir-6063",
+            privateIp: "172.31.40.215",
+            directEndpoint: spotAgent.url,
+            az: "us-west-2a",
+            instanceType: "r8i.large",
+            pricingMode: "spot-first",
+            state: "running",
+            lastActiveAt: nowIso,
+            stoppedAt: null,
+            hibernatedAt: null,
+            terminatedAt: null,
+            snapshotPath: null,
+            snapshotSha256: null,
+            snapshotCreatedAt: null,
+            cachedGitStatusJson: null,
+            preferredPortLo: null,
+            error: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          // 1. Spot reclaim emergency snapshot fails -> stopped + on-demand + needsOnDemandMigration=true.
+          const reclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-inc-6063",
+            event: "spot_reclaim",
+            detail: "2m interruption",
+          });
+          expect(reclaim.box?.state).toBe("stopped");
+          expect(reclaim.box?.instanceId).toBe("i-sir-6063");
+          expect(reclaim.box?.pricingMode).toBe("on-demand");
+          expect(reclaim.box?.error).toBe("spot_reclaim_snapshot_failed");
+
+          // 2. Wake starts preserved persistent Spot box so EBS worktree stays intact.
+          const ready1 = yield* mgr.ensureBoxReady("box-inc-6063");
+          expect(ready1.box.instanceId).toBe("i-sir-6063");
+          expect(spotAgent.state.bootstraps).toHaveLength(1);
+
+          // 3. AWS Spot reclaims & auto-restarts 70s later inside fast-path cache window (RAM secrets wiped!).
+          //    Claude spawnNodeChildProcess catches 412, re-bootstraps RAM secrets without snapshot overwrite, and runs cleanly.
+          yield* TestClock.adjust("5 seconds");
+          spotAgent.simulateReboot();
+          const child = mgr.spawnNodeChildProcess(ready1, {
+            command: "sh",
+            args: ["-c", "echo recovered-turn-ok"],
+            cwd: "/t3/worktrees/inc-6063",
+            cgroup: "ai-cli",
+          });
+          const turnOut = yield* Effect.promise(
+            () =>
+              new Promise<{ readonly out: string; readonly code: number | null }>(
+                (resolve, reject) => {
+                  let out = "";
+                  child.stdout.on("data", (c: Buffer) => {
+                    out += c.toString("utf8");
+                  });
+                  child.once("error", reject);
+                  child.once("exit", (code) => resolve({ out: out.trim(), code }));
+                },
+              ),
+          );
+          expect(turnOut).toEqual({ out: "recovered-turn-ok", code: 0 });
+          expect(spotAgent.state.bootstraps).toHaveLength(2);
+          expect(spotAgent.state.bootstraps[1]?.snapshotB64).toBeUndefined();
+          expect(spotAgent.state.bootstraps[1]?.secrets?.["ai-proxy.token"]).toBe("proxy-tok-1");
+
+          // 4. Next clean stop migrates persistent sir-* Spot instance straight to hibernated on-demand.
+          failEmergencySnap = false;
+          const stopped = yield* mgr.stopBox("box-inc-6063");
+          expect(stopped).toEqual({ ok: true });
+          const hibernated = yield* store.getByBoxId("box-inc-6063");
+          expect(hibernated?.state).toBe("hibernated");
+          expect(hibernated?.instanceId).toBeNull();
+          expect(hibernated?.pricingMode).toBe("on-demand");
+          expect(awsOps).toContainEqual({ op: "terminate", instanceId: "i-sir-6063" });
+
+          // 5. Next wake launches a genuine on-demand instance and hydrates the verified snapshot.
+          const readyOnDemand = yield* mgr.ensureBoxReady("box-inc-6063");
+          expect(readyOnDemand.box.instanceId).toBe("i-od-6063");
+          expect(readyOnDemand.box.pricingMode).toBe("on-demand");
+          expect(awsOps).toContainEqual({ op: "launch", pricingMode: "on-demand" });
+          expect(onDemandAgent.state.bootstraps).toHaveLength(1);
+          expect(onDemandAgent.state.bootstraps[0]?.snapshotB64).toBeTruthy();
+        }).pipe(Effect.provide(managerLayer));
+      }),
+  );
+
+  it.effect(
     "stages and rewrites request_secret / pasted secret paths across turn start, live steer, runtime-request responses, handoff replay, two-box forwarding, Box->local reverse rewrite, and leaves local threads unchanged (AI-798)",
     () =>
       Effect.gen(function* () {

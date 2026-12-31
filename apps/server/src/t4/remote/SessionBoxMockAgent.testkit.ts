@@ -58,6 +58,14 @@ export interface MockAgentState {
     readonly mode: string | null;
   }>;
   activeProcs: number;
+  bootstrapped: boolean;
+  bootId: string;
+  uptimeMs: number;
+  codexLoginEqualAt: string | null;
+  keepNullCodexLoginEqualAt: boolean;
+  omitBootstrappedHealthFields: boolean;
+  rejectSecretsSyncWhenUnbootstrapped: boolean;
+  healthCalls: number;
   snapshotTooLarge: boolean;
   snapshotPayloadText: string;
   failAuth: boolean;
@@ -73,6 +81,10 @@ export interface StartedMockSessionAgent {
   readonly url: string;
   readonly port: number;
   readonly state: MockAgentState;
+  readonly simulateReboot: (opts?: {
+    readonly uptimeMs?: number;
+    readonly rotateBootId?: boolean;
+  }) => void;
   readonly close: () => Promise<void>;
 }
 
@@ -111,6 +123,10 @@ export interface MockSessionAgentOptions {
   readonly publicKey: NodeCrypto.KeyObject;
   readonly fsRoot: string;
   readonly sendPingOnUpgrade?: boolean;
+  /** Initial bootstrap state (defaults to `false`, matching a freshly booted `t4-session-agent`). */
+  readonly initialBootstrapped?: boolean;
+  /** Initial uptimeMs returned by `/health` (defaults to `60_000` so reboots show uptime regression). */
+  readonly initialUptimeMs?: number;
   /** When true, `/health` includes live spawned procs in `activeProcs` (additive with `state.activeProcs`). */
   readonly trackLiveProcs?: boolean;
   readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
@@ -121,6 +137,7 @@ export async function startMockSessionAgent(
   input: MockSessionAgentOptions,
 ): Promise<StartedMockSessionAgent> {
   NodeFS.mkdirSync(input.fsRoot, { recursive: true });
+  const initialBootstrapped = input.initialBootstrapped ?? false;
   const state: MockAgentState = {
     boxId: input.boxId,
     client: input.client,
@@ -136,6 +153,14 @@ export async function startMockSessionAgent(
     fsStatCalls: [],
     fsWriteCalls: [],
     activeProcs: 0,
+    bootstrapped: initialBootstrapped,
+    bootId: NodeCrypto.randomUUID(),
+    uptimeMs: input.initialUptimeMs ?? 60_000,
+    codexLoginEqualAt: initialBootstrapped ? DateTime.formatIso(DateTime.nowUnsafe()) : null,
+    keepNullCodexLoginEqualAt: false,
+    omitBootstrappedHealthFields: false,
+    rejectSecretsSyncWhenUnbootstrapped: false,
+    healthCalls: 0,
     snapshotTooLarge: false,
     snapshotPayloadText: "mock-tar-zst-snapshot-contents",
     failAuth: false,
@@ -182,6 +207,7 @@ export async function startMockSessionAgent(
 
     try {
       if (req.method === "GET" && pathname === "/health") {
+        state.healthCalls += 1;
         const liveProcCount = input.trackLiveProcs
           ? [...procs.values()].filter((p) => p.exited === null).length
           : 0;
@@ -189,10 +215,14 @@ export async function startMockSessionAgent(
           ok: true,
           boxId: state.boxId,
           client: state.client,
-          uptimeMs: 1_000,
+          uptimeMs: state.uptimeMs,
           activeProcs: state.activeProcs + liveProcCount,
           splitProxyUp: true,
+          codexLoginEqualAt: state.codexLoginEqualAt,
           spotReclaimAt: null,
+          ...(state.omitBootstrappedHealthFields
+            ? {}
+            : { bootstrapped: state.bootstrapped, bootId: state.bootId }),
         });
         return;
       }
@@ -201,6 +231,10 @@ export async function startMockSessionAgent(
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as RemoteBootstrapRequest;
         state.bootstraps.push(body);
+        state.bootstrapped = true;
+        if (!state.keepNullCodexLoginEqualAt) {
+          state.codexLoginEqualAt = DateTime.formatIso(DateTime.nowUnsafe());
+        }
         if (input.onBootstrap) {
           await input.onBootstrap(body, state.fsRoot);
         }
@@ -214,6 +248,10 @@ export async function startMockSessionAgent(
       }
 
       if (req.method === "POST" && pathname === "/secrets/sync") {
+        if (state.rejectSecretsSyncWhenUnbootstrapped && !state.bootstrapped) {
+          sendJson(412, { error: "box_not_bootstrapped" });
+          return;
+        }
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as RemoteSecretsSyncRequest;
         if (state.secretSyncErrorStatus !== null) {
@@ -228,6 +266,10 @@ export async function startMockSessionAgent(
       }
 
       if (req.method === "POST" && pathname === "/proc/spawn") {
+        if (!state.bootstrapped) {
+          sendJson(412, { error: "box_not_bootstrapped" });
+          return;
+        }
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as {
           command: string;
@@ -620,6 +662,17 @@ export async function startMockSessionAgent(
     url: `http://127.0.0.1:${address.port}`,
     port: address.port,
     state,
+    simulateReboot: (opts) => {
+      state.bootstrapped = false;
+      state.codexLoginEqualAt = null;
+      if (opts?.rotateBootId !== false) {
+        state.bootId = NodeCrypto.randomUUID();
+      }
+      state.uptimeMs = opts?.uptimeMs ?? 100;
+      // Simulate tmpfs/ephemeral `/tmp/t3-attachments` loss across kernel reboot while EBS stays intact.
+      const ephemeralAttachDir = NodePath.join(state.fsRoot, "tmp", "t3-attachments");
+      NodeFS.rmSync(ephemeralAttachDir, { recursive: true, force: true });
+    },
     close: async () => {
       for (const tracked of procs.values()) {
         if (tracked.exited === null) {

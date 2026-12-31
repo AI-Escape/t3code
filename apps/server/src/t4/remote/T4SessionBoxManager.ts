@@ -12,6 +12,7 @@ import * as NodeHttps from "node:https";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +42,7 @@ import {
   agentMediaCollect,
   agentSnapshotExport,
   agentSyncSecrets,
+  isBoxNotBootstrappedError,
   runRemoteCommand,
   spawnRemoteEffectHandle,
   spawnRemoteNodeChildProcess,
@@ -51,6 +53,7 @@ import {
   type RemoteFsListEntry,
   type RemoteFsReadResult,
   type RemoteFsStatResponse,
+  type RemoteHealthResponse,
   type RemoteProcSpawnRequest,
   type RemoteSecretsSyncRequest,
   type SessionBoxTarget,
@@ -283,6 +286,7 @@ export interface SessionBoxProviderMetadata {
   readonly repoName?: string | null;
   readonly pendingSnapshotHydration?: boolean;
   readonly pendingSpotReclaimResume?: PendingSpotReclaimResume | null;
+  readonly needsOnDemandMigration?: boolean;
   readonly stagedArtifactPaths?: ReadonlyArray<string>;
   readonly stagedNativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
   readonly stagedRequestSecretFiles?: ReadonlyArray<string>;
@@ -424,6 +428,22 @@ const ARTIFACT_DIVERGENCE_MTIME_TOLERANCE_MS = 1_000;
 const PTY_ACTIVITY_TOUCH_THROTTLE_MS = 15_000;
 const PTY_CLOSE_GRACE_TIMEOUT_MS = 1_500;
 const PTY_CLOSE_KILL_TIMEOUT_MS = 1_000;
+const VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS = 15_000;
+const HEALTH_REBOOT_UPTIME_REGRESSION_MS = 10_000;
+const FAST_PATH_HEALTH_TIMEOUT_MS = 4_000;
+
+interface VerifiedBootstrapRecord {
+  readonly instanceId: string;
+  readonly bootId: string | null;
+  readonly codexLoginEqualAt: string | null;
+  readonly uptimeMs: number;
+  readonly verifiedAtMs: number;
+  readonly generation: number;
+}
+
+type RunningRecoveryHint =
+  | { readonly kind: "rebootstrap"; readonly observedGeneration: number }
+  | { readonly kind: "health_failed"; readonly observedGeneration: number };
 
 interface InFlightWake {
   readonly deferred: Deferred.Deferred<ReadySessionBox, T4SessionBoxError>;
@@ -432,6 +452,43 @@ interface InFlightWake {
   touchedActivity: boolean;
   activityGuardHeld: boolean;
   released: boolean;
+  runningRecovery: RunningRecoveryHint | null;
+  onlyIfRunning: boolean;
+}
+
+function isHealthUnbootstrapped(
+  health: RemoteHealthResponse,
+  prev: VerifiedBootstrapRecord | undefined,
+  instanceId: string | null,
+): boolean {
+  const matchingPrev =
+    prev !== undefined && instanceId !== null && prev.instanceId === instanceId ? prev : undefined;
+  if (health.bootstrapped === false) return true;
+  // Pre-upgrade AMIs omit `bootstrapped`; RAM tmpfs wipe resets `codexLoginEqualAt` to `null`.
+  // When post-bootstrap `/health` stayed `null` for this instance (no Codex accounts or agent restart),
+  // avoid re-bootstrapping every 15s and rely on bootId/uptime regression for subsequent reboots.
+  if (
+    health.bootstrapped === undefined &&
+    health.codexLoginEqualAt === null &&
+    (matchingPrev === undefined || matchingPrev.codexLoginEqualAt !== null)
+  ) {
+    return true;
+  }
+  if (
+    matchingPrev?.bootId != null &&
+    health.bootId != null &&
+    health.bootId !== matchingPrev.bootId
+  ) {
+    return true;
+  }
+  if (
+    matchingPrev != null &&
+    Number.isFinite(health.uptimeMs) &&
+    health.uptimeMs + HEALTH_REBOOT_UPTIME_REGRESSION_MS < matchingPrev.uptimeMs
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface TrackedRemotePty {
@@ -1115,6 +1172,7 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
         ? { pendingSnapshotHydration: obj.pendingSnapshotHydration }
         : {}),
       ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
+      ...(obj.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
       ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
       ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
       ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -2854,6 +2912,42 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const attachedThreadToBox = new Map<string, string>();
   const attachedThreadsByBox = new Map<string, Set<string>>();
   const sessionMetadataByThread = new Map<string, SessionBoxProviderMetadata>();
+  const verifiedBootstrapByBox = new Map<string, VerifiedBootstrapRecord>();
+  let nextBootstrapGeneration = 0;
+
+  const recordVerifiedBootstrap = Effect.fn("T4SessionBoxManager.recordVerifiedBootstrap")(
+    function* (boxId: string, instanceId: string | null, health: RemoteHealthResponse | null) {
+      if (!instanceId) {
+        verifiedBootstrapByBox.delete(boxId);
+        return;
+      }
+      const verifiedAtMs = yield* Clock.currentTimeMillis;
+      nextBootstrapGeneration += 1;
+      verifiedBootstrapByBox.set(boxId, {
+        instanceId,
+        bootId: health?.bootId ?? null,
+        codexLoginEqualAt: health?.codexLoginEqualAt ?? null,
+        uptimeMs: health !== null && Number.isFinite(health.uptimeMs) ? health.uptimeMs : 0,
+        verifiedAtMs,
+        generation: nextBootstrapGeneration,
+      });
+    },
+  );
+
+  const runEffectToPromise = <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
+    new Promise<A>((resolve, reject) => {
+      runFork(
+        Effect.exit(effect).pipe(
+          Effect.map((exit) => {
+            if (Exit.isSuccess(exit)) {
+              resolve(exit.value);
+            } else {
+              reject(Cause.squash(exit.cause));
+            }
+          }),
+        ),
+      );
+    });
   // Bounded in-memory dedup cache for immutable uploads/plaud (`boxId\0instanceId\0relPath`).
   const stagedUploadCache = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
   const rememberStagedUpload = (
@@ -3070,6 +3164,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     target: SessionBoxProviderMetadata,
   ): SessionBoxProviderMetadata => ({
     ...target,
+    ...(target.needsOnDemandMigration !== undefined
+      ? target.needsOnDemandMigration
+        ? { needsOnDemandMigration: true }
+        : {}
+      : persisted.needsOnDemandMigration === true
+        ? { needsOnDemandMigration: true }
+        : {}),
     ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
       ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
       : {}),
@@ -3082,6 +3183,42 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       ? { stagedRequestSecretFiles: persisted.stagedRequestSecretFiles }
       : {}),
   });
+
+  const mergeNeedsOnDemandMigration = (
+    currentJson: string | null | undefined,
+    threadId: string,
+    needsOnDemandMigration: boolean,
+  ): string => {
+    const persisted = parseSessionMetadataJson(currentJson);
+    const cached = sessionMetadataByThread.get(threadId);
+    const base = cached ?? persisted;
+    const pendingSnapshotHydration =
+      persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
+    const mergedForDb: SessionBoxProviderMetadata = {
+      provider: base.provider ?? null,
+      nativeSessionId: base.nativeSessionId ?? null,
+      claudeProjectSlug: base.claudeProjectSlug ?? null,
+      antigravityProfileDir: base.antigravityProfileDir ?? null,
+      repoName: base.repoName ?? persisted.repoName ?? null,
+      ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
+      ...(persisted.pendingSpotReclaimResume != null
+        ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
+        : {}),
+      ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
+      ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
+        ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
+        : {}),
+      ...(persisted.stagedNativeAttachments !== undefined &&
+      persisted.stagedNativeAttachments.length > 0
+        ? { stagedNativeAttachments: persisted.stagedNativeAttachments }
+        : {}),
+      ...(persisted.stagedRequestSecretFiles !== undefined &&
+      persisted.stagedRequestSecretFiles.length > 0
+        ? { stagedRequestSecretFiles: persisted.stagedRequestSecretFiles }
+        : {}),
+    };
+    return serializeSessionMetadataJson(mergedForDb);
+  };
 
   const mergePendingSnapshotHydration = (
     currentJson: string | null | undefined,
@@ -3200,6 +3337,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ...(persisted.pendingSpotReclaimResume != null
               ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
               : {}),
+            ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
             ...(nextArtifacts.length > 0 ? { stagedArtifactPaths: nextArtifacts } : {}),
             ...(nextNative.length > 0 ? { stagedNativeAttachments: nextNative } : {}),
             ...(nextRequestSecrets.length > 0
@@ -3248,6 +3386,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ...(persisted.pendingSpotReclaimResume != null
             ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
             : {}),
+          ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
           ...(persisted.stagedArtifactPaths !== undefined &&
           persisted.stagedArtifactPaths.length > 0
             ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
@@ -3299,6 +3438,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         meta.pendingSpotReclaimResume !== undefined
           ? meta.pendingSpotReclaimResume
           : (persisted.pendingSpotReclaimResume ?? null);
+      const needsOnDemandMigration =
+        meta.needsOnDemandMigration !== undefined
+          ? meta.needsOnDemandMigration === true
+          : persisted.needsOnDemandMigration === true;
       const stagedArtifactPaths =
         meta.stagedArtifactPaths !== undefined
           ? parseStagedArtifactPaths(meta.stagedArtifactPaths)
@@ -3338,6 +3481,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const mergedForDb: SessionBoxProviderMetadata = {
         ...mergedForCache,
         ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
+        ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
         ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
         ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
         ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -3661,19 +3805,34 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           Effect.gen(function* () {
             const target = buildTarget(box);
             if (target === null) return false;
-            return yield* Effect.tryPromise({
-              try: async () => {
-                await agentSyncSecrets(target, payload);
-                return true;
-              },
-              catch: (cause) =>
-                new T4SessionBoxError({
-                  operation: "sync-secrets",
-                  boxId: box.boxId,
-                  reason: cause instanceof Error ? cause.message : String(cause),
-                  cause,
-                }),
-            }).pipe(
+            const observedGeneration = verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
+            const syncOnce = (t: SessionBoxTarget) =>
+              Effect.tryPromise({
+                try: async () => {
+                  await agentSyncSecrets(t, payload);
+                  return true;
+                },
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "sync-secrets",
+                    boxId: box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              });
+            return yield* syncOnce(target).pipe(
+              Effect.catchIf(
+                (err) => isBoxNotBootstrappedError(err),
+                (err) =>
+                  Effect.gen(function* () {
+                    const recovered = yield* recoverUnbootstrappedRunningBox(box.boxId, {
+                      observedGeneration,
+                      touchActivity: false,
+                    }).pipe(Effect.orElseSucceed(() => null));
+                    if (recovered === null) return yield* err;
+                    return yield* syncOnce(recovered.target);
+                  }),
+              ),
               Effect.tapError((cause) =>
                 Effect.logWarning("t4 session box secret sync failed", {
                   boxId: box.boxId,
@@ -4772,6 +4931,61 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
 
       yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+      verifiedBootstrapByBox.delete(box.boxId);
+
+      const latestAfterExport = (yield* getBoxById(box.boxId)) ?? box;
+      const needsOnDemandMigration =
+        parseSessionMetadataJson(latestAfterExport.sessionMetadataJson).needsOnDemandMigration ===
+        true;
+      if (needsOnDemandMigration && verifySnapshotSafeForHibernation(latestAfterExport).safe) {
+        const instanceIdToTerminate = latestAfterExport.instanceId ?? box.instanceId;
+        if (instanceIdToTerminate) {
+          yield* Effect.tryPromise({
+            try: () =>
+              awsDriver.terminate({
+                boxId: latestAfterExport.boxId,
+                instanceId: instanceIdToTerminate,
+              }),
+            catch: (cause) =>
+              new T4SessionBoxError({
+                operation: "stop-migrate-terminate",
+                boxId: latestAfterExport.boxId,
+                reason: cause instanceof Error ? cause.message : String(cause),
+                cause,
+              }),
+          });
+        }
+        clearStagedUploadCacheForBox(latestAfterExport.boxId);
+        const now = yield* nowIso;
+        yield* withBoxMetaLock(
+          latestAfterExport.boxId,
+          Effect.gen(function* () {
+            const latestForMeta = (yield* getBoxById(latestAfterExport.boxId)) ?? latestAfterExport;
+            yield* store
+              .updateBox(latestAfterExport.boxId, {
+                pricingMode: "on-demand",
+                state: "hibernated",
+                hibernatedAt: now,
+                stoppedAt: null,
+                instanceId: null,
+                privateIp: null,
+                directEndpoint: null,
+                sessionMetadataJson: mergeNeedsOnDemandMigration(
+                  latestForMeta.sessionMetadataJson,
+                  latestForMeta.threadId,
+                  false,
+                ),
+                updatedAt: now,
+              })
+              .pipe(Effect.ignore);
+          }),
+        );
+        yield* Effect.logInfo(
+          "t4 session box migrated persistent spot instance to hibernated on-demand on stop",
+          { boxId: latestAfterExport.boxId, previousInstanceId: instanceIdToTerminate },
+        );
+        return { ok: true } as const;
+      }
 
       if (box.instanceId) {
         yield* Effect.tryPromise({
@@ -4825,6 +5039,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const stopped = yield* stopBoxUnlocked(current, { force: true });
       if (!stopped.ok) return stopped;
       current = (yield* getBoxById(box.boxId)) ?? current;
+      if (current.state === "hibernated") {
+        return { ok: true } as const;
+      }
     }
     const safety = verifySnapshotSafeForHibernation(current);
     if (!safety.safe) {
@@ -4849,16 +5066,35 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
 
     const now = yield* nowIso;
+    verifiedBootstrapByBox.delete(current.boxId);
     clearStagedUploadCacheForBox(current.boxId);
-    yield* store
-      .updateBox(current.boxId, {
-        state: "hibernated",
-        hibernatedAt: now,
-        instanceId: null,
-        privateIp: null,
-        updatedAt: now,
-      })
-      .pipe(Effect.ignore);
+    yield* withBoxMetaLock(
+      current.boxId,
+      Effect.gen(function* () {
+        const latestForMeta = (yield* getBoxById(current.boxId)) ?? current;
+        const hadMigrationFlag =
+          parseSessionMetadataJson(latestForMeta.sessionMetadataJson).needsOnDemandMigration ===
+          true;
+        yield* store
+          .updateBox(current.boxId, {
+            state: "hibernated",
+            hibernatedAt: now,
+            instanceId: null,
+            privateIp: null,
+            ...(hadMigrationFlag
+              ? {
+                  sessionMetadataJson: mergeNeedsOnDemandMigration(
+                    latestForMeta.sessionMetadataJson,
+                    latestForMeta.threadId,
+                    false,
+                  ),
+                }
+              : {}),
+            updatedAt: now,
+          })
+          .pipe(Effect.ignore);
+      }),
+    );
     return { ok: true } as const;
   });
 
@@ -4942,6 +5178,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   yield* closeTrackedPtysForBox([...(activePtysByBox.get(box.boxId) ?? [])]);
                 }
                 yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+                verifiedBootstrapByBox.delete(box.boxId);
                 clearStagedUploadCacheForBox(box.boxId);
                 if (box.instanceId) {
                   yield* Effect.tryPromise({
@@ -5019,6 +5256,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
 
           yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+          verifiedBootstrapByBox.delete(box.boxId);
 
           if (box.instanceId) {
             const termResult = yield* Effect.tryPromise({
@@ -5152,9 +5390,130 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             idleBeforeMs: nowMs - idleMs,
             ...(checkThreadActive !== null ? { isThreadActive: checkThreadActive } : {}),
           }).pipe(Effect.orElseSucceed(() => ({ ok: false, reason: "stop_error" }) as const));
-          if (outcome.ok) stopped.push(box.boxId);
-          else skipped.push({ boxId: box.boxId, reason: outcome.reason ?? "stop_refused" });
+          if (outcome.ok) {
+            const afterStop = yield* getBoxById(box.boxId);
+            if (afterStop?.state === "hibernated") hibernated.push(box.boxId);
+            else stopped.push(box.boxId);
+          } else {
+            skipped.push({ boxId: box.boxId, reason: outcome.reason ?? "stop_refused" });
+          }
         } else if (box.state === "stopped") {
+          const stoppedMeta = parseSessionMetadataJson(box.sessionMetadataJson);
+          let ghostHandled = false;
+          if (
+            box.instanceId !== null &&
+            (stoppedMeta.needsOnDemandMigration === true || box.pricingMode === "on-demand")
+          ) {
+            const ghostAction = yield* withBoxLock(
+              box.boxId,
+              Effect.gen(function* () {
+                const fresh = yield* getBoxById(box.boxId);
+                if (
+                  fresh === null ||
+                  fresh.state !== "stopped" ||
+                  fresh.instanceId === null ||
+                  (wakingBoxCounts.get(fresh.boxId) ?? 0) > 0
+                ) {
+                  return { kind: "none" as const };
+                }
+                const described = yield* Effect.tryPromise({
+                  try: () =>
+                    awsDriver.describe({ boxId: fresh.boxId, instanceId: fresh.instanceId! }),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "reap-describe",
+                      boxId: fresh.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("t4 session box reap describe failed for stopped box", {
+                      boxId: fresh.boxId,
+                      instanceId: fresh.instanceId,
+                      cause,
+                    }),
+                  ),
+                  Effect.orElseSucceed(() => null),
+                );
+                const ec2State = described?.state.trim().toLowerCase() ?? "";
+                if (ec2State !== "running" && ec2State !== "pending") {
+                  return { kind: "none" as const };
+                }
+                yield* Effect.logWarning(
+                  "t4 session box reap detected ghost-running EC2 instance for stopped box",
+                  {
+                    boxId: fresh.boxId,
+                    instanceId: fresh.instanceId,
+                    ec2State,
+                    pricingMode: fresh.pricingMode,
+                    needsOnDemandMigration: stoppedMeta.needsOnDemandMigration === true,
+                  },
+                );
+                verifiedBootstrapByBox.delete(fresh.boxId);
+                const safety = verifySnapshotSafeForHibernation(fresh);
+                if (safety.safe) {
+                  const hibOutcome = yield* hibernateBoxUnlocked(fresh).pipe(
+                    Effect.orElseSucceed(() => ({ ok: false, reason: "hibernate_error" }) as const),
+                  );
+                  if (hibOutcome.ok) {
+                    return { kind: "hibernated" as const };
+                  }
+                  return {
+                    kind: "skipped" as const,
+                    reason: hibOutcome.reason ?? "hibernate_refused",
+                  };
+                }
+                const stopOk = yield* Effect.tryPromise({
+                  try: () => awsDriver.stop({ boxId: fresh.boxId, instanceId: fresh.instanceId! }),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "reap-ghost-stop",
+                      boxId: fresh.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(
+                  Effect.as(true),
+                  Effect.tapError((cause) =>
+                    Effect.logWarning("t4 session box reap stop failed for ghost-running box", {
+                      boxId: fresh.boxId,
+                      instanceId: fresh.instanceId,
+                      cause,
+                    }),
+                  ),
+                  Effect.orElseSucceed(() => false),
+                );
+                return {
+                  kind: "ghost-stopped" as const,
+                  stopOk,
+                  unsafeReason: safety.reason,
+                };
+              }),
+            );
+            if (ghostAction.kind === "hibernated") {
+              hibernated.push(box.boxId);
+              ghostHandled = true;
+            } else if (ghostAction.kind === "skipped") {
+              skipped.push({ boxId: box.boxId, reason: ghostAction.reason });
+              ghostHandled = true;
+            } else if (ghostAction.kind === "ghost-stopped") {
+              if (ghostAction.stopOk) {
+                stopped.push(box.boxId);
+              } else {
+                skipped.push({ boxId: box.boxId, reason: "ghost_stop_failed" });
+              }
+              const stoppedMs = box.stoppedAt
+                ? Date.parse(box.stoppedAt)
+                : Date.parse(box.updatedAt);
+              if (Number.isFinite(stoppedMs) && nowMs - stoppedMs >= deleteStoppedMs) {
+                skipped.push({ boxId: box.boxId, reason: ghostAction.unsafeReason });
+              }
+              ghostHandled = true;
+            }
+          }
+          if (ghostHandled) continue;
+
           const stoppedMs = box.stoppedAt ? Date.parse(box.stoppedAt) : Date.parse(box.updatedAt);
           if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) continue;
           const outcome = yield* hibernateBox(box.boxId).pipe(
@@ -5437,7 +5796,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const bootstrapTarget = Effect.fn("T4SessionBoxManager.bootstrapTarget")(function* (
     box: T4SessionBoxRow,
     target: SessionBoxTarget,
-    opts: { readonly hydrateSnapshot: boolean },
+    opts: { readonly hydrateSnapshot: boolean; readonly includeArtifactsBundle?: boolean },
   ) {
     const cfg = getConfig();
     let snapshotB64: string | undefined;
@@ -5464,7 +5823,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       snapshotB64 = bytes.toString("base64");
     }
 
-    const artifactsBundleB64 = yield* Effect.promise(() => collectArtifactsBundleB64(box));
+    const artifactsBundleB64 =
+      opts.includeArtifactsBundle !== false
+        ? yield* Effect.promise(() => collectArtifactsBundleB64(box))
+        : undefined;
     const defaultsBundle = yield* Effect.promise(() => collectDefaultsBundle());
     const clientBundleOutcome = yield* Effect.promise(() => buildClientBundle());
     let clientBundleB64: string | null = null;
@@ -5540,7 +5902,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           reason: cause instanceof Error ? cause.message : String(cause),
           cause,
         }),
-    });
+    }).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          verifiedBootstrapByBox.delete(box.boxId);
+        }),
+      ),
+    );
 
     // Uniform post-bootstrap/wake restore: copy any persisted staged artifacts or native attachments
     // ONLY when `GET /fs/stat` reports `exists: false` (restores replacement boxes and ephemeral
@@ -5703,6 +6071,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         { concurrency: 4, discard: true },
       );
     }
+
+    const postHealth = yield* Effect.tryPromise({
+      try: () => agentHealth(target, FAST_PATH_HEALTH_TIMEOUT_MS),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "health-verify",
+          boxId: box.boxId,
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (postHealth !== null && postHealth.ok) {
+      yield* recordVerifiedBootstrap(box.boxId, latestBox.instanceId, postHealth);
+    } else {
+      verifiedBootstrapByBox.delete(box.boxId);
+    }
   });
 
   const resolveRepoNameForLaunch = (box: T4SessionBoxRow, cfg: SessionBoxConfig): string => {
@@ -5782,6 +6166,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             reason: "session box is terminated",
           });
         }
+        if (entry.onlyIfRunning && preBox.state !== "running") {
+          return yield* new T4SessionBoxError({
+            operation: "rebootstrap",
+            boxId: preBox.boxId,
+            reason: `box is no longer running (state=${preBox.state})`,
+          });
+        }
         // Acquire a running slot BEFORE holding withBoxLock so reap() never deadlocks (B1).
         if (preBox.state !== "running" && !claimedSlot) {
           yield* waitForRunningSlot(preBox.boxId, emitStatus);
@@ -5799,17 +6190,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 reason: "session box no longer exists",
               });
             }
-            if (box.state === "running") {
-              const target = buildTarget(box);
-              if (target !== null) {
-                if (entry.touchesActivity) {
-                  yield* touchActivity(box.boxId);
-                  entry.touchedActivity = true;
-                }
-                const fresh = (yield* getBoxById(box.boxId)) ?? box;
-                return { kind: "ready" as const, value: { box: fresh, target } };
-              }
-            }
             if (box.state === "terminated") {
               return yield* new T4SessionBoxError({
                 operation: "ensure-ready",
@@ -5817,8 +6197,200 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 reason: "session box is terminated",
               });
             }
+            if (entry.onlyIfRunning && box.state !== "running") {
+              return yield* new T4SessionBoxError({
+                operation: "rebootstrap",
+                boxId: box.boxId,
+                reason: `box is no longer running (state=${box.state})`,
+              });
+            }
 
-            if (!claimedSlot) {
+            let runningNeedsStart = false;
+            let runningNeedsHealthWaitAndRebootstrap = false;
+            let runningNeedsFreshLaunch = false;
+
+            if (box.state === "running") {
+              const target = buildTarget(box);
+              const currentVerified = verifiedBootstrapByBox.get(box.boxId);
+              const nowMs = yield* Clock.currentTimeMillis;
+
+              if (
+                target !== null &&
+                currentVerified !== undefined &&
+                box.instanceId !== null &&
+                currentVerified.instanceId === box.instanceId &&
+                nowMs - currentVerified.verifiedAtMs < VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS &&
+                (entry.runningRecovery === null ||
+                  currentVerified.generation > entry.runningRecovery.observedGeneration)
+              ) {
+                if (entry.touchesActivity) {
+                  yield* touchActivity(box.boxId);
+                  entry.touchedActivity = true;
+                }
+                const fresh = (yield* getBoxById(box.boxId)) ?? box;
+                return { kind: "ready" as const, value: { box: fresh, target } };
+              }
+
+              const skipProbe =
+                entry.runningRecovery?.kind === "health_failed" &&
+                (currentVerified === undefined ||
+                  currentVerified.generation <= entry.runningRecovery.observedGeneration);
+
+              let healthReachable = false;
+              if (target !== null && !skipProbe) {
+                const healthAttempt = yield* Effect.tryPromise({
+                  try: () => agentHealth(target, FAST_PATH_HEALTH_TIMEOUT_MS),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "health-check",
+                      boxId: box.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(
+                  Effect.map((health) => ({ ok: true as const, health })),
+                  Effect.orElseSucceed(() => ({ ok: false as const })),
+                );
+
+                if (healthAttempt.ok && healthAttempt.health.ok) {
+                  healthReachable = true;
+                  const forcedRebootstrap =
+                    entry.runningRecovery?.kind === "rebootstrap" &&
+                    (currentVerified === undefined ||
+                      currentVerified.generation <= entry.runningRecovery.observedGeneration);
+                  if (
+                    !forcedRebootstrap &&
+                    !isHealthUnbootstrapped(healthAttempt.health, currentVerified, box.instanceId)
+                  ) {
+                    yield* recordVerifiedBootstrap(box.boxId, box.instanceId, healthAttempt.health);
+                    if (entry.touchesActivity) {
+                      yield* touchActivity(box.boxId);
+                      entry.touchedActivity = true;
+                    }
+                    const fresh = (yield* getBoxById(box.boxId)) ?? box;
+                    return { kind: "ready" as const, value: { box: fresh, target } };
+                  }
+
+                  yield* Effect.logWarning(
+                    "t4 session box re-bootstrapping running box without snapshot overwrite",
+                    {
+                      boxId: box.boxId,
+                      instanceId: box.instanceId,
+                      bootstrapped: healthAttempt.health.bootstrapped,
+                      bootId: healthAttempt.health.bootId ?? null,
+                      prevBootId: currentVerified?.bootId ?? null,
+                      uptimeMs: healthAttempt.health.uptimeMs,
+                      prevUptimeMs: currentVerified?.uptimeMs ?? null,
+                    },
+                  );
+                  yield* bootstrapTarget(box, target, {
+                    hydrateSnapshot: false,
+                    includeArtifactsBundle: false,
+                  });
+                  if (entry.touchesActivity) {
+                    yield* touchActivity(box.boxId);
+                    entry.touchedActivity = true;
+                  }
+                  const fresh = (yield* getBoxById(box.boxId)) ?? box;
+                  return { kind: "ready" as const, value: { box: fresh, target } };
+                }
+              }
+
+              if (!healthReachable) {
+                verifiedBootstrapByBox.delete(box.boxId);
+                if (!box.instanceId) {
+                  return yield* new T4SessionBoxError({
+                    operation: "ensure-ready",
+                    boxId: box.boxId,
+                    reason: "running box is unreachable and has no instanceId",
+                  });
+                }
+                const described = yield* Effect.tryPromise({
+                  try: () => awsDriver.describe({ boxId: box.boxId, instanceId: box.instanceId! }),
+                  catch: (cause) =>
+                    new T4SessionBoxError({
+                      operation: "describe",
+                      boxId: box.boxId,
+                      reason: cause instanceof Error ? cause.message : String(cause),
+                      cause,
+                    }),
+                }).pipe(
+                  Effect.tapError((err) =>
+                    Effect.gen(function* () {
+                      const errNow = yield* nowIso;
+                      yield* store
+                        .updateBox(box.boxId, { error: err.message, updatedAt: errNow })
+                        .pipe(Effect.ignore);
+                    }),
+                  ),
+                );
+                const describedState = described.state.trim().toLowerCase();
+                if (describedState === "stopped" || describedState === "stopping") {
+                  if (entry.onlyIfRunning) {
+                    return yield* new T4SessionBoxError({
+                      operation: "rebootstrap",
+                      boxId: box.boxId,
+                      reason: `EC2 instance ${box.instanceId} is ${described.state}`,
+                    });
+                  }
+                  runningNeedsStart = true;
+                } else if (describedState === "running" || describedState === "pending") {
+                  runningNeedsHealthWaitAndRebootstrap = true;
+                  if (described.privateIp && described.privateIp !== box.privateIp) {
+                    const now = yield* nowIso;
+                    yield* store
+                      .updateBox(box.boxId, {
+                        privateIp: described.privateIp,
+                        updatedAt: now,
+                      })
+                      .pipe(Effect.ignore);
+                  }
+                } else if (
+                  describedState === "terminated" ||
+                  describedState === "shutting-down" ||
+                  describedState === "gone"
+                ) {
+                  if (entry.onlyIfRunning) {
+                    return yield* new T4SessionBoxError({
+                      operation: "rebootstrap",
+                      boxId: box.boxId,
+                      reason: `EC2 instance ${box.instanceId} is ${described.state}`,
+                    });
+                  }
+                  const safety = verifySnapshotSafeForHibernation(box);
+                  if (!safety.safe) {
+                    const err = new T4SessionBoxError({
+                      operation: "describe",
+                      boxId: box.boxId,
+                      reason: `EC2 instance ${box.instanceId} is ${described.state} and no safe snapshot is available (${safety.reason}); refusing to launch empty replacement`,
+                    });
+                    const errNow = yield* nowIso;
+                    yield* store
+                      .updateBox(box.boxId, { error: err.message, updatedAt: errNow })
+                      .pipe(Effect.ignore);
+                    return yield* err;
+                  }
+                  yield* Effect.logWarning(
+                    "t4 session box EC2 instance terminated/gone while DB said running; launching replacement from verified snapshot",
+                    { boxId: box.boxId, instanceId: box.instanceId, ec2State: described.state },
+                  );
+                  runningNeedsFreshLaunch = true;
+                } else {
+                  const err = new T4SessionBoxError({
+                    operation: "describe",
+                    boxId: box.boxId,
+                    reason: `instance ${box.instanceId} is in unknown/unrecognized state '${described.state}'; refusing to terminate or replace`,
+                  });
+                  const errNow = yield* nowIso;
+                  yield* store
+                    .updateBox(box.boxId, { error: err.message, updatedAt: errNow })
+                    .pipe(Effect.ignore);
+                  return yield* err;
+                }
+              }
+            }
+
+            if (!claimedSlot && box.state !== "running") {
               const claim = yield* tryClaimRunningSlot(box.boxId, false);
               if (!claim.claimed) {
                 return { kind: "retry-slot" as const };
@@ -5830,12 +6402,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const keyPair = getKeyPair();
             const previousState = box.state;
             const previousInstanceId = box.instanceId;
-            let updated: T4SessionBoxRow = box;
+            let updated: T4SessionBoxRow = (yield* getBoxById(box.boxId)) ?? box;
             let hydrateSnapshot = false;
+            let includeArtifactsBundle = true;
             let newlyLaunchedInstanceId: string | null = null;
             let startedExistingInstanceId: string | null = null;
             let recoveredExistingInstance = false;
             let recoveredExistingInstanceId: string | null = null;
+            let recoveredRunningInstance = false;
+            let recoveredStoppedRunningInstance = false;
             let leasedPreviewPortsDuringWake = false;
             let rolledBack = false;
             let finalizedReady = false;
@@ -5846,6 +6421,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ) {
               if (rolledBack) return;
               rolledBack = true;
+              verifiedBootstrapByBox.delete(box.boxId);
               if (leasedPreviewPortsDuringWake) {
                 leasedPreviewPortsDuringWake = false;
                 yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
@@ -5896,15 +6472,30 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 );
               }
               const rollbackNow = yield* nowIso;
+              if (recoveredRunningInstance) {
+                yield* store
+                  .updateBox(box.boxId, {
+                    state: "running",
+                    instanceId: previousInstanceId,
+                    privateIp: updated.privateIp,
+                    directEndpoint: updated.directEndpoint,
+                    error: err.message,
+                    updatedAt: rollbackNow,
+                  })
+                  .pipe(Effect.ignore);
+                return;
+              }
               const restoreState: SessionBoxState =
-                previousState === "stopped" || startedExistingInstanceId !== null
+                previousState === "stopped" ||
+                recoveredStoppedRunningInstance ||
+                startedExistingInstanceId !== null
                   ? "stopped"
                   : recoveredExistingInstance
                     ? "provisioning"
                     : "hibernated";
               const restoreInstanceId =
                 startedExistingInstanceId ??
-                (previousState === "stopped"
+                (previousState === "stopped" || recoveredStoppedRunningInstance
                   ? previousInstanceId
                   : recoveredExistingInstance
                     ? recoveredExistingInstanceId
@@ -5925,8 +6516,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               let needFreshLaunch = false;
               const hasPendingHydration =
                 parseSessionMetadataJson(box.sessionMetadataJson).pendingSnapshotHydration === true;
-              if (box.state === "stopped" && box.instanceId) {
-                if (
+              if (runningNeedsHealthWaitAndRebootstrap) {
+                recoveredRunningInstance = true;
+                hydrateSnapshot = false;
+                includeArtifactsBundle = false;
+                yield* emitStatus("Re-bootstrapping rebooted session box...");
+              } else if (runningNeedsFreshLaunch) {
+                needFreshLaunch = true;
+              } else if ((box.state === "stopped" || runningNeedsStart) && box.instanceId) {
+                if (runningNeedsStart) {
+                  recoveredStoppedRunningInstance = true;
+                  hydrateSnapshot = false;
+                  includeArtifactsBundle = false;
+                } else if (
                   hasPendingHydration &&
                   box.snapshotPath !== null &&
                   NodeFS.existsSync(box.snapshotPath)
@@ -6146,7 +6748,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         .updateBox(box.boxId, {
                           instanceId: info.instanceId,
                           privateIp: info.privateIp,
-                          directEndpoint: info.directEndpoint ?? box.directEndpoint,
+                          directEndpoint:
+                            info.directEndpoint ??
+                            (runningNeedsFreshLaunch ? null : box.directEndpoint),
                           az: info.az ?? box.az,
                           instanceType: info.instanceType ?? box.instanceType,
                           state: "provisioning",
@@ -6226,7 +6830,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   );
                 }
 
-                yield* bootstrapTarget(updated, built, { hydrateSnapshot });
+                yield* bootstrapTarget(updated, built, { hydrateSnapshot, includeArtifactsBundle });
                 if (hydrateSnapshot) {
                   // Restore gitignored worktree setup (CLAUDE.local.md, AGENTS.override.md,
                   // .claude/skills/, .agents/skills/, and loopback alias) on every snapshot hydrate.
@@ -6356,43 +6960,29 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
   };
 
-  const ensureBoxReady: T4SessionBoxManager["Service"]["ensureBoxReady"] = Effect.fn(
-    "T4SessionBoxManager.ensureBoxReady",
-  )(function* (threadOrBoxId, opts) {
-    const shouldTouch = opts?.touchActivity !== false;
-    const initial = (yield* getBoxById(threadOrBoxId)) ?? (yield* getBoxForThread(threadOrBoxId));
-    if (initial === null) {
-      return yield* new T4SessionBoxError({
-        operation: "ensure-ready",
-        threadId: threadOrBoxId,
-        reason: "no session box found for thread or box id",
-      });
-    }
-
-    // Fast path (<5ms): already running AND not stopping (B2).
-    if (initial.state === "running" && !stoppingBoxes.has(initial.boxId)) {
-      const fastTarget = buildTarget(initial);
-      if (fastTarget !== null) {
-        if (shouldTouch) yield* touchActivity(initial.boxId);
-        return { box: initial, target: fastTarget };
-      }
-    }
-
-    if (initial.state === "terminated") {
-      return yield* new T4SessionBoxError({
-        operation: "ensure-ready",
-        boxId: initial.boxId,
-        reason: "session box is terminated",
-      });
-    }
-
+  const enqueueOrJoinBoxWake = (
+    initial: T4SessionBoxRow,
+    opts: {
+      readonly touchActivity: boolean;
+      readonly onStatus?: ((status: string) => Effect.Effect<void>) | undefined;
+      readonly runningRecovery: RunningRecoveryHint | null;
+      readonly onlyIfRunning: boolean;
+    },
+  ): Effect.Effect<ReadySessionBox, T4SessionBoxError> => {
     const boxId = initial.boxId;
-    return yield* Effect.acquireUseRelease(
+    const shouldTouch = opts.touchActivity;
+    return Effect.acquireUseRelease(
       Effect.gen(function* () {
         const existing = inFlightWakes.get(boxId);
         if (existing !== undefined) {
-          if (opts?.onStatus !== undefined) {
+          if (opts.onStatus !== undefined) {
             existing.statusListeners.add(opts.onStatus);
+          }
+          if (!opts.onlyIfRunning) {
+            existing.onlyIfRunning = false;
+          }
+          if (opts.runningRecovery !== null && existing.runningRecovery === null) {
+            existing.runningRecovery = opts.runningRecovery;
           }
           if (shouldTouch) {
             existing.touchesActivity = true;
@@ -6401,7 +6991,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               activityWakingBoxCounts.set(boxId, (activityWakingBoxCounts.get(boxId) ?? 0) + 1);
             }
           }
-          return { entry: existing, listener: opts?.onStatus };
+          return { entry: existing, listener: opts.onStatus };
         }
 
         const created: InFlightWake = {
@@ -6411,8 +7001,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           touchedActivity: false,
           activityGuardHeld: false,
           released: false,
+          runningRecovery: opts.runningRecovery,
+          onlyIfRunning: opts.onlyIfRunning,
         };
-        if (opts?.onStatus !== undefined) {
+        if (opts.onStatus !== undefined) {
           created.statusListeners.add(opts.onStatus);
         }
         inFlightWakes.set(boxId, created);
@@ -6444,7 +7036,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             );
           }
         }
-        return { entry: created, listener: opts?.onStatus };
+        return { entry: created, listener: opts.onStatus };
       }),
       (handle) =>
         Effect.gen(function* () {
@@ -6463,6 +7055,192 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
         }),
     );
+  };
+
+  const rebootstrapRunningBox = Effect.fn("T4SessionBoxManager.rebootstrapRunningBox")(function* (
+    box: T4SessionBoxRow,
+    _target: SessionBoxTarget,
+    opts?: {
+      readonly touchActivity?: boolean;
+      readonly observedGeneration?: number;
+      readonly onStatus?: ((status: string) => Effect.Effect<void>) | undefined;
+      readonly onlyIfRunning?: boolean;
+    },
+  ): Effect.fn.Return<ReadySessionBox, T4SessionBoxError> {
+    const observedGeneration =
+      opts?.observedGeneration ?? verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
+    const touch = opts?.touchActivity ?? false;
+    const onlyIfRunning = opts?.onlyIfRunning ?? true;
+    const ready = yield* enqueueOrJoinBoxWake(box, {
+      touchActivity: touch,
+      onStatus: opts?.onStatus,
+      runningRecovery: { kind: "rebootstrap", observedGeneration },
+      onlyIfRunning,
+    });
+    // If we joined a prior wake that completed before our observed reboot, run one fresh re-bootstrap.
+    const currentGen = verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
+    if (currentGen <= observedGeneration) {
+      const freshBox = (yield* getBoxById(box.boxId)) ?? ready.box;
+      if (!onlyIfRunning || freshBox.state === "running") {
+        return yield* enqueueOrJoinBoxWake(freshBox, {
+          touchActivity: touch,
+          onStatus: opts?.onStatus,
+          runningRecovery: { kind: "rebootstrap", observedGeneration },
+          onlyIfRunning,
+        });
+      }
+    }
+    return ready;
+  });
+
+  const recoverUnbootstrappedRunningBox = Effect.fn(
+    "T4SessionBoxManager.recoverUnbootstrappedRunningBox",
+  )(function* (
+    boxId: string,
+    opts: { readonly observedGeneration: number; readonly touchActivity: boolean },
+  ): Effect.fn.Return<ReadySessionBox | null, T4SessionBoxError> {
+    const box = yield* getBoxById(boxId);
+    if (box === null || box.state !== "running") return null;
+    const target = buildTarget(box);
+    if (target === null) return null;
+
+    const currentVerified = verifiedBootstrapByBox.get(boxId);
+    if (
+      currentVerified !== undefined &&
+      box.instanceId !== null &&
+      currentVerified.instanceId === box.instanceId &&
+      currentVerified.generation > opts.observedGeneration
+    ) {
+      if (opts.touchActivity) yield* touchActivity(box.boxId);
+      const fresh = (yield* getBoxById(box.boxId)) ?? box;
+      return { box: fresh, target };
+    }
+
+    if (currentVerified === undefined || currentVerified.generation <= opts.observedGeneration) {
+      verifiedBootstrapByBox.delete(boxId);
+    }
+
+    yield* Effect.logWarning(
+      "t4 session box received 412 box_not_bootstrapped; re-bootstrapping running box and retrying once",
+      { boxId: box.boxId, instanceId: box.instanceId },
+    );
+
+    return yield* rebootstrapRunningBox(box, target, {
+      touchActivity: opts.touchActivity,
+      observedGeneration: opts.observedGeneration,
+      onlyIfRunning: true,
+    });
+  });
+
+  const ensureBoxReady: T4SessionBoxManager["Service"]["ensureBoxReady"] = Effect.fn(
+    "T4SessionBoxManager.ensureBoxReady",
+  )(function* (threadOrBoxId, opts) {
+    const shouldTouch = opts?.touchActivity !== false;
+    const initial = (yield* getBoxById(threadOrBoxId)) ?? (yield* getBoxForThread(threadOrBoxId));
+    if (initial === null) {
+      return yield* new T4SessionBoxError({
+        operation: "ensure-ready",
+        threadId: threadOrBoxId,
+        reason: "no session box found for thread or box id",
+      });
+    }
+
+    if (initial.state === "terminated") {
+      return yield* new T4SessionBoxError({
+        operation: "ensure-ready",
+        boxId: initial.boxId,
+        reason: "session box is terminated",
+      });
+    }
+
+    let runningRecovery: RunningRecoveryHint | null = null;
+
+    // Fast path (<5ms): already running, not stopping, no wake in flight, and verified within 15s.
+    if (
+      initial.state === "running" &&
+      !stoppingBoxes.has(initial.boxId) &&
+      !inFlightWakes.has(initial.boxId)
+    ) {
+      const fastTarget = buildTarget(initial);
+      if (fastTarget !== null) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const prev = verifiedBootstrapByBox.get(initial.boxId);
+        if (
+          prev !== undefined &&
+          initial.instanceId !== null &&
+          prev.instanceId === initial.instanceId &&
+          nowMs - prev.verifiedAtMs < VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS
+        ) {
+          if (shouldTouch) yield* touchActivity(initial.boxId);
+          return { box: initial, target: fastTarget };
+        }
+
+        const healthAttempt = yield* Effect.tryPromise({
+          try: () => agentHealth(fastTarget, FAST_PATH_HEALTH_TIMEOUT_MS),
+          catch: (cause) =>
+            new T4SessionBoxError({
+              operation: "health-check",
+              boxId: initial.boxId,
+              reason: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
+        }).pipe(
+          Effect.map((health) => ({ ok: true as const, health })),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+        );
+
+        if (healthAttempt.ok && healthAttempt.health.ok) {
+          if (!isHealthUnbootstrapped(healthAttempt.health, prev, initial.instanceId)) {
+            yield* recordVerifiedBootstrap(initial.boxId, initial.instanceId, healthAttempt.health);
+            if (!stoppingBoxes.has(initial.boxId) && !inFlightWakes.has(initial.boxId)) {
+              if (shouldTouch) yield* touchActivity(initial.boxId);
+              return { box: initial, target: fastTarget };
+            }
+          } else {
+            yield* Effect.logWarning(
+              "t4 session box health indicates reboot or unbootstrapped state; re-bootstrapping",
+              {
+                boxId: initial.boxId,
+                instanceId: initial.instanceId,
+                bootstrapped: healthAttempt.health.bootstrapped,
+                bootId: healthAttempt.health.bootId ?? null,
+                prevBootId: prev?.bootId ?? null,
+                uptimeMs: healthAttempt.health.uptimeMs,
+                prevUptimeMs: prev?.uptimeMs ?? null,
+                codexLoginEqualAt: healthAttempt.health.codexLoginEqualAt ?? null,
+              },
+            );
+            return yield* rebootstrapRunningBox(initial, fastTarget, {
+              touchActivity: shouldTouch,
+              observedGeneration: prev?.generation ?? 0,
+              onStatus: opts?.onStatus,
+              onlyIfRunning: false,
+            });
+          }
+        } else {
+          yield* Effect.logWarning(
+            "t4 session box fast-path /health failed on running box; falling through to wake recovery",
+            {
+              boxId: initial.boxId,
+              instanceId: initial.instanceId,
+              reason: healthAttempt.ok ? "health ok=false" : healthAttempt.err.reason,
+            },
+          );
+          verifiedBootstrapByBox.delete(initial.boxId);
+          runningRecovery = {
+            kind: "health_failed",
+            observedGeneration: prev?.generation ?? 0,
+          };
+        }
+      }
+    }
+
+    return yield* enqueueOrJoinBoxWake(initial, {
+      touchActivity: shouldTouch,
+      onStatus: opts?.onStatus,
+      runningRecovery,
+      onlyIfRunning: false,
+    });
   });
 
   const provisionBoxForThread: T4SessionBoxManager["Service"]["provisionBoxForThread"] = Effect.fn(
@@ -7111,29 +7889,68 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             }
 
             yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
+            verifiedBootstrapByBox.delete(box.boxId);
             clearStagedUploadCacheForBox(box.boxId);
+
+            const latestPreUpdate = (yield* getBoxById(box.boxId)) ?? box;
+            // Hibernate only if this emergency export succeeded fresh and passes fail-closed check;
+            // on failure preserve instanceId so GC keeps the stopped spot EBS volume and wake restarts it.
+            const canHibernate =
+              emergencyExportOk && verifySnapshotSafeForHibernation(latestPreUpdate).safe;
+            if (canHibernate && latestPreUpdate.instanceId) {
+              // Cancel persistent `sir-*` Spot request and terminate old EC2 before clearing instanceId
+              // so AWS Spot cannot auto-restart zombie copies 70s later.
+              yield* Effect.tryPromise({
+                try: () =>
+                  awsDriver.terminate({
+                    boxId: box.boxId,
+                    instanceId: latestPreUpdate.instanceId!,
+                  }),
+                catch: (cause) =>
+                  new T4SessionBoxError({
+                    operation: "spot-reclaim-terminate",
+                    boxId: box.boxId,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                    cause,
+                  }),
+              }).pipe(
+                Effect.tapError((cause) =>
+                  Effect.logWarning(
+                    "t4 session box spot_reclaim terminate failed (continuing hibernation)",
+                    {
+                      boxId: box.boxId,
+                      instanceId: latestPreUpdate.instanceId,
+                      cause,
+                    },
+                  ),
+                ),
+                Effect.ignore,
+              );
+            }
 
             const updated = yield* withBoxMetaLock(
               box.boxId,
               Effect.gen(function* () {
-                const latest = (yield* getBoxById(box.boxId)) ?? box;
-                // Hibernate only if this emergency export succeeded fresh and passes fail-closed check;
-                // on failure preserve instanceId so GC keeps the stopped spot EBS volume and wake restarts it.
-                const canHibernate =
-                  emergencyExportOk && verifySnapshotSafeForHibernation(latest).safe;
+                const latest = (yield* getBoxById(box.boxId)) ?? latestPreUpdate;
                 const nextState: SessionBoxState = canHibernate ? "hibernated" : "stopped";
                 const finalError = canHibernate ? errorDetail : "spot_reclaim_snapshot_failed";
                 const finalNow = yield* nowIso;
-                const pendingResumePatch =
-                  activeThreadIds.length > 0
-                    ? {
-                        sessionMetadataJson: mergePendingSpotReclaimResume(
-                          latest.sessionMetadataJson,
-                          latest.threadId,
-                          { at: now, threadIds: activeThreadIds },
-                        ),
-                      }
-                    : {};
+                let nextMetaJson = latest.sessionMetadataJson ?? null;
+                let metaChanged = false;
+                if (activeThreadIds.length > 0) {
+                  nextMetaJson = mergePendingSpotReclaimResume(nextMetaJson, latest.threadId, {
+                    at: now,
+                    threadIds: activeThreadIds,
+                  });
+                  metaChanged = true;
+                }
+                if (!canHibernate) {
+                  nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latest.threadId, true);
+                  metaChanged = true;
+                } else if (parseSessionMetadataJson(nextMetaJson).needsOnDemandMigration === true) {
+                  nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latest.threadId, false);
+                  metaChanged = true;
+                }
                 return yield* store
                   .updateBox(box.boxId, {
                     pricingMode: "on-demand",
@@ -7142,7 +7959,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     privateIp: null,
                     directEndpoint: null,
                     ...(canHibernate ? { hibernatedAt: finalNow } : { stoppedAt: finalNow }),
-                    ...pendingResumePatch,
+                    ...(metaChanged ? { sessionMetadataJson: nextMetaJson } : {}),
                     error: finalError,
                     updatedAt: finalNow,
                   })
@@ -7160,6 +7977,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
 
         // idle_poweroff: box powered itself down safely.
+        verifiedBootstrapByBox.delete(box.boxId);
         if (box.state === "terminated" || box.state === "hibernated") {
           return { ok: true, box } as const;
         }
@@ -7354,6 +8172,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ? ((yield* getBoxById(boxOrId)) ?? (yield* getBoxForThread(boxOrId)))
         : boxOrId;
     if (box === null || box.state === "terminated") return null;
+    if (wakeIfStopped) {
+      return yield* ensureBoxReady(box.boxId, { touchActivity: shouldTouchActivity });
+    }
     if (box.state === "running" && !stoppingBoxes.has(box.boxId)) {
       const target = buildTarget(box);
       if (target !== null) {
@@ -7361,8 +8182,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return { box, target };
       }
     }
-    if (!wakeIfStopped) return null;
-    return yield* ensureBoxReady(box.boxId, { touchActivity: shouldTouchActivity });
+    return null;
   });
 
   const runCommand: T4SessionBoxManager["Service"]["runCommand"] = Effect.fn(
@@ -7372,10 +8192,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const shouldTouch = input.touchActivity ?? wakeIfStopped;
     const ready = yield* resolveTargetForOperation(boxIdOrThreadId, wakeIfStopped, shouldTouch);
     if (ready === null) return null;
-    return yield* withActiveRef(
-      ready.box.boxId,
+    const observedGeneration = verifiedBootstrapByBox.get(ready.box.boxId)?.generation ?? 0;
+    const runOnce = (target: SessionBoxTarget) =>
       Effect.tryPromise({
-        try: () => runRemoteCommand(ready.target, input),
+        try: () => runRemoteCommand(target, input),
         catch: (cause) =>
           new T4SessionBoxError({
             operation: "run-command",
@@ -7383,7 +8203,31 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             reason: cause instanceof Error ? cause.message : String(cause),
             cause,
           }),
-      }),
+      });
+    return yield* withActiveRef(
+      ready.box.boxId,
+      runOnce(ready.target).pipe(
+        Effect.catchIf(
+          (err) => isBoxNotBootstrappedError(err),
+          (err) =>
+            Effect.gen(function* () {
+              const recovered = yield* recoverUnbootstrappedRunningBox(ready.box.boxId, {
+                observedGeneration,
+                touchActivity: shouldTouch,
+              }).pipe(
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4 session box 412 recovery before runCommand retry failed", {
+                    boxId: ready.box.boxId,
+                    cause,
+                  }),
+                ),
+                Effect.orElseSucceed(() => null),
+              );
+              if (recovered === null) return yield* err;
+              return yield* runOnce(recovered.target);
+            }),
+        ),
+      ),
     );
   });
 
@@ -8250,6 +9094,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     sig,
   ) => {
     const boxId = ready.box.boxId;
+    const observedGeneration = verifiedBootstrapByBox.get(boxId)?.generation ?? 0;
     const release = acquireActiveRefSync(boxId);
     touchActivityFireAndForget(boxId);
     let cleaned = false;
@@ -8261,7 +9106,27 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     };
     let child: ReturnType<typeof spawnRemoteNodeChildProcess>;
     try {
-      child = spawnRemoteNodeChildProcess(ready.target, req, sig);
+      child = spawnRemoteNodeChildProcess(ready.target, req, sig, {
+        onNotBootstrapped: async () => {
+          if (sig?.aborted) return null;
+          const recovered = await runEffectToPromise(
+            recoverUnbootstrappedRunningBox(boxId, {
+              observedGeneration,
+              touchActivity: true,
+            }).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning(
+                  "t4 session box 412 recovery before spawnNodeChildProcess retry failed",
+                  { boxId, cause },
+                ),
+              ),
+              Effect.orElseSucceed(() => null),
+            ),
+          );
+          if (sig?.aborted) return null;
+          return recovered?.target ?? null;
+        },
+      });
     } catch (err) {
       onDone();
       throw err;
@@ -8275,6 +9140,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     "T4SessionBoxManager.spawnEffectHandle",
   )(function* (ready, req, opts) {
     const boxId = ready.box.boxId;
+    const observedGeneration = verifiedBootstrapByBox.get(boxId)?.generation ?? 0;
     const shouldTouch = (opts?.touchActivity ?? req.touchActivity) !== false;
     const { touchActivity: _ignoredTouch, ...spawnReq } = req;
     const scope = yield* Scope.Scope;
@@ -8289,6 +9155,26 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     });
 
     const handle = yield* spawnRemoteEffectHandle(ready.target, spawnReq).pipe(
+      Effect.catchIf(
+        (err) => isBoxNotBootstrappedError(err),
+        (err) =>
+          Effect.gen(function* () {
+            const recovered = yield* recoverUnbootstrappedRunningBox(boxId, {
+              observedGeneration,
+              touchActivity: shouldTouch,
+            }).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning(
+                  "t4 session box 412 recovery before spawnEffectHandle retry failed",
+                  { boxId, cause },
+                ),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+            if (recovered === null) return yield* err;
+            return yield* spawnRemoteEffectHandle(recovered.target, spawnReq);
+          }),
+      ),
       Effect.tapError(() => releaseAndTouch),
       Effect.onInterrupt(() => releaseAndTouch),
     );
@@ -8302,6 +9188,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     "T4SessionBoxManager.spawnPtyProcess",
   )(function* (ready, input) {
     const boxId = ready.box.boxId;
+    const observedGeneration = verifiedBootstrapByBox.get(boxId)?.generation ?? 0;
     // Hold an active ref only across the spawn handshake so stopping races cannot slip in before tracking.
     const releaseSpawnRef = acquireActiveRefSync(boxId);
     return yield* Effect.gen(function* () {
@@ -8309,7 +9196,28 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       lastPtyActivityTouchMs.set(boxId, spawnTouchMs);
       yield* touchActivity(boxId);
 
-      const rawPty = yield* spawnRemotePtyProcess(ready.target, input);
+      const rawPty = yield* spawnRemotePtyProcess(ready.target, input).pipe(
+        Effect.catchIf(
+          (err) => isBoxNotBootstrappedError(err),
+          (err) =>
+            Effect.gen(function* () {
+              const recovered = yield* recoverUnbootstrappedRunningBox(boxId, {
+                observedGeneration,
+                touchActivity: true,
+              }).pipe(
+                Effect.tapError((cause) =>
+                  Effect.logWarning(
+                    "t4 session box 412 recovery before spawnPtyProcess retry failed",
+                    { boxId, cause },
+                  ),
+                ),
+                Effect.orElseSucceed(() => null),
+              );
+              if (recovered === null) return yield* err;
+              return yield* spawnRemotePtyProcess(recovered.target, input);
+            }),
+        ),
+      );
 
       let exited = false;
       let resolveExited!: () => void;

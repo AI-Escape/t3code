@@ -5883,6 +5883,895 @@ if (op === "launch") {
   );
 
   it.effect(
+    "detects reboots across fast-path TTL expiry, new/legacy AMI health signals, bootId rotation, and uptime regression while coalescing concurrent re-bootstraps without overwriting EBS snapshot",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const clientDir = NodePath.join(f.tmp, "client");
+        NodeFS.mkdirSync(clientDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(clientDir, "AGENTS.md"), "# Client Rules\n", "utf8");
+        const defaultsDir = NodePath.join(f.tmp, "defaults");
+        NodeFS.mkdirSync(defaultsDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(defaultsDir, "gitconfig"), "[user]\nname=t4\n", "utf8");
+        const ramSecretsDir = NodePath.join(f.tmp, "ram-secrets");
+        NodeFS.mkdirSync(ramSecretsDir, { recursive: true });
+        const aiProxyTokenFile = NodePath.join(ramSecretsDir, "ai-proxy.token");
+        NodeFS.writeFileSync(aiProxyTokenFile, "tok-v1", "utf8");
+        NodeFS.writeFileSync(NodePath.join(ramSecretsDir, "gen"), "gen-1", "utf8");
+
+        const snapPath = NodePath.join(f.snapshotDir, "box-reboot.tar.zst");
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        const snapBytes = Buffer.from("older-snapshot-must-not-overwrite-ebs", "utf8");
+        NodeFS.writeFileSync(snapPath, snapBytes);
+        const snapSha = NodeCrypto.createHash("sha256").update(snapBytes).digest("hex");
+
+        const localNativeAttach = NodePath.join(f.tmp, "inbound-shot.png");
+        NodeFS.writeFileSync(localNativeAttach, "png-bytes-survive-reboot");
+        const localGeneralArtifact = NodePath.join(f.homeDir, "artifacts", "AI-770", "notes.md");
+        NodeFS.mkdirSync(NodePath.dirname(localGeneralArtifact), { recursive: true });
+        NodeFS.writeFileSync(localGeneralArtifact, "control-plane-v1");
+
+        const agentRoot = NodePath.join(f.tmp, "agent-reboot");
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-reboot",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: agentRoot,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-reboot", agent);
+
+        const layer = buildManagerLayer(f, {
+          clientDir,
+          env: {
+            T4_DEFAULTS_DIR: defaultsDir,
+            T4_SECRETS_DIR: ramSecretsDir,
+            T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile,
+          },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // Seed a hibernated box with snapshot so initial wake hydrates once, then later re-bootstraps NEVER send snapshotB64.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-reboot",
+              threadId: "t-reboot",
+              worktreePath: "/t3/worktrees/reboot",
+              branch: "fix/ai-770-reboot",
+              instanceId: null,
+              privateIp: null,
+              directEndpoint: null,
+              state: "hibernated",
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const initialReady = yield* mgr.ensureBoxReady("box-reboot");
+          expect(initialReady.box.state).toBe("running");
+          expect(agent.state.bootstraps).toHaveLength(1);
+          expect(agent.state.bootstraps[0]?.snapshotB64).toBe(snapBytes.toString("base64"));
+
+          // Stage a native attachment (/tmp/t3-attachments) and general artifact on intact EBS.
+          const stagedMap = yield* mgr.stageInboundAttachments("t-reboot", [localNativeAttach]);
+          const remoteAttach = stagedMap.get(localNativeAttach)!;
+          expect(remoteAttach).toContain("/tmp/t3-attachments/box-reboot/");
+          const boxGeneralFile = NodePath.join(agentRoot, localGeneralArtifact.replace(/^\/+/, ""));
+          NodeFS.mkdirSync(NodePath.dirname(boxGeneralFile), { recursive: true });
+          NodeFS.writeFileSync(boxGeneralFile, "newer-ebs-edit-must-survive");
+          yield* mgr.stageReferencedArtifacts("t-reboot", [`See ${localGeneralArtifact}`]);
+
+          // 1. Within 15s TTL: fast path returns with ZERO /health or /bootstrap calls.
+          const healthBeforeFast = agent.state.healthCalls;
+          yield* TestClock.adjust("5 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.healthCalls).toBe(healthBeforeFast);
+          expect(agent.state.bootstraps).toHaveLength(1);
+
+          // 2. Past 15s TTL on healthy bootstrapped box: runs 1 /health check, ZERO /bootstrap.
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.healthCalls).toBe(healthBeforeFast + 1);
+          expect(agent.state.bootstraps).toHaveLength(1);
+
+          // 3. New AMI reboot signal (bootstrapped=false + rotated bootId + uptimeMs reset):
+          //    3 concurrent ensureBoxReady calls coalesce into ONE re-bootstrap with NO snapshotB64.
+          NodeFS.writeFileSync(aiProxyTokenFile, "tok-v2", "utf8");
+          agent.simulateReboot();
+          expect(
+            NodeFS.existsSync(NodePath.join(agentRoot, remoteAttach.replace(/^\/+/, ""))),
+          ).toBe(false);
+          yield* TestClock.adjust("16 seconds");
+          const [r1, r2, r3] = yield* Effect.all(
+            [
+              mgr.ensureBoxReady("box-reboot"),
+              mgr.ensureBoxReady("box-reboot"),
+              mgr.ensureBoxReady("box-reboot"),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(r1.box.state).toBe("running");
+          expect(r2.box.state).toBe("running");
+          expect(r3.box.state).toBe("running");
+          expect(agent.state.bootstraps).toHaveLength(2);
+          const reBoot = agent.state.bootstraps[1]!;
+          expect(reBoot.snapshotB64).toBeUndefined();
+          expect(reBoot.artifactsBundleB64).toBeUndefined();
+          expect(reBoot.secrets?.["ai-proxy.token"]).toBe("tok-v2");
+          expect(reBoot.defaultsHash).toBeTruthy();
+          expect(reBoot.clientBundleB64).toBeTruthy();
+          expect(reBoot.devPortRange).toBe("10400-10401");
+          expect(reBoot.env?.T4_BOX_ID).toBe("box-reboot");
+          // Wiped /tmp/t3-attachments restored; intact EBS general artifact untouched.
+          expect(
+            NodeFS.readFileSync(NodePath.join(agentRoot, remoteAttach.replace(/^\/+/, "")), "utf8"),
+          ).toBe("png-bytes-survive-reboot");
+          expect(NodeFS.readFileSync(boxGeneralFile, "utf8")).toBe("newer-ebs-edit-must-survive");
+
+          // 4. Pre-upgrade AMI signal: bootstrapped===undefined && codexLoginEqualAt===null triggers re-bootstrap.
+          agent.state.omitBootstrappedHealthFields = true;
+          agent.state.codexLoginEqualAt = null;
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(3);
+          expect(agent.state.bootstraps[2]?.snapshotB64).toBeUndefined();
+
+          // 5. Kernel reboot via bootId rotation alone (even if bootstrapped stays true).
+          agent.state.omitBootstrappedHealthFields = false;
+          agent.state.uptimeMs = 80_000;
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(3);
+          agent.state.bootId = NodeCrypto.randomUUID();
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(4);
+          expect(agent.state.bootstraps[3]?.snapshotB64).toBeUndefined();
+
+          // 6. Uptime regression alone (>10s drop) triggers re-bootstrap even on legacy AMI with non-null codexLoginEqualAt.
+          agent.state.omitBootstrappedHealthFields = true;
+          agent.state.uptimeMs = 90_000;
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(4);
+          agent.state.uptimeMs = 5_000;
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(5);
+          expect(agent.state.bootstraps[4]?.snapshotB64).toBeUndefined();
+
+          // 7. Legacy AMI whose post-bootstrap /health keeps codexLoginEqualAt=null (no Codex accounts
+          //    or agent restart skipping unchanged auth): re-bootstraps once on transition to null,
+          //    then does NOT loop-rebootstrap across repeated 16s TTL expiries, yet still catches real reboots via uptime drop.
+          agent.state.omitBootstrappedHealthFields = true;
+          agent.state.keepNullCodexLoginEqualAt = true;
+          agent.state.codexLoginEqualAt = null;
+          agent.state.uptimeMs = 90_000;
+          const observedCounts: Array<number> = [];
+          for (let i = 0; i < 5; i += 1) {
+            yield* TestClock.adjust("16 seconds");
+            yield* mgr.ensureBoxReady("box-reboot");
+            observedCounts.push(agent.state.bootstraps.length);
+          }
+          expect(observedCounts).toEqual([6, 6, 6, 6, 6]);
+          // Actual reboot drops uptimeMs -> re-bootstraps once and stabilizes again.
+          agent.state.uptimeMs = 100;
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(7);
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-reboot");
+          expect(agent.state.bootstraps).toHaveLength(7);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "recovers automatically from HTTP 412 box_not_bootstrapped inside the 15s fast-path window across runCommand, spawnNodeChildProcess, spawnEffectHandle, spawnPtyProcess, and broadcastSecrets",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-412-rec",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-412-rec"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-412-rec", agent);
+
+        const layer = buildManagerLayer(f);
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const t0Iso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-412-rec",
+              threadId: "t-412-rec",
+              worktreePath: "/t3/worktrees/412-rec",
+              instanceId: "i-412-rec",
+              privateIp: "172.31.10.42",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: t0Iso,
+              createdAt: t0Iso,
+              updatedAt: t0Iso,
+            }),
+          );
+
+          // Initial verify populates 15s fast-path cache.
+          const ready = yield* mgr.ensureBoxReady("box-412-rec");
+          expect(agent.state.bootstraps).toHaveLength(1);
+
+          // 1. Reboot inside 15s cache window -> runCommand (touchActivity: false) recovers via 412 without bumping lastActiveAt.
+          yield* TestClock.adjust("4 seconds");
+          agent.simulateReboot();
+          const cmdRes = yield* mgr.runCommand("box-412-rec", {
+            command: "sh",
+            args: ["-c", "echo cmd-after-412"],
+            cwd: "/t3/worktrees/412-rec",
+            cgroup: "work",
+            touchActivity: false,
+          });
+          expect(cmdRes?.code).toBe(0);
+          expect(cmdRes?.stdout.trim()).toBe("cmd-after-412");
+          expect(agent.state.bootstraps).toHaveLength(2);
+          expect(agent.state.bootstraps[1]?.snapshotB64).toBeUndefined();
+          expect((yield* store.getByBoxId("box-412-rec"))?.lastActiveAt).toBe(t0Iso);
+
+          // 2. Reboot inside 15s cache window -> spawnNodeChildProcess (Claude path) recovers via 412 and flushes buffered stdin.
+          yield* TestClock.adjust("2 seconds");
+          agent.simulateReboot();
+          const nodeChild = mgr.spawnNodeChildProcess(ready, {
+            command: "sh",
+            args: ["-c", "read line; echo claude:$line"],
+            cwd: "/t3/worktrees/412-rec",
+            cgroup: "ai-cli",
+          });
+          nodeChild.stdin.end("prompt-ok\n");
+          const nodeOut = yield* Effect.promise(
+            () =>
+              new Promise<{ readonly stdout: string; readonly code: number | null }>(
+                (resolve, reject) => {
+                  let buf = "";
+                  nodeChild.stdout.on("data", (c: Buffer) => {
+                    buf += c.toString("utf8");
+                  });
+                  nodeChild.once("error", reject);
+                  nodeChild.once("exit", (code) => resolve({ stdout: buf.trim(), code }));
+                },
+              ),
+          );
+          expect(nodeOut).toEqual({ stdout: "claude:prompt-ok", code: 0 });
+          expect(agent.state.bootstraps).toHaveLength(3);
+
+          // 3. Reboot inside 15s cache window -> spawnEffectHandle (Codex/Antigravity/Git path) recovers via 412.
+          yield* TestClock.adjust("2 seconds");
+          agent.simulateReboot();
+          const effOut = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* mgr.spawnEffectHandle(ready, {
+                command: "sh",
+                args: ["-c", "echo effect-after-412"],
+                cwd: "/t3/worktrees/412-rec",
+                cgroup: "ai-cli",
+              });
+              const chunks = yield* Stream.runCollect(handle.stdout);
+              const code = yield* handle.exitCode;
+              return {
+                text: Buffer.concat([...chunks])
+                  .toString("utf8")
+                  .trim(),
+                code,
+              };
+            }),
+          );
+          expect(effOut).toEqual({ text: "effect-after-412", code: 0 });
+          expect(agent.state.bootstraps).toHaveLength(4);
+
+          // 4. Reboot inside 15s cache window -> spawnPtyProcess recovers via 412.
+          yield* TestClock.adjust("2 seconds");
+          agent.simulateReboot();
+          const pty = yield* mgr.spawnPtyProcess(ready, {
+            shell: "/bin/sh",
+            args: ["-c", "echo pty-after-412"],
+            cwd: "/t3/worktrees/412-rec",
+            cols: 80,
+            rows: 24,
+            env: {},
+          });
+          const ptyOut = yield* Effect.promise(
+            () =>
+              new Promise<{ readonly out: string; readonly exitCode: number }>((resolve) => {
+                let out = "";
+                pty.onData((d) => {
+                  out += d;
+                });
+                pty.onExit((ev) => resolve({ out: out.trim(), exitCode: ev.exitCode }));
+              }),
+          );
+          expect(ptyOut).toEqual({ out: "pty-after-412", exitCode: 0 });
+          expect(agent.state.bootstraps).toHaveLength(5);
+
+          // 5. Reboot inside 15s cache window -> broadcastSecretsToRunningBoxes recovers via 412 without touching lastActiveAt.
+          const lastActiveBeforeBroadcast = (yield* store.getByBoxId("box-412-rec"))!.lastActiveAt;
+          yield* TestClock.adjust("3 seconds");
+          agent.state.rejectSecretsSyncWhenUnbootstrapped = true;
+          agent.simulateReboot();
+          const delivered = yield* mgr.broadcastSecretsToRunningBoxes({
+            antigravityToken: "fresh-ag-token",
+          });
+          expect(delivered).toBe(1);
+          expect(agent.state.bootstraps).toHaveLength(6);
+          expect(agent.state.secretSyncs.at(-1)?.antigravityToken).toBe("fresh-ag-token");
+          expect((yield* store.getByBoxId("box-412-rec"))?.lastActiveAt).toBe(
+            lastActiveBeforeBroadcast,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "recovers running boxes whose /health fails across stopped, running/pending, terminated+safe-snapshot, and terminated+unsafe fail-closed EC2 states",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const describeStateByBox = new Map<
+          string,
+          { readonly state: string; readonly privateIp?: string | null }
+        >();
+        const origDescribe = f.awsDriver.describe;
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            return describeStateByBox.get(input.boxId) ?? origDescribe(input);
+          },
+        };
+
+        const agentStoppedWake = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-hf-stopped",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-hf-stopped"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-hf-stopped", agentStoppedWake);
+
+        const agentPending = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-hf-pending",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-hf-pending"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-hf-pending", agentPending);
+
+        const agentReplaced = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-hf-term-safe",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-hf-term-safe"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-hf-term-safe", agentReplaced);
+
+        // Grab an unused closed local port so initial /health fails deterministically with ECONNREFUSED.
+        const deadAgent = yield* Effect.promise(() =>
+          startMockSessionAgent({
+            boxId: "dead-port",
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, "dead-port"),
+          }),
+        );
+        const deadUrl = deadAgent.url;
+        yield* Effect.promise(() => deadAgent.close());
+
+        const snapSafePath = NodePath.join(f.snapshotDir, "box-hf-term-safe.tar.zst");
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        const snapSafeBytes = Buffer.from("verified-safe-snapshot-bytes", "utf8");
+        NodeFS.writeFileSync(snapSafePath, snapSafeBytes);
+        const snapSafeSha = NodeCrypto.createHash("sha256").update(snapSafeBytes).digest("hex");
+
+        const layer = buildManagerLayer(f, { awsDriver: customAwsDriver });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // (a) EC2 stopped externally -> awsDriver.start + wait /health + bootstrap (NO snapshotB64).
+          describeStateByBox.set("box-hf-stopped", { state: "stopped", privateIp: "172.31.10.20" });
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-hf-stopped",
+              threadId: "t-hf-stopped",
+              worktreePath: "/t3/worktrees/hf-stopped",
+              instanceId: "i-hf-stopped",
+              privateIp: "172.31.10.20",
+              directEndpoint: deadUrl,
+              snapshotPath: snapSafePath,
+              snapshotSha256: snapSafeSha,
+              snapshotCreatedAt: nowIso,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyStopped = yield* mgr.ensureBoxReady("box-hf-stopped");
+          expect(readyStopped.box.state).toBe("running");
+          expect(readyStopped.box.instanceId).toBe("i-hf-stopped");
+          expect(f.awsCalls.some((c) => c.op === "start" && c.boxId === "box-hf-stopped")).toBe(
+            true,
+          );
+          expect(f.awsCalls.some((c) => c.op === "launch" && c.boxId === "box-hf-stopped")).toBe(
+            false,
+          );
+          expect(agentStoppedWake.state.bootstraps).toHaveLength(1);
+          expect(agentStoppedWake.state.bootstraps[0]?.snapshotB64).toBeUndefined();
+
+          // (b) EC2 running/pending (rebooting) -> no start/launch, waits for /health + re-bootstraps (NO snapshotB64).
+          //     Simulate transient /health failure (auth fail on first probe, then clears on describe).
+          agentPending.state.failAuth = true;
+          describeStateByBox.set("box-hf-pending", { state: "pending", privateIp: "172.31.10.88" });
+          const origDescribeInner = customAwsDriver.describe;
+          const pendingClearDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+            ...customAwsDriver,
+            describe: async (input) => {
+              if (input.boxId === "box-hf-pending") {
+                agentPending.state.failAuth = false;
+              }
+              return origDescribeInner(input);
+            },
+          };
+          yield* Effect.gen(function* () {
+            const pStore = yield* T4SessionBoxStore.T4SessionBoxStore;
+            const pMgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+            yield* pStore.upsertBox(
+              makeBoxRow({
+                boxId: "box-hf-pending",
+                threadId: "t-hf-pending",
+                worktreePath: "/t3/worktrees/hf-pending",
+                instanceId: "i-hf-pending",
+                privateIp: "172.31.10.20",
+                directEndpoint: agentPending.url,
+                state: "running",
+                lastActiveAt: nowIso,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+            );
+            const readyPending = yield* pMgr.ensureBoxReady("box-hf-pending");
+            expect(readyPending.box.state).toBe("running");
+            expect(readyPending.box.privateIp).toBe("172.31.10.88");
+            expect(f.awsCalls.some((c) => c.op === "start" && c.boxId === "box-hf-pending")).toBe(
+              false,
+            );
+            expect(f.awsCalls.some((c) => c.op === "launch" && c.boxId === "box-hf-pending")).toBe(
+              false,
+            );
+            expect(agentPending.state.bootstraps).toHaveLength(1);
+            expect(agentPending.state.bootstraps[0]?.snapshotB64).toBeUndefined();
+          }).pipe(Effect.provide(buildManagerLayer(f, { awsDriver: pendingClearDriver })));
+
+          // (c) EC2 terminated + safe snapshot -> launches replacement & hydrates snapshot.
+          describeStateByBox.set("box-hf-term-safe", { state: "terminated", privateIp: null });
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-hf-term-safe",
+              threadId: "t-hf-term-safe",
+              worktreePath: "/t3/worktrees/hf-term-safe",
+              instanceId: "i-hf-dead",
+              privateIp: "172.31.10.20",
+              directEndpoint: deadUrl,
+              pricingMode: "on-demand",
+              snapshotPath: snapSafePath,
+              snapshotSha256: snapSafeSha,
+              snapshotCreatedAt: nowIso,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const readyReplaced = yield* mgr.ensureBoxReady("box-hf-term-safe");
+          expect(readyReplaced.box.state).toBe("running");
+          expect(readyReplaced.box.instanceId).not.toBe("i-hf-dead");
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "launch" &&
+                c.boxId === "box-hf-term-safe" &&
+                c.pricingMode === "on-demand",
+            ),
+          ).toBe(true);
+          expect(agentReplaced.state.bootstraps).toHaveLength(1);
+          expect(agentReplaced.state.bootstraps[0]?.snapshotB64).toBe(
+            snapSafeBytes.toString("base64"),
+          );
+
+          // (d) EC2 gone + NO safe snapshot -> fails closed without launching an empty box.
+          describeStateByBox.set("box-hf-term-unsafe", { state: "gone", privateIp: null });
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-hf-term-unsafe",
+              threadId: "t-hf-term-unsafe",
+              worktreePath: "/t3/worktrees/hf-term-unsafe",
+              instanceId: "i-hf-unsafe",
+              privateIp: "172.31.10.20",
+              directEndpoint: deadUrl,
+              snapshotPath: null,
+              snapshotSha256: null,
+              snapshotCreatedAt: null,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const unsafeRes = yield* Effect.result(mgr.ensureBoxReady("box-hf-term-unsafe"));
+          expect(unsafeRes._tag).toBe("Failure");
+          expect(
+            f.awsCalls.some((c) => c.op === "launch" && c.boxId === "box-hf-term-unsafe"),
+          ).toBe(false);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "terminates persistent Spot on clean spot_reclaim, migrates spot_reclaim_snapshot_failed boxes to on-demand on next clean stop, and stops/hibernates ghost-running stopped boxes in reap",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const describeStateByInstance = new Map<string, string>();
+        let terminateShouldFailForBox: string | null = null;
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          stop: async (input) => {
+            describeStateByInstance.set(input.instanceId, "stopped");
+            await f.awsDriver.stop(input);
+          },
+          terminate: async (input) => {
+            f.awsCalls.push({
+              op: "terminate",
+              boxId: input.boxId,
+              instanceId: input.instanceId,
+            });
+            if (terminateShouldFailForBox === input.boxId) {
+              throw new Error("aws terminate transient error");
+            }
+            describeStateByInstance.set(input.instanceId, "terminated");
+          },
+          describe: async (input) => {
+            f.awsCalls.push({
+              op: "describe",
+              boxId: input.boxId,
+              instanceId: input.instanceId,
+            });
+            return {
+              state: describeStateByInstance.get(input.instanceId) ?? "stopped",
+              privateIp: "172.31.10.20",
+            };
+          },
+        };
+
+        const agentClean = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-term",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-term"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentTermErr = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-term-err",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-term-err"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        let failSnapshotForMig = true;
+        const agentMig = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-mig",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-mig"),
+              onBeforeSnapshotExport: async () => {
+                if (failSnapshotForMig) {
+                  throw new Error("emergency snapshot timed out");
+                }
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentMigOnDemand = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-spot-mig",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-spot-mig-od"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-spot-mig", agentMig);
+
+        const layer = buildManagerLayer(f, { awsDriver: customAwsDriver });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          // 1. Clean spot_reclaim calls awsDriver.terminate(instanceId) to cancel persistent sir-* BEFORE hibernating.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-term",
+              threadId: "t-spot-term",
+              worktreePath: "/t3/worktrees/spot-term",
+              instanceId: "i-sir-clean",
+              privateIp: "172.31.10.21",
+              directEndpoint: agentClean.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const cleanReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-term",
+            event: "spot_reclaim",
+            detail: "2m interruption",
+          });
+          expect(cleanReclaim.box?.state).toBe("hibernated");
+          expect(cleanReclaim.box?.instanceId).toBeNull();
+          expect(cleanReclaim.box?.pricingMode).toBe("on-demand");
+          expect(
+            f.awsCalls.filter((c) => c.op === "terminate" && c.boxId === "box-spot-term"),
+          ).toEqual([{ op: "terminate", boxId: "box-spot-term", instanceId: "i-sir-clean" }]);
+
+          // Best-effort terminate failure still completes hibernation cleanly.
+          terminateShouldFailForBox = "box-spot-term-err";
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-term-err",
+              threadId: "t-spot-term-err",
+              worktreePath: "/t3/worktrees/spot-term-err",
+              instanceId: "i-sir-err",
+              privateIp: "172.31.10.22",
+              directEndpoint: agentTermErr.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const errReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-term-err",
+            event: "spot_reclaim",
+            detail: "2m interruption",
+          });
+          terminateShouldFailForBox = null;
+          expect(errReclaim.box?.state).toBe("hibernated");
+          expect(errReclaim.box?.instanceId).toBeNull();
+
+          // 2. Failed spot_reclaim sets needsOnDemandMigration=true (preserved across metadata updates),
+          //    keeps instanceId for wake, then migrates to hibernated on-demand on next clean stopBox.
+          mgr.setThreadActivityChecker((tid) => Effect.succeed(tid === "t-spot-mig"));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-spot-mig",
+              threadId: "t-spot-mig",
+              worktreePath: "/t3/worktrees/spot-mig",
+              instanceId: "i-sir-mig",
+              privateIp: "172.31.10.23",
+              directEndpoint: agentMig.url,
+              pricingMode: "spot-first",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const failedReclaim = yield* mgr.recordBoxEvent({
+            boxId: "box-spot-mig",
+            event: "spot_reclaim",
+            detail: "2m interruption",
+          });
+          expect(failedReclaim.box?.state).toBe("stopped");
+          expect(failedReclaim.box?.instanceId).toBe("i-sir-mig");
+          expect(failedReclaim.box?.pricingMode).toBe("on-demand");
+          expect(failedReclaim.box?.error).toBe("spot_reclaim_snapshot_failed");
+          expect(f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-spot-mig")).toBe(
+            false,
+          );
+          const metaAfterFail = JSON.parse(
+            failedReclaim.box?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterFail.needsOnDemandMigration).toBe(true);
+          expect(metaAfterFail.pendingSpotReclaimResume?.threadIds).toEqual(["t-spot-mig"]);
+
+          // Preserved across setSessionMetadata and staged file persistence.
+          yield* mgr.setSessionMetadata("t-spot-mig", {
+            provider: "claude",
+            nativeSessionId: "sess-mig-1",
+          });
+          const metaAfterSet = JSON.parse(
+            (yield* store.getByBoxId("box-spot-mig"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(metaAfterSet.needsOnDemandMigration).toBe(true);
+
+          // 3. Reap catches ghost-running persistent Spot auto-restart while DB says stopped:
+          //    (a) Unsafe snapshot (spot_reclaim_snapshot_failed) -> calls awsDriver.stop, keeps EBS & instanceId.
+          describeStateByInstance.set("i-sir-mig", "running");
+          const reapGhostUnsafe = yield* mgr.reap();
+          expect(reapGhostUnsafe.stopped).toContain("box-spot-mig");
+          expect(reapGhostUnsafe.hibernated).not.toContain("box-spot-mig");
+          expect(
+            f.awsCalls.some(
+              (c) => c.op === "stop" && c.boxId === "box-spot-mig" && c.instanceId === "i-sir-mig",
+            ),
+          ).toBe(true);
+          expect((yield* store.getByBoxId("box-spot-mig"))?.instanceId).toBe("i-sir-mig");
+
+          // Wake starts the preserved instance (preserving un-snapshotted EBS work).
+          mgr.setThreadActivityChecker(() => Effect.succeed(false));
+          const wokenMig = yield* mgr.ensureBoxReady("box-spot-mig");
+          expect(wokenMig.box.instanceId).toBe("i-sir-mig");
+
+          // If pre-stop snapshot still fails, stopBox fails closed (stops instead of terminating) & keeps flag.
+          const stopWhileFail = yield* mgr.stopBox("box-spot-mig");
+          expect(stopWhileFail).toEqual({ ok: true });
+          const afterUnsafeStop = yield* store.getByBoxId("box-spot-mig");
+          expect(afterUnsafeStop?.state).toBe("stopped");
+          expect(afterUnsafeStop?.instanceId).toBe("i-sir-mig");
+          expect(
+            (
+              JSON.parse(
+                afterUnsafeStop?.sessionMetadataJson ?? "{}",
+              ) as T4SessionBoxManager.SessionBoxProviderMetadata
+            ).needsOnDemandMigration,
+          ).toBe(true);
+
+          // Wake again, now snapshot succeeds -> clean stopBox immediately terminates sir-* & hibernates!
+          failSnapshotForMig = false;
+          yield* mgr.ensureBoxReady("box-spot-mig");
+          yield* TestClock.adjust("15 minutes");
+          const reapMigrate = yield* mgr.reap();
+          expect(reapMigrate.hibernated).toContain("box-spot-mig");
+          const afterMigrate = yield* store.getByBoxId("box-spot-mig");
+          expect(afterMigrate?.state).toBe("hibernated");
+          expect(afterMigrate?.instanceId).toBeNull();
+          expect(afterMigrate?.pricingMode).toBe("on-demand");
+          expect(
+            (
+              JSON.parse(
+                afterMigrate?.sessionMetadataJson ?? "{}",
+              ) as T4SessionBoxManager.SessionBoxProviderMetadata
+            ).needsOnDemandMigration,
+          ).toBeUndefined();
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "terminate" && c.boxId === "box-spot-mig" && c.instanceId === "i-sir-mig",
+            ),
+          ).toBe(true);
+
+          // Next wake launches a genuine on-demand instance and hydrates the clean snapshot!
+          f.agentByBoxId.set("box-spot-mig", agentMigOnDemand);
+          const wokenOnDemand = yield* mgr.ensureBoxReady("box-spot-mig");
+          expect(wokenOnDemand.box.state).toBe("running");
+          expect(wokenOnDemand.box.instanceId).not.toBe("i-sir-mig");
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "launch" && c.boxId === "box-spot-mig" && c.pricingMode === "on-demand",
+            ),
+          ).toBe(true);
+          expect(agentMigOnDemand.state.bootstraps[0]?.snapshotB64).toBeTruthy();
+
+          // (b) Reap catches ghost-running stopped on-demand box WITH safe snapshot -> hibernates immediately before 4h TTL!
+          const safeSnapPath = NodePath.join(f.snapshotDir, "box-ghost-safe.tar.zst");
+          const safeSnapBytes = Buffer.from("ghost-safe-snapshot", "utf8");
+          NodeFS.writeFileSync(safeSnapPath, safeSnapBytes);
+          const safeSnapSha = NodeCrypto.createHash("sha256").update(safeSnapBytes).digest("hex");
+          const nowT = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+          describeStateByInstance.set("i-ghost-safe", "running");
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-ghost-safe",
+              threadId: "t-ghost-safe",
+              worktreePath: "/t3/worktrees/ghost-safe",
+              instanceId: "i-ghost-safe",
+              privateIp: null,
+              directEndpoint: null,
+              pricingMode: "on-demand",
+              state: "stopped",
+              stoppedAt: nowT,
+              snapshotPath: safeSnapPath,
+              snapshotSha256: safeSnapSha,
+              snapshotCreatedAt: nowT,
+              lastActiveAt: nowT,
+              createdAt: nowT,
+              updatedAt: nowT,
+            }),
+          );
+          const reapGhostSafe = yield* mgr.reap();
+          expect(reapGhostSafe.hibernated).toContain("box-ghost-safe");
+          const afterGhostSafe = yield* store.getByBoxId("box-ghost-safe");
+          expect(afterGhostSafe?.state).toBe("hibernated");
+          expect(afterGhostSafe?.instanceId).toBeNull();
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "terminate" &&
+                c.boxId === "box-ghost-safe" &&
+                c.instanceId === "i-ghost-safe",
+            ),
+          ).toBe(true);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
     "stages request_secret files per-box, shares parent box with subagents, restores/prunes on wake, removes expired strictly on owning boxes, and stages temp tool files without waking (AI-798)",
     () =>
       Effect.gen(function* () {
