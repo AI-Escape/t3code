@@ -265,6 +265,9 @@ export class T4SessionBoxStore extends Context.Service<
       leasedAt: string,
     ) => Effect.Effect<void, SqlError.SqlError>;
     readonly deletePreviewPortsByBoxId: (boxId: string) => Effect.Effect<number, SqlError.SqlError>;
+    readonly listLinkedIssuesForThreads: (
+      threadIds: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<string>, SqlError.SqlError>;
   }
 >()("t3/t4/remote/T4SessionBoxStore") {}
 
@@ -560,6 +563,49 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
       return count;
     });
 
+  const isMissingTableError = (error: SqlError.SqlError): boolean => {
+    const reason = error.reason as
+      | { readonly cause?: unknown; readonly message?: unknown }
+      | undefined;
+    const candidates = [
+      error.message,
+      reason?.message,
+      reason?.cause instanceof Error ? reason.cause.message : reason?.cause,
+      error.cause instanceof Error ? error.cause.message : error.cause,
+    ];
+    return candidates.some((part) => typeof part === "string" && /no such table/i.test(part));
+  };
+
+  const listLinkedIssuesForThreads: T4SessionBoxStore["Service"]["listLinkedIssuesForThreads"] =
+    Effect.fn("T4SessionBoxStore.listLinkedIssuesForThreads")(function* (threadIds) {
+      const uniqueThreadIds = [
+        ...new Set(threadIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      ];
+      if (uniqueThreadIds.length === 0) return [];
+      const rows = yield* sql<{ readonly identifier: string }>`
+        SELECT identifier FROM t4_issue_links
+        WHERE thread_id IN ${sql.in(uniqueThreadIds)}
+        ORDER BY linked_at ASC
+      `.pipe(
+        // Tolerate minimal test DBs that only create t4_session_boxes without t4_issue_links.
+        Effect.catchIf(isMissingTableError, () =>
+          Effect.succeed([] as ReadonlyArray<{ readonly identifier: string }>),
+        ),
+      );
+      const seen = new Set<string>();
+      const ordered: Array<string> = [];
+      for (const row of rows) {
+        const trimmed = row.identifier.trim();
+        if (!trimmed) continue;
+        const upper = trimmed.toUpperCase();
+        if (!seen.has(upper)) {
+          seen.add(upper);
+          ordered.push(trimmed);
+        }
+      }
+      return ordered;
+    });
+
   return T4SessionBoxStore.of({
     getByBoxId,
     getByThreadId,
@@ -577,6 +623,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     insertPreviewPort,
     updatePreviewPortPrivateIp,
     deletePreviewPortsByBoxId,
+    listLinkedIssuesForThreads,
   });
 });
 

@@ -678,4 +678,205 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
       NodeFS.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("exports worktree/thread-scoped .cache/t4-review and .cache/t4-ui-proof gates into provider-manifest while excluding auth, symlinks, dot-files, and unrelated threads/worktrees (AI-805)", async () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-review-"));
+    try {
+      const { baseRepo, worktreesDir } = setupMultiWorktreeRepo(root);
+      const homeDir = NodePath.join(root, "home");
+      NodeFS.mkdirSync(homeDir, { recursive: true });
+
+      const wt = NodePath.join(worktreesDir, "wt-review");
+      runGit(baseRepo, ["worktree", "add", "-b", "feat/review-cache-test", wt, "origin/main"]);
+      const wtReal = NodeFS.realpathSync(wt);
+      const otherWt = `${wtReal}-other`;
+
+      const tid = "t4-owner:abc/123";
+      const attachedTid = "t4-attached-99";
+      const otherTid = "t4-owner:abc/123-other";
+      const sanitizeUi = (s: string) => s.replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 120);
+      const shaHex = (s: string) => NodeCrypto.createHash("sha256").update(s).digest("hex");
+      const sha16 = (s: string) => shaHex(s).slice(0, 16);
+
+      const writeHome = (rel: string, content: string) => {
+        const full = NodePath.join(homeDir, rel);
+        NodeFS.mkdirSync(NodePath.dirname(full), { recursive: true });
+        NodeFS.writeFileSync(full, content);
+        return full;
+      };
+
+      const wtFullHash = shaHex(wtReal);
+      const otherWtFullHash = shaHex(otherWt);
+      const expectedIncluded: Array<string> = [];
+      const addExpected = (rel: string, content: string) => {
+        writeHome(rel, content);
+        expectedIncluded.push(rel);
+      };
+
+      // 1. `.cache/t4-ui-proof`: worktree buckets + thread buckets (owner & attached).
+      for (const bucket of [
+        "gate",
+        "gate-branch",
+        "last-round",
+        "latest",
+        "failures",
+        "preflight",
+      ] as const) {
+        addExpected(
+          `.cache/t4-ui-proof/${bucket}/${wtFullHash}/scope.json`,
+          JSON.stringify({ bucket, ok: true }),
+        );
+      }
+      addExpected(
+        `.cache/t4-ui-proof/threads/${sanitizeUi(tid)}.json`,
+        JSON.stringify({ thread: tid, pass: true }),
+      );
+      addExpected(
+        `.cache/t4-ui-proof/asked/${sanitizeUi(tid)}.json`,
+        JSON.stringify({ thread: tid, key: "k1" }),
+      );
+      addExpected(
+        `.cache/t4-ui-proof/threads/${sanitizeUi(attachedTid)}.json`,
+        JSON.stringify({ thread: attachedTid, pass: true }),
+      );
+
+      // Excluded under `.cache/t4-ui-proof`.
+      writeHome(".cache/t4-ui-proof/auth/cookies.json", '{"cookie":"secret"}');
+      writeHome(".cache/t4-ui-proof/auth/nested/session.json", '{"token":"secret"}');
+      writeHome(`.cache/t4-ui-proof/gate/${otherWtFullHash}/scope.json`, '{"other":true}');
+      writeHome(`.cache/t4-ui-proof/threads/${sanitizeUi(otherTid)}.json`, '{"other":true}');
+      writeHome(`.cache/t4-ui-proof/gate/${wtFullHash}/.tmp-writing.json`, '{"tmp":true}');
+      writeHome(`.cache/t4-ui-proof/gate/${wtFullHash}/notes.txt`, "not json");
+      const symlinkTarget = writeHome("outside-target.json", '{"escape":true}');
+      NodeFS.symlinkSync(
+        symlinkTarget,
+        NodePath.join(homeDir, ".cache", "t4-ui-proof", "gate", wtFullHash, "link.json"),
+      );
+
+      // 2. `.cache/t4-review`: `code` and `ai` (exact branch scopeId + alternate-branch worktree match).
+      const codeScopeId = sha16(`code:${wtReal}:feat/review-cache-test`);
+      for (const bucket of ["gate", "latest", "failures", "base"] as const) {
+        addExpected(
+          `.cache/t4-review/code/${bucket}/${codeScopeId}.json`,
+          JSON.stringify({ kind: "code", bucket }),
+        );
+      }
+      const aiScopeId = sha16(`ai:${wtReal}:feat/review-cache-test`);
+      addExpected(`.cache/t4-review/ai/gate/${aiScopeId}.json`, JSON.stringify({ pass: true }));
+
+      // Alternate branch in the same worktree matched via JSON mention -> sibling gate propagates too.
+      addExpected(
+        ".cache/t4-review/code/latest/altbranch0000001.json",
+        JSON.stringify({ cwd: wtReal, proofDir: "/home/max/artifacts/AI-805/code-proof/alt" }),
+      );
+      addExpected(
+        ".cache/t4-review/code/gate/altbranch0000001.json",
+        JSON.stringify({ pass: true, scopeLabel: "wt-review@old-branch" }),
+      );
+
+      // Excluded under `code`/`ai`: prefix-collision worktree, >256 KB file, dotfile, symlink.
+      writeHome(
+        ".cache/t4-review/code/latest/prefixcollision1.json",
+        JSON.stringify({ cwd: otherWt }),
+      );
+      writeHome(
+        ".cache/t4-review/code/latest/oversized0000001.json",
+        JSON.stringify({ cwd: wtReal, pad: "x".repeat(270 * 1024) }),
+      );
+      writeHome(".cache/t4-review/code/gate/.tmp.json", JSON.stringify({ cwd: wtReal }));
+      NodeFS.symlinkSync(
+        symlinkTarget,
+        NodePath.join(homeDir, ".cache", "t4-review", "code", "gate", "sym.json"),
+      );
+
+      // 3. `.cache/t4-review`: `plan`, `prod`, `comms` (anchor files + JSON field matches + scope propagation).
+      const planRoundKey = "2026-12-30T10:00:00Z";
+      const planAnchorHash = sha16(tid);
+      const planScopeId = sha16(`plan:${tid}:${planRoundKey}`);
+      addExpected(
+        `.cache/t4-review/plan/last-round/${planAnchorHash}.json`,
+        JSON.stringify({ roundKey: planRoundKey, roundNum: 2 }),
+      );
+      addExpected(
+        `.cache/t4-review/plan/gate/${planScopeId}.json`,
+        JSON.stringify({ pass: true, scopeLabel: "plan-round-2" }),
+      );
+      addExpected(
+        ".cache/t4-review/plan/latest/planbytid0000001.json",
+        JSON.stringify({ threadId: tid, cwd: "/other" }),
+      );
+
+      const prodApprovalId = "appr-42";
+      const prodAnchorHash = sha16(wtReal);
+      const prodScopeId = sha16(`prod:${wtReal}:${prodApprovalId}`);
+      addExpected(
+        `.cache/t4-review/prod/last-approval/${prodAnchorHash}.json`,
+        JSON.stringify({ approvalId: prodApprovalId }),
+      );
+      addExpected(
+        `.cache/t4-review/prod/gate/${prodScopeId}.json`,
+        JSON.stringify({ pass: true, scopeLabel: "prod:appr-42" }),
+      );
+      addExpected(
+        ".cache/t4-review/prod/latest/prodbyrepo000001.json",
+        JSON.stringify({ repo: wtReal }),
+      );
+      addExpected(
+        ".cache/t4-review/prod/gate/prodbyrepo000001.json",
+        JSON.stringify({ pass: true }),
+      );
+
+      addExpected(
+        ".cache/t4-review/comms/gate/commsbylabel0001.json",
+        JSON.stringify({ pass: true, scopeLabel: `email:foo[${tid}]` }),
+      );
+      addExpected(
+        ".cache/t4-review/comms/latest/commsbythread001.json",
+        JSON.stringify({ thread: attachedTid }),
+      );
+
+      // Excluded unrelated `plan`/`prod`/`comms` caches.
+      writeHome(
+        `.cache/t4-review/plan/last-round/${sha16(otherTid)}.json`,
+        JSON.stringify({ roundKey: "r1" }),
+      );
+      writeHome(
+        ".cache/t4-review/plan/latest/otherthread00001.json",
+        JSON.stringify({ threadId: otherTid, cwd: otherWt }),
+      );
+      writeHome(
+        ".cache/t4-review/comms/gate/othercomms000001.json",
+        JSON.stringify({ scopeLabel: `email:foo[${otherTid}]` }),
+      );
+
+      const destPath = NodePath.join(root, "snapshots", "box-review.tar.zst");
+      const exported = await exportLocalWorktreeSnapshot({
+        worktreePath: wt,
+        destPath,
+        threadId: tid,
+        attachedThreadIds: [attachedTid],
+        homeDir,
+        provider: null,
+      });
+
+      const extracted = NodePath.join(root, "extracted-review");
+      extractArchive(destPath, extracted);
+
+      const manifest = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(extracted, "provider-manifest.json"), "utf8"),
+      ) as Array<{ base: string; relPath: string; stageRel: string }>;
+
+      expect(exported.providerFileCount).toBe(expectedIncluded.length);
+      expect(manifest.every((entry) => entry.base === "home")).toBe(true);
+      expect(manifest.map((entry) => entry.relPath).toSorted()).toEqual(
+        expectedIncluded.toSorted(),
+      );
+      for (const entry of manifest) {
+        expect(NodeFS.existsSync(NodePath.join(extracted, "provider", entry.stageRel))).toBe(true);
+      }
+      expect(manifest.some((entry) => entry.relPath.includes("/auth/"))).toBe(false);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

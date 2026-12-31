@@ -6627,16 +6627,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }).pipe(Effect.ensuring(leaveWaitQueue));
   });
 
-  const collectArtifactsBundleB64 = async (box: T4SessionBoxRow): Promise<string | undefined> => {
+  const buildArtifactsBundleB64 = async (
+    box: T4SessionBoxRow,
+    threadIds: ReadonlyArray<string>,
+    linkedIssueIds: ReadonlyArray<string>,
+  ): Promise<string | undefined> => {
     const artifactsRoot = NodePath.join(homeDir, "artifacts");
     if (!NodeFS.existsSync(artifactsRoot)) return undefined;
     const cachedGitStatusBranch = parseValidBranchFromGitStatusJson(box.cachedGitStatusJson);
     const issueIds = extractDistinctIssueIds([
+      ...linkedIssueIds,
       cachedGitStatusBranch,
       box.branch,
       NodePath.basename(box.worktreePath),
     ]);
-    if (issueIds.length === 0) return undefined;
     const isRealDir = (dirPath: string): boolean => {
       try {
         return NodeFS.lstatSync(dirPath).isDirectory();
@@ -6644,44 +6648,142 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return false;
       }
     };
-    let rootEntries: Array<NodeFS.Dirent>;
-    try {
-      rootEntries = NodeFS.readdirSync(artifactsRoot, { withFileTypes: true });
-    } catch {
-      return undefined;
-    }
-    const dirsByUpperIssueId = new Map<string, Array<string>>();
-    for (const entry of rootEntries) {
-      if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
-      if (!/^[A-Za-z]+-\d+$/.test(entry.name)) continue;
-      if (!isRealDir(NodePath.join(artifactsRoot, entry.name))) continue;
-      const upperKey = entry.name.toUpperCase();
-      const bucket = dirsByUpperIssueId.get(upperKey);
-      if (bucket === undefined) {
-        dirsByUpperIssueId.set(upperKey, [entry.name]);
-      } else {
-        bucket.push(entry.name);
+
+    const orderedIssueFolders: Array<string> = [];
+    if (issueIds.length > 0) {
+      let rootEntries: Array<NodeFS.Dirent>;
+      try {
+        rootEntries = NodeFS.readdirSync(artifactsRoot, { withFileTypes: true });
+      } catch {
+        rootEntries = [];
+      }
+      const dirsByUpperIssueId = new Map<string, Array<string>>();
+      for (const entry of rootEntries) {
+        if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
+        if (!/^[A-Za-z]+-\d+$/.test(entry.name)) continue;
+        if (!isRealDir(NodePath.join(artifactsRoot, entry.name))) continue;
+        const upperKey = entry.name.toUpperCase();
+        const bucket = dirsByUpperIssueId.get(upperKey);
+        if (bucket === undefined) {
+          dirsByUpperIssueId.set(upperKey, [entry.name]);
+        } else {
+          bucket.push(entry.name);
+        }
+      }
+      const seenFolders = new Set<string>();
+      for (const issueId of issueIds) {
+        const upper = issueId.toUpperCase();
+        const lower = issueId.toLowerCase();
+        const candidates = dirsByUpperIssueId.get(upper);
+        if (candidates === undefined) continue;
+        // Order lowercase first so ui-proof screenshots get priority if the bundle cap skips folders.
+        const rank = (name: string): number => (name === lower ? 0 : name === upper ? 1 : 2);
+        const matchingFolders = candidates.toSorted(
+          (a, b) => rank(a) - rank(b) || a.localeCompare(b),
+        );
+        for (const folderName of matchingFolders) {
+          if (seenFolders.has(folderName)) continue;
+          seenFolders.add(folderName);
+          orderedIssueFolders.push(folderName);
+        }
       }
     }
-    const seenFolders = new Set<string>();
-    const folderRelPathGroups: Array<ReadonlyArray<string>> = [];
-    for (const issueId of issueIds) {
-      const upper = issueId.toUpperCase();
-      const lower = issueId.toLowerCase();
-      const candidates = dirsByUpperIssueId.get(upper);
-      if (candidates === undefined) continue;
-      // Order lowercase first so ui-proof screenshots get priority if the bundle cap skips folders.
-      const rank = (name: string): number => (name === lower ? 0 : name === upper ? 1 : 2);
-      const matchingFolders = candidates.toSorted(
-        (a, b) => rank(a) - rank(b) || a.localeCompare(b),
-      );
-      for (const folderName of matchingFolders) {
-        if (seenFolders.has(folderName)) continue;
-        seenFolders.add(folderName);
-        const relPaths = collectSafeArtifactRelPaths(artifactsRoot, folderName);
-        if (relPaths.length > 0) {
-          folderRelPathGroups.push(relPaths);
+
+    // Priority #0: tiny review-gate mirrors and bounded 2-level proof verdicts always bundle first
+    // so an oversized issue folder (>50 MiB video/logs) can never drop review records.
+    const priority0Set = new Set<string>();
+    const priority0Paths: Array<string> = [];
+    const pushPriority0 = (rel: string) => {
+      if (!priority0Set.has(rel)) {
+        priority0Set.add(rel);
+        priority0Paths.push(rel);
+      }
+    };
+
+    const gatesRoot = NodePath.join(artifactsRoot, "t4-review-gates");
+    if (isRealDir(gatesRoot)) {
+      const worktreeCandidates = new Set<string>();
+      if (box.worktreePath) {
+        worktreeCandidates.add(box.worktreePath);
+        const resolvedWorktree = NodePath.resolve(box.worktreePath);
+        worktreeCandidates.add(resolvedWorktree);
+        try {
+          worktreeCandidates.add(NodeFS.realpathSync(resolvedWorktree));
+        } catch {
+          // Worktree may not exist locally (e.g., already migrated/removed or test fixture).
         }
+      }
+      for (const wt of worktreeCandidates) {
+        const wtDir = `t4-review-gates/wt-${sha256Hex(wt).slice(0, 16)}`;
+        for (const rel of collectSafeArtifactRelPaths(artifactsRoot, wtDir)) {
+          pushPriority0(rel);
+        }
+      }
+      for (const tid of threadIds) {
+        const thDir = `t4-review-gates/th-${sha256Hex(tid).slice(0, 16)}`;
+        for (const rel of collectSafeArtifactRelPaths(artifactsRoot, thDir)) {
+          pushPriority0(rel);
+        }
+      }
+    }
+
+    const proofSubdirs = [
+      "code-proof",
+      "ai-proof",
+      "plan-proof",
+      "prod-proof",
+      "comms-proof",
+      "proof",
+    ] as const;
+    for (const folderName of orderedIssueFolders) {
+      for (const proofSubdir of proofSubdirs) {
+        const proofSubdirAbs = NodePath.join(artifactsRoot, folderName, proofSubdir);
+        if (!isRealDir(proofSubdirAbs)) continue;
+        let runEntries: Array<NodeFS.Dirent>;
+        try {
+          runEntries = NodeFS.readdirSync(proofSubdirAbs, { withFileTypes: true }).toSorted(
+            (a, b) => a.name.localeCompare(b.name),
+          );
+        } catch {
+          continue;
+        }
+        for (const runEntry of runEntries) {
+          if (
+            runEntry.isSymbolicLink() ||
+            isUnsafeArtifactSegment(runEntry.name) ||
+            isExcludedArtifactDir(runEntry.name, proofSubdir)
+          ) {
+            continue;
+          }
+          const runDirAbs = NodePath.join(proofSubdirAbs, runEntry.name);
+          if (!isRealDir(runDirAbs)) continue;
+          for (const metaFile of ["review.json", "summary.json"] as const) {
+            const rel = `${folderName}/${proofSubdir}/${runEntry.name}/${metaFile}`;
+            if (isSecretShapedArtifactPath(rel)) continue;
+            const fileAbs = NodePath.join(runDirAbs, metaFile);
+            try {
+              const st = NodeFS.lstatSync(fileAbs);
+              if (!st.isSymbolicLink() && st.isFile()) {
+                pushPriority0(rel);
+              }
+            } catch {
+              // Metadata file absent or unreadable.
+            }
+          }
+        }
+      }
+    }
+
+    const folderRelPathGroups: Array<ReadonlyArray<string>> = [];
+    if (priority0Paths.length > 0) {
+      folderRelPathGroups.push(priority0Paths);
+    }
+    for (const folderName of orderedIssueFolders) {
+      const relPaths = collectSafeArtifactRelPaths(artifactsRoot, folderName).filter(
+        (rel) => !priority0Set.has(rel),
+      );
+      if (relPaths.length > 0) {
+        folderRelPathGroups.push(relPaths);
       }
     }
     if (folderRelPathGroups.length === 0) return undefined;
@@ -6734,6 +6836,24 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       return undefined;
     }
   };
+
+  const collectArtifactsBundleB64 = Effect.fn("T4SessionBoxManager.collectArtifactsBundleB64")(
+    function* (box: T4SessionBoxRow) {
+      const artifactsRoot = NodePath.join(homeDir, "artifacts");
+      if (!NodeFS.existsSync(artifactsRoot)) return undefined;
+      const threadIds = [
+        ...new Set(
+          [box.threadId, ...parseAttachedThreadsJson(box.attachedThreadsJson)]
+            .map((id) => id.trim())
+            .filter((id) => id.length > 0),
+        ),
+      ];
+      const linkedIssueIds = yield* store
+        .listLinkedIssuesForThreads(threadIds)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+      return yield* Effect.promise(() => buildArtifactsBundleB64(box, threadIds, linkedIssueIds));
+    },
+  );
 
   const collectDefaultsBundle = async (): Promise<{
     readonly defaultsBundleB64: string;
@@ -6846,9 +6966,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
 
     const artifactsBundleB64 =
-      opts.includeArtifactsBundle !== false
-        ? yield* Effect.promise(() => collectArtifactsBundleB64(box))
-        : undefined;
+      opts.includeArtifactsBundle !== false ? yield* collectArtifactsBundleB64(box) : undefined;
     const defaultsBundle = yield* Effect.promise(() => collectDefaultsBundle());
     const clientBundleOutcome = yield* Effect.promise(() => buildClientBundle());
     let clientBundleB64: string | null = null;
@@ -9375,6 +9493,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               worktreePath: normalizedWorktree,
               destPath: snapshotPath,
               threadId: input.threadId,
+              attachedThreadIds: dedupedAttached,
               homeDir,
               provider: normalizedProvider,
               nativeSessionId: input.nativeSessionId ?? null,
