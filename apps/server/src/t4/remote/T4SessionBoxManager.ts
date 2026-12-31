@@ -28,7 +28,7 @@ import * as Semaphore from "effect/Semaphore";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ServerConfig from "../../config.ts";
-import { isRunning } from "../T4Threads.ts";
+import { hasBlockingRuntimeRequest, isRunning, isSettled, isSnoozed } from "../T4Threads.ts";
 
 import {
   agentAntigravityProbe,
@@ -44,6 +44,7 @@ import {
   agentSnapshotExport,
   agentSyncSecrets,
   isBoxNotBootstrappedError,
+  isTransientRelayConnectError,
   runRemoteCommand,
   spawnRemoteEffectHandle,
   spawnRemoteNodeChildProcess,
@@ -280,6 +281,15 @@ export interface PendingSpotReclaimResume {
   readonly threadIds: ReadonlyArray<string>;
 }
 
+export interface BoxInfraRecoveryRecord {
+  readonly windowStartedAt: string;
+  readonly attempts: number;
+  readonly lastRunId: string | null;
+  readonly lastAttemptAt: string;
+}
+
+export type BoxInfraRecoveryMap = Readonly<Record<string, BoxInfraRecoveryRecord>>;
+
 export interface StagedNativeAttachmentRecord {
   readonly localPath: string;
   readonly remotePath: string;
@@ -334,7 +344,9 @@ export interface SessionBoxProviderMetadata {
   readonly repoName?: string | null;
   readonly pendingSnapshotHydration?: boolean;
   readonly pendingSpotReclaimResume?: PendingSpotReclaimResume | null;
+  readonly boxInfraRecovery?: BoxInfraRecoveryMap | null;
   readonly needsOnDemandMigration?: boolean;
+  readonly preserveLocalArtifactsOnNextWake?: boolean;
   readonly stagedArtifactPaths?: ReadonlyArray<string>;
   readonly stagedNativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
   readonly stagedRequestSecretFiles?: ReadonlyArray<string>;
@@ -374,6 +386,53 @@ export interface SweepSpotReclaimResumesResult {
   readonly cleared: ReadonlyArray<string>;
   readonly pruned: ReadonlyArray<string>;
   readonly pending: ReadonlyArray<string>;
+}
+
+export type SessionBoxInfraFailureThreadShell = Pick<
+  OrchestrationV2ThreadShell,
+  | "id"
+  | "projectId"
+  | "status"
+  | "activeRunId"
+  | "latestRunId"
+  | "deletedAt"
+  | "archivedAt"
+  | "settledOverride"
+  | "settledAt"
+  | "snoozedUntil"
+  | "latestRunCompletedAt"
+  | "latestRunStopRequested"
+  | "lastError"
+  | "lastErrorClass"
+  | "updatedAt"
+> & {
+  readonly pendingRuntimeRequest?: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
+};
+
+export interface SweepSessionBoxInfraFailuresOptions<
+  TThread extends SessionBoxInfraFailureThreadShell = OrchestrationV2ThreadShell,
+> {
+  readonly nowMs?: number;
+  readonly getThreadShell: (threadId: string) => Effect.Effect<TThread | null, T4SessionBoxError>;
+  readonly getLatestFailureMessage?: (
+    thread: TThread,
+  ) => Effect.Effect<string | null, T4SessionBoxError>;
+  readonly deliver: (input: {
+    readonly target: TThread;
+    readonly text: string;
+    readonly deliveryKey: string;
+    readonly force: true;
+    readonly patient: true;
+    readonly createdBy: "system";
+    readonly creationSource: "server";
+  }) => Effect.Effect<void, T4SessionBoxError>;
+}
+
+export interface SweepSessionBoxInfraFailuresResult {
+  readonly ok: true;
+  readonly recovered: ReadonlyArray<string>;
+  readonly skipped: ReadonlyArray<{ readonly threadId: string; readonly reason: string }>;
+  readonly failed: ReadonlyArray<{ readonly threadId: string; readonly reason: string }>;
 }
 
 export interface MigrateLocalThreadInput {
@@ -460,6 +519,13 @@ const SPOT_RECLAIM_RESUME_TTL_MS = 10 * 60_000;
 const SPOT_RECLAIM_COMPLETE_SLACK_MS = 5_000;
 const SPOT_RECLAIM_FAILURE_LOOKBACK_MS = 60_000;
 const SPOT_RECLAIM_NEWER_TURN_SLACK_MS = 5_000;
+const SECRET_SYNC_RECONCILE_THRESHOLD = 2;
+const BOX_INFRA_RECOVERY_WINDOW_MS = 30 * 60_000;
+const BOX_INFRA_RECOVERY_MAX_ATTEMPTS = 3;
+const BOX_INFRA_RECOVERY_BACKOFF_MS = [15_000, 45_000, 120_000] as const;
+const BOX_INFRA_RECOVERY_MAX_FAILURE_AGE_MS = 24 * 60 * 60_000;
+const MAX_BOX_INFRA_RECOVERY_ENTRIES = 64;
+const MAX_LOGGED_INFRA_CAP_RUN_IDS = 512;
 const SPOT_RECLAIM_RESUME_NOTE =
   "(Thread tools: AWS Spot reclaimed the previous Session Box mid-turn, so your session is resuming " +
   "on an on-demand EC2 Session Box. Check `git status` and `git diff`, rebuild `.venv` or " +
@@ -1018,6 +1084,170 @@ function parsePendingSpotReclaimResume(raw: unknown): PendingSpotReclaimResume |
   return { at: obj.at, threadIds };
 }
 
+function parseBoxInfraRecovery(raw: unknown): BoxInfraRecoveryMap | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const entries: Array<readonly [string, BoxInfraRecoveryRecord]> = [];
+  for (const [threadId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!threadId.trim() || typeof value !== "object" || value === null || Array.isArray(value)) {
+      continue;
+    }
+    const obj = value as Record<string, unknown>;
+    if (
+      typeof obj.windowStartedAt !== "string" ||
+      !Number.isFinite(Date.parse(obj.windowStartedAt)) ||
+      typeof obj.lastAttemptAt !== "string" ||
+      !Number.isFinite(Date.parse(obj.lastAttemptAt)) ||
+      typeof obj.attempts !== "number" ||
+      !Number.isInteger(obj.attempts) ||
+      obj.attempts < 0
+    ) {
+      continue;
+    }
+    const lastRunId =
+      typeof obj.lastRunId === "string" && obj.lastRunId.trim().length > 0 ? obj.lastRunId : null;
+    entries.push([
+      threadId,
+      {
+        windowStartedAt: obj.windowStartedAt,
+        attempts: obj.attempts,
+        lastRunId,
+        lastAttemptAt: obj.lastAttemptAt,
+      },
+    ]);
+  }
+  if (entries.length === 0) return null;
+  const bounded =
+    entries.length > MAX_BOX_INFRA_RECOVERY_ENTRIES
+      ? entries
+          .toSorted((a, b) => Date.parse(b[1].lastAttemptAt) - Date.parse(a[1].lastAttemptAt))
+          .slice(0, MAX_BOX_INFRA_RECOVERY_ENTRIES)
+      : entries;
+  return Object.fromEntries(bounded);
+}
+
+interface SessionBoxInfraFailureMatch {
+  readonly shortReason: string;
+  readonly forceRebootstrapIfAlreadyHealthy: boolean;
+}
+
+function classifySessionBoxInfraFailure(input: {
+  readonly message: string | null;
+  readonly boxState: SessionBoxState;
+  readonly boxError: string | null;
+  readonly secretSyncFailCount: number;
+}): SessionBoxInfraFailureMatch | null {
+  const text = input.message?.trim() ?? "";
+  if (text.length > 0) {
+    if (/ERR_PROXY_TUNNEL|proxy refused the tunnel/i.test(text)) {
+      return {
+        shortReason: "proxy tunnel refused (ERR_PROXY_TUNNEL)",
+        forceRebootstrapIfAlreadyHealthy: true,
+      };
+    }
+    if (/box_not_bootstrapped|\bHTTP\s+412\b/i.test(text)) {
+      return {
+        shortReason: "session box not bootstrapped (HTTP 412)",
+        forceRebootstrapIfAlreadyHealthy: true,
+      };
+    }
+    const relayStatusMatch = /HTTP\/\d\.\d\s+(502|504)\b/i.exec(text);
+    if (
+      relayStatusMatch !== null ||
+      /Relay CONNECT rejected|Relay CONNECT timeout|Relay socket closed|Connect timeout to/i.test(
+        text,
+      )
+    ) {
+      return {
+        shortReason: relayStatusMatch
+          ? `relay connection failed (HTTP ${relayStatusMatch[1]})`
+          : "relay connection interrupted",
+        forceRebootstrapIfAlreadyHealthy: false,
+      };
+    }
+    if (/RemoteSessionTransportError|T4SessionBoxError|session box .* failed/i.test(text)) {
+      return {
+        shortReason: "session box transport error",
+        forceRebootstrapIfAlreadyHealthy: false,
+      };
+    }
+    const netCodeMatch = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b/i.exec(text);
+    if (netCodeMatch !== null) {
+      return {
+        shortReason: `session box network error (${netCodeMatch[1]!.toUpperCase()})`,
+        forceRebootstrapIfAlreadyHealthy: false,
+      };
+    }
+  }
+  if (input.boxState === "error") {
+    return {
+      shortReason: "session box entered error state",
+      forceRebootstrapIfAlreadyHealthy: false,
+    };
+  }
+  if (input.boxError !== null && /^spot_reclaim/i.test(input.boxError.trim())) {
+    return {
+      shortReason: "AWS Spot reclaim interruption",
+      forceRebootstrapIfAlreadyHealthy: false,
+    };
+  }
+  if (
+    input.boxState === "running" &&
+    input.secretSyncFailCount >= SECRET_SYNC_RECONCILE_THRESHOLD
+  ) {
+    return {
+      shortReason: "session box became unreachable during secret sync",
+      forceRebootstrapIfAlreadyHealthy: false,
+    };
+  }
+  return null;
+}
+
+function mergeSecretsSyncPayload(
+  prev: RemoteSecretsSyncRequest | undefined,
+  next: RemoteSecretsSyncRequest,
+): RemoteSecretsSyncRequest {
+  if (prev === undefined) return next;
+  const codexAccounts =
+    prev.codexAccounts !== undefined || next.codexAccounts !== undefined
+      ? { ...prev.codexAccounts, ...next.codexAccounts }
+      : undefined;
+  const claudeAccounts =
+    prev.claudeAccounts !== undefined || next.claudeAccounts !== undefined
+      ? { ...prev.claudeAccounts, ...next.claudeAccounts }
+      : undefined;
+  const envFiles =
+    prev.envFiles !== undefined || next.envFiles !== undefined
+      ? { ...prev.envFiles, ...next.envFiles }
+      : undefined;
+  const sharedHome =
+    prev.sharedHome !== undefined || next.sharedHome !== undefined
+      ? { ...prev.sharedHome, ...next.sharedHome }
+      : undefined;
+  const antigravityToken =
+    next.antigravityToken !== undefined ? next.antigravityToken : prev.antigravityToken;
+  return {
+    ...(codexAccounts !== undefined && Object.keys(codexAccounts).length > 0
+      ? { codexAccounts }
+      : {}),
+    ...(claudeAccounts !== undefined && Object.keys(claudeAccounts).length > 0
+      ? { claudeAccounts }
+      : {}),
+    ...(antigravityToken !== undefined ? { antigravityToken } : {}),
+    ...(envFiles !== undefined && Object.keys(envFiles).length > 0 ? { envFiles } : {}),
+    ...(sharedHome !== undefined && Object.keys(sharedHome).length > 0 ? { sharedHome } : {}),
+  };
+}
+
+function isEc2GoneState(ec2State: string): boolean {
+  return (
+    ec2State === "terminated" ||
+    ec2State === "shutting-down" ||
+    ec2State === "gone" ||
+    ec2State === "not-found" ||
+    ec2State === "not_found"
+  );
+}
+
 function isSafeNativeAttachmentRemotePath(remotePath: string): boolean {
   if (!remotePath || /[\0\r\n]/.test(remotePath)) return false;
   const normalized = NodePath.posix.normalize(remotePath);
@@ -1226,6 +1456,7 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
     const obj = parsed as Record<string, unknown>;
     const pendingSpotReclaimResume = parsePendingSpotReclaimResume(obj.pendingSpotReclaimResume);
+    const boxInfraRecovery = parseBoxInfraRecovery(obj.boxInfraRecovery);
     const stagedArtifactPaths = parseStagedArtifactPaths(obj.stagedArtifactPaths);
     const stagedNativeAttachments = parseStagedNativeAttachments(obj.stagedNativeAttachments);
     const stagedRequestSecretFiles = parseStagedRequestSecretFiles(obj.stagedRequestSecretFiles);
@@ -1240,7 +1471,11 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
         ? { pendingSnapshotHydration: obj.pendingSnapshotHydration }
         : {}),
       ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
+      ...(boxInfraRecovery !== null ? { boxInfraRecovery } : {}),
       ...(obj.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
+      ...(obj.preserveLocalArtifactsOnNextWake === true
+        ? { preserveLocalArtifactsOnNextWake: true }
+        : {}),
       ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
       ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
       ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -2843,6 +3078,11 @@ export class T4SessionBoxManager extends Context.Service<
     >(
       options: SweepSpotReclaimResumesOptions<TThread>,
     ) => Effect.Effect<SweepSpotReclaimResumesResult>;
+    readonly sweepSessionBoxInfraFailures: <
+      TThread extends SessionBoxInfraFailureThreadShell = OrchestrationV2ThreadShell,
+    >(
+      options: SweepSessionBoxInfraFailuresOptions<TThread>,
+    ) => Effect.Effect<SweepSessionBoxInfraFailuresResult>;
     readonly remoteSecretsDir?: string;
     readonly stageInboundAttachments: (
       threadId: string,
@@ -2988,6 +3228,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const attachedThreadsByBox = new Map<string, Set<string>>();
   const sessionMetadataByThread = new Map<string, SessionBoxProviderMetadata>();
   const verifiedBootstrapByBox = new Map<string, VerifiedBootstrapRecord>();
+  const consecutiveSecretSyncFailures = new Map<string, number>();
+  const pendingCredentialRetryByBox = new Map<
+    string,
+    { readonly payload: RemoteSecretsSyncRequest; readonly version: number }
+  >();
+  let nextPendingCredentialRetryVersion = 0;
+  const reconcilingBoxes = new Set<string>();
+  const bootstrapCompletionsByBox = new Map<string, number>();
+  const inFlightInfraRecoveries = new Set<string>();
+  const loggedInfraRecoveryCapRunIds = new Set<string>();
   const inFlightBoxEvents = new Map<
     string,
     { readonly done: Deferred.Deferred<void>; fiber: Fiber.Fiber<void, never> | null }
@@ -3021,6 +3271,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         verifiedAtMs,
         generation: nextBootstrapGeneration,
       });
+      if (health !== null && health.ok) {
+        consecutiveSecretSyncFailures.delete(boxId);
+      }
     },
   );
 
@@ -3252,49 +3505,36 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const withPreservedStagedMetadata = (
     persisted: SessionBoxProviderMetadata,
     target: SessionBoxProviderMetadata,
-  ): SessionBoxProviderMetadata => ({
-    ...target,
-    ...(target.needsOnDemandMigration !== undefined
-      ? target.needsOnDemandMigration
-        ? { needsOnDemandMigration: true }
-        : {}
-      : persisted.needsOnDemandMigration === true
-        ? { needsOnDemandMigration: true }
-        : {}),
-    ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
-      ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
-      : {}),
-    ...(persisted.stagedNativeAttachments !== undefined &&
-    persisted.stagedNativeAttachments.length > 0
-      ? { stagedNativeAttachments: persisted.stagedNativeAttachments }
-      : {}),
-    ...(persisted.stagedRequestSecretFiles !== undefined &&
-    persisted.stagedRequestSecretFiles.length > 0
-      ? { stagedRequestSecretFiles: persisted.stagedRequestSecretFiles }
-      : {}),
-  });
-
-  const mergeNeedsOnDemandMigration = (
-    currentJson: string | null | undefined,
-    threadId: string,
-    needsOnDemandMigration: boolean,
-  ): string => {
-    const persisted = parseSessionMetadataJson(currentJson);
-    const cached = sessionMetadataByThread.get(threadId);
-    const base = cached ?? persisted;
-    const pendingSnapshotHydration =
-      persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
-    const mergedForDb: SessionBoxProviderMetadata = {
-      provider: base.provider ?? null,
-      nativeSessionId: base.nativeSessionId ?? null,
-      claudeProjectSlug: base.claudeProjectSlug ?? null,
-      antigravityProfileDir: base.antigravityProfileDir ?? null,
-      repoName: base.repoName ?? persisted.repoName ?? null,
-      ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
-      ...(persisted.pendingSpotReclaimResume != null
-        ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
-        : {}),
-      ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
+  ): SessionBoxProviderMetadata => {
+    const {
+      needsOnDemandMigration: targetNeedsMigration,
+      preserveLocalArtifactsOnNextWake: targetPreserveArtifacts,
+      boxInfraRecovery: targetBoxInfraRecovery,
+      ...restTarget
+    } = target;
+    return {
+      ...restTarget,
+      ...(targetBoxInfraRecovery !== undefined
+        ? targetBoxInfraRecovery !== null && Object.keys(targetBoxInfraRecovery).length > 0
+          ? { boxInfraRecovery: targetBoxInfraRecovery }
+          : {}
+        : persisted.boxInfraRecovery != null && Object.keys(persisted.boxInfraRecovery).length > 0
+          ? { boxInfraRecovery: persisted.boxInfraRecovery }
+          : {}),
+      ...(targetNeedsMigration !== undefined
+        ? targetNeedsMigration
+          ? { needsOnDemandMigration: true }
+          : {}
+        : persisted.needsOnDemandMigration === true
+          ? { needsOnDemandMigration: true }
+          : {}),
+      ...(targetPreserveArtifacts !== undefined
+        ? targetPreserveArtifacts
+          ? { preserveLocalArtifactsOnNextWake: true }
+          : {}
+        : persisted.preserveLocalArtifactsOnNextWake === true
+          ? { preserveLocalArtifactsOnNextWake: true }
+          : {}),
       ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
         ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
         : {}),
@@ -3307,6 +3547,80 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ? { stagedRequestSecretFiles: persisted.stagedRequestSecretFiles }
         : {}),
     };
+  };
+
+  const mergePreserveLocalArtifactsOnNextWake = (
+    currentJson: string | null | undefined,
+    primaryThreadId: string,
+    preserveLocalArtifactsOnNextWake: boolean,
+  ): string => {
+    const persisted = parseSessionMetadataJson(currentJson);
+    const cached = sessionMetadataByThread.get(primaryThreadId);
+    const base = cached ?? persisted;
+    const pendingSnapshotHydration =
+      persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
+    const mergedForDb = withPreservedStagedMetadata(persisted, {
+      provider: base.provider ?? null,
+      nativeSessionId: base.nativeSessionId ?? null,
+      claudeProjectSlug: base.claudeProjectSlug ?? null,
+      antigravityProfileDir: base.antigravityProfileDir ?? null,
+      repoName: base.repoName ?? persisted.repoName ?? null,
+      ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
+      ...(persisted.pendingSpotReclaimResume != null
+        ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
+        : {}),
+      preserveLocalArtifactsOnNextWake,
+    });
+    return serializeSessionMetadataJson(mergedForDb);
+  };
+
+  const mergeNeedsOnDemandMigration = (
+    currentJson: string | null | undefined,
+    threadId: string,
+    needsOnDemandMigration: boolean,
+  ): string => {
+    const persisted = parseSessionMetadataJson(currentJson);
+    const cached = sessionMetadataByThread.get(threadId);
+    const base = cached ?? persisted;
+    const pendingSnapshotHydration =
+      persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
+    const mergedForDb = withPreservedStagedMetadata(persisted, {
+      provider: base.provider ?? null,
+      nativeSessionId: base.nativeSessionId ?? null,
+      claudeProjectSlug: base.claudeProjectSlug ?? null,
+      antigravityProfileDir: base.antigravityProfileDir ?? null,
+      repoName: base.repoName ?? persisted.repoName ?? null,
+      ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
+      ...(persisted.pendingSpotReclaimResume != null
+        ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
+        : {}),
+      needsOnDemandMigration,
+    });
+    return serializeSessionMetadataJson(mergedForDb);
+  };
+
+  const mergeBoxInfraRecovery = (
+    currentJson: string | null | undefined,
+    primaryThreadId: string,
+    boxInfraRecovery: BoxInfraRecoveryMap | null,
+  ): string => {
+    const persisted = parseSessionMetadataJson(currentJson);
+    const cached = sessionMetadataByThread.get(primaryThreadId);
+    const base = cached ?? persisted;
+    const pendingSnapshotHydration =
+      persisted.pendingSnapshotHydration ?? cached?.pendingSnapshotHydration;
+    const mergedForDb = withPreservedStagedMetadata(persisted, {
+      provider: base.provider ?? null,
+      nativeSessionId: base.nativeSessionId ?? null,
+      claudeProjectSlug: base.claudeProjectSlug ?? null,
+      antigravityProfileDir: base.antigravityProfileDir ?? null,
+      repoName: base.repoName ?? persisted.repoName ?? null,
+      ...(pendingSnapshotHydration !== undefined ? { pendingSnapshotHydration } : {}),
+      ...(persisted.pendingSpotReclaimResume != null
+        ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
+        : {}),
+      boxInfraRecovery,
+    });
     return serializeSessionMetadataJson(mergedForDb);
   };
 
@@ -3427,7 +3741,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ...(persisted.pendingSpotReclaimResume != null
               ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
               : {}),
+            ...(persisted.boxInfraRecovery != null
+              ? { boxInfraRecovery: persisted.boxInfraRecovery }
+              : {}),
             ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
+            ...(persisted.preserveLocalArtifactsOnNextWake === true
+              ? { preserveLocalArtifactsOnNextWake: true }
+              : {}),
             ...(nextArtifacts.length > 0 ? { stagedArtifactPaths: nextArtifacts } : {}),
             ...(nextNative.length > 0 ? { stagedNativeAttachments: nextNative } : {}),
             ...(nextRequestSecrets.length > 0
@@ -3476,7 +3796,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ...(persisted.pendingSpotReclaimResume != null
             ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
             : {}),
+          ...(persisted.boxInfraRecovery != null
+            ? { boxInfraRecovery: persisted.boxInfraRecovery }
+            : {}),
           ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
+          ...(persisted.preserveLocalArtifactsOnNextWake === true
+            ? { preserveLocalArtifactsOnNextWake: true }
+            : {}),
           ...(persisted.stagedArtifactPaths !== undefined &&
           persisted.stagedArtifactPaths.length > 0
             ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
@@ -3528,10 +3854,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         meta.pendingSpotReclaimResume !== undefined
           ? meta.pendingSpotReclaimResume
           : (persisted.pendingSpotReclaimResume ?? null);
+      const boxInfraRecovery =
+        meta.boxInfraRecovery !== undefined
+          ? meta.boxInfraRecovery
+          : (persisted.boxInfraRecovery ?? null);
       const needsOnDemandMigration =
         meta.needsOnDemandMigration !== undefined
           ? meta.needsOnDemandMigration === true
           : persisted.needsOnDemandMigration === true;
+      const preserveLocalArtifactsOnNextWake =
+        meta.preserveLocalArtifactsOnNextWake !== undefined
+          ? meta.preserveLocalArtifactsOnNextWake === true
+          : persisted.preserveLocalArtifactsOnNextWake === true;
       const stagedArtifactPaths =
         meta.stagedArtifactPaths !== undefined
           ? parseStagedArtifactPaths(meta.stagedArtifactPaths)
@@ -3571,7 +3905,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const mergedForDb: SessionBoxProviderMetadata = {
         ...mergedForCache,
         ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
+        ...(boxInfraRecovery !== null && Object.keys(boxInfraRecovery).length > 0
+          ? { boxInfraRecovery }
+          : {}),
         ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
+        ...(preserveLocalArtifactsOnNextWake ? { preserveLocalArtifactsOnNextWake: true } : {}),
         ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
         ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
         ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -3884,6 +4222,354 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
   };
 
+  const reconcileUnreachableRunningBox = Effect.fn(
+    "T4SessionBoxManager.reconcileUnreachableRunningBox",
+  )(function* (boxId: string) {
+    if (inFlightWakes.has(boxId) || stoppingBoxes.has(boxId) || reconcilingBoxes.has(boxId)) {
+      return { kind: "skipped" as const };
+    }
+    reconcilingBoxes.add(boxId);
+    return yield* Effect.gen(function* () {
+      const outcome = yield* withBoxLock(
+        boxId,
+        Effect.gen(function* () {
+          if (inFlightWakes.has(boxId) || stoppingBoxes.has(boxId)) {
+            return { kind: "skipped" as const };
+          }
+          const fresh = yield* getBoxById(boxId);
+          if (fresh === null || fresh.state !== "running" || !fresh.instanceId) {
+            return { kind: "skipped" as const };
+          }
+          const described = yield* Effect.tryPromise({
+            try: () => awsDriver.describe({ boxId: fresh.boxId, instanceId: fresh.instanceId! }),
+            catch: (cause) =>
+              new T4SessionBoxError({
+                operation: "reconcile-describe",
+                boxId: fresh.boxId,
+                reason: cause instanceof Error ? cause.message : String(cause),
+                cause,
+              }),
+          }).pipe(
+            Effect.tapError((cause) =>
+              Effect.logWarning("t4 session box unreachable-running describe failed", {
+                boxId: fresh.boxId,
+                instanceId: fresh.instanceId,
+                cause,
+              }),
+            ),
+            Effect.orElseSucceed(() => null),
+          );
+          if (described === null) {
+            return { kind: "describe-failed" as const };
+          }
+
+          const ec2State = described.state.trim().toLowerCase();
+          const now = yield* nowIso;
+
+          if (ec2State === "stopped" || ec2State === "stopping") {
+            verifiedBootstrapByBox.delete(fresh.boxId);
+            consecutiveSecretSyncFailures.delete(fresh.boxId);
+            pendingCredentialRetryByBox.delete(fresh.boxId);
+            yield* releasePreviewPorts(fresh.boxId).pipe(Effect.ignore);
+            const marked = yield* markPersistentSpotForOnDemandMigration(
+              fresh,
+              described,
+              "reconcile_unreachable_stopped",
+            );
+            // The box stopped unexpectedly without a clean flush; preserve any newer ~/artifacts on EBS on next wake.
+            yield* withBoxMetaLock(
+              marked.boxId,
+              Effect.gen(function* () {
+                const latestForMeta = (yield* getBoxById(marked.boxId)) ?? marked;
+                yield* store
+                  .updateBox(marked.boxId, {
+                    state: "stopped",
+                    stoppedAt: now,
+                    sessionMetadataJson: mergePreserveLocalArtifactsOnNextWake(
+                      latestForMeta.sessionMetadataJson,
+                      latestForMeta.threadId,
+                      true,
+                    ),
+                    updatedAt: now,
+                  })
+                  .pipe(Effect.ignore);
+              }),
+            );
+            yield* Effect.logWarning(
+              "t4 session box reconciled unreachable running box to stopped",
+              {
+                boxId: fresh.boxId,
+                instanceId: fresh.instanceId,
+                ec2State: described.state,
+              },
+            );
+            return { kind: "stopped" as const };
+          }
+
+          if (isEc2GoneState(ec2State)) {
+            verifiedBootstrapByBox.delete(fresh.boxId);
+            consecutiveSecretSyncFailures.delete(fresh.boxId);
+            pendingCredentialRetryByBox.delete(fresh.boxId);
+            yield* releasePreviewPorts(fresh.boxId).pipe(Effect.ignore);
+            clearStagedUploadCacheForBox(fresh.boxId);
+            const safety = verifySnapshotSafeForHibernation(fresh);
+            if (safety.safe) {
+              const forceOnDemand =
+                isAwsSpotInstance(described) || getConfig().pricingMode === "on-demand";
+              yield* withBoxMetaLock(
+                fresh.boxId,
+                Effect.gen(function* () {
+                  const latestForMeta = (yield* getBoxById(fresh.boxId)) ?? fresh;
+                  const metaBeforeHib = parseSessionMetadataJson(latestForMeta.sessionMetadataJson);
+                  const hadMigrationFlag = metaBeforeHib.needsOnDemandMigration === true;
+                  const hadPreserveArtifacts =
+                    metaBeforeHib.preserveLocalArtifactsOnNextWake === true;
+                  let nextMetaJson = latestForMeta.sessionMetadataJson;
+                  if (hadMigrationFlag) {
+                    nextMetaJson = mergeNeedsOnDemandMigration(
+                      nextMetaJson,
+                      latestForMeta.threadId,
+                      false,
+                    );
+                  }
+                  if (hadPreserveArtifacts) {
+                    nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
+                      nextMetaJson,
+                      latestForMeta.threadId,
+                      false,
+                    );
+                  }
+                  yield* store
+                    .updateBox(fresh.boxId, {
+                      state: "hibernated",
+                      hibernatedAt: now,
+                      stoppedAt: null,
+                      instanceId: null,
+                      privateIp: null,
+                      directEndpoint: null,
+                      ...(forceOnDemand ? { pricingMode: "on-demand" as const } : {}),
+                      ...(hadMigrationFlag || hadPreserveArtifacts
+                        ? { sessionMetadataJson: nextMetaJson }
+                        : {}),
+                      updatedAt: now,
+                    })
+                    .pipe(Effect.ignore);
+                }),
+              );
+              yield* Effect.logWarning(
+                "t4 session box reconciled unreachable running box to hibernated from verified snapshot",
+                {
+                  boxId: fresh.boxId,
+                  instanceId: fresh.instanceId,
+                  ec2State: described.state,
+                },
+              );
+              return { kind: "hibernated" as const };
+            }
+            const errMsg = `EC2 instance ${fresh.instanceId} is ${described.state}; no safe snapshot (${safety.reason})`;
+            yield* store
+              .updateBox(fresh.boxId, {
+                state: "error",
+                privateIp: null,
+                directEndpoint: null,
+                error: errMsg,
+                updatedAt: now,
+              })
+              .pipe(Effect.ignore);
+            yield* Effect.logWarning(
+              "t4 session box reconciled unreachable running box to error (no safe snapshot)",
+              {
+                boxId: fresh.boxId,
+                instanceId: fresh.instanceId,
+                ec2State: described.state,
+                reason: safety.reason,
+              },
+            );
+            return { kind: "error" as const };
+          }
+
+          if (ec2State === "running") {
+            let latestBox = fresh;
+            if (described.privateIp && described.privateIp !== fresh.privateIp) {
+              latestBox =
+                (yield* store
+                  .updateBox(fresh.boxId, {
+                    privateIp: described.privateIp,
+                    updatedAt: now,
+                  })
+                  .pipe(Effect.orElseSucceed(() => null))) ?? fresh;
+            }
+            const target = buildTarget(latestBox);
+            if (target === null) {
+              return { kind: "still-unreachable" as const };
+            }
+            const healthAttempt = yield* Effect.tryPromise({
+              try: () => agentHealth(target, FAST_PATH_HEALTH_TIMEOUT_MS),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "reconcile-health",
+                  boxId: latestBox.boxId,
+                  reason: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
+            }).pipe(
+              Effect.map((health) => ({ ok: true as const, health })),
+              Effect.orElseSucceed(() => ({ ok: false as const })),
+            );
+            if (healthAttempt.ok && healthAttempt.health.ok) {
+              const prev = verifiedBootstrapByBox.get(latestBox.boxId);
+              if (isHealthUnbootstrapped(healthAttempt.health, prev, latestBox.instanceId)) {
+                verifiedBootstrapByBox.delete(latestBox.boxId);
+                return {
+                  kind: "needs-rebootstrap" as const,
+                  box: latestBox,
+                  target,
+                  observedGeneration: prev?.generation ?? 0,
+                };
+              }
+              yield* recordVerifiedBootstrap(
+                latestBox.boxId,
+                latestBox.instanceId,
+                healthAttempt.health,
+              );
+              return { kind: "healthy" as const };
+            }
+            verifiedBootstrapByBox.delete(latestBox.boxId);
+            return { kind: "still-unreachable" as const };
+          }
+
+          return { kind: "skipped" as const };
+        }),
+      );
+
+      // Re-bootstrap runs outside withBoxLock because enqueueOrJoinBoxWake acquires withBoxLock.
+      if (outcome.kind === "needs-rebootstrap") {
+        yield* Effect.logWarning(
+          "t4 session box unreachable-running probe found unbootstrapped agent; proactively re-bootstrapping",
+          { boxId: outcome.box.boxId, instanceId: outcome.box.instanceId },
+        );
+        const rebootstrapped = yield* rebootstrapRunningBox(outcome.box, outcome.target, {
+          touchActivity: false,
+          observedGeneration: outcome.observedGeneration,
+          onlyIfRunning: true,
+        }).pipe(
+          Effect.as(true),
+          Effect.tapError((cause) =>
+            Effect.logWarning("t4 session box proactive re-bootstrap after reconcile failed", {
+              boxId: outcome.box.boxId,
+              cause,
+            }),
+          ),
+          Effect.orElseSucceed(() => false),
+        );
+        if (rebootstrapped) {
+          consecutiveSecretSyncFailures.delete(outcome.box.boxId);
+          pendingCredentialRetryByBox.delete(outcome.box.boxId);
+          return { kind: "rebootstrapped" as const };
+        }
+        return { kind: "still-unreachable" as const };
+      }
+
+      return outcome;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          reconcilingBoxes.delete(boxId);
+        }),
+      ),
+    );
+  });
+
+  const syncSecretsToSingleBox = Effect.fn("T4SessionBoxManager.syncSecretsToSingleBox")(function* (
+    box: T4SessionBoxRow,
+    payload: RemoteSecretsSyncRequest,
+    opts?: { readonly retryVersion?: number },
+  ) {
+    const target = buildTarget(box);
+    if (target === null) return false;
+    const existingPending =
+      opts?.retryVersion === undefined ? pendingCredentialRetryByBox.get(box.boxId) : undefined;
+    const consumedVersion = opts?.retryVersion ?? existingPending?.version;
+    const effectivePayload =
+      existingPending !== undefined
+        ? mergeSecretsSyncPayload(existingPending.payload, payload)
+        : payload;
+    const observedGeneration = verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
+    const syncOnce = (t: SessionBoxTarget) =>
+      Effect.tryPromise({
+        try: async () => {
+          await agentSyncSecrets(t, effectivePayload);
+          return true;
+        },
+        catch: (cause) =>
+          new T4SessionBoxError({
+            operation: "sync-secrets",
+            boxId: box.boxId,
+            reason: cause instanceof Error ? cause.message : String(cause),
+            cause,
+          }),
+      });
+    const outcome = yield* syncOnce(target).pipe(
+      Effect.catchIf(
+        (err) => isBoxNotBootstrappedError(err),
+        (err) =>
+          Effect.gen(function* () {
+            const recovered = yield* recoverUnbootstrappedRunningBox(box.boxId, {
+              observedGeneration,
+              touchActivity: false,
+            }).pipe(Effect.orElseSucceed(() => null));
+            if (recovered === null) return yield* err;
+            return yield* syncOnce(recovered.target);
+          }),
+      ),
+      Effect.map(() => ({ ok: true as const })),
+      Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+    );
+
+    if (outcome.ok) {
+      consecutiveSecretSyncFailures.delete(box.boxId);
+      if (
+        consumedVersion !== undefined &&
+        pendingCredentialRetryByBox.get(box.boxId)?.version === consumedVersion
+      ) {
+        pendingCredentialRetryByBox.delete(box.boxId);
+      }
+      return true;
+    }
+
+    yield* Effect.logWarning("t4 session box secret sync failed", {
+      boxId: box.boxId,
+      cause: outcome.err,
+    });
+
+    let reconciledKind: string | null = null;
+    if (isTransientRelayConnectError(outcome.err)) {
+      const nextCount = (consecutiveSecretSyncFailures.get(box.boxId) ?? 0) + 1;
+      consecutiveSecretSyncFailures.set(box.boxId, nextCount);
+      if (nextCount >= SECRET_SYNC_RECONCILE_THRESHOLD) {
+        const reconciled = yield* reconcileUnreachableRunningBox(box.boxId);
+        reconciledKind = reconciled.kind;
+      }
+    }
+
+    if (reconciledKind !== "rebootstrapped") {
+      const afterBox = yield* getBoxById(box.boxId);
+      if (afterBox !== null && afterBox.state === "running") {
+        const currentPending = pendingCredentialRetryByBox.get(box.boxId);
+        const merged = mergeSecretsSyncPayload(currentPending?.payload, effectivePayload);
+        nextPendingCredentialRetryVersion += 1;
+        pendingCredentialRetryByBox.set(box.boxId, {
+          payload: merged,
+          version: nextPendingCredentialRetryVersion,
+        });
+      } else {
+        pendingCredentialRetryByBox.delete(box.boxId);
+      }
+    }
+
+    return false;
+  });
+
   const broadcastSecretsDetailed = Effect.fn("T4SessionBoxManager.broadcastSecretsDetailed")(
     function* (
       payload: RemoteSecretsSyncRequest,
@@ -3898,47 +4584,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
       const outcomes = yield* Effect.forEach(
         targets,
-        (box) =>
-          Effect.gen(function* () {
-            const target = buildTarget(box);
-            if (target === null) return false;
-            const observedGeneration = verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
-            const syncOnce = (t: SessionBoxTarget) =>
-              Effect.tryPromise({
-                try: async () => {
-                  await agentSyncSecrets(t, payload);
-                  return true;
-                },
-                catch: (cause) =>
-                  new T4SessionBoxError({
-                    operation: "sync-secrets",
-                    boxId: box.boxId,
-                    reason: cause instanceof Error ? cause.message : String(cause),
-                    cause,
-                  }),
-              });
-            return yield* syncOnce(target).pipe(
-              Effect.catchIf(
-                (err) => isBoxNotBootstrappedError(err),
-                (err) =>
-                  Effect.gen(function* () {
-                    const recovered = yield* recoverUnbootstrappedRunningBox(box.boxId, {
-                      observedGeneration,
-                      touchActivity: false,
-                    }).pipe(Effect.orElseSucceed(() => null));
-                    if (recovered === null) return yield* err;
-                    return yield* syncOnce(recovered.target);
-                  }),
-              ),
-              Effect.tapError((cause) =>
-                Effect.logWarning("t4 session box secret sync failed", {
-                  boxId: box.boxId,
-                  cause,
-                }),
-              ),
-              Effect.orElseSucceed(() => false),
-            );
-          }),
+        (box) => syncSecretsToSingleBox(box, payload),
         { concurrency: BROADCAST_CONCURRENCY },
       );
       const delivered = outcomes.filter(Boolean).length;
@@ -4046,10 +4692,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           },
           { excludeBoxId: input.boxId ?? null },
         );
-        // Only advance watcher digest when every running box received the update (Nit #6).
-        if (broadcastResult.allDelivered) {
-          lastCredentialDigests.set(`codex:${key}`, sha256Hex(input.authJson));
-        }
+        // Always advance digest: failed running boxes are queued per-box in pendingCredentialRetryByBox.
+        lastCredentialDigests.set(`codex:${key}`, sha256Hex(input.authJson));
         return { ok: true, accepted: true, broadcastCount: broadcastResult.delivered } as const;
       }),
     );
@@ -4233,7 +4877,27 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
       }
 
-      if (!changed) return 0;
+      if (!changed) {
+        if (pendingCredentialRetryByBox.size === 0) return 0;
+        const retries = [...pendingCredentialRetryByBox.entries()];
+        const outcomes = yield* Effect.forEach(
+          retries,
+          ([boxId, entry]) =>
+            Effect.gen(function* () {
+              const box = yield* getBoxById(boxId);
+              if (box === null || box.state !== "running") {
+                pendingCredentialRetryByBox.delete(boxId);
+                consecutiveSecretSyncFailures.delete(boxId);
+                return false;
+              }
+              return yield* syncSecretsToSingleBox(box, entry.payload, {
+                retryVersion: entry.version,
+              });
+            }),
+          { concurrency: BROADCAST_CONCURRENCY },
+        );
+        return outcomes.filter(Boolean).length;
+      }
 
       const payload: RemoteSecretsSyncRequest = {
         ...(Object.keys(codexAccounts).length > 0 ? { codexAccounts } : {}),
@@ -4242,17 +4906,23 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ...(Object.keys(envFiles).length > 0 ? { envFiles } : {}),
       };
       const broadcastResult = yield* broadcastSecretsDetailed(payload);
-      // Commit new digests only when delivered to every running box (or 0 running boxes) (Nit #6).
-      if (broadcastResult.allDelivered) {
-        for (const [id, hash] of pendingSets) {
-          lastCredentialDigests.set(id, hash);
-        }
-        for (const id of pendingDeletes) {
-          lastCredentialDigests.delete(id);
-        }
-        if (pendingRamSnapshot !== null) {
-          lastRamSecretsGen = pendingRamSnapshot.gen;
-          lastRamSecretKeys = new Set(pendingRamSnapshot.files.keys());
+      // Always advance watcher digests so healthy boxes are never re-spammed when one box is dead;
+      // failed running boxes stay isolated in pendingCredentialRetryByBox.
+      for (const [id, hash] of pendingSets) {
+        lastCredentialDigests.set(id, hash);
+      }
+      for (const id of pendingDeletes) {
+        lastCredentialDigests.delete(id);
+      }
+      if (pendingRamSnapshot !== null) {
+        lastRamSecretsGen = pendingRamSnapshot.gen;
+        lastRamSecretKeys = new Set(pendingRamSnapshot.files.keys());
+      }
+      for (const pendingBoxId of pendingCredentialRetryByBox.keys()) {
+        const pendingBox = yield* getBoxById(pendingBoxId);
+        if (pendingBox === null || pendingBox.state !== "running") {
+          pendingCredentialRetryByBox.delete(pendingBoxId);
+          consecutiveSecretSyncFailures.delete(pendingBoxId);
         }
       }
       return broadcastResult.delivered;
@@ -4302,6 +4972,24 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           // Only delete directory-tree files if baseSha256 matches (never clobber concurrent writes).
           if (currentSha !== null && input.baseSha256 && currentSha === input.baseSha256) {
             NodeFS.rmSync(targetPath, { force: true });
+            const senderPending = pendingCredentialRetryByBox.get(input.boxId);
+            if (senderPending?.payload.sharedHome?.[normRel] !== undefined) {
+              const { [normRel]: _omitted, ...remainingShared } = senderPending.payload.sharedHome;
+              const { sharedHome: _oldShared, ...restPayload } = senderPending.payload;
+              const nextPayload: RemoteSecretsSyncRequest =
+                Object.keys(remainingShared).length > 0
+                  ? { ...restPayload, sharedHome: remainingShared }
+                  : restPayload;
+              if (Object.keys(nextPayload).length === 0) {
+                pendingCredentialRetryByBox.delete(input.boxId);
+              } else {
+                nextPendingCredentialRetryVersion += 1;
+                pendingCredentialRetryByBox.set(input.boxId, {
+                  payload: nextPayload,
+                  version: nextPendingCredentialRetryVersion,
+                });
+              }
+            }
             const broadcastCount = yield* broadcastSecretsToRunningBoxes(
               { sharedHome: { [normRel]: null } },
               { excludeBoxId: input.boxId },
@@ -4357,6 +5045,27 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         });
         if (isMergeable) {
           rememberSharedHomeBase(normRel, finalSha, finalBuf.toString("utf8"));
+        }
+
+        if (!merged) {
+          const senderPending = pendingCredentialRetryByBox.get(input.boxId);
+          if (senderPending?.payload.sharedHome?.[normRel] !== undefined) {
+            const { [normRel]: _omitted, ...remainingShared } = senderPending.payload.sharedHome;
+            const { sharedHome: _oldShared, ...restPayload } = senderPending.payload;
+            const nextPayload: RemoteSecretsSyncRequest =
+              Object.keys(remainingShared).length > 0
+                ? { ...restPayload, sharedHome: remainingShared }
+                : restPayload;
+            if (Object.keys(nextPayload).length === 0) {
+              pendingCredentialRetryByBox.delete(input.boxId);
+            } else {
+              nextPendingCredentialRetryVersion += 1;
+              pendingCredentialRetryByBox.set(input.boxId, {
+                payload: nextPayload,
+                version: nextPendingCredentialRetryVersion,
+              });
+            }
+          }
         }
 
         const broadcastCount = yield* broadcastSecretsToRunningBoxes(
@@ -5089,6 +5798,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
       yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
       verifiedBootstrapByBox.delete(box.boxId);
+      consecutiveSecretSyncFailures.delete(box.boxId);
+      pendingCredentialRetryByBox.delete(box.boxId);
 
       const latestAfterExport = (yield* getBoxById(box.boxId)) ?? box;
       let needsOnDemandMigration =
@@ -5098,7 +5809,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const instanceIdToStop = latestAfterExport.instanceId ?? box.instanceId;
       if (
         !needsOnDemandMigration &&
-        latestAfterExport.pricingMode === "on-demand" &&
+        (latestAfterExport.pricingMode === "on-demand" ||
+          getConfig().pricingMode === "on-demand") &&
         instanceIdToStop !== null
       ) {
         const described = yield* Effect.tryPromise({
@@ -5200,6 +5912,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const latestForMeta = (yield* getBoxById(box.boxId)) ?? latestAfterExport;
             yield* store
               .updateBox(box.boxId, {
+                pricingMode: "on-demand",
                 state: "stopped",
                 stoppedAt: now,
                 sessionMetadataJson: mergeNeedsOnDemandMigration(
@@ -5243,6 +5956,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const hibernateBoxUnlocked = Effect.fn("T4SessionBoxManager.hibernateBoxUnlocked")(function* (
     box: T4SessionBoxRow,
+    opts?: { readonly pricingMode?: SessionBoxPricingMode },
   ) {
     if (box.state === "hibernated" || box.state === "terminated") {
       return { ok: true } as const;
@@ -5280,28 +5994,36 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     const now = yield* nowIso;
     verifiedBootstrapByBox.delete(current.boxId);
+    consecutiveSecretSyncFailures.delete(current.boxId);
+    pendingCredentialRetryByBox.delete(current.boxId);
     clearStagedUploadCacheForBox(current.boxId);
     yield* withBoxMetaLock(
       current.boxId,
       Effect.gen(function* () {
         const latestForMeta = (yield* getBoxById(current.boxId)) ?? current;
-        const hadMigrationFlag =
-          parseSessionMetadataJson(latestForMeta.sessionMetadataJson).needsOnDemandMigration ===
-          true;
+        const metaBeforeHib = parseSessionMetadataJson(latestForMeta.sessionMetadataJson);
+        const hadMigrationFlag = metaBeforeHib.needsOnDemandMigration === true;
+        const hadPreserveArtifacts = metaBeforeHib.preserveLocalArtifactsOnNextWake === true;
+        let nextMetaJson = latestForMeta.sessionMetadataJson;
+        if (hadMigrationFlag) {
+          nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latestForMeta.threadId, false);
+        }
+        if (hadPreserveArtifacts) {
+          nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
+            nextMetaJson,
+            latestForMeta.threadId,
+            false,
+          );
+        }
         yield* store
           .updateBox(current.boxId, {
             state: "hibernated",
             hibernatedAt: now,
             instanceId: null,
             privateIp: null,
-            ...(hadMigrationFlag
-              ? {
-                  sessionMetadataJson: mergeNeedsOnDemandMigration(
-                    latestForMeta.sessionMetadataJson,
-                    latestForMeta.threadId,
-                    false,
-                  ),
-                }
+            ...(opts?.pricingMode !== undefined ? { pricingMode: opts.pricingMode } : {}),
+            ...(hadMigrationFlag || hadPreserveArtifacts
+              ? { sessionMetadataJson: nextMetaJson }
               : {}),
             updatedAt: now,
           })
@@ -5522,6 +6244,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           activeRefGenerations.delete(box.boxId);
           activePtysByBox.delete(box.boxId);
           lastPtyActivityTouchMs.delete(box.boxId);
+          consecutiveSecretSyncFailures.delete(box.boxId);
+          pendingCredentialRetryByBox.delete(box.boxId);
+          bootstrapCompletionsByBox.delete(box.boxId);
           sessionMetadataByThread.delete(box.threadId);
           clearStagedUploadCacheForBox(box.boxId);
           const members = attachedThreadsByBox.get(box.boxId);
@@ -5615,7 +6340,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           let ghostHandled = false;
           if (
             box.instanceId !== null &&
-            (stoppedMeta.needsOnDemandMigration === true || box.pricingMode === "on-demand")
+            (stoppedMeta.needsOnDemandMigration === true ||
+              box.pricingMode === "on-demand" ||
+              cfg.pricingMode === "on-demand")
           ) {
             const ghostAction = yield* withBoxLock(
               box.boxId,
@@ -5659,10 +6386,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         boxId: fresh.boxId,
                         instanceId: fresh.instanceId,
                         pricingMode: fresh.pricingMode,
+                        configPricingMode: cfg.pricingMode,
                         spotRequestId: described?.spotRequestId ?? null,
                       },
                     );
-                    const hibOutcome = yield* hibernateBoxUnlocked(fresh).pipe(
+                    const hibOutcome = yield* hibernateBoxUnlocked(fresh, {
+                      pricingMode: "on-demand",
+                    }).pipe(
                       Effect.orElseSucceed(
                         () => ({ ok: false, reason: "hibernate_error" }) as const,
                       ),
@@ -5698,7 +6428,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 verifiedBootstrapByBox.delete(fresh.boxId);
                 const safety = verifySnapshotSafeForHibernation(fresh);
                 if (safety.safe) {
-                  const hibOutcome = yield* hibernateBoxUnlocked(fresh).pipe(
+                  const hibOutcome = yield* hibernateBoxUnlocked(
+                    fresh,
+                    isAwsSpotInstance(described) || cfg.pricingMode === "on-demand"
+                      ? { pricingMode: "on-demand" }
+                      : undefined,
+                  ).pipe(
                     Effect.orElseSucceed(() => ({ ok: false, reason: "hibernate_error" }) as const),
                   );
                   if (hibOutcome.ok) {
@@ -6126,6 +6861,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: clientBundleOutcome.reason,
       });
     }
+    const preBootstrapRetryVersion = pendingCredentialRetryByBox.get(box.boxId)?.version ?? null;
     const secrets = collectSecretsForBootstrap();
     const boxBeforeBootstrap = (yield* getBoxById(box.boxId)) ?? box;
     const preBootstrapMeta = parseSessionMetadataJson(boxBeforeBootstrap.sessionMetadataJson);
@@ -6200,6 +6936,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     // Uniform post-bootstrap/wake restore: copy any persisted staged artifacts or native attachments
     // ONLY when `GET /fs/stat` reports `exists: false` (restores replacement boxes and ephemeral
     // `/tmp/t3-attachments`, while leaving intact EBS files and unsent local edits untouched).
+    bootstrapCompletionsByBox.set(box.boxId, (bootstrapCompletionsByBox.get(box.boxId) ?? 0) + 1);
+    consecutiveSecretSyncFailures.delete(box.boxId);
+    if (
+      preBootstrapRetryVersion !== null &&
+      pendingCredentialRetryByBox.get(box.boxId)?.version === preBootstrapRetryVersion
+    ) {
+      pendingCredentialRetryByBox.delete(box.boxId);
+    }
     clearStagedUploadCacheForBox(box.boxId);
     if (expiredRequestSecretsToPrune.length > 0) {
       yield* pruneStagedRequestSecretFilesFromMetadata(box.boxId, expiredRequestSecretsToPrune);
@@ -6673,11 +7417,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       })
                       .pipe(Effect.ignore);
                   }
-                } else if (
-                  describedState === "terminated" ||
-                  describedState === "shutting-down" ||
-                  describedState === "gone"
-                ) {
+                } else if (isEc2GoneState(describedState)) {
                   if (entry.onlyIfRunning) {
                     return yield* new T4SessionBoxError({
                       operation: "rebootstrap",
@@ -6739,7 +7479,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const previousFailClosedError = failClosedHibernationErrorReason(box.error);
             const preserveLocalArtifactsOnWake =
               previousFailClosedError === "spot_reclaim_artifacts_unsynced" ||
-              previousFailClosedError === "spot_reclaim_snapshot_failed";
+              previousFailClosedError === "spot_reclaim_snapshot_failed" ||
+              parseSessionMetadataJson(box.sessionMetadataJson).preserveLocalArtifactsOnNextWake ===
+                true;
             const withPreservedFailClosedError = (message: string): string =>
               previousFailClosedError !== null ? `${previousFailClosedError}: ${message}` : message;
             let updated: T4SessionBoxRow = (yield* getBoxById(box.boxId)) ?? box;
@@ -6752,6 +7494,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             let recoveredRunningInstance = false;
             let recoveredStoppedRunningInstance = false;
             let migratedStoppedSpotToFreshLaunch = false;
+            let errorNeedsFreshLaunch = false;
             let leasedPreviewPortsDuringWake = false;
             let rolledBack = false;
             let finalizedReady = false;
@@ -6813,7 +7556,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 );
               }
               const rollbackNow = yield* nowIso;
-              if (recoveredRunningInstance) {
+              if (recoveredRunningInstance && previousState !== "error") {
                 yield* store
                   .updateBox(box.boxId, {
                     state: "running",
@@ -6828,18 +7571,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               }
               const restoreState: SessionBoxState = migratedStoppedSpotToFreshLaunch
                 ? "hibernated"
-                : previousState === "stopped" ||
-                    recoveredStoppedRunningInstance ||
-                    startedExistingInstanceId !== null
-                  ? "stopped"
-                  : recoveredExistingInstance
-                    ? "provisioning"
-                    : "hibernated";
+                : previousState === "error"
+                  ? "error"
+                  : previousState === "stopped" ||
+                      recoveredStoppedRunningInstance ||
+                      startedExistingInstanceId !== null
+                    ? "stopped"
+                    : recoveredExistingInstance
+                      ? "provisioning"
+                      : "hibernated";
               const restoreInstanceId =
                 startedExistingInstanceId ??
                 (migratedStoppedSpotToFreshLaunch
                   ? null
-                  : previousState === "stopped" || recoveredStoppedRunningInstance
+                  : previousState === "error" ||
+                      previousState === "stopped" ||
+                      recoveredStoppedRunningInstance
                     ? previousInstanceId
                     : recoveredExistingInstance
                       ? recoveredExistingInstanceId
@@ -6848,16 +7595,44 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 restoreState === "stopped" || restoreState === "provisioning"
                   ? withPreservedFailClosedError(err.message)
                   : err.message;
-              yield* store
-                .updateBox(box.boxId, {
-                  state: restoreState,
-                  instanceId: restoreInstanceId,
-                  privateIp: null,
-                  directEndpoint: null,
-                  error: rollbackError,
-                  updatedAt: rollbackNow,
-                })
-                .pipe(Effect.ignore);
+              const shouldPersistPreserveArtifacts =
+                !includeArtifactsBundle &&
+                restoreState !== "hibernated" &&
+                !migratedStoppedSpotToFreshLaunch;
+              if (shouldPersistPreserveArtifacts) {
+                yield* withBoxMetaLock(
+                  box.boxId,
+                  Effect.gen(function* () {
+                    const latestForRollback = (yield* getBoxById(box.boxId)) ?? box;
+                    yield* store
+                      .updateBox(box.boxId, {
+                        state: restoreState,
+                        instanceId: restoreInstanceId,
+                        privateIp: null,
+                        directEndpoint: null,
+                        error: rollbackError,
+                        sessionMetadataJson: mergePreserveLocalArtifactsOnNextWake(
+                          latestForRollback.sessionMetadataJson,
+                          latestForRollback.threadId,
+                          true,
+                        ),
+                        updatedAt: rollbackNow,
+                      })
+                      .pipe(Effect.ignore);
+                  }),
+                );
+              } else {
+                yield* store
+                  .updateBox(box.boxId, {
+                    state: restoreState,
+                    instanceId: restoreInstanceId,
+                    privateIp: null,
+                    directEndpoint: null,
+                    error: rollbackError,
+                    updatedAt: rollbackNow,
+                  })
+                  .pipe(Effect.ignore);
+              }
             });
 
             return yield* Effect.gen(function* () {
@@ -6877,6 +7652,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   box.state === "stopped" &&
                   !runningNeedsStart &&
                   (box.pricingMode === "on-demand" ||
+                    cfg.pricingMode === "on-demand" ||
                     parseSessionMetadataJson(box.sessionMetadataJson).needsOnDemandMigration ===
                       true)
                 ) {
@@ -6900,10 +7676,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     Effect.orElseSucceed(() => null),
                   );
                   const wakeEc2State = wakeDescribed?.state.trim().toLowerCase() ?? "";
-                  const instanceAlreadyGone =
-                    wakeEc2State === "terminated" ||
-                    wakeEc2State === "shutting-down" ||
-                    wakeEc2State === "gone";
+                  const instanceAlreadyGone = isEc2GoneState(wakeEc2State);
                   if (isAwsSpotInstance(wakeDescribed) || instanceAlreadyGone) {
                     const safety = verifySnapshotSafeForHibernation(box);
                     const canRecoverGoneArtifactsOnly =
@@ -6944,6 +7717,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         box.boxId,
                         Effect.gen(function* () {
                           const latestForMeta = (yield* getBoxById(box.boxId)) ?? box;
+                          let nextMetaJson = mergeNeedsOnDemandMigration(
+                            latestForMeta.sessionMetadataJson,
+                            latestForMeta.threadId,
+                            false,
+                          );
+                          if (
+                            parseSessionMetadataJson(nextMetaJson)
+                              .preserveLocalArtifactsOnNextWake === true
+                          ) {
+                            nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
+                              nextMetaJson,
+                              latestForMeta.threadId,
+                              false,
+                            );
+                          }
                           return (
                             (yield* store
                               .updateBox(box.boxId, {
@@ -6954,11 +7742,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                                 instanceId: null,
                                 privateIp: null,
                                 directEndpoint: null,
-                                sessionMetadataJson: mergeNeedsOnDemandMigration(
-                                  latestForMeta.sessionMetadataJson,
-                                  latestForMeta.threadId,
-                                  false,
-                                ),
+                                sessionMetadataJson: nextMetaJson,
                                 updatedAt: migrateNow,
                               })
                               .pipe(Effect.orElseSucceed(() => null))) ?? latestForMeta
@@ -7000,7 +7784,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   ) {
                     hydrateSnapshot = true;
                   } else if (preserveLocalArtifactsOnWake) {
-                    // Preserved EBS after an incomplete spot_reclaim flush/snapshot may hold newer
+                    // Preserved EBS after an incomplete spot_reclaim flush or unexpected stop may hold newer
                     // local ~/artifacts edits; omit the server bundle so tar -xf does not clobber them.
                     includeArtifactsBundle = false;
                   }
@@ -7032,19 +7816,44 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                   startedExistingInstanceId = info.instanceId || box.instanceId;
                   const now = yield* nowIso;
-                  updated =
-                    (yield* store
-                      .updateBox(box.boxId, {
-                        instanceId: startedExistingInstanceId,
-                        privateIp: info.privateIp ?? box.privateIp,
-                        directEndpoint: info.directEndpoint ?? box.directEndpoint,
-                        az: info.az ?? box.az,
-                        state: "provisioning",
-                        stoppedAt: null,
-                        ...(previousFailClosedError !== null ? {} : { error: null }),
-                        updatedAt: now,
-                      })
-                      .pipe(Effect.orElseSucceed(() => null))) ?? updated;
+                  updated = !includeArtifactsBundle
+                    ? yield* withBoxMetaLock(
+                        box.boxId,
+                        Effect.gen(function* () {
+                          const latestForMeta = (yield* getBoxById(box.boxId)) ?? updated;
+                          return (
+                            (yield* store
+                              .updateBox(box.boxId, {
+                                instanceId: startedExistingInstanceId,
+                                privateIp: info.privateIp ?? box.privateIp,
+                                directEndpoint: info.directEndpoint ?? box.directEndpoint,
+                                az: info.az ?? box.az,
+                                state: "provisioning",
+                                stoppedAt: null,
+                                ...(previousFailClosedError !== null ? {} : { error: null }),
+                                sessionMetadataJson: mergePreserveLocalArtifactsOnNextWake(
+                                  latestForMeta.sessionMetadataJson,
+                                  latestForMeta.threadId,
+                                  true,
+                                ),
+                                updatedAt: now,
+                              })
+                              .pipe(Effect.orElseSucceed(() => null))) ?? latestForMeta
+                          );
+                        }),
+                      )
+                    : ((yield* store
+                        .updateBox(box.boxId, {
+                          instanceId: startedExistingInstanceId,
+                          privateIp: info.privateIp ?? box.privateIp,
+                          directEndpoint: info.directEndpoint ?? box.directEndpoint,
+                          az: info.az ?? box.az,
+                          state: "provisioning",
+                          stoppedAt: null,
+                          ...(previousFailClosedError !== null ? {} : { error: null }),
+                          updatedAt: now,
+                        })
+                        .pipe(Effect.orElseSucceed(() => null))) ?? updated);
                 }
               } else if (box.state === "provisioning" && box.instanceId) {
                 // Fail-closed mid-provision recovery (B3/N1): never terminate live/ambiguous instances,
@@ -7151,11 +7960,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         updatedAt: now,
                       })
                       .pipe(Effect.orElseSucceed(() => null))) ?? box;
-                } else if (
-                  describedState === "terminated" ||
-                  describedState === "shutting-down" ||
-                  describedState === "gone"
-                ) {
+                } else if (isEc2GoneState(describedState)) {
                   needFreshLaunch = true;
                 } else {
                   const err = new T4SessionBoxError({
@@ -7172,6 +7977,217 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     .pipe(Effect.ignore);
                   return yield* err;
                 }
+              } else if (box.state === "error") {
+                if (box.instanceId) {
+                  const described = yield* Effect.tryPromise({
+                    try: () =>
+                      awsDriver.describe({ boxId: box.boxId, instanceId: box.instanceId! }),
+                    catch: (cause) =>
+                      new T4SessionBoxError({
+                        operation: "describe",
+                        boxId: box.boxId,
+                        reason: cause instanceof Error ? cause.message : String(cause),
+                        cause,
+                      }),
+                  }).pipe(
+                    Effect.tapError((err) =>
+                      Effect.gen(function* () {
+                        const errNow = yield* nowIso;
+                        yield* store
+                          .updateBox(box.boxId, {
+                            error: withPreservedFailClosedError(err.message),
+                            updatedAt: errNow,
+                          })
+                          .pipe(Effect.ignore);
+                      }),
+                    ),
+                  );
+                  const describedState = described.state.trim().toLowerCase();
+                  if (describedState === "running" || describedState === "pending") {
+                    updated = yield* markPersistentSpotForOnDemandMigration(
+                      updated,
+                      described,
+                      "error_recover_running",
+                    );
+                    if (described.privateIp && described.privateIp !== updated.privateIp) {
+                      const now = yield* nowIso;
+                      updated =
+                        (yield* store
+                          .updateBox(box.boxId, {
+                            privateIp: described.privateIp,
+                            updatedAt: now,
+                          })
+                          .pipe(Effect.orElseSucceed(() => null))) ?? updated;
+                    }
+                    runningNeedsHealthWaitAndRebootstrap = true;
+                    recoveredRunningInstance = true;
+                    hydrateSnapshot = false;
+                    includeArtifactsBundle = false;
+                    yield* emitStatus("Recovering session box...");
+                  } else if (describedState === "stopped" || describedState === "stopping") {
+                    updated = yield* markPersistentSpotForOnDemandMigration(
+                      updated,
+                      described,
+                      "error_recover_stopped",
+                    );
+                    if (
+                      hasPendingHydration &&
+                      box.snapshotPath !== null &&
+                      NodeFS.existsSync(box.snapshotPath)
+                    ) {
+                      hydrateSnapshot = true;
+                    } else {
+                      // An error-state box whose EC2 stopped never flushed cleanly; omit the server artifacts bundle.
+                      includeArtifactsBundle = false;
+                    }
+                    yield* emitStatus(
+                      hydrateSnapshot
+                        ? "Restoring session box from snapshot..."
+                        : "Starting stopped session box from error state...",
+                    );
+                    const info = yield* Effect.tryPromise({
+                      try: () =>
+                        awsDriver
+                          .start({ boxId: box.boxId, instanceId: box.instanceId! })
+                          .then((startInfo) => {
+                            const startedId = startInfo.instanceId || box.instanceId!;
+                            if (wakeInterrupted && startedId) {
+                              void awsDriver
+                                .stop({ boxId: box.boxId, instanceId: startedId })
+                                .catch(() => {});
+                            }
+                            return startInfo;
+                          }),
+                      catch: (cause) =>
+                        new T4SessionBoxError({
+                          operation: "start",
+                          boxId: box.boxId,
+                          reason: cause instanceof Error ? cause.message : String(cause),
+                          cause,
+                        }),
+                    }).pipe(Effect.tapError((err) => rollbackProvision(err)));
+                    startedExistingInstanceId = info.instanceId || box.instanceId;
+                    const now = yield* nowIso;
+                    updated = !includeArtifactsBundle
+                      ? yield* withBoxMetaLock(
+                          box.boxId,
+                          Effect.gen(function* () {
+                            const latestForMeta = (yield* getBoxById(box.boxId)) ?? updated;
+                            return (
+                              (yield* store
+                                .updateBox(box.boxId, {
+                                  instanceId: startedExistingInstanceId,
+                                  privateIp: info.privateIp ?? updated.privateIp,
+                                  directEndpoint: info.directEndpoint ?? updated.directEndpoint,
+                                  az: info.az ?? updated.az,
+                                  state: "provisioning",
+                                  stoppedAt: null,
+                                  ...(previousFailClosedError !== null ? {} : { error: null }),
+                                  sessionMetadataJson: mergePreserveLocalArtifactsOnNextWake(
+                                    latestForMeta.sessionMetadataJson,
+                                    latestForMeta.threadId,
+                                    true,
+                                  ),
+                                  updatedAt: now,
+                                })
+                                .pipe(Effect.orElseSucceed(() => null))) ?? latestForMeta
+                            );
+                          }),
+                        )
+                      : ((yield* store
+                          .updateBox(box.boxId, {
+                            instanceId: startedExistingInstanceId,
+                            privateIp: info.privateIp ?? updated.privateIp,
+                            directEndpoint: info.directEndpoint ?? updated.directEndpoint,
+                            az: info.az ?? updated.az,
+                            state: "provisioning",
+                            stoppedAt: null,
+                            ...(previousFailClosedError !== null ? {} : { error: null }),
+                            updatedAt: now,
+                          })
+                          .pipe(Effect.orElseSucceed(() => null))) ?? updated);
+                  } else if (isEc2GoneState(describedState)) {
+                    const safety = verifySnapshotSafeForHibernation(box);
+                    const canRecoverGoneArtifactsOnly =
+                      !safety.safe &&
+                      safety.reason === "spot_reclaim_artifacts_unsynced" &&
+                      verifySnapshotSafeForHibernation({ ...box, error: null }).safe;
+                    if (!safety.safe && !canRecoverGoneArtifactsOnly) {
+                      const err = new T4SessionBoxError({
+                        operation: "describe",
+                        boxId: box.boxId,
+                        reason: `EC2 instance ${box.instanceId} is ${described.state} and no safe snapshot is available (${safety.reason}); refusing to launch empty replacement`,
+                      });
+                      const errNow = yield* nowIso;
+                      yield* store
+                        .updateBox(box.boxId, { error: err.message, updatedAt: errNow })
+                        .pipe(Effect.ignore);
+                      return yield* err;
+                    }
+                    if (isAwsSpotInstance(described) && updated.pricingMode !== "on-demand") {
+                      const now = yield* nowIso;
+                      updated =
+                        (yield* store
+                          .updateBox(box.boxId, { pricingMode: "on-demand", updatedAt: now })
+                          .pipe(Effect.orElseSucceed(() => null))) ?? updated;
+                    }
+                    errorNeedsFreshLaunch = true;
+                    needFreshLaunch = true;
+                  } else {
+                    const err = new T4SessionBoxError({
+                      operation: "describe",
+                      boxId: box.boxId,
+                      reason: `instance ${box.instanceId} is in unknown/unrecognized state '${described.state}'; refusing to terminate or replace`,
+                    });
+                    const errNow = yield* nowIso;
+                    yield* store
+                      .updateBox(box.boxId, {
+                        error: withPreservedFailClosedError(err.message),
+                        updatedAt: errNow,
+                      })
+                      .pipe(Effect.ignore);
+                    return yield* err;
+                  }
+                } else if (box.snapshotPath !== null) {
+                  if (!NodeFS.existsSync(box.snapshotPath)) {
+                    return yield* new T4SessionBoxError({
+                      operation: "ensure-ready",
+                      boxId: box.boxId,
+                      reason: "error box snapshot file is missing; refusing to launch empty box",
+                    });
+                  }
+                  if (box.snapshotSha256 !== null) {
+                    const diskSha = yield* Effect.try({
+                      try: () => sha256Hex(NodeFS.readFileSync(box.snapshotPath!)),
+                      catch: (cause) =>
+                        new T4SessionBoxError({
+                          operation: "ensure-ready",
+                          boxId: box.boxId,
+                          reason: "error box snapshot file is unreadable",
+                          cause,
+                        }),
+                    });
+                    if (diskSha !== box.snapshotSha256) {
+                      return yield* new T4SessionBoxError({
+                        operation: "ensure-ready",
+                        boxId: box.boxId,
+                        reason:
+                          "error box snapshot checksum mismatch; refusing to launch empty box",
+                      });
+                    }
+                  }
+                  errorNeedsFreshLaunch = true;
+                  needFreshLaunch = true;
+                } else if (previousFailClosedError !== null) {
+                  return yield* new T4SessionBoxError({
+                    operation: "ensure-ready",
+                    boxId: box.boxId,
+                    reason: `error box has fail-closed state (${previousFailClosedError}) without instance or snapshot`,
+                  });
+                } else {
+                  errorNeedsFreshLaunch = true;
+                  needFreshLaunch = true;
+                }
               } else {
                 needFreshLaunch = true;
               }
@@ -7185,6 +8201,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     : "Provisioning ephemeral EC2 session box...",
                 );
                 const repo = resolveRepoNameForLaunch(updated, cfg);
+                const launchPricingMode: SessionBoxPricingMode =
+                  cfg.pricingMode === "on-demand" ? "on-demand" : updated.pricingMode;
                 const info = yield* Effect.tryPromise({
                   try: () =>
                     awsDriver
@@ -7196,7 +8214,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         projectId: updated.projectId,
                         worktreePath: updated.worktreePath,
                         branch: updated.branch,
-                        pricingMode: updated.pricingMode,
+                        pricingMode: launchPricingMode,
                         instanceType: updated.instanceType ?? cfg.instanceType,
                         relayIp: cfg.relayIp,
                         publicKeyB64: keyPair.publicKeyB64,
@@ -7231,11 +8249,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                           privateIp: info.privateIp,
                           directEndpoint:
                             info.directEndpoint ??
-                            (runningNeedsFreshLaunch || migratedStoppedSpotToFreshLaunch
+                            (runningNeedsFreshLaunch ||
+                            migratedStoppedSpotToFreshLaunch ||
+                            errorNeedsFreshLaunch
                               ? null
                               : box.directEndpoint),
                           az: info.az ?? box.az,
                           instanceType: info.instanceType ?? box.instanceType,
+                          ...(launchPricingMode !== latestForMeta.pricingMode
+                            ? { pricingMode: launchPricingMode }
+                            : {}),
                           state: "provisioning",
                           stoppedAt: null,
                           hibernatedAt: null,
@@ -7358,19 +8381,32 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         recoveredRunningInstance = false;
                         recoveredStoppedRunningInstance = true;
                         const now = yield* nowIso;
-                        updated =
-                          (yield* store
-                            .updateBox(updated.boxId, {
-                              instanceId: startedExistingInstanceId,
-                              privateIp: startInfo.privateIp ?? updated.privateIp,
-                              directEndpoint: startInfo.directEndpoint ?? updated.directEndpoint,
-                              az: startInfo.az ?? updated.az,
-                              state: "provisioning",
-                              stoppedAt: null,
-                              error: null,
-                              updatedAt: now,
-                            })
-                            .pipe(Effect.orElseSucceed(() => null))) ?? updated;
+                        updated = yield* withBoxMetaLock(
+                          updated.boxId,
+                          Effect.gen(function* () {
+                            const latestForMeta = (yield* getBoxById(updated.boxId)) ?? updated;
+                            return (
+                              (yield* store
+                                .updateBox(updated.boxId, {
+                                  instanceId: startedExistingInstanceId,
+                                  privateIp: startInfo.privateIp ?? updated.privateIp,
+                                  directEndpoint:
+                                    startInfo.directEndpoint ?? updated.directEndpoint,
+                                  az: startInfo.az ?? updated.az,
+                                  state: "provisioning",
+                                  stoppedAt: null,
+                                  error: null,
+                                  sessionMetadataJson: mergePreserveLocalArtifactsOnNextWake(
+                                    latestForMeta.sessionMetadataJson,
+                                    latestForMeta.threadId,
+                                    true,
+                                  ),
+                                  updatedAt: now,
+                                })
+                                .pipe(Effect.orElseSucceed(() => null))) ?? latestForMeta
+                            );
+                          }),
+                        );
                         const rebuilt = buildTarget(updated);
                         if (rebuilt === null) {
                           return yield* new T4SessionBoxError({
@@ -7395,11 +8431,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                             built = rebuilt;
                           }
                         }
-                      } else if (
-                        recheckedState === "terminated" ||
-                        recheckedState === "shutting-down" ||
-                        recheckedState === "gone"
-                      ) {
+                      } else if (isEc2GoneState(recheckedState)) {
                         return yield* new T4SessionBoxError({
                           operation: "health-wait",
                           boxId: updated.boxId,
@@ -7533,6 +8565,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     newlyLaunchedInstanceId !== null &&
                     latestBeforeReady.pricingMode === "on-demand" &&
                     latestMetaBeforeReady.needsOnDemandMigration === true;
+                  const shouldClearPreserveArtifacts =
+                    latestMetaBeforeReady.preserveLocalArtifactsOnNextWake === true;
                   let nextMetaJson = latestBeforeReady.sessionMetadataJson;
                   if (shouldClearPendingHydration) {
                     nextMetaJson = mergePendingSnapshotHydration(
@@ -7548,6 +8582,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       false,
                     );
                   }
+                  if (shouldClearPreserveArtifacts) {
+                    nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
+                      nextMetaJson,
+                      updated.threadId,
+                      false,
+                    );
+                  }
                   const readyAt = yield* nowIso;
                   const shouldTouchNow = entry.touchesActivity;
                   const nextBox = (yield* store
@@ -7556,7 +8597,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       ...(shouldTouchNow ? { lastActiveAt: readyAt } : {}),
                       stoppedAt: null,
                       error: null,
-                      ...(shouldClearPendingHydration || shouldClearOnDemandMigration
+                      ...(shouldClearPendingHydration ||
+                      shouldClearOnDemandMigration ||
+                      shouldClearPreserveArtifacts
                         ? { sessionMetadataJson: nextMetaJson }
                         : {}),
                       updatedAt: readyAt,
@@ -8691,6 +9734,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
             yield* releasePreviewPorts(box.boxId).pipe(Effect.ignore);
             verifiedBootstrapByBox.delete(box.boxId);
+            consecutiveSecretSyncFailures.delete(box.boxId);
+            pendingCredentialRetryByBox.delete(box.boxId);
             clearStagedUploadCacheForBox(box.boxId);
 
             const latestPreUpdate = (yield* getBoxById(box.boxId)) ?? box;
@@ -8785,6 +9830,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
         // idle_poweroff: box powered itself down safely.
         verifiedBootstrapByBox.delete(box.boxId);
+        consecutiveSecretSyncFailures.delete(box.boxId);
+        pendingCredentialRetryByBox.delete(box.boxId);
         if (box.state === "terminated" || box.state === "hibernated") {
           return { ok: true, box } as const;
         }
@@ -9021,6 +10068,442 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
 
       return { ok: true, resumed, cleared, pruned, pending: pendingOut } as const;
+    });
+
+  const recordFailedInfraRecoveryAttempt = Effect.fn(
+    "T4SessionBoxManager.recordFailedInfraRecoveryAttempt",
+  )(function* (boxId: string, threadId: string, nowMs: number, nowIsoStr: string) {
+    yield* withBoxMetaLock(
+      boxId,
+      Effect.gen(function* () {
+        const freshBox = yield* getBoxById(boxId);
+        if (freshBox === null || freshBox.state === "terminated") return;
+        const freshMeta = parseSessionMetadataJson(freshBox.sessionMetadataJson);
+        const freshRec = freshMeta.boxInfraRecovery?.[threadId] ?? null;
+        const freshWinMs = freshRec !== null ? Date.parse(freshRec.windowStartedAt) : NaN;
+        const freshWindowExpired =
+          freshRec === null ||
+          !Number.isFinite(freshWinMs) ||
+          nowMs - freshWinMs > BOX_INFRA_RECOVERY_WINDOW_MS;
+        const freshAttempts = freshWindowExpired ? 0 : freshRec.attempts;
+        const nextRecord: BoxInfraRecoveryRecord = {
+          windowStartedAt: freshWindowExpired ? nowIsoStr : freshRec.windowStartedAt,
+          attempts: freshAttempts + 1,
+          lastRunId: null,
+          lastAttemptAt: nowIsoStr,
+        };
+        const nextMap: BoxInfraRecoveryMap = {
+          ...freshMeta.boxInfraRecovery,
+          [threadId]: nextRecord,
+        };
+        yield* store.updateBox(boxId, {
+          sessionMetadataJson: mergeBoxInfraRecovery(
+            freshBox.sessionMetadataJson,
+            freshBox.threadId,
+            nextMap,
+          ),
+          updatedAt: nowIsoStr,
+        });
+      }),
+    ).pipe(Effect.ignore);
+  });
+
+  const releaseFailedInfraDeliveryClaim = Effect.fn(
+    "T4SessionBoxManager.releaseFailedInfraDeliveryClaim",
+  )(function* (boxId: string, threadId: string, claimedRunKey: string, claimedAtIso: string) {
+    yield* withBoxMetaLock(
+      boxId,
+      Effect.gen(function* () {
+        const freshBox = yield* getBoxById(boxId);
+        if (freshBox === null || freshBox.state === "terminated") return;
+        const freshMeta = parseSessionMetadataJson(freshBox.sessionMetadataJson);
+        const freshRec = freshMeta.boxInfraRecovery?.[threadId] ?? null;
+        if (
+          freshRec === null ||
+          freshRec.lastRunId !== claimedRunKey ||
+          freshRec.lastAttemptAt !== claimedAtIso
+        ) {
+          return;
+        }
+        const nextMap: BoxInfraRecoveryMap = {
+          ...freshMeta.boxInfraRecovery,
+          [threadId]: {
+            ...freshRec,
+            lastRunId: null,
+          },
+        };
+        yield* store.updateBox(boxId, {
+          sessionMetadataJson: mergeBoxInfraRecovery(
+            freshBox.sessionMetadataJson,
+            freshBox.threadId,
+            nextMap,
+          ),
+          updatedAt: claimedAtIso,
+        });
+      }),
+    ).pipe(Effect.ignore);
+  });
+
+  const sweepSessionBoxInfraFailures: T4SessionBoxManager["Service"]["sweepSessionBoxInfraFailures"] =
+    Effect.fn("T4SessionBoxManager.sweepSessionBoxInfraFailures")(function* <
+      TThread extends SessionBoxInfraFailureThreadShell = OrchestrationV2ThreadShell,
+    >(sweepOptions: SweepSessionBoxInfraFailuresOptions<TThread>) {
+      const boxes = yield* store
+        .listAll({ includeTerminated: false })
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
+      if (boxes.length === 0) {
+        return { ok: true, recovered: [], skipped: [], failed: [] } as const;
+      }
+
+      const nowMs = sweepOptions.nowMs ?? (yield* Clock.currentTimeMillis);
+      const nowIsoStr = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+      const recovered: Array<string> = [];
+      const skipped: Array<{ readonly threadId: string; readonly reason: string }> = [];
+      const failed: Array<{ readonly threadId: string; readonly reason: string }> = [];
+      const seenThreads = new Set<string>();
+      const healedBoxesInSweep = new Map<string, { readonly forceRebootstrapped: boolean }>();
+      const failedHealsInSweep = new Map<string, string>();
+
+      for (const box of boxes) {
+        const preSweepSecretSyncFails = consecutiveSecretSyncFailures.get(box.boxId) ?? 0;
+        const threadIds = [box.threadId, ...getAttachedThreadsForBox(box)];
+
+        for (const threadId of threadIds) {
+          if (seenThreads.has(threadId)) continue;
+          seenThreads.add(threadId);
+          if (inFlightInfraRecoveries.has(threadId)) {
+            skipped.push({ threadId, reason: "in_flight" });
+            continue;
+          }
+
+          const shell = yield* sweepOptions
+            .getThreadShell(threadId)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (shell === undefined) {
+            skipped.push({ threadId, reason: "lookup_failed" });
+            continue;
+          }
+          if (
+            shell === null ||
+            shell.deletedAt !== null ||
+            shell.archivedAt !== null ||
+            isSettled(shell) ||
+            shell.status !== "failed" ||
+            shell.activeRunId !== null ||
+            shell.latestRunStopRequested === true ||
+            shell.lastErrorClass === "usage_limit"
+          ) {
+            continue;
+          }
+          if (isSnoozed(shell, nowMs)) {
+            skipped.push({ threadId, reason: "snoozed" });
+            continue;
+          }
+          if (hasBlockingRuntimeRequest(shell)) {
+            skipped.push({ threadId, reason: "blocking_runtime_request" });
+            continue;
+          }
+
+          const latestBoxBeforeCheck = (yield* getBoxById(box.boxId)) ?? box;
+          const parsedMeta = parseSessionMetadataJson(latestBoxBeforeCheck.sessionMetadataJson);
+          if (
+            parsedMeta.pendingSpotReclaimResume != null &&
+            parsedMeta.pendingSpotReclaimResume.threadIds.includes(threadId)
+          ) {
+            skipped.push({ threadId, reason: "pending_spot_reclaim_resume" });
+            continue;
+          }
+
+          const failedAtMs =
+            shell.latestRunCompletedAt != null
+              ? DateTime.toEpochMillis(shell.latestRunCompletedAt)
+              : DateTime.toEpochMillis(shell.updatedAt);
+          if (nowMs - failedAtMs > BOX_INFRA_RECOVERY_MAX_FAILURE_AGE_MS) {
+            skipped.push({ threadId, reason: "failure_too_old" });
+            continue;
+          }
+          const runKey = shell.latestRunId ?? `at:${failedAtMs}`;
+          const rec = parsedMeta.boxInfraRecovery?.[threadId] ?? null;
+
+          if (rec !== null && rec.lastRunId === runKey) {
+            skipped.push({ threadId, reason: "already_retried_run" });
+            continue;
+          }
+
+          const recWindowMs = rec !== null ? Date.parse(rec.windowStartedAt) : NaN;
+          const windowExpired =
+            rec === null ||
+            !Number.isFinite(recWindowMs) ||
+            nowMs - recWindowMs > BOX_INFRA_RECOVERY_WINDOW_MS;
+          const effectiveAttempts = windowExpired ? 0 : rec.attempts;
+          const effectiveWindowStartedAt = windowExpired ? nowIsoStr : rec.windowStartedAt;
+
+          if (effectiveAttempts >= BOX_INFRA_RECOVERY_MAX_ATTEMPTS) {
+            const capLogKey = `${threadId}:${runKey}`;
+            if (!loggedInfraRecoveryCapRunIds.has(capLogKey)) {
+              loggedInfraRecoveryCapRunIds.add(capLogKey);
+              if (loggedInfraRecoveryCapRunIds.size > MAX_LOGGED_INFRA_CAP_RUN_IDS) {
+                const oldest = loggedInfraRecoveryCapRunIds.values().next().value;
+                if (oldest !== undefined) loggedInfraRecoveryCapRunIds.delete(oldest);
+              }
+              yield* Effect.logWarning(
+                "t4 session box infra auto-recovery cap reached (3 attempts per 30m); skipping thread",
+                {
+                  boxId: box.boxId,
+                  threadId,
+                  latestRunId: shell.latestRunId,
+                  attempts: effectiveAttempts,
+                  windowStartedAt: effectiveWindowStartedAt,
+                },
+              );
+            }
+            skipped.push({ threadId, reason: "rate_limited" });
+            continue;
+          }
+
+          const requiredBackoffMs =
+            BOX_INFRA_RECOVERY_BACKOFF_MS[
+              Math.min(effectiveAttempts, BOX_INFRA_RECOVERY_BACKOFF_MS.length - 1)
+            ]!;
+          const recLastAttemptMs = rec !== null ? Date.parse(rec.lastAttemptAt) : NaN;
+          const backoffAnchorMs =
+            !windowExpired && rec !== null && Number.isFinite(recLastAttemptMs)
+              ? Math.max(failedAtMs, recLastAttemptMs)
+              : failedAtMs;
+          if (nowMs - backoffAnchorMs < requiredBackoffMs) {
+            skipped.push({ threadId, reason: "backoff" });
+            continue;
+          }
+
+          const callbackFailureMsg =
+            sweepOptions.getLatestFailureMessage !== undefined
+              ? yield* sweepOptions
+                  .getLatestFailureMessage(shell)
+                  .pipe(Effect.orElseSucceed(() => null))
+              : null;
+          const combinedFailureParts: Array<string> = [];
+          if (typeof shell.lastError === "string" && shell.lastError.trim().length > 0) {
+            combinedFailureParts.push(shell.lastError.trim());
+          }
+          if (
+            typeof callbackFailureMsg === "string" &&
+            callbackFailureMsg.trim().length > 0 &&
+            !combinedFailureParts.includes(callbackFailureMsg.trim())
+          ) {
+            combinedFailureParts.push(callbackFailureMsg.trim());
+          }
+          const failureMessage =
+            combinedFailureParts.length > 0 ? combinedFailureParts.join("\n") : null;
+
+          const matched = classifySessionBoxInfraFailure({
+            message: failureMessage,
+            boxState: box.state,
+            boxError: box.error,
+            secretSyncFailCount: preSweepSecretSyncFails,
+          });
+          if (matched === null) {
+            skipped.push({ threadId, reason: "non_infra_failure" });
+            continue;
+          }
+
+          const priorSweepHealFailure = failedHealsInSweep.get(box.boxId);
+          if (priorSweepHealFailure !== undefined) {
+            yield* recordFailedInfraRecoveryAttempt(box.boxId, threadId, nowMs, nowIsoStr);
+            failed.push({ threadId, reason: priorSweepHealFailure });
+            continue;
+          }
+
+          inFlightInfraRecoveries.add(threadId);
+          yield* Effect.gen(function* () {
+            // Heal the box FIRST: force a live /health probe (and EC2/re-bootstrap recovery)
+            // before delivering the resume message.
+            const alreadyHealed = healedBoxesInSweep.get(box.boxId);
+            const preBootstrapCount = bootstrapCompletionsByBox.get(box.boxId) ?? 0;
+            if (alreadyHealed === undefined) {
+              verifiedBootstrapByBox.delete(box.boxId);
+            }
+            const readyOutcome = yield* ensureBoxReady(box.boxId, { touchActivity: true }).pipe(
+              Effect.map((ready) => ({ ok: true as const, ready })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+            if (!readyOutcome.ok) {
+              failedHealsInSweep.set(box.boxId, readyOutcome.err.reason);
+              yield* recordFailedInfraRecoveryAttempt(box.boxId, threadId, nowMs, nowIsoStr);
+              yield* Effect.logWarning(
+                "t4 session box infra auto-recovery failed to heal box; skipping resume delivery",
+                { boxId: box.boxId, threadId, reason: readyOutcome.err.reason },
+              );
+              failed.push({ threadId, reason: readyOutcome.err.reason });
+              return;
+            }
+
+            let didForceRebootstrap = alreadyHealed?.forceRebootstrapped === true;
+            const bootstrappedDuringEnsure =
+              (bootstrapCompletionsByBox.get(box.boxId) ?? 0) > preBootstrapCount;
+            if (
+              matched.forceRebootstrapIfAlreadyHealthy &&
+              !bootstrappedDuringEnsure &&
+              !didForceRebootstrap
+            ) {
+              const observedGeneration = verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
+              const rebootstrapOutcome = yield* rebootstrapRunningBox(
+                readyOutcome.ready.box,
+                readyOutcome.ready.target,
+                {
+                  touchActivity: true,
+                  observedGeneration,
+                  onlyIfRunning: false,
+                },
+              ).pipe(
+                Effect.as({ ok: true as const }),
+                Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+              );
+              if (!rebootstrapOutcome.ok) {
+                failedHealsInSweep.set(box.boxId, rebootstrapOutcome.err.reason);
+                yield* recordFailedInfraRecoveryAttempt(box.boxId, threadId, nowMs, nowIsoStr);
+                yield* Effect.logWarning(
+                  "t4 session box infra auto-recovery forced re-bootstrap failed; skipping resume delivery",
+                  { boxId: box.boxId, threadId, reason: rebootstrapOutcome.err.reason },
+                );
+                failed.push({ threadId, reason: rebootstrapOutcome.err.reason });
+                return;
+              }
+              didForceRebootstrap = true;
+            }
+            healedBoxesInSweep.set(box.boxId, {
+              forceRebootstrapped: didForceRebootstrap || bootstrappedDuringEnsure,
+            });
+
+            // Re-verify thread shell right before claiming in case the user resumed, snoozed, or closed it during wake.
+            const freshShell = yield* sweepOptions
+              .getThreadShell(threadId)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (
+              freshShell === undefined ||
+              freshShell === null ||
+              freshShell.deletedAt !== null ||
+              freshShell.archivedAt !== null ||
+              isSettled(freshShell) ||
+              isSnoozed(freshShell, nowMs) ||
+              hasBlockingRuntimeRequest(freshShell) ||
+              freshShell.status !== "failed" ||
+              freshShell.activeRunId !== null ||
+              freshShell.latestRunStopRequested === true ||
+              freshShell.lastErrorClass === "usage_limit" ||
+              freshShell.latestRunId !== shell.latestRunId
+            ) {
+              skipped.push({ threadId, reason: "thread_changed_during_heal" });
+              return;
+            }
+
+            // Atomically record boxInfraRecovery BEFORE delivery so crashes/concurrent ticks never double-fire.
+            const claimOutcome = yield* withBoxMetaLock(
+              box.boxId,
+              Effect.gen(function* () {
+                const freshBox = yield* getBoxById(box.boxId);
+                if (freshBox === null || freshBox.state === "terminated") {
+                  return { claimed: false as const, reason: "box_gone" };
+                }
+                const freshMeta = parseSessionMetadataJson(freshBox.sessionMetadataJson);
+                if (
+                  freshMeta.pendingSpotReclaimResume != null &&
+                  freshMeta.pendingSpotReclaimResume.threadIds.includes(threadId)
+                ) {
+                  return { claimed: false as const, reason: "pending_spot_reclaim_resume" };
+                }
+                const freshRec = freshMeta.boxInfraRecovery?.[threadId] ?? null;
+                if (freshRec !== null && freshRec.lastRunId === runKey) {
+                  return { claimed: false as const, reason: "already_retried_run" };
+                }
+                const freshWinMs = freshRec !== null ? Date.parse(freshRec.windowStartedAt) : NaN;
+                const freshWindowExpired =
+                  freshRec === null ||
+                  !Number.isFinite(freshWinMs) ||
+                  nowMs - freshWinMs > BOX_INFRA_RECOVERY_WINDOW_MS;
+                const freshAttempts = freshWindowExpired ? 0 : freshRec.attempts;
+                if (freshAttempts >= BOX_INFRA_RECOVERY_MAX_ATTEMPTS) {
+                  return { claimed: false as const, reason: "rate_limited" };
+                }
+                const nextRecord: BoxInfraRecoveryRecord = {
+                  windowStartedAt: freshWindowExpired ? nowIsoStr : freshRec.windowStartedAt,
+                  attempts: freshAttempts + 1,
+                  lastRunId: runKey,
+                  lastAttemptAt: nowIsoStr,
+                };
+                const nextMap: BoxInfraRecoveryMap = {
+                  ...freshMeta.boxInfraRecovery,
+                  [threadId]: nextRecord,
+                };
+                yield* store.updateBox(box.boxId, {
+                  sessionMetadataJson: mergeBoxInfraRecovery(
+                    freshBox.sessionMetadataJson,
+                    freshBox.threadId,
+                    nextMap,
+                  ),
+                  updatedAt: nowIsoStr,
+                });
+                return { claimed: true as const };
+              }),
+            ).pipe(
+              Effect.orElseSucceed(() => ({ claimed: false as const, reason: "metadata_error" })),
+            );
+
+            if (!claimOutcome.claimed) {
+              skipped.push({ threadId, reason: claimOutcome.reason });
+              return;
+            }
+
+            const recoveryText = `Note from t4, not the user: Your previous turn failed due to a Session Box infrastructure/proxy interruption (${matched.shortReason}). The Session Box has been verified healthy and re-bootstrapped automatically; check git status and pick up right where you left off.`;
+            const delivered = yield* sweepOptions
+              .deliver({
+                target: freshShell,
+                text: recoveryText,
+                deliveryKey: `box-infra-recovery:${threadId}:${runKey}`,
+                force: true,
+                patient: true,
+                createdBy: "system",
+                creationSource: "server",
+              })
+              .pipe(
+                Effect.as(true),
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4 session box infra auto-recovery delivery failed", {
+                    boxId: box.boxId,
+                    threadId,
+                    latestRunId: freshShell.latestRunId,
+                    cause,
+                  }),
+                ),
+                Effect.orElseSucceed(() => false),
+              );
+            if (delivered) {
+              yield* Effect.logInfo(
+                "t4 session box auto-recovered failed thread after infra error",
+                {
+                  boxId: box.boxId,
+                  threadId,
+                  latestRunId: freshShell.latestRunId,
+                  reason: matched.shortReason,
+                },
+              );
+              recovered.push(threadId);
+            } else {
+              // Release lastRunId so the next backed-off sweep can retry with the same idempotent deliveryKey
+              // while keeping the attempt count and window intact.
+              yield* releaseFailedInfraDeliveryClaim(box.boxId, threadId, runKey, nowIsoStr);
+              failed.push({ threadId, reason: "deliver_failed" });
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                inFlightInfraRecoveries.delete(threadId);
+              }),
+            ),
+          );
+        }
+      }
+
+      return { ok: true, recovered, skipped, failed } as const;
     });
 
   const resolveTargetForOperation = Effect.fn("T4SessionBoxManager.resolveTarget")(function* (
@@ -10133,6 +11616,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     terminateBox,
     reap,
     sweepSpotReclaimResumes,
+    sweepSessionBoxInfraFailures,
     remoteSecretsDir,
     stageInboundAttachments,
     stageReferencedArtifacts,

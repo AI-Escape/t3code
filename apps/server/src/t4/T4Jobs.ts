@@ -158,6 +158,79 @@ export const layer = Layer.effectDiscard(
             .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
         ),
       );
+      yield* scheduler.register(
+        "t4-session-box-infra-recovery",
+        yield* throttled(
+          30_000,
+          sessionBoxesOpt.value
+            .sweepSessionBoxInfraFailures({
+              getThreadShell: (threadId) =>
+                threads
+                  .getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0])
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new T4SessionBoxManager.T4SessionBoxError({
+                          operation: "infra-recovery-lookup",
+                          threadId,
+                          reason: "failed to read thread shell",
+                          cause,
+                        }),
+                    ),
+                  ),
+              getLatestFailureMessage: Effect.fn("t4.T4Jobs.getLatestFailureMessage")(
+                function* (thread) {
+                  const parts: Array<string> = [];
+                  if (typeof thread.lastError === "string" && thread.lastError.trim().length > 0) {
+                    parts.push(thread.lastError.trim());
+                  }
+                  if (thread.latestRunId !== null) {
+                    const records = yield* threads
+                      .getProjectThreadRecords(
+                        { projectId: thread.projectId, threadId: thread.id },
+                        ["turnItems"],
+                        {
+                          turnItemTypes: ["error"],
+                          turnItemRunIds: [thread.latestRunId],
+                        },
+                      )
+                      .pipe(Effect.orElseSucceed(() => ({ turnItems: [] })));
+                    let latestErrorMsg: string | null = null;
+                    let latestOrdinal = -1;
+                    for (const item of records.turnItems) {
+                      if (
+                        item.type === "error" &&
+                        item.ordinal >= latestOrdinal &&
+                        item.failure.message.trim().length > 0
+                      ) {
+                        latestOrdinal = item.ordinal;
+                        latestErrorMsg = item.failure.message.trim();
+                      }
+                    }
+                    if (latestErrorMsg !== null && !parts.includes(latestErrorMsg)) {
+                      parts.push(latestErrorMsg);
+                    }
+                  }
+                  return parts.length > 0 ? parts.join("\n") : null;
+                },
+              ),
+              deliver: (input) =>
+                delivery.deliver(input).pipe(
+                  Effect.asVoid,
+                  Effect.mapError(
+                    (cause) =>
+                      new T4SessionBoxManager.T4SessionBoxError({
+                        operation: "infra-recovery-deliver",
+                        threadId: input.target.id,
+                        reason: "failed to deliver session box infra recovery message",
+                        cause,
+                      }),
+                  ),
+                ),
+            })
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
     }
   }),
 );

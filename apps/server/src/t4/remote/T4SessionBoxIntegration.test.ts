@@ -81,8 +81,10 @@ import * as PreviewManager from "../../preview/Manager.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../../project/ProjectSetupScriptRunner.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as TerminalManager from "../../terminal/Manager.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import {
   makePersistenceLayers,
@@ -107,10 +109,15 @@ import { codexAskGuard } from "../codexAskGuard.ts";
 import { persistAssistantImages } from "../durableImages.ts";
 import { handoffGuard } from "../handoffGuard.ts";
 import { planBriefGuard } from "../planBriefGate.ts";
+import * as T4Config from "../T4Config.ts";
 import * as T4Delivery from "../T4Delivery.ts";
 import * as T4Http from "../T4Http.ts";
+import * as T4Jobs from "../T4Jobs.ts";
+import * as T4Ledger from "../T4Ledger.ts";
 import * as T4ReplyStreams from "../T4ReplyStreams.ts";
 import * as T4ReplyWatch from "../T4ReplyWatch.ts";
+import * as T4RunWatch from "../T4RunWatch.ts";
+import * as T4Settle from "../T4Settle.ts";
 import * as T4Store from "../T4Store.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as VcsAutomaticFetchInterval from "../../vcs/VcsAutomaticFetchInterval.ts";
@@ -5206,6 +5213,318 @@ exit 0
           finalBox?.sessionMetadataJson ?? "{}",
         ) as T4SessionBoxManager.SessionBoxProviderMetadata;
         expect(meta.pendingSpotReclaimResume?.threadIds).toEqual(["t-ai802-http"]);
+      }),
+  );
+
+  it.effect(
+    "T4Jobs registers t4-session-box-infra-recovery every 30s, reads error turn item failure.message (ERR_PROXY_TUNNEL), heals the box first, and delivers one idempotent recovery note (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        const baseMs = Date.parse("2026-12-30T18:00:00.000Z");
+        yield* TestClock.setTime(baseMs);
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-jobs-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const keyPath = NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem");
+        const pair = ensureSessionBoxKeyPair(keyPath);
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-jobs-infra",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "agent-fs"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const cfg: SessionBoxConfig = {
+          enabled: true,
+          client: "usa-rs",
+          projects: ["usa-rs"],
+          idleMinutes: 10,
+          deleteStoppedAfterHours: 4,
+          snapshotRetentionDays: 30,
+          maxRunning: 5,
+          maxSnapshotBytes: 500 * 1024 * 1024,
+          pricingMode: "on-demand",
+          instanceType: "r8i.large",
+          relayIp: "172.31.0.5",
+          sgId: "sg-jobs-infra",
+          relayProxyUrl: null,
+          previewProxyUrl: null,
+          devPortRange: null,
+          mopePublicHost: null,
+          relayAz: null,
+          relayAzId: null,
+          ed25519KeyPath: keyPath,
+          snapshotDir: NodePath.join(tmp, "snapshots"),
+          worktreesDir: "/t3/worktrees",
+          activeIndexPath: NodePath.join(tmp, "active"),
+          devboxBin: "devbox",
+          mockEndpoint: null,
+        };
+
+        const threadId = ThreadId.make("t-jobs-infra");
+        const projectId = ProjectId.make("p-jobs-infra");
+        const runId = RunId.make("run-jobs-infra-1");
+        const failedAt = DateTime.makeUnsafe(baseMs - 20_000);
+        const failedShell = {
+          ...liveThreadShell(threadId),
+          projectId,
+          status: "failed" as const,
+          activeRunId: null,
+          latestRunId: runId,
+          latestRunCompletedAt: failedAt,
+          latestRunStopRequested: false,
+          lastError: "Claude Code exited with code 1",
+          lastErrorClass: null,
+          updatedAt: failedAt,
+        };
+
+        const recordQueries: Array<{
+          readonly fields: ReadonlyArray<string>;
+          readonly filter: unknown;
+        }> = [];
+        const delivered: Array<{
+          readonly input: T4Delivery.T4DeliverInput;
+          readonly bootstrapsAtDeliver: number;
+        }> = [];
+        const registeredJobs = new Map<string, Effect.Effect<void>>();
+
+        const clock = yield* Clock.Clock;
+        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+        const t4SqlLayer = T4Sql.layerMemory;
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: cfg.activeIndexPath,
+        }).pipe(Layer.provide(t4SqlLayer));
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => cfg,
+          homeDir,
+          env: {
+            T4_SECRETS_DIR: NodePath.join(tmp, "no-sec"),
+            T4_CLIENT_DIR: NodePath.join(tmp, "no-cli"),
+            T4_DEFAULTS_DIR: NodePath.join(tmp, "no-def"),
+          },
+          awsDriver: {
+            launch: async () => ({
+              instanceId: "i-jobs-infra",
+              privateIp: "127.0.0.1",
+              directEndpoint: agent.url,
+            }),
+            start: async () => ({
+              instanceId: "i-jobs-infra",
+              privateIp: "127.0.0.1",
+              directEndpoint: agent.url,
+            }),
+            stop: async () => {},
+            terminate: async () => {},
+            describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+          },
+        }).pipe(Layer.provideMerge(storeLayer));
+
+        const schedulerLayer = Layer.succeed(
+          Scheduler.Scheduler,
+          Scheduler.Scheduler.of({
+            register: <E, R>(name: string, runDueWork: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const ctx = yield* Effect.context<R>();
+                registeredJobs.set(
+                  name,
+                  runDueWork.pipe(Effect.provideContext(ctx), Effect.ignore),
+                );
+              }),
+          }),
+        );
+        const t4StoreLayer = T4Store.layer.pipe(
+          Layer.provide(t4SqlLayer),
+          Layer.provide(layerNode),
+        );
+        const threadsLayer = Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(id === threadId ? failedShell : null),
+          getProjectThreadRecords: (
+            _target: { readonly projectId: ProjectId; readonly threadId: ThreadId },
+            fields: ReadonlyArray<string>,
+            filter?: unknown,
+          ) => {
+            recordQueries.push({ fields, filter });
+            return Effect.succeed({
+              turnItems: [
+                {
+                  type: "error",
+                  id: TurnItemId.make("item-err-1"),
+                  threadId,
+                  runId,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "failed",
+                  title: null,
+                  startedAt: failedAt,
+                  completedAt: failedAt,
+                  updatedAt: failedAt,
+                  failure: {
+                    class: "network",
+                    message:
+                      "API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused the tunnel: check its credentials and that it allows this host",
+                    code: "ERR_PROXY_TUNNEL",
+                    retryable: true,
+                  },
+                },
+              ],
+            });
+          },
+          streamDomainEvents: Stream.empty,
+        } as unknown as ThreadManagementService.ThreadManagementService["Service"]);
+        const deliveryLayer = Layer.succeed(
+          T4Delivery.T4Delivery,
+          T4Delivery.T4Delivery.of({
+            deliver: (input) =>
+              Effect.sync(() => {
+                delivered.push({
+                  input,
+                  bootstrapsAtDeliver: agent.state.bootstraps.length,
+                });
+                return {
+                  messageId: MessageId.make("msg-infra-1"),
+                  delivery: "started",
+                  how: "delivered",
+                };
+              }),
+            decorate: () => Effect.succeed(""),
+          }),
+        );
+        const stubSettle = Layer.succeed(T4Settle.T4Settle, {
+          sweep: Effect.void,
+        } as unknown as T4Settle.T4Settle["Service"]);
+        const stubRunWatch = Layer.succeed(T4RunWatch.T4RunWatch, {
+          sweep: Effect.void,
+          watches: Effect.succeed([]),
+        } as unknown as T4RunWatch.T4RunWatch["Service"]);
+        const stubReplyWatch = Layer.succeed(T4ReplyWatch.T4ReplyWatch, {
+          sweep: Effect.void,
+          watches: Effect.succeed([]),
+        } as unknown as T4ReplyWatch.T4ReplyWatch["Service"]);
+        const stubLedger = Layer.succeed(T4Ledger.T4Ledger, {
+          world: () => Effect.succeed({ byId: new Map(), threads: [] }),
+        } as unknown as T4Ledger.T4Ledger["Service"]);
+        const stubConfig = Layer.succeed(T4Config.T4ServerConfig, {
+          dataDir: tmp,
+        } as unknown as T4Config.T4ServerConfig["Service"]);
+        const stubScheduled = Layer.succeed(ScheduledTaskService.ScheduledTaskService, {
+          list: () => Effect.succeed({ tasks: [] }),
+        } as unknown as ScheduledTaskService.ScheduledTaskService["Service"]);
+        const stubLaunch = Layer.succeed(
+          ThreadLaunchService.ThreadLaunchService,
+          {} as unknown as ThreadLaunchService.ThreadLaunchService["Service"],
+        );
+        const stubProject = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: () => Effect.succeed([]),
+        } as unknown as ProjectService.ProjectService["Service"]);
+        const stubProcessRunner = Layer.succeed(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: () =>
+              Effect.succeed({
+                code: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+          }),
+        );
+        const stubServerConfig = ServerConfig.layerTest(tmp, { prefix: "t4-sb-jobs-cfg-" }).pipe(
+          Layer.provide(layerNode),
+        );
+
+        const deps = Layer.mergeAll(
+          schedulerLayer,
+          managerLayer,
+          t4StoreLayer,
+          threadsLayer,
+          deliveryLayer,
+          stubSettle,
+          stubRunWatch,
+          stubReplyWatch,
+          stubLedger,
+          stubConfig,
+          stubScheduled,
+          stubLaunch,
+          stubProject,
+          stubProcessRunner,
+          stubServerConfig,
+          layerNode,
+          Layer.succeed(Clock.Clock, clock),
+        );
+        const fullLayer = Layer.merge(deps, T4Jobs.layer.pipe(Layer.provide(deps)));
+
+        const services = yield* Layer.build(fullLayer);
+        const store = Context.get(services, T4SessionBoxStore.T4SessionBoxStore);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(baseMs));
+        yield* store.upsertBox({
+          boxId: "box-jobs-infra",
+          threadId,
+          projectId,
+          worktreePath: "/t3/worktrees/jobs-infra",
+          branch: "fix/ai-770",
+          instanceId: "i-jobs-infra",
+          privateIp: "127.0.0.1",
+          directEndpoint: agent.url,
+          az: null,
+          instanceType: null,
+          pricingMode: "on-demand",
+          state: "running",
+          lastActiveAt: nowIso,
+          stoppedAt: null,
+          hibernatedAt: null,
+          terminatedAt: null,
+          snapshotPath: null,
+          snapshotSha256: null,
+          snapshotCreatedAt: null,
+          cachedGitStatusJson: null,
+          preferredPortLo: null,
+          error: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+
+        const infraJob = registeredJobs.get("t4-session-box-infra-recovery");
+        expect(infraJob).toBeDefined();
+
+        // First run executes immediately (last=0), queries error turn items, heals box, delivers once.
+        yield* infraJob!;
+        expect(recordQueries).toEqual([
+          {
+            fields: ["turnItems"],
+            filter: { turnItemTypes: ["error"], turnItemRunIds: [runId] },
+          },
+        ]);
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]?.bootstrapsAtDeliver).toBe(1);
+        expect(delivered[0]?.input.deliveryKey).toBe(`box-infra-recovery:${threadId}:${runId}`);
+        expect(delivered[0]?.input.force).toBe(true);
+        expect(delivered[0]?.input.patient).toBe(true);
+        expect(delivered[0]?.input.createdBy).toBe("system");
+        expect(delivered[0]?.input.creationSource).toBe("server");
+        expect(delivered[0]?.input.text).toMatch(/^Note from t4, not the user:/);
+        expect(delivered[0]?.input.text).toContain("ERR_PROXY_TUNNEL");
+
+        // Second run within 30s is throttled (does not query turnItems again).
+        yield* TestClock.adjust("10 seconds");
+        yield* infraJob!;
+        expect(recordQueries).toHaveLength(1);
+        expect(delivered).toHaveLength(1);
       }),
   );
 });

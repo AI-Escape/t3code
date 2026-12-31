@@ -9032,4 +9032,1510 @@ if (id === "i-camel") {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "sweepSessionBoxInfraFailures heals boxes before resuming across ERR_PROXY_TUNNEL, 502/504, 412, and error-state boxes with backoff, dedup, cap, eligibility filters, and metadata preservation (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const makeAgent = (boxId: string, initialBootstrapped = true) =>
+          Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, `agent-${boxId}`),
+                initialBootstrapped,
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+
+        const agentProxy = yield* makeAgent("box-infra-proxy", true);
+        const agent502 = yield* makeAgent("box-infra-502", true);
+        const agent412 = yield* makeAgent("box-infra-412", false);
+        const agentErrSnap = yield* makeAgent("box-infra-err-snap", true);
+        const agentErrStopped = yield* makeAgent("box-infra-err-stopped", true);
+        const agentErrTermNoSnap = yield* makeAgent("box-infra-err-term-nosnap", true);
+
+        const agent502Port = Number.parseInt(new URL(agent502.url).port, 10);
+        let box502Down = true;
+        const relay502 = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockRelayConnectProxy({
+              onConnect: () =>
+                box502Down
+                  ? { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" }
+                  : { targetHost: "127.0.0.1", targetPort: agent502Port },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const describeByInstance = new Map<string, T4SessionBoxManager.AwsDescribeResult>([
+          ["i-infra-502", { state: "stopped", privateIp: "127.0.0.1" }],
+          ["i-infra-err-stopped", { state: "stopped", privateIp: "172.31.10.62" }],
+          ["i-infra-err-term-nosnap", { state: "terminated", privateIp: null }],
+        ]);
+        const agentByBox = new Map<string, StartedMockSessionAgent>([
+          ["box-infra-proxy", agentProxy],
+          ["box-infra-502", agent502],
+          ["box-infra-412", agent412],
+          ["box-infra-err-snap", agentErrSnap],
+          ["box-infra-err-stopped", agentErrStopped],
+          ["box-infra-err-term-nosnap", agentErrTermNoSnap],
+        ]);
+        let launchSeq = 0;
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            return (
+              describeByInstance.get(input.instanceId) ?? {
+                state: "running",
+                privateIp: "172.31.10.60",
+              }
+            );
+          },
+          start: async (input) => {
+            f.awsCalls.push({ op: "start", boxId: input.boxId, instanceId: input.instanceId });
+            if (input.boxId === "box-infra-502") {
+              box502Down = false;
+              describeByInstance.set(input.instanceId, {
+                state: "running",
+                privateIp: "127.0.0.1",
+              });
+              return { instanceId: input.instanceId, privateIp: "127.0.0.1" };
+            }
+            describeByInstance.set(input.instanceId, {
+              state: "running",
+              privateIp: "172.31.10.62",
+            });
+            return {
+              instanceId: input.instanceId,
+              privateIp: "172.31.10.62",
+              directEndpoint: agentByBox.get(input.boxId)?.url ?? null,
+            };
+          },
+          launch: async (input) => {
+            launchSeq += 1;
+            f.awsCalls.push({ op: "launch", boxId: input.boxId, pricingMode: input.pricingMode });
+            return {
+              instanceId: `i-infra-fresh-${launchSeq}`,
+              privateIp: "172.31.10.70",
+              az: "us-west-2a",
+              instanceType: "r8i.large",
+              directEndpoint: agentByBox.get(input.boxId)?.url ?? null,
+            };
+          },
+        };
+
+        const layer = buildManagerLayer(f, {
+          awsDriver: customAwsDriver,
+          config: { relayProxyUrl: relay502.url },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          const snapFile = NodePath.join(f.tmp, "err-snap.tar.zst");
+          const snapData = Buffer.from("snapshot-archive-payload", "utf8");
+          NodeFS.writeFileSync(snapFile, snapData);
+          const snapSha = NodeCrypto.createHash("sha256").update(snapData).digest("hex");
+
+          const makeShell = (
+            id: string,
+            overrides: Partial<T4SessionBoxManager.SessionBoxInfraFailureThreadShell> = {},
+          ): T4SessionBoxManager.SessionBoxInfraFailureThreadShell => ({
+            id: id as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["id"],
+            projectId:
+              "p-usa-rs" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+            status: "failed",
+            activeRunId: null,
+            latestRunId:
+              `run-${id}-1` as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["latestRunId"],
+            deletedAt: null,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            snoozedUntil: null,
+            latestRunCompletedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+            latestRunStopRequested: false,
+            lastError: null,
+            lastErrorClass: null,
+            updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+            ...overrides,
+          });
+
+          // 1. Seed boxes covering ERR_PROXY_TUNNEL (with attached child + skip cases), 502, 412, and error-state recovery.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-infra-proxy",
+              threadId: "t-proxy",
+              worktreePath: "/t3/worktrees/infra-proxy",
+              instanceId: "i-infra-proxy",
+              privateIp: "172.31.10.60",
+              directEndpoint: agentProxy.url,
+              state: "running",
+              attachedThreadsJson: JSON.stringify([
+                "t-proxy-child",
+                "t-usage-limit",
+                "t-stop-requested",
+                "t-spot-pending",
+                "t-settled",
+                "t-non-infra",
+              ]),
+              sessionMetadataJson: JSON.stringify({
+                provider: "claude",
+                pendingSpotReclaimResume: { at: nowIso, threadIds: ["t-spot-pending"] },
+              }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          // Warm fast-path cache for box-infra-proxy and box-infra-502 to verify sweep invalidates it!
+          yield* mgr.ensureBoxReady("box-infra-proxy");
+          expect(agentProxy.state.bootstraps).toHaveLength(0);
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-infra-502",
+              threadId: "t-502",
+              worktreePath: "/t3/worktrees/infra-502",
+              instanceId: "i-infra-502",
+              privateIp: "127.0.0.1",
+              directEndpoint: null,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          box502Down = false;
+          yield* mgr.ensureBoxReady("box-infra-502");
+          box502Down = true;
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-infra-412",
+              threadId: "t-412",
+              worktreePath: "/t3/worktrees/infra-412",
+              instanceId: "i-infra-412",
+              privateIp: "172.31.10.61",
+              directEndpoint: agent412.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-infra-err-snap",
+              threadId: "t-err-snap",
+              worktreePath: "/t3/worktrees/infra-err-snap",
+              instanceId: null,
+              privateIp: null,
+              directEndpoint: null,
+              state: "error",
+              error: "previous wake failed",
+              snapshotPath: snapFile,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-infra-err-stopped",
+              threadId: "t-err-stopped",
+              worktreePath: "/t3/worktrees/infra-err-stopped",
+              instanceId: "i-infra-err-stopped",
+              privateIp: null,
+              directEndpoint: null,
+              state: "error",
+              error: "unexpected stop",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-infra-err-term-nosnap",
+              threadId: "t-err-term-nosnap",
+              worktreePath: "/t3/worktrees/infra-err-term-nosnap",
+              instanceId: "i-infra-err-term-nosnap",
+              privateIp: null,
+              directEndpoint: null,
+              state: "error",
+              error:
+                "EC2 instance i-infra-err-term-nosnap is terminated; no safe snapshot (missing_snapshot)",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const shells = new Map<string, T4SessionBoxManager.SessionBoxInfraFailureThreadShell>([
+            ["t-proxy", makeShell("t-proxy", { lastError: "Claude Code exited with code 1" })],
+            [
+              "t-proxy-child",
+              makeShell("t-proxy-child", {
+                lastError: "connect ECONNRESET 172.31.10.60:7051",
+              }),
+            ],
+            [
+              "t-usage-limit",
+              makeShell("t-usage-limit", {
+                lastError: "ERR_PROXY_TUNNEL",
+                lastErrorClass: "usage_limit",
+              }),
+            ],
+            [
+              "t-stop-requested",
+              makeShell("t-stop-requested", {
+                lastError: "ERR_PROXY_TUNNEL",
+                latestRunStopRequested: true,
+              }),
+            ],
+            ["t-spot-pending", makeShell("t-spot-pending", { lastError: "ERR_PROXY_TUNNEL" })],
+            [
+              "t-settled",
+              makeShell("t-settled", {
+                lastError: "ERR_PROXY_TUNNEL",
+                settledAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
+              }),
+            ],
+            [
+              "t-non-infra",
+              makeShell("t-non-infra", { lastError: "TypeError: cannot read properties of null" }),
+            ],
+            [
+              "t-502",
+              makeShell("t-502", {
+                lastError: "Relay CONNECT rejected with 'HTTP/1.1 502 Bad Gateway'",
+              }),
+            ],
+            [
+              "t-412",
+              makeShell("t-412", {
+                lastError:
+                  "Session box 'box-infra-412' POST /proc/spawn failed (HTTP 412): box_not_bootstrapped",
+              }),
+            ],
+            ["t-err-snap", makeShell("t-err-snap", { lastError: "Provider turn failed" })],
+            ["t-err-stopped", makeShell("t-err-stopped", { lastError: "Provider turn failed" })],
+            [
+              "t-err-term-nosnap",
+              makeShell("t-err-term-nosnap", { lastError: "Provider turn failed" }),
+            ],
+          ]);
+
+          const errorItemMessageByThread = new Map<string, string>([
+            [
+              "t-proxy",
+              "API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused the tunnel: check its credentials and that it allows this host",
+            ],
+          ]);
+
+          const delivered: Array<{
+            readonly threadId: string;
+            readonly text: string;
+            readonly deliveryKey: string;
+            readonly force: true;
+            readonly patient: true;
+            readonly createdBy: "system";
+            readonly creationSource: "server";
+            readonly boxBootstrapsAtDeliver: number;
+            readonly boxStateAtDeliver: string | undefined;
+          }> = [];
+
+          const runSweep = (nowMsOverride?: number) =>
+            mgr.sweepSessionBoxInfraFailures({
+              ...(nowMsOverride !== undefined ? { nowMs: nowMsOverride } : {}),
+              getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
+              getLatestFailureMessage: (thread) =>
+                Effect.succeed(errorItemMessageByThread.get(thread.id) ?? thread.lastError ?? null),
+              deliver: (input) =>
+                Effect.gen(function* () {
+                  const b = yield* mgr.getBoxForThread(input.target.id);
+                  const ag = b ? agentByBox.get(b.boxId) : undefined;
+                  delivered.push({
+                    threadId: input.target.id,
+                    text: input.text,
+                    deliveryKey: input.deliveryKey,
+                    force: input.force,
+                    patient: input.patient,
+                    createdBy: input.createdBy,
+                    creationSource: input.creationSource,
+                    boxBootstrapsAtDeliver: ag?.state.bootstraps.length ?? 0,
+                    boxStateAtDeliver: b?.state,
+                  });
+                }),
+            });
+
+          const first = yield* runSweep();
+          expect(first.recovered.toSorted()).toEqual([
+            "t-412",
+            "t-502",
+            "t-err-snap",
+            "t-err-stopped",
+            "t-proxy",
+            "t-proxy-child",
+          ]);
+          expect(first.failed).toEqual([
+            expect.objectContaining({ threadId: "t-err-term-nosnap" }),
+          ]);
+          expect(first.skipped).toContainEqual({
+            threadId: "t-spot-pending",
+            reason: "pending_spot_reclaim_resume",
+          });
+          expect(first.skipped).toContainEqual({
+            threadId: "t-non-infra",
+            reason: "non_infra_failure",
+          });
+
+          // Verify every recovered thread healed/bootstrapped BEFORE resume delivery!
+          const byThread = new Map(delivered.map((d) => [d.threadId, d]));
+          expect(byThread.get("t-proxy")?.boxBootstrapsAtDeliver).toBe(1);
+          expect(byThread.get("t-proxy")?.text).toMatch(/^Note from t4, not the user:/);
+          expect(byThread.get("t-proxy")?.text).toContain("ERR_PROXY_TUNNEL");
+          expect(byThread.get("t-proxy")?.deliveryKey).toBe(
+            "box-infra-recovery:t-proxy:run-t-proxy-1",
+          );
+          expect(byThread.get("t-proxy")?.force).toBe(true);
+          expect(byThread.get("t-proxy")?.patient).toBe(true);
+          expect(byThread.get("t-proxy")?.createdBy).toBe("system");
+          expect(byThread.get("t-proxy")?.creationSource).toBe("server");
+          expect(byThread.get("t-502")?.boxBootstrapsAtDeliver).toBe(1);
+          expect(byThread.get("t-502")?.boxStateAtDeliver).toBe("running");
+          expect(byThread.get("t-412")?.boxBootstrapsAtDeliver).toBe(1);
+          expect(byThread.get("t-err-snap")?.boxBootstrapsAtDeliver).toBe(1);
+          expect(byThread.get("t-err-snap")?.boxStateAtDeliver).toBe("running");
+          expect(agentErrSnap.state.bootstraps[0]?.snapshotB64).toBeTruthy();
+          expect(byThread.get("t-err-stopped")?.boxBootstrapsAtDeliver).toBe(1);
+          expect(byThread.get("t-err-stopped")?.boxStateAtDeliver).toBe("running");
+          expect(
+            f.awsCalls.some((c) => c.op === "start" && c.boxId === "box-infra-err-stopped"),
+          ).toBe(true);
+          // Fail-closed terminated error box with no safe snapshot was NEVER launched or resumed.
+          expect(byThread.has("t-err-term-nosnap")).toBe(false);
+          expect(
+            f.awsCalls.some((c) => c.op === "launch" && c.boxId === "box-infra-err-term-nosnap"),
+          ).toBe(false);
+          const errTermAfter = yield* store.getByBoxId("box-infra-err-term-nosnap");
+          expect(errTermAfter?.state).toBe("error");
+
+          // 2. Sweeping again with the SAME latestRunId must dedup (zero duplicate deliveries).
+          const countAfterFirst = delivered.length;
+          const dupSweep = yield* runSweep();
+          expect(dupSweep.recovered).toEqual([]);
+          expect(dupSweep.skipped).toContainEqual({
+            threadId: "t-proxy",
+            reason: "already_retried_run",
+          });
+          expect(delivered).toHaveLength(countAfterFirst);
+
+          // 3. Metadata preservation: setSessionMetadata and wake/hydration preserve boxInfraRecovery!
+          yield* mgr.setSessionMetadata("t-proxy", {
+            provider: "claude",
+            nativeSessionId: "sess-infra-keep",
+          });
+          const proxyBoxAfterMeta = yield* store.getByBoxId("box-infra-proxy");
+          const proxyMeta = JSON.parse(
+            proxyBoxAfterMeta?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(proxyMeta.nativeSessionId).toBe("sess-infra-keep");
+          expect(proxyMeta.boxInfraRecovery?.["t-proxy"]?.attempts).toBe(1);
+          expect(proxyMeta.boxInfraRecovery?.["t-proxy"]?.lastRunId).toBe("run-t-proxy-1");
+          expect(proxyMeta.boxInfraRecovery?.["t-proxy-child"]?.attempts).toBe(1);
+
+          // 4. Backoff + 3-per-30m cap + window reset!
+          // Attempt 1 (2nd recovery) requires >= 45s since failure.
+          const fail2At = BASE_TIME_MS + 60_000;
+          shells.set(
+            "t-proxy",
+            makeShell("t-proxy", {
+              latestRunId:
+                "run-t-proxy-2" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["latestRunId"],
+              latestRunCompletedAt: DateTime.makeUnsafe(fail2At),
+              updatedAt: DateTime.makeUnsafe(fail2At),
+              lastError: "Relay CONNECT rejected with 'HTTP/1.1 504 Gateway Timeout'",
+            }),
+          );
+          errorItemMessageByThread.delete("t-proxy");
+          const backoff1TooEarly = yield* runSweep(fail2At + 30_000);
+          expect(backoff1TooEarly.skipped).toContainEqual({
+            threadId: "t-proxy",
+            reason: "backoff",
+          });
+          const attempt2 = yield* runSweep(fail2At + 45_000);
+          expect(attempt2.recovered).toContain("t-proxy");
+
+          // Attempt 2 (3rd recovery) requires >= 120s since failure.
+          const fail3At = BASE_TIME_MS + 200_000;
+          shells.set(
+            "t-proxy",
+            makeShell("t-proxy", {
+              latestRunId:
+                "run-t-proxy-3" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["latestRunId"],
+              latestRunCompletedAt: DateTime.makeUnsafe(fail3At),
+              updatedAt: DateTime.makeUnsafe(fail3At),
+              lastError: "Relay socket closed before CONNECT completed",
+            }),
+          );
+          const backoff2TooEarly = yield* runSweep(fail3At + 90_000);
+          expect(backoff2TooEarly.skipped).toContainEqual({
+            threadId: "t-proxy",
+            reason: "backoff",
+          });
+          const attempt3 = yield* runSweep(fail3At + 120_000);
+          expect(attempt3.recovered).toContain("t-proxy");
+
+          // Attempt 3 (4th recovery within 30m window) -> capped (rate_limited)!
+          const fail4At = BASE_TIME_MS + 400_000;
+          shells.set(
+            "t-proxy",
+            makeShell("t-proxy", {
+              latestRunId:
+                "run-t-proxy-4" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["latestRunId"],
+              latestRunCompletedAt: DateTime.makeUnsafe(fail4At),
+              updatedAt: DateTime.makeUnsafe(fail4At),
+              lastError: "Relay CONNECT rejected with 'HTTP/1.1 502 Bad Gateway'",
+            }),
+          );
+          const capped = yield* runSweep(fail4At + 180_000);
+          expect(capped.recovered).not.toContain("t-proxy");
+          expect(capped.skipped).toContainEqual({ threadId: "t-proxy", reason: "rate_limited" });
+
+          // After > 30 minutes past windowStartedAt, window resets to attempt 0 (>= 15s backoff) and recovers!
+          const afterWindowFail = BASE_TIME_MS + 31 * 60_000;
+          shells.set(
+            "t-proxy",
+            makeShell("t-proxy", {
+              latestRunId:
+                "run-t-proxy-5" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["latestRunId"],
+              latestRunCompletedAt: DateTime.makeUnsafe(afterWindowFail),
+              updatedAt: DateTime.makeUnsafe(afterWindowFail),
+              lastError: "Relay CONNECT rejected with 'HTTP/1.1 502 Bad Gateway'",
+            }),
+          );
+          const resetTooEarly = yield* runSweep(afterWindowFail + 10_000);
+          expect(resetTooEarly.skipped).toContainEqual({ threadId: "t-proxy", reason: "backoff" });
+          const resetRecovered = yield* runSweep(afterWindowFail + 15_000);
+          expect(resetRecovered.recovered).toContain("t-proxy");
+          const finalProxyBox = yield* store.getByBoxId("box-infra-proxy");
+          const finalProxyMeta = JSON.parse(
+            finalProxyBox?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(finalProxyMeta.boxInfraRecovery?.["t-proxy"]?.attempts).toBe(1);
+          expect(finalProxyMeta.boxInfraRecovery?.["t-proxy"]?.lastRunId).toBe("run-t-proxy-5");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "reconciles unreachable running boxes after 2 transient secret-sync failures (stopped, terminated+snap->hibernated, terminated+nosnap->error, running+unbootstrapped->rebootstrap) while isolating healthy boxes (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const aiProxyTokenFile = NodePath.join(f.tmp, "ai-proxy.token");
+        NodeFS.writeFileSync(aiProxyTokenFile, "tok-v1\n", { mode: 0o600 });
+
+        const makeAgent = (boxId: string, initialBootstrapped = true) =>
+          Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, `agent-${boxId}`),
+                initialBootstrapped,
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+
+        const agentH1 = yield* makeAgent("box-healthy-1", true);
+        const agentH2 = yield* makeAgent("box-healthy-2", true);
+        const agentRebooted = yield* makeAgent("box-rebooted", false);
+        const rebootedPort = Number.parseInt(new URL(agentRebooted.url).port, 10);
+
+        let rebootedRejectCount = 2;
+        const relay = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockRelayConnectProxy({
+              onConnect: (req) => {
+                const targetHost = (req.url ?? "").split(":")[0] ?? "";
+                if (targetHost === "172.31.20.1") {
+                  return { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" };
+                }
+                if (targetHost === "172.31.20.2") {
+                  return { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" };
+                }
+                if (targetHost === "172.31.20.3") {
+                  return { rejectStatusLine: "HTTP/1.1 504 Gateway Timeout" };
+                }
+                if (targetHost === "172.31.20.4") {
+                  if (rebootedRejectCount > 0) {
+                    rebootedRejectCount -= 1;
+                    return { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" };
+                  }
+                  return { targetHost: "127.0.0.1", targetPort: rebootedPort };
+                }
+                return { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" };
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const describeByInstance = new Map<string, T4SessionBoxManager.AwsDescribeResult>([
+          ["i-dead-stopped", { state: "stopped", privateIp: "172.31.20.1" }],
+          ["i-dead-term-snap", { state: "terminated", privateIp: null }],
+          ["i-dead-term-nosnap", { state: "not-found", privateIp: null }],
+          ["i-rebooted", { state: "running", privateIp: "172.31.20.4" }],
+        ]);
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            return (
+              describeByInstance.get(input.instanceId) ?? {
+                state: "running",
+                privateIp: "172.31.20.99",
+              }
+            );
+          },
+        };
+
+        const layer = buildManagerLayer(f, {
+          awsDriver: customAwsDriver,
+          config: { relayProxyUrl: relay.url },
+          env: { T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          const snapPath = NodePath.join(f.tmp, "term-snap.tar.zst");
+          const snapBytes = Buffer.from("verified-snap", "utf8");
+          NodeFS.writeFileSync(snapPath, snapBytes);
+          const snapSha = NodeCrypto.createHash("sha256").update(snapBytes).digest("hex");
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-healthy-1",
+              threadId: "t-h1",
+              worktreePath: "/t3/worktrees/h1",
+              instanceId: "i-h1",
+              privateIp: "172.31.20.11",
+              directEndpoint: agentH1.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-healthy-2",
+              threadId: "t-h2",
+              worktreePath: "/t3/worktrees/h2",
+              instanceId: "i-h2",
+              privateIp: "172.31.20.12",
+              directEndpoint: agentH2.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-dead-stopped",
+              threadId: "t-dead-stopped",
+              worktreePath: "/t3/worktrees/dead-stopped",
+              instanceId: "i-dead-stopped",
+              privateIp: "172.31.20.1",
+              directEndpoint: null,
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-dead-term-snap",
+              threadId: "t-dead-term-snap",
+              worktreePath: "/t3/worktrees/dead-term-snap",
+              instanceId: "i-dead-term-snap",
+              privateIp: "172.31.20.2",
+              directEndpoint: null,
+              snapshotPath: snapPath,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-dead-term-nosnap",
+              threadId: "t-dead-term-nosnap",
+              worktreePath: "/t3/worktrees/dead-term-nosnap",
+              instanceId: "i-dead-term-nosnap",
+              privateIp: "172.31.20.3",
+              directEndpoint: null,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-rebooted",
+              threadId: "t-rebooted",
+              worktreePath: "/t3/worktrees/rebooted",
+              instanceId: "i-rebooted",
+              privateIp: "172.31.20.4",
+              directEndpoint: null,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // Baseline initializes digests without broadcasting.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+
+          // Rotate ai-proxy.token -> Tick 1 delivers to 2 healthy boxes, records 1st failure on 4 unreachable boxes.
+          NodeFS.writeFileSync(aiProxyTokenFile, "tok-v2\n", { mode: 0o600 });
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(2);
+          expect(agentH1.state.secretSyncs).toHaveLength(1);
+          expect(agentH2.state.secretSyncs).toHaveLength(1);
+          expect(agentH1.state.secretSyncs[0]?.envFiles?.["ai-proxy.token"]).toBe("tok-v2");
+          expect(f.awsCalls.filter((c) => c.op === "describe")).toHaveLength(0);
+
+          // Tick 2 (unchanged creds): healthy boxes are NOT re-broadcast! Only failed boxes retry, hit 2nd failure, and reconcile!
+          yield* TestClock.adjust("15 seconds");
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(agentH1.state.secretSyncs).toHaveLength(1);
+          expect(agentH2.state.secretSyncs).toHaveLength(1);
+
+          // Verify reconciliation outcomes:
+          const deadStopped = yield* store.getByBoxId("box-dead-stopped");
+          expect(deadStopped?.state).toBe("stopped");
+          expect(deadStopped?.stoppedAt).not.toBeNull();
+          expect(deadStopped?.instanceId).toBe("i-dead-stopped");
+          expect(deadStopped?.snapshotPath).toBe(snapPath);
+
+          const deadTermSnap = yield* store.getByBoxId("box-dead-term-snap");
+          expect(deadTermSnap?.state).toBe("hibernated");
+          expect(deadTermSnap?.instanceId).toBeNull();
+          expect(deadTermSnap?.privateIp).toBeNull();
+
+          const deadTermNoSnap = yield* store.getByBoxId("box-dead-term-nosnap");
+          expect(deadTermNoSnap?.state).toBe("error");
+          expect(deadTermNoSnap?.error).toContain("not-found");
+
+          // Rebooted running box was proactively re-bootstrapped with the fresh token!
+          const rebootedBox = yield* store.getByBoxId("box-rebooted");
+          expect(rebootedBox?.state).toBe("running");
+          expect(agentRebooted.state.bootstraps).toHaveLength(1);
+          expect(agentRebooted.state.bootstraps[0]?.secrets?.["ai-proxy.token"]).toBe("tok-v2");
+
+          // Tick 3 (unchanged creds): zero further secret syncs or AWS describes!
+          const describesBeforeTick3 = f.awsCalls.filter((c) => c.op === "describe").length;
+          yield* TestClock.adjust("15 seconds");
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(agentH1.state.secretSyncs).toHaveLength(1);
+          expect(agentH2.state.secretSyncs).toHaveLength(1);
+          expect(agentRebooted.state.secretSyncs).toHaveLength(0);
+          expect(f.awsCalls.filter((c) => c.op === "describe")).toHaveLength(describesBeforeTick3);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "reap, stopped-box wake, and hibernated launch enforce on-demand pricing when config pricingMode is switched to on-demand (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agentHib = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-cfg-od-hibernated",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-cfg-od-hib"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentStoppedWake = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-cfg-od-stopped-wake",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-cfg-od-stopped-wake"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentByBox = new Map<string, StartedMockSessionAgent>([
+          ["box-cfg-od-hibernated", agentHib],
+          ["box-cfg-od-stopped-wake", agentStoppedWake],
+        ]);
+        let launchSeq = 0;
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          launch: async (input) => {
+            launchSeq += 1;
+            f.awsCalls.push({ op: "launch", boxId: input.boxId, pricingMode: input.pricingMode });
+            return {
+              instanceId: `i-cfg-od-launch-${launchSeq}`,
+              privateIp: "172.31.10.80",
+              az: "us-west-2a",
+              instanceType: "r8i.large",
+              directEndpoint: agentByBox.get(input.boxId)?.url ?? null,
+            };
+          },
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            return {
+              state: "stopped",
+              privateIp: null,
+              lifecycle: "spot",
+              spotRequestId: `sir-${input.boxId}`,
+            };
+          },
+        };
+
+        const layer = buildManagerLayer(f, {
+          awsDriver: customAwsDriver,
+          config: { pricingMode: "on-demand" },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          const snapFile = NodePath.join(f.tmp, "cfg-od-snap.tar.zst");
+          const snapBytes = Buffer.from("safe-snap-bytes", "utf8");
+          NodeFS.writeFileSync(snapFile, snapBytes);
+          const snapSha = NodeCrypto.createHash("sha256").update(snapBytes).digest("hex");
+
+          // Box 1: stopped spot-first box WITH safe snapshot -> reap retires to hibernated on-demand.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-cfg-od-safe",
+              threadId: "t-cfg-od-safe",
+              worktreePath: "/t3/worktrees/cfg-od-safe",
+              instanceId: "i-sir-cfg-safe",
+              privateIp: null,
+              pricingMode: "spot-first",
+              state: "stopped",
+              stoppedAt: nowIso,
+              snapshotPath: snapFile,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          // Box 2: stopped spot-first box WITHOUT safe snapshot -> preserves EBS & marks needsOnDemandMigration=true.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-cfg-od-unsafe",
+              threadId: "t-cfg-od-unsafe",
+              worktreePath: "/t3/worktrees/cfg-od-unsafe",
+              instanceId: "i-sir-cfg-unsafe",
+              privateIp: null,
+              pricingMode: "spot-first",
+              state: "stopped",
+              stoppedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const res = yield* mgr.reap({ nowMs: BASE_TIME_MS + 5 * 60_000 });
+          expect(res.hibernated).toEqual(["box-cfg-od-safe"]);
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "terminate" &&
+                c.boxId === "box-cfg-od-safe" &&
+                c.instanceId === "i-sir-cfg-safe",
+            ),
+          ).toBe(true);
+          const safeAfter = yield* store.getByBoxId("box-cfg-od-safe");
+          expect(safeAfter?.state).toBe("hibernated");
+          expect(safeAfter?.instanceId).toBeNull();
+          expect(safeAfter?.pricingMode).toBe("on-demand");
+
+          const unsafeAfter = yield* store.getByBoxId("box-cfg-od-unsafe");
+          expect(unsafeAfter?.state).toBe("stopped");
+          expect(unsafeAfter?.instanceId).toBe("i-sir-cfg-unsafe");
+          expect(unsafeAfter?.pricingMode).toBe("on-demand");
+          expect(
+            (
+              JSON.parse(
+                unsafeAfter?.sessionMetadataJson ?? "{}",
+              ) as T4SessionBoxManager.SessionBoxProviderMetadata
+            ).needsOnDemandMigration,
+          ).toBe(true);
+          expect(
+            f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-cfg-od-unsafe"),
+          ).toBe(false);
+
+          // Box 3: hibernated box with box.pricingMode="spot-first" launches on-demand and persists pricingMode="on-demand".
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-cfg-od-hibernated",
+              threadId: "t-cfg-od-hibernated",
+              worktreePath: "/t3/worktrees/cfg-od-hibernated",
+              instanceId: null,
+              privateIp: null,
+              pricingMode: "spot-first",
+              state: "hibernated",
+              hibernatedAt: nowIso,
+              snapshotPath: snapFile,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const wokenHib = yield* mgr.ensureBoxReady("box-cfg-od-hibernated");
+          expect(wokenHib.box.state).toBe("running");
+          expect(wokenHib.box.pricingMode).toBe("on-demand");
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "launch" &&
+                c.boxId === "box-cfg-od-hibernated" &&
+                c.pricingMode === "on-demand",
+            ),
+          ).toBe(true);
+          const hibPersisted = yield* store.getByBoxId("box-cfg-od-hibernated");
+          expect(hibPersisted?.pricingMode).toBe("on-demand");
+
+          // Box 4: stopped spot-first persistent-Spot box with safe snapshot wakes by retiring Spot & launching On-Demand.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-cfg-od-stopped-wake",
+              threadId: "t-cfg-od-stopped-wake",
+              worktreePath: "/t3/worktrees/cfg-od-stopped-wake",
+              instanceId: "i-sir-cfg-stopped-wake",
+              privateIp: null,
+              pricingMode: "spot-first",
+              state: "stopped",
+              stoppedAt: nowIso,
+              snapshotPath: snapFile,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const wokenStopped = yield* mgr.ensureBoxReady("box-cfg-od-stopped-wake");
+          expect(wokenStopped.box.state).toBe("running");
+          expect(wokenStopped.box.pricingMode).toBe("on-demand");
+          expect(wokenStopped.box.instanceId).not.toBe("i-sir-cfg-stopped-wake");
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "terminate" &&
+                c.boxId === "box-cfg-od-stopped-wake" &&
+                c.instanceId === "i-sir-cfg-stopped-wake",
+            ),
+          ).toBe(true);
+          expect(
+            f.awsCalls.some(
+              (c) =>
+                c.op === "launch" &&
+                c.boxId === "box-cfg-od-stopped-wake" &&
+                c.pricingMode === "on-demand",
+            ),
+          ).toBe(true);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "retries after failed infra delivery with identical deliveryKey, skips snoozed/blocked/stale threads before waking, caps repeated heal failures to 3 per 30m, and preserves local ~/artifacts on reconciled and error-stopped wakes (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const aiProxyTokenFile = NodePath.join(f.tmp, "ai-proxy-rev.token");
+        NodeFS.writeFileSync(aiProxyTokenFile, "tok-r1\n", { mode: 0o600 });
+
+        // Server-side ~/artifacts/AI-770/server.txt so ordinary clean stop+wake sends artifactsBundleB64.
+        const serverArtifact = NodePath.join(f.homeDir, "artifacts", "AI-770", "server.txt");
+        NodeFS.mkdirSync(NodePath.dirname(serverArtifact), { recursive: true });
+        NodeFS.writeFileSync(serverArtifact, "older-server-copy\n", "utf8");
+
+        const makeAgent = (boxId: string, opts?: { readonly initialBootstrapped?: boolean }) =>
+          Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, `agent-${boxId}`),
+                initialBootstrapped: opts?.initialBootstrapped ?? true,
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+
+        const agentDeliverRetry = yield* makeAgent("box-del-retry");
+        const agentSnooze = yield* makeAgent("box-snooze");
+        const agentReconcile = yield* makeAgent("box-rec-art");
+        const agentErrStopped = yield* makeAgent("box-err-art");
+        let bootstrapFailMode = true;
+        const agentFlakyHeal = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-flaky-heal",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-flaky-heal"),
+              initialBootstrapped: true,
+              onBootstrap: () => {
+                if (bootstrapFailMode) {
+                  throw new Error("simulated bootstrap failure");
+                }
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        let recDown = true;
+        const recPort = Number.parseInt(new URL(agentReconcile.url).port, 10);
+        let failFirstRunningStartBootstrap = true;
+        const agentRollbackRetry = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-rb-art",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-rb-art"),
+              initialBootstrapped: true,
+              onBootstrap: () => {
+                if (failFirstRunningStartBootstrap) {
+                  failFirstRunningStartBootstrap = false;
+                  throw new Error("transient bootstrap failure on attempt 1");
+                }
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentProv = yield* makeAgent("box-prov-art");
+        let rbDown = true;
+        const rbPort = Number.parseInt(new URL(agentRollbackRetry.url).port, 10);
+        const relay = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockRelayConnectProxy({
+              onConnect: (req) => {
+                const targetHost = (req.url ?? "").split(":")[0] ?? "";
+                if (targetHost === "172.31.30.1") {
+                  return recDown
+                    ? { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" }
+                    : { targetHost: "127.0.0.1", targetPort: recPort };
+                }
+                if (targetHost === "172.31.30.3") {
+                  return rbDown
+                    ? { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" }
+                    : { targetHost: "127.0.0.1", targetPort: rbPort };
+                }
+                return { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" };
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const agentByBox = new Map<string, StartedMockSessionAgent>([
+          ["box-del-retry", agentDeliverRetry],
+          ["box-snooze", agentSnooze],
+          ["box-rec-art", agentReconcile],
+          ["box-err-art", agentErrStopped],
+          ["box-flaky-heal", agentFlakyHeal],
+          ["box-rb-art", agentRollbackRetry],
+          ["box-prov-art", agentProv],
+        ]);
+        let launchSeq = 0;
+        const customAwsDriver: T4SessionBoxManager.SessionBoxAwsDriver = {
+          ...f.awsDriver,
+          launch: async (input) => {
+            launchSeq += 1;
+            f.awsCalls.push({ op: "launch", boxId: input.boxId, pricingMode: input.pricingMode });
+            return {
+              instanceId: `i-flaky-${launchSeq}`,
+              privateIp: "172.31.30.9",
+              az: "us-west-2a",
+              instanceType: "r8i.large",
+              directEndpoint: agentByBox.get(input.boxId)?.url ?? null,
+            };
+          },
+          start: async (input) => {
+            f.awsCalls.push({ op: "start", boxId: input.boxId, instanceId: input.instanceId });
+            if (input.boxId === "box-rec-art") {
+              recDown = false;
+              return { instanceId: input.instanceId, privateIp: "172.31.30.1" };
+            }
+            if (input.boxId === "box-rb-art") {
+              rbDown = false;
+              return { instanceId: input.instanceId, privateIp: "172.31.30.3" };
+            }
+            return {
+              instanceId: input.instanceId,
+              privateIp: "172.31.30.2",
+              directEndpoint: agentByBox.get(input.boxId)?.url ?? null,
+            };
+          },
+          stop: async (input) => {
+            f.awsCalls.push({ op: "stop", boxId: input.boxId, instanceId: input.instanceId });
+            if (input.boxId === "box-rb-art") {
+              rbDown = true;
+            }
+          },
+          describe: async (input) => {
+            f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+            if (input.instanceId === "i-rec-art") {
+              return { state: recDown ? "stopped" : "running", privateIp: "172.31.30.1" };
+            }
+            if (input.instanceId === "i-rb-art") {
+              return { state: rbDown ? "stopped" : "running", privateIp: "172.31.30.3" };
+            }
+            if (input.instanceId === "i-err-art") {
+              return { state: "stopped", privateIp: "172.31.30.2" };
+            }
+            if (input.instanceId === "i-prov-art") {
+              return { state: "running", privateIp: "172.31.30.4" };
+            }
+            return { state: "running", privateIp: "172.31.30.9" };
+          },
+        };
+
+        const layer = buildManagerLayer(f, {
+          awsDriver: customAwsDriver,
+          config: { relayProxyUrl: relay.url },
+          env: { T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+          const snapFile = NodePath.join(f.tmp, "flaky-snap.tar.zst");
+          const snapData = Buffer.from("flaky-snap-payload", "utf8");
+          NodeFS.writeFileSync(snapFile, snapData);
+          const snapSha = NodeCrypto.createHash("sha256").update(snapData).digest("hex");
+
+          const makeShell = (
+            id: string,
+            overrides: Partial<T4SessionBoxManager.SessionBoxInfraFailureThreadShell> = {},
+          ): T4SessionBoxManager.SessionBoxInfraFailureThreadShell => ({
+            id: id as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["id"],
+            projectId:
+              "p-usa-rs" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+            status: "failed",
+            activeRunId: null,
+            latestRunId:
+              `run-${id}-1` as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["latestRunId"],
+            deletedAt: null,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            snoozedUntil: null,
+            pendingRuntimeRequest: null,
+            latestRunCompletedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+            latestRunStopRequested: false,
+            lastError: "Relay CONNECT rejected with 'HTTP/1.1 502 Bad Gateway'",
+            lastErrorClass: null,
+            updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+            ...overrides,
+          });
+
+          // 1. Failed delivery retry: 1st deliver throws, retry after 45s succeeds with identical deliveryKey!
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-del-retry",
+              threadId: "t-del-retry",
+              worktreePath: "/t3/worktrees/del-retry",
+              branch: "fix/ai-770",
+              instanceId: "i-del-retry",
+              privateIp: "172.31.30.10",
+              directEndpoint: agentDeliverRetry.url,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // 2. Snoozed, blocking-request, and >24h stale threads (must skip BEFORE waking!).
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-snooze",
+              threadId: "t-snooze",
+              worktreePath: "/t3/worktrees/snooze",
+              branch: "fix/ai-770",
+              instanceId: "i-snooze",
+              privateIp: "172.31.30.11",
+              directEndpoint: agentSnooze.url,
+              attachedThreadsJson: JSON.stringify(["t-blocked", "t-stale"]),
+              state: "stopped",
+              stoppedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // 3. Flaky heal box (state=error, instanceId=null, snapshotPath set) whose bootstrap fails.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-flaky-heal",
+              threadId: "t-flaky-heal",
+              worktreePath: "/t3/worktrees/flaky-heal",
+              branch: "fix/ai-770",
+              instanceId: null,
+              privateIp: null,
+              directEndpoint: null,
+              snapshotPath: snapFile,
+              snapshotSha256: snapSha,
+              snapshotCreatedAt: nowIso,
+              state: "error",
+              error: "previous failure",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          const shells = new Map<string, T4SessionBoxManager.SessionBoxInfraFailureThreadShell>([
+            ["t-del-retry", makeShell("t-del-retry")],
+            [
+              "t-snooze",
+              makeShell("t-snooze", {
+                snoozedUntil: DateTime.makeUnsafe(BASE_TIME_MS + 11 * 60_000),
+              }),
+            ],
+            [
+              "t-blocked",
+              makeShell("t-blocked", {
+                pendingRuntimeRequest: {
+                  id: "req-1" as NonNullable<
+                    T4SessionBoxManager.SessionBoxInfraFailureThreadShell["pendingRuntimeRequest"]
+                  >["id"],
+                  kind: "permission",
+                  createdAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+                  blocking: true,
+                },
+              }),
+            ],
+            [
+              "t-stale",
+              makeShell("t-stale", {
+                latestRunCompletedAt: DateTime.makeUnsafe(BASE_TIME_MS - 25 * 60 * 60_000),
+                updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 25 * 60 * 60_000),
+              }),
+            ],
+            ["t-flaky-heal", makeShell("t-flaky-heal")],
+          ]);
+
+          let failFirstDelivery = true;
+          const deliveryAttempts: Array<{
+            readonly threadId: string;
+            readonly deliveryKey: string;
+          }> = [];
+          const runSweep = (nowMs: number) =>
+            mgr.sweepSessionBoxInfraFailures({
+              nowMs,
+              getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
+              deliver: (input) =>
+                Effect.gen(function* () {
+                  deliveryAttempts.push({
+                    threadId: input.target.id,
+                    deliveryKey: input.deliveryKey,
+                  });
+                  if (input.target.id === "t-del-retry" && failFirstDelivery) {
+                    failFirstDelivery = false;
+                    return yield* new T4SessionBoxManager.T4SessionBoxError({
+                      operation: "infra-recovery-deliver",
+                      threadId: input.target.id,
+                      reason: "transient delivery failure",
+                    });
+                  }
+                }),
+            });
+
+          // Tick 0 (BASE_TIME_MS):
+          // - t-del-retry fails delivery, clears lastRunId so it is NOT stranded.
+          // - t-snooze, t-blocked, t-stale all skipped BEFORE waking box-snooze.
+          // - t-flaky-heal fails heal (attempt 1 of 3).
+          const s0 = yield* runSweep(BASE_TIME_MS);
+          expect(s0.failed).toContainEqual({ threadId: "t-del-retry", reason: "deliver_failed" });
+          expect(s0.failed).toContainEqual(expect.objectContaining({ threadId: "t-flaky-heal" }));
+          expect(s0.skipped).toContainEqual({ threadId: "t-snooze", reason: "snoozed" });
+          expect(s0.skipped).toContainEqual({
+            threadId: "t-blocked",
+            reason: "blocking_runtime_request",
+          });
+          expect(s0.skipped).toContainEqual({ threadId: "t-stale", reason: "failure_too_old" });
+          expect(f.awsCalls.filter((c) => c.boxId === "box-snooze")).toHaveLength(0);
+
+          const delMetaAfterFail = JSON.parse(
+            (yield* store.getByBoxId("box-del-retry"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(delMetaAfterFail.boxInfraRecovery?.["t-del-retry"]?.attempts).toBe(1);
+          expect(delMetaAfterFail.boxInfraRecovery?.["t-del-retry"]?.lastRunId).toBeNull();
+
+          // +30s (< 45s backoff since previous attempt): t-del-retry backed off.
+          const s30 = yield* runSweep(BASE_TIME_MS + 30_000);
+          expect(s30.skipped).toContainEqual({ threadId: "t-del-retry", reason: "backoff" });
+          expect(deliveryAttempts.filter((d) => d.threadId === "t-del-retry")).toHaveLength(1);
+
+          // +45s: t-del-retry retries with IDENTICAL deliveryKey and succeeds!
+          const s45 = yield* runSweep(BASE_TIME_MS + 45_000);
+          expect(s45.recovered).toContain("t-del-retry");
+          const delForRetry = deliveryAttempts.filter((d) => d.threadId === "t-del-retry");
+          expect(delForRetry).toHaveLength(2);
+          expect(delForRetry[0]?.deliveryKey).toBe(delForRetry[1]?.deliveryKey);
+
+          // Subsequent sweep deduplicates t-del-retry permanently for that run.
+          const s60 = yield* runSweep(BASE_TIME_MS + 60_000);
+          expect(s60.skipped).toContainEqual({
+            threadId: "t-del-retry",
+            reason: "already_retried_run",
+          });
+
+          // Run 20 sweeps across 10 minutes: t-flaky-heal MUST be capped at 3 EC2 launches (NOT 20!).
+          for (let step = 3; step <= 20; step += 1) {
+            yield* runSweep(BASE_TIME_MS + step * 30_000);
+          }
+          expect(
+            f.awsCalls.filter((c) => c.op === "launch" && c.boxId === "box-flaky-heal"),
+          ).toHaveLength(3);
+          expect(
+            f.awsCalls.filter((c) => c.op === "terminate" && c.boxId === "box-flaky-heal"),
+          ).toHaveLength(3);
+          const flakyMeta = JSON.parse(
+            (yield* store.getByBoxId("box-flaky-heal"))?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(flakyMeta.boxInfraRecovery?.["t-flaky-heal"]?.attempts).toBe(3);
+          expect(flakyMeta.boxInfraRecovery?.["t-flaky-heal"]?.lastRunId).toBeNull();
+
+          // Still zero AWS calls for box-snooze across the entire 10-minute snooze window.
+          expect(f.awsCalls.filter((c) => c.boxId === "box-snooze")).toHaveLength(0);
+
+          // Once snooze expires (+11m1s), t-snooze wakes box-snooze and recovers cleanly!
+          const afterSnooze = yield* runSweep(BASE_TIME_MS + 11 * 60_000 + 1_000);
+          expect(afterSnooze.recovered).toContain("t-snooze");
+          expect(f.awsCalls.some((c) => c.op === "start" && c.boxId === "box-snooze")).toBe(true);
+
+          // Once bootstrap heals AND 30m window expires, t-flaky-heal recovers cleanly!
+          bootstrapFailMode = false;
+          const afterWindow = yield* runSweep(BASE_TIME_MS + 31 * 60_000);
+          expect(afterWindow.recovered).toContain("t-flaky-heal");
+
+          // 4. Reconciling running -> stopped preserves local ~/artifacts on wake (omits artifactsBundleB64),
+          //    clears the marker after wake, and subsequent clean stop + wake DOES send artifactsBundleB64.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-rec-art",
+              threadId: "t-rec-art",
+              worktreePath: "/t3/worktrees/rec-art",
+              branch: "fix/ai-770",
+              instanceId: "i-rec-art",
+              privateIp: "172.31.30.1",
+              directEndpoint: null,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          NodeFS.writeFileSync(aiProxyTokenFile, "tok-r2\n", { mode: 0o600 });
+          yield* mgr.pollCredentialChangesAndBroadcast();
+          yield* TestClock.adjust("15 seconds");
+          yield* mgr.pollCredentialChangesAndBroadcast();
+
+          const reconciled = yield* store.getByBoxId("box-rec-art");
+          expect(reconciled?.state).toBe("stopped");
+          const recMeta = JSON.parse(
+            reconciled?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(recMeta.preserveLocalArtifactsOnNextWake).toBe(true);
+
+          const wokenAfterRec = yield* mgr.ensureBoxReady("box-rec-art");
+          expect(wokenAfterRec.box.state).toBe("running");
+          expect(agentReconcile.state.bootstraps).toHaveLength(1);
+          expect(agentReconcile.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+          const recMetaAfterWake = JSON.parse(
+            wokenAfterRec.box.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(recMetaAfterWake.preserveLocalArtifactsOnNextWake).toBeUndefined();
+
+          // Subsequent clean stop + wake DOES send artifactsBundleB64 as expected.
+          expect(yield* mgr.stopBox("box-rec-art")).toEqual({ ok: true });
+          yield* mgr.ensureBoxReady("box-rec-art");
+          expect(agentReconcile.state.bootstraps).toHaveLength(2);
+          expect(agentReconcile.state.bootstraps[1]?.artifactsBundleB64).toBeTruthy();
+
+          // 5. Recovering an error-state box whose EC2 is stopped also omits artifactsBundleB64.
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-err-art",
+              threadId: "t-err-art",
+              worktreePath: "/t3/worktrees/err-art",
+              branch: "fix/ai-770",
+              instanceId: "i-err-art",
+              privateIp: null,
+              directEndpoint: null,
+              state: "error",
+              error: "unexpected ec2 error",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const wokenErrArt = yield* mgr.ensureBoxReady("box-err-art");
+          expect(wokenErrArt.box.state).toBe("running");
+          expect(agentErrStopped.state.bootstraps).toHaveLength(1);
+          expect(agentErrStopped.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+
+          // 6. Rolled-back wake on running-box-with-stopped-EC2 persists preserveLocalArtifactsOnNextWake
+          //    so the sweep's automatic retry ALSO omits artifactsBundleB64 (no clobber on retry!).
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-rb-art",
+              threadId: "t-rb-art",
+              worktreePath: "/t3/worktrees/rb-art",
+              branch: "fix/ai-770",
+              instanceId: "i-rb-art",
+              privateIp: "172.31.30.3",
+              directEndpoint: null,
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const rbShell = makeShell("t-rb-art");
+          const rbSweep1 = yield* mgr.sweepSessionBoxInfraFailures({
+            nowMs: BASE_TIME_MS,
+            getThreadShell: (tid) => Effect.succeed(tid === "t-rb-art" ? rbShell : null),
+            deliver: () => Effect.void,
+          });
+          expect(rbSweep1.failed).toEqual([expect.objectContaining({ threadId: "t-rb-art" })]);
+          const rbAfterRollback = yield* store.getByBoxId("box-rb-art");
+          expect(rbAfterRollback?.state).toBe("stopped");
+          const rbMetaAfterRollback = JSON.parse(
+            rbAfterRollback?.sessionMetadataJson ?? "{}",
+          ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+          expect(rbMetaAfterRollback.preserveLocalArtifactsOnNextWake).toBe(true);
+
+          // Automatic retry after 45s backoff succeeds and STILL omits artifactsBundleB64!
+          const rbSweep2 = yield* mgr.sweepSessionBoxInfraFailures({
+            nowMs: BASE_TIME_MS + 45_000,
+            getThreadShell: (tid) => Effect.succeed(tid === "t-rb-art" ? rbShell : null),
+            deliver: () => Effect.void,
+          });
+          expect(rbSweep2.recovered).toEqual(["t-rb-art"]);
+          expect(agentRollbackRetry.state.bootstraps).toHaveLength(2);
+          expect(agentRollbackRetry.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+          expect(agentRollbackRetry.state.bootstraps[1]?.artifactsBundleB64).toBeUndefined();
+          const rbAfterRetry = yield* store.getByBoxId("box-rb-art");
+          expect(
+            (
+              JSON.parse(
+                rbAfterRetry?.sessionMetadataJson ?? "{}",
+              ) as T4SessionBoxManager.SessionBoxProviderMetadata
+            ).preserveLocalArtifactsOnNextWake,
+          ).toBeUndefined();
+
+          // 7. Resuming from provisioning after a mid-wake crash also honors preserveLocalArtifactsOnNextWake!
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-prov-art",
+              threadId: "t-prov-art",
+              worktreePath: "/t3/worktrees/prov-art",
+              branch: "fix/ai-770",
+              instanceId: "i-prov-art",
+              privateIp: "172.31.30.4",
+              directEndpoint: agentProv.url,
+              state: "provisioning",
+              sessionMetadataJson: JSON.stringify({
+                provider: "claude",
+                preserveLocalArtifactsOnNextWake: true,
+              }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const wokenProv = yield* mgr.ensureBoxReady("box-prov-art");
+          expect(wokenProv.box.state).toBe("running");
+          expect(agentProv.state.bootstraps).toHaveLength(1);
+          expect(agentProv.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
+          expect(
+            (
+              JSON.parse(
+                wokenProv.box.sessionMetadataJson ?? "{}",
+              ) as T4SessionBoxManager.SessionBoxProviderMetadata
+            ).preserveLocalArtifactsOnNextWake,
+          ).toBeUndefined();
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

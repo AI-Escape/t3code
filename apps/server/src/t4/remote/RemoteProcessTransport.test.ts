@@ -1332,4 +1332,125 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
         expect(hangRes.signal).toBe("SIGKILL");
       }),
   );
+
+  it.effect(
+    "enables 15s TCP keepalive on direct and relay upgraded /proc/stdio sockets and recognizes ETIMEDOUT as a transient relay/connect error (AI-770)",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-keepalive-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "ed25519.pem"));
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-keepalive",
+              client: "usa-rs",
+              publicKey: pair.publicKey,
+              fsRoot: NodePath.join(tmp, "fs"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentPort = Number.parseInt(new URL(agent.url).port, 10);
+        const relay = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockRelayConnectProxy({
+              onConnect: () => ({ targetHost: "127.0.0.1", targetPort: agentPort }),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+
+        const keepAliveCalls: Array<{
+          readonly enable: boolean | undefined;
+          readonly initialDelay: number | undefined;
+        }> = [];
+        const origSetKeepAlive = NodeNet.Socket.prototype.setKeepAlive;
+        const keepAliveSpy = vi
+          .spyOn(NodeNet.Socket.prototype, "setKeepAlive")
+          .mockImplementation(function (
+            this: NodeNet.Socket,
+            enable?: boolean,
+            initialDelay?: number,
+          ) {
+            keepAliveCalls.push({ enable, initialDelay });
+            return origSetKeepAlive.call(this, enable, initialDelay);
+          });
+        yield* Effect.addFinalizer(() => Effect.sync(() => keepAliveSpy.mockRestore()));
+
+        // Direct upgraded /proc/stdio socket enables setKeepAlive(true, 15_000).
+        const directTarget: SessionBoxTarget = {
+          boxId: "box-keepalive",
+          client: "usa-rs",
+          privateIp: null,
+          directEndpoint: agent.url,
+          relayProxyUrl: null,
+          privateKey: pair.privateKey,
+        };
+        keepAliveCalls.length = 0;
+        const directRes = yield* Effect.promise(() =>
+          runRemoteCommand(directTarget, {
+            command: "sh",
+            args: ["-c", "echo direct-keepalive"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "work",
+          }),
+        );
+        expect(directRes.code).toBe(0);
+        expect(directRes.stdout.trim()).toBe("direct-keepalive");
+        // Both /proc/spawn and the upgraded /proc/stdio socket call setKeepAlive(true, 15_000).
+        expect(
+          keepAliveCalls.filter((c) => c.enable === true && c.initialDelay === 15_000).length,
+        ).toBeGreaterThanOrEqual(2);
+
+        // Relay-CONNECT upgraded /proc/stdio socket also enables setKeepAlive(true, 15_000).
+        const relayTarget: SessionBoxTarget = {
+          boxId: "box-keepalive",
+          client: "usa-rs",
+          privateIp: "172.31.10.99",
+          directEndpoint: null,
+          relayProxyUrl: relay.url,
+          privateKey: pair.privateKey,
+        };
+        keepAliveCalls.length = 0;
+        const relayRes = yield* Effect.promise(() =>
+          runRemoteCommand(relayTarget, {
+            command: "sh",
+            args: ["-c", "echo relay-keepalive"],
+            cwd: "/t3/worktrees/w1",
+            cgroup: "work",
+          }),
+        );
+        expect(relayRes.code).toBe(0);
+        expect(relayRes.stdout.trim()).toBe("relay-keepalive");
+        expect(
+          keepAliveCalls.filter((c) => c.enable === true && c.initialDelay === 15_000).length,
+        ).toBeGreaterThanOrEqual(2);
+
+        // ETIMEDOUT is classified as transient relay/connect error (both message and cause.code).
+        expect(
+          isTransientRelayConnectError(
+            new RemoteSessionTransportError({
+              operation: "POST /secrets/sync",
+              boxId: "box-keepalive",
+              reason: "connect ETIMEDOUT 172.31.10.99:7051",
+            }),
+          ),
+        ).toBe(true);
+        const etimedoutCause = Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
+        expect(
+          isTransientRelayConnectError(
+            new RemoteSessionTransportError({
+              operation: "POST /secrets/sync",
+              boxId: "box-keepalive",
+              reason: "socket error",
+              cause: etimedoutCause,
+            }),
+          ),
+        ).toBe(true);
+      }),
+  );
 });
