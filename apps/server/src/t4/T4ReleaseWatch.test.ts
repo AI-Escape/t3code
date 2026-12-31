@@ -118,6 +118,8 @@ const harness = (opts: {
     Layer.mock(T4Ledger.T4Ledger)({
       world: () =>
         Effect.succeed({ threads: [rm], byId: new Map([["t-rm", rm]]), live: [] } as never),
+      worldForOpenHandoffs: () =>
+        Effect.succeed({ threads: [rm], byId: new Map([["t-rm", rm]]), live: [] } as never),
       isReleaseManager: () => true,
       facts: () => ({ isReleaseManager: true, owes: 0, owedBy: 0 }),
     }),
