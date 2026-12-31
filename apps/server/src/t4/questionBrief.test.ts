@@ -652,4 +652,409 @@ describe("briefStatus and interrupted-brief handling (AI-561)", () => {
     expect(hasUiMedia("![Demo](/home/max/artifacts/demo.mp4)", [])).toBe(true);
     expect(hasUiMedia("![Sheet](/home/max/artifacts/proof/contact.png)", [])).toBe(false);
   });
+
+  it("replays USA-6102 split-run wake adoption and pending window without flashing interrupted", () => {
+    const uiQuestions = [
+      {
+        id: "q1",
+        header: "UI",
+        options: [{ label: "Approve" }, { label: "Changes needed" }],
+      },
+    ];
+    const makeDynamicTool = (
+      id: string,
+      runId: string,
+      toolName: string | null,
+      output: unknown,
+      completedOffsetSec: number,
+      status: "completed" | "failed" = "completed",
+    ): OrchestrationV2TurnItem =>
+      ({
+        type: "dynamic_tool",
+        id: TurnItemId.make(id),
+        threadId,
+        runId: RunId.make(runId),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status,
+        toolName,
+        input: null,
+        output,
+        title: null,
+        startedAt: ts(completedOffsetSec - 1),
+        completedAt: ts(completedOffsetSec),
+        updatedAt: ts(completedOffsetSec),
+      }) as unknown as OrchestrationV2TurnItem;
+    const makeWakeTriggerMessage = (
+      id: string,
+      runId: string,
+      offsetSec: number,
+    ): OrchestrationV2ConversationMessage => ({
+      id: MessageId.make(id),
+      threadId,
+      runId: RunId.make(runId),
+      nodeId: null,
+      role: "user",
+      text: "Background task completed.",
+      attachments: [],
+      streaming: false,
+      createdBy: "agent",
+      creationSource: "provider",
+      notification: {
+        source: { kind: "command" },
+        outcome: "completed",
+        summary: "Background command finished",
+      },
+      createdAt: ts(offsetSec),
+      updatedAt: ts(offsetSec),
+    });
+
+    const askedAtOffset = 80;
+    const askedAtMs = DateTime.toEpochMillis(ts(askedAtOffset));
+    const run14 = makeRun("run-14", 14, "completed");
+    const run15Running = makeRun("run-15", 15, "running", {
+      userMessageId: MessageId.make("msg-wake-15"),
+    });
+    const run15Completed = makeRun("run-15", 15, "completed", {
+      userMessageId: MessageId.make("msg-wake-15"),
+    });
+    const preAskMsg = makeMessage("m-pre-14", "run-14", 70, "Checking UI captures...");
+    const wake15Trigger = makeWakeTriggerMessage("msg-wake-15", "run-15", 81);
+    const uiBriefText = [
+      "Updated the dashboard approval view with 6 captures.",
+      "",
+      ":::media",
+      "![Desktop 1](/home/max/artifacts/usa-6102/shot-1.png)",
+      "![Desktop 2](/home/max/artifacts/usa-6102/shot-2.png)",
+      "![Mobile 1](/home/max/artifacts/usa-6102/shot-3.png)",
+      "![Mobile 2](/home/max/artifacts/usa-6102/shot-4.png)",
+      "![Dialog](/home/max/artifacts/usa-6102/shot-5.png)",
+      "![Empty](/home/max/artifacts/usa-6102/shot-6.png)",
+      ":::",
+    ].join("\n");
+
+    // 1. Run 14 completed prematurely with no post-ask brief and no posted-tool result while
+    // Run 15 (provider wake continuation) is running before the tool result lands -> stays pending.
+    const whileWakeRunning = assembleQuestionBrief({
+      messages: [preAskMsg, wake15Trigger],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15Running],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(whileWakeRunning.brief).toBeUndefined();
+    expect(whileWakeRunning.briefStatus).toBe("pending");
+
+    // 2. Orphaned tool_result (toolName: "tool") lands in Run 15 while Run 15 is still writing -> pending.
+    const orphanedPostedTool = makeDynamicTool(
+      "tool-orphaned-15",
+      "run-15",
+      "tool",
+      { message: QUESTION_POSTED_NOTE },
+      85,
+    );
+    const afterToolResultStillRunning = assembleQuestionBrief({
+      messages: [preAskMsg, wake15Trigger],
+      dynamicTools: [orphanedPostedTool],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15Running],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(afterToolResultStillRunning.brief).toBeUndefined();
+    expect(afterToolResultStillRunning.briefStatus).toBe("pending");
+
+    // 3. Exact USA-6102 completed state: Run 15 has toolName "tool" + UI brief with 6 screenshots -> ready!
+    const healed = assembleQuestionBrief({
+      messages: [preAskMsg, wake15Trigger, makeMessage("m-brief-15", "run-15", 95, uiBriefText)],
+      dynamicTools: [orphanedPostedTool],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15Completed],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(healed.brief?.runId).toBe(run15Completed.id);
+    expect(healed.brief?.text).toContain("shot-6.png");
+    expect(healed.briefStatus).toBe("ready");
+
+    // Also accepts toolName: null, mcp__t3-code__request_user_input_async, and failed AskUserQuestion.
+    for (const variant of [
+      { toolName: null, status: "completed" as const },
+      { toolName: "mcp__t3-code__request_user_input_async", status: "completed" as const },
+      { toolName: "AskUserQuestion", status: "failed" as const },
+    ]) {
+      const matched = assembleQuestionBrief({
+        messages: [preAskMsg, wake15Trigger, makeMessage("m-brief-v", "run-15", 95, uiBriefText)],
+        dynamicTools: [
+          makeDynamicTool(
+            `tool-v-${variant.toolName ?? "null"}`,
+            "run-15",
+            variant.toolName,
+            QUESTION_POSTED_NOTE,
+            85,
+            variant.status,
+          ),
+        ],
+        requestItems: [],
+        runtimeRequests: [makeRequest(askedAtOffset)],
+        askedAt: askedAtMs,
+        askedRunId: run14.id,
+        openRequestId: reqId,
+        runs: [run14, run15Completed],
+        responseMode: "message",
+        questions: uiQuestions,
+      });
+      expect(matched.brief?.runId, String(variant.toolName)).toBe(run15Completed.id);
+      expect(matched.briefStatus, String(variant.toolName)).toBe("ready");
+    }
+
+    // 4. If adopted Run 15 fails on usage limit, never fall back to Run 14's pre-ask text;
+    // explicit continuation of Run 15 (Run 16) joins the chain and heals to ready.
+    const planQuestions = [
+      { id: "q1", header: "Plan", options: [{ label: "Approve" }, { label: "Changes needed" }] },
+    ];
+    const run15Failed = makeRun("run-15", 15, "failed", {
+      userMessageId: MessageId.make("msg-wake-15"),
+    });
+    const adoptedFailed = assembleQuestionBrief({
+      messages: [preAskMsg, wake15Trigger],
+      dynamicTools: [orphanedPostedTool],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15Failed],
+      responseMode: "message",
+      questions: planQuestions,
+    });
+    expect(adoptedFailed.brief).toBeUndefined();
+    expect(adoptedFailed.briefStatus).toBe("interrupted");
+
+    const run16LimitCont = makeRun("run-16", 16, "completed", {
+      usageLimitContinuationOfRunId: run15Failed.id,
+    });
+    const adoptedRecovered = assembleQuestionBrief({
+      messages: [
+        preAskMsg,
+        wake15Trigger,
+        makeMessage("m-plan-16", "run-16", 140, "## Plan\n\nRecovered after limit."),
+      ],
+      dynamicTools: [orphanedPostedTool],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15Failed, run16LimitCont],
+      responseMode: "message",
+      questions: planQuestions,
+    });
+    expect(adoptedRecovered.brief?.runId).toBe(run16LimitCont.id);
+    expect(adoptedRecovered.briefStatus).toBe("ready");
+  });
+
+  it("rejects arbitrary tools, later asks, unrelated wakes, and failed ask runs during split-run lookup", () => {
+    const uiQuestions = [
+      {
+        id: "q1",
+        header: "UI",
+        options: [{ label: "Approve" }, { label: "Changes needed" }],
+      },
+    ];
+    const makeDynamicTool = (
+      id: string,
+      runId: string,
+      toolName: string | null,
+      output: unknown,
+      completedOffsetSec: number,
+    ): OrchestrationV2TurnItem =>
+      ({
+        type: "dynamic_tool",
+        id: TurnItemId.make(id),
+        threadId,
+        runId: RunId.make(runId),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        toolName,
+        input: null,
+        output,
+        title: null,
+        startedAt: ts(completedOffsetSec - 1),
+        completedAt: ts(completedOffsetSec),
+        updatedAt: ts(completedOffsetSec),
+      }) as unknown as OrchestrationV2TurnItem;
+
+    const askedAtOffset = 80;
+    const askedAtMs = DateTime.toEpochMillis(ts(askedAtOffset));
+    const run14 = makeRun("run-14", 14, "completed");
+    const run15 = makeRun("run-15", 15, "completed");
+    const fakeBrief = "![Shot](/home/max/artifacts/fake/shot.png)";
+
+    // Read / Bash / Grep output quoting QUESTION_POSTED_NOTE must NEVER adopt Run 15.
+    for (const toolName of ["Read", "Bash", "Grep", "mcp__t3-code__send_to_user"]) {
+      const rejected = assembleQuestionBrief({
+        messages: [makeMessage("m-15", "run-15", 95, fakeBrief)],
+        dynamicTools: [
+          makeDynamicTool(
+            `tool-${toolName}`,
+            "run-15",
+            toolName,
+            `const QUESTION_POSTED_NOTE = "${QUESTION_POSTED_NOTE}";`,
+            85,
+          ),
+        ],
+        requestItems: [],
+        runtimeRequests: [makeRequest(askedAtOffset)],
+        askedAt: askedAtMs,
+        askedRunId: run14.id,
+        openRequestId: reqId,
+        runs: [run14, run15],
+        responseMode: "message",
+        questions: uiQuestions,
+      });
+      expect(rejected.brief, toolName).toBeUndefined();
+      expect(rejected.briefStatus, toolName).toBe("interrupted");
+    }
+
+    // Tool result before askedAt must not adopt Run 15.
+    const tooEarly = assembleQuestionBrief({
+      messages: [makeMessage("m-15", "run-15", 95, fakeBrief)],
+      dynamicTools: [makeDynamicTool("tool-early", "run-15", "tool", QUESTION_POSTED_NOTE, 79)],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(tooEarly.brief).toBeUndefined();
+    expect(tooEarly.briefStatus).toBe("interrupted");
+
+    // A later ask run must never leak its posted tool or brief onto the earlier card.
+    const laterReqId = RuntimeRequestId.make("req-card-2");
+    const laterRequestItem = {
+      type: "user_input_request",
+      id: TurnItemId.make("item-req-2"),
+      threadId,
+      runId: run15.id,
+      nodeId: NodeId.make("node-ask-2"),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "pending",
+      requestId: laterReqId,
+      questions: uiQuestions,
+      responseMode: "message",
+      startedAt: ts(90),
+      completedAt: null,
+      updatedAt: ts(90),
+    } as unknown as OrchestrationV2TurnItem;
+    const laterAskBlocked = assembleQuestionBrief({
+      messages: [makeMessage("m-15", "run-15", 95, fakeBrief)],
+      dynamicTools: [
+        makeDynamicTool(
+          "tool-later",
+          "run-15",
+          "mcp__t3-code__request_user_input_async",
+          QUESTION_POSTED_NOTE,
+          91,
+        ),
+      ],
+      requestItems: [laterRequestItem],
+      runtimeRequests: [makeRequest(askedAtOffset), { ...makeRequest(90), id: laterReqId }],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, run15],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(laterAskBlocked.brief).toBeUndefined();
+    expect(laterAskBlocked.briefStatus).toBe("interrupted");
+
+    // Quota/network failed asking run stays interrupted even when an unrelated active wake runs.
+    const failedAsk = makeRun("run-14", 14, "failed");
+    const activeWake = makeRun("run-15", 15, "running", {
+      userMessageId: MessageId.make("msg-wake-unrelated"),
+    });
+    const wakeMsg: OrchestrationV2ConversationMessage = {
+      id: MessageId.make("msg-wake-unrelated"),
+      threadId,
+      runId: activeWake.id,
+      nodeId: null,
+      role: "user",
+      text: "Background task completed.",
+      attachments: [],
+      streaming: false,
+      createdBy: "agent",
+      creationSource: "provider",
+      notification: {
+        source: { kind: "command" },
+        outcome: "completed",
+        summary: "Unrelated wake",
+      },
+      createdAt: ts(85),
+      updatedAt: ts(85),
+    };
+    const quotaStillInterrupted = assembleQuestionBrief({
+      messages: [wakeMsg],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: failedAsk.id,
+      openRequestId: reqId,
+      runs: [failedAsk, activeWake],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(quotaStillInterrupted.brief).toBeUndefined();
+    expect(quotaStillInterrupted.briefStatus).toBe("interrupted");
+
+    // Stray handoff or completed unrelated wake without posted-tool stays interrupted.
+    const completedUnrelatedWake = makeRun("run-15", 15, "completed", {
+      userMessageId: MessageId.make("msg-wake-unrelated"),
+    });
+    const unrelatedWakeInterrupted = assembleQuestionBrief({
+      messages: [wakeMsg, makeMessage("m-15", "run-15", 95, fakeBrief)],
+      dynamicTools: [],
+      requestItems: [],
+      runtimeRequests: [makeRequest(askedAtOffset)],
+      askedAt: askedAtMs,
+      askedRunId: run14.id,
+      openRequestId: reqId,
+      runs: [run14, completedUnrelatedWake],
+      responseMode: "message",
+      questions: uiQuestions,
+    });
+    expect(unrelatedWakeInterrupted.brief).toBeUndefined();
+    expect(unrelatedWakeInterrupted.briefStatus).toBe("interrupted");
+  });
 });
