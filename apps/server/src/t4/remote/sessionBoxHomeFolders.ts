@@ -1368,11 +1368,13 @@ export async function restorePrivateFiles(input: {
   if (sending.length === 0) return { sent: 0, noRoom };
 
   const name = `.t4-restore-${NodeCrypto.randomBytes(6).toString("hex")}`;
-  const workDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-private-restore-"));
+  const workDir = await NodeFS.promises.mkdtemp(
+    NodePath.join(NodeOS.tmpdir(), "t4-private-restore-"),
+  );
   try {
     const listPath = NodePath.join(workDir, "files");
     const archivePath = NodePath.join(workDir, "archive");
-    NodeFS.writeFileSync(listPath, `${sending.join("\0")}\0`, { mode: 0o600 });
+    await NodeFS.promises.writeFile(listPath, `${sending.join("\0")}\0`, { mode: 0o600 });
     const tarArgs = [
       "-cf",
       archivePath,
@@ -1405,7 +1407,7 @@ export async function restorePrivateFiles(input: {
     }
     return { sent: sending.length, noRoom };
   } finally {
-    NodeFS.rmSync(workDir, { recursive: true, force: true });
+    await NodeFS.promises.rm(workDir, { recursive: true, force: true });
   }
 }
 
