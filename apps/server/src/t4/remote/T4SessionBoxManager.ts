@@ -13215,6 +13215,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ])
         .pipe(
           Effect.map((threadIds) => new Set(threadIds)),
+          Effect.tapError((error) =>
+            Effect.logWarning("t4 session box recovery could not read which threads failed", {
+              error,
+            }),
+          ),
           Effect.orElseSucceed(() => null),
         );
 
