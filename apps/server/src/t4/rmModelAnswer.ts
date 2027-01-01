@@ -68,6 +68,9 @@ const sentencePattern = (families: ReadonlyArray<string>) =>
 const TAKES_BACK =
   /^(?:but|only|unless|if|when|once|after|until|not|never ?mind|actually|wait|hold on|cancel|or|maybe)\b|\b(?:switch|switching|switched|change (?:the |its )?model)\b/i;
 
+/** How the dashboard sends "Ask first": a question to the release manager, never a command. */
+const ASKS_FIRST = /^Before I answer your question, I need more context:/m;
+
 const QUOTED = "\u0000";
 /** Quoted words are someone else's. Each quote becomes one mark no command can contain. */
 const withoutQuotes = (text: string): string =>
@@ -153,7 +156,9 @@ export const readRmModelAnswer = (input: {
   const pattern = sentencePattern(families);
   const namesModel = new RegExp(String.raw`\b(?:${families.join("|")})\b|\bgpt-?\s?\d`, "i");
 
-  const readable = withoutQuotes(input.text.replace(/\r\n?/g, "\n").replaceAll("’", "'"));
+  const readable = ASKS_FIRST.test(input.text)
+    ? ""
+    : withoutQuotes(input.text.replace(/\r\n?/g, "\n").replaceAll("’", "'"));
   const commands: Array<NonNullable<RegExpExecArray["groups"]>> = [];
   const rest: Array<string> = [];
   let introducesQuote = false;

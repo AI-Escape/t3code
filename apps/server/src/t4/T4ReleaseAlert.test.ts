@@ -1022,6 +1022,8 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         return [answer.kind === "pick" ? answer.pick.label : answer.kind, answer.note];
       };
       const sol = "GPT-6.2 Sol, high";
+      const askFirst =
+        "Before I answer your question, I need more context:\n\nWhy did it stop?\nSwitch to sol\n\nReply to this in plain words; your question stays open, so don't ask it again.";
       for (const [text, kind, note] of [
         ["Switch to sol", sol, ""],
         ["switch to gpt-6.2 sol, high", sol, ""],
@@ -1036,6 +1038,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         ["Switch to sol, max", "refused", ""],
         ["Switch to sol. Switch to astra.", "refused", ""],
         ["Ship #12 first", "none", "Ship #12 first"],
+        [askFirst, "none", askFirst],
         ...[
           "Don't switch to sol",
           "no switch to sol",

@@ -122,10 +122,6 @@ const GeminiStatus = Schema.Struct({
 type GeminiStatus = typeof GeminiStatus.Type;
 
 let geminiCache: { readonly at: number; readonly status: GeminiStatus | null } | null = null;
-/** Test hook. */
-export const resetGeminiStatus = (): void => {
-  geminiCache = null;
-};
 
 /**
  * Gemini's quota as the t4 dashboard reads it. T3 reads that only with access to the Google login,
