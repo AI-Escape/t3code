@@ -47,10 +47,8 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "../t4/limitResumePace.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
-import * as T4Config from "../t4/T4Config.ts";
 import * as T4Ledger from "../t4/T4Ledger.ts";
-import * as T4Sql from "../t4/T4Sql.ts";
-import * as T4Store from "../t4/T4Store.ts";
+import * as T4LedgerTestkit from "../t4/T4Ledger.testkit.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -75,12 +73,7 @@ import {
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
-const layerLedger = T4Ledger.layer.pipe(
-  Layer.provide(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
-  Layer.provide(Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig)),
-  Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
-);
-const layerWorker = UsageLimitRecoveryWorker.layer.pipe(Layer.provide(layerLedger));
+const layerWorker = UsageLimitRecoveryWorker.layer.pipe(Layer.provide(T4LedgerTestkit.layerMemory));
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -1333,7 +1326,7 @@ describe("the order in which a usage limit's threads resume", () => {
               ),
           }),
         ),
-      ).pipe(Layer.provide(layerLedger));
+      ).pipe(Layer.provide(T4LedgerTestkit.layerMemory));
       yield* Effect.gen(function* () {
         yield* seed(names);
         yield* Layer.build(UsageLimitRecoveryWorker.layer.pipe(Layer.provide(layerCountedLedger)));
