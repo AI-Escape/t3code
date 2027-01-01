@@ -29,6 +29,7 @@ import {
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
   type OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts";
@@ -1811,6 +1812,440 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
             (r) => r.status === "pending",
           ).length,
           1,
+        );
+      }).pipe(Effect.provide(makeTestLayer())),
+    ),
+  );
+
+  it.live("posts, returns or drops a Plan card asked in a wake behind another turn (AI-850)", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-plan-wake-"));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const gate = makeHookScript(
+          dir,
+          "claude-ui-gate",
+          `#!/usr/bin/env node
+const fs = require("node:fs");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.writeFileSync(${JSON.stringify(dir)} + "/" + input.session_id, input.tool_input.brief);
+`,
+        );
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const hold = yield* T4PlanBriefGate.T4PlanBriefHold;
+        const claude = ClaudeAdapter.CLAUDE_PROVIDER;
+        const wakeBrief = "The plan: new labels on 12 shelves.";
+        const otherText = "That review is already handled.";
+
+        type Queued = "wake" | "agent" | "user";
+        const scenario = (input: {
+          readonly name: string;
+          /** What is queued behind the turn the card is filed under. */
+          readonly queued: ReadonlyArray<Queued>;
+          readonly filedTurn: {
+            readonly status?: OrchestrationV2Run["status"];
+            readonly holdsCall?: boolean;
+            readonly stopped?: boolean;
+          };
+          readonly wakeTurn?: {
+            readonly status: OrchestrationV2Run["status"];
+            readonly holdsCall?: boolean;
+            readonly stopped?: boolean;
+            readonly neverStarted?: boolean;
+          };
+          readonly expected: "posted" | "told" | "dropped";
+        }) =>
+          Effect.gen(function* () {
+            const key = input.name.replaceAll(/[^a-z]+/gi, "-");
+            const threadId = ThreadId.make(`t4-plan-wake-${key}`);
+            const callId = `toolu_${key}`;
+            const write = (events: ReadonlyArray<Record<string, unknown>>) =>
+              Effect.gen(function* () {
+                const occurredAt = yield* DateTime.now;
+                yield* eventSink.write({
+                  events: events.map((event, index) => ({
+                    id: EventId.make(`${key}-${DateTime.toEpochMillis(occurredAt)}-${index}`),
+                    threadId,
+                    occurredAt,
+                    ...event,
+                  })) as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
+                });
+              });
+            const send = (from: Queued | "start", index: number) =>
+              orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`${key}-send-${index}`),
+                threadId,
+                messageId: MessageId.make(`${key}-message-${index}`),
+                text: `Message from ${from}`,
+                attachments: [],
+                createdBy: from === "user" || from === "start" ? "user" : "agent",
+                creationSource: from === "wake" ? "provider" : from === "agent" ? "server" : "web",
+                ...(from === "wake"
+                  ? {
+                      notification: {
+                        source: { kind: "background_task" as const },
+                        outcome: "completed" as const,
+                        summary: "Recording finished",
+                      },
+                    }
+                  : {}),
+                dispatchMode: {
+                  type: from === "start" ? "start_immediately" : "queue_after_active",
+                },
+              });
+            const runAt = (ordinal: number) =>
+              orchestrator
+                .getThreadProjection(threadId)
+                .pipe(Effect.map((p) => p.runs.find((run) => run.ordinal === ordinal)!));
+            const turnItem = (run: OrchestrationV2Run, ordinal: number, extra: object) => ({
+              type: "turn-item.updated",
+              runId: run.id,
+              nodeId: run.rootNodeId,
+              payload: {
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal,
+                status: "completed",
+                title: null,
+                startedAt: run.requestedAt,
+                completedAt: run.requestedAt,
+                updatedAt: run.requestedAt,
+                ...extra,
+              },
+            });
+            const reply = (run: OrchestrationV2Run, ordinal: number, text: string) => {
+              const messageId = MessageId.make(`${key}-reply-${ordinal}`);
+              const at = run.requestedAt;
+              return [
+                {
+                  type: "message.updated",
+                  runId: run.id,
+                  payload: {
+                    id: messageId,
+                    threadId,
+                    runId: run.id,
+                    nodeId: run.rootNodeId,
+                    role: "assistant",
+                    text,
+                    attachments: [],
+                    streaming: false,
+                    createdBy: "agent",
+                    creationSource: "provider",
+                    createdAt: at,
+                    updatedAt: at,
+                  },
+                },
+                turnItem(run, ordinal, {
+                  id: TurnItemId.make(`${key}-reply-item-${ordinal}`),
+                  type: "assistant_message",
+                  messageId,
+                  text,
+                  streaming: false,
+                }),
+              ];
+            };
+            const callIn = (run: OrchestrationV2Run, ordinal: number, posted: boolean) =>
+              turnItem(run, ordinal, {
+                id: idAllocator.derive.turnItemFromProviderItem({
+                  driver: claude,
+                  nativeItemId: callId,
+                }),
+                nodeId: idAllocator.derive.nodeFromProviderItem({
+                  driver: claude,
+                  nativeItemId: callId,
+                }),
+                nativeItemRef: { driver: claude, nativeId: callId, strength: "strong" },
+                type: "dynamic_tool",
+                status: "failed",
+                toolName: "AskUserQuestion",
+                input: {},
+                ...(posted ? { output: `Error: ${QUESTION_HELD_NOTE}` } : {}),
+              });
+            const end = (
+              run: OrchestrationV2Run,
+              turn: {
+                readonly status?: OrchestrationV2Run["status"];
+                readonly stopped?: boolean;
+                readonly neverStarted?: boolean;
+              },
+            ) =>
+              Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                yield* write([
+                  ...(turn.stopped === true
+                    ? [
+                        turnItem(run, run.ordinal * 100 + 90, {
+                          id: idAllocator.derive.runSignalTurnItem({
+                            runId: run.id,
+                            signal: "interrupt-request",
+                          }),
+                          type: "run_interrupt_request",
+                          message: "Stopped by the user.",
+                        }),
+                      ]
+                    : []),
+                  {
+                    type: "run.updated",
+                    runId: run.id,
+                    payload: {
+                      ...run,
+                      status: turn.status ?? "completed",
+                      queuePosition: null,
+                      startedAt: turn.neverStarted === true ? null : now,
+                      completedAt: now,
+                    },
+                  },
+                ]);
+              });
+            // A thread's reactions run one after another and start the next queued turn last.
+            const endAndStartNext = (run: OrchestrationV2Run, turn: Parameters<typeof end>[1]) =>
+              Effect.gen(function* () {
+                const after = yield* eventSink.latestSequence();
+                const next = yield* awaitDomainEvent(
+                  eventSink,
+                  after,
+                  (event) =>
+                    event.type === "run.updated" &&
+                    event.threadId === threadId &&
+                    event.payload.ordinal > run.ordinal &&
+                    event.payload.status !== "queued" &&
+                    event.payload.status !== "cancelled",
+                ).pipe(Effect.forkScoped({ startImmediately: true }));
+                yield* end(run, turn);
+                yield* Fiber.join(next);
+              });
+
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`${key}-create`),
+              createdBy: "user",
+              creationSource: "web",
+              threadId,
+              projectId: ProjectId.make("project-usa-rs"),
+              title: input.name,
+              modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-5" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: "/t3/worktrees/usa-wake",
+            });
+            yield* send("start", 0);
+            const filed = yield* runAt(1);
+            const askedAt = filed.requestedAt;
+            const requestId = RuntimeRequestId.make(`req-${key}`);
+            const nodeId = NodeId.make(`node-${key}`);
+            const nativeRef = { driver: claude, nativeId: callId, strength: "strong" as const };
+            yield* hold.hold({
+              threadId,
+              runId: filed.id,
+              driver: claude,
+              providerInstanceId: claudeInstanceId,
+              providerSessionId: null,
+              cwd: null,
+              node: {
+                id: nodeId,
+                threadId,
+                runId: filed.id,
+                parentNodeId: filed.rootNodeId,
+                rootNodeId: filed.rootNodeId!,
+                kind: "user_input_request",
+                status: "waiting",
+                countsForRun: false,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: nativeRef,
+                runtimeRequestId: requestId,
+                checkpointScopeId: null,
+                startedAt: askedAt,
+                completedAt: null,
+              },
+              runtimeRequest: {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: nativeRef,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: askedAt,
+                resolvedAt: null,
+              },
+              turnItem: {
+                id: TurnItemId.make(`item-${key}`),
+                threadId,
+                runId: filed.id,
+                nodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: nativeRef,
+                parentItemId: null,
+                ordinal: 101,
+                status: "waiting",
+                title: null,
+                startedAt: askedAt,
+                completedAt: null,
+                updatedAt: askedAt,
+                type: "user_input_request",
+                requestId,
+                questions: [planQuestion()],
+                responseMode: "message",
+              },
+            });
+            for (const [index, from] of input.queued.entries()) yield* send(from, index + 1);
+
+            const holdsCall = input.filedTurn.holdsCall === true;
+            yield* write([
+              callIn(filed, 102, holdsCall),
+              ...reply(filed, 103, holdsCall ? wakeBrief : otherText),
+            ]);
+            yield* endAndStartNext(filed, input.filedTurn);
+
+            if (input.wakeTurn !== undefined) {
+              const wake = yield* runAt(2);
+              assert.equal((yield* hold.peek(threadId, wake.id))?.waitsForWake, true, input.name);
+              if (input.wakeTurn.holdsCall === true) {
+                yield* write([
+                  ...reply(wake, 201, "Now the card."),
+                  callIn(wake, 202, true),
+                  ...reply(wake, 203, wakeBrief),
+                ]);
+              }
+              yield* endAndStartNext(wake, input.wakeTurn);
+            }
+            yield* send("agent", 9);
+            const { runs } = yield* orchestrator.getThreadProjection(threadId);
+            yield* endAndStartNext(
+              runs.find((run) => run.status !== "queued" && run.completedAt === null)!,
+              {},
+            );
+
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            const posted = after.runtimeRequests.filter((request) => request.id === requestId);
+            const told = after.messages.filter((message) =>
+              message.id.startsWith("message:t4-plan-brief-refusal:"),
+            );
+            assert.deepEqual(
+              [
+                posted.map((request) => request.status),
+                told.map((message) =>
+                  message.text.includes(T4PlanBriefGate.PLAN_BRIEF_TURN_LOST_REASON),
+                ),
+                yield* hold.peek(threadId, filed.id),
+              ],
+              [
+                input.expected === "posted" ? ["pending"] : [],
+                input.expected === "told" ? [true] : [],
+                undefined,
+              ],
+              input.name,
+            );
+            if (input.expected === "posted") {
+              assert.equal(
+                NodeFS.readFileSync(NodePath.join(dir, threadId), "utf8"),
+                wakeBrief,
+                input.name,
+              );
+            }
+          });
+
+        yield* withEnv(
+          { T4_LABEL: "t4-usa-rs", T4_CLIENT: undefined, T4_PLAN_BRIEF_GUARD: gate },
+          Effect.forEach(
+            [
+              {
+                name: "the wake turn has the brief",
+                queued: ["wake", "agent"],
+                filedTurn: {},
+                wakeTurn: { status: "completed", holdsCall: true },
+                expected: "posted",
+              },
+              {
+                name: "the filed turn fails before the wake turn has the brief",
+                queued: ["wake", "agent"],
+                filedTurn: { status: "failed" },
+                wakeTurn: { status: "completed", holdsCall: true },
+                expected: "posted",
+              },
+              {
+                name: "the wake turn fails",
+                queued: ["wake", "agent"],
+                filedTurn: {},
+                wakeTurn: { status: "failed" },
+                expected: "told",
+              },
+              {
+                name: "the wake turn is cancelled while it runs",
+                queued: ["wake", "agent"],
+                filedTurn: {},
+                wakeTurn: { status: "cancelled" },
+                expected: "told",
+              },
+              {
+                name: "the wake turn ends without the call",
+                queued: ["wake", "agent"],
+                filedTurn: {},
+                wakeTurn: { status: "completed" },
+                expected: "told",
+              },
+              {
+                name: "the filed turn ends with no wake to come",
+                queued: ["agent"],
+                filedTurn: {},
+                expected: "told",
+              },
+              {
+                name: "the user stops the filed turn",
+                queued: ["wake", "agent"],
+                filedTurn: { stopped: true },
+                expected: "dropped",
+              },
+              {
+                name: "the user stops the wake turn",
+                queued: ["wake", "agent"],
+                filedTurn: {},
+                wakeTurn: { status: "interrupted", stopped: true },
+                expected: "dropped",
+              },
+              {
+                name: "the wake is taken off the queue",
+                queued: ["wake", "agent"],
+                filedTurn: {},
+                wakeTurn: { status: "cancelled", neverStarted: true },
+                expected: "dropped",
+              },
+              {
+                name: "the user writes before the wake turn ends",
+                queued: ["wake", "user"],
+                filedTurn: {},
+                wakeTurn: { status: "completed", holdsCall: true },
+                expected: "dropped",
+              },
+              {
+                name: "an agent result waits behind a finished card",
+                queued: ["agent"],
+                filedTurn: { holdsCall: true },
+                expected: "posted",
+              },
+              {
+                name: "a user message waits behind a finished card",
+                queued: ["user"],
+                filedTurn: { holdsCall: true },
+                expected: "dropped",
+              },
+            ] satisfies ReadonlyArray<Parameters<typeof scenario>[0]>,
+            scenario,
+            { discard: true },
+          ),
         );
       }).pipe(Effect.provide(makeTestLayer())),
     ),

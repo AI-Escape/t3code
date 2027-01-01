@@ -25,6 +25,7 @@ import {
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ByteSize from "effect/ByteSize";
@@ -1517,6 +1518,193 @@ it.effect(
           creationSource: "server",
         },
       ]);
+    }),
+);
+
+it.effect(
+  "GET /question finds the brief in the later turn that holds the card's own question call (AI-850)",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:wake-card");
+      const shell = liveThreadShell(threadId);
+      const filedRunId = RunId.make("run-filed");
+      const wakeRunId = RunId.make("run-wake");
+      const requestId = RuntimeRequestId.make("req-wake");
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const callRef = { driver, nativeId: "toolu_wake_ask", strength: "strong" as const };
+      const baseMs = Date.parse("2026-12-19T08:57:00.000Z");
+      const at = (sec: number) => DateTime.makeUnsafe(baseMs + sec * 1_000);
+      let wakeDone = false;
+
+      const run = (id: RunId, ordinal: number, status: string, endedAt: number | null) => ({
+        id,
+        threadId,
+        ordinal,
+        status,
+        providerInstanceId: ProviderInstanceId.make("claude"),
+        modelSelection: shell.modelSelection,
+        userMessageId: MessageId.make(`trigger-${ordinal}`),
+        requestedAt: at(ordinal),
+        startedAt: endedAt === null ? null : at(ordinal),
+        completedAt: endedAt === null ? null : at(endedAt),
+      });
+      const message = (id: string, runId: RunId, text: string, sec: number, extra = {}) => ({
+        id: MessageId.make(id),
+        threadId,
+        runId,
+        nodeId: null,
+        role: "assistant",
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "agent",
+        creationSource: "provider",
+        createdAt: at(sec),
+        updatedAt: at(sec),
+        ...extra,
+      });
+      const turnItem = (
+        id: string,
+        runId: RunId,
+        ordinal: number,
+        sec: number,
+        extra: { readonly type: string; readonly nodeId?: NodeId; readonly [key: string]: unknown },
+      ) => ({
+        id: TurnItemId.make(id),
+        threadId,
+        runId,
+        nodeId: NodeId.make(`node-${id}`),
+        nativeItemRef: null,
+        ordinal,
+        status: "completed",
+        title: null,
+        startedAt: at(sec),
+        completedAt: at(sec),
+        updatedAt: at(sec),
+        ...extra,
+      });
+
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: () =>
+              Effect.succeed({
+                ...shell,
+                pendingRuntimeRequest: {
+                  id: requestId,
+                  kind: "user_input",
+                  createdAt: at(5),
+                  blocking: false,
+                },
+              }),
+            getProjectThreadRecords: (_target, _fields, filter) => {
+              const messages = [
+                message("trigger-8", wakeRunId, "Recording finished", 4, {
+                  role: "user",
+                  creationSource: "provider",
+                  notification: {
+                    source: { kind: "background_task" },
+                    outcome: "completed",
+                    summary: "Recording finished",
+                  },
+                }),
+                message("m-filed", filedRunId, "That review is already handled.", 8),
+                ...(wakeDone ? [message("m-brief", wakeRunId, "The labels are ready.", 20)] : []),
+              ];
+              const turnItems = [
+                turnItem("card", filedRunId, 2, 5, {
+                  type: "user_input_request",
+                  status: "running",
+                  completedAt: null,
+                  requestId,
+                  responseMode: "message",
+                  questions: [
+                    {
+                      id: "q1",
+                      header: "Question",
+                      question: "Print the labels?",
+                      options: [{ label: "Yes", description: "Print" }],
+                    },
+                  ],
+                }),
+                turnItem("call", wakeDone ? wakeRunId : filedRunId, 1, wakeDone ? 20 : 5, {
+                  type: "dynamic_tool",
+                  status: "failed",
+                  nodeId: IdAllocator.derive.nodeFromProviderItem({
+                    driver,
+                    nativeItemId: callRef.nativeId,
+                  }),
+                  nativeItemRef: callRef,
+                  toolName: "AskUserQuestion",
+                  input: {},
+                  ...(wakeDone ? { output: QUESTION_POSTED_NOTE } : {}),
+                }),
+              ];
+              const wanted = <A>(list: ReadonlyArray<A> | undefined, value: A) =>
+                list === undefined || list.includes(value);
+              return Effect.succeed({
+                ...idleThreadProjection(shell),
+                runs: [
+                  run(filedRunId, 1, "completed", 9),
+                  // More turns than the card's reader looks through after the one it was filed under.
+                  ...[2, 3, 4, 5, 6, 7].map((n) =>
+                    run(RunId.make(`run-${n}`), n, "completed", 9 + n),
+                  ),
+                  run(wakeRunId, 8, wakeDone ? "completed" : "queued", wakeDone ? 21 : null),
+                ],
+                messages: messages.filter((m) => wanted(filter?.messageRunIds, m.runId)),
+                runtimeRequests: [
+                  {
+                    id: requestId,
+                    nodeId: NodeId.make("node-card"),
+                    kind: "user_input",
+                    status: "pending",
+                    createdAt: at(5),
+                    resolvedAt: null,
+                    providerTurnId: null,
+                    nativeRequestRef: callRef,
+                    responseCapability: { type: "message" },
+                  },
+                ],
+                turnItems: turnItems.filter(
+                  (item) =>
+                    wanted<string>(filter?.turnItemTypes, item.type) &&
+                    wanted(filter?.turnItemNodeIds, item.nodeId) &&
+                    wanted(filter?.turnItemRunIds, item.runId),
+                ),
+              } as never);
+            },
+          }),
+        ),
+      );
+      const body = () =>
+        Effect.promise(async () => {
+          const response = await handler(
+            new Request(`http://t4.local/api/t4/threads/${threadId}/question`),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return (await response.json()) as Record<string, unknown>;
+        });
+
+      expect(yield* body()).toMatchObject({ requestId, briefStatus: "pending", brief: null });
+      wakeDone = true;
+      expect(yield* body()).toMatchObject({
+        requestId,
+        briefStatus: "ready",
+        brief: { runId: wakeRunId, text: "The labels are ready." },
+      });
     }),
 );
 

@@ -156,7 +156,12 @@ import * as T4Store from "../t4/T4Store.ts";
 import * as T4ColdArchive from "../t4/T4ColdArchive.ts";
 // t4 fork: planBriefGate, questionBrief.
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
-import { assembleQuestionBrief } from "../t4/questionBrief.ts";
+import {
+  ACTIVE_RUN_STATUSES,
+  assembleQuestionBrief,
+  hasUnfinishedWake,
+  postedQuestionCall,
+} from "../t4/questionBrief.ts";
 // t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
 import {
   CODEX_INSTANCE_ID,
@@ -20359,13 +20364,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
   // t4 fork (AI-552): check a held USA-RS Plan card against `/defaults/lib/claude-ui-gate`
   // once its asking run finishes cleanly, before exposing it or replacing any open card.
+  // AI-850: a card asked in a background wake waits for that wake's own run, which has the brief.
   const settleHeldPlanBrief = Effect.fn("Orchestrator.settleHeldPlanBrief")(function* (
     threadId: ThreadId,
     run: OrchestrationV2Run,
   ) {
     if (planBriefHold === undefined) return;
-    const held = yield* planBriefHold.take(threadId, run.id);
-    if (held === undefined) return;
+    const peeked = yield* planBriefHold.peek(threadId, run.id);
+    if (peeked === undefined) return;
+    const filedRunId = peeked.runId;
 
     const thread = yield* projectionStore.getThread(threadId).pipe(
       Effect.catchTags({
@@ -20376,11 +20383,69 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       thread === null ||
       thread.deletedAt !== null ||
       thread.archivedAt !== null ||
-      thread.settledAt !== null
+      thread.settledAt !== null ||
+      (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
     ) {
+      yield* planBriefHold.discard(threadId, filedRunId);
       return;
     }
-    if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
+
+    const callId = peeked.runtimeRequest.nativeRequestRef?.nativeId ?? null;
+    const callItems =
+      callId === null
+        ? []
+        : (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+            turnItemTypes: ["dynamic_tool"],
+            turnItemNodeIds: [
+              idAllocator.derive.nodeFromProviderItem({
+                driver: peeked.driver,
+                nativeItemId: callId,
+              }),
+            ],
+          })).turnItems;
+    const call = postedQuestionCall(callItems, callId);
+    const unfinished =
+      callId === null
+        ? []
+        : (yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+            runStatuses: [...ACTIVE_RUN_STATUSES],
+          })).runs;
+    const awaitsWake =
+      call === undefined
+        ? unfinished.length > 0 &&
+          hasUnfinishedWake(
+            unfinished,
+            [
+              ...(yield* projectionStore.getMessagesById(
+                threadId,
+                unfinished.map((candidate) => candidate.userMessageId),
+              )).values(),
+            ],
+            run.id,
+          )
+        : unfinished.some((candidate) => candidate.id === call.runId);
+    if (awaitsWake) {
+      yield* planBriefHold.waitForWake(threadId, filedRunId);
+      return;
+    }
+
+    const held = yield* planBriefHold.take(threadId, filedRunId);
+    if (held === undefined) return;
+    const asking =
+      call === undefined || call.runId === run.id
+        ? run
+        : ((yield* projectionStore.getRun(threadId, call.runId)) ?? run);
+    const askedElsewhere = asking.id !== filedRunId;
+    let turnLost =
+      asking.status !== "completed" ||
+      (call === undefined && (askedElsewhere || callItems.length > 0));
+    if (
+      turnLost &&
+      ((!askedElsewhere && asking.status !== "completed") ||
+        asking.status === "rolled_back" ||
+        // Only Stop, settle or a person taking it off the queue ends a queued wake.
+        (asking.status === "cancelled" && asking.startedAt === null))
+    ) {
       return;
     }
 
@@ -20388,13 +20453,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId,
       ["messages", "turnItems", "runtimeRequests"],
       {
-        messageRunIds: [run.id],
-        turnItemRunIds: [run.id],
+        messageRunIds: [asking.id],
+        turnItemRunIds: [asking.id],
         turnItemTypes: ["dynamic_tool", "assistant_message", "system_notice", "user_input_request"],
       },
     );
     const stopSignalId = idAllocator.derive.runSignalTurnItem({
-      runId: run.id,
+      runId: asking.id,
       signal: PROVIDER_STOP_REASON_SIGNAL,
     });
     const hasIncompleteTurn =
@@ -20405,17 +20470,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (item.streaming || item.status === "running" || item.status === "pending")) ||
           item.id === stopSignalId,
       );
-    if (hasIncompleteTurn) {
+    if (hasIncompleteTurn && !askedElsewhere) {
       yield* Effect.logWarning(
         "t4: held Plan card dropped because the asking turn was incomplete",
         {
           threadId,
-          runId: run.id,
+          runId: asking.id,
           requestId: held.runtimeRequest.id,
         },
       );
       return;
     }
+    turnLost ||= hasIncompleteTurn;
 
     const heldAskedAt = DateTime.toEpochMillis(held.runtimeRequest.createdAt);
     if (
@@ -20433,9 +20499,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messages: records.messages,
       dynamicTools: records.turnItems,
       requestItems: records.turnItems,
-      runtimeRequests: records.runtimeRequests,
+      runtimeRequests: [...records.runtimeRequests, held.runtimeRequest],
       askedAt: heldAskedAt,
-      askedRunId: run.id,
+      askedRunId: filedRunId,
       openRequestId: held.runtimeRequest.id,
       ...(held.prevHeldAskAt === undefined ? {} : { minPrevAskAt: held.prevHeldAskAt }),
     });
@@ -20448,12 +20514,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       cwd = project?.workspaceRoot ?? null;
     }
 
-    const gateResult = yield* T4PlanBriefGate.planBriefGuard({
-      threadId,
-      cwd: cwd ?? "",
-      questions: held.turnItem.questions,
-      brief: brief?.text ?? "",
-    });
+    const gateResult = turnLost
+      ? ({
+          decision: "deny",
+          kind: "error",
+          reason: T4PlanBriefGate.PLAN_BRIEF_TURN_LOST_REASON,
+        } as const)
+      : yield* T4PlanBriefGate.planBriefGuard({
+          threadId,
+          cwd: cwd ?? "",
+          questions: held.turnItem.questions,
+          brief: brief?.text ?? "",
+        });
 
     yield* threadDispatch.withLock(
       threadId,
@@ -20471,20 +20543,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) {
           return;
         }
-        if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
+        if (yield* projectionStore.hasRunInterruptRequest(threadId, asking.id)) {
           return;
         }
 
         const freshOpen = yield* projectionStore.getPendingMessageUserInputs(threadId);
-        const { runtimeRequests: allRequests, runs: latestRuns } =
-          yield* projectionStore.getThreadRecords(threadId, ["runtimeRequests", "runs"], {
-            runStatuses: [],
-            includeLatestExecutedRun: true,
-          });
+        const { runtimeRequests: allRequests, runs: allRuns } =
+          yield* projectionStore.getThreadRecords(threadId, ["runtimeRequests", "runs"]);
+        const turnsSinceAsk = allRuns.filter(
+          (candidate) =>
+            candidate.id !== asking.id &&
+            candidate.status !== "cancelled" &&
+            candidate.status !== "rolled_back" &&
+            (candidate.completedAt === null ||
+              DateTime.toEpochMillis(candidate.completedAt) > heldAskedAt),
+        );
+        const { messages: sinceAsk } = yield* projectionStore.getThreadRecords(
+          threadId,
+          ["messages"],
+          {
+            messageRoles: ["user"],
+            messageRunIds: turnsSinceAsk.map((candidate) => candidate.id),
+          },
+        );
         if (
           (yield* planBriefHold.hasNewer(threadId, heldAskedAt)) ||
-          latestRuns.some(
-            (candidate) => candidate.id !== run.id && candidate.ordinal > run.ordinal,
+          // Another agent's result or a wake behind the card does not make it stale; the user does.
+          sinceAsk.some(
+            (message) =>
+              message.createdBy === "user" &&
+              DateTime.toEpochMillis(message.createdAt) > heldAskedAt,
           ) ||
           allRequests.some(
             (request) =>
@@ -20574,13 +20662,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
 
         const triggeringMessage = (yield* projectionStore.getMessagesById(threadId, [
-          run.userMessageId,
-        ])).get(run.userMessageId);
+          asking.userMessageId,
+        ])).get(asking.userMessageId);
         if (triggeringMessage?.createdBy === "user") {
           yield* planBriefHold.clearRefusals(threadId);
         }
         const priorAttempts = Math.max(
-          T4PlanBriefGate.parsePlanBriefRepairAttempt(run.userMessageId),
+          T4PlanBriefGate.parsePlanBriefRepairAttempt(asking.userMessageId),
           yield* planBriefHold.refusalCount(threadId),
         );
         const maxAttempts =
@@ -20609,29 +20697,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
         yield* Effect.logWarning("t4: stopped Plan brief repair loop after repeated failures", {
           threadId,
-          runId: run.id,
+          runId: asking.id,
           requestId: held.runtimeRequest.id,
           attempts: priorAttempts,
           kind: gateResult.kind,
         });
-        if (run.rootNodeId !== null && run.providerThreadId !== null) {
+        if (asking.rootNodeId !== null && asking.providerThreadId !== null) {
           yield* writeSystemEvents([
             {
               type: "turn-item.updated",
               threadId,
-              runId: run.id,
-              nodeId: run.rootNodeId,
-              providerInstanceId: run.providerInstanceId,
+              runId: asking.id,
+              nodeId: asking.rootNodeId,
+              providerInstanceId: asking.providerInstanceId,
               occurredAt: now,
               payload: {
                 id: idAllocator.derive.runSignalTurnItem({
-                  runId: run.id,
+                  runId: asking.id,
                   signal: "t4-plan-brief-stopped",
                 }),
                 threadId,
-                runId: run.id,
-                nodeId: run.rootNodeId,
-                providerThreadId: run.providerThreadId,
+                runId: asking.id,
+                nodeId: asking.rootNodeId,
+                providerThreadId: asking.providerThreadId,
                 providerTurnId: held.runtimeRequest.providerTurnId,
                 nativeItemRef: null,
                 parentItemId: null,
@@ -20662,23 +20750,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // The keyed semaphores are neither reentrant nor deadlock-aware.
       const terminal = delegatedTaskTerminalStatus(run.status) !== null;
       if (terminal) checkedSteers.delete(threadId);
-      if (terminal && run.status !== "completed" && planBriefHold !== undefined) {
-        yield* planBriefHold.discard(threadId, run.id);
-      }
       const awaitingCapture = terminal && (yield* awaitsCheckpointCapture(run));
       if (awaitingCapture) yield* reactAfterFailedCapture(stored);
       if (terminal && !awaitingCapture) {
-        if (run.status === "completed") {
-          yield* settleHeldPlanBrief(threadId, run).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("t4: failed to settle held Plan brief", {
-                threadId,
-                runId: run.id,
-                cause,
-              }),
-            ),
-          );
-        }
+        yield* settleHeldPlanBrief(threadId, run).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("t4: failed to settle held Plan brief", {
+              threadId,
+              runId: run.id,
+              cause,
+            }),
+          ),
+        );
         if (run.restartContinuationOfRunId !== undefined) {
           // Before the parent hears of the failure: a pending continuation keeps the task open.
           const retries =

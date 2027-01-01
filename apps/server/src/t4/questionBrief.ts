@@ -39,7 +39,7 @@ const CONTACT_SHEET_RE = /\/contact\.png(?:[?#].*)?$/i;
 const REJECTION_OPTION_RE =
   /^(?:changes needed|change something|reject\b|cancel\b|no\b|skip\b|dismiss\b|not yet\b|decline\b|stop\b|hold\b|never mind\b|withdraw\b|close\b|don['’]t\b|do not\b)/i;
 
-const ACTIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+export const ACTIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "queued",
   "preparing",
   "starting",
@@ -140,6 +140,63 @@ const hasQuestionPostedNote = (output: unknown): boolean => {
   }
 };
 
+export interface PostedQuestionCall {
+  readonly runId: RunId;
+  readonly ordinal: number;
+  readonly at: number;
+}
+
+const isQuestionCall = (item: OrchestrationV2TurnItem, callId: string | null) =>
+  callId !== null && item.type === "dynamic_tool" && item.nativeItemRef?.nativeId === callId;
+
+/**
+ * AI-850: a question asked in a background wake is filed under the turn then active, and the wake's
+ * own later turn records the call, its "posted" result and the brief. That turn is the asking one.
+ */
+export const postedQuestionCall = (
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  callId: string | null,
+): PostedQuestionCall | undefined => {
+  for (const item of items) {
+    if (
+      item.type === "dynamic_tool" &&
+      item.runId !== null &&
+      isQuestionCall(item, callId) &&
+      hasQuestionPostedNote(item.output)
+    ) {
+      return {
+        runId: item.runId,
+        ordinal: item.ordinal,
+        at: DateTime.toEpochMillis(item.startedAt ?? item.completedAt ?? item.updatedAt),
+      };
+    }
+  }
+  return undefined;
+};
+
+/** The provider's id of the card's question call. Codex and Antigravity ask without one. */
+const questionCallId = (
+  runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>,
+  requestId: RuntimeRequestId,
+): string | null =>
+  runtimeRequests.find((request) => request.id === requestId)?.nativeRequestRef?.nativeId ?? null;
+
+/** Whether the turn of a background wake is queued or running: a call asked in it lands there. */
+export const hasUnfinishedWake = (
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  exceptRunId: RunId,
+): boolean => {
+  const unfinished = new Set(
+    runs
+      .filter((run) => run.id !== exceptRunId && ACTIVE_RUN_STATUSES.has(run.status))
+      .map((run) => run.userMessageId),
+  );
+  return messages.some(
+    (message) => unfinished.has(message.id) && isBufferedProviderNotification(message),
+  );
+};
+
 const isQuestionOrUnnamedToolName = (toolName: string | null): boolean =>
   toolName === null || toolName === "tool" || QUESTION_TOOL_RE.test(toolName);
 
@@ -163,6 +220,8 @@ export interface QuestionMessage<RunId = string> {
   /** Posted with `send_to_user`. */
   readonly sent?: boolean;
   readonly streaming?: boolean;
+  /** Its item's place in the turn. A replayed turn stamps many messages with one millisecond. */
+  readonly order?: number;
 }
 
 export interface QuestionBrief<RunId = string> extends QuestionMessage<RunId> {
@@ -187,10 +246,13 @@ const resolveBriefContinuationRuns = (input: {
   readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
   readonly askedRunHasPostAskBrief?: boolean;
 }): BriefContinuationResolution => {
-  if (input.askedRunId === null) {
+  const callId = questionCallId(input.runtimeRequests ?? [], input.openRequestId);
+  const posted = postedQuestionCall(input.dynamicTools ?? [], callId);
+  const askedRunId = posted?.runId ?? input.askedRunId;
+  if (askedRunId === null) {
     return { eligibleRuns: [], splitAdopted: false, pendingProviderWake: false };
   }
-  const asked = input.runs.find((r) => r.id === input.askedRunId);
+  const asked = input.runs.find((r) => r.id === askedRunId);
   if (asked === undefined) {
     return { eligibleRuns: [], splitAdopted: false, pendingProviderWake: false };
   }
@@ -206,7 +268,8 @@ const resolveBriefContinuationRuns = (input: {
       item.type !== "user_input_request" ||
       item.requestId === input.openRequestId ||
       item.runId === null ||
-      item.runId === input.askedRunId
+      item.runId === input.askedRunId ||
+      item.runId === asked.id
     ) {
       continue;
     }
@@ -215,9 +278,11 @@ const resolveBriefContinuationRuns = (input: {
       DateTime.toEpochMillis(item.startedAt ?? item.completedAt ?? item.updatedAt);
     if (at > input.askedAt) laterAskRunIds.add(item.runId);
   }
-  const askedHasPostedTool = (input.dynamicTools ?? []).some((item) =>
-    isPostedQuestionToolItem(item, asked.id, input.askedAt),
-  );
+  const askedHasPostedTool =
+    posted !== undefined ||
+    (input.dynamicTools ?? []).some((item) =>
+      isPostedQuestionToolItem(item, asked.id, input.askedAt),
+    );
   const canAdoptSplitRun = !askedHasPostedTool && input.askedRunHasPostAskBrief !== true;
   const triggerMessageById =
     input.messages === undefined
@@ -227,9 +292,13 @@ const resolveBriefContinuationRuns = (input: {
   const eligible: Array<OrchestrationV2Run> = [asked];
   const eligibleIds = new Set<RunId>([asked.id]);
   let splitAdopted = false;
-  let pendingProviderWake = false;
+  let pendingProviderWake =
+    callId !== null &&
+    posted === undefined &&
+    !ACTIVE_RUN_STATUSES.has(asked.status) &&
+    hasUnfinishedWake(input.runs, input.messages ?? [], asked.id);
   for (const run of sorted) {
-    if (run.id === asked.id) continue;
+    if (run.id === asked.id || run.id === input.askedRunId) continue;
     if (laterAskRunIds.has(run.id)) break;
     const continues =
       (run.restartContinuationOfRunId !== undefined &&
@@ -277,10 +346,10 @@ const resolveBriefContinuationRuns = (input: {
 };
 
 /**
- * The asking run followed by any explicit continuation runs (restart, usage-limit, manual, or
- * brief-resume) belonging to `openRequestId`, plus the first split-run wake carrying the posted
- * question tool result when the asking run missed it, stopping before any later `user_input_request`.
- * Stray handoffs, unrelated wakes, or unrelated turns never join the chain.
+ * The asking run (the one that holds the card's posted question call, when known) with its explicit
+ * continuations for `openRequestId`, plus the first split-run wake with the posted question result
+ * when the asking run missed it, up to any later `user_input_request`. Stray handoffs, unrelated
+ * wakes, or unrelated turns never join the chain.
  */
 export const briefContinuationRuns = (input: {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
@@ -349,6 +418,8 @@ export const previousAskAt = <RunId, RequestId>(input: {
 export const questionBrief = <RunId>(input: {
   readonly said: ReadonlyArray<QuestionMessage<RunId>>;
   readonly askedAt: number;
+  /** The question call's own `order`; decides what came after it when every message has one. */
+  readonly askedOrder?: number;
   readonly askedRunId: RunId | null;
   readonly prevAskAt?: number;
   readonly preAskGapMs?: number;
@@ -356,54 +427,55 @@ export const questionBrief = <RunId>(input: {
   readonly allowPreAskFallback?: boolean;
 }): QuestionBrief<RunId> | undefined => {
   const allowPreAsk = input.allowPreAskFallback !== false;
-  const ownRun = input.said
-    .filter(
-      (m) =>
-        m.role === "assistant" &&
-        m.runId === input.askedRunId &&
-        m.streaming !== true &&
-        !isBriefErrorText(m.text, input.errorTexts),
-    )
-    .toSorted((a, b) => a.createdAt - b.createdAt);
+  const ownMessages = input.said.filter(
+    (m) =>
+      m.role === "assistant" &&
+      m.runId === input.askedRunId &&
+      m.streaming !== true &&
+      !isBriefErrorText(m.text, input.errorTexts),
+  );
+  const askedOrder = ownMessages.every((m) => m.order !== undefined) ? input.askedOrder : undefined;
+  const compare = (a: QuestionMessage<RunId>, b: QuestionMessage<RunId>) =>
+    askedOrder === undefined ? a.createdAt - b.createdAt : (a.order ?? 0) - (b.order ?? 0);
+  const isPreAsk = (m: QuestionMessage<RunId>) =>
+    askedOrder === undefined ? m.createdAt < input.askedAt : (m.order ?? 0) < askedOrder;
+  const ownRun = ownMessages.toSorted(compare);
   const pick = (candidates: ReadonlyArray<QuestionMessage<RunId>>) =>
-    candidates.filter((m) => m.createdAt >= input.askedAt).at(-1) ??
-    (allowPreAsk ? candidates.filter((m) => m.createdAt < input.askedAt).at(-1) : undefined);
+    candidates.filter((m) => !isPreAsk(m)).at(-1) ??
+    (allowPreAsk ? candidates.filter(isPreAsk).at(-1) : undefined);
   const main = pick(ownRun.filter((m) => m.sent !== true)) ?? pick(ownRun);
   if (main === undefined) return undefined;
 
   const gapMs = input.preAskGapMs ?? PRE_ASK_SEND_GAP_MS;
-  let cutoff =
+  const cutoff =
     input.prevAskAt !== undefined && input.prevAskAt < input.askedAt
       ? input.prevAskAt
       : Number.NEGATIVE_INFINITY;
-  for (const m of ownRun) {
-    if (m.sent !== true && m.createdAt < input.askedAt && m.createdAt > cutoff) {
-      cutoff = m.createdAt;
-    }
-  }
+  const lastPreAskText = ownRun.filter((m) => m.sent !== true && isPreAsk(m)).at(-1);
 
   const preAskSent: Array<QuestionMessage<RunId>> = [];
   if (allowPreAsk) {
     let anchor = input.askedAt;
     for (let i = ownRun.length - 1; i >= 0; i--) {
       const m = ownRun[i]!;
-      if (m.sent !== true || m.createdAt >= input.askedAt) continue;
+      if (m.sent !== true || !isPreAsk(m)) continue;
       if (m.createdAt <= cutoff) break;
+      if (lastPreAskText !== undefined && compare(m, lastPreAskText) <= 0) break;
       if (anchor - m.createdAt > gapMs) break;
       anchor = m.createdAt;
       if (m !== main) preAskSent.push(m);
     }
   }
 
-  const maxPostAskAt = Math.max(input.askedAt, main.createdAt);
   const postAskSent = ownRun.filter(
     (m) =>
-      m.sent === true && m !== main && m.createdAt >= input.askedAt && m.createdAt <= maxPostAskAt,
+      m.sent === true &&
+      m !== main &&
+      !isPreAsk(m) &&
+      (compare(m, main) <= 0 || (isPreAsk(main) && m.createdAt <= input.askedAt)),
   );
   if (preAskSent.length === 0 && postAskSent.length === 0) return main;
-  const parts = [...preAskSent.toReversed(), ...postAskSent, main].toSorted(
-    (a, b) => a.createdAt - b.createdAt,
-  );
+  const parts = [...preAskSent.toReversed(), ...postAskSent, main].toSorted(compare);
   return {
     role: "assistant",
     text: parts.map((m) => m.text.trim()).join("\n\n"),
@@ -443,8 +515,10 @@ const errorTextsByRun = (
  */
 export const assembleQuestionBrief = (input: {
   readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
+  /** Assistant message items among them give a replayed turn's messages their order. */
   readonly dynamicTools: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly requestItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  /** With the card's own request, whose call id names the turn that asked. */
   readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
   readonly askedAt: number;
   readonly askedRunId: RunId | null;
@@ -459,6 +533,25 @@ export const assembleQuestionBrief = (input: {
   readonly brief: QuestionBrief<RunId | null> | undefined;
   readonly briefStatus: BriefStatus;
 } => {
+  const callId = questionCallId(input.runtimeRequests, input.openRequestId);
+  const posted = postedQuestionCall(input.dynamicTools, callId);
+  // Claude writes nothing more until the call returns, so text beside a call without its result
+  // is another turn's work.
+  const callUnanswered =
+    (input.responseMode ?? "message") === "message" &&
+    posted === undefined &&
+    input.dynamicTools.some((item) => isQuestionCall(item, callId));
+  const askedRunId = posted?.runId ?? input.askedRunId;
+  // A call recorded in another turn was replayed there, so only its own time compares with that turn's.
+  const askedAt =
+    posted === undefined || posted.runId === input.askedRunId ? input.askedAt : posted.at;
+  const messageOrder = new Map(
+    input.dynamicTools.flatMap((item) =>
+      item.type === "assistant_message" && item.runId === posted?.runId
+        ? [[item.messageId, item.ordinal] as const]
+        : [],
+    ),
+  );
   const sent: Array<QuestionMessage<RunId | null>> = input.dynamicTools.flatMap((candidate) => {
     if (candidate.type !== "dynamic_tool" || candidate.status !== "completed") return [];
     const text = sentMessageFromToolItem(candidate);
@@ -471,24 +564,29 @@ export const assembleQuestionBrief = (input: {
         createdAt: DateTime.toEpochMillis(at),
         runId: candidate.runId,
         sent: true,
+        ...(candidate.runId === posted?.runId ? { order: candidate.ordinal } : {}),
       },
     ];
   });
   const said: Array<QuestionMessage<RunId | null>> = [
     ...input.messages
       .filter((m) => m.role !== "system" && m.text.trim().length > 0)
-      .map((m) => ({
-        role: m.role as string,
-        text: m.text,
-        createdAt: DateTime.toEpochMillis(m.createdAt),
-        runId: m.runId,
-        ...(m.streaming ? { streaming: true } : {}),
-      })),
+      .map((m) => {
+        const order = messageOrder.get(m.id);
+        return {
+          role: m.role as string,
+          text: m.text,
+          createdAt: DateTime.toEpochMillis(m.createdAt),
+          runId: m.runId,
+          ...(m.streaming ? { streaming: true } : {}),
+          ...(order === undefined ? {} : { order }),
+        };
+      }),
     ...sent,
-  ].toSorted((a, b) => a.createdAt - b.createdAt);
+  ].toSorted((a, b) => a.createdAt - b.createdAt || (a.order ?? 0) - (b.order ?? 0));
   const computedPrevAskAt = previousAskAt({
-    askedAt: input.askedAt,
-    askedRunId: input.askedRunId,
+    askedAt,
+    askedRunId,
     openRequestId: input.openRequestId,
     requestItems: input.requestItems.flatMap((candidate) =>
       candidate.type === "user_input_request"
@@ -524,13 +622,25 @@ export const assembleQuestionBrief = (input: {
     ),
   });
   const prevAskAt =
-    input.minPrevAskAt !== undefined && input.minPrevAskAt < input.askedAt
+    input.minPrevAskAt !== undefined && input.minPrevAskAt < askedAt
       ? computedPrevAskAt === undefined
         ? input.minPrevAskAt
         : Math.max(computedPrevAskAt, input.minPrevAskAt)
       : computedPrevAskAt;
   const errorsByRun = errorTextsByRun(input.errorItems);
-  const askedErrors = errorsByRun.get(input.askedRunId);
+  const askedErrors = errorsByRun.get(askedRunId);
+  const askedBrief = (allowPreAskFallback: boolean) =>
+    callUnanswered
+      ? undefined
+      : questionBrief({
+          said,
+          askedAt,
+          askedRunId,
+          allowPreAskFallback,
+          ...(posted === undefined ? {} : { askedOrder: posted.ordinal }),
+          ...(prevAskAt === undefined ? {} : { prevAskAt }),
+          ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
+        });
   const readinessFor = (brief: QuestionBrief<RunId | null> | undefined): BriefStatus => {
     if (brief === undefined) return "interrupted";
     if (
@@ -545,25 +655,10 @@ export const assembleQuestionBrief = (input: {
 
   // Non-message-mode (live blocking) cards carry their brief from before the tool call.
   if (input.responseMode !== undefined && input.responseMode !== "message") {
-    const brief = questionBrief({
-      said,
-      askedAt: input.askedAt,
-      askedRunId: input.askedRunId,
-      ...(prevAskAt === undefined ? {} : { prevAskAt }),
-      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
-    });
-    return { said, brief, briefStatus: "ready" };
+    return { said, brief: askedBrief(true), briefStatus: "ready" };
   }
 
-  const askedRunHasPostAskBrief =
-    input.askedRunId !== null &&
-    questionBrief({
-      said,
-      askedAt: input.askedAt,
-      askedRunId: input.askedRunId,
-      allowPreAskFallback: false,
-      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
-    }) !== undefined;
+  const postAskBrief = askedBrief(false);
 
   const { eligibleRuns, splitAdopted, pendingProviderWake } =
     input.runs === undefined
@@ -577,17 +672,11 @@ export const assembleQuestionBrief = (input: {
           runtimeRequests: input.runtimeRequests,
           dynamicTools: input.dynamicTools,
           messages: input.messages,
-          askedRunHasPostAskBrief,
+          askedRunHasPostAskBrief: askedRunId !== null && postAskBrief !== undefined,
         });
 
   if (eligibleRuns.length === 0) {
-    const brief = questionBrief({
-      said,
-      askedAt: input.askedAt,
-      askedRunId: input.askedRunId,
-      ...(prevAskAt === undefined ? {} : { prevAskAt }),
-      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
-    });
+    const brief = askedBrief(true);
     return { said, brief, briefStatus: readinessFor(brief) };
   }
 
@@ -624,43 +713,23 @@ export const assembleQuestionBrief = (input: {
   if (activeEligible || pendingProviderWake) {
     // While the asking turn, its continuation, or a buffered wake after an empty ask is still
     // running, never surface stale pre-ask notes.
-    const postAskBrief = questionBrief({
-      said,
-      askedAt: input.askedAt,
-      askedRunId: askedRun.id,
-      allowPreAskFallback: false,
-      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
-    });
     return { said, brief: fallbackContinuationBrief ?? postAskBrief, briefStatus: "pending" };
   }
 
   if (askedRun.status === "completed" && !splitAdopted) {
-    const askedBrief = questionBrief({
-      said,
-      askedAt: input.askedAt,
-      askedRunId: askedRun.id,
-      ...(prevAskAt === undefined ? {} : { prevAskAt }),
-      ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
-    });
-    if (readinessFor(askedBrief) === "ready") {
-      return { said, brief: askedBrief, briefStatus: "ready" };
+    const brief = askedBrief(true);
+    if (readinessFor(brief) === "ready") {
+      return { said, brief, briefStatus: "ready" };
     }
     return {
       said,
-      brief: fallbackContinuationBrief ?? askedBrief,
+      brief: fallbackContinuationBrief ?? brief,
       briefStatus: "interrupted",
     };
   }
 
   // Ended in usage_limit, network error, cancellation, restart, or a split continuation without a
   // completed brief: never attach pre-ask progress notes or error messages as the brief.
-  const postAskBrief = questionBrief({
-    said,
-    askedAt: input.askedAt,
-    askedRunId: askedRun.id,
-    allowPreAskFallback: false,
-    ...(askedErrors === undefined ? {} : { errorTexts: askedErrors }),
-  });
   return {
     said,
     brief: fallbackContinuationBrief ?? postAskBrief,
