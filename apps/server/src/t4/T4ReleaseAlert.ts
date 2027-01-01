@@ -14,6 +14,7 @@ import { RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE } from "./answerReceipts.ts";
 import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
 import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
 import { isThreadProviderBlocked } from "./limitCapacity.ts";
+import { formatPacificTime } from "./pacificTime.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import type * as T4Ledger from "./T4Ledger.ts";
 import { prOfHandoff } from "./T4Releases.ts";
@@ -204,29 +205,6 @@ const providerDisplayName = (providerInstanceId: string): string => {
 };
 
 const serializeBlockedState = (state: BlockedReleaseManagerState): string => JSON.stringify(state);
-
-const pacificDateKey = (ms: number): string =>
-  new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(ms);
-
-/** Format an ISO timestamp in Pacific time with `PT` (omitting date when same PT calendar day). */
-const formatPacificTime = (isoOrMs: string | number | null, nowMs: number): string | null => {
-  const ms = typeof isoOrMs === "number" ? isoOrMs : isoOrMs ? Date.parse(isoOrMs) : NaN;
-  if (!Number.isFinite(ms)) return null;
-  const sameDay = pacificDateKey(ms) === pacificDateKey(nowMs);
-  const formatted = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/Los_Angeles",
-    ...(sameDay ? {} : { month: "short", day: "numeric" }),
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  }).format(ms);
-  return `${formatted} PT`;
-};
 
 const clearAlertMeta = (store: T4Store.T4StoreShape, key: string, hadExisting: boolean) =>
   !hadExisting

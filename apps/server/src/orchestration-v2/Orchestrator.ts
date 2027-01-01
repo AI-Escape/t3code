@@ -157,6 +157,7 @@ import * as T4ColdArchive from "../t4/T4ColdArchive.ts";
 // t4 fork: planBriefGate, questionBrief.
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
+import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
 // t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
 import {
   CODEX_INSTANCE_ID,
@@ -288,7 +289,13 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import { blocksLimitRecovery, limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import {
+  automaticLimitResume,
+  blocksLimitRecovery,
+  isDashboardResume,
+  LIMIT_RESUME_HOLD_MS,
+  limitStopNote,
+} from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -522,6 +529,15 @@ export interface OrchestratorV2DispatchResult {
   readonly replayed?: true;
 }
 
+/** t4 fork (AI-856) */
+export interface HelperLimitStop {
+  /** T3 is about to resume it, so its parent is told nothing until `heldUntilMs`. */
+  readonly held: boolean;
+  readonly heldUntilMs: number;
+  /** What its parent reads in place of the provider's own message. */
+  readonly note: string;
+}
+
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
@@ -542,6 +558,10 @@ export interface OrchestratorV2Shape {
     childThreadId: ThreadId,
     taskId?: NodeId,
   ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  /** t4 fork (AI-856): null unless a usage limit stopped this run of a helper. */
+  readonly helperLimitStop: (
+    run: OrchestrationV2Run,
+  ) => Effect.Effect<HelperLimitStop | null, OrchestratorProjectionError>;
   readonly interruptRunFollowingRestart: (
     command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
   ) => Effect.Effect<
@@ -1043,7 +1063,9 @@ function mayStartSubagentFollowup(
   return (
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
-    command.usageLimitContinuationOfRunId !== undefined
+    command.usageLimitContinuationOfRunId !== undefined ||
+    // t4 fork (AI-856): the dashboard's resume continues the helper as T3's own does.
+    isDashboardResume(command.messageId)
   );
 }
 
@@ -11923,6 +11945,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .toSorted((a, b) => b.ordinal - a.ordinal);
       latestFollowupId = (followups.find((row) => workRunIds.has(row.id)) ?? followups[0])
         ?.delegatedTaskId;
+    } else {
+      // t4 fork (AI-856): nor does a run after a usage-limit stop open a second task for the
+      // follow-up that stop left open.
+      const { runs, messages } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs", "messages"], {
+          messageRoles: ["user"],
+          delegatedTaskMessagesOnly: true,
+        })
+        .pipe(mapDispatchError(command));
+      const stopped = latestExecutedRun(runs);
+      if (stopped !== null && (yield* limitStop(stopped).pipe(mapDispatchError(command))) !== null)
+        latestFollowupId = runs
+          .flatMap((row) => row.delegatedTaskId ?? [])
+          .find((id) =>
+            delegatedTaskRuns({ runs, messages }, id).some((row) => row.id === stopped.id),
+          );
     }
     const parent = yield* projectionStore
       .getThreadRecords(parentThreadId, ["runs", "subagents"], {
@@ -17767,6 +17805,71 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  // t4 fork (AI-856): a usage limit stopped this helper run, and T3 may be about to resume it.
+  const limitStop = Effect.fn("Orchestrator.limitStop")(function* (run: OrchestrationV2Run) {
+    if (run.status !== "failed") return null;
+    const { thread, turnItems } = yield* projectionStore.getThreadRecords(
+      run.threadId,
+      ["turnItems"],
+      { turnItemTypes: ["error"], turnItemRunIds: [run.id] },
+    );
+    if (
+      thread.lineage.relationshipToParent !== "subagent" ||
+      latestRootProviderFailure(run, turnItems)?.class !== "usage_limit"
+    )
+      return null;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    const [recovery] = yield* projectionStore.getLimitRecoveryCandidates({
+      threadId: run.threadId,
+      now,
+      autoResume: settings.autoResumeLimitedThreads,
+      snooze: settings.snoozeLimitedThreads,
+      includePendingResumes: true,
+    });
+    const resumes =
+      recovery?.latestRunId === run.id &&
+      (yield* automaticLimitResume(
+        recovery,
+        settings,
+        nowMs,
+        projectionStore.hasRunInterruptRequest,
+      )) === "on";
+    const resumesAtMs = resumes
+      ? Math.max(
+          Date.parse(recovery.usageLimitResetAt ?? ""),
+          recovery.snoozedUntil == null ? 0 : DateTime.toEpochMillis(recovery.snoozedUntil),
+          accountPoolBlockedUntil(recovery.providerInstanceId, recovery.modelSelection.model) ?? 0,
+        )
+      : null;
+    const heldUntilMs = DateTime.toEpochMillis(run.completedAt ?? now) + LIMIT_RESUME_HOLD_MS;
+    return {
+      held: resumesAtMs !== null && resumesAtMs <= heldUntilMs && nowMs < heldUntilMs,
+      heldUntilMs,
+      note: limitStopNote(resumesAtMs, nowMs),
+    } satisfies HelperLimitStop;
+  });
+
+  // One timer per held helper: its parent is told when the hold ends without a resumed run.
+  const limitHolds = yield* FiberMap.make<ThreadId>();
+  const resyncParentTask = (childThreadId: ThreadId): Effect.Effect<void> =>
+    parentUpdates.run(childThreadId, updateDelegatedParentTask(childThreadId));
+  const awaitsLimitResume = Effect.fn("Orchestrator.awaitsLimitResume")(function* (
+    run: OrchestrationV2Run,
+  ) {
+    const stop = yield* limitStop(run);
+    if (stop?.held !== true) return false;
+    const waitMs = stop.heldUntilMs - DateTime.toEpochMillis(yield* DateTime.now);
+    yield* FiberMap.run(
+      limitHolds,
+      run.threadId,
+      resyncParentTask(run.threadId).pipe(Effect.delay(Duration.millis(waitMs))),
+    );
+    // A call-off that committed between that read and the timer found no hold to end.
+    return (yield* limitStop(run))?.held === true;
+  });
+
   const childAwaitsFollowUp = (
     child: Pick<DelegatedChildControls, "turnItems">,
     runs: ReadonlyArray<OrchestrationV2Run>,
@@ -17785,7 +17888,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (run.id === resultRun.id || runRanAfter(run, resultRun)),
       ),
       awaitsRestartContinuation,
-    ).pipe(Effect.map((pending) => pending.includes(true)));
+    ).pipe(
+      Effect.flatMap((pending) =>
+        pending.includes(true) ? Effect.succeed(true) : awaitsLimitResume(resultRun),
+      ),
+    );
   };
 
   const planDelegatedCompletionDelivery = Effect.fn(
@@ -18286,7 +18393,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const now = yield* DateTime.now;
-      const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const result = subagentResultForRun(
+        childProjection,
+        { ...childRun, status: outcome },
+        (yield* limitStop(childRun))?.note,
+      );
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -19059,23 +19170,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               })
               .pipe(mapDispatchError(command));
             const recovery = recoveries[0];
-            const arm =
-              recovery &&
-              limitRecoveryCommand(
-                recovery,
-                settings.autoResumeLimitedThreads,
-                DateTime.toEpochMillis(now),
-                settings.snoozeLimitedThreads,
-              );
-            const armed =
-              recovery?.limitRecovery?.autoResume &&
-              recovery.limitRecovery.runId === recovery.latestRunId &&
-              recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
             if (
-              armed ||
-              (arm?.type === "thread.metadata.update" &&
-                arm.limitRecovery?.autoResume &&
-                !(yield* stopReachedRun(command, thread.id, arm.limitRecovery.runId)))
+              recovery !== undefined &&
+              (yield* automaticLimitResume(
+                recovery,
+                settings,
+                DateTime.toEpochMillis(now),
+                (threadId, runId) => stopReachedRun(command, threadId, runId),
+              )) !== null
             ) {
               return yield* new OrchestratorDispatchError({
                 commandId: command.commandId,
@@ -20946,6 +21048,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.forkScoped,
   );
 
+  // t4 fork (AI-856): a resume can be called off during the hold, and no run update says so.
+  yield* Stream.mergeAll(
+    (
+      ["thread.metadata-updated", "thread.settled", "thread.archived", "thread.deleted"] as const
+    ).map((eventType) =>
+      eventSink
+        .stream({ afterSequence: terminalEventsAfterSequence, eventType })
+        .pipe(Stream.map(({ event }) => event.threadId)),
+    ),
+    { concurrency: "unbounded" },
+  ).pipe(
+    Stream.filter((threadId) => FiberMap.hasUnsafe(limitHolds, threadId)),
+    Stream.runForEach(resyncParentTask),
+    withoutParentSpan,
+    Effect.forkScoped,
+  );
+  yield* serverSettings.streamChanges.pipe(
+    Stream.runForEach(() =>
+      Effect.forEach(
+        Array.from(limitHolds, ([threadId]) => threadId),
+        resyncParentTask,
+        { discard: true },
+      ),
+    ),
+    withoutParentSpan,
+    Effect.forkScoped,
+  );
+
   const recoverDelegatedTasks = Effect.gen(function* () {
     // Settle unread steers first. Stop can discard one without another run update to notify the parent.
     yield* projectionStore.getRecoveryThreadIds("unread-steers").pipe(
@@ -21182,6 +21312,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               progressAfterTurn(child).state !== "result_available"
             : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
               delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child);
+        // t4 fork (AI-856): a held helper's task is open although its run ended.
+        const stopped = latestExecutedRun(child.runs);
+        const held =
+          stopped !== null &&
+          (yield* limitStop(stopped).pipe(mapDispatchError(command)))?.held === true;
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
@@ -21207,7 +21342,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const cancelledRun = followUpRun ?? activeRun ?? progressAfterTurn(child).resultRun;
             const now = yield* DateTime.now;
             const cancelledTask =
-              task !== undefined && unsettled && cancelledRun !== undefined
+              task !== undefined && (unsettled || held) && cancelledRun !== undefined
                 ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
                 : undefined;
             // The marker, Stop receipt and interrupt outbox commit together under both locks.
@@ -21234,6 +21369,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     recoverDelegatedTask,
     cancelDelegatedTask,
     delegatedTaskResultPending,
+    helperLimitStop: Effect.fn("OrchestratorV2.helperLimitStop")(function (run) {
+      return limitStop(run).pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
+        ),
+      );
+    }),
     interruptRunFollowingRestart,
     restartContinuationPending: Effect.fn("OrchestratorV2.restartContinuationPending")(
       function (run) {

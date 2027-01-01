@@ -55,7 +55,7 @@ import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
 // t4 fork (AI-708): check usage-limit recovery state before dispatching thread.auto-settle.
-import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { automaticLimitResume } from "./usageLimitRecovery.ts";
 // t4 fork (AI-698): classify unrecognized finite commands for delegated child settlement grace.
 import { isNonDaemonBackgroundTask } from "../t4/autoAwait.ts";
 // t4 fork (AI-770, AI-771): Session Box aware settle script & termination.
@@ -464,24 +464,13 @@ export const make = Effect.gen(function* () {
         includePendingResumes: true,
       });
       for (const recovery of recoveries) {
-        const armed =
-          recovery.limitRecovery?.autoResume === true &&
-          recovery.limitRecovery.runId === recovery.latestRunId &&
-          recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
-        if (armed) {
-          waitingForLimitRecovery.add(recovery.id);
-          continue;
-        }
-        const arm = limitRecoveryCommand(
-          recovery,
-          settings.autoResumeLimitedThreads,
-          nowMs,
-          settings.snoozeLimitedThreads,
-        );
         if (
-          arm?.type === "thread.metadata.update" &&
-          arm.limitRecovery?.autoResume === true &&
-          !(yield* projections.hasRunInterruptRequest(recovery.id, arm.limitRecovery.runId))
+          (yield* automaticLimitResume(
+            recovery,
+            settings,
+            nowMs,
+            projections.hasRunInterruptRequest,
+          )) !== null
         ) {
           waitingForLimitRecovery.add(recovery.id);
         }

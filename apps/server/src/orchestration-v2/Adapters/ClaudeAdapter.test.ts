@@ -24,7 +24,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import {
   ChatAttachmentId,
   type ChatAttachment,
@@ -101,6 +101,7 @@ import {
 } from "../../provider/ClaudeModelCatalog.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { resetClaudeAccountState } from "../../t4/claudeAccounts.ts";
 import { QUESTION_POSTED_NOTE } from "../../t4/questionsAsMessages.ts";
 import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
@@ -7432,6 +7433,48 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       });
       assert.equal(h.claude.processCount(), 2);
       assert.equal(h.claude.latestOptions()?.resume, "cleared-native-session-2");
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  // t4 fork (AI-856): nothing closes the process of a stopped helper that T3 is about to resume.
+  it.effect("continues on the free account although the limited account's process is open", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t4-claude-accounts-" });
+      yield* fileSystem.writeFileString(`${dir}/c1.token`, "token-1");
+      yield* fileSystem.writeFileString(`${dir}/c2.token`, "token-2");
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          vi.stubEnv("T4_CLAUDE_ACCOUNTS", `${dir}/c1.token,${dir}/c2.token`);
+          vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+          resetClaudeAccountState();
+        }),
+        () =>
+          Effect.sync(() => {
+            vi.unstubAllEnvs();
+            resetClaudeAccountState();
+          }),
+      );
+      const h = yield* makeClaudeHarness();
+      const token = () => h.claude.latestOptions()?.env?.CLAUDE_CODE_OAUTH_TOKEN;
+      yield* h.startTurn("Review the change");
+      assert.equal(token(), "token-1");
+      yield* h.claude.emitAll([
+        F.rateLimit({
+          status: "rejected",
+          rateLimitType: "five_hour",
+          resetsAt: DateTime.toEpochMillis(yield* DateTime.now) / 1000 + 3 * 60 * 60,
+        }),
+        F.result({ result: "You've hit your session limit", isError: true, terminalReason: null }),
+      ]);
+      const stopped = yield* h.awaitTerminal(1);
+      assert.equal(stopped.status === "failed" ? stopped.failure.class : null, "usage_limit");
+      assert.equal(h.claude.processCount(), 1);
+
+      yield* h.startTurn("Continue where you left off.");
+      assert.equal(h.claude.processCount(), 2);
+      assert.equal(token(), "token-2");
+      assert.equal(h.claude.latestOptions()?.resume, NATIVE_SESSION);
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 

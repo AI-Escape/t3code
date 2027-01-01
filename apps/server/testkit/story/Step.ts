@@ -7,14 +7,16 @@ import type {
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as Duration from "effect/Duration";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import type * as Layer from "effect/Layer";
 
 import type * as Orchestrator from "../../src/orchestration-v2/Orchestrator.ts";
+import type * as ProviderReplayHarness from "../ProviderReplayHarness.ts";
 import type { CallMatcher, CallOutcome, Calls } from "./Calls.ts";
 import { summarize } from "./Match.ts";
 import { type ProviderEventBuilder, ProviderEvents } from "./ProviderEvents.ts";
-import type { StepFailed } from "./Report.ts";
+import { StepFailed } from "./Report.ts";
 import {
   type CallReply,
   type CallView,
@@ -28,6 +30,11 @@ import { type CommandBuilder, Thread } from "./ThreadCommands.ts";
 export type RunStatusSpec = OrchestrationV2Run["status"] | `${OrchestrationV2Run["status"]}:held`;
 
 export type RejectionTag = Orchestrator.OrchestratorV2Error["_tag"];
+
+/** The running story server's own services. */
+export type ServerServices = Layer.Success<
+  ReturnType<typeof ProviderReplayHarness.layerWithRegistry>
+>;
 
 export type Step =
   | { readonly _tag: "When"; readonly commands: ReadonlyArray<CommandBuilder> }
@@ -68,6 +75,11 @@ export type Step =
     }
   | { readonly _tag: "ResumeQueuedRuns" }
   | { readonly _tag: "Advance"; readonly by: Duration.Input }
+  | {
+      readonly _tag: "Server";
+      readonly label: string;
+      readonly work: Effect.Effect<void, StepFailed, ServerServices>;
+    }
   | {
       readonly _tag: "Reconcile";
       readonly trigger: "startup" | "shutdown";
@@ -164,6 +176,19 @@ export const browserFocus = (threadId: ThreadId, expected: boolean): Step => ({
 export const resumeQueuedRuns = (): Step => ({ _tag: "ResumeQueuedRuns" });
 
 export const advance = (by: Duration.Input): Step => ({ _tag: "Advance", by });
+
+/** Runs `work` against the story's server, for what no command does, such as a scheduled sweep. */
+export const server = <A, E>(
+  label: string,
+  work: Effect.Effect<A, E, ServerServices>,
+): Step => ({
+  _tag: "Server",
+  label,
+  work: work.pipe(
+    Effect.asVoid,
+    Effect.mapError((cause) => new StepFailed({ message: String(cause) })),
+  ),
+});
 
 /** `abortInFlightCalls` models a process death: in-flight provider calls never return. */
 export const reconcile = (
