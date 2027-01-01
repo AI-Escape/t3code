@@ -70,6 +70,7 @@ export interface MockAgentState {
   omitBootstrappedHealthFields: boolean;
   rejectSecretsSyncWhenUnbootstrapped: boolean;
   healthCalls: number;
+  failHealth: boolean;
   snapshotTooLarge: boolean;
   /** AI-835: a box that cannot send its ~/private files in 10 seconds refuses the export. */
   refuseSnapshotForPrivate: boolean;
@@ -100,8 +101,11 @@ export interface MockAgentState {
   secretSyncErrorStatus: number | null;
   /** AI-839: what this machine's Docker and load say when T3 asks whether work still runs on it. */
   work: {
-    /** Lines of the `docker ps` T3 asks for: name|compose project|compose oneoff. */
-    readonly containers?: ReadonlyArray<string>;
+    /** With the labels Docker itself reports, not the answer T3 hopes for. */
+    readonly containers?: ReadonlyArray<{
+      readonly name: string;
+      readonly labels?: Readonly<Record<string, string>>;
+    }>;
     readonly dockerExit?: number;
     readonly load5?: number;
     /** `refused`: the agent cannot start the command. `cut`: it ended the command at its time limit. */
@@ -295,6 +299,7 @@ export async function startMockSessionAgent(
     omitBootstrappedHealthFields: false,
     rejectSecretsSyncWhenUnbootstrapped: false,
     healthCalls: 0,
+    failHealth: false,
     snapshotTooLarge: false,
     refuseSnapshotForPrivate: false,
     snapshotPayloadText: "mock-tar-zst-snapshot-contents",
@@ -363,6 +368,10 @@ export async function startMockSessionAgent(
     try {
       if (req.method === "GET" && pathname === "/health") {
         state.healthCalls += 1;
+        if (state.failHealth) {
+          sendJson(503, { error: "health_failed" });
+          return;
+        }
         const liveProcCount = input.trackLiveProcs
           ? [...procs.values()].filter((p) => p.exited === null).length
           : 0;
@@ -499,9 +508,19 @@ export async function startMockSessionAgent(
           NodeFS.mkdirSync(machineDir, { recursive: true });
           const loadFile = NodePath.join(machineDir, "loadavg");
           NodeFS.writeFileSync(loadFile, `0.00 ${load5.toFixed(2)} 0.00 1/100 4242\n`);
+          const format = /--format '([^']*)'/.exec(args.join(" "))?.[1] ?? "";
+          const lines = containers.map(
+            ({ name, labels = {} }) =>
+              `${format
+                .replaceAll("{{.Names}}", name)
+                .replaceAll(
+                  /\{\{\.Label "([^"]*)"\}\}/g,
+                  (_, label: string) => labels[label] ?? "",
+                )}\n`,
+          );
           NodeFS.writeFileSync(
             NodePath.join(machineDir, "docker"),
-            `#!/bin/sh\ncat <<'END'\n${containers.map((line) => `${line}\n`).join("")}END\nexit ${dockerExit}\n`,
+            `#!/bin/sh\ncat <<'END'\n${lines.join("")}END\nexit ${dockerExit}\n`,
             { mode: 0o755 },
           );
           boxEnv["PATH"] = `${machineDir}:${process.env["PATH"] ?? ""}`;

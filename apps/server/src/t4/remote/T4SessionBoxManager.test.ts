@@ -2202,13 +2202,26 @@ if (op === "launch") {
           const quietSince = (yield* box)?.lastActiveAt;
           yield* TestClock.adjust("10 minutes");
 
-          const stack = "app-db-1|app|False";
+          // As Docker reports them. `docker compose build` puts the first three on the image itself.
+          const built = {
+            "com.docker.compose.project": "app",
+            "com.docker.compose.service": "web",
+            "com.docker.compose.version": "5.8.1",
+          };
+          const stack = {
+            name: "app-web-1",
+            labels: { ...built, "com.docker.compose.oneoff": "False" },
+          };
+          const composeRun = {
+            name: "app-web-run-1",
+            labels: { ...built, "com.docker.compose.oneoff": "True" },
+          };
           const cases: ReadonlyArray<readonly [StartedMockSessionAgent["state"]["work"], string]> =
             [
-              [{ containers: [stack, "usa6316||"] }, "job_running:usa6316"],
-              [{ containers: [stack, "usa6316||"] }, "job_running:usa6316"],
-              [{ containers: ["app-web-run-1|app|True"] }, "job_running:app-web-run-1"],
-              [{ containers: ["a||", "b||", "c||", "d||"] }, "job_running:a,b,c"],
+              [{ containers: [stack, { name: "usa6316", labels: built }] }, "job_running:usa6316"],
+              [{ containers: [stack, { name: "usa6316" }] }, "job_running:usa6316"],
+              [{ containers: [stack, composeRun] }, "job_running:app-web-run-1"],
+              [{ containers: ["a", "b", "c", "d"].map((name) => ({ name })) }, "job_running:a,b,c"],
               [{ load5: 0.6 }, "busy:0.60"],
               [{ dockerExit: 124 }, "work_unknown"],
               [{ failure: "cut" }, "work_unknown"],
@@ -2254,8 +2267,20 @@ if (op === "launch") {
           expect(awsStops()).toBe(0);
         }),
       (agent) => {
-        agent.state.work = { containers: ["late||"] };
+        agent.state.work = { containers: [{ name: "late" }] };
       },
+    ),
+  );
+
+  it.effect("asks a box that sends its files although its health check failed (AI-839)", () =>
+    withIdleBox(({ agent, sweepAfterMinute, awsStops }) =>
+      Effect.gen(function* () {
+        agent.state.work = { containers: [{ name: "usa6316" }] };
+        agent.state.failHealth = true;
+        yield* TestClock.adjust("10 minutes");
+        expect(yield* sweepAfterMinute).toEqual({ stopped: [], reason: "job_running:usa6316" });
+        expect(awsStops()).toBe(0);
+      }),
     ),
   );
 
@@ -2264,7 +2289,7 @@ if (op === "launch") {
     (name) =>
       withIdleBox(({ agent, mgr, sweepAfterMinute, awsStops }) =>
         Effect.gen(function* () {
-          agent.state.work = { containers: ["usa6316||"] };
+          agent.state.work = { containers: [{ name: "usa6316" }] };
           yield* TestClock.adjust("10 minutes");
           if (name === "a forced stop") {
             expect(yield* mgr.stopBox("box-job", { force: true })).toEqual({ ok: true });
