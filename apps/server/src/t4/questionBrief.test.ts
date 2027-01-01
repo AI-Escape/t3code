@@ -19,6 +19,7 @@ import {
   assembleQuestionBrief,
   briefResumeMessagePrefix,
   hasUiMedia,
+  OPEN_CARD_BRIEF_NOTE,
   PRE_ASK_SEND_GAP_MS,
   postedQuestionCall,
   previousAskAt,
@@ -1368,6 +1369,32 @@ describe("briefStatus and interrupted-brief handling (AI-561)", () => {
           }).brief?.runId,
         ).toBe(expected);
       }
+    });
+
+    it("lets the answer to a restart note replace a finished brief only when asked for it (AI-858)", () => {
+      const workNote = "Note: the T3 server restarted, and this background work was cancelled.";
+      const after = (status: OrchestrationV2Run["status"], note: string, answer: string) => {
+        const restarted = makeRun("run-45", 45, status, { restartContinuationOfRunId: wake.id });
+        const { brief, briefStatus } = assemble({
+          messages: [
+            late,
+            ...replayed,
+            makeMessage(String(restarted.userMessageId), "run-45", 300, note, { role: "user" }),
+            ...(status === "completed" ? [makeMessage("m-45", "run-45", 400, answer)] : []),
+          ],
+          dynamicTools: wakeItems,
+          runs: [filed, wake, restarted],
+        });
+        return [brief?.text, briefStatus];
+      };
+      const statusLine = "The checks are running again. The card still waits for your answer.";
+      expect(after("running", workNote, statusLine)).toEqual([briefText, "ready"]);
+      expect(after("completed", workNote, statusLine)).toEqual([briefText, "ready"]);
+
+      const asked = `${workNote}\n\n${OPEN_CARD_BRIEF_NOTE}`;
+      const updated = `${briefText}\n\nThe checks passed.`;
+      expect(after("running", asked, updated)).toEqual([briefText, "pending"]);
+      expect(after("completed", asked, updated)).toEqual([updated, "ready"]);
     });
 
     it("shows no other turn's text while the call has no result, and waits only for a wake", () => {
