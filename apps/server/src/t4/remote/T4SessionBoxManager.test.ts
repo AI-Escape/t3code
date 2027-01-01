@@ -112,13 +112,24 @@ function makeFixture() {
     },
   };
 
+  // What the relay holds in memory: port -> box and address.
+  const proxyRoutes = new Map<number, { readonly boxId: string; readonly targetHost: string }>();
+  const proxyRefuses = new Set<string>();
   const previewProxyDriver: T4SessionBoxManager.PreviewProxyDriver = {
     register: async (input) => {
+      if (proxyRefuses.has(input.boxId)) throw new Error("HTTP 409");
       proxyRegisters.push({ boxId: input.boxId, ports: input.ports });
+      for (const port of input.ports) {
+        proxyRoutes.set(port, { boxId: input.boxId, targetHost: input.privateIp });
+      }
     },
     unregister: async (input) => {
       proxyUnregisters.push(input.boxId);
+      for (const [port, { boxId }] of proxyRoutes) {
+        if (boxId === input.boxId) proxyRoutes.delete(port);
+      }
     },
+    listRoutes: async () => [...proxyRoutes].map(([port, route]) => ({ port, ...route })),
   };
 
   const baseConfig: SessionBoxConfig = {
@@ -156,6 +167,8 @@ function makeFixture() {
     awsCalls,
     proxyRegisters,
     proxyUnregisters,
+    proxyRoutes,
+    proxyRefuses,
     agentByBoxId,
     setDefaultAgent: (agent: StartedMockSessionAgent) => {
       defaultAgent = agent;
@@ -3601,6 +3614,7 @@ if (op === "launch") {
           unregister: async (input) => {
             await f.previewProxyDriver.unregister(input);
           },
+          listRoutes: async (input) => await f.previewProxyDriver.listRoutes(input),
         };
 
         const layer = buildManagerLayer(f, {
@@ -3721,6 +3735,186 @@ if (op === "launch") {
           expect(agentNoProxy.state.bootstraps[0]?.devPortRange).toBeUndefined();
           expect(f.proxyRegisters.some((r) => r.boxId === "box-no-proxy")).toBe(false);
         }).pipe(Effect.provide(noProxyLayer));
+      }),
+  );
+
+  it.effect(
+    "gives a running box the ports it started without, and puts routes back after the relay restarts",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        let refuseBootstrap = false;
+        const startAgent = Effect.fnUntraced(function* (boxId: string) {
+          const agent = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, boxId),
+                onBootstrap: async () => {
+                  if (refuseBootstrap) throw new Error("box did not answer");
+                },
+              }),
+            ),
+            (started) => Effect.promise(() => started.close()),
+          );
+          f.agentByBoxId.set(boxId, agent);
+          return agent.state;
+        });
+        const first = yield* startAgent("box-first");
+        const late = yield* startAgent("box-late");
+        const asleep = yield* startAgent("box-asleep");
+
+        // Ports for one box only, as on usa-rs past its hundredth.
+        const range = { lo: 12000, hi: 12001 };
+        const layer = buildManagerLayer(f, { config: { devPortRange: range } });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          for (const name of ["first", "late", "asleep"]) {
+            yield* store.upsertBox(
+              makeBoxRow({
+                boxId: `box-${name}`,
+                threadId: `t-${name}`,
+                worktreePath: `/t3/worktrees/${name}`,
+                state: "provisioning",
+                lastActiveAt: nowIso,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+            );
+            yield* mgr.ensureBoxReady(`box-${name}`);
+          }
+          yield* mgr.stopBox("box-asleep", { force: true });
+          const lateRow = yield* mgr.getBoxById("box-late");
+          const pairs = () =>
+            [...f.proxyRoutes].map(([port, { boxId, targetHost }]) => [port, boxId, targetHost]);
+          const firstPair = [
+            [12000, "box-first", "172.31.10.20"],
+            [12001, "box-first", "172.31.10.20"],
+          ];
+          const latePair = [
+            [12002, "box-late", "172.31.10.20"],
+            [12003, "box-late", "172.31.10.20"],
+          ];
+
+          // No pair is free: nobody is disturbed.
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(late.bootstraps.map(({ devPortRange }) => devPortRange)).toEqual([undefined]);
+          expect(pairs()).toEqual(firstPair);
+
+          // The range grows. A box that does not answer is asked again, about the same pair.
+          range.hi = 12005;
+          refuseBootstrap = true;
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          refuseBootstrap = false;
+          expect(yield* mgr.syncPreviewPorts()).toBe(1);
+          expect(late.bootstraps.slice(1)).toEqual([
+            { devPortRange: "12002-12003" },
+            { devPortRange: "12002-12003" },
+          ]);
+          expect(pairs()).toEqual([...firstPair, ...latePair]);
+
+          // It was told once, started nothing, and still has the same machine.
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(late.bootstraps).toHaveLength(3);
+          expect(late.spawns).toEqual([]);
+          expect(yield* mgr.getBoxById("box-late")).toEqual({
+            ...lateRow,
+            preferredPortLo: 12002,
+            updatedAt: expect.any(String),
+          });
+
+          // The relay restarts and has forgotten everything; the sleeping box stays out of it.
+          // A route it refuses does not keep the others away, and is tried again.
+          f.proxyRoutes.clear();
+          f.proxyRefuses.add("box-first");
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(pairs()).toEqual(latePair);
+          f.proxyRefuses.clear();
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(pairs()).toEqual([...latePair, ...firstPair]);
+          expect([first, late, asleep].map(({ bootstraps }) => bootstraps.length)).toEqual([
+            1, 3, 1,
+          ]);
+
+          // With every route in place nothing is sent again.
+          const registersBefore = f.proxyRegisters.length;
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(f.proxyRegisters).toHaveLength(registersBefore);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "tells every running box its ports again after a T3 start, but not one that lost its memory, also while the relay is down",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const layer = buildManagerLayer(f, {
+          config: { devPortRange: { lo: 12000, hi: 12599 } },
+          previewProxyDriver: {
+            ...f.previewProxyDriver,
+            listRoutes: async () => {
+              throw new Error("connect ECONNREFUSED");
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          const agents = yield* Effect.forEach(["kept", "rebooted"], (name) =>
+            Effect.gen(function* () {
+              const boxId = `box-${name}`;
+              const agent = yield* Effect.acquireRelease(
+                Effect.promise(() =>
+                  startMockSessionAgent({
+                    boxId,
+                    client: "usa-rs",
+                    publicKey: f.pair.publicKey,
+                    fsRoot: NodePath.join(f.tmp, name),
+                  }),
+                ),
+                (started) => Effect.promise(() => started.close()),
+              );
+              agent.state.bootstrapped = name === "kept";
+              yield* store.upsertBox(
+                makeBoxRow({
+                  boxId,
+                  threadId: `t-${name}`,
+                  worktreePath: `/t3/worktrees/${name}`,
+                  instanceId: `i-${name}`,
+                  privateIp: "172.31.10.20",
+                  directEndpoint: agent.url,
+                  state: "running",
+                  lastActiveAt: nowIso,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                }),
+              );
+              yield* mgr.leasePreviewPorts({ boxId, threadId: `t-${name}` });
+              return agent.state;
+            }),
+          );
+
+          expect(yield* mgr.syncPreviewPorts()).toBe(1);
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(agents.map(({ bootstraps }) => bootstraps)).toEqual([
+            [{ devPortRange: "12000-12001" }],
+            [],
+          ]);
+        }).pipe(Effect.provide(layer));
       }),
   );
 

@@ -106,6 +106,11 @@ import {
   type SessionBoxPricingMode,
 } from "./sessionBoxConfig.ts";
 import {
+  findLostPreviewRoutes,
+  previewPortCapacity,
+  type PreviewRoute,
+} from "./sessionBoxPreviewPorts.ts";
+import {
   exportLocalWorktreeSnapshot,
   isT4LocalSnapshotError,
   isT4LocalSnapshotTooLargeError,
@@ -235,6 +240,9 @@ export interface PreviewProxyDriver {
     readonly previewProxyUrl: string;
     readonly boxId: string;
   }) => Promise<void>;
+  readonly listRoutes: (input: {
+    readonly previewProxyUrl: string;
+  }) => Promise<ReadonlyArray<PreviewRoute>>;
 }
 
 export interface ReadySessionBox {
@@ -642,6 +650,8 @@ export interface T4SessionBoxManagerOptions {
 const BROADCAST_CONCURRENCY = 20;
 const DEFAULTS_SYNC_CONCURRENCY = 4;
 const DEFAULTS_SYNC_RETRY_MS = 5 * 60_000;
+const PREVIEW_PORTS_CONCURRENCY = 8;
+const PREVIEW_PORTS_TELL_TIMEOUT_MS = 15_000;
 const MERGEABLE_SHARED_HOME_PATHS: ReadonlySet<string> = new Set([
   ".config/t4/design-preferences.md",
   ".config/t4/access-notes.md",
@@ -1809,6 +1819,28 @@ function postJsonHttp(url: string, body: unknown, timeoutMs = 10_000): Promise<n
   });
 }
 
+function getJsonHttp(url: string, timeoutMs = 10_000): Promise<unknown> {
+  return new Promise<unknown>((resolve, reject) => {
+    const req = NodeHttp.get(url, { timeout: timeoutMs }, (res) => {
+      const chunks: Array<Buffer> = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", reject);
+      res.on("end", () => {
+        try {
+          if (res.statusCode !== 200) throw new Error(`GET ${url}: HTTP ${res.statusCode}`);
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch (cause) {
+          reject(cause);
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy(new Error(`GET ${url} timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+  });
+}
+
 export const defaultPreviewProxyDriver: PreviewProxyDriver = {
   register: async ({ previewProxyUrl, boxId, privateIp, ports }) => {
     const url = `${previewProxyUrl.replace(/\/$/, "")}/routes/register`;
@@ -1830,6 +1862,10 @@ export const defaultPreviewProxyDriver: PreviewProxyDriver = {
     if (status < 200 || status >= 300) {
       throw new Error(`preview-proxy unregister failed: HTTP ${status}`);
     }
+  },
+  listRoutes: async ({ previewProxyUrl }) => {
+    const body = await getJsonHttp(`${previewProxyUrl.replace(/\/$/, "")}/routes`);
+    return (body as { readonly routes: ReadonlyArray<PreviewRoute> }).routes;
   },
 };
 
@@ -3857,6 +3893,11 @@ export class T4SessionBoxManager extends Context.Service<
     readonly pollCredentialChangesAndBroadcast: () => Effect.Effect<number>;
     /** Sends a changed `/defaults` or `/client` to running boxes; returns how many got something. */
     readonly syncDefaultsToRunningBoxes: () => Effect.Effect<number>;
+    /**
+     * Puts back preview routes the relay lost, and gives running boxes without preview ports a
+     * pair. Returns how many boxes were told their ports.
+     */
+    readonly syncPreviewPorts: () => Effect.Effect<number>;
     readonly syncSharedHomeFromBox: (
       input: SharedHomeSyncInput,
     ) => Effect.Effect<SharedHomeSyncResult, T4SessionBoxError>;
@@ -4034,14 +4075,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   // Per-box locks prevent concurrent start/stop/hibernate/bootstrap races.
   const boxLocks = new Map<string, Semaphore.Semaphore>();
-  const withBoxLock = <A, E, R>(boxId: string, effect: Effect.Effect<A, E, R>) => {
+  const boxLockFor = (boxId: string) => {
     let lock = boxLocks.get(boxId);
     if (lock === undefined) {
       lock = Semaphore.makeUnsafe(1);
       boxLocks.set(boxId, lock);
     }
-    return lock.withPermit(effect);
+    return lock;
   };
+  const withBoxLock = <A, E, R>(boxId: string, effect: Effect.Effect<A, E, R>) =>
+    boxLockFor(boxId).withPermit(effect);
+  /** None, without waiting, while a wake or stop holds the box. */
+  const withBoxLockIfFree = <A, E, R>(boxId: string, effect: Effect.Effect<A, E, R>) =>
+    boxLockFor(boxId).withPermitsIfAvailable(1)(effect);
 
   // Short-held per-box lock for SQLite sessionMetadataJson read-modify-writes (never held across EC2 I/O).
   const boxMetaLocks = new Map<string, Semaphore.Semaphore>();
@@ -4238,6 +4284,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   let lastSeenDefaultsVersion: string | null = null;
   // `key` is the version together with the box's bootstrap count, so a woken box is looked at again.
   const defaultsSyncByBox = new Map<string, { readonly key: string; readonly retryAtMs: number }>();
+
+  // AI-845: the preview ports each running box knows. Empty after a T3 start: all hear theirs again.
+  const previewPortsToldByBox = new Map<string, string>();
+  let lastPreviewPortShortage: string | null = null;
 
   // Bounded base-revision cache for 3-way Markdown merges (`relPath\0sha256` -> text).
   const sharedHomeBaseCache = new Map<string, string>();
@@ -6416,6 +6466,146 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return { ok: true, released } as const;
       }),
     );
+  });
+
+  const tryPreviewPorts = <A>(run: () => Promise<A>, boxId?: string) =>
+    Effect.tryPromise({
+      try: run,
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "preview-ports-sync",
+          ...(boxId !== undefined ? { boxId } : {}),
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    });
+
+  // Under the lease lock, so a pair released meanwhile is never pointed back at its old box.
+  const putBackLostPreviewRoutes = (previewProxyUrl: string) =>
+    previewPortLock.withPermit(
+      Effect.gen(function* () {
+        const routes = yield* tryPreviewPorts(() =>
+          previewProxyDriver.listRoutes({ previewProxyUrl }),
+        );
+        const privateIpByBox = new Map<string, string>();
+        for (const { boxId, privateIp } of yield* store.listByState(["running"])) {
+          if (privateIp !== null) privateIpByBox.set(boxId, privateIp);
+        }
+        const lost = findLostPreviewRoutes(yield* store.listPreviewPorts(), privateIpByBox, routes);
+        // One refused route does not keep the others away.
+        const outcomes = yield* Effect.forEach(
+          lost,
+          (route) =>
+            tryPreviewPorts(
+              () => previewProxyDriver.register({ previewProxyUrl, ...route }),
+              route.boxId,
+            ).pipe(
+              Effect.as(true),
+              Effect.tapError((cause) =>
+                Effect.logWarning("t4 session box did not get its preview routes back", {
+                  boxId: route.boxId,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
+          { concurrency: PREVIEW_PORTS_CONCURRENCY },
+        );
+        const boxes = outcomes.filter(Boolean).length;
+        if (boxes > 0) {
+          yield* Effect.logInfo("t4 session boxes got their lost preview routes back", { boxes });
+        }
+      }),
+    );
+
+  /** False when the box is busy waking or stopping, or its own recovery has to come first. */
+  const tellPreviewPorts = (boxId: string) => {
+    const tell = Effect.gen(function* () {
+      const box = yield* getBoxById(boxId);
+      const target = box === null ? null : targetForRunningBox(box);
+      if (box === null || target === null) return false;
+      const health = yield* tryPreviewPorts(() => agentHealth(target), boxId);
+      // A box that lost its memory needs its whole bootstrap; this part would hide that.
+      if (isHealthUnbootstrapped(health, verifiedBootstrapByBox.get(boxId), box.instanceId)) {
+        return false;
+      }
+      // A box that did not answer keeps its pair, so the next try names the same ports.
+      const { range } = yield* leasePreviewPorts({ boxId, threadId: box.threadId });
+      yield* tryPreviewPorts(
+        () => agentBootstrap(target, { devPortRange: range }, PREVIEW_PORTS_TELL_TIMEOUT_MS),
+        boxId,
+      );
+      previewPortsToldByBox.set(boxId, range);
+      return true;
+    });
+    return withBoxLockIfFree(boxId, tell).pipe(Effect.map(Option.getOrElse(() => false)));
+  };
+
+  const syncPreviewPorts: T4SessionBoxManager["Service"]["syncPreviewPorts"] = Effect.fn(
+    "T4SessionBoxManager.syncPreviewPorts",
+  )(function* () {
+    const cfg = getConfig();
+    const capacity = previewPortCapacity(cfg);
+    if (!cfg.enabled || capacity === null || cfg.previewProxyUrl === null) return 0;
+    yield* putBackLostPreviewRoutes(cfg.previewProxyUrl).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("t4 session box preview routes could not be checked", { cause }),
+      ),
+      Effect.ignore,
+    );
+
+    const running = yield* store
+      .listByState(["running"])
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
+    const leases = yield* store
+      .listPreviewPorts()
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4PreviewPortRow>));
+    const runningIds = new Set(running.map(({ boxId }) => boxId));
+    for (const boxId of previewPortsToldByBox.keys()) {
+      if (!runningIds.has(boxId)) previewPortsToldByBox.delete(boxId);
+    }
+    const leasedByBox = new Map(
+      leases.map(({ boxId, portLo, portHi }) => [boxId, `${portLo}-${portHi}`]),
+    );
+    const withoutPorts = running.filter(({ boxId }) => !leasedByBox.has(boxId));
+    const free = Math.max(0, capacity.pairs - leases.length);
+
+    const tooFew = cfg.maxRunning > capacity.pairs || withoutPorts.length > free;
+    const shortage = tooFew ? `${cfg.maxRunning}:${capacity.range}` : null;
+    if (shortage !== null && shortage !== lastPreviewPortShortage) {
+      yield* Effect.logWarning(
+        "t4 session boxes can outnumber their preview ports; widen T4_SESSION_PREVIEW_PORT_RANGE",
+        { maxRunning: cfg.maxRunning, ...capacity, runningWithoutPorts: withoutPorts.length },
+      );
+    }
+    lastPreviewPortShortage = shortage;
+
+    const untold = running.filter(({ boxId }) => {
+      const leased = leasedByBox.get(boxId);
+      return leased !== undefined && previewPortsToldByBox.get(boxId) !== leased;
+    });
+    const outcomes = yield* Effect.forEach(
+      [...untold, ...withoutPorts.slice(0, free)],
+      ({ boxId }) =>
+        tellPreviewPorts(boxId).pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("t4 session box did not get its preview ports; trying again", {
+              boxId,
+              cause,
+            }),
+          ),
+          Effect.orElseSucceed(() => false),
+        ),
+      { concurrency: PREVIEW_PORTS_CONCURRENCY },
+    );
+    const told = outcomes.filter(Boolean).length;
+    if (told > 0) {
+      yield* Effect.logInfo("t4 session boxes were told their preview ports", {
+        told,
+        hadNone: Math.min(withoutPorts.length, free),
+      });
+    }
+    return told;
   });
 
   const isAnyBoxThreadActive = Effect.fn("T4SessionBoxManager.isAnyBoxThreadActive")(function* (
@@ -9322,6 +9512,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     // ONLY when `GET /fs/stat` reports `exists: false` (restores replacement boxes and ephemeral
     // `/tmp/t3-attachments`, while leaving intact EBS files and unsent local edits untouched).
     bootstrapCompletionsByBox.set(box.boxId, (bootstrapCompletionsByBox.get(box.boxId) ?? 0) + 1);
+    if (existingLease === null) previewPortsToldByBox.delete(box.boxId);
+    else {
+      previewPortsToldByBox.set(box.boxId, `${existingLease.portLo}-${existingLease.portHi}`);
+    }
     consecutiveSecretSyncFailures.delete(box.boxId);
     if (
       preBootstrapRetryVersion !== null &&
@@ -14876,6 +15070,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     broadcastSecretsToRunningBoxes,
     pollCredentialChangesAndBroadcast,
     syncDefaultsToRunningBoxes,
+    syncPreviewPorts,
     syncSharedHomeFromBox,
     syncArtifactFromBox,
     syncPrivateFromBox,

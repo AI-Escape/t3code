@@ -828,6 +828,12 @@ exit 0
         };
         expect(listed.boxes.map((b) => b.boxId)).toEqual(["box-http-1"]);
         expect(listed.ports.map((p) => p.portLo)).toEqual([10420]);
+        const settingsRes = yield* call("GET", "/api/t4/session-boxes?boxes=0");
+        expect(yield* Effect.promise(() => settingsRes.json())).toMatchObject({
+          boxes: [],
+          ports: [],
+          config: { previewPorts: null },
+        });
 
         // 3. Spot reclaim & idle_poweroff detach onto background fibers (202 Accepted) and accept object `detail` payloads.
         const evRes = yield* call("POST", "/api/t4/internal/box-event", {
