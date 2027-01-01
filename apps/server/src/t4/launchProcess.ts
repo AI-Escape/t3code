@@ -15,7 +15,7 @@ import * as LaunchedChild from "../process/launchedChild.ts";
 
 let launch: LaunchedChild.Spawn = LaunchedChild.spawnNative;
 
-/** `LaunchedChild` stops at "exit"; as in Node, "close" follows once all output was read. */
+/** `LaunchedChild` stops at "exit"; "close" follows once all output was read, so read every pipe. */
 const withClose = (child: ReturnType<LaunchedChild.Spawn>, detached: boolean | undefined) => {
   const outputs = [child.stdout, child.stderr].filter((stream) => stream !== null);
   let open = outputs.length + 1;

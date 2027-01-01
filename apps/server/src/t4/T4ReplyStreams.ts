@@ -307,19 +307,24 @@ const nodeStreamSpawner: StreamSpawner = {
         child.on("error", listener);
       },
       kill: (signal) => {
-        if (child.pid !== undefined) {
-          try {
-            process.kill(-child.pid, signal);
-            return;
-          } catch {
-            // Process group may already have exited or not be a group leader; fall back to child.kill.
+        const killGroup = () => {
+          if (child.pid !== undefined) {
+            try {
+              process.kill(-child.pid, signal);
+              return;
+            } catch {
+              // Process group may already have exited or not be a group leader; fall back to child.kill.
+            }
           }
-        }
-        try {
-          child.kill(signal);
-        } catch {
-          // Process already exited.
-        }
+          try {
+            child.kill(signal);
+          } catch {
+            // Process already exited.
+          }
+        };
+        // `child.kill` alone would keep the signal for bash and leave what it started.
+        if (child.pid === undefined) child.once("spawn", killGroup);
+        else killGroup();
       },
     };
   },
