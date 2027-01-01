@@ -81,6 +81,7 @@ export const OrchestratorMcpOnceAfterDelaySchedule = Schema.Struct({
   delayMs: Schema.Int.check(Schema.isGreaterThan(0)).annotate({
     description: "Run once after this many milliseconds, e.g. 7200000 for two hours.",
   }),
+  onlyAtThisTime: Schema.optional(Schema.Boolean),
 });
 
 const OrchestratorMcpSchedule = Schema.Union([
@@ -1004,13 +1005,6 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
       description: "Use `auto` when the bound thread's agent waits in one long turn.",
     }),
   ),
-  /** t4 fork (AI-889): stored on the one-time schedule. */
-  onlyAtThisTime: Schema.optional(
-    Schema.Boolean.annotate({
-      description:
-        "true for a one-time wake whose step is right only at its time, e.g. a reboot or send the user approved for 11:00. Never done late: if it can't run within 10 minutes, the user is asked. Not for checks.",
-    }),
-  ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpScheduleTaskInput = typeof OrchestratorMcpScheduleTaskInput.Type;
@@ -1122,7 +1116,6 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),
   sendMode: OrchestratorMcpScheduleTaskInput.fields.sendMode,
-  onlyAtThisTime: OrchestratorMcpScheduleTaskInput.fields.onlyAtThisTime,
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;

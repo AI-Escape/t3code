@@ -3827,36 +3827,29 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         }),
     );
 
-    it.effect("keeps a wake's own time only for a one-time wake of one thread (AI-889)", () =>
+    it.effect("stores that a wake is right only at its time, if it has a thread (AI-889)", () =>
       Effect.gen(function* () {
-        const runAt = "2027-01-01T19:00:00.000Z";
-        const wake = task({
-          threadId: boundThreadId,
-          schedule: { type: "once", runAt, onlyAtThisTime: true },
-          webhook: undefined,
-        });
+        const schedule = {
+          type: "once",
+          runAt: "2027-01-01T19:00:00.000Z",
+          onlyAtThisTime: true,
+        } as const;
+        const wake = task({ threadId: boundThreadId, schedule, webhook: undefined });
         const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const shell = {
+          ...liveThreadShell(boundThreadId, { runtimeMode: "approval-required" }),
+          projectId,
+        };
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
-          Effect.provide(
-            service(
-              [wake],
-              {
-                ...liveThreadShell(boundThreadId, { runtimeMode: "approval-required" }),
-                projectId,
-              },
-              undefined,
-              wake,
-              undefined,
-              inputs,
-            ),
-          ),
+          Effect.provide(service([wake], shell, undefined, wake, undefined, inputs)),
         );
-        const once = { type: "once", runAt } as const;
-        const wakeInput = { projectId, prompt: "Reboot it", onlyAtThisTime: true } as const;
+        const reboot = { projectId, prompt: "Reboot it", schedule };
+        const inAMinute = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
+        yield* mcp.scheduleTask(supervisedClient, { ...reboot, threadId: boundThreadId });
         yield* mcp.scheduleTask(supervisedClient, {
-          ...wakeInput,
+          ...reboot,
           threadId: boundThreadId,
-          schedule: once,
+          schedule: { type: "once", delayMs: 60_000, onlyAtThisTime: true },
         });
         yield* mcp.updateScheduledTask(supervisedClient, {
           scheduledTaskId: wake.id,
@@ -3864,28 +3857,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         });
         assert.deepEqual(
           (yield* Ref.get(inputs)).map((input) => input.schedule),
-          [
-            { ...once, onlyAtThisTime: true },
-            { ...once, onlyAtThisTime: true },
-          ],
+          [schedule, { ...schedule, runAt: inAMinute }, schedule],
         );
-        const refused = [
-          yield* mcp
-            .scheduleTask(supervisedClient, { ...wakeInput, schedule: once })
-            .pipe(Effect.flip),
-          yield* mcp
-            .updateScheduledTask(supervisedClient, {
-              scheduledTaskId: wake.id,
-              schedule: { type: "interval", everyMs: 3_600_000 },
-              onlyAtThisTime: true,
-            })
-            .pipe(Effect.flip),
-        ];
-        assert.deepEqual(
-          refused.map((error) => error.code),
-          ["invalid_request", "invalid_request"],
-        );
-        assert.lengthOf(yield* Ref.get(inputs), 2);
+        const refused = yield* mcp.scheduleTask(supervisedClient, reboot).pipe(Effect.flip);
+        assert.equal(refused.code, "invalid_request");
+        assert.lengthOf(yield* Ref.get(inputs), 3);
       }),
     );
   });

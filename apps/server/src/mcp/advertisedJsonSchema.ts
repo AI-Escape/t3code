@@ -229,10 +229,15 @@ const scheduleShape = (schema: ToolProperty | undefined): ToolProperty => {
   );
   if (branches.length !== schema.anyOf.length) return schema;
   const types = [...new Set(branches.map((branch) => tagOf(branch, "type")))];
+  // t4 fork: `at` is the same as `runAt`, and the description needs its room.
+  const { runAt: _runAt, ...fields }: JsonObject = Object.assign(
+    {},
+    ...branches.map((branch) => branch.properties),
+  );
   return {
     ...objectShape,
     properties: {
-      ...Object.assign({}, ...branches.map((branch) => branch.properties)),
+      ...fields,
       type: { type: "string", enum: types },
       dedupe: objectShape,
       filters: objectArrayShape,
@@ -316,7 +321,7 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   preview_open:
     "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
   release_queue: "stopWaiting mirrors waitFor.",
-  schedule_task: "For a wake, set schedule.type to 'once' with delayMs. Update by id.",
+  schedule_task: "A wake: schedule.type 'once' with delayMs or at. Update by id.",
   t3_handoff:
     "Send a handoff. Omit to to hand finished work to the release manager (queues PR). With to (even an RM), sends a direct message (done/ask/fyi) without queuing. Use check to find the RM.",
   t3_thread_launch:

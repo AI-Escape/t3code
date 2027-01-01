@@ -73,7 +73,7 @@ const ScheduledTaskOnceSchedule = Schema.Struct({
       (value) => isIsoWithOffset(value) || "Expected an ISO date and time with an offset.",
     ),
   ),
-  // t4 fork (AI-889): right only at `runAt`. Saves that leave it out keep the stored value.
+  // t4 fork (AI-889): never done late. A save that leaves it out keeps the stored value.
   onlyAtThisTime: Schema.optional(Schema.Boolean),
 });
 
@@ -213,12 +213,18 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
 const ScheduledTaskLegacyOnceSchedule = Schema.Struct({
   type: Schema.Literal("once"),
   at: TrimmedNonEmptyString.annotate({ description: "When to run, as an ISO 8601 instant." }),
+  onlyAtThisTime: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "true for a wake whose step is right only at its time, e.g. a reboot or send the user approved for 11:00. Never done late: if it can't run within 10 minutes, the user is asked. Not for checks.",
+    }),
+  ),
 }).pipe(
   Schema.decodeTo(
     ScheduledTaskOnceSchedule,
     SchemaTransformation.transform({
-      decode: ({ at }) => ({ type: "once" as const, runAt: at }),
-      encode: ({ runAt }) => ({ type: "once" as const, at: runAt }),
+      decode: ({ at, ...rest }) => ({ ...rest, runAt: at }),
+      encode: ({ runAt, ...rest }) => ({ ...rest, at: runAt }),
     }),
   ),
 );
