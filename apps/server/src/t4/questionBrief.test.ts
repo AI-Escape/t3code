@@ -24,7 +24,7 @@ import {
   questionBrief,
   type QuestionMessage,
 } from "./questionBrief.ts";
-import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
+import { QUESTION_HELD_NOTE, QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
 
 const SEC = 1_000;
 const MIN = 60_000;
@@ -216,6 +216,14 @@ describe("previousAskAt", () => {
             toolName: "AskUserQuestion",
             output: [{ type: "text", text: QUESTION_POSTED_NOTE }],
             at: askedAt - 2,
+          },
+          // A held Plan card was accepted too (AI-829).
+          {
+            runId: "run-1",
+            status: "failed",
+            toolName: "AskUserQuestion",
+            output: QUESTION_HELD_NOTE,
+            at: askedAt - 3,
           },
         ],
       }),

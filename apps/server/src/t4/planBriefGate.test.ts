@@ -73,7 +73,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import { assembleQuestionBrief } from "./questionBrief.ts";
-import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
+import { QUESTION_HELD_NOTE } from "./questionsAsMessages.ts";
 import { userWords } from "./T4ThreadContext.ts";
 
 const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
@@ -1492,7 +1492,7 @@ fs.writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify(input));
               );
               assert.deepEqual(decision, {
                 behavior: "deny",
-                message: QUESTION_POSTED_NOTE,
+                message: QUESTION_HELD_NOTE,
                 toolUseID: "tool-claude-plan-1",
               });
               // Held in T4PlanBriefHold; NOT emitted immediately!

@@ -225,6 +225,7 @@ import {
 } from "../../provider/Drivers/ClaudeSkills.ts";
 // t4 fork: questionsAsMessages, declineSafetyChecks, planBriefGate.
 import {
+  QUESTION_HELD_NOTE,
   QUESTION_POSTED_NOTE,
   T4_CLAUDE_SEND_TO_USER_INSTRUCTIONS,
   t4QuestionsAsMessages,
@@ -15571,7 +15572,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
                 return {
                   behavior: "deny",
-                  message: QUESTION_POSTED_NOTE,
+                  message: QUESTION_HELD_NOTE,
                   toolUseID: callbackOptions.toolUseID,
                 } satisfies PermissionResult;
               }

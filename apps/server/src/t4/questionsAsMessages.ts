@@ -7,14 +7,28 @@
 export const t4QuestionsAsMessages = (env: NodeJS.ProcessEnv = process.env): boolean =>
   env.T4_CLAUDE_QUESTIONS_AS_MESSAGES?.trim() === "1";
 
-export const QUESTION_POSTED_NOTE =
-  "Your question is posted to the user; their answer will arrive as your next message. " +
+const END_WITH_BRIEF =
   "End your turn now with your reply to them as your final message: everything they decide " +
   "from - what changed, links, screenshots embedded as ![alt](/absolute/path.png). " +
   "If you already posted part of the brief with send_to_user, don't repeat that text. " +
   "Text you write before a tool call can reach them only as a short summary. It replaces any " +
   "earlier question of yours still open, so it must hold every decision still open. Don't ask it " +
   "again in this turn unless it left one out.";
+
+export const QUESTION_POSTED_NOTE =
+  "Your question is posted to the user; their answer will arrive as your next message. " +
+  END_WITH_BRIEF;
+
+/**
+ * AI-829: a USA-RS Plan card is held in memory until its turn ends and the brief is checked
+ * (`planBriefGate.ts`), so a turn that is cut off takes the card with it. Told that it was posted,
+ * a session waited 14 hours for an answer to a card nobody had seen.
+ */
+export const QUESTION_HELD_NOTE =
+  "Your question is posted to the user when this turn ends with its brief, not before; their " +
+  "answer will arrive as your next message. If the turn is cut off first (a restart, a usage " +
+  "limit), the card is lost: when you carry on, it is not open, so ask it again. " +
+  END_WITH_BRIEF;
 
 /**
  * Upstream names a question's subject as a use of send_to_user; with message-mode questions the

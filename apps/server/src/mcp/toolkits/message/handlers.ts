@@ -5,7 +5,8 @@ import * as Option from "effect/Option";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
 import { codexAskGuard } from "../../../t4/codexAskGuard.ts";
-import { QUESTION_POSTED_NOTE } from "../../../t4/questionsAsMessages.ts";
+import { shouldHoldPlanCard } from "../../../t4/planBriefGate.ts";
+import { QUESTION_HELD_NOTE, QUESTION_POSTED_NOTE } from "../../../t4/questionsAsMessages.ts";
 import { questionTexts } from "../../../t4/remote/sessionBoxArtifactLinks.ts";
 import * as T4SessionBoxManager from "../../../t4/remote/T4SessionBoxManager.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -84,7 +85,7 @@ const handlers = {
           shell?.worktreePath,
         );
       }
-      return { message: QUESTION_POSTED_NOTE };
+      return { message: shouldHoldPlanCard(questions) ? QUESTION_HELD_NOTE : QUESTION_POSTED_NOTE };
     }),
   ),
   // t4 fork (AI-561, AI-708): withdraw open message-mode question and secret card(s) without recording an answer (PER-73).
