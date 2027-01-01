@@ -61,6 +61,8 @@
         "src/claude-history-worker.ts!",
         // t4 fork (AI-823): packed on its own, for Session Boxes.
         "src/t4/remote/session-box-checkpoint-worker.ts!",
+        // t4 fork (AI-827): started as a thread by path.
+        "src/t4/usage-store-worker.ts!",
         "scripts/checkpoint-worker-pack.ts",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",

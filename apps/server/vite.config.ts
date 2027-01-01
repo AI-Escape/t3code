@@ -107,7 +107,13 @@ export default mergeConfig(
         ? ["src/bin.ts"]
         : packExecutable
           ? ["src/binMain.ts"]
-          : ["src/bin.ts", "src/claude-history-worker.ts"],
+          : [
+              "src/bin.ts",
+              "src/claude-history-worker.ts",
+              // t4 fork (AI-827): the thread that owns t4-usage.sqlite. A single-file executable
+              // does not have it, and t4 ships none.
+              "src/t4/usage-store-worker.ts",
+            ],
       outDir: packBootstrap ? "dist-exe" : packExecutable ? cliAssetDir : "dist",
       sourcemap: !packExecutable,
       // V8 keeps every loaded module's source resident.

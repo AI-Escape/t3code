@@ -52,12 +52,12 @@ import { listTranscriptFiles, readTranscriptRecords } from "../usage/usageTransc
 import * as T4Store from "./T4Store.ts";
 import {
   migrateJsonUsageCacheInWorker,
-  T4UsageStore,
   USAGE_DB_FILE_NAME,
   type IngestRemoteMode,
   type IngestRemoteResult,
   type UsageFileMeta,
 } from "./T4UsageStore.ts";
+import { T4UsageStoreThread } from "./T4UsageStoreThread.ts";
 
 const LITELLM_RATES_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -1826,6 +1826,18 @@ export class T4UsageMigrationError extends Schema.TaggedError<T4UsageMigrationEr
   { cause: Schema.Defect() },
 ) {}
 
+export class T4UsageStoreError extends Schema.TaggedError<T4UsageStoreError>()(
+  "T4UsageStoreError",
+  { cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "Token usage could not be read or updated.";
+  }
+}
+
+const fromStore = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new T4UsageStoreError({ cause }) });
+
 export interface IngestUsageInput {
   readonly sourceKey: string;
   readonly provider: "claude" | "codex" | "antigravity";
@@ -1838,10 +1850,10 @@ export class T4Usage extends Context.Service<
   {
     readonly readUsage: (
       input: UsageQueryInput,
-    ) => Effect.Effect<T4UsageReport, T4UsageMigrationError>;
+    ) => Effect.Effect<T4UsageReport, T4UsageMigrationError | T4UsageStoreError>;
     readonly ingestUsage: (
       input: IngestUsageInput,
-    ) => Effect.Effect<IngestRemoteResult, T4UsageMigrationError>;
+    ) => Effect.Effect<IngestRemoteResult, T4UsageMigrationError | T4UsageStoreError>;
   }
 >()("t3/t4/T4Usage") {}
 
@@ -1860,7 +1872,7 @@ const make = Effect.gen(function* () {
   const usageDbPath = path.join(config.stateDir, USAGE_DB_FILE_NAME);
   const sharedUpstreamCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
 
-  let usageStore: T4UsageStore | null = null;
+  let usageStore: T4UsageStoreThread | null = null;
   let compactorFiber: Fiber.Fiber<void> | null = null;
   let upstreamSeedChecked = false;
   const antigravityCache = makeAntigravityUsageCache();
@@ -1873,21 +1885,23 @@ const make = Effect.gen(function* () {
       if (fiber !== null) {
         yield* Fiber.interrupt(fiber);
       }
-      usageStore?.close();
+      const openStore = usageStore;
       usageStore = null;
+      if (openStore !== null) yield* Effect.promise(() => openStore.close());
     }),
   );
 
   const maybeStartCompactor = Effect.fn("T4Usage.maybeStartCompactor")(function* (
-    activeStore: T4UsageStore,
+    activeStore: T4UsageStoreThread,
   ) {
-    if (compactorFiber !== null || activeStore.isDedupeCompactionDone()) return;
+    const compactionDone = yield* fromStore(() => activeStore.call("isDedupeCompactionDone"));
+    if (compactorFiber !== null || compactionDone) return;
     compactorFiber = yield* Effect.gen(function* () {
       yield* Effect.sleep(Duration.millis(COMPACT_INITIAL_DELAY_MS));
       while (true) {
         const step = yield* Effect.tryPromise({
           try: (signal) =>
-            activeStore.compactDuplicatesBatchAsync({
+            activeStore.compactDuplicatesBatch({
               maxFiles: COMPACT_BATCH_FILES,
               vacuumPages: COMPACT_VACUUM_PAGES,
               signal,
@@ -1934,7 +1948,10 @@ const make = Effect.gen(function* () {
     string,
     { readonly atMs: number; readonly report: T4UsageReport }
   >();
-  const inflight = new Map<string, Deferred.Deferred<T4UsageReport, T4UsageMigrationError>>();
+  const inflight = new Map<
+    string,
+    Deferred.Deferred<T4UsageReport, T4UsageMigrationError | T4UsageStoreError>
+  >();
 
   const writeAtomic = (filePath: string, contents: string | Iterable<string>) =>
     writeFileStringAtomically({ filePath, contents }).pipe(
@@ -2290,14 +2307,20 @@ const make = Effect.gen(function* () {
               totalTokens: migration.totalTokens.toString(),
             });
           }
-          usageStore = new T4UsageStore(usageDbPath);
         }
-        yield* maybeStartCompactor(usageStore);
+        const activeStore = usageStore ?? new T4UsageStoreThread(usageDbPath);
+        // The first call opens the database. If it cannot, the next one starts from the migration.
+        yield* maybeStartCompactor(activeStore).pipe(
+          Effect.onError(() =>
+            usageStore === null ? Effect.promise(() => activeStore.close()) : Effect.void,
+          ),
+        );
+        usageStore = activeStore;
 
         if (attribution !== undefined && !upstreamSeedChecked) {
+          const isEmpty = yield* fromStore(() => activeStore.call("isEmpty"));
           upstreamSeedChecked = true;
-          if (usageStore.listFiles().length === 0 && NodeFS.existsSync(sharedUpstreamCachePath)) {
-            const activeStore = usageStore;
+          if (isEmpty && NodeFS.existsSync(sharedUpstreamCachePath)) {
             yield* Effect.promise(async () => {
               try {
                 const raw = await NodeFSP.readFile(sharedUpstreamCachePath, "utf8");
@@ -2317,14 +2340,21 @@ const make = Effect.gen(function* () {
                   if (!match.matched) {
                     if (!match.needsCwdProbe) continue;
                     const cwd = await probeCodexRolloutCwd(fp);
-                    activeStore.upsertCwdProbe(fp, entry.size, entry.mtimeMs, cwd, nowIso);
+                    await activeStore.call(
+                      "upsertCwdProbe",
+                      fp,
+                      entry.size,
+                      entry.mtimeMs,
+                      cwd,
+                      nowIso,
+                    );
                     if (!matchWorkspaceRoot(cwd, attribution.workspaceRoots)) continue;
                     cwds.set(fp, cwd);
                   }
                   entries.push([fp, entry]);
                 }
                 if (entries.length > 0) {
-                  activeStore.seedFromCachedFiles(entries, cwds, nowIso);
+                  await activeStore.call("seedFromCachedFiles", entries, cwds, nowIso);
                 }
               } catch {
                 // Best-effort one-time warm seed.
@@ -2332,12 +2362,12 @@ const make = Effect.gen(function* () {
             });
           }
         }
-        return usageStore;
+        return activeStore;
       }),
     );
 
   const syncFileIncremental = async (
-    activeStore: T4UsageStore,
+    activeStore: T4UsageStoreThread,
     existing: UsageFileMeta | undefined,
     filePath: string,
     size: number,
@@ -2373,7 +2403,7 @@ const make = Effect.gen(function* () {
     const parsed = await readTranscriptRecords(filePath, format, resumeFrom);
     if (parsed === null) return;
     if (parsed.resumed && existing) {
-      activeStore.appendFileRecords({
+      await activeStore.call("appendFileRecords", {
         path: filePath,
         provider,
         size,
@@ -2387,7 +2417,7 @@ const make = Effect.gen(function* () {
         nowIso,
       });
     } else {
-      activeStore.replaceFileRecords({
+      await activeStore.call("replaceFileRecords", {
         path: filePath,
         provider,
         size,
@@ -2429,11 +2459,11 @@ const make = Effect.gen(function* () {
       dir: string,
       format: TranscriptUsageFormat<unknown>,
     ) =>
-      Effect.promise(async () => {
+      fromStore(async () => {
         if (!NodeFS.existsSync(dir)) return;
         const listed = await listTranscriptFiles([dir], windowStartMs);
         const existingByPath = new Map(
-          activeStore.listFiles(provider).map((entry) => [entry.path, entry] as const),
+          (await activeStore.listFiles(provider)).map((entry) => [entry.path, entry] as const),
         );
         const targets: Array<{
           path: string;
@@ -2453,7 +2483,14 @@ const make = Effect.gen(function* () {
               cwd = existing.codexCwd;
             } else {
               cwd = await probeCodexRolloutCwd(file.path);
-              activeStore.upsertCwdProbe(file.path, file.size, file.mtimeMs, cwd, nowIso);
+              await activeStore.call(
+                "upsertCwdProbe",
+                file.path,
+                file.size,
+                file.mtimeMs,
+                cwd,
+                nowIso,
+              );
             }
             codexCwd = cwd;
             const rootHit = matchWorkspaceRoot(cwd, attribution.workspaceRoots);
@@ -2502,7 +2539,7 @@ const make = Effect.gen(function* () {
             );
           }
         };
-        // oxlint-disable-next-line effecttsgo/promise-all-in-effect -- fixed worker pool capped at TRANSCRIPT_READ_CONCURRENCY inside Effect.promise.
+        // A fixed pool, capped at TRANSCRIPT_READ_CONCURRENCY.
         await Promise.all(
           Array.from({ length: Math.min(TRANSCRIPT_READ_CONCURRENCY, targets.length) }, worker),
         );
@@ -2522,9 +2559,8 @@ const make = Effect.gen(function* () {
         if (NodeFS.existsSync(conv)) convDirs.add(conv);
       }
       if (convDirs.size === 0) return;
-      const existingByPath = new Map(
-        activeStore.listFiles("antigravity").map((entry) => [entry.path, entry] as const),
-      );
+      const existing = yield* fromStore(() => activeStore.listFiles("antigravity"));
+      const existingByPath = new Map(existing.map((entry) => [entry.path, entry] as const));
       // Read full per-conversation DB history (sinceMs = 0) so a short window query never
       // overwrites older rows in t4-usage.sqlite.
       const result = yield* readAntigravityUsageChanged(
@@ -2547,9 +2583,9 @@ const make = Effect.gen(function* () {
           Effect.succeed({ files: [], emptyFiles: [], skipped: 0, errors: [] }),
         ),
       );
-      yield* Effect.sync(() => {
+      yield* fromStore(async () => {
         for (const file of result.files) {
-          activeStore.replaceFileRecords({
+          await activeStore.call("replaceFileRecords", {
             path: file.path,
             provider: "antigravity",
             size: file.size,
@@ -2569,7 +2605,7 @@ const make = Effect.gen(function* () {
           });
         }
         for (const empty of result.emptyFiles) {
-          activeStore.replaceFileRecords({
+          await activeStore.call("replaceFileRecords", {
             path: empty.path,
             provider: "antigravity",
             size: empty.size,
@@ -2603,11 +2639,11 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    // 3. Read all local-scan + remote-ingest records in the window asynchronously in batches.
+    // 3. Read all local-scan + remote-ingest records in the window, in batches.
     const attributedFiles: AttributedFileRecords[] = [];
     let legacyCwdMatches = 0;
-    const storedFiles = yield* Effect.promise(() =>
-      activeStore.readFilesWithRecordsSinceAsync(windowStartMs),
+    const storedFiles = yield* fromStore(() =>
+      activeStore.readFilesWithRecordsSince(windowStartMs),
     );
     for (const stored of storedFiles) {
       if (stored.records.length === 0) continue;
@@ -2733,7 +2769,10 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const existing = inflight.get(key);
         if (existing) return existing;
-        const created = Deferred.makeUnsafe<T4UsageReport, T4UsageMigrationError>();
+        const created = Deferred.makeUnsafe<
+          T4UsageReport,
+          T4UsageMigrationError | T4UsageStoreError
+        >();
         inflight.set(key, created);
         yield* scanFresh(input, window).pipe(
           Effect.tap((report) =>
@@ -2789,14 +2828,16 @@ const make = Effect.gen(function* () {
     const activeStore = yield* ensureStoreOpen();
     const nowMs = yield* Clock.currentTimeMillis;
     const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-    return activeStore.ingestRemoteRecords({
-      sourceKey: input.sourceKey,
-      provider: input.provider,
-      records: input.records,
-      ...(input.mode !== undefined ? { mode: input.mode } : {}),
-      nowIso,
-      nowMs,
-    });
+    return yield* fromStore(() =>
+      activeStore.call("ingestRemoteRecords", {
+        sourceKey: input.sourceKey,
+        provider: input.provider,
+        records: input.records,
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        nowIso,
+        nowMs,
+      }),
+    );
   });
 
   return T4Usage.of({ readUsage, ingestUsage });

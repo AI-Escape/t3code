@@ -8,6 +8,8 @@ import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- token files and a small state file, read synchronously at process start.
 import * as NodePath from "node:path";
 
+import { isAccountStateWriting, writeAccountState } from "./accountStateFile.ts";
+
 const MAIN_CLAUDE_ACCOUNT = "main";
 /** The Claude provider instance t4 clients run (settings.json `providerInstances.claudeAgent`). */
 export const CLAUDE_INSTANCE_ID = "claudeAgent";
@@ -128,6 +130,7 @@ const readMarks = (value: unknown): Map<string, number> => {
 
 const loadState = (env: NodeJS.ProcessEnv, files: ReadonlyArray<string>): LimitState => {
   const file = statePath(env, files);
+  if (limitState !== null && isAccountStateWriting(file)) return limitState;
   const mtimeMs = fileMtimeMs(file);
   if (limitState !== null && (mtimeMs === null || mtimeMs === loadedMtimeMs)) return limitState;
   loadedMtimeMs = mtimeMs;
@@ -145,25 +148,16 @@ const loadState = (env: NodeJS.ProcessEnv, files: ReadonlyArray<string>): LimitS
 };
 
 const saveState = (env: NodeJS.ProcessEnv, files: ReadonlyArray<string>) => {
-  try {
-    const file = statePath(env, files);
-    NodeFS.writeFileSync(
-      `${file}.tmp`,
-      JSON.stringify(
-        {
-          exhaustedUntil: Object.fromEntries(limitState?.all ?? []),
-          fableExhaustedUntil: Object.fromEntries(limitState?.fable ?? []),
-        },
-        null,
-        2,
-      ),
-      { mode: 0o600 },
-    );
-    NodeFS.renameSync(`${file}.tmp`, file);
-    loadedMtimeMs = fileMtimeMs(file);
-  } catch {
-    // Best effort: the in-memory state still steers this process.
-  }
+  writeAccountState(
+    statePath(env, files),
+    {
+      exhaustedUntil: Object.fromEntries(limitState?.all ?? []),
+      fableExhaustedUntil: Object.fromEntries(limitState?.fable ?? []),
+    },
+    (mtimeMs) => {
+      loadedMtimeMs = mtimeMs;
+    },
+  );
 };
 
 /** Until when `key` can't run `model`: its every-model mark, and Fable's own for a Fable model. */

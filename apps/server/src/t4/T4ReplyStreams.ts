@@ -5,6 +5,7 @@
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -193,20 +194,21 @@ const resolveConfigPaths = (
   return DEFAULT_CONFIG_PATHS;
 };
 
-const fingerprintPath = (filePath: string): string => {
-  try {
-    const lstat = NodeFS.lstatSync(filePath);
-    if (lstat.isSymbolicLink()) {
-      return `symlink:${lstat.mtimeMs}:${NodeFS.readlinkSync(filePath)}`;
+const fingerprintPath = (filePath: string) =>
+  Effect.promise(async () => {
+    try {
+      const lstat = await NodeFSP.lstat(filePath);
+      if (lstat.isSymbolicLink()) {
+        return `symlink:${lstat.mtimeMs}:${await NodeFSP.readlink(filePath)}`;
+      }
+      if (lstat.isFile() && lstat.size <= 4096) {
+        return `file:${lstat.mtimeMs}:${lstat.size}:${await NodeFSP.readFile(filePath, "utf8")}`;
+      }
+      return `stat:${lstat.mtimeMs}:${lstat.size}`;
+    } catch {
+      return "missing";
     }
-    if (lstat.isFile() && lstat.size <= 4096) {
-      return `file:${lstat.mtimeMs}:${lstat.size}:${NodeFS.readFileSync(filePath, "utf8")}`;
-    }
-    return `stat:${lstat.mtimeMs}:${lstat.size}`;
-  } catch {
-    return "missing";
-  }
-};
+  });
 
 const fingerprintConfigFiles = (paths: ReadonlyArray<string>): string =>
   paths
@@ -557,24 +559,24 @@ const make = Effect.fn("t4.T4ReplyStreams.make")(function* (options?: T4ReplyStr
     current.killTimerFiber = killFiber;
   });
 
-  const captureRestartFingerprints = (def: ReplyStreamDef): ReadonlyMap<string, string> => {
+  const captureRestartFingerprints = Effect.fnUntraced(function* (def: ReplyStreamDef) {
     const map = new Map<string, string>();
     for (const path of def.restartOnChange) {
-      map.set(path, fingerprintPath(path));
+      map.set(path, yield* fingerprintPath(path));
     }
     return map;
-  };
+  });
 
-  const restartFingerprintsChanged = (
+  const restartFingerprintsChanged = Effect.fnUntraced(function* (
     def: ReplyStreamDef,
     previous: ReadonlyMap<string, string>,
-  ): boolean => {
+  ) {
     if (def.restartOnChange.length !== previous.size) return true;
     for (const path of def.restartOnChange) {
-      if (previous.get(path) !== fingerprintPath(path)) return true;
+      if (previous.get(path) !== (yield* fingerprintPath(path))) return true;
     }
     return false;
-  };
+  });
 
   const spawnStream = Effect.fnUntraced(function* (isRestart: boolean) {
     if (shuttingDown || activeDef === null) return;
@@ -583,12 +585,14 @@ const make = Effect.fn("t4.T4ReplyStreams.make")(function* (options?: T4ReplyStr
     if (lastEventId === null) {
       lastEventId = yield* loadPersistedCursor(def.name);
     }
+    const restartFingerprints = yield* captureRestartFingerprints(def);
+    const secretsGen = yield* fingerprintPath(secretsGenPath);
+    // Shutdown does not wait for the lock: a process started after it would be left running.
+    if (shuttingDown) return;
     const now = yield* Clock.currentTimeMillis;
     const gen = ++generation;
     const cmd = buildStreamCommand(def, lastEventId);
-    const restartFingerprints = captureRestartFingerprints(def);
     lastSpawnRestartFingerprints = restartFingerprints;
-    const secretsGen = fingerprintPath(secretsGenPath);
     lastSpawnSecretsGen = secretsGen;
     const proc = spawner.spawn(cmd, env);
 
@@ -1162,10 +1166,12 @@ const make = Effect.fn("t4.T4ReplyStreams.make")(function* (options?: T4ReplyStr
           idleSince = null;
 
           if (child !== null) {
-            const secretsChanged = fingerprintPath(secretsGenPath) !== child.secretsGenAtSpawn;
-            const sentinelChanged = restartFingerprintsChanged(
+            const running = child;
+            const secretsChanged =
+              (yield* fingerprintPath(secretsGenPath)) !== running.secretsGenAtSpawn;
+            const sentinelChanged = yield* restartFingerprintsChanged(
               def,
-              child.restartFingerprintsAtSpawn,
+              running.restartFingerprintsAtSpawn,
             );
             if (secretsChanged || sentinelChanged) {
               yield* Effect.logInfo("t4.reply-streams.restarting-on-change", {
@@ -1180,7 +1186,7 @@ const make = Effect.fn("t4.T4ReplyStreams.make")(function* (options?: T4ReplyStr
             }
 
             const heartbeatMs = def.heartbeatTimeoutSeconds * 1_000;
-            const anchor = lastStdoutAt ?? child.spawnedAt;
+            const anchor = lastStdoutAt ?? running.spawnedAt;
             if (now - anchor >= heartbeatMs) {
               lastError = `heartbeat timeout after ${def.heartbeatTimeoutSeconds}s`;
               disconnectedSince ??= now;
@@ -1196,11 +1202,12 @@ const make = Effect.fn("t4.T4ReplyStreams.make")(function* (options?: T4ReplyStr
 
           // Not currently running, >= 1 subscribed watch.
           const secretsChangedWhileStopped =
-            lastSpawnSecretsGen !== null && fingerprintPath(secretsGenPath) !== lastSpawnSecretsGen;
+            lastSpawnSecretsGen !== null &&
+            (yield* fingerprintPath(secretsGenPath)) !== lastSpawnSecretsGen;
           const sentinelChangedWhileStopped =
             def.restartOnChange.length > 0 &&
             lastSpawnRestartFingerprints.size > 0 &&
-            restartFingerprintsChanged(def, lastSpawnRestartFingerprints);
+            (yield* restartFingerprintsChanged(def, lastSpawnRestartFingerprints));
           if (secretsChangedWhileStopped || sentinelChangedWhileStopped) {
             resetBackoffState();
             yield* cancelRespawnTimer;

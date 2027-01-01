@@ -13,6 +13,7 @@ import * as NodePath from "node:path";
 import { ProviderInstanceId, ProviderSessionId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
+import { isAccountStateWriting, writeAccountState } from "./accountStateFile.ts";
 import { connectionBoxId, connectionOnBox } from "./remote/sessionBoxConnection.ts";
 
 const MAIN_CODEX_ACCOUNT = "main";
@@ -331,6 +332,9 @@ const readMarks = (value: unknown): Map<string, number> => {
 const loadState = (env: NodeJS.ProcessEnv): Map<string, number> => {
   const file = statePath(env);
   if (file === null) return new Map();
+  if (stateCache !== null && stateCache.file === file && isAccountStateWriting(file)) {
+    return stateCache.exhaustedUntil;
+  }
   const mtimeMs = fileMtimeMs(file);
   if (stateCache !== null && stateCache.file === file && stateCache.mtimeMs === mtimeMs) {
     return stateCache.exhaustedUntil;
@@ -351,19 +355,11 @@ const loadState = (env: NodeJS.ProcessEnv): Map<string, number> => {
 
 const saveState = (env: NodeJS.ProcessEnv, marks: Map<string, number>) => {
   const file = statePath(env);
-  if (file === null) return;
-  try {
-    NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
-    NodeFS.writeFileSync(
-      `${file}.tmp`,
-      JSON.stringify({ exhaustedUntil: Object.fromEntries(marks) }, null, 2),
-      { mode: 0o600 },
-    );
-    NodeFS.renameSync(`${file}.tmp`, file);
-    stateCache = { file, mtimeMs: fileMtimeMs(file), exhaustedUntil: marks };
-  } catch {
-    // Best effort: in-memory state still steers this process.
-  }
+  const cached = stateCache;
+  if (file === null || cached === null) return;
+  writeAccountState(file, { exhaustedUntil: Object.fromEntries(marks) }, (mtimeMs) => {
+    cached.mtimeMs = mtimeMs;
+  });
 };
 
 const entryHasCredentials = (entry: AccountEntry, env: NodeJS.ProcessEnv): boolean => {

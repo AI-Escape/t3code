@@ -45,6 +45,7 @@ import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
+import { accountStateWritten } from "../../t4/accountStateFile.ts";
 import {
   codexAccountSessionId,
   isCodexAccountExhausted,
@@ -185,10 +186,11 @@ it.effect(
           resetCodexAccountState();
         }),
         () =>
-          Effect.sync(() => {
+          Effect.promise(async () => {
             delete process.env.T4_CODEX_SHARED_HOME;
             delete process.env.T4_CODEX_ACCOUNTS_FILE;
             resetCodexAccountState();
+            await accountStateWritten(NodePath.join(root, "state.json"));
             NodeFS.rmSync(root, { recursive: true, force: true });
           }),
       );

@@ -76,6 +76,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
+import { accountStateWritten } from "./accountStateFile.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
 import { resetCodexAccountState } from "./codexAccounts.ts";
@@ -844,6 +845,7 @@ it.effect(
         vi.unstubAllEnvs();
         resetClaudeAccountState();
         resetResumePace();
+        yield* Effect.promise(() => accountStateWritten(NodePath.join(dir, "state.json")));
         NodeFS.rmSync(dir, { recursive: true, force: true });
       }
     }),

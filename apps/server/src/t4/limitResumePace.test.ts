@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { limitRecoveryCommands } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import type { ProjectionLimitRecoveryCandidate } from "../orchestration-v2/ProjectionStore.ts";
+import { accountStateWritten } from "./accountStateFile.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
 import { markCodexAccountExhausted, resetCodexAccountState } from "./codexAccounts.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
@@ -59,7 +60,7 @@ afterEach(() => {
 });
 
 describe("t4 limit resume pace", () => {
-  it("keeps the oldest stops through a second Claude limit and wakes at the next usable reset", () => {
+  it("keeps the oldest stops through a second Claude limit and wakes at the next usable reset", async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "resume-pace-"));
     try {
       vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
@@ -86,11 +87,12 @@ describe("t4 limit resume pace", () => {
       expect(ready.blockedUntil).toBe(free + MIN);
       expect(resumed(limitRecoveryCommands([fable], true, free + MIN))).toEqual(["thread:f"]);
     } finally {
+      await accountStateWritten(NodePath.join(dir, "state.json"));
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("holds queued Codex retries while every configured Codex account is exhausted", () => {
+  it("holds queued Codex retries while every configured Codex account is exhausted", async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "resume-pace-codex-"));
     try {
       const seatHome = NodePath.join(dir, "fleet-1");
@@ -127,6 +129,7 @@ describe("t4 limit resume pace", () => {
       const ready = limitRecoveryCommands(waiting, true, free);
       expect(resumed(ready)).toEqual(["thread:a", "thread:b"]);
     } finally {
+      await accountStateWritten(NodePath.join(dir, "state.json"));
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
