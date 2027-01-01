@@ -1494,6 +1494,11 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
       coverage: Schema.String,
       omittedItems: NonNegativeInt,
       omittedItemIds: Schema.optional(Schema.Array(TurnItemId)),
+      /**
+       * t4 fork (AI-872): per run of this thread, `[run ordinal, last left-out item ordinal]`.
+       * Records with it list only the newest left-out IDs; older records list every ID.
+       */
+      omittedThrough: Schema.optional(Schema.Array(Schema.Tuple([NonNegativeInt, NonNegativeInt]))),
     }),
   ),
   delivery: Schema.optional(
