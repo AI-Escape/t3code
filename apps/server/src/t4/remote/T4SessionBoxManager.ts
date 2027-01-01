@@ -67,18 +67,28 @@ import {
   type RemoteStdioRetryOptions,
   type SessionBoxTarget,
 } from "./RemoteProcessTransport.ts";
+import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
+import {
+  isExcludedArtifactDir,
+  isUnsafeArtifactSegment,
+  normalizeSafeArtifactRelPath,
+} from "./sessionBoxArtifactRules.ts";
 import { sendChangedFolders, type SessionBoxFolderBundle } from "./sessionBoxDefaultsSync.ts";
 import {
-  collectSafePrivateFiles,
+  ARTIFACTS_FOLDER,
+  artifactsSafeToUnpack,
+  collectSafeFiles,
   isExcludedPrivateDirSegment,
   isUnsafePrivateSegment,
   normalizeSafePrivateRelPath,
-  PRIVATE_PULL_YIELDED,
-  pullPrivateTree,
+  PRIVATE_FOLDER,
+  pullHomeFolders,
+  pullLinkedArtifacts,
+  restoreArtifactFiles,
   restorePrivateFiles,
-  writePrivateFileSync,
-  type SafePrivateFileEntry,
-} from "./sessionBoxPrivateFiles.ts";
+  writeHomeFileSync,
+  type HomeFileEntry,
+} from "./sessionBoxHomeFolders.ts";
 import {
   ensureSessionBoxKeyPair,
   isProjectOptedIn,
@@ -434,8 +444,13 @@ export interface SessionBoxProviderMetadata {
   readonly boxInfraRecovery?: BoxInfraRecoveryMap | null;
   readonly needsOnDemandMigration?: boolean;
   readonly preserveLocalArtifactsOnNextWake?: boolean;
-  /** Every ~/private file on the box was seen on mserv, so its disk may go. */
-  readonly privateCopyVerified?: boolean;
+  /**
+   * Every ~/private and ~/artifacts file on the box was seen on mserv, so its disk may go. Takes the
+   * place of `privateCopyVerified` (AI-818), which said so for ~/private alone and no longer counts.
+   */
+  readonly homeFoldersCopied?: boolean;
+  /** Large ~/artifacts files were still on their way to this disk; the next wake sends the rest. */
+  readonly artifactsRestorePending?: boolean;
   readonly stagedArtifactPaths?: ReadonlyArray<string>;
   readonly stagedNativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
   readonly stagedRequestSecretFiles?: ReadonlyArray<string>;
@@ -608,11 +623,12 @@ export interface T4SessionBoxManagerOptions {
   readonly slotPollIntervalMs?: number;
   readonly maxArtifactsBundleBytes?: number;
   readonly maxPrivateBundleBytes?: number;
+  readonly maxArtifactsRestoreBytes?: number;
   readonly maxBootstrapBodyBytes?: number;
-  /** How long a ~/private pull may go without one finished request. */
-  readonly privatePullTimeoutMs?: number;
+  /** How long a copy of ~/private and ~/artifacts to mserv may go without one finished request. */
+  readonly homePullTimeoutMs?: number;
   /** First wait after a failed stopped-box pull; doubles up to an hour. */
-  readonly privatePullBackoffMs?: number;
+  readonly homePullBackoffMs?: number;
   readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
 }
 
@@ -672,13 +688,21 @@ const MAX_PRIVATE_SYNC_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_PRIVATE_BUNDLE_BYTES = 25 * 1024 * 1024;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP_BODY_RESERVE_BYTES = 16 * 1024 * 1024;
-const DEFAULT_PRIVATE_PULL_NO_PROGRESS_MS = 30_000;
-const PRIVATE_PULL_MAX_MS = 5 * 60_000;
-const SPOT_RECLAIM_PRIVATE_PULL_MAX_MS = 60_000;
-const FORCED_PRIVATE_PULL_MAX_MS = 10_000;
-const DEFAULT_PRIVATE_PULL_BACKOFF_MS = 10 * 60_000;
-const MAX_PRIVATE_PULL_BACKOFF_MS = 60 * 60_000;
-const STOPPED_PRIVATE_PULL_CONCURRENCY = 4;
+const DEFAULT_HOME_PULL_NO_PROGRESS_MS = 30_000;
+// The reasons stored and logged for a failed copy (`private_pull_failed`, `private_sync_unverified`,
+// `spot_reclaim_private_unsynced`, ...) date from AI-818 and now stand for ~/private and ~/artifacts.
+const HOME_PULL_MAX_MS = 5 * 60_000;
+const SPOT_RECLAIM_HOME_PULL_MAX_MS = 60_000;
+const FORCED_HOME_PULL_MAX_MS = 10_000;
+const DEFAULT_HOME_PULL_BACKOFF_MS = 10 * 60_000;
+const MAX_HOME_PULL_BACKOFF_MS = 60 * 60_000;
+const STOPPED_HOME_PULL_CONCURRENCY = 4;
+const LINKED_ARTIFACTS_PULL_MAX_MS = 5 * 60_000;
+const DEFAULT_MAX_ARTIFACTS_RESTORE_BYTES = 1024 ** 3;
+// The box saves its whole list of sent files after each one: about 3 ms at 5,000 files, 14 at 20,000.
+const MAX_ARTIFACTS_RESTORE_FILES = 5_000;
+// Each try packs and throws away an archive of up to the whole budget while a thread waits.
+const ARTIFACTS_BUNDLE_SPLIT_TRIES = 6;
 const PRIVATE_RESTORE_WAIT_MS = 45_000;
 const MAX_PERSISTED_STAGED_ARTIFACTS = 200;
 const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
@@ -2313,7 +2337,8 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
       ...(obj.preserveLocalArtifactsOnNextWake === true
         ? { preserveLocalArtifactsOnNextWake: true }
         : {}),
-      ...(obj.privateCopyVerified === true ? { privateCopyVerified: true } : {}),
+      ...(obj.homeFoldersCopied === true ? { homeFoldersCopied: true } : {}),
+      ...(obj.artifactsRestorePending === true ? { artifactsRestorePending: true } : {}),
       ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
       ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
       ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -2909,85 +2934,9 @@ function collectSafeClientBundleEntries(clientDir: string): SafeClientBundleEntr
   return { fingerprint: hash.digest("hex"), relPaths };
 }
 
-// Parity with t4-session-agent's fs-ops.ts (`isSecretShapedPath`) + secrets-store.ts (`safeUnpackArchive`).
-const ARTIFACT_SECRET_NAME_RE =
-  /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|token|secret|credential|passw(or)?d|private[._-]?key/i;
-
 // Explicit uploads/plaud still block .env and private key material while allowing names like password-reset-ui.png.
 const UPLOAD_FORBIDDEN_BASENAME_RE =
   /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)/i;
-
-const ARTIFACT_EXCLUDED_DIR_SEGMENTS: ReadonlySet<string> = new Set([
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  "t4-secrets",
-  "secrets",
-  "credentials",
-  "node_modules",
-  ".git",
-]);
-
-function isUnsafeArtifactSegment(seg: string): boolean {
-  const trimmed = seg.trim();
-  return (
-    !trimmed ||
-    seg === "." ||
-    seg === ".." ||
-    seg.startsWith(".") ||
-    trimmed.startsWith(".") ||
-    /[\0\r\n]/.test(seg)
-  );
-}
-
-function isExcludedArtifactDir(seg: string, prevSeg: string | undefined): boolean {
-  const trimmedLower = seg.trim().toLowerCase();
-  const rawLower = seg.toLowerCase();
-  if (
-    ARTIFACT_EXCLUDED_DIR_SEGMENTS.has(trimmedLower) ||
-    ARTIFACT_EXCLUDED_DIR_SEGMENTS.has(rawLower)
-  ) {
-    return true;
-  }
-  if ((trimmedLower === "plaud" || rawLower === "plaud") && prevSeg !== undefined) {
-    const prevLower = prevSeg.toLowerCase();
-    return prevLower === "private" || prevSeg.trim().toLowerCase() === "private";
-  }
-  return false;
-}
-
-function isSecretShapedArtifactPath(relPath: string): boolean {
-  if (!relPath || /[\0\r\n]/.test(relPath)) return true;
-  const normalized = relPath.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
-  if (!normalized || normalized.startsWith("/")) return true;
-  const segments = normalized.split("/").filter(Boolean);
-  if (segments.length === 0) return true;
-
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i]!;
-    if (isUnsafeArtifactSegment(seg)) return true;
-    const prev = i > 0 ? segments[i - 1] : undefined;
-    if (i < segments.length - 1 && isExcludedArtifactDir(seg, prev)) return true;
-    if (
-      i === segments.length - 1 &&
-      prev !== undefined &&
-      (seg.trim().toLowerCase() === "plaud" || seg.toLowerCase() === "plaud") &&
-      (prev.toLowerCase() === "private" || prev.trim().toLowerCase() === "private")
-    ) {
-      return true;
-    }
-  }
-
-  const base = segments.at(-1) ?? "";
-  const baseTrimmed = base.trim();
-  return (
-    !baseTrimmed ||
-    base === ".env" ||
-    baseTrimmed === ".env" ||
-    ARTIFACT_SECRET_NAME_RE.test(base) ||
-    ARTIFACT_SECRET_NAME_RE.test(baseTrimmed)
-  );
-}
 
 function classifyControlPlaneArtifactRelPath(normRel: string): ControlPlaneArtifactKind {
   const first = normRel.split("/")[0];
@@ -3044,7 +2993,7 @@ function validateControlPlaneArtifactPath(
   const kind = classifyControlPlaneArtifactRelPath(normRel);
   if (kind === "upload_or_plaud") {
     if (!isSafeUploadOrPlaudArtifactPath(normRel)) return null;
-  } else if (isSecretShapedArtifactPath(normRel)) {
+  } else if (normalizeSafeArtifactRelPath(normRel) === null) {
     return null;
   }
 
@@ -3425,51 +3374,6 @@ export function formatArtifactStagingNotes(result: StageReferencedArtifactsResul
   return `[Session Box artifact staging notice]\n${lines.join("\n")}`;
 }
 
-function collectSafeArtifactRelPaths(artifactsRoot: string, folderName: string): Array<string> {
-  const folderRoot = NodePath.join(artifactsRoot, folderName);
-  try {
-    if (!NodeFS.lstatSync(folderRoot).isDirectory()) return [];
-  } catch {
-    return [];
-  }
-
-  const relPaths: Array<string> = [];
-  const walk = (dir: string, relPrefix: string) => {
-    let entries: Array<NodeFS.Dirent>;
-    try {
-      entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
-        a.name.localeCompare(b.name),
-      );
-    } catch {
-      return;
-    }
-    const parentSeg = relPrefix.replaceAll("\\", "/").split("/").at(-1);
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const name = entry.name;
-      if (isUnsafeArtifactSegment(name)) continue;
-      const rel = `${relPrefix}/${name}`;
-      const full = NodePath.join(dir, name);
-      let st: NodeFS.Stats;
-      try {
-        st = NodeFS.lstatSync(full);
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink()) continue;
-      if (st.isDirectory()) {
-        if (isExcludedArtifactDir(name, parentSeg)) continue;
-        walk(full, rel);
-      } else if (st.isFile() && !isSecretShapedArtifactPath(rel)) {
-        relPaths.push(rel);
-      }
-    }
-  };
-
-  walk(folderRoot, folderName);
-  return relPaths;
-}
-
 function isExcludedDefaultsRelPath(rel: string): boolean {
   return (
     // mserv's Python rewrites these at any time; they would look like a changed folder.
@@ -3678,6 +3582,19 @@ function parseJsonObjectResult(raw: string):
     return { ok: false, reason: "not_object" };
   }
   return { ok: true, value: parsed as Record<string, unknown> };
+}
+
+/**
+ * The disk a box starts on. `checked`: it has not run since all its files were seen on mserv.
+ * `unchecked`: it may hold work mserv lacks, which a bundle must not overwrite.
+ */
+type BootstrapDisk = "new" | "checked" | "unchecked";
+
+/** How many files from the front fit `maxBytes` in a tar even if none of them compresses. */
+function countFittingUncompressed(files: ReadonlyArray<HomeFileEntry>, maxBytes: number): number {
+  let bytes = 0;
+  const end = files.findIndex((file) => (bytes += file.size + 1024) > maxBytes);
+  return end === -1 ? files.length : end;
 }
 
 function persistCollectedMediaFile(
@@ -3981,6 +3898,15 @@ export class T4SessionBoxManager extends Context.Service<
         readonly mode: number;
       },
     ) => Effect.Effect<StageTempToolFileResult>;
+    /**
+     * Copies the ~/artifacts files these texts link to from a running box to mserv, in the
+     * background, so a `/dl/` link opens without waiting for the box to stop.
+     */
+    readonly copyLinkedArtifacts: (
+      threadId: string,
+      texts: ReadonlyArray<string>,
+      worktreePath?: string | null,
+    ) => Effect.Effect<void>;
     readonly collectAndPersistRemoteMedia: (
       threadId: string,
       markdown: string,
@@ -4015,9 +3941,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const slotPollIntervalMs = options.slotPollIntervalMs ?? 500;
   const maxArtifactsBundleBytes = options.maxArtifactsBundleBytes ?? MAX_BUNDLE_BYTES;
   const maxPrivateBundleBytes = options.maxPrivateBundleBytes ?? DEFAULT_MAX_PRIVATE_BUNDLE_BYTES;
+  const maxArtifactsRestoreBytes =
+    options.maxArtifactsRestoreBytes ?? DEFAULT_MAX_ARTIFACTS_RESTORE_BYTES;
   const maxBootstrapBodyBytes = options.maxBootstrapBodyBytes ?? MAX_BOOTSTRAP_BODY_BYTES;
-  const privatePullTimeoutMs = options.privatePullTimeoutMs ?? DEFAULT_PRIVATE_PULL_NO_PROGRESS_MS;
-  const privatePullBackoffMs = options.privatePullBackoffMs ?? DEFAULT_PRIVATE_PULL_BACKOFF_MS;
+  const homePullTimeoutMs = options.homePullTimeoutMs ?? DEFAULT_HOME_PULL_NO_PROGRESS_MS;
+  const homePullBackoffMs = options.homePullBackoffMs ?? DEFAULT_HOME_PULL_BACKOFF_MS;
 
   let cachedKeyPair: SessionBoxKeyPair | null = null;
   const getKeyPair = (): SessionBoxKeyPair => {
@@ -4100,14 +4028,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const activePtysByBox = new Map<string, Set<TrackedRemotePty>>();
   const lastPtyActivityTouchMs = new Map<string, number>();
   const stoppingBoxes = new Set<string>();
-  const privatePullingBoxes = new Set<string>();
-  const stoppedPullSlots = Semaphore.makeUnsafe(STOPPED_PRIVATE_PULL_CONCURRENCY);
+  const homePullingBoxes = new Set<string>();
+  const stoppedPullSlots = Semaphore.makeUnsafe(STOPPED_HOME_PULL_CONCURRENCY);
   const queuedStoppedPulls = new Set<string>();
-  const privatePullRetry = new Map<
+  const homePullRetry = new Map<
     string,
     { readonly failures: number; readonly notBeforeMs: number }
   >();
   const restoringPrivateBoxes = new Set<string>();
+  const restoringArtifactBoxes = new Set<string>();
+  const linkedPullsInFlight = new Set<string>();
   const inFlightWakes = new Map<string, InFlightWake>();
   const wakingBoxCounts = new Map<string, number>();
   const activityWakingBoxCounts = new Map<string, number>();
@@ -4410,7 +4340,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const {
       needsOnDemandMigration: targetNeedsMigration,
       preserveLocalArtifactsOnNextWake: targetPreserveArtifacts,
-      privateCopyVerified: targetPrivateCopyVerified,
+      homeFoldersCopied: targetHomeFoldersCopied,
+      artifactsRestorePending: targetArtifactsRestorePending,
       boxInfraRecovery: targetBoxInfraRecovery,
       ...restTarget
     } = target;
@@ -4437,13 +4368,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         : persisted.preserveLocalArtifactsOnNextWake === true
           ? { preserveLocalArtifactsOnNextWake: true }
           : {}),
-      ...(targetPrivateCopyVerified !== undefined
-        ? targetPrivateCopyVerified
-          ? { privateCopyVerified: true }
+      ...(targetHomeFoldersCopied !== undefined
+        ? targetHomeFoldersCopied
+          ? { homeFoldersCopied: true }
           : {}
-        : persisted.privateCopyVerified === true
-          ? { privateCopyVerified: true }
+        : persisted.homeFoldersCopied === true
+          ? { homeFoldersCopied: true }
           : {}),
+      ...((targetArtifactsRestorePending ?? persisted.artifactsRestorePending) === true
+        ? { artifactsRestorePending: true }
+        : {}),
       ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
         ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
         : {}),
@@ -4458,10 +4392,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     };
   };
 
-  const mergePrivateCopyVerified = (
+  const mergeHomeFolderFlags = (
     currentJson: string | null | undefined,
     primaryThreadId: string,
-    privateCopyVerified: boolean,
+    flags: Pick<SessionBoxProviderMetadata, "homeFoldersCopied" | "artifactsRestorePending">,
   ): string => {
     const persisted = parseSessionMetadataJson(currentJson);
     const cached = sessionMetadataByThread.get(primaryThreadId);
@@ -4478,10 +4412,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       ...(persisted.pendingSpotReclaimResume != null
         ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
         : {}),
-      privateCopyVerified,
+      ...flags,
     });
     return serializeSessionMetadataJson(mergedForDb);
   };
+
+  const mergeHomeFoldersCopied = (
+    currentJson: string | null | undefined,
+    primaryThreadId: string,
+    homeFoldersCopied: boolean,
+  ): string => mergeHomeFolderFlags(currentJson, primaryThreadId, { homeFoldersCopied });
 
   const mergePreserveLocalArtifactsOnNextWake = (
     currentJson: string | null | undefined,
@@ -4682,7 +4622,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ...(persisted.preserveLocalArtifactsOnNextWake === true
               ? { preserveLocalArtifactsOnNextWake: true }
               : {}),
-            ...(persisted.privateCopyVerified === true ? { privateCopyVerified: true } : {}),
+            ...(persisted.homeFoldersCopied === true ? { homeFoldersCopied: true } : {}),
+            ...(persisted.artifactsRestorePending === true
+              ? { artifactsRestorePending: true }
+              : {}),
             ...(nextArtifacts.length > 0 ? { stagedArtifactPaths: nextArtifacts } : {}),
             ...(nextNative.length > 0 ? { stagedNativeAttachments: nextNative } : {}),
             ...(nextRequestSecrets.length > 0
@@ -4738,7 +4681,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ...(persisted.preserveLocalArtifactsOnNextWake === true
             ? { preserveLocalArtifactsOnNextWake: true }
             : {}),
-          ...(persisted.privateCopyVerified === true ? { privateCopyVerified: true } : {}),
+          ...(persisted.homeFoldersCopied === true ? { homeFoldersCopied: true } : {}),
+          ...(persisted.artifactsRestorePending === true ? { artifactsRestorePending: true } : {}),
           ...(persisted.stagedArtifactPaths !== undefined &&
           persisted.stagedArtifactPaths.length > 0
             ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
@@ -4802,10 +4746,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         meta.preserveLocalArtifactsOnNextWake !== undefined
           ? meta.preserveLocalArtifactsOnNextWake === true
           : persisted.preserveLocalArtifactsOnNextWake === true;
-      const privateCopyVerified =
-        meta.privateCopyVerified !== undefined
-          ? meta.privateCopyVerified === true
-          : persisted.privateCopyVerified === true;
+      const homeFoldersCopied =
+        meta.homeFoldersCopied !== undefined
+          ? meta.homeFoldersCopied === true
+          : persisted.homeFoldersCopied === true;
+      const artifactsRestorePending =
+        (meta.artifactsRestorePending ?? persisted.artifactsRestorePending) === true;
       const stagedArtifactPaths =
         meta.stagedArtifactPaths !== undefined
           ? parseStagedArtifactPaths(meta.stagedArtifactPaths)
@@ -4850,7 +4796,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           : {}),
         ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
         ...(preserveLocalArtifactsOnNextWake ? { preserveLocalArtifactsOnNextWake: true } : {}),
-        ...(privateCopyVerified ? { privateCopyVerified: true } : {}),
+        ...(homeFoldersCopied ? { homeFoldersCopied: true } : {}),
+        ...(artifactsRestorePending ? { artifactsRestorePending: true } : {}),
         ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
         ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
         ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -6115,7 +6062,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       });
     }
     const outcome = yield* Effect.sync(() =>
-      writePrivateFileSync(homeDir, normRel, bytes, actualSha, {
+      writeHomeFileSync(PRIVATE_FOLDER, homeDir, normRel, bytes, actualSha, {
         mode: input.mode,
         mtimeMs: input.mtimeMs,
       }),
@@ -6638,54 +6585,73 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return updatedBox;
   });
 
-  const pullPrivateTreeFromBox = Effect.fn("T4SessionBoxManager.pullPrivateTreeFromBox")(function* (
+  /** Copies what mserv lacks of a box's ~/private and ~/artifacts; `ok` is what lets its disk go. */
+  const pullHomeFoldersFromBox = Effect.fn("T4SessionBoxManager.pullHomeFoldersFromBox")(function* (
     box: T4SessionBoxRow,
     target: SessionBoxTarget,
     opts?: { readonly maxMs?: number; readonly shouldYield?: (() => boolean) | undefined },
   ) {
     const startedAt = performance.now();
     const result = yield* Effect.promise((signal) =>
-      pullPrivateTree({
+      pullHomeFolders({
         target,
         homeDir,
-        noProgressMs: privatePullTimeoutMs,
-        maxMs: opts?.maxMs ?? PRIVATE_PULL_MAX_MS,
+        noProgressMs: homePullTimeoutMs,
+        maxMs: opts?.maxMs ?? HOME_PULL_MAX_MS,
         shouldYield: opts?.shouldYield,
         signal,
       }),
     );
-    if (result.pulled > 0) {
-      yield* Effect.logInfo("t4 session box copied ~/private files to mserv", {
-        boxId: box.boxId,
-        files: result.pulled,
-        complete: result.ok,
-        durationMs: Math.round(performance.now() - startedAt),
-      });
+    for (const folder of result.folders) {
+      if (folder.pulled > 0) {
+        yield* Effect.logInfo(`t4 session box copied ~/${folder.folder} files to mserv`, {
+          boxId: box.boxId,
+          files: folder.pulled,
+          complete: folder.failure === null,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      }
+      if (folder.folder !== "artifacts") continue;
+      const noted = {
+        failed: folder.failed,
+        mservKept: folder.mservKept,
+        replaced: folder.replaced,
+        movedAside: folder.movedAside,
+      };
+      if (Object.values(noted).some(({ count }) => count > 0)) {
+        yield* Effect.logWarning("t4 session box ~/artifacts files that differ from mserv's", {
+          boxId: box.boxId,
+          ...noted,
+        });
+      }
+      if (folder.leftOut.count > 0) {
+        yield* Effect.logInfo("t4 session box ~/artifacts names that are never copied", {
+          boxId: box.boxId,
+          ...folder.leftOut,
+        });
+      }
     }
     return result;
   });
 
-  const isPrivatePullBackedOff = (boxId: string, nowMs: number): boolean =>
-    nowMs < (privatePullRetry.get(boxId)?.notBeforeMs ?? 0);
+  const isHomePullBackedOff = (boxId: string, nowMs: number): boolean =>
+    nowMs < (homePullRetry.get(boxId)?.notBeforeMs ?? 0);
 
-  const wakeStoppedBoxAndPullPrivate = Effect.fn(
-    "T4SessionBoxManager.wakeStoppedBoxAndPullPrivate",
+  const wakeStoppedBoxAndPullHomeFolders = Effect.fn(
+    "T4SessionBoxManager.wakeStoppedBoxAndPullHomeFolders",
   )(function* (box: T4SessionBoxRow) {
     const boxInstanceId = box.instanceId;
     if (boxInstanceId === null) {
-      return { ok: true as const, started: false, instanceId: null as string | null, pulled: 0 };
+      return { ok: true as const, started: false, instanceId: null as string | null };
     }
-    if (isPrivatePullBackedOff(box.boxId, yield* Clock.currentTimeMillis)) {
+    if (isHomePullBackedOff(box.boxId, yield* Clock.currentTimeMillis)) {
       return { ok: false as const, started: false, reason: "private_pull_failed" as const };
     }
     // Each failed try started and stopped a machine, so wait longer before the next one.
     const recordFailure = Effect.gen(function* () {
-      const failures = (privatePullRetry.get(box.boxId)?.failures ?? 0) + 1;
-      const waitMs = Math.min(
-        privatePullBackoffMs * 2 ** (failures - 1),
-        MAX_PRIVATE_PULL_BACKOFF_MS,
-      );
-      privatePullRetry.set(box.boxId, {
+      const failures = (homePullRetry.get(box.boxId)?.failures ?? 0) + 1;
+      const waitMs = Math.min(homePullBackoffMs * 2 ** (failures - 1), MAX_HOME_PULL_BACKOFF_MS);
+      homePullRetry.set(box.boxId, {
         failures,
         notBeforeMs: (yield* Clock.currentTimeMillis) + waitMs,
       });
@@ -6708,15 +6674,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }),
       }).pipe(
         Effect.tapError((cause) =>
-          Effect.logWarning("t4 session box best-effort stop after failed ~/private pull failed", {
-            boxId: box.boxId,
-            instanceId,
-            cause,
-          }),
+          Effect.logWarning(
+            "t4 session box best-effort stop after failed home folder copy failed",
+            {
+              boxId: box.boxId,
+              instanceId,
+              cause,
+            },
+          ),
         ),
         Effect.ignore,
       );
-    privatePullingBoxes.add(box.boxId);
+    homePullingBoxes.add(box.boxId);
     return yield* Effect.gen(function* () {
       const startInfo = yield* Effect.tryPromise({
         try: () => awsDriver.start({ boxId: box.boxId, instanceId: boxInstanceId }),
@@ -6729,7 +6698,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }),
       }).pipe(
         Effect.tapError((cause) =>
-          Effect.logWarning("t4 session box failed to start stopped box for ~/private pull", {
+          Effect.logWarning("t4 session box failed to start stopped box to copy its home folders", {
             boxId: box.boxId,
             instanceId: boxInstanceId,
             cause,
@@ -6753,7 +6722,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const tempTarget = buildTarget(tempBox);
       if (tempTarget === null) {
         yield* Effect.logWarning(
-          "t4 session box started stopped box for ~/private pull without endpoint or privateIp",
+          "t4 session box started stopped box to copy its home folders without endpoint or privateIp",
           { boxId: box.boxId, instanceId: startedId },
         );
         yield* stopBestEffort(startedId);
@@ -6773,7 +6742,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         Effect.as(true),
         Effect.tapError((cause) =>
           Effect.logWarning(
-            "t4 session box /health wait failed during stopped-box ~/private pull",
+            "t4 session box /health wait failed before copying a stopped box's home folders",
             {
               boxId: box.boxId,
               instanceId: startedId,
@@ -6789,19 +6758,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
 
       // Never call /bootstrap here: /fs/* works before bootstrap and avoids clobbering disk edits.
-      const pullRes = yield* pullPrivateTreeFromBox(tempBox, tempTarget, {
+      const pullRes = yield* pullHomeFoldersFromBox(tempBox, tempTarget, {
         shouldYield: () => (wakingBoxCounts.get(box.boxId) ?? 0) > 0,
       });
-      if (!pullRes.ok && pullRes.reason === PRIVATE_PULL_YIELDED) {
+      if (!pullRes.ok && pullRes.yielded) {
         // A thread is waiting for this box: hand it over running instead of stopping it first.
-        yield* Effect.logInfo("t4 session box ~/private pull gave way to a waking thread", {
+        yield* Effect.logInfo("t4 session box home folder copy gave way to a waking thread", {
           boxId: box.boxId,
-          files: pullRes.pulled,
+          files: pullRes.folders.reduce((total, folder) => total + folder.pulled, 0),
         });
         return { ok: false as const, started: false, reason: "private_pull_failed" as const };
       }
       if (!pullRes.ok) {
-        yield* Effect.logWarning("t4 session box stopped-box ~/private pull failed", {
+        yield* Effect.logWarning("t4 session box stopped-box home folder copy failed", {
           boxId: box.boxId,
           instanceId: startedId,
           reason: pullRes.reason,
@@ -6810,7 +6779,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return yield* recordFailure;
       }
 
-      privatePullRetry.delete(box.boxId);
+      homePullRetry.delete(box.boxId);
       const verifiedAt = yield* nowIso;
       yield* withBoxMetaLock(
         box.boxId,
@@ -6818,7 +6787,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           const latest = (yield* getBoxById(box.boxId)) ?? box;
           yield* store
             .updateBox(box.boxId, {
-              sessionMetadataJson: mergePrivateCopyVerified(
+              sessionMetadataJson: mergeHomeFoldersCopied(
                 latest.sessionMetadataJson,
                 latest.threadId,
                 true,
@@ -6833,12 +6802,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ok: true as const,
         started: true,
         instanceId: startedId,
-        pulled: pullRes.pulled,
       };
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          privatePullingBoxes.delete(box.boxId);
+          homePullingBoxes.delete(box.boxId);
         }),
       ),
     );
@@ -6890,8 +6858,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
 
       const target = buildTarget(box);
-      let privateCopyVerifiedOnStop = false;
-      let privatePullFailed = false;
+      let homeFoldersCopiedOnStop = false;
+      let homePullFailed = false;
       if (target !== null) {
         if (!opts?.force) {
           const health = yield* Effect.tryPromise({
@@ -6961,15 +6929,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         );
 
         // The box's own word is not enough (it skips large files): compare its files with mserv's.
-        const pullRes = yield* pullPrivateTreeFromBox(box, target, {
+        const pullRes = yield* pullHomeFoldersFromBox(box, target, {
           shouldYield: opts?.force
             ? undefined
             : () => (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0,
         });
-        privateCopyVerifiedOnStop = pullRes.ok;
+        homeFoldersCopiedOnStop = pullRes.ok;
         if (!pullRes.ok) {
-          privatePullFailed = true;
-          yield* Effect.logWarning("t4 session box pre-stop ~/private pull failed", {
+          homePullFailed = true;
+          yield* Effect.logWarning("t4 session box pre-stop home folder copy failed", {
             boxId: box.boxId,
             reason: pullRes.reason,
           });
@@ -7062,7 +7030,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (
         needsOnDemandMigration &&
         verifySnapshotSafeForHibernation(latestAfterExport).safe &&
-        privateCopyVerifiedOnStop
+        homeFoldersCopiedOnStop
       ) {
         const instanceIdToTerminate = instanceIdToStop;
         if (instanceIdToTerminate) {
@@ -7092,7 +7060,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               latestForMeta.threadId,
               false,
             );
-            nextMetaJson = mergePrivateCopyVerified(nextMetaJson, latestForMeta.threadId, true);
+            nextMetaJson = mergeHomeFoldersCopied(nextMetaJson, latestForMeta.threadId, true);
             if (parseSessionMetadataJson(nextMetaJson).preserveLocalArtifactsOnNextWake === true) {
               nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
                 nextMetaJson,
@@ -7140,15 +7108,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         box.boxId,
         Effect.gen(function* () {
           const latestForMeta = (yield* getBoxById(box.boxId)) ?? latestAfterExport;
-          let nextMetaJson = mergePrivateCopyVerified(
+          let nextMetaJson = mergeHomeFoldersCopied(
             latestForMeta.sessionMetadataJson,
             latestForMeta.threadId,
-            privateCopyVerifiedOnStop,
+            homeFoldersCopiedOnStop,
           );
           if (discoveredSpotOnStop) {
             nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latestForMeta.threadId, true);
           }
-          if (privatePullFailed) {
+          if (homePullFailed) {
             nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
               nextMetaJson,
               latestForMeta.threadId,
@@ -7204,7 +7172,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return { ok: true } as const;
       }
       const postStopMeta = parseSessionMetadataJson(current.sessionMetadataJson);
-      if (postStopMeta.privateCopyVerified !== true) {
+      if (postStopMeta.homeFoldersCopied !== true) {
         yield* Effect.logWarning(
           "t4 session box hibernation refused (private_sync_unverified after stop)",
           { boxId: current.boxId, instanceId: current.instanceId },
@@ -7225,10 +7193,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (
       !cameFromRunning &&
       current.instanceId !== null &&
-      parseSessionMetadataJson(current.sessionMetadataJson).privateCopyVerified !== true
+      parseSessionMetadataJson(current.sessionMetadataJson).homeFoldersCopied !== true
     ) {
       // Covers stopped, provisioning, and error boxes with a live/intact EBS volume.
-      const wakePull = yield* wakeStoppedBoxAndPullPrivate(current);
+      const wakePull = yield* wakeStoppedBoxAndPullHomeFolders(current);
       if (!wakePull.ok) {
         return { ok: false, reason: "private_pull_failed" } as const;
       }
@@ -7240,7 +7208,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     if (
       current.instanceId !== null &&
-      parseSessionMetadataJson(current.sessionMetadataJson).privateCopyVerified !== true
+      parseSessionMetadataJson(current.sessionMetadataJson).homeFoldersCopied !== true
     ) {
       return { ok: false, reason: "private_sync_unverified" } as const;
     }
@@ -7339,8 +7307,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             if (!safety.safe) {
               return { ok: false, reason: safety.reason } as const;
             }
-            if (parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified !== true) {
-              const wakePull = yield* wakeStoppedBoxAndPullPrivate(box);
+            if (parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied !== true) {
+              const wakePull = yield* wakeStoppedBoxAndPullHomeFolders(box);
               if (!wakePull.ok) {
                 return { ok: false, reason: "private_pull_failed" } as const;
               }
@@ -7394,21 +7362,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     returnReason: exported.tooLarge
                       ? "snapshot_too_large"
                       : (exported.reason ?? "snapshot_export_failed"),
-                    preservePrivate: false,
+                    preserveHome: false,
                   }
                 : !safety.safe
                   ? {
                       errorText: safety.reason,
                       returnReason: safety.reason,
-                      preservePrivate: false,
+                      preserveHome: false,
                     }
                   : null;
 
               if (failure === null) {
-                const pullRes = yield* pullPrivateTreeFromBox(box, target, {
+                const pullRes = yield* pullHomeFoldersFromBox(box, target, {
                   shouldYield: () => (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0,
                 });
-                if (!pullRes.ok && pullRes.reason === PRIVATE_PULL_YIELDED) {
+                if (!pullRes.ok && pullRes.yielded) {
                   // A thread wrote to this box meanwhile: leave it running for that thread.
                   return { ok: false, reason: "waking" } as const;
                 }
@@ -7420,7 +7388,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       const fresh = (yield* getBoxById(box.boxId)) ?? latest;
                       yield* store
                         .updateBox(box.boxId, {
-                          sessionMetadataJson: mergePrivateCopyVerified(
+                          sessionMetadataJson: mergeHomeFoldersCopied(
                             fresh.sessionMetadataJson,
                             fresh.threadId,
                             true,
@@ -7432,13 +7400,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   );
                 } else {
                   yield* Effect.logWarning(
-                    "t4 session box pre-terminate ~/private pull failed; preserving EBS",
+                    "t4 session box pre-terminate home folder copy failed; preserving EBS",
                     { boxId: box.boxId, reason: pullRes.reason },
                   );
                   failure = {
                     errorText: "private_pull_failed",
                     returnReason: "private_pull_failed",
-                    preservePrivate: true,
+                    preserveHome: true,
                   };
                 }
               }
@@ -7478,12 +7446,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   box.boxId,
                   Effect.gen(function* () {
                     const fresh = (yield* getBoxById(box.boxId)) ?? latest;
-                    let nextMetaJson = mergePrivateCopyVerified(
+                    let nextMetaJson = mergeHomeFoldersCopied(
                       fresh.sessionMetadataJson,
                       fresh.threadId,
                       false,
                     );
-                    if (failure.preservePrivate) {
+                    if (failure.preserveHome) {
                       nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
                         nextMetaJson,
                         fresh.threadId,
@@ -7510,8 +7478,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 catch: () => undefined,
               }).pipe(Effect.orElseSucceed(() => null));
               if (forceHealth !== null && forceHealth.ok) {
-                yield* pullPrivateTreeFromBox(box, target, {
-                  maxMs: FORCED_PRIVATE_PULL_MAX_MS,
+                yield* pullHomeFoldersFromBox(box, target, {
+                  maxMs: FORCED_HOME_PULL_MAX_MS,
                 }).pipe(Effect.ignore);
               }
             }
@@ -7522,11 +7490,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ) {
             // Fail-closed (N2/P1/AI-807): never delete EBS on a running/provisioning box without a verified snapshot & private sync.
             const safety = verifySnapshotSafeForHibernation(box);
-            const privateVerified =
-              parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified === true;
+            const homeFoldersCopied =
+              parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied === true;
             const refusalReason = !safety.safe
               ? safety.reason
-              : !privateVerified
+              : !homeFoldersCopied
                 ? "private_sync_unverified"
                 : null;
             if (refusalReason !== null) {
@@ -7561,7 +7529,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (!opts?.force && box.instanceId !== null) {
             const preTermBox = (yield* getBoxById(box.boxId)) ?? box;
             if (
-              parseSessionMetadataJson(preTermBox.sessionMetadataJson).privateCopyVerified !== true
+              parseSessionMetadataJson(preTermBox.sessionMetadataJson).homeFoldersCopied !== true
             ) {
               return { ok: false, reason: "private_sync_unverified" } as const;
             }
@@ -7671,7 +7639,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
 
   /**
-   * Copies a stopped box's ~/private and hibernates it in the background, a few boxes at a time:
+   * Copies a stopped box's home folders and hibernates it in the background, a few boxes at a time:
    * each one starts its machine, which would hold up the sweep and any thread waiting for a slot.
    */
   const startStoppedPull = Effect.fnUntraced(function* (
@@ -7718,7 +7686,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           skipped.push({ boxId: box.boxId, reason: "waking" });
           continue;
         }
-        if (privatePullingBoxes.has(box.boxId) || queuedStoppedPulls.has(box.boxId)) {
+        if (homePullingBoxes.has(box.boxId) || queuedStoppedPulls.has(box.boxId)) {
           skipped.push({ boxId: box.boxId, reason: "private_pull_in_progress" });
           continue;
         }
@@ -7766,9 +7734,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
         } else if (box.state === "stopped") {
           const stoppedMeta = parseSessionMetadataJson(box.sessionMetadataJson);
-          const needsPrivatePull =
-            box.instanceId !== null && stoppedMeta.privateCopyVerified !== true;
-          const pullBackedOff = needsPrivatePull && isPrivatePullBackedOff(box.boxId, nowMs);
+          const needsHomePull = box.instanceId !== null && stoppedMeta.homeFoldersCopied !== true;
+          const pullBackedOff = needsHomePull && isHomePullBackedOff(box.boxId, nowMs);
           let ghostHandled = false;
           if (
             box.instanceId !== null &&
@@ -7785,7 +7752,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   fresh.state !== "stopped" ||
                   fresh.instanceId === null ||
                   (wakingBoxCounts.get(fresh.boxId) ?? 0) > 0 ||
-                  privatePullingBoxes.has(fresh.boxId)
+                  homePullingBoxes.has(fresh.boxId)
                 ) {
                   return { kind: "none" as const };
                 }
@@ -7812,7 +7779,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 const ec2State = described?.state.trim().toLowerCase() ?? "";
                 if (ec2State === "stopped" && isAwsSpotInstance(described)) {
                   const safety = verifySnapshotSafeForHibernation(fresh);
-                  if (safety.safe && needsPrivatePull) {
+                  if (safety.safe && needsHomePull) {
                     return pullBackedOff
                       ? { kind: "skipped" as const, reason: "private_pull_backoff" }
                       : { kind: "pull" as const, pricingMode: "on-demand" as const };
@@ -7869,10 +7836,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   isAwsSpotInstance(described) || cfg.pricingMode === "on-demand"
                     ? ("on-demand" as const)
                     : undefined;
-                if (safety.safe && needsPrivatePull && !pullBackedOff) {
+                if (safety.safe && needsHomePull && !pullBackedOff) {
                   return { kind: "pull" as const, pricingMode };
                 }
-                if (safety.safe && !needsPrivatePull) {
+                if (safety.safe && !needsHomePull) {
                   const hibOutcome = yield* hibernateBoxUnlocked(
                     fresh,
                     pricingMode !== undefined ? { pricingMode } : undefined,
@@ -7949,7 +7916,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           const stoppedMs = box.stoppedAt ? Date.parse(box.stoppedAt) : Date.parse(box.updatedAt);
           if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) continue;
           const snapshotSafety = verifySnapshotSafeForHibernation(box);
-          if (needsPrivatePull && snapshotSafety.safe) {
+          if (needsHomePull && snapshotSafety.safe) {
             if (!pullBackedOff) yield* startStoppedPull(box.boxId);
             skipped.push({
               boxId: box.boxId,
@@ -8088,13 +8055,94 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }).pipe(Effect.ensuring(leaveWaitQueue));
   });
 
-  const buildArtifactsBundleB64 = async (
+  /**
+   * Packs groups of files, in order, into one archive of at most `maxBytes`. A group that does not
+   * fit is left out whole, or with `split` gives its smallest files that fit.
+   */
+  const packFileGroups = async (input: {
+    readonly root: string;
+    readonly groups: ReadonlyArray<ReadonlyArray<HomeFileEntry>>;
+    readonly maxBytes: number;
+    readonly split: { readonly maxTries: number } | null;
+  }): Promise<{
+    readonly bytes: Buffer | null;
+    readonly keptCount: number;
+    readonly overflow: ReadonlyArray<HomeFileEntry>;
+  }> => {
+    const { root, groups, maxBytes, split } = input;
+    const all = groups.flat();
+    const pack = async (files: ReadonlyArray<HomeFileEntry>): Promise<Buffer | null> => {
+      if (files.length === 0) return null;
+      const listPath = NodePath.join(
+        NodeOS.tmpdir(),
+        `t4-bundle-list-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}.lst`,
+      );
+      try {
+        NodeFS.writeFileSync(listPath, `${files.map((file) => file.rel).join("\0")}\0`, {
+          mode: 0o600,
+        });
+        return await createTarZstOrGz(
+          ["-C", root, "--no-recursion", "--null", "-T", listPath],
+          maxBytes,
+        );
+      } finally {
+        tryRemoveFileSync(listPath);
+      }
+    };
+
+    try {
+      if (maxBytes <= 0) return { bytes: null, keptCount: 0, overflow: all };
+      const everything = await pack(all);
+      if (everything !== null) return { bytes: everything, keptCount: all.length, overflow: [] };
+
+      const kept: Array<HomeFileEntry> = [];
+      const overflow: Array<HomeFileEntry> = [];
+      let bytes: Buffer | null = null;
+      for (const group of groups) {
+        // Everything together was refused just above.
+        const isEverything = kept.length + group.length === all.length;
+        const whole = isEverything ? null : await pack([...kept, ...group]);
+        if (whole !== null) {
+          kept.push(...group);
+          bytes = whole;
+          continue;
+        }
+        if (split === null) {
+          overflow.push(...group);
+          continue;
+        }
+        const smallestFirst = group.toSorted(
+          (a, b) => a.size - b.size || a.rel.localeCompare(b.rel),
+        );
+        let fits = 0;
+        let tooMany = smallestFirst.length;
+        let next = countFittingUncompressed(smallestFirst, maxBytes);
+        for (let tries = 0; tries < split.maxTries && tooMany - fits > 1; tries += 1) {
+          if (next <= fits || next >= tooMany) next = Math.floor((fits + tooMany) / 2);
+          const candidate = await pack([...kept, ...smallestFirst.slice(0, next)]);
+          if (candidate === null) tooMany = next;
+          else {
+            fits = next;
+            bytes = candidate;
+          }
+          next = 0;
+        }
+        kept.push(...smallestFirst.slice(0, fits));
+        overflow.push(...smallestFirst.slice(fits));
+      }
+      return { bytes, keptCount: kept.length, overflow };
+    } catch {
+      return { bytes: null, keptCount: 0, overflow: all };
+    }
+  };
+
+  /** The ~/artifacts files a box's threads work with: review records first, then issue folders. */
+  const collectArtifactGroups = (
     box: T4SessionBoxRow,
     threadIds: ReadonlyArray<string>,
     linkedIssueIds: ReadonlyArray<string>,
-  ): Promise<string | undefined> => {
+  ): ReadonlyArray<ReadonlyArray<HomeFileEntry>> => {
     const artifactsRoot = NodePath.join(homeDir, "artifacts");
-    if (!NodeFS.existsSync(artifactsRoot)) return undefined;
     const cachedGitStatusBranch = parseValidBranchFromGitStatusJson(box.cachedGitStatusJson);
     const issueIds = extractDistinctIssueIds([
       ...linkedIssueIds,
@@ -8153,11 +8201,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     // Priority #0: tiny review-gate mirrors and bounded 2-level proof verdicts always bundle first
     // so an oversized issue folder (>50 MiB video/logs) can never drop review records.
     const priority0Set = new Set<string>();
-    const priority0Paths: Array<string> = [];
-    const pushPriority0 = (rel: string) => {
-      if (!priority0Set.has(rel)) {
-        priority0Set.add(rel);
-        priority0Paths.push(rel);
+    const priority0Files: Array<HomeFileEntry> = [];
+    const pushPriority0 = (file: HomeFileEntry) => {
+      if (!priority0Set.has(file.rel)) {
+        priority0Set.add(file.rel);
+        priority0Files.push(file);
       }
     };
 
@@ -8176,14 +8224,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
       for (const wt of worktreeCandidates) {
         const wtDir = `t4-review-gates/wt-${sha256Hex(wt).slice(0, 16)}`;
-        for (const rel of collectSafeArtifactRelPaths(artifactsRoot, wtDir)) {
-          pushPriority0(rel);
+        for (const file of collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, wtDir)) {
+          pushPriority0(file);
         }
       }
       for (const tid of threadIds) {
         const thDir = `t4-review-gates/th-${sha256Hex(tid).slice(0, 16)}`;
-        for (const rel of collectSafeArtifactRelPaths(artifactsRoot, thDir)) {
-          pushPriority0(rel);
+        for (const file of collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, thDir)) {
+          pushPriority0(file);
         }
       }
     }
@@ -8220,12 +8268,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (!isRealDir(runDirAbs)) continue;
           for (const metaFile of ["review.json", "summary.json"] as const) {
             const rel = `${folderName}/${proofSubdir}/${runEntry.name}/${metaFile}`;
-            if (isSecretShapedArtifactPath(rel)) continue;
+            if (normalizeSafeArtifactRelPath(rel) === null) continue;
             const fileAbs = NodePath.join(runDirAbs, metaFile);
             try {
               const st = NodeFS.lstatSync(fileAbs);
               if (!st.isSymbolicLink() && st.isFile()) {
-                pushPriority0(rel);
+                pushPriority0({ rel, size: st.size });
               }
             } catch {
               // Metadata file absent or unreadable.
@@ -8235,73 +8283,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
     }
 
-    const folderRelPathGroups: Array<ReadonlyArray<string>> = [];
-    if (priority0Paths.length > 0) {
-      folderRelPathGroups.push(priority0Paths);
-    }
+    const groups: Array<ReadonlyArray<HomeFileEntry>> = [priority0Files];
     for (const folderName of orderedIssueFolders) {
-      const relPaths = collectSafeArtifactRelPaths(artifactsRoot, folderName).filter(
-        (rel) => !priority0Set.has(rel),
+      groups.push(
+        collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, folderName).filter(
+          (file) => !priority0Set.has(file.rel),
+        ),
       );
-      if (relPaths.length > 0) {
-        folderRelPathGroups.push(relPaths);
-      }
     }
-    if (folderRelPathGroups.length === 0) return undefined;
-
-    const bundleGroups = async (
-      groups: ReadonlyArray<ReadonlyArray<string>>,
-    ): Promise<Buffer | null> => {
-      const relPaths = groups.flat();
-      if (relPaths.length === 0) return null;
-      const tmpListPath = NodePath.join(
-        NodeOS.tmpdir(),
-        `t4-artifacts-list-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}.lst`,
-      );
-      try {
-        NodeFS.writeFileSync(tmpListPath, `${relPaths.join("\0")}\0`, { mode: 0o600 });
-        return await createTarZstOrGz(
-          ["-C", artifactsRoot, "--no-recursion", "--null", "-T", tmpListPath],
-          maxArtifactsBundleBytes,
-        );
-      } finally {
-        try {
-          NodeFS.unlinkSync(tmpListPath);
-        } catch {
-          // Temp list file already removed or never created.
-        }
-      }
-    };
-
-    try {
-      const allBytes = await bundleGroups(folderRelPathGroups);
-      if (allBytes !== null) {
-        return allBytes.toString("base64");
-      }
-      if (folderRelPathGroups.length <= 1) return undefined;
-      // Combined archive exceeded the cap: greedily add folders in priority order, skipping any
-      // folder that pushes the archive over budget so smaller folders behind it still hydrate.
-      const keptGroups: Array<ReadonlyArray<string>> = [];
-      let bestBytes: Buffer | null = null;
-      for (let i = 0; i < folderRelPathGroups.length; i += 1) {
-        if (keptGroups.length === i && i === folderRelPathGroups.length - 1) break;
-        const group = folderRelPathGroups[i]!;
-        const candidateBytes = await bundleGroups([...keptGroups, group]);
-        if (candidateBytes !== null) {
-          keptGroups.push(group);
-          bestBytes = candidateBytes;
-        }
-      }
-      return bestBytes !== null ? bestBytes.toString("base64") : undefined;
-    } catch {
-      return undefined;
-    }
+    return groups.filter((group) => group.length > 0);
   };
 
-  const collectArtifactsBundleB64 = Effect.fn("T4SessionBoxManager.collectArtifactsBundleB64")(
+  const collectArtifactGroupsForBox = Effect.fn("T4SessionBoxManager.collectArtifactGroupsForBox")(
     function* (box: T4SessionBoxRow) {
-      const artifactsRoot = NodePath.join(homeDir, "artifacts");
-      if (!NodeFS.existsSync(artifactsRoot)) return undefined;
+      if (!NodeFS.existsSync(NodePath.join(homeDir, "artifacts"))) return [];
       const threadIds = [
         ...new Set(
           [box.threadId, ...parseAttachedThreadsJson(box.attachedThreadsJson)]
@@ -8312,9 +8307,57 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const linkedIssueIds = yield* store
         .listLinkedIssuesForThreads(threadIds)
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
-      return yield* Effect.promise(() => buildArtifactsBundleB64(box, threadIds, linkedIssueIds));
+      return yield* Effect.sync(() => collectArtifactGroups(box, threadIds, linkedIssueIds));
     },
   );
+
+  /**
+   * A new disk gets the smallest files of a folder over the budget, and the rest (`overflow`) after
+   * bootstrap. An existing disk still has its own copies, so a folder that does not fit is left out.
+   */
+  const collectArtifactsBundle = Effect.fn("T4SessionBoxManager.collectArtifactsBundle")(function* (
+    box: T4SessionBoxRow,
+    target: SessionBoxTarget,
+    disk: BootstrapDisk,
+  ) {
+    let groups = yield* collectArtifactGroupsForBox(box);
+    if (disk === "unchecked" && groups.length > 0) {
+      const safe = yield* Effect.tryPromise({
+        try: (signal) => artifactsSafeToUnpack({ target, files: groups.flat(), signal }),
+        catch: (cause) =>
+          new T4SessionBoxError({
+            operation: "bootstrap-artifacts-list",
+            boxId: box.boxId,
+            reason: cause instanceof Error ? cause.message : String(cause),
+            cause,
+          }),
+      }).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning(
+            "t4 session box could not list its ~/artifacts before a wake; its own files stay as they are",
+            { boxId: box.boxId, cause },
+          ),
+        ),
+        Effect.orElseSucceed(() => new Set<string>()),
+      );
+      groups = groups
+        .map((group) => group.filter((file) => safe.has(file.rel)))
+        .filter((group) => group.length > 0);
+    }
+    if (groups.length === 0) return { bundleB64: undefined, overflow: [] };
+    const packed = yield* Effect.promise(() =>
+      packFileGroups({
+        root: NodePath.join(homeDir, "artifacts"),
+        groups,
+        maxBytes: maxArtifactsBundleBytes,
+        split: disk === "new" ? { maxTries: ARTIFACTS_BUNDLE_SPLIT_TRIES } : null,
+      }),
+    );
+    return {
+      bundleB64: packed.bytes?.toString("base64"),
+      overflow: disk === "new" ? packed.overflow : [],
+    };
+  });
 
   const buildPrivateBundleB64 = async (
     box: T4SessionBoxRow,
@@ -8357,7 +8400,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
 
     const dirsByUpperIssueId = new Map<string, Array<string>>();
-    const rootFilesByUpperIssueId = new Map<string, Array<SafePrivateFileEntry>>();
+    const rootFilesByUpperIssueId = new Map<string, Array<HomeFileEntry>>();
     for (const entry of rootEntries) {
       if (entry.isSymbolicLink() || isUnsafePrivateSegment(entry.name)) continue;
       const full = NodePath.join(privateRoot, entry.name);
@@ -8383,16 +8426,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (!issueIdSet.has(upperKey)) continue;
         if (normalizeSafePrivateRelPath(entry.name) === null) continue;
         const bucket = rootFilesByUpperIssueId.get(upperKey);
-        const item: SafePrivateFileEntry = { rel: entry.name, size: st.size };
+        const item: HomeFileEntry = { rel: entry.name, size: st.size };
         if (bucket === undefined) rootFilesByUpperIssueId.set(upperKey, [item]);
         else bucket.push(item);
       }
     }
 
-    interface PrivateBundleGroup {
-      readonly files: ReadonlyArray<SafePrivateFileEntry>;
-    }
-    const groups: Array<PrivateBundleGroup> = [];
+    const groups: Array<ReadonlyArray<HomeFileEntry>> = [];
     const seenFolders = new Set<string>();
     for (const issueId of issueIds) {
       const upper = issueId.toUpperCase();
@@ -8406,128 +8446,30 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         for (const folderName of sortedFolders) {
           if (seenFolders.has(folderName)) continue;
           seenFolders.add(folderName);
-          const files = collectSafePrivateFiles(privateRoot, folderName);
-          if (files.length > 0) {
-            groups.push({ files });
-          }
+          const files = collectSafeFiles(PRIVATE_FOLDER, privateRoot, folderName);
+          if (files.length > 0) groups.push(files);
         }
       }
       const rootFiles = rootFilesByUpperIssueId.get(upper);
       if (rootFiles !== undefined && rootFiles.length > 0) {
-        const sortedRootFiles = rootFiles.toSorted((a, b) => a.rel.localeCompare(b.rel));
-        groups.push({ files: sortedRootFiles });
+        groups.push(rootFiles.toSorted((a, b) => a.rel.localeCompare(b.rel)));
       }
     }
 
     if (groups.length === 0) {
       return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
-    if (maxBytes <= 0) {
-      return {
-        bundleB64: undefined,
-        overflow: groups.flatMap((g) => g.files.map((f) => f.rel)),
-        keptCount: 0,
-      };
-    }
-
-    const bundlePaths = async (relPaths: ReadonlyArray<string>): Promise<Buffer | null> => {
-      if (relPaths.length === 0) return null;
-      const tmpListPath = NodePath.join(
-        NodeOS.tmpdir(),
-        `t4-private-list-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}.lst`,
-      );
-      try {
-        NodeFS.writeFileSync(tmpListPath, `${relPaths.join("\0")}\0`, { mode: 0o600 });
-        return await createTarZstOrGz(
-          ["-C", privateRoot, "--no-recursion", "--null", "-T", tmpListPath],
-          maxBytes,
-        );
-      } finally {
-        try {
-          NodeFS.unlinkSync(tmpListPath);
-        } catch {
-          // Temp list file already removed or never created.
-        }
-      }
+    const packed = await packFileGroups({
+      root: privateRoot,
+      groups,
+      maxBytes,
+      split: { maxTries: Number.POSITIVE_INFINITY },
+    });
+    return {
+      bundleB64: packed.bytes?.toString("base64"),
+      overflow: packed.overflow.map((file) => file.rel),
+      keptCount: packed.keptCount,
     };
-
-    try {
-      const allRelPaths = groups.flatMap((g) => g.files.map((f) => f.rel));
-      const allBytes = await bundlePaths(allRelPaths);
-      if (allBytes !== null) {
-        return {
-          bundleB64: allBytes.toString("base64"),
-          overflow: [],
-          keptCount: allRelPaths.length,
-        };
-      }
-
-      const keptPaths: Array<string> = [];
-      let bestBytes: Buffer | null = null;
-      const overflow: Array<string> = [];
-
-      for (let gi = 0; gi < groups.length; gi += 1) {
-        const group = groups[gi]!;
-        const groupRelPaths = group.files.map((f) => f.rel);
-        // Single-group overflow was already tested in the allRelPaths fast path above.
-        const whole =
-          groups.length === 1 && gi === 0
-            ? null
-            : await bundlePaths([...keptPaths, ...groupRelPaths]);
-        if (whole !== null) {
-          keptPaths.push(...groupRelPaths);
-          bestBytes = whole;
-          continue;
-        }
-
-        // Folder/group exceeded remaining budget: pack its eligible files smallest-first so
-        // small working files/backups still hydrate beside oversized artifacts/copies.
-        const sortedFiles = group.files.toSorted(
-          (a, b) => a.size - b.size || a.rel.localeCompare(b.rel),
-        );
-        let lo = 1;
-        let hi = sortedFiles.length - 1;
-        let bestK = 0;
-        let bestCandidate: Buffer | null = null;
-        while (lo <= hi) {
-          const mid = Math.floor((lo + hi) / 2);
-          const candidate = await bundlePaths([
-            ...keptPaths,
-            ...sortedFiles.slice(0, mid).map((f) => f.rel),
-          ]);
-          if (candidate !== null) {
-            bestK = mid;
-            bestCandidate = candidate;
-            lo = mid + 1;
-          } else {
-            hi = mid - 1;
-          }
-        }
-        if (bestK > 0 && bestCandidate !== null) {
-          for (let i = 0; i < bestK; i += 1) {
-            keptPaths.push(sortedFiles[i]!.rel);
-          }
-          bestBytes = bestCandidate;
-          for (let i = bestK; i < sortedFiles.length; i += 1) {
-            overflow.push(sortedFiles[i]!.rel);
-          }
-        } else {
-          overflow.push(...groupRelPaths);
-        }
-      }
-
-      return {
-        bundleB64: bestBytes !== null ? bestBytes.toString("base64") : undefined,
-        overflow,
-        keptCount: keptPaths.length,
-      };
-    } catch {
-      return {
-        bundleB64: undefined,
-        overflow: groups.flatMap((g) => g.files.map((f) => f.rel)),
-        keptCount: 0,
-      };
-    }
   };
 
   const collectPrivateBundleB64 = Effect.fn("T4SessionBoxManager.collectPrivateBundleB64")(
@@ -8604,6 +8546,83 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       Effect.ensuring(Effect.sync(() => restoringPrivateBoxes.delete(box.boxId))),
     );
   });
+
+  const setArtifactsRestorePending = (boxId: string, artifactsRestorePending: boolean) =>
+    withBoxMetaLock(
+      boxId,
+      Effect.gen(function* () {
+        const latest = yield* getBoxById(boxId);
+        if (latest === null || latest.state === "terminated") return;
+        const meta = parseSessionMetadataJson(latest.sessionMetadataJson);
+        if ((meta.artifactsRestorePending === true) === artifactsRestorePending) return;
+        yield* store
+          .updateBox(boxId, {
+            sessionMetadataJson: mergeHomeFolderFlags(latest.sessionMetadataJson, latest.threadId, {
+              artifactsRestorePending,
+            }),
+            updatedAt: yield* nowIso,
+          })
+          .pipe(Effect.ignore);
+      }),
+    );
+
+  /**
+   * Sends the ~/artifacts files a new disk's bundle had no room for. The pending mark stays until
+   * all of them arrived, so a box that stops first gets the rest when it wakes.
+   */
+  const restoreArtifactOverflow = Effect.fn("T4SessionBoxManager.restoreArtifactOverflow")(
+    function* (
+      box: T4SessionBoxRow,
+      target: SessionBoxTarget,
+      files: ReadonlyArray<HomeFileEntry>,
+    ) {
+      if (restoringArtifactBoxes.has(box.boxId)) return;
+      restoringArtifactBoxes.add(box.boxId);
+      const startedAt = performance.now();
+      yield* Effect.tryPromise({
+        try: (signal) =>
+          restoreArtifactFiles({
+            target,
+            homeDir,
+            files,
+            maxBytes: maxArtifactsRestoreBytes,
+            maxFiles: MAX_ARTIFACTS_RESTORE_FILES,
+            shouldStop: () => stoppingBoxes.has(box.boxId),
+            signal,
+          }),
+        catch: (cause) =>
+          new T4SessionBoxError({
+            operation: "artifacts-restore",
+            boxId: box.boxId,
+            reason: cause instanceof Error ? cause.message : String(cause),
+            cause,
+          }),
+      }).pipe(
+        Effect.tap((result) =>
+          Effect.gen(function* () {
+            const incomplete = result.failed.count > 0 || result.leftBehind > 0;
+            yield* (incomplete ? Effect.logWarning : Effect.logInfo)(
+              "t4 session box restored large ~/artifacts files",
+              {
+                boxId: box.boxId,
+                ...result,
+                durationMs: Math.round(performance.now() - startedAt),
+              },
+            );
+            if (result.failed.count === 0) yield* setArtifactsRestorePending(box.boxId, false);
+          }),
+        ),
+        Effect.tapError((cause) =>
+          Effect.logWarning(
+            "t4 session box stopped restoring large ~/artifacts files; the next wake carries on",
+            { boxId: box.boxId, files: files.length, cause },
+          ),
+        ),
+        Effect.ignore,
+        Effect.ensuring(Effect.sync(() => restoringArtifactBoxes.delete(box.boxId))),
+      );
+    },
+  );
 
   const collectDefaultsBundle = async (): Promise<{
     readonly defaultsBundleB64: string;
@@ -8770,8 +8789,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     target: SessionBoxTarget,
     opts: {
       readonly hydrateSnapshot: boolean;
+      readonly disk: BootstrapDisk;
       readonly includeArtifactsBundle?: boolean;
-      readonly includePrivateBundle?: boolean;
     },
   ) {
     const cfg = getConfig();
@@ -8799,8 +8818,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       snapshotB64 = bytes.toString("base64");
     }
 
-    const artifactsBundleB64 =
-      opts.includeArtifactsBundle !== false ? yield* collectArtifactsBundleB64(box) : undefined;
+    const artifactsBundle =
+      opts.includeArtifactsBundle !== false
+        ? yield* collectArtifactsBundle(box, target, opts.disk)
+        : { bundleB64: undefined, overflow: [] };
+    const artifactsBundleB64 = artifactsBundle.bundleB64;
     const defaultsBundle = yield* Effect.promise(() => collectDefaultsBundle());
     const clientBundleOutcome = yield* Effect.promise(() => buildClientBundle());
     let clientBundleB64: string | null = null;
@@ -8815,7 +8837,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
     let privateBundleB64: string | undefined;
     let privateOverflow: ReadonlyArray<string> = [];
-    if (opts.includeArtifactsBundle !== false && opts.includePrivateBundle !== false) {
+    if (opts.includeArtifactsBundle !== false && opts.disk !== "unchecked") {
       const otherBundlesB64Bytes =
         (snapshotB64 !== undefined ? Buffer.byteLength(snapshotB64, "utf8") : 0) +
         (artifactsBundleB64 !== undefined ? Buffer.byteLength(artifactsBundleB64, "utf8") : 0) +
@@ -9100,12 +9122,32 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       verifiedBootstrapByBox.delete(box.boxId);
     }
 
-    if (privateOverflow.length > 0) {
-      // Usually done before the thread starts; a very large folder keeps arriving while it works.
-      const restore = yield* restorePrivateOverflow(box, target, privateOverflow).pipe(
+    const isRestoreUnfinished =
+      opts.disk !== "new" && preBootstrapMeta.artifactsRestorePending === true;
+    if (opts.disk === "new" && opts.includeArtifactsBundle !== false) {
+      yield* setArtifactsRestorePending(box.boxId, artifactsBundle.overflow.length > 0);
+    }
+    const privateRestore =
+      privateOverflow.length > 0
+        ? yield* restorePrivateOverflow(box, target, privateOverflow).pipe(
+            Effect.forkIn(managerScope),
+          )
+        : null;
+    if (artifactsBundle.overflow.length > 0 || isRestoreUnfinished) {
+      // After ~/private, which the thread waits for.
+      yield* (privateRestore !== null ? Fiber.await(privateRestore) : Effect.void).pipe(
+        Effect.andThen(
+          isRestoreUnfinished
+            ? collectArtifactGroupsForBox(box).pipe(Effect.map((groups) => groups.flat()))
+            : Effect.succeed(artifactsBundle.overflow),
+        ),
+        Effect.flatMap((files) => restoreArtifactOverflow(box, target, files)),
         Effect.forkIn(managerScope),
       );
-      yield* Fiber.join(restore).pipe(Effect.timeoutOption(PRIVATE_RESTORE_WAIT_MS));
+    }
+    if (privateRestore !== null) {
+      // Usually done before the thread starts; a very large folder keeps arriving while it works.
+      yield* Fiber.join(privateRestore).pipe(Effect.timeoutOption(PRIVATE_RESTORE_WAIT_MS));
     }
   });
 
@@ -9122,22 +9164,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return box.projectId.trim() || cfg.client;
   };
 
-  const clearPrivateCopyVerifiedIfSet = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
-    if (parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified !== true) {
+  const clearHomeFoldersCopiedIfSet = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
+    if (parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied !== true) {
       return box;
     }
     return yield* withBoxMetaLock(
       box.boxId,
       Effect.gen(function* () {
         const latest = (yield* getBoxById(box.boxId)) ?? box;
-        if (parseSessionMetadataJson(latest.sessionMetadataJson).privateCopyVerified !== true) {
+        if (parseSessionMetadataJson(latest.sessionMetadataJson).homeFoldersCopied !== true) {
           return latest;
         }
         const now = yield* nowIso;
         return (
           (yield* store
             .updateBox(box.boxId, {
-              sessionMetadataJson: mergePrivateCopyVerified(
+              sessionMetadataJson: mergeHomeFoldersCopied(
                 latest.sessionMetadataJson,
                 latest.threadId,
                 false,
@@ -9275,7 +9317,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   yield* touchActivity(box.boxId);
                   entry.touchedActivity = true;
                 }
-                const fresh = yield* clearPrivateCopyVerifiedIfSet(
+                const fresh = yield* clearHomeFoldersCopiedIfSet(
                   (yield* getBoxById(box.boxId)) ?? box,
                 );
                 return { kind: "ready" as const, value: { box: fresh, target } };
@@ -9317,7 +9359,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       yield* touchActivity(box.boxId);
                       entry.touchedActivity = true;
                     }
-                    const fresh = yield* clearPrivateCopyVerifiedIfSet(
+                    const fresh = yield* clearHomeFoldersCopiedIfSet(
                       (yield* getBoxById(box.boxId)) ?? box,
                     );
                     return { kind: "ready" as const, value: { box: fresh, target } };
@@ -9368,13 +9410,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   }
                   yield* bootstrapTarget(box, target, {
                     hydrateSnapshot: false,
+                    disk: "unchecked",
                     includeArtifactsBundle: false,
                   });
                   if (entry.touchesActivity) {
                     yield* touchActivity(box.boxId);
                     entry.touchedActivity = true;
                   }
-                  const fresh = yield* clearPrivateCopyVerifiedIfSet(
+                  const fresh = yield* clearHomeFoldersCopiedIfSet(
                     (yield* getBoxById(box.boxId)) ?? box,
                   );
                   return { kind: "ready" as const, value: { box: fresh, target } };
@@ -9506,8 +9549,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               box.error === "spot_reclaim_private_unsynced" ||
               parseSessionMetadataJson(box.sessionMetadataJson).preserveLocalArtifactsOnNextWake ===
                 true;
-            const initialPrivateCopyVerified =
-              parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified === true;
+            const initialHomeFoldersCopied =
+              parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied === true;
             const withPreservedFailClosedError = (message: string): string =>
               previousFailClosedError !== null ? `${previousFailClosedError}: ${message}` : message;
             let updated: T4SessionBoxRow = (yield* getBoxById(box.boxId)) ?? box;
@@ -9705,9 +9748,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   const instanceAlreadyGone = isEc2GoneState(wakeEc2State);
                   if (isAwsSpotInstance(wakeDescribed) || instanceAlreadyGone) {
                     const safety = verifySnapshotSafeForHibernation(box);
-                    const privateVerified =
-                      parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified ===
-                      true;
+                    const homeFoldersCopied =
+                      parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied === true;
                     const canRecoverGoneArtifactsOnly =
                       instanceAlreadyGone &&
                       !safety.safe &&
@@ -9715,7 +9757,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       verifySnapshotSafeForHibernation({ ...box, error: null }).safe;
                     const canRetireStoppedInstance = instanceAlreadyGone
                       ? safety.safe || canRecoverGoneArtifactsOnly
-                      : safety.safe && privateVerified;
+                      : safety.safe && homeFoldersCopied;
                     if (canRetireStoppedInstance) {
                       if (!instanceAlreadyGone) {
                         yield* Effect.tryPromise({
@@ -9847,7 +9889,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       }),
                   }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                   startedExistingInstanceId = info.instanceId || box.instanceId;
-                  updated = yield* clearPrivateCopyVerifiedIfSet(updated);
+                  updated = yield* clearHomeFoldersCopiedIfSet(updated);
                   const now = yield* nowIso;
                   updated = !includeArtifactsBundle
                     ? yield* withBoxMetaLock(
@@ -9979,7 +10021,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       }),
                   }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                   startedExistingInstanceId = info.instanceId || box.instanceId;
-                  updated = yield* clearPrivateCopyVerifiedIfSet(updated);
+                  updated = yield* clearHomeFoldersCopiedIfSet(updated);
                   const now = yield* nowIso;
                   updated =
                     (yield* store
@@ -10101,7 +10143,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         }),
                     }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                     startedExistingInstanceId = info.instanceId || box.instanceId;
-                    updated = yield* clearPrivateCopyVerifiedIfSet(updated);
+                    updated = yield* clearHomeFoldersCopiedIfSet(updated);
                     const now = yield* nowIso;
                     updated = !includeArtifactsBundle
                       ? yield* withBoxMetaLock(
@@ -10413,7 +10455,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                             }),
                         });
                         startedExistingInstanceId = startInfo.instanceId || updated.instanceId;
-                        updated = yield* clearPrivateCopyVerifiedIfSet(updated);
+                        updated = yield* clearHomeFoldersCopiedIfSet(updated);
                         recoveredRunningInstance = false;
                         recoveredStoppedRunningInstance = true;
                         const now = yield* nowIso;
@@ -10538,14 +10580,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   );
                 }
 
-                // Never overwrite unsent local ~/private edits when waking an existing unverified disk.
-                const includePrivateBundle =
-                  includeArtifactsBundle &&
-                  (needFreshLaunch || hydrateSnapshot || initialPrivateCopyVerified);
                 yield* bootstrapTarget(updated, built, {
                   hydrateSnapshot,
+                  disk:
+                    needFreshLaunch || hydrateSnapshot
+                      ? "new"
+                      : initialHomeFoldersCopied
+                        ? "checked"
+                        : "unchecked",
                   includeArtifactsBundle,
-                  includePrivateBundle,
                 });
                 if (hydrateSnapshot) {
                   // Restore gitignored worktree setup (CLAUDE.local.md, AGENTS.override.md,
@@ -10611,8 +10654,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     latestMetaBeforeReady.needsOnDemandMigration === true;
                   const shouldClearPreserveArtifacts =
                     latestMetaBeforeReady.preserveLocalArtifactsOnNextWake === true;
-                  const shouldClearPrivateCopyVerified =
-                    latestMetaBeforeReady.privateCopyVerified === true;
+                  const shouldClearHomeFoldersCopied =
+                    latestMetaBeforeReady.homeFoldersCopied === true;
                   let nextMetaJson = latestBeforeReady.sessionMetadataJson;
                   if (shouldClearPendingHydration) {
                     nextMetaJson = mergePendingSnapshotHydration(
@@ -10635,8 +10678,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       false,
                     );
                   }
-                  if (shouldClearPrivateCopyVerified) {
-                    nextMetaJson = mergePrivateCopyVerified(nextMetaJson, updated.threadId, false);
+                  if (shouldClearHomeFoldersCopied) {
+                    nextMetaJson = mergeHomeFoldersCopied(nextMetaJson, updated.threadId, false);
                   }
                   const readyAt = yield* nowIso;
                   const shouldTouchNow = entry.touchesActivity;
@@ -10649,7 +10692,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       ...(shouldClearPendingHydration ||
                       shouldClearOnDemandMigration ||
                       shouldClearPreserveArtifacts ||
-                      shouldClearPrivateCopyVerified
+                      shouldClearHomeFoldersCopied
                         ? { sessionMetadataJson: nextMetaJson }
                         : {}),
                       updatedAt: readyAt,
@@ -11046,7 +11089,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           prev.instanceId === initial.instanceId &&
           nowMs - prev.verifiedAtMs < VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS
         ) {
-          const cleared = yield* clearPrivateCopyVerifiedIfSet(initial);
+          const cleared = yield* clearHomeFoldersCopiedIfSet(initial);
           if (shouldTouch) yield* touchActivity(initial.boxId);
           return { box: cleared, target: fastTarget };
         }
@@ -11069,7 +11112,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (!isHealthUnbootstrapped(healthAttempt.health, prev, initial.instanceId)) {
             yield* recordVerifiedBootstrap(initial.boxId, initial.instanceId, healthAttempt.health);
             if (!stoppingBoxes.has(initial.boxId) && !inFlightWakes.has(initial.boxId)) {
-              const cleared = yield* clearPrivateCopyVerifiedIfSet(initial);
+              const cleared = yield* clearHomeFoldersCopiedIfSet(initial);
               if (shouldTouch) yield* touchActivity(initial.boxId);
               return { box: cleared, target: fastTarget };
             }
@@ -11773,7 +11816,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               .pipe(Effect.ignore);
 
             let emergencyExportOk = false;
-            let privateSyncOk = false;
+            let homeFoldersSynced = false;
             if (box.state === "running") {
               const target = buildTarget(box);
               if (target !== null) {
@@ -11794,17 +11837,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 const [exported, pullRes] = yield* Effect.all(
                   [
                     exportEffect,
-                    pullPrivateTreeFromBox(box, target, {
-                      maxMs: SPOT_RECLAIM_PRIVATE_PULL_MAX_MS,
+                    pullHomeFoldersFromBox(box, target, {
+                      maxMs: SPOT_RECLAIM_HOME_PULL_MAX_MS,
                     }),
                   ],
                   { concurrency: 2 },
                 );
                 emergencyExportOk = exported.ok;
-                privateSyncOk = pullRes.ok;
+                homeFoldersSynced = pullRes.ok;
                 if (!pullRes.ok) {
                   yield* Effect.logWarning(
-                    "t4 session box spot_reclaim ~/private pull failed; preserving EBS",
+                    "t4 session box spot_reclaim home folder copy failed; preserving EBS",
                     { boxId: box.boxId, reason: pullRes.reason },
                   );
                 }
@@ -11822,8 +11865,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const snapshotSafe =
               emergencyExportOk && verifySnapshotSafeForHibernation(latestPreUpdate).safe;
             // Hibernate only if this emergency export succeeded fresh, passes fail-closed checks,
-            // ~/artifacts finished flushing, and ~/private synced/pulled; otherwise preserve EBS.
-            const canHibernate = snapshotSafe && !emergencyFlushIncomplete && privateSyncOk;
+            // ~/artifacts finished flushing, and both home folders were copied; otherwise preserve EBS.
+            const canHibernate = snapshotSafe && !emergencyFlushIncomplete && homeFoldersSynced;
             if (canHibernate && latestPreUpdate.instanceId) {
               // Cancel persistent `sir-*` Spot request and terminate old EC2 before clearing instanceId
               // so AWS Spot cannot auto-restart zombie copies 70s later.
@@ -11877,7 +11920,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 }
                 if (!canHibernate) {
                   nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latest.threadId, true);
-                  nextMetaJson = mergePrivateCopyVerified(nextMetaJson, latest.threadId, false);
+                  nextMetaJson = mergeHomeFoldersCopied(nextMetaJson, latest.threadId, false);
                   nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
                     nextMetaJson,
                     latest.threadId,
@@ -11900,7 +11943,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       false,
                     );
                   }
-                  nextMetaJson = mergePrivateCopyVerified(nextMetaJson, latest.threadId, true);
+                  nextMetaJson = mergeHomeFoldersCopied(nextMetaJson, latest.threadId, true);
                 }
                 return yield* store
                   .updateBox(box.boxId, {
@@ -14136,6 +14179,47 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return { isSessionBox: true, remotePath: written ? remotePath : null };
   });
 
+  const copyLinkedArtifacts: T4SessionBoxManager["Service"]["copyLinkedArtifacts"] = Effect.fn(
+    "T4SessionBoxManager.copyLinkedArtifacts",
+  )(function* (threadId, texts, worktreePath) {
+    const links = findArtifactLinks(texts, { client: getConfig().client, homeDir });
+    if (links.length === 0) return;
+    yield* Effect.gen(function* () {
+      const box =
+        (yield* getBoxForThread(threadId)) ??
+        (worktreePath ? yield* getBoxForPath(worktreePath) : null);
+      const target = box?.state === "running" ? buildTarget(box) : null;
+      if (box === null || target === null) return;
+      // A reply is stored more than once; its files are copied once.
+      const wanted = links
+        .map((paths) => ({ paths, key: `${box.boxId}:${paths[0]}` }))
+        .filter(({ key }) => !linkedPullsInFlight.has(key));
+      if (wanted.length === 0) return;
+      for (const { key } of wanted) linkedPullsInFlight.add(key);
+      const result = yield* Effect.promise((signal) =>
+        pullLinkedArtifacts({
+          target,
+          homeDir,
+          links: wanted.map(({ paths }) => paths),
+          noProgressMs: homePullTimeoutMs,
+          maxMs: LINKED_ARTIFACTS_PULL_MAX_MS,
+          signal,
+        }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            for (const { key } of wanted) linkedPullsInFlight.delete(key);
+          }),
+        ),
+      );
+      if (Object.values(result).every(({ count }) => count === 0)) return;
+      yield* (result.failed.count > 0 ? Effect.logWarning : Effect.logInfo)(
+        "t4 session box copied linked ~/artifacts files to mserv",
+        { boxId: box.boxId, threadId, ...result },
+      );
+    }).pipe(Effect.forkIn(managerScope));
+  });
+
   const collectAndPersistRemoteMedia: T4SessionBoxManager["Service"]["collectAndPersistRemoteMedia"] =
     Effect.fn("T4SessionBoxManager.collectAndPersistRemoteMedia")(
       function* (threadId, markdown, worktreePath) {
@@ -14390,6 +14474,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     stageSecretFilesForThread,
     removeExpiredSecretFiles,
     stageTempToolFile,
+    copyLinkedArtifacts,
     collectAndPersistRemoteMedia,
   });
 });

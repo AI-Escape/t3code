@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  MessageId,
   NodeId,
   PlanId,
   ProjectId,
@@ -26,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
@@ -133,6 +135,76 @@ describe("ProviderEventIngestor plan updates", () => {
       yield* createThread;
       assert.equal(yield* reportedBy(laterRunId), laterRunId);
       assert.equal(yield* reportedBy(originRunId), originRunId);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  // t4 fork: AI-819 - mserv gets a linked Session Box file before the user opens the link.
+  it.effect("copies files linked in a finished reply, a question card or send_to_user", () =>
+    Effect.gen(function* () {
+      yield* createThread;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const now = yield* DateTime.now;
+      const copied: Array<string> = [];
+      const boxes = {
+        copyLinkedArtifacts: (_threadId: string, texts: ReadonlyArray<string>) =>
+          Effect.sync(() => copied.push(...texts.filter((text) => text.length > 0))),
+      } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+      const base = {
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        status: "completed" as const,
+      };
+      const reply = (key: string, streaming: boolean): OrchestrationV2TurnItem => ({
+        ...base,
+        id: TurnItemId.make(`${threadId}:${key}`),
+        type: "assistant_message",
+        messageId: MessageId.make(`${threadId}:${key}`),
+        text: `~/artifacts/AI-819/${key}.mp4`,
+        streaming,
+      });
+      const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+        reply("half", true),
+        reply("reply", false),
+        {
+          ...base,
+          id: TurnItemId.make(`${threadId}:card`),
+          type: "user_input_request",
+          requestId: RuntimeRequestId.make(`${threadId}:card`),
+          questions: [
+            { id: "1", header: "UI", question: "~/artifacts/AI-819/card.mp4", options: [] },
+          ],
+        },
+        {
+          ...base,
+          id: TurnItemId.make(`${threadId}:sent`),
+          type: "dynamic_tool",
+          toolName: "mcp__t3-code__send_to_user",
+          input: { message: "~/artifacts/AI-819/sent.mp4" },
+          output: { sentMessage: "~/artifacts/AI-819/sent.mp4" },
+        },
+      ];
+      yield* Effect.forEach(items, (turnItem) =>
+        ingestor.normalize({
+          providerSessionId: ProviderSessionId.make("provider-session:links"),
+          providerInstanceId: instanceId,
+          threadId,
+          event: { type: "turn_item.updated", driver: ProviderDriverKind.make("codex"), turnItem },
+        }),
+      ).pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes));
+      assert.deepEqual(
+        copied.map((text) => text.split("/").at(-1)),
+        ["reply.mp4", "card.mp4", "sent.mp4"],
+      );
     }).pipe(Effect.provide(layer)),
   );
 
