@@ -16,6 +16,7 @@ import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { userMessageText } from "./T4ThreadContext.ts";
 import { ago, hasBlockingRuntimeRequest, isRetired, isSnoozed, shortId } from "./T4Threads.ts";
+import { waitAtMost } from "./waitAtMost.ts";
 
 type Row = T4Store.T4ReleaseRow;
 
@@ -252,6 +253,12 @@ const waiterNotice = (
   }
 };
 
+/** How long one recipient can hold up the others: a send can recreate a worktree first (AI-863). */
+const RECIPIENT_WAIT = "20 seconds";
+
+/** Notices whose send outlasted that wait. It goes on, so the next pass must not add another. */
+const sending = new Set<string>();
+
 /** Manual reports and the deploy watch commit the same pending deliveries with the state change. */
 export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual?: {
   batch: string;
@@ -316,7 +323,10 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
       ),
       Effect.orElseSucceed(() => false),
     );
-    const sent = yield* delivery
+    const deliveryKey = `release:${first.batch}:${first.state}:${first.owner}:${prs.join(",")}`;
+    const sendKey = `${target.id}:${deliveryKey}`;
+    if (sending.has(sendKey)) continue;
+    const send = delivery
       .deliver({
         target,
         text,
@@ -324,17 +334,43 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
         notice: true,
         force: true,
         stillCurrent,
-        deliveryKey: `release:${first.batch}:${first.state}:${first.owner}:${prs.join(",")}`,
+        deliveryKey,
         ...(manual && first.sender
           ? { senderThreadId: ThreadId.make(first.sender) }
           : { createdBy: "system", creationSource: "server" }),
       })
-      .pipe(Effect.result);
-    if (Result.isFailure(sent)) {
+      .pipe(
+        Effect.result,
+        Effect.tap((sent) =>
+          Result.isSuccess(sent)
+            ? store.finishReleaseNotices(rows, manager).pipe(
+                // Nobody reads this failure once the send goes on in the background.
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4: a sent release notice could not be closed", {
+                    threadId: target.id,
+                    cause,
+                  }),
+                ),
+              )
+            : Effect.void,
+        ),
+      );
+    const sent = yield* waitAtMost(
+      Effect.acquireUseRelease(
+        Effect.sync(() => sending.add(sendKey)),
+        () => send,
+        () => Effect.sync(() => sending.delete(sendKey)),
+      ),
+      RECIPIENT_WAIT,
+    );
+    if (Option.isNone(sent)) {
+      notes.push(`"${target.title}" has not heard about #${first.pr} yet; t4 keeps trying`);
+      continue;
+    }
+    if (Result.isFailure(sent.value)) {
       notes.push(`Will retry #${first.pr} for "${target.title}"`);
       continue;
     }
-    yield* store.finishReleaseNotices(rows, manager);
     notified.push(
       `${first.state}${first.owner ? "" : " (waiting)"}: "${target.title}" (${prs.map((pr) => "#" + pr).join(", ")})`,
     );
