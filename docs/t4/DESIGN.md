@@ -446,3 +446,12 @@ one after another. It makes 3 now.
   A script that fails is an error, never "no new files". Each run removes its predecessors' folders
   after 10 minutes, because the views that read them end on this machine. Change it together with
   `prepareReviewIndex`; the tests compare both on the same folder.
+- **Between two git commands, use the disk that holds the folder** (AI-862, `fileSystemOfFolder`). A commit
+  prepares an index, locks it and puts it in place with file steps between its git commands. On this
+  machine's disk those fail for a box, so the Commit button never worked there. A step on a box is one
+  call that never starts the box and is never repeated. A box that does not answer is an error, never
+  "the file is not there". A folder on this machine keeps Effect's own file system.
+- **A box's own clone has the path of this machine's clone.** To ask whether two worktrees belong to one
+  repository, compare the box and the path, or T3 pushes the server's branch in place of the box's.
+- **A writer of text runs on this machine**, in a fixed folder of the server when the session's folder is
+  on a box. It needs nothing from the folder: the prompt carries the changes and the repository's rules.
