@@ -5819,16 +5819,22 @@ exit 0
         expect((yield* store.getByBoxId("box-priv-prebake-e2e"))?.state).toBe("stopped");
 
         const reaped = yield* mgr.reap({ nowMs: BASE_TIME_MS + 5 * 3_600_000 });
-        expect(reaped.hibernated).toContain("box-priv-prebake-e2e");
+        // Its machine has to start first, so the copy runs beside the sweep instead of holding it up.
+        expect(reaped.skipped).toContainEqual({
+          boxId: "box-priv-prebake-e2e",
+          reason: "private_pull_started",
+        });
+        // The background copy holds the box's lock, so this returns once it is through.
+        expect(yield* mgr.hibernateBox("box-priv-prebake-e2e")).toEqual({ ok: true });
+        expect((yield* store.getByBoxId("box-priv-prebake-e2e"))?.state).toBe("hibernated");
         expect(agentPrebake.state.bootstraps).toHaveLength(0);
         const rescuedPath = NodePath.join(homeDir, "private", "AI-807", "local-only.json");
         expect(NodeFS.readFileSync(rescuedPath, "utf8")).toBe('{"rescued":true}\n');
         expect(NodeFS.lstatSync(rescuedPath).mode & 0o777).toBe(0o600);
         expect(NodeFS.lstatSync(NodePath.dirname(rescuedPath)).mode & 0o777).toBe(0o700);
-        expect(awsTerminated).toContainEqual({
-          boxId: "box-priv-prebake-e2e",
-          instanceId: "i-prebake-e2e",
-        });
+        expect(awsTerminated.filter((call) => call.boxId === "box-priv-prebake-e2e")).toEqual([
+          { boxId: "box-priv-prebake-e2e", instanceId: "i-prebake-e2e" },
+        ]);
       }),
   );
 

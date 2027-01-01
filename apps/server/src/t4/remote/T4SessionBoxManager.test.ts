@@ -214,6 +214,7 @@ function buildManagerLayer(
     readonly maxPrivateBundleBytes?: number;
     readonly maxBootstrapBodyBytes?: number;
     readonly privatePullTimeoutMs?: number;
+    readonly privatePullBackoffMs?: number;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -251,6 +252,9 @@ function buildManagerLayer(
       : {}),
     ...(overrides.privatePullTimeoutMs !== undefined
       ? { privatePullTimeoutMs: overrides.privatePullTimeoutMs }
+      : {}),
+    ...(overrides.privatePullBackoffMs !== undefined
+      ? { privatePullBackoffMs: overrides.privatePullBackoffMs }
       : {}),
     slotPollIntervalMs: 25,
     slotWaitTimeoutMs: 2_000,
@@ -7341,7 +7345,7 @@ if (op === "launch") {
               snapshotPath: safeSnapPath,
               snapshotSha256: safeSnapSha,
               snapshotCreatedAt: nowT,
-              sessionMetadataJson: JSON.stringify({ privateSyncVerified: true }),
+              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
               lastActiveAt: nowT,
               createdAt: nowT,
               updatedAt: nowT,
@@ -8198,7 +8202,7 @@ if (id === "i-camel") {
               snapshotPath: safeWakeSnap.snapshotPath,
               snapshotSha256: safeWakeSnap.snapshotSha256,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateSyncVerified: true }),
+              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -8294,7 +8298,7 @@ if (id === "i-camel") {
               snapshotPath: safeReapSnap.snapshotPath,
               snapshotSha256: safeReapSnap.snapshotSha256,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateSyncVerified: true }),
+              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -10188,7 +10192,7 @@ if (id === "i-camel") {
               snapshotPath: snapFile,
               snapshotSha256: snapSha,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateSyncVerified: true }),
+              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -10288,7 +10292,7 @@ if (id === "i-camel") {
               snapshotPath: snapFile,
               snapshotSha256: snapSha,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateSyncVerified: true }),
+              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -11319,6 +11323,20 @@ if (id === "i-camel") {
             "AI-808/small-a.json",
             "AI-808/small-b.json",
           ]);
+          // The file that did not fit follows after bootstrap, with its time and owner-only mode (AI-818).
+          const sent = NodePath.join(privRoot, "AI-808", "huge-random.bin");
+          const arrived = NodePath.join(
+            agentOverflow.state.fsRoot,
+            "home/max/private/AI-808/huge-random.bin",
+          );
+          expect(NodeFS.readFileSync(arrived).equals(NodeFS.readFileSync(sent))).toBe(true);
+          expect(NodeFS.statSync(arrived).mode & 0o777).toBe(0o600);
+          expect(
+            Math.abs(NodeFS.statSync(arrived).mtimeMs - NodeFS.statSync(sent).mtimeMs),
+          ).toBeLessThan(1_001);
+          expect(
+            NodeFS.readdirSync(NodePath.join(agentOverflow.state.fsRoot, "home/max/private")),
+          ).toEqual(["AI-808"]);
         }).pipe(Effect.provide(layerOverflow));
 
         // Dynamic headroom below maxBootstrapBodyBytes - 16 MiB reserve trims/omits privateBundleB64.
@@ -11440,6 +11458,7 @@ if (id === "i-camel") {
           healthPollIntervalMs: 10,
           healthTimeoutMs: 5_000,
           privatePullTimeoutMs: 10_000,
+          privatePullBackoffMs: 0,
         });
 
         yield* Effect.gen(function* () {
@@ -11449,7 +11468,7 @@ if (id === "i-camel") {
           const privRoot = NodePath.join(f.homeDir, "private");
 
           // 1. Running pre-bake AMI stop-migrate-terminate is BLOCKED when ~/private pull fails,
-          //    leaving EBS in stopped state with privateSyncVerified unset; succeeds once pull works.
+          //    leaving EBS in stopped state with privateCopyVerified unset; succeeds once pull works.
           agentPrebakeStop.writePrivateFile("AI-807/prebake.json", '{"v":1}\n', {
             mode: 0o644,
             mtimeMs: BASE_TIME_MS,
@@ -11482,7 +11501,7 @@ if (id === "i-camel") {
           const prebakeFailMeta = JSON.parse(
             afterPrebakeFail?.sessionMetadataJson ?? "{}",
           ) as T4SessionBoxManager.SessionBoxProviderMetadata;
-          expect(prebakeFailMeta.privateSyncVerified).toBeUndefined();
+          expect(prebakeFailMeta.privateCopyVerified).toBeUndefined();
           expect(prebakeFailMeta.preserveLocalArtifactsOnNextWake).toBe(true);
 
           // Hibernate from running pre-bake box when pull fails refuses with private_sync_unverified.
@@ -11499,7 +11518,7 @@ if (id === "i-camel") {
             f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-prebake-stop"),
           ).toBe(false);
 
-          // Clear failure -> stopBox pulls file, sets privateSyncVerified, and completes stop-migrate-terminate!
+          // Clear failure -> stopBox pulls file, sets privateCopyVerified, and completes stop-migrate-terminate!
           agentPrebakeStop.state.failFsReadPaths.clear();
           yield* store.updateBox("box-prebake-stop", {
             state: "running",
@@ -11519,7 +11538,7 @@ if (id === "i-camel") {
           expect(NodeFS.lstatSync(NodePath.join(privRoot, "AI-807")).mode & 0o777).toBe(0o700);
 
           // 2. Stopped unverified box (idle_poweroff) wakes -> pulls without /bootstrap -> skips newer mserv
-          //    file & oversized >32 MiB file -> skips concurrent reap ghost-running detector -> terminates.
+          //    file, copies the >32 MiB file too (AI-818) -> skips concurrent reap ghost-running detector -> terminates.
           const snapPath = NodePath.join(f.snapshotDir, "box-stopped-pull.tar.zst");
           NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
           const snapBytes = Buffer.from("stopped-pull-snap", "utf8");
@@ -11549,7 +11568,7 @@ if (id === "i-camel") {
             mode: 0o600,
             mtimeMs: BASE_TIME_MS,
           });
-          // Sparse >32 MiB file: must be logged & skipped without wedging hibernation.
+          // >32 MiB file: reaches mserv before the disk is deleted (AI-818).
           const hugeRemotePath = agentStoppedPull.writePrivateFile("AI-807/huge-33m.bin", "", {
             mode: 0o600,
             mtimeMs: BASE_TIME_MS,
@@ -11575,7 +11594,7 @@ if (id === "i-camel") {
               updatedAt: nowIso,
             }),
           );
-          // idle_poweroff transitions running -> stopped without setting privateSyncVerified.
+          // idle_poweroff transitions running -> stopped without setting privateCopyVerified.
           yield* mgr.recordBoxEvent({ boxId: "box-stopped-pull", event: "idle_poweroff" });
           expect((yield* store.getByBoxId("box-stopped-pull"))?.state).toBe("stopped");
 
@@ -11634,9 +11653,11 @@ if (id === "i-camel") {
           );
           expect(NodeFS.readFileSync(mservNewerPath, "utf8")).toBe('{"source":"mserv-newer"}\n');
           expect(NodeFS.existsSync(NodePath.join(privRoot, "AI-807", ".env"))).toBe(false);
-          expect(NodeFS.existsSync(NodePath.join(privRoot, "AI-807", "huge-33m.bin"))).toBe(false);
+          expect(NodeFS.statSync(NodePath.join(privRoot, "AI-807", "huge-33m.bin")).size).toBe(
+            32 * 1024 * 1024 + 1024,
+          );
 
-          // 3. Baked AMI stop sets privateSyncVerified=true; subsequent wake clears privateSyncVerified!
+          // 3. Baked AMI stop sets privateCopyVerified=true; subsequent wake clears privateCopyVerified!
           yield* store.upsertBox(
             makeBoxRow({
               boxId: "box-baked-wake",
@@ -11660,7 +11681,7 @@ if (id === "i-camel") {
               JSON.parse(
                 bakedStopped?.sessionMetadataJson ?? "{}",
               ) as T4SessionBoxManager.SessionBoxProviderMetadata
-            ).privateSyncVerified,
+            ).privateCopyVerified,
           ).toBe(true);
 
           const wokenBaked = yield* mgr.ensureBoxReady("box-baked-wake");
@@ -11670,7 +11691,7 @@ if (id === "i-camel") {
               JSON.parse(
                 wokenBaked.box.sessionMetadataJson ?? "{}",
               ) as T4SessionBoxManager.SessionBoxProviderMetadata
-            ).privateSyncVerified,
+            ).privateCopyVerified,
           ).toBeUndefined();
 
           // 4. spot_reclaim on pre-bake AMI: pull failure preserves EBS; pull success hibernates!
@@ -11710,7 +11731,7 @@ if (id === "i-camel") {
           ) as T4SessionBoxManager.SessionBoxProviderMetadata;
           expect(reclaimFailMeta.needsOnDemandMigration).toBe(true);
           expect(reclaimFailMeta.preserveLocalArtifactsOnNextWake).toBe(true);
-          expect(reclaimFailMeta.privateSyncVerified).toBeUndefined();
+          expect(reclaimFailMeta.privateCopyVerified).toBeUndefined();
 
           agentReclaimOk.writePrivateFile("AI-807/reclaim-ok.json", '{"saved":true}\n', {
             mtimeMs: BASE_TIME_MS,
@@ -12035,7 +12056,7 @@ if (id === "i-camel") {
             NodeFS.readFileSync(NodePath.join(privRoot, "AI-807", "err-term-rescued.json"), "utf8"),
           ).toBe('{"from":"err-term"}\n');
 
-          // (c) Waking an unverified intact disk (baked AMI export failure OR idle_poweroff) MUST
+          // (c) Waking an unverified intact disk (idle_poweroff) MUST
           //     omit privateBundleB64 so unsent local ~/private edits are never clobbered by mserv.
           const mservStaleFile = NodePath.join(privRoot, "AI-807", "unsent.json");
           NodeFS.mkdirSync(NodePath.dirname(mservStaleFile), { recursive: true, mode: 0o700 });
@@ -12063,7 +12084,8 @@ if (id === "i-camel") {
           );
           expect(yield* mgr.stopBox("box-baked-export-fail")).toEqual({ ok: true });
           yield* mgr.ensureBoxReady("box-baked-export-fail");
-          expect(agentBakedFail.state.bootstraps.at(-1)?.privateBundleB64).toBeUndefined();
+          // The snapshot failed, but ~/private was compared and copied on its own (AI-818).
+          expect(NodeFS.readFileSync(mservStaleFile, "utf8")).toBe("UNSENT\n");
           expect(NodeFS.readFileSync(bakedUnsentPath, "utf8")).toBe("UNSENT\n");
 
           const agentIdleWake = yield* startAgent("box-idle-poweroff-wake");
@@ -12090,6 +12112,168 @@ if (id === "i-camel") {
           expect(agentIdleWake.state.bootstraps.at(-1)?.privateBundleB64).toBeUndefined();
           expect(NodeFS.readFileSync(idleUnsentPath, "utf8")).toBe("UNSENT\n");
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "deletes a disk only after comparing the box's ~/private with mserv, on any image and whatever the old mark says, backs off between failed tries, and gives way to a waking thread (AI-818)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const startAgent = (boxId: string) =>
+          Effect.acquireRelease(
+            Effect.promise(async () => {
+              const agent = await startMockSessionAgent({
+                boxId,
+                client: "usa-rs",
+                publicKey: f.pair.publicKey,
+                fsRoot: NodePath.join(f.tmp, `agent-${boxId}`),
+                initialBootstrapped: true,
+              });
+              f.agentByBoxId.set(boxId, agent);
+              return agent;
+            }),
+            (agent) => Effect.promise(() => agent.close()),
+          );
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const privRoot = NodePath.join(f.homeDir, "private");
+        const snapPath = NodePath.join(f.snapshotDir, "ai-818.tar.zst");
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        NodeFS.writeFileSync(snapPath, "snap");
+        const boxRow = (
+          boxId: string,
+          agent: StartedMockSessionAgent,
+          state: "running" | "stopped",
+          sessionMetadataJson: string | null = null,
+        ) =>
+          makeBoxRow({
+            boxId,
+            threadId: `t-${boxId}`,
+            worktreePath: `/t3/worktrees/${boxId}`,
+            branch: "feat/ai-818",
+            instanceId: `i-${boxId}`,
+            privateIp: "172.31.10.70",
+            directEndpoint: agent.url,
+            pricingMode: "on-demand",
+            state,
+            stoppedAt: state === "stopped" ? nowIso : null,
+            snapshotPath: snapPath,
+            snapshotSha256: NodeCrypto.createHash("sha256").update("snap").digest("hex"),
+            snapshotCreatedAt: nowIso,
+            sessionMetadataJson,
+            lastActiveAt: nowIso,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        const calls = (op: RecordedAwsCall["op"], boxId: string) =>
+          f.awsCalls.filter((c) => c.op === op && c.boxId === boxId).length;
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const verified = (boxId: string) =>
+            store
+              .getByBoxId(boxId)
+              .pipe(
+                Effect.map(
+                  (row) =>
+                    (
+                      JSON.parse(
+                        row?.sessionMetadataJson ?? "{}",
+                      ) as T4SessionBoxManager.SessionBoxProviderMetadata
+                    ).privateCopyVerified === true,
+                ),
+              );
+
+          // USA-6230: the image's own agent reports privateSync but skipped a 41 MB PDF.
+          const pdf = NodeCrypto.randomBytes(41 * 1024 * 1024);
+          const current = yield* startAgent("box-818-current");
+          current.writePrivateFile("AI-818/pdf/garland.pdf", pdf, { mtimeMs: BASE_TIME_MS });
+          current.state.failFsReadPaths.add("/home/max/private/AI-818/pdf/garland.pdf");
+          yield* store.upsertBox(boxRow("box-818-current", current, "running"));
+          expect(yield* mgr.terminateBox("box-818-current")).toEqual({
+            ok: false,
+            reason: "private_pull_failed",
+          });
+          expect(calls("terminate", "box-818-current")).toBe(0);
+          expect(yield* verified("box-818-current")).toBe(false);
+
+          current.state.failFsReadPaths.clear();
+          yield* store.updateBox("box-818-current", {
+            state: "running",
+            error: null,
+            updatedAt: nowIso,
+          });
+          expect(yield* mgr.terminateBox("box-818-current")).toEqual({ ok: true });
+          expect(
+            NodeFS.readFileSync(NodePath.join(privRoot, "AI-818/pdf/garland.pdf")).equals(pdf),
+          ).toBe(true);
+
+          // A mark left by the size-capped rule does not count: the disk is checked again.
+          const old = yield* startAgent("box-818-old-mark");
+          old.writePrivateFile("AI-818/old.bin", Buffer.alloc(33 * 1024 * 1024, 7), {
+            mtimeMs: BASE_TIME_MS,
+          });
+          yield* store.upsertBox(
+            boxRow(
+              "box-818-old-mark",
+              old,
+              "stopped",
+              JSON.stringify({ privateSyncVerified: true }),
+            ),
+          );
+          expect(yield* mgr.hibernateBox("box-818-old-mark")).toEqual({ ok: true });
+          expect(NodeFS.statSync(NodePath.join(privRoot, "AI-818/old.bin")).size).toBe(
+            33 * 1024 * 1024,
+          );
+
+          // USA-6331: a try that fails starts the machine once, not again on every sweep.
+          const failing = yield* startAgent("box-818-failing");
+          failing.writePrivateFile("AI-818/blocked.json", "{}", { mtimeMs: BASE_TIME_MS });
+          failing.state.failFsReadPaths.add("/home/max/private/AI-818/blocked.json");
+          yield* store.upsertBox(boxRow("box-818-failing", failing, "stopped"));
+          expect(yield* mgr.hibernateBox("box-818-failing")).toEqual({
+            ok: false,
+            reason: "private_pull_failed",
+          });
+          expect((yield* store.getByBoxId("box-818-failing"))?.error).toBe("private_pull_failed");
+          expect(yield* mgr.hibernateBox("box-818-failing")).toEqual({
+            ok: false,
+            reason: "private_pull_failed",
+          });
+          expect(calls("start", "box-818-failing")).toBe(1);
+          failing.state.failFsReadPaths.clear();
+          yield* TestClock.adjust("10 minutes");
+          expect(yield* mgr.hibernateBox("box-818-failing")).toEqual({ ok: true });
+          expect(calls("start", "box-818-failing")).toBe(2);
+          expect(NodeFS.existsSync(NodePath.join(privRoot, "AI-818/blocked.json"))).toBe(true);
+
+          // A message to a box that is being copied gets the running machine, not a stop and start.
+          const wanted = yield* startAgent("box-818-wanted");
+          for (let i = 0; i < 200; i += 1) {
+            wanted.writePrivateFile(`AI-818/many/${i}.json`, String(i), { mtimeMs: BASE_TIME_MS });
+          }
+          wanted.state.fsReadDelayMs = 50;
+          yield* store.upsertBox(boxRow("box-818-wanted", wanted, "stopped"));
+          const hibernating = yield* Effect.forkChild(mgr.hibernateBox("box-818-wanted"));
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(wanted.state.fsReadCalls.length).toBeGreaterThan(0)),
+          );
+          const ready = yield* mgr.ensureBoxReady("box-818-wanted");
+          expect(ready.box.state).toBe("running");
+          expect(ready.box.instanceId).toBe("i-box-818-wanted");
+          expect(yield* Fiber.join(hibernating)).toEqual({
+            ok: false,
+            reason: "private_pull_failed",
+          });
+          expect(wanted.state.fsReadCalls.length).toBeLessThan(200);
+          expect(calls("stop", "box-818-wanted")).toBe(0);
+          expect(calls("terminate", "box-818-wanted")).toBe(0);
+        }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
       }),
   );
 

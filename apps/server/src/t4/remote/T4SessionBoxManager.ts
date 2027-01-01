@@ -68,6 +68,17 @@ import {
   type SessionBoxTarget,
 } from "./RemoteProcessTransport.ts";
 import {
+  collectSafePrivateFiles,
+  isExcludedPrivateDirSegment,
+  isUnsafePrivateSegment,
+  normalizeSafePrivateRelPath,
+  PRIVATE_PULL_YIELDED,
+  pullPrivateTree,
+  restorePrivateFiles,
+  writePrivateFileSync,
+  type SafePrivateFileEntry,
+} from "./sessionBoxPrivateFiles.ts";
+import {
   ensureSessionBoxKeyPair,
   isProjectOptedIn,
   loadSessionBoxConfig,
@@ -422,7 +433,8 @@ export interface SessionBoxProviderMetadata {
   readonly boxInfraRecovery?: BoxInfraRecoveryMap | null;
   readonly needsOnDemandMigration?: boolean;
   readonly preserveLocalArtifactsOnNextWake?: boolean;
-  readonly privateSyncVerified?: boolean;
+  /** Every ~/private file on the box was seen on mserv, so its disk may go. */
+  readonly privateCopyVerified?: boolean;
   readonly stagedArtifactPaths?: ReadonlyArray<string>;
   readonly stagedNativeAttachments?: ReadonlyArray<StagedNativeAttachmentRecord>;
   readonly stagedRequestSecretFiles?: ReadonlyArray<string>;
@@ -594,7 +606,10 @@ export interface T4SessionBoxManagerOptions {
   readonly maxArtifactsBundleBytes?: number;
   readonly maxPrivateBundleBytes?: number;
   readonly maxBootstrapBodyBytes?: number;
+  /** How long a ~/private pull may go without one finished request. */
   readonly privatePullTimeoutMs?: number;
+  /** First wait after a failed stopped-box pull; doubles up to an hour. */
+  readonly privatePullBackoffMs?: number;
   readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
 }
 
@@ -647,13 +662,19 @@ const SPOT_RECLAIM_RESUME_NOTE =
   "as a message.)";
 const DEVBOX_EXEC_TIMEOUT_MS = 360_000;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
-const MAX_PRIVATE_FILE_BYTES = 32 * 1024 * 1024;
+// Cap on one /private-sync request body, not on what is kept: larger files come with the pull.
+const MAX_PRIVATE_SYNC_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_PRIVATE_BUNDLE_BYTES = 25 * 1024 * 1024;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP_BODY_RESERVE_BYTES = 16 * 1024 * 1024;
-const DEFAULT_PRIVATE_PULL_BUDGET_MS = 20_000;
-const FORCED_PRIVATE_PULL_BUDGET_MS = 10_000;
-const REMOTE_PRIVATE_ROOT = "/home/max/private";
+const DEFAULT_PRIVATE_PULL_NO_PROGRESS_MS = 30_000;
+const PRIVATE_PULL_MAX_MS = 5 * 60_000;
+const SPOT_RECLAIM_PRIVATE_PULL_MAX_MS = 60_000;
+const FORCED_PRIVATE_PULL_MAX_MS = 10_000;
+const DEFAULT_PRIVATE_PULL_BACKOFF_MS = 10 * 60_000;
+const MAX_PRIVATE_PULL_BACKOFF_MS = 60 * 60_000;
+const STOPPED_PRIVATE_PULL_CONCURRENCY = 4;
+const PRIVATE_RESTORE_WAIT_MS = 45_000;
 const MAX_PERSISTED_STAGED_ARTIFACTS = 200;
 const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
 const MAX_PERSISTED_STAGED_REQUEST_SECRETS = 200;
@@ -2287,7 +2308,7 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
       ...(obj.preserveLocalArtifactsOnNextWake === true
         ? { preserveLocalArtifactsOnNextWake: true }
         : {}),
-      ...(obj.privateSyncVerified === true ? { privateSyncVerified: true } : {}),
+      ...(obj.privateCopyVerified === true ? { privateCopyVerified: true } : {}),
       ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
       ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
       ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -3439,286 +3460,6 @@ function collectSafeArtifactRelPaths(artifactsRoot: string, folderName: string):
   return relPaths;
 }
 
-// Parity with remote/session-agent/ ~/private/ path filter (AI-807).
-const PRIVATE_EXCLUDED_DIR_SEGMENTS: ReadonlySet<string> = new Set([
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  "t4-secrets",
-  "secrets",
-  "credentials",
-  "node_modules",
-  ".git",
-  ".venv",
-  "__pycache__",
-  "plaud",
-]);
-
-const PRIVATE_FORBIDDEN_BASENAME_RE =
-  /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|private[._-]?key/i;
-
-function isUnsafePrivateSegment(seg: string): boolean {
-  const trimmed = seg.trim();
-  return (
-    !trimmed ||
-    seg === "." ||
-    seg === ".." ||
-    seg.startsWith(".") ||
-    trimmed.startsWith(".") ||
-    /[\0\r\n\\]/.test(seg)
-  );
-}
-
-function isExcludedPrivateDirSegment(seg: string): boolean {
-  return PRIVATE_EXCLUDED_DIR_SEGMENTS.has(seg.trim().toLowerCase());
-}
-
-function isForbiddenPrivateBasename(base: string): boolean {
-  const trimmed = base.trim();
-  return (
-    !trimmed ||
-    PRIVATE_FORBIDDEN_BASENAME_RE.test(base) ||
-    PRIVATE_FORBIDDEN_BASENAME_RE.test(trimmed)
-  );
-}
-
-function normalizeSafePrivateRelPath(rawRelPath: string): string | null {
-  if (
-    !rawRelPath ||
-    /[\0\r\n\\]/.test(rawRelPath) ||
-    rawRelPath.startsWith("/") ||
-    rawRelPath.endsWith("/")
-  ) {
-    return null;
-  }
-  const segments = rawRelPath.split("/");
-  if (segments.length === 0) return null;
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i]!;
-    if (isUnsafePrivateSegment(seg)) return null;
-    if (i < segments.length - 1 && isExcludedPrivateDirSegment(seg)) return null;
-  }
-  const base = segments[segments.length - 1]!;
-  if (isForbiddenPrivateBasename(base)) return null;
-  return segments.join("/");
-}
-
-interface SafePrivateFileEntry {
-  readonly rel: string;
-  readonly size: number;
-}
-
-function collectSafePrivateFiles(
-  privateRoot: string,
-  folderName: string,
-): Array<SafePrivateFileEntry> {
-  const folderRoot = NodePath.join(privateRoot, folderName);
-  try {
-    const st = NodeFS.lstatSync(folderRoot);
-    if (st.isSymbolicLink() || !st.isDirectory()) return [];
-  } catch {
-    return [];
-  }
-
-  const files: Array<SafePrivateFileEntry> = [];
-  const walk = (dir: string, relPrefix: string) => {
-    let entries: Array<NodeFS.Dirent>;
-    try {
-      entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
-        a.name.localeCompare(b.name),
-      );
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const name = entry.name;
-      if (isUnsafePrivateSegment(name)) continue;
-      const rel = `${relPrefix}/${name}`;
-      const full = NodePath.join(dir, name);
-      let st: NodeFS.Stats;
-      try {
-        st = NodeFS.lstatSync(full);
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink()) continue;
-      if (st.isDirectory()) {
-        if (isExcludedPrivateDirSegment(name)) continue;
-        walk(full, rel);
-      } else if (st.isFile() && normalizeSafePrivateRelPath(rel) !== null) {
-        files.push({ rel, size: st.size });
-      }
-    }
-  };
-
-  walk(folderRoot, folderName);
-  return files;
-}
-
-type WritePrivateFileOutcome =
-  | { readonly ok: true; readonly path: string; readonly size: number; readonly written: boolean }
-  | {
-      readonly ok: false;
-      readonly kind: "validation" | "write";
-      readonly reason: string;
-      readonly cause?: unknown;
-    };
-
-function writePrivateFileSync(
-  homeDir: string,
-  normRel: string,
-  bytes: Buffer,
-  expectedSha256: string,
-  opts?: {
-    readonly mode?: number | null | undefined;
-    readonly mtimeMs?: number | null | undefined;
-  },
-): WritePrivateFileOutcome {
-  const privateRoot = NodePath.resolve(homeDir, "private");
-  const ensurePrivateDir = (dirPath: string, label: string): WritePrivateFileOutcome | null => {
-    let st: NodeFS.Stats | null = null;
-    try {
-      st = NodeFS.lstatSync(dirPath);
-    } catch (cause) {
-      const code = (cause as { readonly code?: unknown })?.code;
-      if (code !== "ENOENT") {
-        return { ok: false, kind: "write", reason: `failed inspecting ${label}`, cause };
-      }
-    }
-    if (st !== null) {
-      if (st.isSymbolicLink()) {
-        return { ok: false, kind: "validation", reason: `symlink rejected at ${label}` };
-      }
-      if (!st.isDirectory()) {
-        return { ok: false, kind: "write", reason: `non-directory blocking ${label}` };
-      }
-      if ((st.mode & 0o077) !== 0) {
-        try {
-          NodeFS.chmodSync(dirPath, 0o700);
-        } catch (cause) {
-          return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
-        }
-      }
-      return null;
-    }
-    try {
-      NodeFS.mkdirSync(dirPath, { mode: 0o700 });
-      NodeFS.chmodSync(dirPath, 0o700);
-      return null;
-    } catch (cause) {
-      return { ok: false, kind: "write", reason: `failed creating ${label}`, cause };
-    }
-  };
-
-  try {
-    if (!NodeFS.existsSync(homeDir)) {
-      NodeFS.mkdirSync(homeDir, { recursive: true });
-    }
-  } catch (cause) {
-    return { ok: false, kind: "write", reason: "failed ensuring home directory", cause };
-  }
-
-  const rootErr = ensurePrivateDir(privateRoot, "~/private");
-  if (rootErr !== null) return rootErr;
-
-  const segments = normRel.split("/");
-  let curDir = privateRoot;
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    const seg = segments[i]!;
-    curDir = NodePath.join(curDir, seg);
-    const parentErr = ensurePrivateDir(curDir, `~/private/${segments.slice(0, i + 1).join("/")}`);
-    if (parentErr !== null) return parentErr;
-  }
-
-  const destPath = NodePath.resolve(privateRoot, normRel);
-  if (!destPath.startsWith(`${privateRoot}${NodePath.sep}`)) {
-    return { ok: false, kind: "validation", reason: "private path escapes ~/private" };
-  }
-
-  const finalMode = opts?.mode != null && (opts.mode & 0o100) !== 0 ? 0o700 : 0o600;
-
-  let existingSt: NodeFS.Stats | null = null;
-  try {
-    existingSt = NodeFS.lstatSync(destPath);
-  } catch (cause) {
-    const code = (cause as { readonly code?: unknown })?.code;
-    if (code !== "ENOENT") {
-      return { ok: false, kind: "write", reason: "failed inspecting private destination", cause };
-    }
-  }
-  if (existingSt !== null) {
-    if (existingSt.isSymbolicLink()) {
-      return {
-        ok: false,
-        kind: "validation",
-        reason: `symlink rejected at ~/private/${normRel}`,
-      };
-    }
-    if (!existingSt.isFile()) {
-      return {
-        ok: false,
-        kind: "write",
-        reason: `non-regular file at ~/private/${normRel}`,
-      };
-    }
-    if (existingSt.size === bytes.byteLength) {
-      let matches = false;
-      try {
-        matches = sha256Hex(NodeFS.readFileSync(destPath)) === expectedSha256;
-      } catch {
-        matches = false;
-      }
-      if (matches) {
-        const currentMode = existingSt.mode & 0o777;
-        if (
-          (currentMode & ~finalMode) !== 0 ||
-          (finalMode === 0o700 && (currentMode & 0o100) === 0)
-        ) {
-          try {
-            NodeFS.chmodSync(destPath, finalMode);
-          } catch (cause) {
-            return {
-              ok: false,
-              kind: "write",
-              reason: "failed tightening existing private file mode",
-              cause,
-            };
-          }
-        }
-        return { ok: true, path: destPath, size: bytes.byteLength, written: false };
-      }
-    }
-  }
-
-  const tmp = `${destPath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
-  try {
-    NodeFS.writeFileSync(tmp, bytes, { mode: finalMode });
-    try {
-      NodeFS.chmodSync(tmp, finalMode);
-    } catch {
-      // Best effort on filesystems without POSIX chmod.
-    }
-    NodeFS.renameSync(tmp, destPath);
-    if (opts?.mtimeMs != null && Number.isFinite(opts.mtimeMs) && opts.mtimeMs > 0) {
-      const sec = opts.mtimeMs / 1000;
-      try {
-        NodeFS.utimesSync(destPath, sec, sec);
-      } catch {
-        // Best-effort mtime preservation.
-      }
-    }
-    return { ok: true, path: destPath, size: bytes.byteLength, written: true };
-  } catch (cause) {
-    try {
-      NodeFS.unlinkSync(tmp);
-    } catch {
-      // Temp file never created or already removed.
-    }
-    return { ok: false, kind: "write", reason: "failed writing private file", cause };
-  }
-}
-
 function isExcludedDefaultsRelPath(rel: string): boolean {
   return (
     rel === ".git" ||
@@ -4254,7 +3995,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const maxArtifactsBundleBytes = options.maxArtifactsBundleBytes ?? MAX_BUNDLE_BYTES;
   const maxPrivateBundleBytes = options.maxPrivateBundleBytes ?? DEFAULT_MAX_PRIVATE_BUNDLE_BYTES;
   const maxBootstrapBodyBytes = options.maxBootstrapBodyBytes ?? MAX_BOOTSTRAP_BODY_BYTES;
-  const privatePullTimeoutMs = options.privatePullTimeoutMs ?? DEFAULT_PRIVATE_PULL_BUDGET_MS;
+  const privatePullTimeoutMs = options.privatePullTimeoutMs ?? DEFAULT_PRIVATE_PULL_NO_PROGRESS_MS;
+  const privatePullBackoffMs = options.privatePullBackoffMs ?? DEFAULT_PRIVATE_PULL_BACKOFF_MS;
 
   let cachedKeyPair: SessionBoxKeyPair | null = null;
   const getKeyPair = (): SessionBoxKeyPair => {
@@ -4338,6 +4080,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const lastPtyActivityTouchMs = new Map<string, number>();
   const stoppingBoxes = new Set<string>();
   const privatePullingBoxes = new Set<string>();
+  const stoppedPullSlots = Semaphore.makeUnsafe(STOPPED_PRIVATE_PULL_CONCURRENCY);
+  const queuedStoppedPulls = new Set<string>();
+  const privatePullRetry = new Map<
+    string,
+    { readonly failures: number; readonly notBeforeMs: number }
+  >();
+  const restoringPrivateBoxes = new Set<string>();
   const inFlightWakes = new Map<string, InFlightWake>();
   const wakingBoxCounts = new Map<string, number>();
   const activityWakingBoxCounts = new Map<string, number>();
@@ -4636,7 +4385,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const {
       needsOnDemandMigration: targetNeedsMigration,
       preserveLocalArtifactsOnNextWake: targetPreserveArtifacts,
-      privateSyncVerified: targetPrivateSyncVerified,
+      privateCopyVerified: targetPrivateCopyVerified,
       boxInfraRecovery: targetBoxInfraRecovery,
       ...restTarget
     } = target;
@@ -4663,12 +4412,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         : persisted.preserveLocalArtifactsOnNextWake === true
           ? { preserveLocalArtifactsOnNextWake: true }
           : {}),
-      ...(targetPrivateSyncVerified !== undefined
-        ? targetPrivateSyncVerified
-          ? { privateSyncVerified: true }
+      ...(targetPrivateCopyVerified !== undefined
+        ? targetPrivateCopyVerified
+          ? { privateCopyVerified: true }
           : {}
-        : persisted.privateSyncVerified === true
-          ? { privateSyncVerified: true }
+        : persisted.privateCopyVerified === true
+          ? { privateCopyVerified: true }
           : {}),
       ...(persisted.stagedArtifactPaths !== undefined && persisted.stagedArtifactPaths.length > 0
         ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
@@ -4684,10 +4433,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     };
   };
 
-  const mergePrivateSyncVerified = (
+  const mergePrivateCopyVerified = (
     currentJson: string | null | undefined,
     primaryThreadId: string,
-    privateSyncVerified: boolean,
+    privateCopyVerified: boolean,
   ): string => {
     const persisted = parseSessionMetadataJson(currentJson);
     const cached = sessionMetadataByThread.get(primaryThreadId);
@@ -4704,7 +4453,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       ...(persisted.pendingSpotReclaimResume != null
         ? { pendingSpotReclaimResume: persisted.pendingSpotReclaimResume }
         : {}),
-      privateSyncVerified,
+      privateCopyVerified,
     });
     return serializeSessionMetadataJson(mergedForDb);
   };
@@ -4908,7 +4657,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ...(persisted.preserveLocalArtifactsOnNextWake === true
               ? { preserveLocalArtifactsOnNextWake: true }
               : {}),
-            ...(persisted.privateSyncVerified === true ? { privateSyncVerified: true } : {}),
+            ...(persisted.privateCopyVerified === true ? { privateCopyVerified: true } : {}),
             ...(nextArtifacts.length > 0 ? { stagedArtifactPaths: nextArtifacts } : {}),
             ...(nextNative.length > 0 ? { stagedNativeAttachments: nextNative } : {}),
             ...(nextRequestSecrets.length > 0
@@ -4964,7 +4713,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ...(persisted.preserveLocalArtifactsOnNextWake === true
             ? { preserveLocalArtifactsOnNextWake: true }
             : {}),
-          ...(persisted.privateSyncVerified === true ? { privateSyncVerified: true } : {}),
+          ...(persisted.privateCopyVerified === true ? { privateCopyVerified: true } : {}),
           ...(persisted.stagedArtifactPaths !== undefined &&
           persisted.stagedArtifactPaths.length > 0
             ? { stagedArtifactPaths: persisted.stagedArtifactPaths }
@@ -5028,10 +4777,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         meta.preserveLocalArtifactsOnNextWake !== undefined
           ? meta.preserveLocalArtifactsOnNextWake === true
           : persisted.preserveLocalArtifactsOnNextWake === true;
-      const privateSyncVerified =
-        meta.privateSyncVerified !== undefined
-          ? meta.privateSyncVerified === true
-          : persisted.privateSyncVerified === true;
+      const privateCopyVerified =
+        meta.privateCopyVerified !== undefined
+          ? meta.privateCopyVerified === true
+          : persisted.privateCopyVerified === true;
       const stagedArtifactPaths =
         meta.stagedArtifactPaths !== undefined
           ? parseStagedArtifactPaths(meta.stagedArtifactPaths)
@@ -5076,7 +4825,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           : {}),
         ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
         ...(preserveLocalArtifactsOnNextWake ? { preserveLocalArtifactsOnNextWake: true } : {}),
-        ...(privateSyncVerified ? { privateSyncVerified: true } : {}),
+        ...(privateCopyVerified ? { privateCopyVerified: true } : {}),
         ...(stagedArtifactPaths.length > 0 ? { stagedArtifactPaths } : {}),
         ...(stagedNativeAttachments.length > 0 ? { stagedNativeAttachments } : {}),
         ...(stagedRequestSecretFiles.length > 0 ? { stagedRequestSecretFiles } : {}),
@@ -6319,17 +6068,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       });
     }
     const bytes = Buffer.from(input.contentB64, "base64");
-    if (bytes.byteLength > MAX_PRIVATE_FILE_BYTES) {
+    if (bytes.byteLength > MAX_PRIVATE_SYNC_BYTES) {
       yield* Effect.logWarning("t4 session box rejected oversized ~/private sync file", {
         boxId: input.boxId,
         path: normRel,
         size: bytes.byteLength,
-        maxBytes: MAX_PRIVATE_FILE_BYTES,
+        maxBytes: MAX_PRIVATE_SYNC_BYTES,
       });
       return yield* new T4SessionBoxError({
         operation: "private-sync-too-large",
         boxId: input.boxId,
-        reason: `private file '${normRel}' exceeds ${MAX_PRIVATE_FILE_BYTES} byte limit (${bytes.byteLength} bytes)`,
+        reason: `private file '${normRel}' exceeds ${MAX_PRIVATE_SYNC_BYTES} byte limit (${bytes.byteLength} bytes)`,
       });
     }
     const actualSha = sha256Hex(bytes);
@@ -6864,350 +6613,35 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return updatedBox;
   });
 
-  const inspectLocalPrivateFileSync = (
-    normRel: string,
-  ):
-    | { readonly kind: "missing" }
-    | { readonly kind: "file"; readonly stat: NodeFS.Stats }
-    | { readonly kind: "invalid"; readonly reason: string } => {
-    const privateRoot = NodePath.resolve(homeDir, "private");
-    let rootSt: NodeFS.Stats;
-    try {
-      rootSt = NodeFS.lstatSync(privateRoot);
-    } catch (cause) {
-      const code = (cause as { readonly code?: unknown })?.code;
-      if (code === "ENOENT") return { kind: "missing" };
-      return { kind: "invalid", reason: "failed inspecting local ~/private" };
-    }
-    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-      return { kind: "invalid", reason: "local ~/private is a symlink or not a directory" };
-    }
-    const segments = normRel.split("/");
-    let cur = privateRoot;
-    for (let i = 0; i < segments.length - 1; i += 1) {
-      cur = NodePath.join(cur, segments[i]!);
-      let dirSt: NodeFS.Stats;
-      try {
-        dirSt = NodeFS.lstatSync(cur);
-      } catch (cause) {
-        const code = (cause as { readonly code?: unknown })?.code;
-        if (code === "ENOENT") return { kind: "missing" };
-        return { kind: "invalid", reason: `failed inspecting local parent '${normRel}'` };
-      }
-      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-        return {
-          kind: "invalid",
-          reason: `local parent for '${normRel}' is a symlink or not a directory`,
-        };
-      }
-    }
-    const destPath = NodePath.resolve(privateRoot, normRel);
-    if (!destPath.startsWith(`${privateRoot}${NodePath.sep}`)) {
-      return { kind: "invalid", reason: "private path escapes ~/private" };
-    }
-    let fileSt: NodeFS.Stats;
-    try {
-      fileSt = NodeFS.lstatSync(destPath);
-    } catch (cause) {
-      const code = (cause as { readonly code?: unknown })?.code;
-      if (code === "ENOENT") return { kind: "missing" };
-      return { kind: "invalid", reason: `failed inspecting local file '${normRel}'` };
-    }
-    if (fileSt.isSymbolicLink() || !fileSt.isFile()) {
-      return {
-        kind: "invalid",
-        reason: `local destination '${normRel}' is a symlink or non-regular file`,
-      };
-    }
-    return { kind: "file", stat: fileSt };
-  };
-
   const pullPrivateTreeFromBox = Effect.fn("T4SessionBoxManager.pullPrivateTreeFromBox")(function* (
     box: T4SessionBoxRow,
     target: SessionBoxTarget,
-    opts?: { readonly timeoutMs?: number },
-  ): Effect.fn.Return<
-    | {
-        readonly ok: true;
-        readonly pulled: number;
-        readonly skippedOversized: ReadonlyArray<{ readonly path: string; readonly size: number }>;
-      }
-    | { readonly ok: false; readonly reason: string }
-  > {
-    const budgetMs = Math.max(1, opts?.timeoutMs ?? privatePullTimeoutMs);
-    const deadline = performance.now() + budgetMs;
-    const remainingMs = () => Math.max(0, Math.ceil(deadline - performance.now()));
-
-    const rootRem = remainingMs();
-    if (rootRem <= 0) {
-      return { ok: false, reason: "private_pull_timeout" };
-    }
-
-    const rootStatRes = yield* Effect.tryPromise({
-      try: () => agentFsStat(target, REMOTE_PRIVATE_ROOT, Math.min(5_000, rootRem)),
-      catch: (cause) =>
-        new T4SessionBoxError({
-          operation: "private-pull-stat-root",
-          boxId: box.boxId,
-          reason: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    }).pipe(
-      Effect.map((stat) => ({ ok: true as const, stat })),
-      Effect.catch((err) =>
-        Effect.succeed({
-          ok: false as const,
-          reason: `stat_root_failed: ${err.reason}`,
-        }),
-      ),
+    opts?: { readonly maxMs?: number; readonly shouldYield?: (() => boolean) | undefined },
+  ) {
+    const startedAt = performance.now();
+    const result = yield* Effect.promise((signal) =>
+      pullPrivateTree({
+        target,
+        homeDir,
+        noProgressMs: privatePullTimeoutMs,
+        maxMs: opts?.maxMs ?? PRIVATE_PULL_MAX_MS,
+        shouldYield: opts?.shouldYield,
+        signal,
+      }),
     );
-    if (!rootStatRes.ok) {
-      return { ok: false, reason: rootStatRes.reason };
+    if (result.pulled > 0) {
+      yield* Effect.logInfo("t4 session box copied ~/private files to mserv", {
+        boxId: box.boxId,
+        files: result.pulled,
+        complete: result.ok,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
     }
-    if (!rootStatRes.stat.exists || rootStatRes.stat.type !== "dir") {
-      return { ok: true, pulled: 0, skippedOversized: [] };
-    }
-    if (
-      rootStatRes.stat.realPath &&
-      NodePath.posix.resolve(rootStatRes.stat.realPath) !== REMOTE_PRIVATE_ROOT
-    ) {
-      return { ok: false, reason: "remote ~/private root resolved outside /home/max/private" };
-    }
-
-    let pulled = 0;
-    const skippedOversized: Array<{ readonly path: string; readonly size: number }> = [];
-    const dirQueue: Array<string> = [""];
-
-    while (dirQueue.length > 0) {
-      const relPrefix = dirQueue.shift()!;
-      const listRem = remainingMs();
-      if (listRem <= 0) {
-        return { ok: false, reason: "private_pull_timeout" };
-      }
-      const remoteDir = relPrefix ? `${REMOTE_PRIVATE_ROOT}/${relPrefix}` : REMOTE_PRIVATE_ROOT;
-      const listRes = yield* Effect.tryPromise({
-        try: () => agentFsList(target, remoteDir, Math.min(10_000, listRem)),
-        catch: (cause) =>
-          new T4SessionBoxError({
-            operation: "private-pull-list",
-            boxId: box.boxId,
-            reason: cause instanceof Error ? cause.message : String(cause),
-            cause,
-          }),
-      }).pipe(
-        Effect.map((entries) => ({ ok: true as const, entries })),
-        Effect.catch((err) =>
-          Effect.succeed({
-            ok: false as const,
-            reason: `list_failed (${remoteDir}): ${err.reason}`,
-          }),
-        ),
-      );
-      if (!listRes.ok) {
-        return { ok: false, reason: listRes.reason };
-      }
-
-      const sortedEntries = listRes.entries.toSorted((a, b) => a.name.localeCompare(b.name));
-      for (const entry of sortedEntries) {
-        if (entry.type === "symlink") continue;
-        if (entry.type !== "dir" && entry.type !== "file") continue;
-        if (isUnsafePrivateSegment(entry.name)) continue;
-
-        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-        if (entry.type === "dir") {
-          if (isExcludedPrivateDirSegment(entry.name)) continue;
-          dirQueue.push(rel);
-          continue;
-        }
-
-        const normRel = normalizeSafePrivateRelPath(rel);
-        if (normRel === null) continue;
-
-        if (entry.size !== undefined && entry.size > MAX_PRIVATE_FILE_BYTES) {
-          yield* Effect.logWarning(
-            "t4 session box skipping oversized ~/private file during pre-termination pull",
-            {
-              boxId: box.boxId,
-              path: normRel,
-              size: entry.size,
-              maxBytes: MAX_PRIVATE_FILE_BYTES,
-            },
-          );
-          skippedOversized.push({ path: normRel, size: entry.size });
-          continue;
-        }
-
-        const localInfo = inspectLocalPrivateFileSync(normRel);
-        if (localInfo.kind === "invalid") {
-          return { ok: false, reason: localInfo.reason };
-        }
-        if (localInfo.kind === "file" && entry.mtimeMs !== undefined) {
-          const localSt = localInfo.stat;
-          if (localSt.mtimeMs > entry.mtimeMs + 1_000) continue;
-          if (
-            entry.size !== undefined &&
-            localSt.size === entry.size &&
-            Math.abs(localSt.mtimeMs - entry.mtimeMs) <= 1_000
-          ) {
-            continue;
-          }
-        }
-
-        const statRem = remainingMs();
-        if (statRem <= 0) {
-          return { ok: false, reason: "private_pull_timeout" };
-        }
-        const remotePath = `${REMOTE_PRIVATE_ROOT}/${normRel}`;
-        const fileStatRes = yield* Effect.tryPromise({
-          try: () => agentFsStat(target, remotePath, Math.min(10_000, statRem)),
-          catch: (cause) =>
-            new T4SessionBoxError({
-              operation: "private-pull-stat",
-              boxId: box.boxId,
-              reason: cause instanceof Error ? cause.message : String(cause),
-              cause,
-            }),
-        }).pipe(
-          Effect.map((stat) => ({ ok: true as const, stat })),
-          Effect.catch((err) =>
-            Effect.succeed({
-              ok: false as const,
-              reason: `stat_failed (${normRel}): ${err.reason}`,
-            }),
-          ),
-        );
-        if (!fileStatRes.ok) {
-          return { ok: false, reason: fileStatRes.reason };
-        }
-        const fileStat = fileStatRes.stat;
-        if (!fileStat.exists || fileStat.type !== "file") continue;
-        if (fileStat.realPath && NodePath.posix.resolve(fileStat.realPath) !== remotePath) {
-          continue;
-        }
-        const remoteSize = fileStat.size ?? entry.size;
-        const remoteMtimeMs = fileStat.mtimeMs ?? entry.mtimeMs;
-        if (remoteSize !== undefined && remoteSize > MAX_PRIVATE_FILE_BYTES) {
-          yield* Effect.logWarning(
-            "t4 session box skipping oversized ~/private file during pre-termination pull",
-            {
-              boxId: box.boxId,
-              path: normRel,
-              size: remoteSize,
-              maxBytes: MAX_PRIVATE_FILE_BYTES,
-            },
-          );
-          skippedOversized.push({ path: normRel, size: remoteSize });
-          continue;
-        }
-        if (localInfo.kind === "file" && remoteMtimeMs !== undefined) {
-          const localSt = localInfo.stat;
-          if (localSt.mtimeMs > remoteMtimeMs + 1_000) continue;
-          if (
-            remoteSize !== undefined &&
-            localSt.size === remoteSize &&
-            Math.abs(localSt.mtimeMs - remoteMtimeMs) <= 1_000
-          ) {
-            continue;
-          }
-        }
-
-        const chunks: Array<Buffer> = [];
-        let totalBytes = 0;
-        let lastReportedSize = remoteSize ?? 0;
-        let readMtimeMs = remoteMtimeMs;
-        let skippedTooLarge = false;
-        while (true) {
-          const readRem = remainingMs();
-          if (readRem <= 0) {
-            return { ok: false, reason: "private_pull_timeout" };
-          }
-          const maxChunk = MAX_PRIVATE_FILE_BYTES - totalBytes;
-          if (maxChunk <= 0) {
-            yield* Effect.logWarning(
-              "t4 session box skipping oversized ~/private file during pre-termination pull",
-              {
-                boxId: box.boxId,
-                path: normRel,
-                size: lastReportedSize,
-                maxBytes: MAX_PRIVATE_FILE_BYTES,
-              },
-            );
-            skippedOversized.push({ path: normRel, size: lastReportedSize });
-            skippedTooLarge = true;
-            break;
-          }
-          const readRes = yield* Effect.tryPromise({
-            try: () =>
-              agentFsRead(
-                target,
-                { path: remotePath, offset: totalBytes, maxBytes: maxChunk },
-                Math.min(15_000, readRem),
-              ),
-            catch: (cause) =>
-              new T4SessionBoxError({
-                operation: "private-pull-read",
-                boxId: box.boxId,
-                reason: cause instanceof Error ? cause.message : String(cause),
-                cause,
-              }),
-          }).pipe(
-            Effect.map((res) => ({ ok: true as const, res })),
-            Effect.catch((err) =>
-              Effect.succeed({
-                ok: false as const,
-                reason: `read_failed (${normRel}): ${err.reason}`,
-              }),
-            ),
-          );
-          if (!readRes.ok) {
-            return { ok: false, reason: readRes.reason };
-          }
-          lastReportedSize = readRes.res.size;
-          if (readRes.res.mtimeMs > 0) readMtimeMs = readRes.res.mtimeMs;
-          if (readRes.res.size > MAX_PRIVATE_FILE_BYTES) {
-            yield* Effect.logWarning(
-              "t4 session box skipping oversized ~/private file during pre-termination pull",
-              {
-                boxId: box.boxId,
-                path: normRel,
-                size: readRes.res.size,
-                maxBytes: MAX_PRIVATE_FILE_BYTES,
-              },
-            );
-            skippedOversized.push({ path: normRel, size: readRes.res.size });
-            skippedTooLarge = true;
-            break;
-          }
-          if (readRes.res.bytes.byteLength > 0) {
-            chunks.push(readRes.res.bytes);
-            totalBytes += readRes.res.bytes.byteLength;
-          }
-          if (!readRes.res.truncated) break;
-          if (readRes.res.bytes.byteLength === 0) {
-            return { ok: false, reason: `truncated empty read for '${normRel}'` };
-          }
-        }
-        if (skippedTooLarge) continue;
-
-        const fileBytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
-        const fileSha = sha256Hex(fileBytes);
-        const writeOutcome = yield* Effect.sync(() =>
-          writePrivateFileSync(homeDir, normRel, fileBytes, fileSha, {
-            mode: fileStat.mode,
-            mtimeMs: readMtimeMs,
-          }),
-        );
-        if (!writeOutcome.ok) {
-          return { ok: false, reason: writeOutcome.reason };
-        }
-        if (writeOutcome.written) {
-          pulled += 1;
-        }
-      }
-    }
-
-    return { ok: true, pulled, skippedOversized };
+    return result;
   });
+
+  const isPrivatePullBackedOff = (boxId: string, nowMs: number): boolean =>
+    nowMs < (privatePullRetry.get(boxId)?.notBeforeMs ?? 0);
 
   const wakeStoppedBoxAndPullPrivate = Effect.fn(
     "T4SessionBoxManager.wakeStoppedBoxAndPullPrivate",
@@ -7216,6 +6650,27 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (boxInstanceId === null) {
       return { ok: true as const, started: false, instanceId: null as string | null, pulled: 0 };
     }
+    if (isPrivatePullBackedOff(box.boxId, yield* Clock.currentTimeMillis)) {
+      return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+    }
+    // Each failed try started and stopped a machine, so wait longer before the next one.
+    const recordFailure = Effect.gen(function* () {
+      const failures = (privatePullRetry.get(box.boxId)?.failures ?? 0) + 1;
+      const waitMs = Math.min(
+        privatePullBackoffMs * 2 ** (failures - 1),
+        MAX_PRIVATE_PULL_BACKOFF_MS,
+      );
+      privatePullRetry.set(box.boxId, {
+        failures,
+        notBeforeMs: (yield* Clock.currentTimeMillis) + waitMs,
+      });
+      if (box.error === null) {
+        yield* store
+          .updateBox(box.boxId, { error: "private_pull_failed", updatedAt: yield* nowIso })
+          .pipe(Effect.ignore);
+      }
+      return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+    });
     const stopBestEffort = (instanceId: string) =>
       Effect.tryPromise({
         try: () => awsDriver.stop({ boxId: box.boxId, instanceId }),
@@ -7260,7 +6715,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (startInfo === null) {
         // devbox start may have invoked AWS start-instances before exiting on timeout; stop best-effort.
         yield* stopBestEffort(boxInstanceId);
-        return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+        return yield* recordFailure;
       }
       const startedId = startInfo.instanceId || boxInstanceId;
 
@@ -7277,7 +6732,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           { boxId: box.boxId, instanceId: startedId },
         );
         yield* stopBestEffort(startedId);
-        return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+        return yield* recordFailure;
       }
 
       const healthy = yield* Effect.tryPromise({
@@ -7305,13 +6760,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       );
       if (!healthy) {
         yield* stopBestEffort(startedId);
-        return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+        return yield* recordFailure;
       }
 
       // Never call /bootstrap here: /fs/* works before bootstrap and avoids clobbering disk edits.
       const pullRes = yield* pullPrivateTreeFromBox(tempBox, tempTarget, {
-        timeoutMs: privatePullTimeoutMs,
+        shouldYield: () => (wakingBoxCounts.get(box.boxId) ?? 0) > 0,
       });
+      if (!pullRes.ok && pullRes.reason === PRIVATE_PULL_YIELDED) {
+        // A thread is waiting for this box: hand it over running instead of stopping it first.
+        yield* Effect.logInfo("t4 session box ~/private pull gave way to a waking thread", {
+          boxId: box.boxId,
+          files: pullRes.pulled,
+        });
+        return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+      }
       if (!pullRes.ok) {
         yield* Effect.logWarning("t4 session box stopped-box ~/private pull failed", {
           boxId: box.boxId,
@@ -7319,9 +6782,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           reason: pullRes.reason,
         });
         yield* stopBestEffort(startedId);
-        return { ok: false as const, started: false, reason: "private_pull_failed" as const };
+        return yield* recordFailure;
       }
 
+      privatePullRetry.delete(box.boxId);
       const verifiedAt = yield* nowIso;
       yield* withBoxMetaLock(
         box.boxId,
@@ -7329,11 +6793,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           const latest = (yield* getBoxById(box.boxId)) ?? box;
           yield* store
             .updateBox(box.boxId, {
-              sessionMetadataJson: mergePrivateSyncVerified(
+              sessionMetadataJson: mergePrivateCopyVerified(
                 latest.sessionMetadataJson,
                 latest.threadId,
                 true,
               ),
+              ...(latest.error === "private_pull_failed" ? { error: null } : {}),
               updatedAt: verifiedAt,
             })
             .pipe(Effect.ignore);
@@ -7400,9 +6865,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
 
       const target = buildTarget(box);
-      let preStopHealth: RemoteHealthResponse | null = null;
-      let privateSyncVerifiedOnStop = false;
-      let preBakePullFailed = false;
+      let privateCopyVerifiedOnStop = false;
+      let privatePullFailed = false;
       if (target !== null) {
         if (!opts?.force) {
           const health = yield* Effect.tryPromise({
@@ -7415,7 +6879,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 cause,
               }),
           }).pipe(Effect.orElseSucceed(() => null));
-          preStopHealth = health;
           const allowedTrackedPtys = opts?.closeIdlePtys ? trackedPtyCount : 0;
           if (health !== null && health.activeProcs > allowedTrackedPtys) {
             return { ok: false, reason: `active_procs:${health.activeProcs}` } as const;
@@ -7444,7 +6907,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   cause,
                 }),
             }).pipe(Effect.orElseSucceed(() => null));
-            if (afterPtyCloseHealth !== null) preStopHealth = afterPtyCloseHealth;
             if (afterPtyCloseHealth !== null && afterPtyCloseHealth.activeProcs > 0) {
               return {
                 ok: false,
@@ -7454,21 +6916,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
         }
 
-        if (preStopHealth === null) {
-          preStopHealth = yield* Effect.tryPromise({
-            try: () => agentHealth(target, 5_000),
-            catch: (cause) =>
-              new T4SessionBoxError({
-                operation: "health",
-                boxId: box.boxId,
-                reason: cause instanceof Error ? cause.message : String(cause),
-                cause,
-              }),
-          }).pipe(Effect.orElseSucceed(() => null));
-        }
-
         // Export fail-closed snapshot BEFORE stopping EC2.
-        const exportResult = yield* exportAndVerifySnapshot(
+        yield* exportAndVerifySnapshot(
           box,
           target,
           opts?.isThreadActive !== undefined ? { isThreadActive: opts.isThreadActive } : undefined,
@@ -7486,23 +6935,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           })),
         );
 
-        if (preStopHealth?.privateSync === true) {
-          // Baked AMIs flush ~/private before /snapshot/export finishes.
-          privateSyncVerifiedOnStop = exportResult.ok === true;
-        } else {
-          const pullRes = yield* pullPrivateTreeFromBox(box, target, {
-            timeoutMs: privatePullTimeoutMs,
+        // The box's own word is not enough (it skips large files): compare its files with mserv's.
+        const pullRes = yield* pullPrivateTreeFromBox(box, target, {
+          shouldYield: opts?.force
+            ? undefined
+            : () => (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0,
+        });
+        privateCopyVerifiedOnStop = pullRes.ok;
+        if (!pullRes.ok) {
+          privatePullFailed = true;
+          yield* Effect.logWarning("t4 session box pre-stop ~/private pull failed", {
+            boxId: box.boxId,
+            reason: pullRes.reason,
           });
-          if (pullRes.ok) {
-            privateSyncVerifiedOnStop = true;
-          } else {
-            privateSyncVerifiedOnStop = false;
-            preBakePullFailed = true;
-            yield* Effect.logWarning("t4 session box pre-stop ~/private pull failed", {
-              boxId: box.boxId,
-              reason: pullRes.reason,
-            });
-          }
         }
       } else if ((opts?.force || opts?.closeIdlePtys) && trackedPtyCount > 0) {
         yield* closeTrackedPtysForBox(
@@ -7592,7 +7037,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (
         needsOnDemandMigration &&
         verifySnapshotSafeForHibernation(latestAfterExport).safe &&
-        privateSyncVerifiedOnStop
+        privateCopyVerifiedOnStop
       ) {
         const instanceIdToTerminate = instanceIdToStop;
         if (instanceIdToTerminate) {
@@ -7622,7 +7067,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               latestForMeta.threadId,
               false,
             );
-            nextMetaJson = mergePrivateSyncVerified(nextMetaJson, latestForMeta.threadId, true);
+            nextMetaJson = mergePrivateCopyVerified(nextMetaJson, latestForMeta.threadId, true);
             if (parseSessionMetadataJson(nextMetaJson).preserveLocalArtifactsOnNextWake === true) {
               nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
                 nextMetaJson,
@@ -7670,15 +7115,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         box.boxId,
         Effect.gen(function* () {
           const latestForMeta = (yield* getBoxById(box.boxId)) ?? latestAfterExport;
-          let nextMetaJson = mergePrivateSyncVerified(
+          let nextMetaJson = mergePrivateCopyVerified(
             latestForMeta.sessionMetadataJson,
             latestForMeta.threadId,
-            privateSyncVerifiedOnStop,
+            privateCopyVerifiedOnStop,
           );
           if (discoveredSpotOnStop) {
             nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latestForMeta.threadId, true);
           }
-          if (preBakePullFailed) {
+          if (privatePullFailed) {
             nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
               nextMetaJson,
               latestForMeta.threadId,
@@ -7734,7 +7179,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return { ok: true } as const;
       }
       const postStopMeta = parseSessionMetadataJson(current.sessionMetadataJson);
-      if (postStopMeta.privateSyncVerified !== true) {
+      if (postStopMeta.privateCopyVerified !== true) {
         yield* Effect.logWarning(
           "t4 session box hibernation refused (private_sync_unverified after stop)",
           { boxId: current.boxId, instanceId: current.instanceId },
@@ -7755,7 +7200,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (
       !cameFromRunning &&
       current.instanceId !== null &&
-      parseSessionMetadataJson(current.sessionMetadataJson).privateSyncVerified !== true
+      parseSessionMetadataJson(current.sessionMetadataJson).privateCopyVerified !== true
     ) {
       // Covers stopped, provisioning, and error boxes with a live/intact EBS volume.
       const wakePull = yield* wakeStoppedBoxAndPullPrivate(current);
@@ -7770,7 +7215,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     if (
       current.instanceId !== null &&
-      parseSessionMetadataJson(current.sessionMetadataJson).privateSyncVerified !== true
+      parseSessionMetadataJson(current.sessionMetadataJson).privateCopyVerified !== true
     ) {
       return { ok: false, reason: "private_sync_unverified" } as const;
     }
@@ -7869,7 +7314,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             if (!safety.safe) {
               return { ok: false, reason: safety.reason } as const;
             }
-            if (parseSessionMetadataJson(box.sessionMetadataJson).privateSyncVerified !== true) {
+            if (parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified !== true) {
               const wakePull = yield* wakeStoppedBoxAndPullPrivate(box);
               if (!wakePull.ok) {
                 return { ok: false, reason: "private_pull_failed" } as const;
@@ -7902,18 +7347,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               }).pipe(Effect.ignore);
             }
             if (!opts?.force) {
-              const termHealth = yield* Effect.tryPromise({
-                try: () => agentHealth(target, 5_000),
-                catch: (cause) =>
-                  new T4SessionBoxError({
-                    operation: "health",
-                    boxId: box.boxId,
-                    reason: cause instanceof Error ? cause.message : String(cause),
-                    cause,
-                  }),
-              }).pipe(Effect.orElseSucceed(() => null));
-              const privateSyncSupported = termHealth?.privateSync === true;
-
               // Export final snapshot before permanent termination (retained 30d); any failure refuses EBS delete.
               const exported = yield* exportAndVerifySnapshot(box, target).pipe(
                 Effect.tapError((cause) =>
@@ -7947,7 +7380,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   : null;
 
               if (failure === null) {
-                if (privateSyncSupported) {
+                const pullRes = yield* pullPrivateTreeFromBox(box, target);
+                if (pullRes.ok) {
                   const verifiedAt = yield* nowIso;
                   yield* withBoxMetaLock(
                     box.boxId,
@@ -7955,7 +7389,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       const fresh = (yield* getBoxById(box.boxId)) ?? latest;
                       yield* store
                         .updateBox(box.boxId, {
-                          sessionMetadataJson: mergePrivateSyncVerified(
+                          sessionMetadataJson: mergePrivateCopyVerified(
                             fresh.sessionMetadataJson,
                             fresh.threadId,
                             true,
@@ -7966,38 +7400,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     }),
                   );
                 } else {
-                  const pullRes = yield* pullPrivateTreeFromBox(box, target, {
-                    timeoutMs: privatePullTimeoutMs,
-                  });
-                  if (pullRes.ok) {
-                    const verifiedAt = yield* nowIso;
-                    yield* withBoxMetaLock(
-                      box.boxId,
-                      Effect.gen(function* () {
-                        const fresh = (yield* getBoxById(box.boxId)) ?? latest;
-                        yield* store
-                          .updateBox(box.boxId, {
-                            sessionMetadataJson: mergePrivateSyncVerified(
-                              fresh.sessionMetadataJson,
-                              fresh.threadId,
-                              true,
-                            ),
-                            updatedAt: verifiedAt,
-                          })
-                          .pipe(Effect.ignore);
-                      }),
-                    );
-                  } else {
-                    yield* Effect.logWarning(
-                      "t4 session box pre-terminate ~/private pull failed; preserving EBS",
-                      { boxId: box.boxId, reason: pullRes.reason },
-                    );
-                    failure = {
-                      errorText: "private_pull_failed",
-                      returnReason: "private_pull_failed",
-                      preservePrivate: true,
-                    };
-                  }
+                  yield* Effect.logWarning(
+                    "t4 session box pre-terminate ~/private pull failed; preserving EBS",
+                    { boxId: box.boxId, reason: pullRes.reason },
+                  );
+                  failure = {
+                    errorText: "private_pull_failed",
+                    returnReason: "private_pull_failed",
+                    preservePrivate: true,
+                  };
                 }
               }
 
@@ -8036,7 +7447,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   box.boxId,
                   Effect.gen(function* () {
                     const fresh = (yield* getBoxById(box.boxId)) ?? latest;
-                    let nextMetaJson = mergePrivateSyncVerified(
+                    let nextMetaJson = mergePrivateCopyVerified(
                       fresh.sessionMetadataJson,
                       fresh.threadId,
                       false,
@@ -8062,14 +7473,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 return { ok: false, reason: failure.returnReason } as const;
               }
             } else {
-              // Forced cleanup: best-effort bounded pull for pre-bake AMIs without blocking deletion.
+              // Forced cleanup: best-effort bounded pull without blocking deletion.
               const forceHealth = yield* Effect.tryPromise({
                 try: () => agentHealth(target, 2_000),
                 catch: () => undefined,
               }).pipe(Effect.orElseSucceed(() => null));
-              if (forceHealth !== null && forceHealth.ok && forceHealth.privateSync !== true) {
+              if (forceHealth !== null && forceHealth.ok) {
                 yield* pullPrivateTreeFromBox(box, target, {
-                  timeoutMs: FORCED_PRIVATE_PULL_BUDGET_MS,
+                  maxMs: FORCED_PRIVATE_PULL_MAX_MS,
                 }).pipe(Effect.ignore);
               }
             }
@@ -8081,7 +7492,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             // Fail-closed (N2/P1/AI-807): never delete EBS on a running/provisioning box without a verified snapshot & private sync.
             const safety = verifySnapshotSafeForHibernation(box);
             const privateVerified =
-              parseSessionMetadataJson(box.sessionMetadataJson).privateSyncVerified === true;
+              parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified === true;
             const refusalReason = !safety.safe
               ? safety.reason
               : !privateVerified
@@ -8119,7 +7530,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (!opts?.force && box.instanceId !== null) {
             const preTermBox = (yield* getBoxById(box.boxId)) ?? box;
             if (
-              parseSessionMetadataJson(preTermBox.sessionMetadataJson).privateSyncVerified !== true
+              parseSessionMetadataJson(preTermBox.sessionMetadataJson).privateCopyVerified !== true
             ) {
               return { ok: false, reason: "private_sync_unverified" } as const;
             }
@@ -8211,6 +7622,42 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }),
     );
 
+  /** Hibernates a box only if it is still stopped once its lock is held: it may have woken since. */
+  const hibernateStoppedBox = (
+    boxId: string,
+    opts?: { readonly pricingMode?: SessionBoxPricingMode },
+  ) =>
+    withBoxLock(
+      boxId,
+      Effect.gen(function* () {
+        const fresh = yield* getBoxById(boxId);
+        if (fresh?.state !== "stopped" || (wakingBoxCounts.get(boxId) ?? 0) > 0) {
+          return { ok: false, reason: "waking" } as const;
+        }
+        return yield* hibernateBoxUnlocked(fresh, opts);
+      }),
+    );
+
+  /**
+   * Copies a stopped box's ~/private and hibernates it in the background, a few boxes at a time:
+   * each one starts its machine, which would hold up the sweep and any thread waiting for a slot.
+   */
+  const startStoppedPull = Effect.fnUntraced(function* (
+    boxId: string,
+    opts?: { readonly pricingMode?: SessionBoxPricingMode },
+  ) {
+    if (queuedStoppedPulls.has(boxId)) return;
+    queuedStoppedPulls.add(boxId);
+    yield* stoppedPullSlots.withPermit(hibernateStoppedBox(boxId, opts)).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("t4 session box background hibernation failed", { boxId, cause }),
+      ),
+      Effect.ignore,
+      Effect.ensuring(Effect.sync(() => queuedStoppedPulls.delete(boxId))),
+      Effect.forkIn(managerScope, { startImmediately: true }),
+    );
+  });
+
   const reap: T4SessionBoxManager["Service"]["reap"] = Effect.fn("T4SessionBoxManager.reap")(
     function* (opts) {
       const cfg = getConfig();
@@ -8239,7 +7686,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           skipped.push({ boxId: box.boxId, reason: "waking" });
           continue;
         }
-        if (privatePullingBoxes.has(box.boxId)) {
+        if (privatePullingBoxes.has(box.boxId) || queuedStoppedPulls.has(box.boxId)) {
           skipped.push({ boxId: box.boxId, reason: "private_pull_in_progress" });
           continue;
         }
@@ -8287,6 +7734,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
         } else if (box.state === "stopped") {
           const stoppedMeta = parseSessionMetadataJson(box.sessionMetadataJson);
+          const needsPrivatePull =
+            box.instanceId !== null && stoppedMeta.privateCopyVerified !== true;
+          const pullBackedOff = needsPrivatePull && isPrivatePullBackedOff(box.boxId, nowMs);
           let ghostHandled = false;
           if (
             box.instanceId !== null &&
@@ -8330,6 +7780,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 const ec2State = described?.state.trim().toLowerCase() ?? "";
                 if (ec2State === "stopped" && isAwsSpotInstance(described)) {
                   const safety = verifySnapshotSafeForHibernation(fresh);
+                  if (safety.safe && needsPrivatePull) {
+                    return pullBackedOff
+                      ? { kind: "skipped" as const, reason: "private_pull_backoff" }
+                      : { kind: "pull" as const, pricingMode: "on-demand" as const };
+                  }
                   if (safety.safe) {
                     yield* Effect.logInfo(
                       "t4 session box reap retiring stopped persistent spot instance to hibernated on-demand",
@@ -8378,12 +7833,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 );
                 verifiedBootstrapByBox.delete(fresh.boxId);
                 const safety = verifySnapshotSafeForHibernation(fresh);
-                if (safety.safe) {
+                const pricingMode =
+                  isAwsSpotInstance(described) || cfg.pricingMode === "on-demand"
+                    ? ("on-demand" as const)
+                    : undefined;
+                if (safety.safe && needsPrivatePull && !pullBackedOff) {
+                  return { kind: "pull" as const, pricingMode };
+                }
+                if (safety.safe && !needsPrivatePull) {
                   const hibOutcome = yield* hibernateBoxUnlocked(
                     fresh,
-                    isAwsSpotInstance(described) || cfg.pricingMode === "on-demand"
-                      ? { pricingMode: "on-demand" }
-                      : undefined,
+                    pricingMode !== undefined ? { pricingMode } : undefined,
                   ).pipe(
                     Effect.orElseSucceed(() => ({ ok: false, reason: "hibernate_error" }) as const),
                   );
@@ -8418,11 +7878,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 return {
                   kind: "ghost-stopped" as const,
                   stopOk,
-                  unsafeReason: safety.reason,
+                  unsafeReason: safety.safe ? "private_pull_backoff" : safety.reason,
                 };
               }),
             );
-            if (ghostAction.kind === "hibernated") {
+            if (ghostAction.kind === "pull") {
+              yield* startStoppedPull(
+                box.boxId,
+                ghostAction.pricingMode !== undefined
+                  ? { pricingMode: ghostAction.pricingMode }
+                  : undefined,
+              );
+              skipped.push({ boxId: box.boxId, reason: "private_pull_started" });
+              ghostHandled = true;
+            } else if (ghostAction.kind === "hibernated") {
               hibernated.push(box.boxId);
               ghostHandled = true;
             } else if (ghostAction.kind === "skipped") {
@@ -8447,7 +7916,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
           const stoppedMs = box.stoppedAt ? Date.parse(box.stoppedAt) : Date.parse(box.updatedAt);
           if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) continue;
-          const outcome = yield* hibernateBox(box.boxId).pipe(
+          const snapshotSafety = verifySnapshotSafeForHibernation(box);
+          if (needsPrivatePull && snapshotSafety.safe) {
+            if (!pullBackedOff) yield* startStoppedPull(box.boxId);
+            skipped.push({
+              boxId: box.boxId,
+              reason: pullBackedOff ? "private_pull_backoff" : "private_pull_started",
+            });
+            continue;
+          }
+          const outcome = yield* hibernateStoppedBox(box.boxId).pipe(
             Effect.orElseSucceed(() => ({ ok: false, reason: "hibernate_error" }) as const),
           );
           if (outcome.ok) hibernated.push(box.boxId);
@@ -8812,7 +8290,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     maxBytes: number,
   ): Promise<{
     readonly bundleB64: string | undefined;
-    readonly skipped: ReadonlyArray<string>;
+    /** Files that did not fit the bundle; they follow as one streamed archive after bootstrap. */
+    readonly overflow: ReadonlyArray<string>;
     readonly keptCount: number;
   }> => {
     const privateRoot = NodePath.join(homeDir, "private");
@@ -8820,10 +8299,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     try {
       rootStat = NodeFS.lstatSync(privateRoot);
     } catch {
-      return { bundleB64: undefined, skipped: [], keptCount: 0 };
+      return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      return { bundleB64: undefined, skipped: [], keptCount: 0 };
+      return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
 
     const cachedGitStatusBranch = parseValidBranchFromGitStatusJson(box.cachedGitStatusJson);
@@ -8834,7 +8313,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       NodePath.basename(box.worktreePath),
     ]);
     if (issueIds.length === 0) {
-      return { bundleB64: undefined, skipped: [], keptCount: 0 };
+      return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
     const issueIdSet = new Set(issueIds);
 
@@ -8842,7 +8321,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     try {
       rootEntries = NodeFS.readdirSync(privateRoot, { withFileTypes: true });
     } catch {
-      return { bundleB64: undefined, skipped: [], keptCount: 0 };
+      return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
 
     const dirsByUpperIssueId = new Map<string, Array<string>>();
@@ -8879,7 +8358,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
 
     interface PrivateBundleGroup {
-      readonly label: string;
       readonly files: ReadonlyArray<SafePrivateFileEntry>;
     }
     const groups: Array<PrivateBundleGroup> = [];
@@ -8898,24 +8376,24 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           seenFolders.add(folderName);
           const files = collectSafePrivateFiles(privateRoot, folderName);
           if (files.length > 0) {
-            groups.push({ label: `${folderName}/`, files });
+            groups.push({ files });
           }
         }
       }
       const rootFiles = rootFilesByUpperIssueId.get(upper);
       if (rootFiles !== undefined && rootFiles.length > 0) {
         const sortedRootFiles = rootFiles.toSorted((a, b) => a.rel.localeCompare(b.rel));
-        groups.push({ label: `${issueId}-root-files`, files: sortedRootFiles });
+        groups.push({ files: sortedRootFiles });
       }
     }
 
     if (groups.length === 0) {
-      return { bundleB64: undefined, skipped: [], keptCount: 0 };
+      return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
     if (maxBytes <= 0) {
       return {
         bundleB64: undefined,
-        skipped: groups.map((g) => g.label),
+        overflow: groups.flatMap((g) => g.files.map((f) => f.rel)),
         keptCount: 0,
       };
     }
@@ -8947,14 +8425,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (allBytes !== null) {
         return {
           bundleB64: allBytes.toString("base64"),
-          skipped: [],
+          overflow: [],
           keptCount: allRelPaths.length,
         };
       }
 
       const keptPaths: Array<string> = [];
       let bestBytes: Buffer | null = null;
-      const skipped: Array<string> = [];
+      const overflow: Array<string> = [];
 
       for (let gi = 0; gi < groups.length; gi += 1) {
         const group = groups[gi]!;
@@ -8999,22 +8477,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }
           bestBytes = bestCandidate;
           for (let i = bestK; i < sortedFiles.length; i += 1) {
-            skipped.push(sortedFiles[i]!.rel);
+            overflow.push(sortedFiles[i]!.rel);
           }
         } else {
-          skipped.push(group.label);
+          overflow.push(...groupRelPaths);
         }
       }
 
       return {
         bundleB64: bestBytes !== null ? bestBytes.toString("base64") : undefined,
-        skipped,
+        overflow,
         keptCount: keptPaths.length,
       };
     } catch {
       return {
         bundleB64: undefined,
-        skipped: groups.map((g) => g.label),
+        overflow: groups.flatMap((g) => g.files.map((f) => f.rel)),
         keptCount: 0,
       };
     }
@@ -9023,7 +8501,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const collectPrivateBundleB64 = Effect.fn("T4SessionBoxManager.collectPrivateBundleB64")(
     function* (box: T4SessionBoxRow, maxBytes = maxPrivateBundleBytes) {
       const privateRoot = NodePath.join(homeDir, "private");
-      if (!NodeFS.existsSync(privateRoot)) return undefined;
+      if (!NodeFS.existsSync(privateRoot)) return { bundleB64: undefined, overflow: [] };
       const threadIds = [
         ...new Set(
           [box.threadId, ...parseAttachedThreadsJson(box.attachedThreadsJson)]
@@ -9037,21 +8515,63 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const outcome = yield* Effect.promise(() =>
         buildPrivateBundleB64(box, linkedIssueIds, maxBytes),
       );
-      if (outcome.skipped.length > 0) {
-        yield* Effect.logWarning(
-          "t4 session box trimmed ~/private bootstrap bundle to fit budget",
+      if (outcome.overflow.length > 0) {
+        yield* Effect.logInfo(
+          "t4 session box sends ~/private files over the bundle budget after bootstrap",
           {
             boxId: box.boxId,
             maxBytes,
             keptCount: outcome.keptCount,
-            skippedCount: outcome.skipped.length,
-            skipped: outcome.skipped.slice(0, 20),
+            overflowCount: outcome.overflow.length,
+            overflow: outcome.overflow.slice(0, 20),
           },
         );
       }
-      return outcome.bundleB64;
+      return { bundleB64: outcome.bundleB64, overflow: outcome.overflow };
     },
   );
+
+  /** Puts ~/private files the bundle had no room for on the box; logs what could not be sent. */
+  const restorePrivateOverflow = Effect.fn("T4SessionBoxManager.restorePrivateOverflow")(function* (
+    box: T4SessionBoxRow,
+    target: SessionBoxTarget,
+    relPaths: ReadonlyArray<string>,
+  ) {
+    if (restoringPrivateBoxes.has(box.boxId)) return;
+    restoringPrivateBoxes.add(box.boxId);
+    yield* Effect.tryPromise({
+      try: (signal) => restorePrivateFiles({ target, homeDir, relPaths, signal }),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "private-restore",
+          boxId: box.boxId,
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    }).pipe(
+      Effect.retry({ times: 1 }),
+      Effect.tap((result) =>
+        result.noRoom > 0
+          ? Effect.logWarning("t4 session box has no room for some ~/private files", {
+              boxId: box.boxId,
+              ...result,
+            })
+          : Effect.logInfo("t4 session box restored large ~/private files", {
+              boxId: box.boxId,
+              ...result,
+            }),
+      ),
+      Effect.tapError((cause) =>
+        Effect.logWarning("t4 session box failed to restore large ~/private files", {
+          boxId: box.boxId,
+          files: relPaths.length,
+          cause,
+        }),
+      ),
+      Effect.ignore,
+      Effect.ensuring(Effect.sync(() => restoringPrivateBoxes.delete(box.boxId))),
+    );
+  });
 
   const collectDefaultsBundle = async (): Promise<{
     readonly defaultsBundleB64: string;
@@ -9182,6 +8702,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       });
     }
     let privateBundleB64: string | undefined;
+    let privateOverflow: ReadonlyArray<string> = [];
     if (opts.includeArtifactsBundle !== false && opts.includePrivateBundle !== false) {
       const otherBundlesB64Bytes =
         (snapshotB64 !== undefined ? Buffer.byteLength(snapshotB64, "utf8") : 0) +
@@ -9196,7 +8717,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const dynamicRawBudget =
         remainingB64Budget > 4 ? Math.floor((remainingB64Budget - 1) / 4) * 3 : 0;
       const effectiveMaxPrivateBytes = Math.min(maxPrivateBundleBytes, dynamicRawBudget);
-      privateBundleB64 = yield* collectPrivateBundleB64(box, effectiveMaxPrivateBytes);
+      const privateBundle = yield* collectPrivateBundleB64(box, effectiveMaxPrivateBytes);
+      privateBundleB64 = privateBundle.bundleB64;
+      privateOverflow = privateBundle.overflow;
     }
     const preBootstrapRetryVersion = pendingCredentialRetryByBox.get(box.boxId)?.version ?? null;
     const secrets = collectSecretsForBootstrap();
@@ -9464,6 +8987,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     } else {
       verifiedBootstrapByBox.delete(box.boxId);
     }
+
+    if (privateOverflow.length > 0) {
+      // Usually done before the thread starts; a very large folder keeps arriving while it works.
+      const restore = yield* restorePrivateOverflow(box, target, privateOverflow).pipe(
+        Effect.forkIn(managerScope),
+      );
+      yield* Fiber.join(restore).pipe(Effect.timeoutOption(PRIVATE_RESTORE_WAIT_MS));
+    }
   });
 
   const resolveRepoNameForLaunch = (box: T4SessionBoxRow, cfg: SessionBoxConfig): string => {
@@ -9479,22 +9010,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return box.projectId.trim() || cfg.client;
   };
 
-  const clearPrivateSyncVerifiedIfSet = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
-    if (parseSessionMetadataJson(box.sessionMetadataJson).privateSyncVerified !== true) {
+  const clearPrivateCopyVerifiedIfSet = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
+    if (parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified !== true) {
       return box;
     }
     return yield* withBoxMetaLock(
       box.boxId,
       Effect.gen(function* () {
         const latest = (yield* getBoxById(box.boxId)) ?? box;
-        if (parseSessionMetadataJson(latest.sessionMetadataJson).privateSyncVerified !== true) {
+        if (parseSessionMetadataJson(latest.sessionMetadataJson).privateCopyVerified !== true) {
           return latest;
         }
         const now = yield* nowIso;
         return (
           (yield* store
             .updateBox(box.boxId, {
-              sessionMetadataJson: mergePrivateSyncVerified(
+              sessionMetadataJson: mergePrivateCopyVerified(
                 latest.sessionMetadataJson,
                 latest.threadId,
                 false,
@@ -9632,7 +9163,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   yield* touchActivity(box.boxId);
                   entry.touchedActivity = true;
                 }
-                const fresh = yield* clearPrivateSyncVerifiedIfSet(
+                const fresh = yield* clearPrivateCopyVerifiedIfSet(
                   (yield* getBoxById(box.boxId)) ?? box,
                 );
                 return { kind: "ready" as const, value: { box: fresh, target } };
@@ -9674,7 +9205,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       yield* touchActivity(box.boxId);
                       entry.touchedActivity = true;
                     }
-                    const fresh = yield* clearPrivateSyncVerifiedIfSet(
+                    const fresh = yield* clearPrivateCopyVerifiedIfSet(
                       (yield* getBoxById(box.boxId)) ?? box,
                     );
                     return { kind: "ready" as const, value: { box: fresh, target } };
@@ -9731,7 +9262,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     yield* touchActivity(box.boxId);
                     entry.touchedActivity = true;
                   }
-                  const fresh = yield* clearPrivateSyncVerifiedIfSet(
+                  const fresh = yield* clearPrivateCopyVerifiedIfSet(
                     (yield* getBoxById(box.boxId)) ?? box,
                   );
                   return { kind: "ready" as const, value: { box: fresh, target } };
@@ -9863,8 +9394,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               box.error === "spot_reclaim_private_unsynced" ||
               parseSessionMetadataJson(box.sessionMetadataJson).preserveLocalArtifactsOnNextWake ===
                 true;
-            const initialPrivateSyncVerified =
-              parseSessionMetadataJson(box.sessionMetadataJson).privateSyncVerified === true;
+            const initialPrivateCopyVerified =
+              parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified === true;
             const withPreservedFailClosedError = (message: string): string =>
               previousFailClosedError !== null ? `${previousFailClosedError}: ${message}` : message;
             let updated: T4SessionBoxRow = (yield* getBoxById(box.boxId)) ?? box;
@@ -10063,7 +9594,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   if (isAwsSpotInstance(wakeDescribed) || instanceAlreadyGone) {
                     const safety = verifySnapshotSafeForHibernation(box);
                     const privateVerified =
-                      parseSessionMetadataJson(box.sessionMetadataJson).privateSyncVerified ===
+                      parseSessionMetadataJson(box.sessionMetadataJson).privateCopyVerified ===
                       true;
                     const canRecoverGoneArtifactsOnly =
                       instanceAlreadyGone &&
@@ -10204,7 +9735,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       }),
                   }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                   startedExistingInstanceId = info.instanceId || box.instanceId;
-                  updated = yield* clearPrivateSyncVerifiedIfSet(updated);
+                  updated = yield* clearPrivateCopyVerifiedIfSet(updated);
                   const now = yield* nowIso;
                   updated = !includeArtifactsBundle
                     ? yield* withBoxMetaLock(
@@ -10336,7 +9867,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       }),
                   }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                   startedExistingInstanceId = info.instanceId || box.instanceId;
-                  updated = yield* clearPrivateSyncVerifiedIfSet(updated);
+                  updated = yield* clearPrivateCopyVerifiedIfSet(updated);
                   const now = yield* nowIso;
                   updated =
                     (yield* store
@@ -10458,7 +9989,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         }),
                     }).pipe(Effect.tapError((err) => rollbackProvision(err)));
                     startedExistingInstanceId = info.instanceId || box.instanceId;
-                    updated = yield* clearPrivateSyncVerifiedIfSet(updated);
+                    updated = yield* clearPrivateCopyVerifiedIfSet(updated);
                     const now = yield* nowIso;
                     updated = !includeArtifactsBundle
                       ? yield* withBoxMetaLock(
@@ -10770,7 +10301,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                             }),
                         });
                         startedExistingInstanceId = startInfo.instanceId || updated.instanceId;
-                        updated = yield* clearPrivateSyncVerifiedIfSet(updated);
+                        updated = yield* clearPrivateCopyVerifiedIfSet(updated);
                         recoveredRunningInstance = false;
                         recoveredStoppedRunningInstance = true;
                         const now = yield* nowIso;
@@ -10898,7 +10429,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 // Never overwrite unsent local ~/private edits when waking an existing unverified disk.
                 const includePrivateBundle =
                   includeArtifactsBundle &&
-                  (needFreshLaunch || hydrateSnapshot || initialPrivateSyncVerified);
+                  (needFreshLaunch || hydrateSnapshot || initialPrivateCopyVerified);
                 yield* bootstrapTarget(updated, built, {
                   hydrateSnapshot,
                   includeArtifactsBundle,
@@ -10968,8 +10499,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     latestMetaBeforeReady.needsOnDemandMigration === true;
                   const shouldClearPreserveArtifacts =
                     latestMetaBeforeReady.preserveLocalArtifactsOnNextWake === true;
-                  const shouldClearPrivateSyncVerified =
-                    latestMetaBeforeReady.privateSyncVerified === true;
+                  const shouldClearPrivateCopyVerified =
+                    latestMetaBeforeReady.privateCopyVerified === true;
                   let nextMetaJson = latestBeforeReady.sessionMetadataJson;
                   if (shouldClearPendingHydration) {
                     nextMetaJson = mergePendingSnapshotHydration(
@@ -10992,8 +10523,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       false,
                     );
                   }
-                  if (shouldClearPrivateSyncVerified) {
-                    nextMetaJson = mergePrivateSyncVerified(nextMetaJson, updated.threadId, false);
+                  if (shouldClearPrivateCopyVerified) {
+                    nextMetaJson = mergePrivateCopyVerified(nextMetaJson, updated.threadId, false);
                   }
                   const readyAt = yield* nowIso;
                   const shouldTouchNow = entry.touchesActivity;
@@ -11006,7 +10537,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       ...(shouldClearPendingHydration ||
                       shouldClearOnDemandMigration ||
                       shouldClearPreserveArtifacts ||
-                      shouldClearPrivateSyncVerified
+                      shouldClearPrivateCopyVerified
                         ? { sessionMetadataJson: nextMetaJson }
                         : {}),
                       updatedAt: readyAt,
@@ -11403,7 +10934,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           prev.instanceId === initial.instanceId &&
           nowMs - prev.verifiedAtMs < VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS
         ) {
-          const cleared = yield* clearPrivateSyncVerifiedIfSet(initial);
+          const cleared = yield* clearPrivateCopyVerifiedIfSet(initial);
           if (shouldTouch) yield* touchActivity(initial.boxId);
           return { box: cleared, target: fastTarget };
         }
@@ -11426,7 +10957,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (!isHealthUnbootstrapped(healthAttempt.health, prev, initial.instanceId)) {
             yield* recordVerifiedBootstrap(initial.boxId, initial.instanceId, healthAttempt.health);
             if (!stoppingBoxes.has(initial.boxId) && !inFlightWakes.has(initial.boxId)) {
-              const cleared = yield* clearPrivateSyncVerifiedIfSet(initial);
+              const cleared = yield* clearPrivateCopyVerifiedIfSet(initial);
               if (shouldTouch) yield* touchActivity(initial.boxId);
               return { box: cleared, target: fastTarget };
             }
@@ -12126,12 +11657,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             if (box.state === "running") {
               const target = buildTarget(box);
               if (target !== null) {
-                const reclaimHealth = yield* Effect.tryPromise({
-                  try: () => agentHealth(target, 3_000),
-                  catch: () => undefined,
-                }).pipe(Effect.orElseSucceed(() => null));
-                const privateSyncSupported = reclaimHealth?.privateSync === true;
-
                 // AWS reclaims the spot box regardless of turn activity, so keep the emergency snapshot fresh.
                 const exportEffect = exportAndVerifySnapshot(box, target, {
                   timeoutMs: SPOT_RECLAIM_SNAPSHOT_TIMEOUT_MS,
@@ -12146,28 +11671,22 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   Effect.orElseSucceed(() => ({ ok: false as const })),
                 );
 
-                if (privateSyncSupported) {
-                  const exported = yield* exportEffect;
-                  emergencyExportOk = exported.ok;
-                  privateSyncOk = exported.ok;
-                } else {
-                  const [exported, pullRes] = yield* Effect.all(
-                    [
-                      exportEffect,
-                      pullPrivateTreeFromBox(box, target, {
-                        timeoutMs: privatePullTimeoutMs,
-                      }),
-                    ],
-                    { concurrency: 2 },
+                const [exported, pullRes] = yield* Effect.all(
+                  [
+                    exportEffect,
+                    pullPrivateTreeFromBox(box, target, {
+                      maxMs: SPOT_RECLAIM_PRIVATE_PULL_MAX_MS,
+                    }),
+                  ],
+                  { concurrency: 2 },
+                );
+                emergencyExportOk = exported.ok;
+                privateSyncOk = pullRes.ok;
+                if (!pullRes.ok) {
+                  yield* Effect.logWarning(
+                    "t4 session box spot_reclaim ~/private pull failed; preserving EBS",
+                    { boxId: box.boxId, reason: pullRes.reason },
                   );
-                  emergencyExportOk = exported.ok;
-                  privateSyncOk = pullRes.ok;
-                  if (!pullRes.ok) {
-                    yield* Effect.logWarning(
-                      "t4 session box spot_reclaim ~/private pull failed; preserving EBS",
-                      { boxId: box.boxId, reason: pullRes.reason },
-                    );
-                  }
                 }
               }
             }
@@ -12238,7 +11757,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 }
                 if (!canHibernate) {
                   nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latest.threadId, true);
-                  nextMetaJson = mergePrivateSyncVerified(nextMetaJson, latest.threadId, false);
+                  nextMetaJson = mergePrivateCopyVerified(nextMetaJson, latest.threadId, false);
                   nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
                     nextMetaJson,
                     latest.threadId,
@@ -12261,7 +11780,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       false,
                     );
                   }
-                  nextMetaJson = mergePrivateSyncVerified(nextMetaJson, latest.threadId, true);
+                  nextMetaJson = mergePrivateCopyVerified(nextMetaJson, latest.threadId, true);
                 }
                 return yield* store
                   .updateBox(box.boxId, {
