@@ -16,9 +16,9 @@ import {
   type ProviderDriverKind,
   type ProviderInstanceId,
   type ProviderSessionId,
-  type RunId,
-  type RuntimeRequestId,
-  type ThreadId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -26,10 +26,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 import { formatGuardQuestions, type GuardQuestion, refusalOf } from "./codexAskGuard.ts";
 import * as LaunchProcess from "./launchProcess.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
+import * as T4Store from "./T4Store.ts";
 
 const DEFAULT_PLAN_BRIEF_GATE_COMMAND = "/defaults/lib/claude-ui-gate";
 const DEFAULT_PLAN_BRIEF_TIMEOUT_MS = 30_000;
@@ -56,6 +59,25 @@ export interface HeldPlanCard {
 }
 
 type NewHeldPlanCard = Omit<HeldPlanCard, "prevHeldAskAt" | "waitsForWake">;
+
+/**
+ * AI-888: what is saved about a thread's last held card. The card itself is in memory only, so this
+ * is what still says that one was asked after its turn was cut. `T4MissingBriefs` removes it.
+ */
+const HeldPlanMark = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+  requestId: RuntimeRequestId,
+  askedAt: Schema.Finite,
+});
+export type HeldPlanMark = typeof HeldPlanMark.Type;
+const HeldPlanMarkJson = Schema.fromJsonString(HeldPlanMark);
+const decodeMark = Schema.decodeUnknownOption(HeldPlanMarkJson);
+const encodeMark = Schema.encodeSync(HeldPlanMarkJson);
+const MARK_PREFIX = "held-plan:";
+const marksOf = (threadId: ThreadId) => `${MARK_PREFIX}${threadId}|`;
+const markKey = (threadId: ThreadId, requestId: RuntimeRequestId) =>
+  `${marksOf(threadId)}${requestId}|`;
 
 type PlanBriefGateDecision =
   | { readonly decision: "allow" }
@@ -336,6 +358,10 @@ export const planBriefGuard = Effect.fn("t4.planBriefGuard")(function* (input: {
   );
 });
 
+/** Whether a turn started by this message was told that the card was not posted. */
+export const isPlanBriefRepairOf = (messageId: string, requestId: RuntimeRequestId): boolean =>
+  messageId.startsWith(PLAN_BRIEF_REFUSAL_MESSAGE_PREFIX) && messageId.endsWith(`:${requestId}`);
+
 export const planBriefRepairMessageId = (requestId: RuntimeRequestId, attempt: number): MessageId =>
   MessageId.make(`${PLAN_BRIEF_REFUSAL_MESSAGE_PREFIX}a${attempt}:${requestId}`);
 
@@ -349,6 +375,9 @@ export const parsePlanBriefRepairAttempt = (messageId: string | null | undefined
 
 export const PLAN_BRIEF_TURN_LOST_REASON =
   "The turn that held this Plan card ended before its brief was written.";
+
+export const PLAN_BRIEF_CUT_REASON =
+  "The turn that asked it was cut off before T3 could check its brief.";
 
 export const formatPlanBriefRepairNotice = (reason: string): string =>
   "(From t4, not the user) Your Plan card was not posted to the user, and this message is not " +
@@ -369,13 +398,22 @@ export class T4PlanBriefHold extends Context.Service<
     /** The thread's held card, if the end of this turn decides it. It stays held. */
     readonly peek: (threadId: ThreadId, runId: RunId) => Effect.Effect<HeldPlanCard | undefined>;
     readonly waitForWake: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
-    readonly take: (threadId: ThreadId, runId: RunId) => Effect.Effect<HeldPlanCard | undefined>;
+    /** Takes the card to check it. Until the scope closes, `isHeld` still says it is held. */
+    readonly take: (
+      threadId: ThreadId,
+      runId: RunId,
+    ) => Effect.Effect<HeldPlanCard | undefined, never, Scope.Scope>;
+    readonly isHeld: (requestId: RuntimeRequestId) => Effect.Effect<boolean>;
     readonly discard: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
+    /** Drops the thread's card and its mark: another question took its place, or it was withdrawn. */
     readonly discardOlder: (threadId: ThreadId, upToMs: number) => Effect.Effect<void>;
     readonly hasNewer: (threadId: ThreadId, afterMs: number) => Effect.Effect<boolean>;
     readonly recordRefusal: (threadId: ThreadId, attempt: number) => Effect.Effect<void>;
     readonly refusalCount: (threadId: ThreadId) => Effect.Effect<number>;
     readonly clearRefusals: (threadId: ThreadId) => Effect.Effect<void>;
+    /** The last held card of each thread, until its mark is removed. */
+    readonly marks: Effect.Effect<ReadonlyArray<HeldPlanMark>>;
+    readonly forgetMark: (threadId: ThreadId, requestId: RuntimeRequestId) => Effect.Effect<void>;
   }
 >()("t3/t4/planBriefGate/T4PlanBriefHold") {}
 
@@ -383,9 +421,39 @@ export const layer = Layer.effect(
   T4PlanBriefHold,
   Effect.gen(function* () {
     const heldByRun = yield* Ref.make(new Map<string, HeldPlanCard>());
+    const beingChecked = yield* Ref.make<ReadonlySet<RuntimeRequestId>>(new Set());
     const refusalsByThread = yield* Ref.make(new Map<ThreadId, number>());
+    // Only the running server provides it (`layerPlanBriefHold`); elsewhere no mark is kept.
+    const store = Option.getOrUndefined(yield* Effect.serviceOption(T4Store.T4Store));
+
+    const forgetMarks = (threadId: ThreadId, keyPrefix: string) =>
+      store === undefined
+        ? Effect.void
+        : store
+            .deleteMeta(keyPrefix)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("t4: a held Plan card's mark stays", { threadId, cause }),
+              ),
+            );
 
     const hold = Effect.fn("T4PlanBriefHold.hold")(function* (card: NewHeldPlanCard) {
+      const { threadId } = card;
+      if (store !== undefined) {
+        const requestId = card.runtimeRequest.id;
+        const askedAt = DateTime.toEpochMillis(card.runtimeRequest.createdAt);
+        yield* store.deleteMeta(marksOf(threadId)).pipe(
+          Effect.andThen(
+            store.setMeta(
+              markKey(threadId, requestId),
+              encodeMark({ threadId, runId: card.runId, requestId, askedAt }),
+            ),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("t4: a held Plan card could not be marked", { threadId, cause }),
+          ),
+        );
+      }
       yield* Ref.update(heldByRun, (current) => {
         const next = new Map(current);
         const key = holdKey(card.threadId, card.runId);
@@ -433,14 +501,33 @@ export const layer = Layer.effect(
     });
 
     const take = Effect.fn("T4PlanBriefHold.take")(function* (threadId: ThreadId, runId: RunId) {
+      const card = (yield* Ref.get(heldByRun)).get(holdKey(threadId, runId));
+      if (card === undefined) return undefined;
+      const requestId = card.runtimeRequest.id;
+      yield* Effect.acquireRelease(
+        Ref.update(beingChecked, (current) => new Set(current).add(requestId)),
+        () =>
+          Ref.update(
+            beingChecked,
+            (current) => new Set([...current].filter((id) => id !== requestId)),
+          ),
+      );
       return yield* Ref.modify(heldByRun, (current) => {
         const key = holdKey(threadId, runId);
-        const card = current.get(key);
-        if (card === undefined) return [undefined, current] as const;
+        const taken = current.get(key);
+        if (taken === undefined) return [undefined, current] as const;
         const next = new Map(current);
         next.delete(key);
-        return [card, next] as const;
+        return [taken, next] as const;
       });
+    });
+
+    const isHeld = Effect.fn("T4PlanBriefHold.isHeld")(function* (requestId: RuntimeRequestId) {
+      const current = yield* Ref.get(heldByRun);
+      return (
+        [...current.values()].some((card) => card.runtimeRequest.id === requestId) ||
+        (yield* Ref.get(beingChecked)).has(requestId)
+      );
     });
 
     const discard = Effect.fn("T4PlanBriefHold.discard")(function* (
@@ -473,6 +560,7 @@ export const layer = Layer.effect(
         }
         return next ?? current;
       });
+      yield* forgetMarks(threadId, marksOf(threadId));
     });
 
     const hasNewer = Effect.fn("T4PlanBriefHold.hasNewer")(function* (
@@ -517,17 +605,39 @@ export const layer = Layer.effect(
       });
     });
 
+    const marks = Effect.gen(function* () {
+      if (store === undefined) return [];
+      const rows = yield* store.metaByPrefix(MARK_PREFIX);
+      return [...rows.values()].flatMap((raw) => Option.toArray(decodeMark(raw)));
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("t4: the marks of held Plan cards could not be read", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    );
+
+    const forgetMark = Effect.fn("T4PlanBriefHold.forgetMark")(function* (
+      threadId: ThreadId,
+      requestId: RuntimeRequestId,
+    ) {
+      yield* forgetMarks(threadId, markKey(threadId, requestId));
+    });
+
     return T4PlanBriefHold.of({
       hold,
       peek,
       waitForWake,
       take,
+      isHeld,
       discard,
       discardOlder,
       hasNewer,
       recordRefusal,
       refusalCount,
       clearRefusals,
+      marks,
+      forgetMark,
     });
   }),
 );

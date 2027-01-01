@@ -562,6 +562,7 @@ it.effect(
     const openMsgId = RuntimeRequestId.make("req-msg-open");
     const openLiveId = RuntimeRequestId.make("req-live-open");
     const openSecretId = TurnItemId.make("turn-item:secret-request:open-1");
+    let posted = true;
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const call = (args: Record<string, unknown>) =>
@@ -613,6 +614,13 @@ it.effect(
       const missing = yield* call({ requestId: RuntimeRequestId.make("req-missing") });
       expect(missing.isError).not.toBe(true);
       expect(missing.structuredContent).toMatchObject({ withdrawn: false, requestIds: [] });
+      expect(dispatched).toHaveLength(2);
+
+      // AI-888: a Plan card held until the turn ends is not among the open ones.
+      posted = false;
+      const held = yield* call({});
+      expect(held.structuredContent).toMatchObject({ withdrawn: false, requestIds: [] });
+      expect(dispatched).toHaveLength(3);
     }).pipe(
       Effect.provide(
         McpHttpServer.layerMessageToolkit.pipe(
@@ -627,60 +635,67 @@ it.effect(
             Layer.mock(ThreadManagement.ThreadManagementService)({
               getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
               getThreadRecords: () =>
-                Effect.succeed({
-                  ...McpToolAccessTestkit.idleThreadProjection(
-                    McpToolAccessTestkit.liveThreadShell(threadId),
-                  ),
-                  runtimeRequests: [
-                    {
-                      id: openMsgId,
-                      nodeId: NodeId.make("node-msg"),
-                      kind: "user_input",
-                      status: "pending",
-                      createdAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
-                      resolvedAt: null,
-                      providerTurnId: null,
-                      nativeRequestRef: null,
-                      responseCapability: { type: "message" },
-                    },
-                    {
-                      id: openLiveId,
-                      nodeId: NodeId.make("node-live"),
-                      kind: "user_input",
-                      status: "pending",
-                      createdAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
-                      resolvedAt: null,
-                      providerTurnId: null,
-                      nativeRequestRef: null,
-                      responseCapability: {
-                        type: "live",
-                        providerSessionId: scope.thread!.providerSessionId,
-                      },
-                    },
-                  ],
-                  turnItems: [
-                    {
-                      id: openSecretId,
-                      threadId,
-                      runId: null,
-                      nodeId: null,
-                      providerThreadId: null,
-                      providerTurnId: null,
-                      nativeItemRef: null,
-                      parentItemId: null,
-                      ordinal: 1,
-                      status: "waiting",
-                      title: "API Key",
-                      startedAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
-                      completedAt: null,
-                      updatedAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
-                      type: "secret_request",
-                      label: "API Key",
-                      reason: "Needed for deploy",
-                      secretStatus: "pending",
-                    },
-                  ],
-                } as never),
+                Effect.sync(
+                  () =>
+                    ({
+                      ...McpToolAccessTestkit.idleThreadProjection(
+                        McpToolAccessTestkit.liveThreadShell(threadId),
+                      ),
+                      runtimeRequests: !posted
+                        ? []
+                        : [
+                            {
+                              id: openMsgId,
+                              nodeId: NodeId.make("node-msg"),
+                              kind: "user_input",
+                              status: "pending",
+                              createdAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                              resolvedAt: null,
+                              providerTurnId: null,
+                              nativeRequestRef: null,
+                              responseCapability: { type: "message" },
+                            },
+                            {
+                              id: openLiveId,
+                              nodeId: NodeId.make("node-live"),
+                              kind: "user_input",
+                              status: "pending",
+                              createdAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                              resolvedAt: null,
+                              providerTurnId: null,
+                              nativeRequestRef: null,
+                              responseCapability: {
+                                type: "live",
+                                providerSessionId: scope.thread!.providerSessionId,
+                              },
+                            },
+                          ],
+                      turnItems: !posted
+                        ? []
+                        : [
+                            {
+                              id: openSecretId,
+                              threadId,
+                              runId: null,
+                              nodeId: null,
+                              providerThreadId: null,
+                              providerTurnId: null,
+                              nativeItemRef: null,
+                              parentItemId: null,
+                              ordinal: 1,
+                              status: "waiting",
+                              title: "API Key",
+                              startedAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                              completedAt: null,
+                              updatedAt: McpToolAccessTestkit.liveThreadShell(threadId).createdAt,
+                              type: "secret_request",
+                              label: "API Key",
+                              reason: "Needed for deploy",
+                              secretStatus: "pending",
+                            },
+                          ],
+                    }) as never,
+                ),
               dispatch: (command) =>
                 Effect.sync(() => {
                   dispatched.push(command);

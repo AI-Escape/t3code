@@ -20014,6 +20014,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // t4 fork (AI-552): a held USA-RS Plan card defers emitting events until turn end.
           (command.type === "runtime-request.ask" &&
             T4PlanBriefGate.shouldHoldPlanCard(command.questions)) ||
+          // t4 fork (AI-888): so nothing is left to change when only that held card is withdrawn.
+          (command.type === "runtime-request.withdraw" && command.requestId === undefined) ||
           (command.type === "thread.delete" && command.onlyIfUnused === true),
         (_planned) =>
           new OrchestratorDispatchError({
@@ -20656,15 +20658,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let turnLost =
       asking.status !== "completed" ||
       (call === undefined && (askedElsewhere || callItems.length > 0));
-    if (
-      turnLost &&
-      ((!askedElsewhere && asking.status !== "completed") ||
-        asking.status === "rolled_back" ||
-        // Only Stop, settle or a person taking it off the queue ends a queued wake.
-        (asking.status === "cancelled" && asking.startedAt === null))
-    ) {
-      return;
-    }
+    const takenBack =
+      asking.status === "rolled_back" ||
+      // Only Stop, settle or a person taking it off the queue ends a queued wake.
+      (asking.status === "cancelled" && asking.startedAt === null);
+    if (takenBack) yield* planBriefHold.forgetMark(threadId, held.runtimeRequest.id);
+    if (takenBack || (!askedElsewhere && asking.status !== "completed")) return;
 
     const records = yield* projectionStore.getThreadRecords(
       threadId,
@@ -20912,6 +20911,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return;
         }
 
+        yield* planBriefHold.forgetMark(threadId, held.runtimeRequest.id);
         yield* Effect.logWarning("t4: stopped Plan brief repair loop after repeated failures", {
           threadId,
           runId: asking.id,
@@ -20955,7 +20955,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }),
     );
-  });
+  }, Effect.scoped);
 
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent, afterCaptureFailure = false) {

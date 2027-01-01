@@ -73,6 +73,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { useLauncher } from "./launchProcess.testkit.ts";
+import * as T4 from "./layer.ts";
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import { assembleQuestionBrief } from "./questionBrief.ts";
 import { QUESTION_HELD_NOTE } from "./questionsAsMessages.ts";
@@ -225,8 +226,8 @@ const makeTestLayer = () =>
     ProjectionStore.layer,
     EffectOutbox.layer,
     IdAllocator.layer,
-    T4PlanBriefGate.layer,
   ).pipe(
+    Layer.provideMerge(T4.layerPlanBriefHold),
     Layer.provide(McpSessionRegistryTestkit.layer),
     Layer.provideMerge(McpProviderSessions.layer),
     Layer.provide(SqlitePersistence.layerMemory),
@@ -1128,6 +1129,8 @@ printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision"
               const afterCap = yield* orchestrator.getThreadProjection(threadId);
               assert.equal(afterCap.runs.length, 3);
               assert.equal(afterCap.runtimeRequests.length, 0);
+              const hold = yield* T4PlanBriefGate.T4PlanBriefHold;
+              assert.deepEqual(yield* hold.marks, [], "a stopped repair is not asked for again");
               assert.isTrue(
                 afterCap.turnItems.some(
                   (item) =>
@@ -1183,6 +1186,22 @@ printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision"
                   },
                 ],
               });
+              yield* orchestrator.dispatch({
+                type: "runtime-request.ask",
+                commandId: CommandId.make("ask-withdrawn"),
+                threadId,
+                mcpCredentialId,
+                questions: [planQuestion()],
+              });
+              const withdrawn = (yield* hold.marks)[0]!.requestId;
+              assert.isTrue(yield* hold.isHeld(withdrawn));
+              yield* orchestrator.dispatch({
+                type: "runtime-request.withdraw",
+                commandId: CommandId.make("withdraw-held"),
+                threadId,
+              });
+              assert.isFalse(yield* hold.isHeld(withdrawn));
+              assert.deepEqual(yield* hold.marks, [], "a withdrawn card is not asked for again");
               yield* orchestrator.dispatch({
                 type: "runtime-request.ask",
                 commandId: CommandId.make("ask-interrupted"),
@@ -1298,8 +1317,12 @@ printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision"
                   },
                 ],
               });
-              const hold = yield* T4PlanBriefGate.T4PlanBriefHold;
               assert.isUndefined(yield* hold.take(threadId, run4.id));
+              assert.deepEqual(
+                (yield* hold.marks).map((mark) => mark.runId),
+                [run5.id],
+                "only the newest lost card stays marked",
+              );
               const finalProj = yield* orchestrator.getThreadProjection(threadId);
               assert.equal(finalProj.runtimeRequests.length, 0);
               assert.equal(finalProj.runs.length, 5);
