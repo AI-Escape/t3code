@@ -315,16 +315,25 @@ export function delegatedTaskReportRuns(
 }
 
 /**
+ * t4 fork (AI-856): the provider's own limit message, such as "You've hit your weekly limit · resets
+ * Jan 2, 12pm (America/Los_Angeles)". That is one account's reset, not when the work goes on.
+ */
+const PROVIDER_LIMIT_MESSAGE =
+  /^(?:You['’]ve hit your [^\n]*\blimit\b|You['’]re out of extra usage|Claude (?:AI )?usage limit reached)[^\n]*$/i;
+
+/**
  * `runs` scopes where a run that completed without saying anything finds its report, see
  * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
+ * `limitNote` replaces what the provider said about the usage limit that stopped the run.
  */
 export function subagentResultForRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns"> & {
     readonly runs?: ReadonlyArray<OrchestrationV2Run>;
   },
   run: OrchestrationV2Run,
+  limitNote?: string,
 ) {
-  const result = resultOfRun(projection, run);
+  const result = resultOfRun(projection, run, limitNote);
   if (
     run.status !== "completed" ||
     result.messageId !== null ||
@@ -345,11 +354,15 @@ export function subagentResultForRun(
 function resultOfRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
   run: OrchestrationV2Run,
+  limitNote?: string,
 ): {
   readonly text: string;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
 } {
+  const isReport = (text: string) =>
+    text.trim().length > 0 &&
+    !(limitNote !== undefined && PROVIDER_LIMIT_MESSAGE.test(text.trim()));
   const turnItem =
     projection.turnItems
       .filter(
@@ -358,14 +371,12 @@ function resultOfRun(
         ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
           candidate.runId === run.id &&
           candidate.type === "assistant_message" &&
-          candidate.text.trim().length > 0,
+          isReport(candidate.text),
       )
       .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
   const messages = projection.messages.filter(
     (candidate) =>
-      candidate.runId === run.id &&
-      candidate.role === "assistant" &&
-      candidate.text.trim().length > 0,
+      candidate.runId === run.id && candidate.role === "assistant" && isReport(candidate.text),
   );
   // Prefer turn item order; providers can finalize messages with identical timestamps.
   const message =
@@ -390,8 +401,8 @@ function resultOfRun(
   const text =
     (failure?.type === "error"
       ? reportBeforeFailure === undefined
-        ? failure.failure.message
-        : `${failure.failure.message}\n\nLast assistant message before the run failed:\n\n${reportBeforeFailure}`
+        ? (limitNote ?? failure.failure.message)
+        : `${limitNote ?? failure.failure.message}\n\nLast assistant message before the run failed:\n\n${reportBeforeFailure}`
       : undefined) ??
     withStopNotice(
       projection,

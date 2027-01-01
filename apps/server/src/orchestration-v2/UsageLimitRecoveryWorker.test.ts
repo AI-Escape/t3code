@@ -30,7 +30,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -233,19 +235,30 @@ describe("limitRecoveryCommand arming", () => {
   });
 
   it.effect.each([
-    { cancel: "after its limit", cancelStatus: "failed", resumed: false, savedLate: 0 },
+    { cancel: "after its limit", cancelStatus: "failed", resumed: false, resetIn: 1, savedLate: 0 },
+    // t4 fork (AI-856): its parent was told about this stop before it cancels.
+    {
+      cancel: "after its limit",
+      cancelStatus: "failed",
+      resumed: false,
+      resetIn: 30,
+      savedLate: 0,
+    },
     {
       cancel: "as its limit lands",
       cancelStatus: "cancel_requested",
       resumed: false,
+      resetIn: 1,
       savedLate: 0,
     },
-    { cancel: "never", cancelStatus: null, resumed: true, savedLate: 0 },
+    { cancel: "never", cancelStatus: null, resumed: true, resetIn: 1, savedLate: 0 },
+    // t4 fork (AI-856)
+    { cancel: "never", cancelStatus: null, resumed: true, resetIn: 30, savedLate: 0 },
     // t4 fork (AI-852)
-    { cancel: "never", cancelStatus: null, resumed: true, savedLate: 6 },
+    { cancel: "never", cancelStatus: null, resumed: true, resetIn: 1, savedLate: 6 },
   ] as const)(
-    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed (limit saved $savedLate minutes late)",
-    ({ cancel, cancelStatus, resumed, savedLate }) =>
+    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed (limit resets after $resetIn minutes, saved $savedLate minutes late)",
+    ({ cancel, cancelStatus, resumed, resetIn, savedLate }) =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("claudeAgent");
         const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -393,6 +406,20 @@ describe("limitRecoveryCommand arming", () => {
             return result.status;
           });
           const now = yield* DateTime.now;
+          // t4 fork (AI-856)
+          const beforeLimit = yield* eventSink.latestSequence();
+          const firstResult = yield* orchestrator.streamDomainEventsFrom(beforeLimit).pipe(
+            Stream.filterMap((event) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === task.id &&
+              event.payload.result !== null
+                ? Result.succeed(event.payload)
+                : Result.failVoid,
+            ),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+            Effect.forkScoped,
+          );
           const childFailed = yield* watch(
             (event) =>
               event.type === "run.updated" &&
@@ -419,7 +446,7 @@ describe("limitRecoveryCommand arming", () => {
                   message: "Claude usage limit reached.",
                   code: null,
                   retryable: null,
-                  resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
+                  resetAt: DateTime.formatIso(DateTime.add(now, { minutes: resetIn })),
                 },
                 threadDisposition: "reusable",
               },
@@ -438,7 +465,13 @@ describe("limitRecoveryCommand arming", () => {
           yield* Fiber.join(childFailed);
           yield* worker.drain();
           yield* sweep;
-          if (cancel === "after its limit") cancelled = yield* cancelTask;
+          if (resetIn > 5)
+            assert.notEqual((yield* Fiber.join(firstResult)).completionDelivery?.state, "disposed");
+          if (cancel === "after its limit") {
+            cancelled = yield* cancelTask;
+            if (resetIn <= 5)
+              assert.equal((yield* Fiber.join(firstResult)).completionDelivery?.state, "disposed");
+          }
           if (cancel === "never") {
             const sibling = { ...delegation, commandId: CommandId.make("waiting-sibling") };
             yield* orchestrator.dispatch(sibling);
@@ -468,7 +501,8 @@ describe("limitRecoveryCommand arming", () => {
             assert.lengthOf(turns, 2);
           }
           assert.equal(cancelled, cancelStatus);
-          if (cancel !== "never") yield* TestClock.adjust("1 minute");
+          yield* TestClock.adjust(`${cancel === "never" ? resetIn - 1 : resetIn + 5} minutes`);
+          const resumedTurn = resumed ? yield* turnRunning() : undefined;
           yield* sweep;
           const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
           assert.deepEqual(
@@ -477,6 +511,60 @@ describe("limitRecoveryCommand arming", () => {
             ),
             resumed ? ["Review the change", "Continue where you left off."] : ["Review the change"],
           );
+          // t4 fork (AI-856): the parent's first word about the helper is its answer, or nothing.
+          if (resumedTurn === undefined) {
+            const { messages, subagents } = yield* orchestrator.getThreadProjection(parentThreadId);
+            assert.equal(
+              subagents.find((item) => item.id === task.id)?.completionDelivery?.state,
+              "disposed",
+            );
+            assert.isFalse(messages.some((message) => message.delegatedCompletion !== undefined));
+            return;
+          }
+          yield* Fiber.join(resumedTurn);
+          const open = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.findLast(
+            (item) => item.childThreadId === childThreadId,
+          )!;
+          const working = yield* service.taskStatus(scope, open.id);
+          assert.deepEqual(
+            [working.status, working.latestTerminalSummary],
+            ["running", resetIn > 5 ? "It stopped at a usage limit and has gone on since." : null],
+          );
+          // The story tests follow the answer of a helper whose stop was told.
+          if (resetIn > 5) return;
+          const { turn, events } = turns.at(-1)!;
+          const providerTurn = (yield* orchestrator.getThreadProjection(
+            childThreadId,
+          )).providerTurns.find((item) => item.runAttemptId === turn.attemptId)!;
+          const answeredAt = yield* DateTime.now;
+          yield* Queue.offerAll(events, [
+            {
+              type: "message.updated",
+              driver,
+              message: makeMessage(childThreadId, MessageId.make("message:answer"), answeredAt, {
+                runId: turn.runId,
+                nodeId: turn.rootNodeId,
+                text: "The change is fine.",
+              }),
+            },
+            {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: { ...providerTurn, status: "completed", completedAt: answeredAt },
+            },
+            {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: providerTurn.providerThreadId,
+              providerTurnId: providerTurn.id,
+              runOrdinal: turn.runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            },
+          ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>);
+          const { status, result } = yield* Fiber.join(firstResult);
+          assert.deepEqual([status, result], ["completed", "The change is fine."]);
         }).pipe(Effect.provide(layerTest));
       }),
   );

@@ -341,6 +341,25 @@ server, so every capture failed with "not a git repository".
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
 
+## A helper that a usage limit stops (AI-856)
+
+T3 resumes most limit stops within minutes, on another account. The parent was told `failed` one second
+after the stop and started the same work again, so both were paid for.
+
+- **The parent waits at most 5 minutes.** When T3 resumes the helper within that time, the task stays
+  open and the resumed run continues it: the parent gets one result. The wait has to end, because a
+  helper's task is the only word its parent gets.
+- **One rule says whether T3 resumes a thread** (`automaticLimitResume`), for the parent's wait, for
+  auto-settle and for the settlement sweep. A second answer to that question would leave a parent
+  waiting for a resume that another part of T3 does not plan.
+- **The timer is in memory; the wait is not.** It counts from the saved end of the run, so a restart
+  only sets the timer again. A resume that is called off (stopped, settled, automatic resume switched
+  off) writes no run update, so the orchestrator listens for those events while a helper is held.
+- **A longer stop is told at once, with T3's own resume time.** The provider's line ("resets Jan 2,
+  12pm") is the reset of one account, and a parent that read it planned around the wrong time.
+- **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
+  helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
+
 ## How T3 stops (AI-834)
 
 A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:

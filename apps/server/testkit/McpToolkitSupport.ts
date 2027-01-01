@@ -182,6 +182,7 @@ export const makeMcpTestBaseLayer = (options?: {
   readonly baseDir?: string;
   readonly environmentDescriptor?: ExecutionEnvironmentDescriptor;
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly serverSettings?: ServerSettings.ServerSettingsService["Service"];
   readonly managedPolicy?: Parameters<typeof ManagedPolicy.layerTest>[0];
   readonly runEffectWorker?: boolean;
   readonly recoverOnStartup?: boolean;
@@ -210,6 +211,7 @@ export const makeMcpTestBaseLayer = (options?: {
         : { runEffectWorker: options?.runEffectWorker ?? false }),
       ...(options?.managedPolicy !== undefined ? { managedPolicy: options.managedPolicy } : {}),
       ...(options?.settings !== undefined ? { settings: options.settings } : {}),
+      ...(options?.serverSettings !== undefined ? { serverSettings: options.serverSettings } : {}),
       continuationRequests: Layer.succeed(
         ProviderContinuationRequests.ProviderContinuationRequests,
         { offer: () => Effect.void, take: Effect.never },
@@ -221,9 +223,10 @@ export const makeMcpTestBaseLayer = (options?: {
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
   const layerManagedPolicy = ManagedPolicy.layerTest(options?.managedPolicy);
-  const layerSettings = ServerSettings.layerTest(options?.settings).pipe(
-    Layer.provide(layerManagedPolicy),
-  );
+  const layerSettings =
+    options?.serverSettings !== undefined
+      ? Layer.succeed(ServerSettings.ServerSettingsService, options.serverSettings)
+      : ServerSettings.layerTest(options?.settings).pipe(Layer.provide(layerManagedPolicy));
   const layerThreads = ThreadManagementService.layer.pipe(
     Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
     Layer.provideMerge(Layer.mergeAll(layerOrchestrator, layerSettings, layerManagedPolicy)),
