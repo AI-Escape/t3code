@@ -83,6 +83,15 @@ export interface MockAgentState {
   fsReadDelayMs: number;
   fsWriteErrorStatus: number | null;
   secretSyncErrorStatus: number | null;
+  /** AI-839: what this machine's Docker and load say when T3 asks whether work still runs on it. */
+  work: {
+    /** Lines of the `docker ps` T3 asks for: name|compose project|compose oneoff. */
+    readonly containers?: ReadonlyArray<string>;
+    readonly dockerExit?: number;
+    readonly load5?: number;
+    /** `refused`: the agent cannot start the command. `cut`: it ended the command at its time limit. */
+    readonly failure?: "refused" | "cut";
+  };
 }
 
 export interface StartedMockSessionAgent {
@@ -272,6 +281,7 @@ export async function startMockSessionAgent(
     fsReadDelayMs: 0,
     fsWriteErrorStatus: null,
     secretSyncErrorStatus: null,
+    work: {},
   };
 
   const artifactsDir = mapPath(input.fsRoot, "/home/max/artifacts");
@@ -438,7 +448,30 @@ export async function startMockSessionAgent(
         const boxEnv = Object.fromEntries(
           Object.entries(body.env ?? {}).map(([name, value]) => [name, onBox(value)]),
         );
-        const child = NodeChildProcess.spawn(body.command, (body.args ?? []).map(onBox), {
+        let args = (body.args ?? []).map(onBox);
+        if (args.some((arg) => arg.includes("/proc/loadavg"))) {
+          const { containers = [], dockerExit = 0, load5 = 0, failure } = state.work;
+          if (failure === "refused") {
+            sendJson(500, { error: "spawn_failed" });
+            return;
+          }
+          // The command itself runs for real, against this box's Docker and load, not this computer's.
+          const machineDir = NodePath.join(state.fsRoot, "mock-machine");
+          NodeFS.mkdirSync(machineDir, { recursive: true });
+          const loadFile = NodePath.join(machineDir, "loadavg");
+          NodeFS.writeFileSync(loadFile, `0.00 ${load5.toFixed(2)} 0.00 1/100 4242\n`);
+          NodeFS.writeFileSync(
+            NodePath.join(machineDir, "docker"),
+            `#!/bin/sh\ncat <<'END'\n${containers.map((line) => `${line}\n`).join("")}END\nexit ${dockerExit}\n`,
+            { mode: 0o755 },
+          );
+          boxEnv["PATH"] = `${machineDir}:${process.env["PATH"] ?? ""}`;
+          args =
+            failure === "cut"
+              ? ["-c", "kill -TERM $$"]
+              : args.map((arg) => arg.replace("/proc/loadavg", loadFile));
+        }
+        const child = NodeChildProcess.spawn(body.command, args, {
           cwd: mappedCwd,
           env: { ...process.env, ...boxEnv },
           stdio: ["pipe", "pipe", "pipe"],

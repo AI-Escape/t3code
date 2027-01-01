@@ -722,6 +722,30 @@ const PTY_CLOSE_KILL_TIMEOUT_MS = 1_000;
 const VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS = 15_000;
 const HEALTH_REBOOT_UPTIME_REGRESSION_MS = 10_000;
 const FAST_PATH_HEALTH_TIMEOUT_MS = 4_000;
+// AI-839: the same rule as `working()` in t4's defaults/bin/devbox. Docker has its own, shorter
+// limit so that the load still arrives when it hangs.
+const BOX_WORK_COMMAND = `timeout 5 docker ps --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.oneoff"}}' 2>/dev/null; echo "--- $?"; cat /proc/loadavg`;
+const BOX_WORK_TIMEOUT_MS = 10_000;
+const BOX_BUSY_LOAD = 0.6;
+const BOX_KEPT_LOG_INTERVAL_MS = 60 * 60_000;
+
+/** AI-839: why an idle box must stay on, from its answer to `BOX_WORK_COMMAND`; null when it may stop. */
+function sessionBoxWorkReason(answer: string) {
+  const end = /^--- (\d+)\n\S+ (\d+\.\d+) /m.exec(answer);
+  if (end === null) return "work_unknown" as const;
+  const [, dockerExit, load] = end;
+  const jobs = answer
+    .slice(0, end.index)
+    .split("\n")
+    .flatMap((line) => {
+      const [name, project, oneoff] = line.split("|");
+      return name && (!project || oneoff === "True") ? [name] : [];
+    });
+  if (jobs.length > 0) return `job_running:${jobs.slice(0, 3).join(",")}` as const;
+  if (Number(load) >= BOX_BUSY_LOAD) return `busy:${load}` as const;
+  // 124: Docker did not answer in time, so its jobs are not known.
+  return dockerExit === "124" ? ("work_unknown" as const) : null;
+}
 
 interface VerifiedBootstrapRecord {
   readonly instanceId: string;
@@ -4044,6 +4068,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const sessionMetadataByThread = new Map<string, SessionBoxProviderMetadata>();
   const verifiedBootstrapByBox = new Map<string, VerifiedBootstrapRecord>();
   const consecutiveSecretSyncFailures = new Map<string, number>();
+  const keptBoxLoggedAtMs = new Map<string, number>();
   const pendingCredentialRetryByBox = new Map<
     string,
     { readonly payload: RemoteSecretsSyncRequest; readonly version: number }
@@ -6812,6 +6837,53 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
   });
 
+  /**
+   * AI-839: asks an idle box for work T3 did not start itself. Not through `runCommand`: that counts
+   * as activity, which would refuse this stop and begin a new idle window.
+   */
+  const askBoxWork = Effect.fn("T4SessionBoxManager.askBoxWork")(function* (
+    box: T4SessionBoxRow,
+    target: SessionBoxTarget,
+  ) {
+    const reason = yield* Effect.tryPromise({
+      try: () =>
+        runRemoteCommand(target, {
+          command: "sh",
+          args: ["-c", BOX_WORK_COMMAND],
+          cwd: "/",
+          cgroup: "work",
+          timeoutMs: BOX_WORK_TIMEOUT_MS,
+        }),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "ask-work",
+          boxId: box.boxId,
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    }).pipe(
+      Effect.map((run) =>
+        run.code === 0 ? sessionBoxWorkReason(run.stdout) : ("work_unknown" as const),
+      ),
+      // A box refuses every command between a reboot and its next use, and the reboot ended its jobs.
+      Effect.catch((err) =>
+        Effect.succeed(isBoxNotBootstrappedError(err) ? null : ("work_unknown" as const)),
+      ),
+    );
+    if (reason === null) return null;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const loggedAtMs = keptBoxLoggedAtMs.get(box.boxId);
+    if (loggedAtMs === undefined || nowMs - loggedAtMs >= BOX_KEPT_LOG_INTERVAL_MS) {
+      keptBoxLoggedAtMs.set(box.boxId, nowMs);
+      yield* Effect.logInfo("t4 session box kept on while its thread is idle", {
+        boxId: box.boxId,
+        threadId: box.threadId,
+        reason,
+      });
+    }
+    return reason;
+  });
+
   const stopBoxUnlocked = Effect.fn("T4SessionBoxManager.stopBoxUnlocked")(function* (
     box: T4SessionBoxRow,
     opts?: {
@@ -6876,6 +6948,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (health !== null && health.activeProcs > allowedTrackedPtys) {
             return { ok: false, reason: `active_procs:${health.activeProcs}` } as const;
           }
+          const work = health !== null ? yield* askBoxWork(box, target) : null;
+          if (work !== null) return { ok: false, reason: work } as const;
           if (
             (activeRefCounts.get(box.boxId) ?? 0) > 0 ||
             (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0 ||
@@ -6979,6 +7053,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (postHealth !== null && postHealth.activeProcs > 0) {
             return { ok: false, reason: "activity_during_export" } as const;
           }
+          const work = postHealth !== null ? yield* askBoxWork(box, target) : null;
+          if (work !== null) return { ok: false, reason: work } as const;
         }
       }
 
@@ -6986,6 +7062,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       verifiedBootstrapByBox.delete(box.boxId);
       consecutiveSecretSyncFailures.delete(box.boxId);
       pendingCredentialRetryByBox.delete(box.boxId);
+      keptBoxLoggedAtMs.delete(box.boxId);
 
       const latestAfterExport = (yield* getBoxById(box.boxId)) ?? box;
       let needsOnDemandMigration =
@@ -7591,6 +7668,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           activeRefGenerations.delete(box.boxId);
           activePtysByBox.delete(box.boxId);
           lastPtyActivityTouchMs.delete(box.boxId);
+          keptBoxLoggedAtMs.delete(box.boxId);
           consecutiveSecretSyncFailures.delete(box.boxId);
           pendingCredentialRetryByBox.delete(box.boxId);
           bootstrapCompletionsByBox.delete(box.boxId);

@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -2075,6 +2076,170 @@ if (op === "launch") {
           expect((yield* mgr.reap()).stopped).toEqual(["box-idle-agent"]);
         }).pipe(Effect.provide(buildManagerLayer(f)));
       }),
+  );
+
+  /** AI-839: a running box whose thread went quiet at BASE_TIME_MS, and a sweep a minute later. */
+  const withIdleBox = <E>(
+    body: (input: {
+      readonly agent: StartedMockSessionAgent;
+      readonly mgr: T4SessionBoxManager.T4SessionBoxManager["Service"];
+      readonly box: Effect.Effect<T4SessionBoxStore.T4SessionBoxRow | null>;
+      readonly sweepAfterMinute: Effect.Effect<{
+        readonly stopped: ReadonlyArray<string>;
+        readonly reason: string | undefined;
+      }>;
+      readonly awsStops: () => number;
+    }) => Effect.Effect<void, E, Scope.Scope>,
+    onExport?: (agent: StartedMockSessionAgent) => void,
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* Effect.acquireRelease(
+        Effect.sync(() => makeFixture()),
+        (fixture) => Effect.sync(() => fixture.cleanup()),
+      );
+      const agent: StartedMockSessionAgent = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startMockSessionAgent({
+            boxId: "box-job",
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, "agent-job"),
+            trackLiveProcs: true,
+            onBeforeSnapshotExport: async () => onExport?.(agent),
+          }),
+        ),
+        (started) => Effect.promise(() => started.close()),
+      );
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        mgr.setThreadActivityChecker(() => Effect.succeed(false));
+        const startedAt = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        yield* store.upsertBox(
+          makeBoxRow({
+            boxId: "box-job",
+            threadId: "t-job",
+            worktreePath: "/t3/worktrees/job",
+            instanceId: "i-job",
+            privateIp: "172.31.2.61",
+            directEndpoint: agent.url,
+            state: "running",
+            lastActiveAt: startedAt,
+            createdAt: startedAt,
+            updatedAt: startedAt,
+          }),
+        );
+        yield* mgr.ensureBoxReady("box-job");
+        yield* body({
+          agent,
+          mgr,
+          box: store.getByBoxId("box-job").pipe(Effect.orDie),
+          sweepAfterMinute: TestClock.adjust("1 minute").pipe(
+            Effect.andThen(mgr.reap()),
+            Effect.map(({ stopped, skipped }) => ({ stopped, reason: skipped[0]?.reason })),
+          ),
+          awsStops: () => f.awsCalls.filter((call) => call.op === "stop").length,
+        });
+      }).pipe(Effect.provide(buildManagerLayer(f)));
+    });
+
+  it.effect(
+    "keeps an idle box while a job runs on it, and stops it at the first sweep after the job (AI-839)",
+    () => {
+      const kept: Array<string> = [];
+      return withIdleBox(({ agent, mgr, box, sweepAfterMinute }) =>
+        Effect.gen(function* () {
+          const ready = yield* mgr.ensureBoxReady("box-job");
+          const terminal = yield* mgr.spawnPtyProcess(ready, {
+            shell: "/bin/sh",
+            args: ["-c", "read -r line"],
+            cwd: "/t3/worktrees/job",
+            cols: 80,
+            rows: 24,
+            env: {},
+          });
+          let terminalClosed = false;
+          terminal.onExit(() => {
+            terminalClosed = true;
+          });
+          const quietSince = (yield* box)?.lastActiveAt;
+          yield* TestClock.adjust("10 minutes");
+
+          const stack = "app-db-1|app|False";
+          const cases: ReadonlyArray<readonly [StartedMockSessionAgent["state"]["work"], string]> =
+            [
+              [{ containers: [stack, "usa6316||"] }, "job_running:usa6316"],
+              [{ containers: [stack, "usa6316||"] }, "job_running:usa6316"],
+              [{ containers: ["app-web-run-1|app|True"] }, "job_running:app-web-run-1"],
+              [{ containers: ["a||", "b||", "c||", "d||"] }, "job_running:a,b,c"],
+              [{ load5: 0.6 }, "busy:0.60"],
+              [{ dockerExit: 124 }, "work_unknown"],
+              [{ failure: "cut" }, "work_unknown"],
+              [{ failure: "refused" }, "work_unknown"],
+            ];
+          for (const [work, reason] of cases) {
+            agent.state.work = work;
+            expect(yield* sweepAfterMinute).toEqual({ stopped: [], reason });
+          }
+          expect(kept).toEqual(["job_running:usa6316"]);
+          yield* TestClock.adjust("1 hour");
+          expect((yield* sweepAfterMinute).reason).toBe("work_unknown");
+          expect(kept).toEqual(["job_running:usa6316", "work_unknown"]);
+
+          expect(terminalClosed).toBe(false);
+          expect(agent.state.snapshotExports).toEqual([]);
+          expect((yield* box)?.lastActiveAt).toBe(quietSince);
+
+          agent.state.work = { containers: [stack], load5: 0.59 };
+          expect((yield* sweepAfterMinute).stopped).toEqual(["box-job"]);
+          expect(terminalClosed).toBe(true);
+        }),
+      ).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              const [text, details] = Array.isArray(message) ? message : [message];
+              if (String(text).startsWith("t4 session box kept on")) kept.push(details.reason);
+            }),
+          ]),
+        ),
+      );
+    },
+  );
+
+  it.effect("does not stop an idle box when a job starts while its files are saved (AI-839)", () =>
+    withIdleBox(
+      ({ box, sweepAfterMinute, awsStops }) =>
+        Effect.gen(function* () {
+          yield* TestClock.adjust("10 minutes");
+          expect(yield* sweepAfterMinute).toEqual({ stopped: [], reason: "job_running:late" });
+          expect((yield* box)?.state).toBe("running");
+          expect(awsStops()).toBe(0);
+        }),
+      (agent) => {
+        agent.state.work = { containers: ["late||"] };
+      },
+    ),
+  );
+
+  it.effect.each(["a forced stop", "a box that cannot be reached", "a box that rebooted"] as const)(
+    "a job does not hold up %s (AI-839)",
+    (name) =>
+      withIdleBox(({ agent, mgr, sweepAfterMinute, awsStops }) =>
+        Effect.gen(function* () {
+          agent.state.work = { containers: ["usa6316||"] };
+          yield* TestClock.adjust("10 minutes");
+          if (name === "a forced stop") {
+            expect(yield* mgr.stopBox("box-job", { force: true })).toEqual({ ok: true });
+          } else {
+            if (name === "a box that rebooted") agent.simulateReboot();
+            else yield* Effect.promise(() => agent.close());
+            expect((yield* sweepAfterMinute).stopped).toEqual(["box-job"]);
+          }
+          expect(awsStops()).toBe(1);
+        }),
+      ),
   );
 
   it.effect(
