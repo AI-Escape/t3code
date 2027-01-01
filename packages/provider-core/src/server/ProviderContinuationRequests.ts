@@ -8,7 +8,9 @@ import {
 } from "@t3tools/contracts";
 import { Quiescence } from "@t3tools/shared/Quiescence";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -39,7 +41,10 @@ export interface ProviderContinuationRequest {
 
 export interface TrackedProviderContinuationRequest {
   readonly request: ProviderContinuationRequest;
+  /** Call once the work the request starts is tracked elsewhere. */
   readonly release: () => void;
+  /** The request's dispatch committed or failed. */
+  readonly settle: () => void;
 }
 
 /** The default drops requests; share the live layer with the worker that drains them. */
@@ -47,6 +52,10 @@ export class ProviderContinuationRequests extends Context.Reference<{
   readonly offer: (request: ProviderContinuationRequest) => Effect.Effect<void>;
   readonly take: Effect.Effect<ProviderContinuationRequest>;
   readonly takeTracked?: Effect.Effect<TrackedProviderContinuationRequest>;
+  /** Counts a run that is on its way for the thread. Call the result once it is active or failed. */
+  readonly track?: (threadId: ThreadId) => () => void;
+  /** Ends when the next run on its way for the thread settles. Undefined when there is none. */
+  readonly settled?: (threadId: ThreadId) => Effect.Effect<void> | undefined;
 }>("@t3tools/provider-core/server/ProviderContinuationRequests", {
   defaultValue: () => ({ offer: () => Effect.void, take: Effect.never }),
 }) {}
@@ -57,23 +66,48 @@ export const layer = Layer.effect(
     const quiescence = yield* Quiescence;
     const queue = yield* Queue.unbounded<TrackedProviderContinuationRequest>();
     const takeTracked = Queue.take(queue);
+    const open = new Map<ThreadId, { count: number; next: Deferred.Deferred<void> }>();
+    const track = (threadId: ThreadId) => {
+      const entry = open.get(threadId) ?? { count: 0, next: Deferred.makeUnsafe<void>() };
+      entry.count += 1;
+      open.set(threadId, entry);
+      return () => {
+        const settled = entry.next;
+        entry.count -= 1;
+        entry.next = Deferred.makeUnsafe<void>();
+        if (entry.count === 0) open.delete(threadId);
+        Deferred.doneUnsafe(settled, Exit.void);
+      };
+    };
     return {
       offer: Effect.fn("ProviderContinuationRequests.offer")(function (
         request: ProviderContinuationRequest,
       ) {
         return Effect.suspend(() => {
           const release = quiescence.enqueue();
-          return Queue.offer(queue, { request, release }).pipe(
-            Effect.onInterrupt(() => Effect.sync(release)),
+          const settle = track(request.threadId);
+          return Queue.offer(queue, { request, release, settle }).pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                release();
+                settle();
+              }),
+            ),
             Effect.asVoid,
           );
         });
       }),
-      take: Effect.map(takeTracked, ({ request, release }) => {
+      take: Effect.map(takeTracked, ({ request, release, settle }) => {
         release();
+        settle();
         return request;
       }),
       takeTracked,
+      track,
+      settled: (threadId: ThreadId) => {
+        const entry = open.get(threadId);
+        return entry === undefined ? undefined : Deferred.await(entry.next);
+      },
     };
   }),
 );
