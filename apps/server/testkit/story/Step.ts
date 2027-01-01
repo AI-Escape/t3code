@@ -178,10 +178,7 @@ export const resumeQueuedRuns = (): Step => ({ _tag: "ResumeQueuedRuns" });
 export const advance = (by: Duration.Input): Step => ({ _tag: "Advance", by });
 
 /** Runs `work` against the story's server, for what no command does, such as a scheduled sweep. */
-export const server = <A, E>(
-  label: string,
-  work: Effect.Effect<A, E, ServerServices>,
-): Step => ({
+export const server = <A, E>(label: string, work: Effect.Effect<A, E, ServerServices>): Step => ({
   _tag: "Server",
   label,
   work: work.pipe(

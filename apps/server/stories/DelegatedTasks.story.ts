@@ -20,6 +20,7 @@ import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
 import { resetResumePace, resumePace } from "../src/t4/limitResumePace.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
 import * as T4Http from "../src/t4/T4Http.ts";
+import * as T4Sql from "../src/t4/T4Sql.ts";
 import * as T4Store from "../src/t4/T4Store.ts";
 import { Provider, Story, type StoryOptions, Thread } from "../testkit/story/Story.ts";
 
@@ -682,16 +683,48 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       );
     });
 
+  /** Another agent waits for the helper's stopped run and the work it leads to. */
+  const parentWait = () => {
+    let waiting: Fiber.Fiber<
+      ThreadManagementService.ThreadManagementWaitResult,
+      ThreadManagementService.ThreadManagementError
+    >;
+    return {
+      starts: Story.server(
+        "a wait for the helper starts",
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const { thread, subagents } = yield* threads.getThreadProjection(parent);
+          const threadId = subagents.at(-1)!.childThreadId!;
+          waiting = yield* threads
+            .waitForThread({
+              projectId: thread.projectId,
+              threadId,
+              runId: (yield* threads.getThreadProjection(threadId)).runs.at(-1)!.id,
+              timeoutMs: 60 * 60_000,
+              untilDelegatedWorkSettled: true,
+            })
+            .pipe(Effect.forkDetach);
+        }),
+      ),
+      endsWith: (status: "completed" | "failed") =>
+        Story.server(
+          `the wait ends with the ${status} run`,
+          Effect.gen(function* () {
+            const { timedOut, resultRun } = yield* Fiber.join(waiting);
+            assert.deepEqual([timedOut, resultRun?.status], [false, status]);
+          }),
+        ),
+    };
+  };
+
   it.effect.each([{ task: "its first task" }, { task: "a follow-up" }])(
     "tells its parent only the answer of $task once T3 resumed it, also after a second stop",
     ({ task }) =>
       Effect.gen(function* () {
         const { story, sweep } = yield* limitServer();
         const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
-        let waiting: Fiber.Fiber<
-          ThreadManagementService.ThreadManagementWaitResult,
-          ThreadManagementService.ThreadManagementError
-        >;
+        const wait = parentWait();
         yield* story(
           ...delegates,
           ...(task === "a follow-up"
@@ -709,21 +742,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
             : []),
           stops(1),
           told(...earlier),
-          Story.server(
-            "the parent waits for the helper",
-            Effect.gen(function* () {
-              const threads = yield* ThreadManagementService.ThreadManagementService;
-              const { thread, subagents } = yield* threads.getThreadProjection(parent);
-              waiting = yield* threads
-                .waitForThread({
-                  projectId: thread.projectId,
-                  threadId: subagents.at(-1)!.childThreadId!,
-                  timeoutMs: 60 * 60_000,
-                  untilDelegatedWorkSettled: true,
-                })
-                .pipe(Effect.forkDetach);
-            }),
-          ),
+          wait.starts,
           sweep,
           Story.advance("1 minute"),
           sweep,
@@ -746,14 +765,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
               [...earlier.map(() => "completed" as const), "completed"],
             ),
           ),
-          Story.server(
-            "the wait ends with the helper's answer",
-            Effect.gen(function* () {
-              const result = yield* Fiber.join(waiting);
-              assert.isFalse(result.timedOut);
-              assert.equal(result.resultRun?.status, "completed");
-            }),
-          ),
+          wait.endsWith("completed"),
         );
       }).pipe(atStopTime),
   );
@@ -761,15 +773,18 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
   it.effect("tells its parent once when no resume comes within 5 minutes", () =>
     Effect.gen(function* () {
       const { story, sweep } = yield* limitServer();
+      const wait = parentWait();
       const due =
         /\[failed\]:\n.* T3 resumes it by itself as soon as it can \(it was due at about 7:14 AM PT\), and its answer then comes as a new message\./;
       yield* story(
         ...delegates,
         stops(1),
+        wait.starts,
         Story.advance("299 seconds"),
         told(),
         Story.advance("1 second"),
         ...wakes(due),
+        wait.endsWith("failed"),
         Story.advance("10 minutes"),
         told(due),
         sweep,
@@ -830,7 +845,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     }).pipe(
       Effect.provide(
         T4Delivery.layer.pipe(
-          Layer.provide(Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void })),
+          Layer.provide(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
           Layer.provideMerge(NodeCrypto.layer),
         ),
       ),
