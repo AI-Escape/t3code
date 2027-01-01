@@ -13534,7 +13534,11 @@ if (id === "i-camel") {
             fsRoot: NodePath.join(f.tmp, "agent"),
             initialBootstrapped: true,
             trackLiveProcs: true,
-            pathView: [["/srv/data/t4/remote/session-agent", boxAgent]],
+            pathView: [
+              ["/srv/data/t4/remote/session-agent", boxAgent],
+              // Or a command would run in this computer's own home, which can have these folders too.
+              ["/home/max", NodePath.join(f.tmp, "agent", "home", "max")],
+            ],
           }),
         ),
         (started) => Effect.promise(() => started.close()),
@@ -13758,12 +13762,16 @@ if (id === "i-camel") {
         Effect.gen(function* () {
           const store = yield* T4SessionBoxStore.T4SessionBoxStore;
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
-          agent.state.fsReadDelayMs = 50;
+          agent.state.beforeCommand = (command) =>
+            command === "tar" ? ["sleep", "60"] : undefined;
           yield* store.upsertBox(row(stoppedAfterFailedCopy));
           yield* TestClock.adjust("5 hours");
           yield* mgr.reap();
           yield* Effect.promise(() =>
-            vi.waitFor(() => expect(agent.state.fsReadCalls.length).toBeGreaterThan(0), 10_000),
+            vi.waitFor(
+              () => expect(agent.state.spawns.map(({ command }) => command)).toContain("tar"),
+              10_000,
+            ),
           );
           expect((yield* mgr.ensureBoxReady("box-835")).box.state).toBe("running");
           yield* sweepAndWait;
