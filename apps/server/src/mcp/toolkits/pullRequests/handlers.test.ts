@@ -1535,6 +1535,23 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
         }),
       );
 
+      it.effect("never sends the agent to push a private PR's branch itself", () =>
+        Effect.gen(function* () {
+          const hung = yield* Deferred.make<void>();
+          const harness = yield* makeHarness({
+            git: { createPullRequest: hangsAfter(hung, [{ _tag: "pushing" }]) },
+          });
+          const call = yield* Effect.forkChild(
+            Effect.flip(harness.call("pull_request_create", { ...args, private: true })),
+          );
+          yield* Deferred.await(hung);
+          yield* TestClock.adjust("2 minutes");
+          const { message } = yield* Fiber.join(call);
+          expect(message).toContain("Pushing the branch took longer");
+          expect(message).not.toContain("git push");
+        }),
+      );
+
       it.effect("answers with the PR although what follows it hangs or fails", () =>
         Effect.gen(function* () {
           const hung = yield* Deferred.make<void>();

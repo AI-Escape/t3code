@@ -3253,29 +3253,30 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    if (input.beforeAsking !== undefined) yield* input.beforeAsking;
-    yield* onProgress({
-      _tag: "asking",
-      findOpen: (from) =>
-        findOpen(from).pipe(
-          Effect.map((found) => (found === null ? null : openedResult("opened_existing", found))),
-        ),
-    });
-    const answered = yield* provider.createChangeRequest({ ...request, bodyFile }).pipe(
-      Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)),
-      Effect.map((created) => (created ? openedResult("created", created) : undefined)),
-      // A request whose answer was lost may have opened it, and the host refuses a second one.
-      Effect.catch((error) =>
-        findOpen(cwd).pipe(
-          Effect.orElseSucceed(() => null),
-          Effect.flatMap((found) =>
-            found === null
-              ? Effect.fail(error)
-              : Effect.succeed(openedResult("opened_existing", found)),
+    const answered = yield* Effect.gen(function* () {
+      if (input.beforeAsking !== undefined) yield* input.beforeAsking;
+      yield* onProgress({
+        _tag: "asking",
+        findOpen: (from) =>
+          findOpen(from).pipe(
+            Effect.map((found) => (found === null ? null : openedResult("opened_existing", found))),
+          ),
+      });
+      return yield* provider.createChangeRequest({ ...request, bodyFile }).pipe(
+        Effect.map((created) => (created ? openedResult("created", created) : undefined)),
+        // A request whose answer was lost may have opened it, and the host refuses a second one.
+        Effect.catch((error) =>
+          findOpen(cwd).pipe(
+            Effect.orElseSucceed(() => null),
+            Effect.flatMap((found) =>
+              found === null
+                ? Effect.fail(error)
+                : Effect.succeed(openedResult("opened_existing", found)),
+            ),
           ),
         ),
-      ),
-    );
+      );
+    }).pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
     const listed =
       answered === undefined
         ? // The PR already exists at this point, so a failed lookup only loses its metadata.

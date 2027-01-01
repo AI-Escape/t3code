@@ -1,6 +1,6 @@
 /**
- * t4 fork (AI-865): which running T3 tools are hung once a turn was silent for the stall time. T3's
- * tools answer within two minutes, and its waits for other agents within 45 s.
+ * t4 fork (AI-865): which running T3 tools are hung once a turn was silent for the stall time. Git
+ * and host work ends within two minutes, waits for other agents within 45 s, the rest before that.
  */
 import { type T3McpToolId, resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 

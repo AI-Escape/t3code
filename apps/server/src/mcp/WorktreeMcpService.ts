@@ -19,6 +19,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -88,6 +89,8 @@ const make = Effect.gen(function* () {
 
   // Serialize handoffs per thread to avoid creating two worktrees and orphaning one.
   const handoffThreadsInFlight = new Set<string>();
+  /** How each handoff that outlived its call is doing, until the thread's next one. */
+  const lateHandoffs = new Map<string, string>();
 
   const requireThreadScope = (scope: McpInvocationScope) =>
     scope.thread === undefined
@@ -524,11 +527,11 @@ const make = Effect.gen(function* () {
             );
           }
           handoffThreadsInFlight.add(scope.thread.threadId);
+          lateHandoffs.delete(scope.thread.threadId);
           // t4 fork (AI-865): reading and fetching stop at the limit. A worktree being made goes on
           // behind the answer, since cutting it there would leave half of one.
           let creating = false;
           let gaveUp = false;
-          let goesOn = false;
           const beforeCreating = Effect.suspend(() => {
             if (gaveUp) return Effect.interrupt;
             creating = true;
@@ -537,17 +540,27 @@ const make = Effect.gen(function* () {
           return Effect.gen(function* () {
             const work = yield* ToolWork.start(
               performHandoff(scope, input, activeRunId, beforeCreating).pipe(
-                Effect.ensuring(
-                  Effect.sync(() => handoffThreadsInFlight.delete(scope.thread.threadId)),
-                ),
-                Effect.tapCause((cause) =>
-                  goesOn
-                    ? Effect.logWarning("a worktree handoff failed after its call was answered", {
-                        threadId: scope.thread.threadId,
-                        cause,
-                      })
-                    : Effect.void,
-                ),
+                Effect.onExit((exit) => {
+                  const { threadId } = scope.thread;
+                  handoffThreadsInFlight.delete(threadId);
+                  if (!lateHandoffs.has(threadId)) return Effect.void;
+                  if (Exit.isSuccess(exit)) {
+                    lateHandoffs.delete(threadId);
+                    return Effect.void;
+                  }
+                  const detail = errorMessage(Cause.squash(exit.cause));
+                  lateHandoffs.set(
+                    threadId,
+                    `It failed, so call t3_worktree_handoff again: ${detail}`,
+                  );
+                  return Effect.logWarning(
+                    "a worktree handoff failed after its call was answered",
+                    {
+                      threadId,
+                      cause: exit.cause,
+                    },
+                  );
+                }),
               ),
             );
             const ended = yield* restore(work.ended(ToolWork.TOOL_WORK_LIMIT)).pipe(
@@ -562,10 +575,10 @@ const make = Effect.gen(function* () {
             );
             if (Option.isSome(ended)) return yield* ended.value;
             if (creating) {
-              goesOn = true;
+              lateHandoffs.set(scope.thread.threadId, "The worktree is still being made.");
               return yield* failure(
                 "handoff_in_progress",
-                "Making the worktree takes longer than 90 seconds and goes on. Do not edit files here or end your turn: once it is made, T3 moves this turn there, and work you ended does not go on by itself. If t3_worktree_status still shows none after five minutes, call this again with the same input. That is refused while the first one runs, and tries again if it failed.",
+                "Making the worktree takes longer than 90 seconds and goes on. Do not edit files here or end your turn: once it is made, T3 moves this turn there, and work you ended does not go on by itself. Check t3_worktree_status every minute. It says when the handoff failed, and only then call this again.",
               );
             }
             gaveUp = true;
@@ -603,12 +616,14 @@ const make = Effect.gen(function* () {
         yield* vcsStatusBroadcaster.refreshAfterCheckout(worktreePath);
       }
 
+      const lateHandoff = lateHandoffs.get(scope.thread.threadId);
       const result: WorktreeMcpStatusResult = {
         attached: worktreePath !== null,
         worktreePath,
         branch: checkedOutBranch ?? recordedBranch,
         projectWorkspaceRoot: project.workspaceRoot,
         defaultStartFromOrigin,
+        ...(worktreePath === null && lateHandoff !== undefined ? { handoff: lateHandoff } : {}),
       };
       return result;
     },

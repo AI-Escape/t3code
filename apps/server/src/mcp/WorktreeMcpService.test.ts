@@ -641,7 +641,7 @@ describe("t3_worktree_handoff", () => {
     }),
   );
 
-  it.effect("tries again after a slow worktree failed behind its answer", () =>
+  it.effect("reports a slow worktree that failed behind its answer, and tries again", () =>
     Effect.gen(function* () {
       const reached = yield* Deferred.make<void>();
       const gate = yield* Deferred.make<void>();
@@ -675,9 +675,13 @@ describe("t3_worktree_handoff", () => {
         yield* Deferred.await(reached);
         yield* TestClock.adjust("90 seconds");
         expectTypedFailure(yield* Fiber.join(fiber), { code: "handoff_in_progress" });
+        const progress = service.status(harness.scope).pipe(Effect.map((status) => status.handoff));
+        expect(yield* progress).toBe("The worktree is still being made.");
         yield* Deferred.succeed(gate, undefined);
         yield* Deferred.await(failed);
+        expect(yield* progress).toContain("The disk is full.");
         expect(yield* handoff).toMatchObject({ worktreePath: "/worktrees/project/feature/slow" });
+        expect(yield* progress).toBeUndefined();
       }).pipe(Effect.provide([harness.layer, Logger.layer([failures])]));
     }),
   );

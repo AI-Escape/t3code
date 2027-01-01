@@ -3782,6 +3782,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       readonly listings: ReadonlyArray<ReadonlyArray<FakeChangeRequest>>;
       readonly create: SourceControlProvider["Service"]["createChangeRequest"];
       readonly gitSpawnGate?: NonNullable<Parameters<typeof makeManager>[0]>["gitSpawnGate"];
+      readonly private?: boolean;
     }) {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
       yield* initRepo(repoDir);
@@ -3794,6 +3795,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(repoDir, ["commit", "-m", "First commit"]);
       const { service, calls } = createFakeSourceControlProvider({
         prListSequence: input.listings,
+        privateRemote: {
+          url: yield* createBareRemote(),
+          repository: "pingdotgg/codething-mvp.private",
+        },
       });
       const { manager } = yield* makeManager({
         sourceControlProvider: {
@@ -3814,6 +3819,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
               projectId: ProjectId.make("project-1"),
               title: "Feature",
               body: "Body",
+              private: input.private,
               onProgress,
             })
             .pipe(Effect.ensuring(Deferred.succeed(ended, undefined))),
@@ -3886,7 +3892,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
     );
 
-    it.effect("stops a hung push, which opens no PR once git goes on", () =>
+    it.effect.each([
+      { name: "PR", private: false },
+      { name: "private PR", private: true },
+    ])("stops a hung push, which opens no $name once git goes on", (scenario) =>
       Effect.gen(function* () {
         const gate = {
           matches: (args: ReadonlyArray<string>) => args.includes("push"),
@@ -3897,6 +3906,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           listings: [[]],
           create: () => Effect.void,
           gitSpawnGate: gate,
+          private: scenario.private,
         });
         const answering = yield* Effect.forkChild(answer);
         yield* Deferred.await(gate.reached);
