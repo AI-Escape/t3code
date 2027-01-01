@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "vite-plus/test";
 
+import { useLauncher } from "../launchProcess.testkit.ts";
 import {
   exportLocalWorktreeSnapshot,
   isT4LocalSnapshotError,
@@ -65,6 +66,8 @@ function setupMultiWorktreeRepo(root: string): {
 }
 
 describe("T4LocalSnapshotExport (AI-769)", () => {
+  const { startedHere } = useLauncher();
+
   it("isolates a single worktree on a shared multi-worktree repo (excludes sibling branches, shared refs/stash, and origin mainline)", async () => {
     const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-iso-"));
     try {
@@ -103,6 +106,7 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
         provider: null,
       });
 
+      expect(startedHere(root)).toEqual([]);
       expect(exported.head).toBe(targetHead);
       expect(exported.branch).toBe("feat/target-only");
       expect(exported.hasGitRepo).toBe(true);

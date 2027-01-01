@@ -3,6 +3,7 @@
  */
 import * as Layer from "effect/Layer";
 
+import * as LaunchProcess from "./launchProcess.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -22,6 +23,7 @@ export const layerStore = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
 const layerSessionBoxStore = T4SessionBoxStore.layer.pipe(Layer.provide(T4Sql.layer));
 export const layerSessionBoxes = T4SessionBoxManager.layer.pipe(
   Layer.provideMerge(layerSessionBoxStore),
+  Layer.provideMerge(LaunchProcess.layer),
 );
 
 export const layer = Layer.mergeAll(T4Settle.layer, T4RunWatch.layer, T4ReplyWatch.layer).pipe(

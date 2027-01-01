@@ -71,6 +71,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { useLauncher } from "./launchProcess.testkit.ts";
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import { assembleQuestionBrief } from "./questionBrief.ts";
 import { QUESTION_HELD_NOTE } from "./questionsAsMessages.ts";
@@ -267,6 +268,8 @@ const awaitDomainEvent = (
   );
 
 describe("t4 USA-RS Plan brief gate (AI-552)", () => {
+  const { startedHere } = useLauncher();
+
   it("holds only USA-RS cards containing a Plan header", () => {
     const plan = [{ header: "Plan" }];
     const mixed = [{ header: "Question" }, { header: " plan " }];
@@ -465,6 +468,7 @@ if (texts.some((t) => /!\\[[^\\]]*\\]\\(/.test(t))) {
           if (badJson.decision === "deny") {
             expect(badJson.kind).toBe("error");
           }
+          expect(startedHere(dir)).toEqual([]);
         } finally {
           NodeFS.rmSync(dir, { recursive: true, force: true });
         }

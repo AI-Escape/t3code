@@ -8,6 +8,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import { codexAskGuard, hookPayload, refusalOf, refusedAnswers } from "./codexAskGuard.ts";
+import { useLauncher } from "./launchProcess.testkit.ts";
 
 const question = {
   id: "q1",
@@ -17,6 +18,8 @@ const question = {
 };
 
 describe("t4 Codex ask guard (AI-172)", () => {
+  const { startedHere } = useLauncher();
+
   it("reads the hook's refusal and nothing else", () => {
     const deny = JSON.stringify({
       hookSpecificOutput: {
@@ -135,6 +138,7 @@ if ((data.tool_input?.questions ?? []).some((q) => q.header === "UI")) {
           yield* codexAskGuard("thread-9", [{ ...question, question: "Ship it?" }]),
         ).toBeUndefined();
         expect(yield* codexAskGuard(null, [question])).toBeUndefined();
+        expect(startedHere(dir)).toEqual([]);
         process.env.T4_CODEX_ASK_GUARD = NodePath.join(dir, "missing");
         expect(yield* codexAskGuard("thread-9", [question])).toBeUndefined();
       } finally {
