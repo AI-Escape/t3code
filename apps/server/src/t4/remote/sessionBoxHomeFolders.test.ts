@@ -15,6 +15,7 @@ import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
 import { inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
+  type CopyLimits,
   collectSafeFiles,
   pullHomeFolders,
   pullLinkedArtifacts,
@@ -57,9 +58,9 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     NodeFS.rmSync(tmp, { recursive: true, force: true });
   });
 
-  const pullBoth = (limits: { readonly noProgressMs?: number; readonly maxMs?: number } = {}) =>
+  const pullBoth = (limits: Partial<CopyLimits> = {}) =>
     pullHomeFolders({ target, homeDir, noProgressMs: 20_000, maxMs: 60_000, ...limits });
-  const pull = async (limits?: { readonly maxMs?: number }) => {
+  const pull = async (limits?: Partial<CopyLimits>) => {
     const { ok, folders } = await pullBoth(limits);
     return { ok, pulled: folders.reduce((total, folder) => total + folder.pulled, 0) };
   };
@@ -89,16 +90,14 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
   it("carries on with a large file where the last try stopped", async () => {
     const trace = NodeCrypto.randomBytes(30 * MIB);
     agent.writePrivateFile("USA-6373/trace.json", trace, { mode: 0o644, mtimeMs: MTIME_MS });
-    agent.state.fsReadDelayMs = 60;
-    const cutShort = await pull({ maxMs: 250 });
+    const cutShort = await pull({ shouldYield: () => agent.state.fsReadCalls.length >= 3 });
     expect(cutShort.ok).toBe(false);
     expect(NodeFS.existsSync(onMserv("USA-6373/trace.json"))).toBe(false);
     const part = NodeFS.readdirSync(onMserv("USA-6373"))[0]!;
     expect(part).toContain(".t4-part-");
     const kept = NodeFS.statSync(onMserv(`USA-6373/${part}`)).size;
-    expect(kept).toBeGreaterThan(0);
+    expect(kept).toBe(12 * MIB);
 
-    agent.state.fsReadDelayMs = 0;
     agent.state.fsReadCalls.length = 0;
     expect(await pull()).toEqual({ ok: true, pulled: 1 });
     expect(agent.state.fsReadCalls.length).toBe(Math.ceil((trace.byteLength - kept) / (4 * MIB)));
