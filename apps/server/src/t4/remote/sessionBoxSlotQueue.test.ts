@@ -390,18 +390,24 @@ describe("the queue for a Session Box (AI-844)", () => {
     },
   );
 
-  it.effect("waits for a place when AWS allows no more machines", () => {
+  it.effect.each([
+    { call: "launch", row: {} },
+    {
+      call: "start",
+      row: { state: "stopped", instanceId: "i-box-new", stoppedAt: minutesAgo(1) },
+    },
+  ] as const)("waits for a place when AWS refuses to $call a machine", ({ call, row }) => {
     let refuse = true;
     return withWorld(
       {
         maxRunning: 10,
-        boxes: ["box-busy", "box-new", "box-view"],
+        boxes: ["box-busy", "box-new"],
         driver: (aws) => ({
-          launch: async ({ boxId }) => {
-            aws.push(`launch ${boxId}`);
+          [call]: async ({ boxId }: { readonly boxId: string }) => {
+            aws.push(`${call} ${boxId}`);
             if (refuse) {
               throw new Error(
-                "devbox session-box-aws launch exited 1: You have requested more vCPU capacity than your current vCPU limit of 512 allows",
+                `devbox session-box-aws ${call} exited 1: You have requested more vCPU capacity than your current vCPU limit of 512 allows`,
               );
             }
             return {
@@ -414,8 +420,9 @@ describe("the queue for a Session Box (AI-844)", () => {
       },
       (world) =>
         Effect.gen(function* () {
+          const changes = () => world.aws.filter((line) => !line.startsWith("describe "));
           yield* world.addBox("box-busy", running("box-busy"));
-          yield* world.addBox("box-new", {});
+          yield* world.addBox("box-new", row);
           let waits = false;
           const session = yield* world.mgr
             .ensureBoxReady("box-new", {
@@ -427,17 +434,12 @@ describe("the queue for a Session Box (AI-844)", () => {
             })
             .pipe(Effect.forkChild);
           yield* until(() => waits);
-          assert.deepEqual(world.aws, ["launch box-new"]);
+          assert.deepEqual(changes(), [`${call} box-new`]);
           refuse = false;
           // A minute has not passed, so only a stopped box makes room.
           yield* world.mgr.stopBox("box-busy", { force: true });
-          yield* until(() => world.aws.length >= 4);
-          assert.deepEqual(world.aws, [
-            "launch box-new",
-            "describe box-busy",
-            "stop box-busy",
-            "launch box-new",
-          ]);
+          yield* until(() => changes().length >= 3);
+          assert.deepEqual(changes(), [`${call} box-new`, "stop box-busy", `${call} box-new`]);
           yield* Fiber.interrupt(session);
         }),
     );
