@@ -124,6 +124,15 @@ export const layer = Layer.effectDiscard(
         ),
       );
       yield* scheduler.register(
+        "t4-session-box-defaults-sync",
+        yield* throttled(
+          60_000,
+          sessionBoxesOpt.value
+            .syncDefaultsToRunningBoxes()
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
+      yield* scheduler.register(
         "t4-session-box-spot-resume",
         yield* throttled(
           15_000,
