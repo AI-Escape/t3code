@@ -538,6 +538,37 @@ it.layer(
   ),
   { excludeTestServices: true },
 )("TerminalManager", (it) => {
+  it.effect(
+    "ends a terminal as failed when a stop cuts off its wait for a Session Box [AI-834]",
+    () =>
+      Effect.gen(function* () {
+        const { manager, baseDir } = yield* createManager();
+        const waiting = yield* Deferred.make<void>();
+        let waits = 0;
+        const boxes = {
+          getBoxForPath: () => Effect.succeed({ boxId: "box-1", state: "running" }),
+          fsStat: () => Effect.succeed({ exists: true, type: "dir" }),
+          // Ready for the folder check, hanging once the terminal shows as starting.
+          ensureBoxReady: () =>
+            Effect.suspend(() =>
+              ++waits === 1
+                ? Effect.void
+                : Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+        const opening = yield* manager
+          .open(openInput({ cwd: baseDir }))
+          .pipe(
+            Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes),
+            Effect.forkChild(),
+          );
+        yield* Deferred.await(waiting);
+        // Never returns when the wait cannot be interrupted.
+        yield* Fiber.interrupt(opening);
+        expect((yield* manager.listMetadata).map((terminal) => terminal.status)).toEqual(["error"]);
+      }),
+  );
+
   it.effect.each([
     { method: "open", location: "managed" },
     { method: "attach", location: "managed" },

@@ -18,6 +18,7 @@ import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as LayoutCommandApprovals from "../workspace/LayoutCommandApprovals.ts";
 import * as WorktreeRestore from "../workspace/restoreMissingWorktree.ts";
@@ -380,6 +381,53 @@ it.effect(
         assert.isUndefined(yield* restore.pendingSetup(thread));
       }).pipe(Effect.provide(Layer.fresh(layerRestore)));
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a stop ends the wait for a Session Box, not the setup mark of a checkout [AI-834]", () =>
+  Effect.gen(function* () {
+    const { fs, path, worktreePath, restore, thread } = yield* fixture;
+    const waiting = yield* Deferred.make<void>();
+    const boxes = {
+      getBoxForThread: () => Effect.succeed({ boxId: "box-1", state: "stopped" }),
+      ensureBoxReady: () => Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never)),
+    } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+    const boxWait = yield* restore
+      .restore(thread)
+      .pipe(
+        Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes),
+        Effect.forkChild(),
+      );
+    yield* Deferred.await(waiting);
+    // Never returns when the wait cannot be interrupted.
+    yield* Fiber.interrupt(boxWait);
+    assert.isFalse(yield* fs.exists(worktreePath));
+
+    const marking = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const layerSlowMark = Layer.succeed(FileSystem.FileSystem, {
+      ...fs,
+      makeDirectory: (target, options) =>
+        path.basename(target) === "pending-worktree-setup"
+          ? Deferred.succeed(marking, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(fs.makeDirectory(target, options)),
+            )
+          : fs.makeDirectory(target, options),
+    });
+    const recreating = yield* WorktreeRestore.ThreadWorktreeRestore.pipe(
+      Effect.flatMap((service) => service.restore(thread)),
+      Effect.provide(Layer.fresh(layerRestore).pipe(Layer.provide(layerSlowMark))),
+      Effect.forkChild(),
+    );
+    yield* Deferred.await(marking);
+    const stopping = yield* Fiber.interrupt(recreating).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(stopping);
+    assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
+    assert.equal((yield* restore.pendingSetup(thread))?.worktreePath, worktreePath);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each([
