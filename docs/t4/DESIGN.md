@@ -408,3 +408,11 @@ one after another. It makes 3 now.
   each box. Ask `isOnSessionBox` first. The status may therefore use a box's base branch for up to 5
   minutes after only its refs changed. Foreground git always looks it up.
 - **Trips never start a box and never count as activity**, like every background read.
+- **New files of a box are prepared on the box** (AI-855, `sessionBoxReviewFiles.ts`). Git compares new
+  files only through a temporary index, and the steps between the git commands read the disk: on this
+  machine every new file of a box looked deleted, so agents' new files were missing from Changes. It is
+  a shell script because a box holds no T3 code for this, and one call costs T3's main thread less than
+  a call per step. It also runs the comparison for the total, so a refresh makes 4 calls with new files.
+  A script that fails is an error, never "no new files". Each run removes its predecessors' folders
+  after 10 minutes, because the views that read them end on this machine. Change it together with
+  `prepareReviewIndex`; the tests compare both on the same folder.
