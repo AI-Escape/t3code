@@ -3135,7 +3135,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (Option.isSome(boxesOpt)) {
       const remoteBox = yield* boxesOpt.value.getBoxForPath(cwd);
       if (remoteBox !== null && remoteBox.state !== "terminated") {
-        // Interruptible also where the caller is not: no terminal exists yet, and a box that hangs
+        // Interruptible also where the caller is not: nothing has started yet, and a box that hangs
         // must not keep the server from stopping (AI-834).
         const remoteStat = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
           Effect.andThen(boxesOpt.value.fsStat(remoteBox, cwd, { wakeIfStopped: true })),
