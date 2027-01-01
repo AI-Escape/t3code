@@ -67,6 +67,7 @@ import {
   type RemoteStdioRetryOptions,
   type SessionBoxTarget,
 } from "./RemoteProcessTransport.ts";
+import { sendChangedFolders, type SessionBoxFolderBundle } from "./sessionBoxDefaultsSync.ts";
 import {
   collectSafePrivateFiles,
   isExcludedPrivateDirSegment,
@@ -614,6 +615,8 @@ export interface T4SessionBoxManagerOptions {
 }
 
 const BROADCAST_CONCURRENCY = 20;
+const DEFAULTS_SYNC_CONCURRENCY = 4;
+const DEFAULTS_SYNC_RETRY_MS = 5 * 60_000;
 const MERGEABLE_SHARED_HOME_PATHS: ReadonlySet<string> = new Set([
   ".config/t4/design-preferences.md",
   ".config/t4/access-notes.md",
@@ -2808,7 +2811,12 @@ function collectProjectedRamSecrets(secretsDir: string): ProjectedRamSecretsSnap
   return null;
 }
 
-const CLIENT_BUNDLE_ROOT_FILES = ["AGENTS.md", "ui-proof.json"] as const;
+const CLIENT_BUNDLE_ROOT_FILES = [
+  "AGENTS.md",
+  "skills-allow-shadow",
+  "skills-shared",
+  "ui-proof.json",
+] as const;
 
 interface SafeClientBundleEntries {
   readonly fingerprint: string;
@@ -2816,7 +2824,7 @@ interface SafeClientBundleEntries {
 }
 
 /**
- * Collects the strict non-secret `/client/` allowlist (`AGENTS.md`, `ui-proof.json`,
+ * Collects the strict non-secret `/client/` allowlist (`CLIENT_BUNDLE_ROOT_FILES`
  * and regular files recursively under `skills/`, excluding symlinks, `.env*`, and
  * `private/plaud`). Never touches `home/`, `backups/`, `session-relay/`, `.env*`, or `secrets`.
  */
@@ -3462,6 +3470,8 @@ function collectSafeArtifactRelPaths(artifactsRoot: string, folderName: string):
 
 function isExcludedDefaultsRelPath(rel: string): boolean {
   return (
+    // mserv's Python rewrites these at any time; they would look like a changed folder.
+    NodePath.basename(rel) === "__pycache__" ||
     rel === ".git" ||
     rel.startsWith(".git/") ||
     rel === ".env" ||
@@ -3864,6 +3874,8 @@ export class T4SessionBoxManager extends Context.Service<
       options?: { readonly excludeBoxId?: string | null },
     ) => Effect.Effect<number>;
     readonly pollCredentialChangesAndBroadcast: () => Effect.Effect<number>;
+    /** Sends a changed `/defaults` or `/client` to running boxes; returns how many got something. */
+    readonly syncDefaultsToRunningBoxes: () => Effect.Effect<number>;
     readonly syncSharedHomeFromBox: (
       input: SharedHomeSyncInput,
     ) => Effect.Effect<SharedHomeSyncResult, T4SessionBoxError>;
@@ -4203,6 +4215,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     readonly fingerprint: string;
     readonly clientBundleB64: string;
   } | null = null;
+
+  let lastSeenDefaultsVersion: string | null = null;
+  // `key` is the version together with the box's bootstrap count, so a woken box is looked at again.
+  const defaultsSyncByBox = new Map<string, { readonly key: string; readonly retryAtMs: number }>();
 
   // Bounded base-revision cache for 3-way Markdown merges (`relPath\0sha256` -> text).
   const sharedHomeBaseCache = new Map<string, string>();
@@ -7610,6 +7626,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           consecutiveSecretSyncFailures.delete(box.boxId);
           pendingCredentialRetryByBox.delete(box.boxId);
           bootstrapCompletionsByBox.delete(box.boxId);
+          defaultsSyncByBox.delete(box.boxId);
           sessionMetadataByThread.delete(box.threadId);
           clearStagedUploadCacheForBox(box.boxId);
           const members = attachedThreadsByBox.get(box.boxId);
@@ -8602,6 +8619,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         defaultsDir,
         "--exclude=.git",
         "--exclude=./.git",
+        "--exclude=__pycache__",
         "--exclude=.env",
         "--exclude=./.env",
         "--exclude=.env.*",
@@ -8658,6 +8676,85 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     };
     return { kind: "ok", clientBundleB64 };
   };
+
+  const syncDefaultsToRunningBoxes: T4SessionBoxManager["Service"]["syncDefaultsToRunningBoxes"] =
+    Effect.fn("T4SessionBoxManager.syncDefaultsToRunningBoxes")(function* () {
+      const running = yield* store
+        .listByState(["running"])
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
+      if (running.length === 0) return 0;
+      const defaultsBundle = yield* Effect.promise(() => collectDefaultsBundle());
+      const clientBundle = yield* Effect.promise(() => buildClientBundle());
+      const bundles: Array<Omit<SessionBoxFolderBundle, "archive"> & { readonly b64: string }> = [];
+      if (defaultsBundle !== null) {
+        const { defaultsHash, defaultsBundleB64 } = defaultsBundle;
+        bundles.push({ folder: "defaults", version: defaultsHash, b64: defaultsBundleB64 });
+      }
+      if (clientBundle.kind === "ok") {
+        const b64 = clientBundle.clientBundleB64;
+        bundles.push({ folder: "client", version: sha256Hex(b64), b64 });
+      }
+      // Send only what two looks in a row agree on: the first may be in the middle of a `git pull`.
+      const version = bundles.map((bundle) => bundle.version).join(":");
+      const settled = version === lastSeenDefaultsVersion;
+      lastSeenDefaultsVersion = version;
+      if (!settled || bundles.length === 0) return 0;
+
+      const nowMs = yield* Clock.currentTimeMillis;
+      const due = running.flatMap((box) => {
+        const key = `${bootstrapCompletionsByBox.get(box.boxId) ?? 0}:${version}`;
+        const last = defaultsSyncByBox.get(box.boxId);
+        return last?.key === key && nowMs < last.retryAtMs ? [] : [{ box, key }];
+      });
+      if (due.length === 0) return 0;
+      const decoded = bundles.map(({ b64, ...bundle }) => ({
+        ...bundle,
+        archive: Buffer.from(b64, "base64"),
+      }));
+      const outcomes = yield* Effect.forEach(
+        due,
+        ({ box, key }) =>
+          Effect.gen(function* () {
+            const target = targetForRunningBox(box);
+            if (target === null) return false;
+            const sent = yield* Effect.tryPromise({
+              try: () => sendChangedFolders(target, decoded),
+              catch: (cause) =>
+                new T4SessionBoxError({
+                  operation: "defaults-sync",
+                  boxId: box.boxId,
+                  reason: cause instanceof Error ? cause.message : String(cause),
+                  cause,
+                }),
+            }).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("t4 session box did not get the changed /defaults or /client", {
+                  boxId: box.boxId,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+            defaultsSyncByBox.set(box.boxId, {
+              key,
+              retryAtMs:
+                sent === null
+                  ? (yield* Clock.currentTimeMillis) + DEFAULTS_SYNC_RETRY_MS
+                  : Number.POSITIVE_INFINITY,
+            });
+            return sent !== null && sent.length > 0;
+          }),
+        { concurrency: DEFAULTS_SYNC_CONCURRENCY },
+      );
+      const updated = outcomes.filter(Boolean).length;
+      if (updated > 0) {
+        yield* Effect.logInfo("t4 session boxes got the changed /defaults or /client", {
+          updated,
+          looked: due.length,
+        });
+      }
+      return updated;
+    });
 
   const bootstrapTarget = Effect.fn("T4SessionBoxManager.bootstrapTarget")(function* (
     box: T4SessionBoxRow,
@@ -14238,6 +14335,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     syncCodexAuthFromBox,
     broadcastSecretsToRunningBoxes,
     pollCredentialChangesAndBroadcast,
+    syncDefaultsToRunningBoxes,
     syncSharedHomeFromBox,
     syncArtifactFromBox,
     syncPrivateFromBox,

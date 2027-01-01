@@ -3487,6 +3487,144 @@ if (op === "launch") {
       }),
   );
 
+  it.effect("sends a changed /defaults or /client to boxes that are already running", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* Effect.acquireRelease(
+        Effect.sync(() => makeFixture()),
+        (fixture) => Effect.sync(() => fixture.cleanup()),
+      );
+      const write = (root: string, rel: string, text: string) => {
+        const file = NodePath.join(f.tmp, root, rel);
+        NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+        NodeFS.writeFileSync(file, text);
+        // One time for every version: an edit of the same length must still arrive.
+        NodeFS.utimesSync(file, BASE_TIME_MS / 1000, BASE_TIME_MS / 1000);
+      };
+      const read = (root: string, rel: string) => {
+        const file = NodePath.join(f.tmp, root, rel);
+        return NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : null;
+      };
+      write("defaults", "AGENTS.md", "old rules");
+      write("defaults", "bin/hook", "old hook");
+      write("defaults", "bin/__pycache__/hook.pyc", "1");
+      write("defaults", ".env", "SECRET=1");
+      write("client", "AGENTS.md", "old client rules");
+      write("client", "skills-shared", "plaud");
+
+      const boxes = ["busy", "failing", "asleep"] as const;
+      const agents = new Map<string, StartedMockSessionAgent>();
+      for (const name of boxes) {
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: `box-${name}`,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, name),
+              onBootstrap: (req, fsRoot) => {
+                const defaultsDir = NodePath.join(fsRoot, "defaults");
+                NodeFS.mkdirSync(defaultsDir, { recursive: true });
+                const archive = NodePath.join(fsRoot, "bootstrap.tar");
+                NodeFS.writeFileSync(archive, Buffer.from(req.defaultsBundleB64!, "base64"));
+                NodeChildProcess.execFileSync("tar", ["-xf", archive, "-C", defaultsDir]);
+                NodeFS.writeFileSync(
+                  NodePath.join(defaultsDir, ".defaults-hash"),
+                  `${req.defaultsHash}\n`,
+                );
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        agents.set(name, agent);
+        f.agentByBoxId.set(`box-${name}`, agent);
+      }
+      const busy = agents.get("busy")!.state;
+      const failing = agents.get("failing")!.state;
+      const asleep = agents.get("asleep")!.state;
+      const layer = buildManagerLayer(f, {
+        clientDir: NodePath.join(f.tmp, "client"),
+        env: { T4_DEFAULTS_DIR: NodePath.join(f.tmp, "defaults") },
+        config: { previewProxyUrl: null },
+      });
+
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        for (const name of boxes) {
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: `box-${name}`,
+              threadId: `t-${name}`,
+              worktreePath: `/t3/worktrees/${name}`,
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* mgr.ensureBoxReady(`box-${name}`);
+        }
+        yield* mgr.stopBox("box-asleep", { force: true });
+        const asleepRow = yield* mgr.getBoxById("box-asleep");
+        const busyRow = yield* mgr.getBoxById("box-busy");
+
+        // Bootstrap leaves no version for /client, so the first round sends that small one.
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(0);
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(2);
+        expect(busy.fsWriteCalls.map((call) => call.path)).toEqual(["/tmp/t4-client-update"]);
+        const spawnsWhenCurrent = busy.spawns.length;
+        write("defaults", "bin/__pycache__/hook.pyc", "22");
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(0);
+        expect(busy.spawns.length).toBe(spawnsWhenCurrent);
+
+        const runningHook = NodeFS.openSync(NodePath.join(f.tmp, "busy/defaults/bin/hook"), "r");
+        yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.closeSync(runningHook)));
+        write("busy", "client/secrets/token", "stays");
+        write("defaults", "AGENTS.md", "new rules: act or ask");
+        write("defaults", "bin/hook", "new hook, longer");
+        write("client", "AGENTS.md", "new client rules");
+        failing.fsWriteErrorStatus = 500;
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(0);
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(1);
+
+        expect(read("busy", "defaults/AGENTS.md")).toBe("new rules: act or ask");
+        expect(read("busy", "defaults/bin/hook")).toBe("new hook, longer");
+        expect(NodeFS.readFileSync(runningHook, "utf8")).toBe("old hook");
+        expect(read("busy", "client/AGENTS.md")).toBe("new client rules");
+        expect(read("busy", "client/skills-shared")).toBe("plaud");
+        expect(read("busy", "client/secrets/token")).toBe("stays");
+        expect(read("busy", "defaults/.env")).toBeNull();
+        expect(NodeFS.existsSync(NodePath.join(f.tmp, "busy/defaults/bin/__pycache__"))).toBe(
+          false,
+        );
+        expect(NodeFS.readdirSync(NodePath.join(f.tmp, "busy/tmp"))).toEqual([]);
+        expect(read("failing", "defaults/AGENTS.md")).toBe("old rules");
+
+        // The failed box waits its turn, then catches up on its own.
+        failing.fsWriteErrorStatus = null;
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(0);
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(1);
+        expect(read("failing", "defaults/AGENTS.md")).toBe("new rules: act or ask");
+
+        // Nobody was woken, bootstrapped again or marked active, and the sleeping box heard nothing.
+        expect([busy, failing, asleep].map((state) => state.bootstraps.length)).toEqual([1, 1, 1]);
+        expect(asleep.spawns).toEqual([]);
+        expect(asleep.fsWriteCalls).toEqual([]);
+        expect(yield* mgr.getBoxById("box-asleep")).toEqual(asleepRow);
+        expect(yield* mgr.getBoxById("box-busy")).toEqual(busyRow);
+
+        yield* mgr.ensureBoxReady("box-asleep");
+        expect(yield* mgr.syncDefaultsToRunningBoxes()).toBe(1);
+        expect(asleep.fsWriteCalls.map((call) => call.path)).toEqual(["/tmp/t4-client-update"]);
+        expect(read("asleep", "client/AGENTS.md")).toBe("new client rules");
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    }),
+  );
+
   it.effect(
     "bundles only safe /client/{AGENTS.md,ui-proof.json,skills/**} as cached clientBundleB64 and pushes ~/.aws/config via sharedHome while rejecting .aws/credentials",
     () =>
