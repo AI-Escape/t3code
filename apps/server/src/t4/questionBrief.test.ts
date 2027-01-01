@@ -417,7 +417,7 @@ describe("briefStatus and interrupted-brief handling (AI-561)", () => {
         "m-limit",
         "run-ask",
         85,
-        "You've hit your limit · resets 5pm (America/Los_Angeles)",
+        "You've hit your weekly limit · resets Jan 4, 4pm (America/Los_Angeles)",
       ),
     ];
 
@@ -1066,6 +1066,108 @@ describe("briefStatus and interrupted-brief handling (AI-561)", () => {
     });
     expect(unrelatedWakeInterrupted.brief).toBeUndefined();
     expect(unrelatedWakeInterrupted.briefStatus).toBe("interrupted");
+  });
+
+  describe("a turn that was cut (AI-878)", () => {
+    // USA-6693's order: the stop sits early in the turn, before the reply it came long after.
+    const briefText = "Operations is assigned bills it isn't allowed to finish. Approve to fix it.";
+    const askedAtSec = 80;
+    const repliedAtSec = 90;
+    const turnItem = (
+      runId: string,
+      ordinal: number,
+      type: OrchestrationV2TurnItem["type"],
+      atSec: number,
+      extra: object = {},
+    ) =>
+      ({
+        type,
+        id: TurnItemId.make(`item-${runId}-${ordinal}`),
+        threadId,
+        runId: RunId.make(runId),
+        ordinal,
+        status: "completed",
+        startedAt: ts(atSec),
+        completedAt: ts(atSec),
+        updatedAt: ts(atSec),
+        ...extra,
+      }) as unknown as OrchestrationV2TurnItem;
+    const reply = (runId: string, atSec: number, extra: object = {}) =>
+      turnItem(runId, 51, "assistant_message", atSec, {
+        messageId: MessageId.make(`m-${runId}`),
+        text: briefText,
+        ...extra,
+      });
+    const stop = (runId: string, atSec: number) =>
+      turnItem(runId, 29, "run_interrupt_request", atSec, { message: "t4 stall recovery" });
+    const read = (input: {
+      readonly runs: ReadonlyArray<OrchestrationV2Run>;
+      readonly items: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+      readonly header?: string;
+    }) => {
+      const { brief, briefStatus } = assembleQuestionBrief({
+        messages: input.runs.map((run) =>
+          makeMessage(
+            `m-${run.id}`,
+            run.id,
+            run.id === "run-1" ? repliedAtSec : run.ordinal * 2_000 + 20,
+            briefText,
+          ),
+        ),
+        dynamicTools: [],
+        requestItems: [],
+        runtimeRequests: [makeRequest(askedAtSec)],
+        askedAt: DateTime.toEpochMillis(ts(askedAtSec)),
+        askedRunId: RunId.make("run-1"),
+        openRequestId: reqId,
+        runs: input.runs,
+        responseMode: "message",
+        questions: [{ id: "q1", header: input.header ?? "Production", options: [] }],
+        ...(input.items === undefined ? {} : { cutRunItems: input.items }),
+      });
+      return { text: brief?.text, briefStatus };
+    };
+    const cut = (status: OrchestrationV2Run["status"], endSec: number) =>
+      makeRun("run-1", 1, status, { completedAt: ts(endSec) });
+    const stalledAtSec = repliedAtSec + 16 * 60;
+    const stalled = [stop("run-1", stalledAtSec), reply("run-1", repliedAtSec)];
+
+    it("shows a reply that was finished long before the cut as the brief", () => {
+      const runs = [cut("interrupted", stalledAtSec)];
+      expect(read({ runs, items: stalled })).toEqual({ text: briefText, briefStatus: "ready" });
+      // A message that came in during the silence is no work of the turn.
+      const mail = turnItem("run-1", 52, "user_message", stalledAtSec - 60);
+      expect(read({ runs, items: [...stalled, mail] }).briefStatus).toBe("ready");
+      expect(read({ runs, items: stalled, header: "UI" }).briefStatus).toBe("interrupted");
+    });
+
+    it.each([
+      [
+        "a reply the cut itself hit",
+        cut("interrupted", stalledAtSec),
+        [reply("run-1", stalledAtSec, { status: "interrupted" })],
+      ],
+      [
+        "a note before more work",
+        cut("interrupted", stalledAtSec),
+        [...stalled, turnItem("run-1", 53, "command_execution", repliedAtSec + 5)],
+      ],
+      ["a stop right after the reply", cut("interrupted", repliedAtSec + 20), stalled],
+      ["a turn that failed", cut("failed", stalledAtSec), stalled],
+      ["a turn whose items are not known", cut("interrupted", stalledAtSec), undefined],
+    ] as const)("keeps the card locked for %s", (_case, run, items) => {
+      expect(read({ runs: [run], items }).briefStatus).toBe("interrupted");
+    });
+
+    it("counts a turn asked for the brief that was cut after writing it", () => {
+      const asked = makeRun("run-2", 2, "interrupted", {
+        userMessageId: MessageId.make(`${briefResumeMessagePrefix(reqId)}1`),
+        completedAt: ts(4_020 + 16 * 60),
+      });
+      const runs = [cut("failed", repliedAtSec + 1), asked];
+      expect(read({ runs, items: [] }).briefStatus).toBe("interrupted");
+      expect(read({ runs, items: [reply("run-2", 4_020)] }).briefStatus).toBe("ready");
+    });
   });
 
   it("never lets a non-ready continuation demote an earlier ready brief (AI-803)", () => {

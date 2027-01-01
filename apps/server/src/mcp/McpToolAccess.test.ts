@@ -20,11 +20,15 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -77,7 +81,7 @@ const seedThread = (
 const seedRun = (
   projections: ProjectionStore.ProjectionStoreV2["Service"],
   threadId: ThreadId,
-  status: "running" | "completed",
+  status: "queued" | "running" | "completed",
 ) => {
   const runId = RunId.make(`run:${threadId}`);
   return projections.apply({
@@ -296,10 +300,18 @@ const ProbeToolkit = Toolkit.make(
   Tool.make("writes_owner_work", probe),
 );
 const ran = Effect.succeed({ ran: "ran" });
+let actions = 0;
 const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
   reads: McpToolAccess.reads(() => ran),
   reads_as_caller: McpToolAccess.readsAsCaller(() => ran),
-  acts_as_caller: McpToolAccess.actsAsCaller(() => ran),
+  acts_as_caller: McpToolAccess.actsAsCaller(() =>
+    Effect.andThen(
+      Effect.sync(() => {
+        actions += 1;
+      }),
+      ran,
+    ),
+  ),
   writes: McpToolAccess.writes(() => ran, { linkedCallers: { refused: "drive the probe" } }),
   writes_with_capability: McpToolAccess.writesWithCapability(() => ran),
   writes_threads: McpToolAccess.writesThreads(
@@ -369,19 +381,24 @@ const decodeOutcome = Schema.decodeUnknownEffect(
   ),
 );
 
-const call = (
+const answer = (
   tool: string,
   scope: McpInvocationContext.McpInvocationScope,
   args: Record<string, unknown> = {},
 ) =>
   McpServer.McpServer.pipe(
     Effect.flatMap((server) => server.callTool({ name: tool, arguments: args })),
-    Effect.flatMap(({ content }) =>
-      decodeOutcome(content.map((part) => (part.type === "text" ? part.text : "")).join("")),
+    Effect.map(({ content }) =>
+      content.map((part) => (part.type === "text" ? part.text : "")).join(""),
     ),
-    Effect.map((outcome) => ("code" in outcome ? outcome.code : outcome.ran)),
     Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
     Effect.provideService(McpSchema.McpServerClient, mcpClient),
+  );
+
+const call = (...params: Parameters<typeof answer>) =>
+  answer(...params).pipe(
+    Effect.flatMap(decodeOutcome),
+    Effect.map((outcome) => ("code" in outcome ? outcome.code : outcome.ran)),
   );
 
 const supervised = threadCaller(supervisedThreadId);
@@ -693,6 +710,84 @@ it.layer(makeLinkedProbeServer())("linked tool access", (it) => {
     call(tool, scope, args).pipe(Effect.map((outcome) => expect(outcome).toBe(expected))),
   );
 });
+
+// The probe server's own queue is a stub.
+const wakeProbeServer = () =>
+  ProviderContinuationRequests.layer.pipe(Layer.provideMerge(probeServer()));
+
+/** The agent starts a turn on its own; `started` tells its tools that T3 opened or dropped it. */
+const wakeEndedThread = Effect.gen(function* () {
+  const wakes = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+  yield* wakes.offer({
+    threadId: endedThreadId,
+    providerThreadId: ProviderThreadId.make("provider-thread:wake"),
+    driver: ProviderDriverKind.make("codex"),
+    detail: null,
+  });
+  const { release, settle } = yield* wakes.takeTracked!;
+  release();
+  const started = wakes.track!(endedThreadId);
+  settle();
+  return started;
+});
+
+it.effect("waits for the run of a turn that the agent started on its own, then acts once", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const before = actions;
+    const started = yield* wakeEndedThread;
+    const acting = yield* call("acts_as_caller", ended).pipe(
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* seedRun(projections, endedThreadId, "queued");
+    yield* call("reads", ended);
+    yield* TestClock.adjust("100 seconds");
+    expect(acting.pollUnsafe()).toBeUndefined();
+    expect(actions).toBe(before);
+    yield* seedRun(projections, endedThreadId, "running");
+    started();
+    expect(yield* Fiber.join(acting)).toBe("ran");
+    expect(actions).toBe(before + 1);
+  }).pipe(Effect.provide(wakeProbeServer())),
+);
+
+it.effect("asks an agent to call again when its own turn has not opened in time", () =>
+  Effect.gen(function* () {
+    const before = actions;
+    yield* wakeEndedThread;
+    const acting = yield* answer("acts_as_caller", ended).pipe(
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* call("reads", ended);
+    const switchedAway = yield* answer("acts_as_caller", {
+      ...ended,
+      thread: { ...ended.thread!, providerInstanceId: claudeInstanceId },
+    }).pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* call("reads", ended);
+    yield* TestClock.adjust("2 minutes");
+    expect(yield* Fiber.join(switchedAway)).toContain("no longer owns an active thread run");
+    const refusal = yield* Fiber.join(acting);
+    expect(refusal).toContain("parent_not_active");
+    expect(refusal).toContain("make the same call again");
+    expect(actions).toBe(before);
+  }).pipe(Effect.provide(wakeProbeServer())),
+);
+
+it.effect("refuses an agent whose own turn was dropped before it opened", () =>
+  Effect.gen(function* () {
+    const started = yield* wakeEndedThread;
+    const acting = yield* answer("acts_as_caller", ended).pipe(
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* call("reads", ended);
+    expect(acting.pollUnsafe()).toBeUndefined();
+    started();
+    expect(yield* Fiber.join(acting)).toContain("no longer owns an active thread run");
+    // Another thread's wake is no reason to wait.
+    yield* wakeEndedThread;
+    expect(yield* call("acts_as_caller", archivedBackground)).toBe("parent_not_active");
+  }).pipe(Effect.provide(wakeProbeServer())),
+);
 
 it.effect("refuses to build a thread-bound tool that outside clients would be offered", () =>
   Effect.gen(function* () {

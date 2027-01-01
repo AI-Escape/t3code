@@ -318,7 +318,7 @@ export function delegatedTaskReportRuns(
  * t4 fork (AI-856): the provider's own limit message, such as "You've hit your weekly limit · resets
  * Jan 2, 12pm (America/Los_Angeles)". That is one account's reset, not when the work goes on.
  */
-const PROVIDER_LIMIT_MESSAGE =
+export const PROVIDER_LIMIT_MESSAGE =
   /^(?:You['’]ve hit your [^\n]*\blimit\b|You['’]re out of extra usage|Claude (?:AI )?usage limit reached)[^\n]*$/i;
 
 /**

@@ -22,6 +22,7 @@ import * as T4AutoArchive from "./T4AutoArchive.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Comms from "./T4Comms.ts";
 import * as T4Delivery from "./T4Delivery.ts";
+import * as T4MissingBriefs from "./T4MissingBriefs.ts";
 import * as T4OwedGuard from "./T4OwedGuard.ts";
 import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
 import * as T4ReleaseWatch from "./T4ReleaseWatch.ts";
@@ -84,6 +85,7 @@ export const layer = Layer.effectDiscard(
     yield* scheduler.register("t4-legacy-import", yield* throttled(3600_000, T4LegacyImport.run));
     yield* scheduler.register("t4-settle-requests", yield* throttled(60_000, settle.sweep));
     yield* scheduler.register("t4-stall-recovery", yield* throttled(60_000, T4Stalls.sweep));
+    yield* scheduler.register("t4-missing-briefs", yield* throttled(60_000, T4MissingBriefs.sweep));
     const runWatch = yield* T4RunWatch.T4RunWatch;
     yield* scheduler.register("t4-workflow-runs", yield* throttled(60_000, runWatch.sweep));
     // Each watch keeps its own interval (a minute at the least); the job only looks.

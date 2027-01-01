@@ -11,6 +11,7 @@ import type {
   RunId,
   RuntimeRequestId,
 } from "@t3tools/contracts";
+import { PROVIDER_LIMIT_MESSAGE } from "@t3tools/provider-core/server/subagentProjection";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import { isBufferedProviderNotification } from "../orchestration-v2/NotificationMailbox.ts";
@@ -57,7 +58,12 @@ const isBriefErrorText = (text: string, runErrorTexts?: ReadonlySet<string>): bo
   const trimmed = text.trim();
   if (trimmed.length === 0) return true;
   if (runErrorTexts !== undefined && runErrorTexts.has(trimmed)) return true;
-  if (trimmed.length <= 1_000 && SYNTHETIC_ERROR_RE.test(trimmed)) return true;
+  if (
+    trimmed.length <= 1_000 &&
+    (SYNTHETIC_ERROR_RE.test(trimmed) || PROVIDER_LIMIT_MESSAGE.test(trimmed))
+  ) {
+    return true;
+  }
   if (
     trimmed.length <= 500 &&
     !STRUCTURED_BRIEF_RE.test(trimmed) &&
@@ -525,6 +531,40 @@ const errorTextsByRun = (
   return map;
 };
 
+/** What others put into a turn, or T3 notes about it, as opposed to what the agent did in it. */
+const NOT_THE_AGENTS_WORK: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
+  "user_message",
+  "notification",
+  "system_notice",
+  "checkpoint",
+  "run_interrupt_request",
+  "run_interrupt_result",
+]);
+
+const REPLY_THEN_SILENCE_MS = 5 * 60_000;
+
+/**
+ * AI-878: whether an interrupted turn had already ended with its reply. When T3 misses a turn's end,
+ * the stall recovery cuts the turn many minutes after its last word. A reply the cut itself hit is
+ * saved `interrupted`. `items` must hold all of the turn: work after the reply makes it a note.
+ */
+export const endedBeforeCut = (
+  run: OrchestrationV2Run,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): boolean => {
+  if (run.status !== "interrupted" || run.completedAt === null) return false;
+  const work = items.filter((item) => item.runId === run.id && !NOT_THE_AGENTS_WORK.has(item.type));
+  const last = work.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+  return (
+    last?.type === "assistant_message" &&
+    last.status === "completed" &&
+    !isBriefErrorText(last.text) &&
+    DateTime.toEpochMillis(run.completedAt) -
+      DateTime.toEpochMillis(last.completedAt ?? last.updatedAt) >=
+      REPLY_THEN_SILENCE_MS
+  );
+};
+
 /**
  * Shared brief assembly used by `T4Http` (`/api/t4/threads/:id/question`, `/api/t4/pending`,
  * `POST /answer`) and the USA-RS Plan brief gate so every surface resolves the exact same brief
@@ -543,6 +583,8 @@ export const assembleQuestionBrief = (input: {
   readonly minPrevAskAt?: number;
   readonly runs?: ReadonlyArray<OrchestrationV2Run>;
   readonly errorItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  /** All items of the chain's interrupted turns. Without them no such turn counts as finished. */
+  readonly cutRunItems?: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly responseMode?: OrchestrationV2RuntimeRequest["responseCapability"]["type"];
   readonly questions?: ReadonlyArray<BriefQuestionInfo>;
 }): {
@@ -698,13 +740,15 @@ export const assembleQuestionBrief = (input: {
   }
 
   const activeEligible = eligibleRuns.some((r) => ACTIVE_RUN_STATUSES.has(r.status));
+  const cutAfterItsReply = (run: OrchestrationV2Run) =>
+    endedBeforeCut(run, input.cutRunItems ?? []);
 
   // Prefer the newest completed continuation that delivered a ready brief; never let a non-ready
   // continuation demote an earlier ready brief (an earlier continuation or askedRun).
   let fallbackContinuationBrief: QuestionBrief<RunId | null> | undefined;
   for (let i = eligibleRuns.length - 1; i >= 1; i--) {
     const continuation = eligibleRuns[i]!;
-    if (continuation.status !== "completed") continue;
+    if (continuation.status !== "completed" && !cutAfterItsReply(continuation)) continue;
     const continuationErrors = errorsByRun.get(continuation.id);
     const resumedBrief = questionBrief({
       said,
@@ -743,6 +787,10 @@ export const assembleQuestionBrief = (input: {
       brief: fallbackContinuationBrief ?? brief,
       briefStatus: "interrupted",
     };
+  }
+
+  if (!splitAdopted && cutAfterItsReply(askedRun) && readinessFor(postAskBrief) === "ready") {
+    return { said, brief: postAskBrief, briefStatus: "ready" };
   }
 
   // Ended in usage_limit, network error, cancellation, restart, or a split continuation without a
