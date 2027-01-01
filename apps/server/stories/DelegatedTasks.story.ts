@@ -17,7 +17,7 @@ import * as Scheduler from "../src/scheduling/Scheduler.ts";
 import * as ServerSettings from "../src/serverSettings.ts";
 import { resetClaudeAccountState } from "../src/t4/claudeAccounts.ts";
 import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
-import { resetResumePace, resumePace } from "../src/t4/limitResumePace.ts";
+import { resetResumePace, takeStart } from "../src/t4/limitResumePace.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
 import * as T4Http from "../src/t4/T4Http.ts";
 import * as T4LedgerTestkit from "../src/t4/T4Ledger.testkit.ts";
@@ -588,9 +588,15 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     options: Pick<StoryOptions, "name" | "databaseLayer"> & {
       readonly provider?: "codex" | "claudeAgent";
       readonly autoResume?: boolean;
+      readonly backgroundWork?: boolean;
     } = {},
   ) {
-    const { provider = "codex", autoResume = true, ...storyOptions } = options;
+    const {
+      provider = "codex",
+      autoResume = true,
+      backgroundWork = false,
+      ...storyOptions
+    } = options;
     const settings = Context.get(
       yield* Layer.build(
         ServerSettings.layerTest({
@@ -630,7 +636,12 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       name: "delegated-limit",
       ...storyOptions,
       serverSettings: settings,
-      providers: { [provider]: { driver: provider } },
+      providers: {
+        [provider]: {
+          driver: provider,
+          ...(backgroundWork ? { hasPendingBackgroundWork: Effect.succeed(true) } : {}),
+        },
+      },
     });
     return { story, settings, sweep };
   });
@@ -843,7 +854,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const { subagents } = yield* threads.getThreadProjection(parent);
       const shell = yield* threads.getThreadShell(subagents[0]!.childThreadId!);
-      assert.isTrue(yield* T4Http.resumeOnPace(shell!, resumePace()));
+      assert.deepEqual(yield* T4Http.resumeOnPace([shell!]), [shell!.id]);
     }).pipe(
       Effect.provide(
         T4Delivery.layer.pipe(
@@ -965,6 +976,45 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
                 told(ANSWER),
               ]
             : [Story.advance("1 second"), ...wakes(due), told(due)]),
+        );
+      }).pipe(atStopTime),
+  );
+
+  // AI-877: a resume at the reset goes where the pace has room, its own account first.
+  it.effect.each([
+    { ranOn: "acct-1", others: 2, backgroundWork: false, account: "acct-1" },
+    { ranOn: "acct-1", others: 3, backgroundWork: false, account: "acct-2" },
+    { ranOn: "acct-1", others: 3, backgroundWork: true, account: "acct-1" },
+    { ranOn: "acct-2", others: 0, backgroundWork: false, account: "acct-2" },
+  ])(
+    "resumes its helper of $ranOn on $account after $others other starts (background work: $backgroundWork)",
+    ({ ranOn, others, backgroundWork, account }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ backgroundWork });
+        const useUp = yield* twoAccounts;
+        yield* story(
+          ...(ranOn === "acct-2" ? [useUp("acct-1")] : []),
+          ...delegates,
+          useUp(),
+          stops(3),
+          sweep,
+          Story.advance("3 minutes"),
+          Story.server(
+            "other starts on the first account",
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              for (const other of ["1", "2", "3"].slice(0, others))
+                takeStart({ threadId: other, instanceId: "codex", model: "test-model" }, now);
+            }),
+          ),
+          sweep,
+          ...Story.turnStarts(child, RESUME),
+          Story.projection(child, ({ providerThreads }) =>
+            assert.equal(
+              providerThreads[0]?.providerSessionId,
+              ProviderSessionId.make(`provider-session:codex:t4-acct:${account}`),
+            ),
+          ),
         );
       }).pipe(atStopTime),
   );

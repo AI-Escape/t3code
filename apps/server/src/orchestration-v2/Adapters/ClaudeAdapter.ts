@@ -247,12 +247,15 @@ import {
 // t4 fork: claudeAccounts.
 import {
   anotherClaudeAccountFree,
+  CLAUDE_INSTANCE_ID,
   FABLE_RATE_LIMIT_TYPE,
   claudeAccountEnvironment,
   isClaudeAccountExhausted,
   markClaudeAccountExhausted,
   pickClaudeAccount,
+  trackClaudeProcess,
 } from "../../t4/claudeAccounts.ts";
+import { bookedLogin, loginStarted } from "../../t4/limitResumePace.ts";
 import { assembleT4RoleInstructions } from "../../t4/roleInstructions.ts";
 import {
   compileClaudeModelSelection,
@@ -7383,6 +7386,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const interruptedTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
+        // t4 fork (AI-877): a resume counts on the login of the process that is still open.
+        if (adapterOptions.instanceId === CLAUDE_INSTANCE_ID) {
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              trackClaudeProcess(input.threadId, () => {
+                const live = Ref.getUnsafe(queryContext);
+                return live === null || live.stopping ? null : live.t4Account;
+              }),
+            ),
+            (untrack) => Effect.sync(untrack),
+          );
+        }
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
         const resultsReportingNewContextWindow = new WeakSet<SDKMessage>();
@@ -16530,6 +16545,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 );
             }
             if ((yield* Ref.get(queryContext)) === existing && !existing.stopping) {
+              loginStarted(turnInput.threadId, adapterOptions.instanceId, existing.t4Account);
               return existing;
             }
           }
@@ -16629,8 +16645,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
-          // t4 fork: claudeAccounts.
-          const t4Account = pickClaudeAccount(t4NowMs, process.env, compiledSelection.apiModelId);
+          // t4 fork: claudeAccounts; a paced resume opens on the login it was booked on (AI-877).
+          const t4Account = pickClaudeAccount(
+            t4NowMs,
+            process.env,
+            compiledSelection.apiModelId,
+            bookedLogin(turnInput.threadId, adapterOptions.instanceId, t4NowMs),
+          );
+          loginStarted(turnInput.threadId, adapterOptions.instanceId, t4Account.key);
           if (t4Account.token !== undefined) {
             yield* Effect.logInfo("t4.claude-account", {
               threadId: turnInput.threadId,

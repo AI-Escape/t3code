@@ -236,6 +236,10 @@ bearer token:
   included, carries `order`: the ids of all open threads whose last turn failed,
   in the order they resume, also those whose logins are still used up. The
   dashboard sorts its own paced queue by it.
+- `POST /api/t4/resume-pace` — the same pace for the dashboard's own paced starts
+  (below). `{items, probe}` books a start for as many of the threads as have a
+  login with a slot, in the given order, and returns them with the time to ask
+  again. `{provider, weekly}` tells how much of each login's week is used.
 - `POST /api/t4/threads/:id/message` — operator message
 - `GET /api/t4/threads/:id/context` — what the user typed in the thread, their
   card answers, what is open, and up to three open threads outside its launch
@@ -250,6 +254,30 @@ stop. A helper takes the place of the thread it works for. The user's last word
 is `latestUserAuthoredMessageAt`, which leaves out t4's own notes
 (`t4/t4Notes.ts`): they arrive as `createdBy: "user"`, and signing them `system`
 would reopen no task for a helper's parent and leave queued messages on hold.
+
+How many go on at a time is counted per login (`t4/limitResumePace.ts`, AI-877):
+one count for all of them let three sessions start every five minutes however
+many logins were free. Counting alone is not enough, because every new process
+opens on the first free login. So a start is booked on a login, and the process
+or session opens on that one:
+
+- **The booking is read where the login is chosen**: as Claude's process opens,
+  and as the Orchestrator names a Codex session. What then really runs tells the
+  pace its login, so a start counts where it landed, and later turns are not
+  bound to the booking.
+- **Work that still runs is not moved.** A thread with an open Claude process
+  waits for a slot on that process's login, and a Codex thread with background
+  work stays on its own. Moving either would end the work.
+- **A Codex thread starts on its last login while that has a slot.** On another
+  one its history is only a summary.
+- **Each login is probed by itself** in `resume-limited`. A login of a pool that
+  refuses is marked by its adapter, so the others go on. A provider with one
+  login has no such mark: its refused probe closes it for one gap.
+- **Two callers can want one thread.** T3 leaves a thread that the dashboard
+  booked alone for two minutes, and the other way round.
+- **A weekly reading only slows a login down, and ends by itself**, so a
+  dashboard that is off does not slow resumes.
+- The count is per server: clients that share a login each start that many on it.
 
 The t4 dashboard and reaper move to these plus V2's read routes, adapted to
 the V2 thread shape. Dashboard features are unchanged.

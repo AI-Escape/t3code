@@ -1,17 +1,23 @@
 /**
- * t4 fork (AI-556): unified provider-capacity check for limit-stopped threads.
- * Shared across `POST /api/t4/resume-limited` (initial selection and mid-batch recheck),
- * `T4ReleaseGuard` (suppressing follow-ups while a release manager is limit-stopped) and
- * `DelegateLaunches` (one used-up account does not hold delegated starts, AI-832).
+ * t4 fork (AI-556): unified provider-capacity check for limit-stopped threads. Shared by
+ * `POST /api/t4/resume-limited`, the pace of resumes (limitResumePace.ts), `T4ReleaseGuard` (no
+ * follow-ups to a limit-stopped release manager) and `DelegateLaunches` (one used-up account does
+ * not hold delegated starts, AI-832).
  */
 import type { OrchestrationV2ThreadShell, ProviderInstanceId } from "@t3tools/contracts";
 
 import {
   CLAUDE_INSTANCE_ID,
   claudeAccountsBlockedUntil,
+  claudeLogins,
   hasClaudeAccounts,
 } from "./claudeAccounts.ts";
-import { CODEX_INSTANCE_ID, codexAccountsBlockedUntil, hasCodexAccounts } from "./codexAccounts.ts";
+import {
+  CODEX_INSTANCE_ID,
+  codexAccountsBlockedUntil,
+  codexLogins,
+  hasCodexAccounts,
+} from "./codexAccounts.ts";
 
 export type LimitCapacityThread = Pick<
   OrchestrationV2ThreadShell,
@@ -40,6 +46,20 @@ export const accountPoolBlockedUntil = (
     return claudeAccountsBlockedUntil(env, model);
   if (instanceId === CODEX_INSTANCE_ID && hasCodexAccounts(env))
     return codexAccountsBlockedUntil(env);
+  return undefined;
+};
+
+/**
+ * The logins behind `instanceId` that can open a session, in the order it tries them, each with the
+ * time until which it is used up for `model`. Undefined for an instance without a pool.
+ */
+export const accountPoolLogins = (
+  instanceId: string,
+  model: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): ReadonlyArray<{ readonly key: string; readonly until: number }> | undefined => {
+  if (instanceId === CLAUDE_INSTANCE_ID && hasClaudeAccounts(env)) return claudeLogins(env, model);
+  if (instanceId === CODEX_INSTANCE_ID && hasCodexAccounts(env)) return codexLogins(env);
   return undefined;
 };
 

@@ -414,17 +414,21 @@ export const isCodexAccountExhausted = (
 /**
  * First listed Codex account with credentials that is not used up; with none, the account with
  * credentials freeing soonest (so Codex reports its real limit instead of "Not signed in"), or
- * finally the first listed account / `main`.
+ * finally the first listed account / `main`. `preferred` is tried first.
  */
 export const pickCodexAccount = (
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
+  preferred: string | null = null,
 ): CodexAccount => {
   const entries = accountList(env);
   if (entries === null || entries.length === 0) return { key: MAIN_CODEX_ACCOUNT };
   const marks = loadState(env);
   let soonest: { account: CodexAccount; until: number } | null = null;
-  for (const entry of entries) {
+  const inOrder = entries.toSorted(
+    (a, b) => Number(b.key === preferred) - Number(a.key === preferred),
+  );
+  for (const entry of inOrder) {
     if (!entryHasCredentials(entry, env)) continue;
     const until = marks.get(entry.key) ?? 0;
     const account = toCodexAccount(entry);
@@ -439,23 +443,26 @@ export const pickCodexAccount = (
 
 /**
  * Keep a thread's current Codex account session while that account is still listed, has
- * credentials, and is not used up; otherwise move it to `pickCodexAccount(nowMs)`. Either way the
- * session is the one on the thread's Session Box, or on this machine without a box.
+ * credentials, and is not used up; otherwise move it to `pickCodexAccount(nowMs)`. `preferred` goes
+ * before both while it can run. Either way the session is the one on the thread's Session Box, or on
+ * this machine without a box.
  */
 export const resolveCodexReusableSessionId = (
   existingSessionId: ProviderSessionId | null,
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
   boxId: string | null = null,
+  preferred: string | null = null,
 ): ProviderSessionId | null => {
   const currentKey = codexAccountFromSessionId(existingSessionId);
   if (hasCodexAccounts(env)) {
+    const key = [preferred, currentKey].find(
+      (candidate) => candidate !== null && !isCodexAccountExhausted(candidate, nowMs, env),
+    );
     return connectionOnBox(
-      existingSessionId !== null &&
-        currentKey !== null &&
-        !isCodexAccountExhausted(currentKey, nowMs, env)
+      existingSessionId !== null && key != null && key === currentKey
         ? existingSessionId
-        : codexAccountSessionId(pickCodexAccount(nowMs, env).key),
+        : codexAccountSessionId(key ?? pickCodexAccount(nowMs, env).key),
       boxId,
     );
   }
@@ -691,6 +698,16 @@ export const codexAccountsBlockedUntil = (env: NodeJS.ProcessEnv = process.env):
     earliest = Math.min(earliest, marks.get(entry.key) ?? 0);
   }
   return earliest;
+};
+
+/** The logins a session can open on, in the order new ones try them, and until when each is used up. */
+export const codexLogins = (
+  env: NodeJS.ProcessEnv,
+): ReadonlyArray<{ readonly key: string; readonly until: number }> => {
+  const marks = loadState(env);
+  return (accountList(env) ?? [])
+    .filter((entry) => entryHasCredentials(entry, env))
+    .map(({ key }) => ({ key, until: marks.get(key) ?? 0 }));
 };
 
 /** Whether every configured Codex account with credentials is used up; false without t4 accounts. */
