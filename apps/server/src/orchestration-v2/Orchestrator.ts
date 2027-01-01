@@ -2959,6 +2959,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
+      /** A card answer is about to start: only a goal command still goes before it. */
+      readonly beforeCardAnswer?: boolean;
     },
   ) {
     let selectedQueuedRunId = options?.queuedRunId;
@@ -3063,6 +3065,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
+      if (
+        options?.beforeCardAnswer === true &&
+        (queuedMessage === undefined || parseGoalCommand(queuedMessage) === null)
+      ) {
+        return;
+      }
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedRun = {
         ...storedQueuedRun,
@@ -6764,6 +6772,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: updatedThread,
     });
+    // In the same commit as the thread's own model, so a failure can't leave some behind (AI-871).
+    if (command.type === "thread.model-selection.set" && command.moveQueued === true) {
+      const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+        runStatuses: ["queued"],
+      });
+      const { messages } =
+        runs.length === 0
+          ? { messages: [] }
+          : yield* loadProjectionForCommand(command, ["messages"], {
+              messageIds: runs.map((run) => run.userMessageId),
+            });
+      for (const run of runs) {
+        const message = messages.find((candidate) => candidate.id === run.userMessageId);
+        if (message === undefined || followsCurrentConversation(message)) continue;
+        const moved = {
+          threadId: command.threadId,
+          runId: run.id,
+          ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+          providerInstanceId: command.modelSelection.instanceId,
+          occurredAt: now,
+        };
+        yield* emit(
+          events,
+          command,
+        )({
+          ...moved,
+          type: "run.updated",
+          payload: {
+            ...run,
+            modelSelection: command.modelSelection,
+            providerInstanceId: command.modelSelection.instanceId,
+          },
+        });
+        yield* emit(
+          events,
+          command,
+        )({
+          ...moved,
+          type: "message.updated",
+          payload: { ...message, followsThreadSelection: true },
+        });
+      }
+    }
     // Archiving ends the guest share, so its waiting files go too.
     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
 
@@ -19779,7 +19830,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
-          Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
+          Effect.andThen(
+            startNextQueuedRun(command.threadId, {
+              latestRunEnded: true,
+              ...(carriesCardAnswer(command.messageId) ? { beforeCardAnswer: true } : {}),
+            }),
+          ),
         ),
       );
     }

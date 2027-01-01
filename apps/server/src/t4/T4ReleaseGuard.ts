@@ -243,6 +243,9 @@ export const sweep = Effect.gen(function* () {
     () => T4Config.defaultT4ServerConfig,
   );
   const now = yield* Clock.currentTimeMillis;
+  yield* T4ReleaseAlert.deliverHeldNotes({ store, delivery, threads, now }).pipe(
+    Effect.ignoreCause({ log: true }),
+  );
   const assigned = yield* store.releaseManagers();
   const titledWorld = yield* ledger.world({
     location: "active",

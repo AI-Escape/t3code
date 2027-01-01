@@ -1,0 +1,301 @@
+/**
+ * t4 fork (AI-871): the models a stopped release manager can move to, and whether each has quota
+ * left. Only its card uses this: agents and the model pickers keep their own lists.
+ */
+import {
+  isProviderAvailable,
+  type ModelSelection,
+  type ProjectId,
+  ProviderInstanceId,
+  resolveProjectProviderInstanceEnabled,
+  type ServerProvider,
+  type ServerProviderModel,
+} from "@t3tools/contracts";
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { accountPoolBlockedUntil } from "./limitCapacity.ts";
+import * as T4Config from "./T4Config.ts";
+
+/** What the card may list, in this order (AI-576). Any other model must be typed by name. */
+const LISTED_FAMILIES = ["opus", "fable", "astra", "neon"];
+/** The providers a release manager runs on, and how their model ids begin. */
+const DRIVER_PREFIXES: Readonly<Record<string, string>> = {
+  claudeAgent: "claude-",
+  codex: "gpt-",
+  antigravity: "gemini-",
+};
+const EFFORT_OPTION_IDS = new Set(["effort", "reasoningEffort", "thought_level"]);
+const DEFAULT_EFFORT = "high";
+/** An older reading says nothing about now. */
+const USAGE_FRESH_MS = 60 * 60_000;
+const GEMINI_CACHE_MS = 60_000;
+
+export type RmCapacity =
+  | { readonly state: "free" | "unknown" }
+  | { readonly state: "used-up"; readonly until: number | null }
+  | { readonly state: "off"; readonly why: string };
+
+export interface RmModel {
+  /** With the effort the client runs this model at. */
+  readonly selection: ModelSelection;
+  /** As people write it: `Opus 5.6`, `GPT-6.2 Sol`, `Neon 4`. */
+  readonly name: string;
+  /** `opus` and `5.6`: what a typed name is compared with. */
+  readonly family: string;
+  readonly version: string;
+  readonly driver: string;
+  readonly efforts: ReadonlyArray<string>;
+  readonly capacity: RmCapacity;
+}
+
+export interface RmModels {
+  readonly all: ReadonlyArray<RmModel>;
+  /** What the card lists: the models with quota left, without the one that stopped. */
+  readonly offered: ReadonlyArray<RmModel>;
+}
+
+const identityOf = (slug: string) => {
+  const bare = slug.toLowerCase().replace(/^(?:claude|gpt|gemini)-/, "");
+  const version = /\d+(?:[.-]\d+)*/.exec(bare)?.[0] ?? "";
+  return {
+    family: bare.replace(version, "").replace(/^-+|-+$/g, ""),
+    version: version.replaceAll("-", "."),
+  };
+};
+
+/** Providers write `Claude Opus 5.6`, `GPT-6.2-Sol` and, for Neon 4, `Gemini Neon`. */
+export const modelName = (slug: string, reported?: string): string =>
+  slug === "gemini-4-neon"
+    ? "Neon 4"
+    : (reported ?? slug).replace(/^Claude /, "").replace(/^(GPT-[\d.]+)-/, "$1 ");
+
+export const effortOf = (selection: ModelSelection): string | null => {
+  const value = selection.options?.find((option) => EFFORT_OPTION_IDS.has(option.id))?.value;
+  return typeof value === "string" ? value : null;
+};
+
+export const describeModel = (name: string, effort: string | null): string =>
+  effort === null ? name : `${name}, ${effort}`;
+
+const effortDescriptor = (model: ServerProviderModel) =>
+  model.capabilities?.optionDescriptors?.find(
+    (descriptor) => descriptor.type === "select" && EFFORT_OPTION_IDS.has(descriptor.id),
+  );
+
+/** `selection` at another effort; null for a model that has none or not this one. */
+export const withEffort = (model: RmModel, effort: string): ModelSelection | null =>
+  !model.efforts.includes(effort)
+    ? null
+    : {
+        ...model.selection,
+        options: (model.selection.options ?? []).map((option) =>
+          EFFORT_OPTION_IDS.has(option.id) ? { ...option, value: effort } : option,
+        ),
+      };
+
+const GeminiStatus = Schema.Struct({
+  signedIn: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  groups: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        windows: Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            label: Schema.String,
+            usedPercent: Schema.Number,
+            resetsAt: Schema.NullOr(Schema.String),
+          }),
+        ),
+      }),
+    ),
+  ),
+});
+type GeminiStatus = typeof GeminiStatus.Type;
+
+let geminiCache: { readonly at: number; readonly status: GeminiStatus | null } | null = null;
+/** Test hook. */
+export const resetGeminiStatus = (): void => {
+  geminiCache = null;
+};
+
+/**
+ * Gemini's quota as the t4 dashboard reads it. T3 reads that only with access to the Google login,
+ * which t4's clients do not give it. Null when the dashboard doesn't answer.
+ */
+const geminiStatus = Effect.fn("t4.rmModels.geminiStatus")(function* (env: NodeJS.ProcessEnv) {
+  const now = yield* Clock.currentTimeMillis;
+  if (geminiCache !== null && now - geminiCache.at < GEMINI_CACHE_MS) return geminiCache.status;
+  const configured = env.T4_UI_URL?.trim().replace(/\/+$/, "");
+  const client = yield* Effect.serviceOption(HttpClient.HttpClient);
+  if (!configured || Option.isNone(client)) return null;
+  const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])/i.test(configured);
+  let status: GeminiStatus | null = null;
+  // The dashboard's name inside Docker answers in milliseconds; its public address is for the rest.
+  for (const base of isLoopback ? [configured] : ["http://t4-ui:7040", configured]) {
+    status = yield* client.value.get(`${base}/api/antigravity`).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(GeminiStatus)),
+      Effect.timeout(Duration.millis(1500)),
+      Effect.orElseSucceed(() => null),
+    );
+    if (status !== null) break;
+  }
+  geminiCache = { at: now, status };
+  return status;
+});
+
+const withGeminiStatus = (
+  provider: ServerProvider,
+  status: GeminiStatus,
+  now: number,
+): ServerProvider => ({
+  ...provider,
+  ...(status.signedIn === false ? { auth: { status: "unauthenticated" as const } } : {}),
+  usageLimits: {
+    checkedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+    windows: (status.groups ?? []).flatMap((group) =>
+      group.windows.map(({ resetsAt, usedPercent, ...window }) => ({
+        ...window,
+        kind: "other" as const,
+        usedPercent: Math.min(100, Math.max(0, usedPercent)),
+        ...(resetsAt === null ? {} : { resetsAt }),
+      })),
+    ),
+  },
+});
+
+const providerLabel = (driver: string) =>
+  driver === "claudeAgent" ? "Claude" : driver === "codex" ? "Codex" : "Gemini";
+
+const capacityOf = (input: {
+  readonly provider: ServerProvider;
+  readonly enabledForProject: boolean;
+  readonly model: string;
+  readonly now: number;
+  readonly env: NodeJS.ProcessEnv;
+}): RmCapacity => {
+  const { provider, model, now, env } = input;
+  const label = providerLabel(provider.driver);
+  if (!provider.enabled || provider.status === "disabled")
+    return { state: "off", why: `${label} is turned off` };
+  if (!input.enabledForProject)
+    return { state: "off", why: `${label} is turned off for this project` };
+  if (!provider.installed || !isProviderAvailable(provider))
+    return { state: "off", why: `${label} is not installed` };
+  if (provider.auth.status === "unauthenticated")
+    return { state: "off", why: `${label} is signed out` };
+  const poolBlockedUntil = accountPoolBlockedUntil(provider.instanceId, model, env);
+  if (poolBlockedUntil !== undefined) {
+    if (poolBlockedUntil <= now) return { state: "free" };
+    return {
+      state: "used-up",
+      until: Number.isFinite(poolBlockedUntil) ? poolBlockedUntil : null,
+    };
+  }
+  const exhausted = exhaustedUsageWindow(provider, now, model);
+  if (exhausted !== undefined) {
+    const until = Date.parse(exhausted.resetsAt ?? "");
+    return { state: "used-up", until: Number.isFinite(until) ? until : null };
+  }
+  const limits = provider.usageLimits;
+  return provider.status !== "error" &&
+    limits !== undefined &&
+    limits.unavailable === undefined &&
+    limits.windows.length > 0 &&
+    now - Date.parse(limits.checkedAt) < USAGE_FRESH_MS
+    ? { state: "free" }
+    : { state: "unknown" };
+};
+
+/** Every model the release manager of `projectId` could run on; `current` is never offered. */
+export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
+  readonly projectId: ProjectId;
+  readonly current: string;
+  readonly env?: NodeJS.ProcessEnv;
+}) {
+  const env = input.env ?? process.env;
+  const now = yield* Clock.currentTimeMillis;
+  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  if (Option.isNone(registry)) return { all: [], offered: [] } as RmModels;
+  const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const settings = Option.isNone(settingsService)
+    ? Option.none()
+    : yield* settingsService.value.getSettings.pipe(Effect.option);
+  const config = Option.getOrElse(
+    yield* Effect.serviceOption(T4Config.T4ServerConfig),
+    () => T4Config.defaultT4ServerConfig,
+  );
+  const presets = [
+    ...Object.values(config.launchPresets),
+    ...(config.releaseManagerModel === null ? [] : [config.releaseManagerModel]),
+  ];
+
+  const all: Array<RmModel> = [];
+  for (const reported of yield* registry.value.getProviders) {
+    const prefix = DRIVER_PREFIXES[reported.driver];
+    if (prefix === undefined) continue;
+    let provider = reported;
+    if (reported.driver === "antigravity" && !(reported.usageLimits?.windows.length ?? 0)) {
+      const status = yield* geminiStatus(env);
+      if (status !== null) provider = withGeminiStatus(reported, status, now);
+    }
+    const enabledForProject = Option.isNone(settings)
+      ? true
+      : resolveProjectProviderInstanceEnabled(settings.value, input.projectId, reported.instanceId);
+    for (const model of provider.models) {
+      // Antigravity also resells Claude models, without the quota of the Claude accounts.
+      if (
+        !model.slug.startsWith(prefix) ||
+        all.some((other) => other.selection.model === model.slug)
+      )
+        continue;
+      const preset = presets.find(
+        (entry) => entry.instanceId === provider.instanceId && entry.model === model.slug,
+      );
+      const descriptor = effortDescriptor(model);
+      const efforts =
+        descriptor?.type === "select" ? descriptor.options.map((option) => option.id) : [];
+      const effort = efforts.includes(DEFAULT_EFFORT)
+        ? DEFAULT_EFFORT
+        : descriptor?.type === "select"
+          ? (descriptor.options.find((option) => option.isDefault)?.id ?? efforts[0])
+          : undefined;
+      const derived =
+        descriptor === undefined || effort === undefined
+          ? undefined
+          : [{ id: descriptor.id, value: effort }];
+      const options = preset?.options ?? derived;
+      all.push({
+        selection: {
+          instanceId: ProviderInstanceId.make(provider.instanceId),
+          model: model.slug,
+          ...(options === undefined ? {} : { options }),
+        },
+        name: modelName(model.slug, model.name),
+        ...identityOf(model.slug),
+        driver: provider.driver,
+        efforts,
+        capacity: capacityOf({ provider, enabledForProject, model: model.slug, now, env }),
+      });
+    }
+  }
+  const offered = LISTED_FAMILIES.flatMap((family) => {
+    const preset = presets.find((entry) => identityOf(entry.model).family === family);
+    const model = all.find((entry) => entry.selection.model === preset?.model);
+    return model !== undefined &&
+      model.capacity.state === "free" &&
+      model.selection.model !== input.current
+      ? [model]
+      : [];
+  });
+  return { all, offered } as RmModels;
+});

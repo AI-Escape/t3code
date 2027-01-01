@@ -45,6 +45,8 @@ export interface T4DeliverInput {
    * availability guard (`deliveryKey`) so user follow-ups still reach settled/snoozed/waiting threads.
    */
   readonly idempotencyKey?: string;
+  /** With `idempotencyKey`: the user answers a card, so this is read before all that waits. */
+  readonly answersCard?: true;
   readonly stillCurrent?: Effect.Effect<boolean>;
   readonly senderThreadId?: ThreadId;
   readonly interrupt?: boolean;
@@ -330,7 +332,11 @@ const make = Effect.gen(function* () {
     if (key === undefined) return yield* sendAs(target, undefined);
 
     const baseKey =
-      (input.deliveryKey === undefined ? "t4:dashboard-message:" : "t4:job:") +
+      (input.deliveryKey !== undefined
+        ? "t4:job:"
+        : input.answersCard === true
+          ? "t4:dashboard-answer:"
+          : "t4:dashboard-message:") +
       (yield* hashes
         .digestHex(Digest.sha256, new TextEncoder().encode(target.id + ":" + key))
         .pipe(Effect.mapError(fail("could not identify delivery"))));

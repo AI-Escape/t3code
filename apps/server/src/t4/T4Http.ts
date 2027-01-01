@@ -199,6 +199,8 @@ const AnswerBody = Schema.Struct({
   answers: Schema.optional(Schema.Record(Schema.String, AnswerValue)),
   /** t4 fork (AI-167): one per answer the user gives; a retry sends the same id. */
   submissionId: Schema.optional(Schema.String),
+  /** t4 fork (AI-871): the model chosen on a stopped release manager's card. */
+  rmModel: Schema.optional(Schema.Struct({ model: Schema.String, effort: Schema.String })),
 });
 // Reject mixed answers instead of dropping the extra keys when decoding the union.
 const saveSecret = { requestId: TurnItemId, decline: Schema.optional(Schema.Literal(false)) };
@@ -2544,8 +2546,10 @@ export const layer = Layer.mergeAll(
           ...(input.answer === undefined ? {} : { answer: input.answer }),
           ...(input.answers === undefined ? {} : { answers: input.answers }),
           ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+          ...(input.rmModel === undefined ? {} : { rmModel: input.rmModel }),
           store: storeOpt.value,
           delivery: deliveryOpt.value,
+          threads,
           now: yield* Clock.currentTimeMillis,
         });
         if (res.status === 200) pendingByThread.clear();

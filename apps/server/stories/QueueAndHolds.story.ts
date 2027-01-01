@@ -370,6 +370,54 @@ describe("Spec: Queue and Holds", () => {
     },
   );
 
+  it.effect("moves every waiting message along with the thread's model when asked to", () => {
+    const story = Story.make({
+      name: "queue-moves-with-model",
+      defaultModel: claudeModel,
+      providers: { claude: { driver: "claudeAgent" }, codex: { driver: "codex" } },
+    });
+    const t1 = Thread.ref("moves-with-model");
+    return story(
+      Story.runningTurn(t1, "limited"),
+      Story.when(
+        Thread.queue(t1, "pinned notice", {
+          modelSelection: claudeModel,
+          createdBy: "agent",
+          creationSource: "provider",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        }),
+        Thread.queue(t1, "pinned handoff", { modelSelection: claudeModel }),
+        Thread.queue(t1, "later handoff", { createdBy: "agent", creationSource: "mcp" }),
+      ),
+      Story.emit(
+        Provider.turnFailed(t1, {
+          message: "Usage limit reached",
+          class: "usage_limit",
+          code: "usage_limit",
+          resetInMs: 60 * 60_000,
+        }),
+      ),
+      Story.when(Thread.setModel(t1, codexModel, { moveQueued: true })),
+      // A card's answer is read before everything that waited.
+      Story.when(
+        Thread.send(t1, "You were switched", { messageId: "message:t4:dashboard-answer:rm" }),
+      ),
+      Story.call(story.providers.claude.unloadThread, { threadId: t1 }),
+      Story.succeed(story.providers.claude.unloadThread),
+      ...["You were switched", "pinned notice", "pinned handoff", "later handoff"].flatMap(
+        (text) => [
+          Story.turnStarts(t1, new RegExp(text), { provider: story.providers.codex }),
+          Story.emit(Provider.turnCompleted(t1)),
+        ],
+      ),
+      Story.runs(t1, ["failed", "completed", "completed", "completed", "completed"]),
+    );
+  });
+
   it.effect(
     "starts queued agent and scheduled deliveries on a model selection set while they waited",
     () => {
