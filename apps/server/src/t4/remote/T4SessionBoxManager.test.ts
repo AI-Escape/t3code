@@ -6134,6 +6134,7 @@ if (op === "launch") {
 
         for (const boxId of [
           "box-spot-fail",
+          "box-spot-asked",
           "box-spot-clean",
           "box-spot-idle",
           "box-spot-stale",
@@ -6159,6 +6160,7 @@ if (op === "launch") {
           latestRunStartedAt: DateTime.makeUnsafe(BASE_TIME_MS - 25_000),
           latestRunCompletedAt: null,
           latestRunStopRequested: false,
+          pendingRuntimeRequest: null,
           updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 10_000),
           ...overrides,
         });
@@ -6170,6 +6172,7 @@ if (op === "launch") {
 
           const activeSet = new Set<string>([
             "t-spot-fail",
+            "t-spot-asked",
             "t-spot-clean",
             "t-spot-stale",
             "t-spot-newer",
@@ -6178,6 +6181,7 @@ if (op === "launch") {
 
           for (const [boxId, threadId, attached] of [
             ["box-spot-fail", "t-spot-fail", ["t-spot-child-idle"]],
+            ["box-spot-asked", "t-spot-asked", []],
             ["box-spot-clean", "t-spot-clean", []],
             ["box-spot-idle", "t-spot-idle", []],
             ["box-spot-stale", "t-spot-stale", []],
@@ -6238,6 +6242,7 @@ if (op === "launch") {
 
           const shells = new Map<string, T4SessionBoxManager.SpotReclaimResumeThreadShell>([
             ["t-spot-fail", makeShell("t-spot-fail")],
+            ["t-spot-asked", makeShell("t-spot-asked")],
             ["t-spot-clean", makeShell("t-spot-clean")],
             ["t-spot-stale", makeShell("t-spot-stale")],
             ["t-spot-newer", makeShell("t-spot-newer")],
@@ -6277,6 +6282,7 @@ if (op === "launch") {
           expect(tick1.cleared).toEqual([]);
           expect(tick1.pruned).toEqual([]);
           expect(tick1.pending.toSorted()).toEqual([
+            "t-spot-asked",
             "t-spot-clean",
             "t-spot-fail",
             "t-spot-newer",
@@ -6285,19 +6291,33 @@ if (op === "launch") {
           expect(lookedUp).not.toContain("t-spot-idle");
           expect(delivered).toHaveLength(0);
 
-          // Tick 2 (+30s): fail resumes once (cleared before deliver); clean completion and newer failed turn clear with zero delivery.
+          // Tick 2 (+30s): fail and asked resume once (cleared before deliver); clean completion and newer failed turn clear with zero delivery.
           yield* TestClock.adjust("15 seconds");
           const nowT30 = yield* Clock.currentTimeMillis;
-          shells.set(
-            "t-spot-fail",
-            makeShell("t-spot-fail", {
-              status: "failed",
-              activeRunId: null,
-              latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
-              latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 2_000),
-              updatedAt: DateTime.makeUnsafe(nowT30 - 2_000),
-            }),
-          );
+          for (const [id, pendingRuntimeRequest] of [
+            ["t-spot-fail", null],
+            [
+              "t-spot-asked",
+              {
+                id: RuntimeRequestId.make("req-card"),
+                kind: "user_input",
+                createdAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+                blocking: false,
+              },
+            ],
+          ] as const) {
+            shells.set(
+              id,
+              makeShell(id, {
+                status: "failed",
+                activeRunId: null,
+                latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
+                latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 2_000),
+                pendingRuntimeRequest,
+                updatedAt: DateTime.makeUnsafe(nowT30 - 2_000),
+              }),
+            );
+          }
           shells.set(
             "t-spot-clean",
             makeShell("t-spot-clean", {
@@ -6320,15 +6340,20 @@ if (op === "launch") {
           );
 
           const tick2 = yield* runSweep();
-          expect(tick2.resumed).toEqual(["t-spot-fail"]);
+          expect(tick2.resumed.toSorted()).toEqual(["t-spot-asked", "t-spot-fail"]);
           expect(tick2.cleared.toSorted()).toEqual(["t-spot-clean", "t-spot-newer"]);
           expect(tick2.pending).toEqual(["t-spot-stale"]);
-          expect(delivered).toHaveLength(1);
-          expect(delivered[0]?.threadId).toBe("t-spot-fail");
-          expect(delivered[0]?.clearedBeforeDeliver).toBe(true);
-          expect(delivered[0]?.text).toContain("Spot");
-          expect(delivered[0]?.text).toContain("on-demand");
-          expect(delivered[0]?.text).toContain("git status");
+          expect(delivered).toHaveLength(2);
+          for (const { clearedBeforeDeliver, text } of delivered) {
+            expect(clearedBeforeDeliver).toBe(true);
+            expect(text).toContain("Spot");
+            expect(text).toContain("on-demand");
+            expect(text).toContain("git status");
+          }
+          // AI-875: a question lost with the turn is asked again, an open one is not.
+          const textFor = (id: string) => delivered.find((sent) => sent.threadId === id)?.text;
+          expect(textFor("t-spot-fail")).toContain("No question of yours to the user is open");
+          expect(textFor("t-spot-asked")).toContain("is still open: don't ask it again");
 
           // Tick 3 (+10m1s from BASE_TIME_MS): stale entry pruned with zero delivery.
           yield* TestClock.adjust("10 minutes");
@@ -6337,7 +6362,7 @@ if (op === "launch") {
           expect(tick3.pruned).toEqual(["t-spot-stale"]);
           expect(tick3.resumed).toEqual([]);
           expect(lookedUp).toEqual([]);
-          expect(delivered).toHaveLength(1);
+          expect(delivered).toHaveLength(2);
 
           // Tick 4: fast-returns immediately with zero shell lookups.
           const tick4 = yield* runSweep();
