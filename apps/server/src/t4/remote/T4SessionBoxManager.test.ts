@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as PlatformNodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { pullRequestWatchTaskId } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -4723,6 +4724,19 @@ if (op === "launch") {
         expect(isSessionBoxThreadActive(shells.get("t-user-only-card")!)).toBe(false);
         expect(isSessionBoxThreadActive(shells.get("t-blocking-card")!)).toBe(true);
         expect(isSessionBoxThreadActive(shells.get("t-bg-task")!)).toBe(true);
+        // AI-830: T3 watches a pull request itself, so only the command holds the box.
+        const bgTaskShell = shells.get("t-bg-task")!;
+        const pullRequestWatch = {
+          taskId: pullRequestWatchTaskId({ host: "github.com", repository: "o/r", number: 1 }),
+          kind: "monitor" as const,
+          awaited: true as const,
+        };
+        for (const [pendingBackgroundTasks, active] of [
+          [[pullRequestWatch], false],
+          [[pullRequestWatch, ...bgTaskShell.pendingBackgroundTasks!], true],
+        ] as const) {
+          expect(isSessionBoxThreadActive({ ...bgTaskShell, pendingBackgroundTasks })).toBe(active);
+        }
         expect(isSessionBoxThreadActive(shells.get("t-subagent")!)).toBe(true);
         expect(isSessionBoxThreadActive(shells.get("t-running")!)).toBe(true);
 
