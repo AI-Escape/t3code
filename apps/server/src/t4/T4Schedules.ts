@@ -7,6 +7,7 @@
 import { ModelSelection, ProjectId, ScheduledTaskId, type ScheduledTask } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
@@ -35,9 +36,16 @@ const readDefaultIds = (store: T4Store.T4StoreShape) =>
     Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeIds(text))),
     Effect.orElseSucceed((): ReadonlyArray<string> => []),
   );
-const writeDefaultIds = (store: T4Store.T4StoreShape, ids: ReadonlyArray<string>) =>
-  encodeIds([...new Set(ids)]).pipe(
+// All schedules share one stored list, so two saves at once must not write back the same old one.
+const defaultIdsLock = Semaphore.makeUnsafe(1);
+const changeDefaultIds = (
+  store: T4Store.T4StoreShape,
+  change: (ids: ReadonlyArray<string>) => ReadonlyArray<string>,
+) =>
+  readDefaultIds(store).pipe(
+    Effect.flatMap((ids) => encodeIds([...new Set(change(ids))])),
     Effect.flatMap((text) => store.setMeta(DEFAULT_MODEL_KEY, text)),
+    defaultIdsLock.withPermit,
     Effect.ignore,
   );
 
@@ -98,9 +106,7 @@ export const saveSchedule = Effect.fn("t4.T4Schedules.save")(function* (input: S
     createdBy: "user",
     creationSource: "web",
   });
-  const ids = yield* readDefaultIds(store);
-  yield* writeDefaultIds(
-    store,
+  yield* changeDefaultIds(store, (ids) =>
     onDefault ? [...ids, result.task.id] : ids.filter((id) => id !== result.task.id),
   );
   return { task: result.task } as const;
@@ -110,10 +116,7 @@ export const deleteSchedule = Effect.fn("t4.T4Schedules.delete")(function* (id: 
   const scheduled = yield* ScheduledTasks.ScheduledTaskService;
   const store = yield* T4Store.T4Store;
   yield* scheduled.delete({ id: ScheduledTaskId.make(id) });
-  yield* writeDefaultIds(
-    store,
-    (yield* readDefaultIds(store)).filter((other) => other !== id),
-  );
+  yield* changeDefaultIds(store, (ids) => ids.filter((other) => other !== id));
 });
 
 const sameModel = (left: ModelSelection, right: ModelSelection) =>

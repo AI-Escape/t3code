@@ -7,6 +7,7 @@ import { type OrchestrationV2ThreadShell, type ProjectId, ThreadId } from "@t3to
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 
 import type * as Project from "../project/ProjectService.ts";
 import { RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE } from "./answerReceipts.ts";
@@ -235,6 +236,10 @@ const clearAlertMeta = (store: T4Store.T4StoreShape, key: string, hadExisting: b
         : store.setMeta(key, "")
       ).pipe(Effect.catchCause(() => store.setMeta(key, "").pipe(Effect.ignore)));
 
+// The sweep must not write back a card the user answered meanwhile, nor one answer sent twice count
+// as two. Held through the answer's delivery: only the sweep and other answers wait for it.
+const blockedStateLock = Semaphore.makeUnsafe(1);
+
 /**
  * Reconcile blocked-RM state during `T4ReleaseGuard.sweep`: open one card after
  * `RM_ALERT_AFTER_MS`, preserve `blockedSince` across short (<30 s) running blips, and tell
@@ -342,7 +347,7 @@ export const reconcileReleaseManager = Effect.fn("t4.T4ReleaseAlert.reconcile")(
   const alertOpen = next.requestId !== null && next.acknowledgedAt === null;
   const suppressFollowUp = providerBlocked || alertOpen || next.acknowledgedAt !== null;
   return { suppressFollowUp, alertOpen };
-});
+}, blockedStateLock.withPermit);
 
 const projectLabelOf = (rm: Shell, projectTitle: string | null | undefined): string => {
   if (projectTitle && projectTitle.trim()) return projectTitle.trim();
@@ -757,7 +762,7 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
   };
   yield* store.setMeta(key, serializeBlockedState(acknowledged));
   return { status: 200, body: { ok: true } };
-});
+}, blockedStateLock.withPermit);
 
 export const shouldSuppressReleaseGuardFollowUp = (
   rm: Shell,

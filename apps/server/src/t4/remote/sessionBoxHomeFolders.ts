@@ -28,6 +28,7 @@ import {
   isUnsafeArtifactSegment,
   normalizeSafeArtifactRelPath,
 } from "./sessionBoxArtifactRules.ts";
+import { inFileTurn, replaceFile, withCopySlot } from "./sessionBoxFileWrites.ts";
 
 const REMOTE_HOME = "/home/max";
 const PULL_YIELDED = "box_needed";
@@ -48,7 +49,7 @@ const PULL_MAX_FAILED_FILES = 20;
 const LOCAL_FREE_SPACE_FLOOR_BYTES = 2 * 1024 * 1024 * 1024;
 const BOX_FREE_SPACE_FLOOR_BYTES = 5 * 1024 * 1024 * 1024;
 const MTIME_TOLERANCE_MS = 1_000;
-// Comparing is synchronous file-system work, and a box can hold 100,000 files mserv already has.
+// A box can hold 100,000 files mserv already has.
 const COMPARE_CHUNK_FILES = 500;
 const MAX_NOTED_NAMES = 20;
 // The box's own 10-second copy of ~/artifacts leaves larger files out (t4 `remote/session-agent`).
@@ -200,24 +201,27 @@ export interface HomeFileEntry {
   readonly size: number;
 }
 
-/** Every file under `folderName` on mserv that may be copied; links are never followed. */
-export function collectSafeFiles(
+/**
+ * Every file under `folderName` on mserv that may be copied; links are never followed. One file-system
+ * call at a time: `~/artifacts` can hold over a million files.
+ */
+export async function collectSafeFiles(
   folder: HomeFolder,
   root: string,
   folderName: string,
-): Array<HomeFileEntry> {
+): Promise<Array<HomeFileEntry>> {
   const folderRoot = NodePath.join(root, folderName);
   try {
-    if (!NodeFS.lstatSync(folderRoot).isDirectory()) return [];
+    if (!(await NodeFS.promises.lstat(folderRoot)).isDirectory()) return [];
   } catch {
     return [];
   }
 
   const files: Array<HomeFileEntry> = [];
-  const walk = (dir: string, relPrefix: string) => {
+  const walk = async (dir: string, relPrefix: string) => {
     let entries: Array<NodeFS.Dirent>;
     try {
-      entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+      entries = (await NodeFS.promises.readdir(dir, { withFileTypes: true })).toSorted((a, b) =>
         a.name.localeCompare(b.name),
       );
     } catch {
@@ -231,19 +235,19 @@ export function collectSafeFiles(
       const full = NodePath.join(dir, name);
       let st: NodeFS.Stats;
       try {
-        st = NodeFS.lstatSync(full);
+        st = await NodeFS.promises.lstat(full);
       } catch {
         continue;
       }
       if (st.isDirectory()) {
-        if (!folder.isExcludedDir(name, parent)) walk(full, rel);
+        if (!folder.isExcludedDir(name, parent)) await walk(full, rel);
       } else if (st.isFile() && folder.safeRelPath(rel) !== null) {
         files.push({ rel, size: st.size });
       }
     }
   };
 
-  walk(folderRoot, folderName);
+  await walk(folderRoot, folderName);
   return files;
 }
 
@@ -277,15 +281,15 @@ const placeLabel = (folder: HomeFolder, rel: string): string =>
   rel === "" ? `~/${folder.name}` : `~/${folder.name}/${rel}`;
 
 /** Where a link in `~/artifacts` leads, as long as it stays inside that folder. */
-function followInsideLink(
+async function followInsideLink(
   folder: HomeFolder,
   homeDir: string,
   path: string,
   label: string,
-): LocalDir {
+): Promise<LocalDir> {
   try {
-    const real = NodeFS.realpathSync(path);
-    const root = NodeFS.realpathSync(NodePath.resolve(homeDir, folder.name));
+    const real = await NodeFS.promises.realpath(path);
+    const root = await NodeFS.promises.realpath(NodePath.resolve(homeDir, folder.name));
     if (real !== root && !real.startsWith(`${root}${NodePath.sep}`)) {
       return {
         kind: "invalid",
@@ -293,7 +297,7 @@ function followInsideLink(
         reason: `${label} links outside ~/${folder.name}`,
       };
     }
-    return NodeFS.statSync(real).isDirectory()
+    return (await NodeFS.promises.stat(real)).isDirectory()
       ? { kind: "dir", path: real }
       : { kind: "invalid", failure: "write", reason: `non-directory blocking ${label}` };
   } catch (cause) {
@@ -301,36 +305,43 @@ function followInsideLink(
   }
 }
 
-function inspectDir(
+async function inspectDir(
   folder: HomeFolder,
   homeDir: string,
   relDir: string,
   options: LocateOptions,
-): LocalDir {
+): Promise<LocalDir> {
   const label = placeLabel(folder, relDir);
   let path: string;
   if (relDir === "") {
     path = NodePath.resolve(homeDir, folder.name);
   } else {
     const slash = relDir.lastIndexOf("/");
-    const parent = locateDir(folder, homeDir, slash < 0 ? "" : relDir.slice(0, slash), options);
+    const parent = await locateDir(
+      folder,
+      homeDir,
+      slash < 0 ? "" : relDir.slice(0, slash),
+      options,
+    );
     if (parent.kind !== "dir") return parent;
     path = NodePath.join(parent.path, relDir.slice(slash + 1));
   }
   let st: NodeFS.Stats;
   try {
-    st = NodeFS.lstatSync(path);
+    st = await NodeFS.promises.lstat(path);
   } catch (cause) {
     if (errorCode(cause) !== "ENOENT") {
       return { kind: "invalid", failure: "write", reason: `failed inspecting ${label}`, cause };
     }
     if (!options.create) return { kind: "missing" };
     try {
-      if (relDir === "") NodeFS.mkdirSync(homeDir, { recursive: true });
-      NodeFS.mkdirSync(path, { mode: folder.dirMode });
-      NodeFS.chmodSync(path, folder.dirMode);
+      if (relDir === "") await NodeFS.promises.mkdir(homeDir, { recursive: true });
+      await NodeFS.promises.mkdir(path, { mode: folder.dirMode });
+      await NodeFS.promises.chmod(path, folder.dirMode);
       return { kind: "dir", path };
     } catch (mkdirCause) {
+      // Another file for the same new folder made it first; look at what is there now.
+      if (errorCode(mkdirCause) === "EEXIST") return inspectDir(folder, homeDir, relDir, options);
       return {
         kind: "invalid",
         failure: "write",
@@ -349,7 +360,7 @@ function inspectDir(
   }
   if (options.create && folder.ownerOnly && (st.mode & 0o077) !== 0) {
     try {
-      NodeFS.chmodSync(path, 0o700);
+      await NodeFS.promises.chmod(path, 0o700);
     } catch (cause) {
       return {
         kind: "invalid",
@@ -362,38 +373,38 @@ function inspectDir(
   return { kind: "dir", path };
 }
 
-function locateDir(
+async function locateDir(
   folder: HomeFolder,
   homeDir: string,
   relDir: string,
   options: LocateOptions,
-): LocalDir {
+): Promise<LocalDir> {
   const known = options.seen?.get(relDir);
   if (known !== undefined) return known;
-  const found = inspectDir(folder, homeDir, relDir, options);
+  const found = await inspectDir(folder, homeDir, relDir, options);
   options.seen?.set(relDir, found);
   return found;
 }
 
 /** Finds a file's place on mserv. A link or folder where the file belongs is never replaced. */
-function locateFile(
+async function locateFile(
   folder: HomeFolder,
   homeDir: string,
   rel: string,
   options: LocateOptions,
-): LocalFile {
+): Promise<LocalFile> {
   if (folder.safeRelPath(rel) === null) {
     return { kind: "invalid", failure: "validation", reason: `unsafe ~/${folder.name} path` };
   }
   const slash = rel.lastIndexOf("/");
-  const dir = locateDir(folder, homeDir, slash < 0 ? "" : rel.slice(0, slash), options);
+  const dir = await locateDir(folder, homeDir, slash < 0 ? "" : rel.slice(0, slash), options);
   if (dir.kind === "missing") return { kind: "missing", path: null };
   if (dir.kind === "invalid") return dir;
   const path = NodePath.join(dir.path, rel.slice(slash + 1));
   const label = placeLabel(folder, rel);
   let stat: NodeFS.Stats;
   try {
-    stat = NodeFS.lstatSync(path);
+    stat = await NodeFS.promises.lstat(path);
   } catch (cause) {
     return errorCode(cause) === "ENOENT"
       ? { kind: "missing", path }
@@ -409,8 +420,8 @@ function locateFile(
 }
 
 /** The path a file is written to, with its parent folders made. Throws when it cannot go there. */
-function destinationPath(folder: HomeFolder, homeDir: string, rel: string): string {
-  const place = locateFile(folder, homeDir, rel, { create: true });
+async function destinationPath(folder: HomeFolder, homeDir: string, rel: string): Promise<string> {
+  const place = await locateFile(folder, homeDir, rel, { create: true });
   if (place.kind === "invalid") throw new Error(place.reason, { cause: place.cause });
   if (place.path === null) throw new Error(`no folder for ${placeLabel(folder, rel)}`);
   return place.path;
@@ -425,76 +436,72 @@ type WriteHomeFileOutcome =
       readonly cause?: unknown;
     };
 
-export function writeHomeFileSync(
+// The box's own 10-second copy takes its turn under the same name (`syncArtifactFromBox`).
+const inHomeFileTurn = <T>(
+  folder: HomeFolder,
+  homeDir: string,
+  rel: string,
+  work: () => Promise<T>,
+): Promise<T> => inFileTurn(NodePath.resolve(homeDir, folder.name, rel), work);
+
+/** Whether `filePath`, a file of `size` bytes, already holds this content. */
+export async function hasSameContent(
+  filePath: string,
+  size: number,
+  bytes: Buffer,
+  sha256: string,
+): Promise<boolean> {
+  if (size !== bytes.byteLength) return false;
+  try {
+    return sha256Hex(await NodeFS.promises.readFile(filePath)) === sha256;
+  } catch {
+    return false;
+  }
+}
+
+export const writeHomeFile = (
   folder: HomeFolder,
   homeDir: string,
   rel: string,
   bytes: Buffer,
-  expectedSha256: string,
+  sha256: string,
   opts?: {
     readonly mode?: number | null | undefined;
     readonly mtimeMs?: number | null | undefined;
   },
-): WriteHomeFileOutcome {
-  const place = locateFile(folder, homeDir, rel, { create: true });
-  const label = placeLabel(folder, rel);
-  if (place.kind === "invalid") {
-    return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
-  }
-  if (place.path === null) return { ok: false, kind: "write", reason: `no folder for ${label}` };
-  const destPath = place.path;
-  const finalMode = folder.fileMode(opts?.mode);
-
-  if (place.kind === "file" && place.stat.size === bytes.byteLength) {
-    let matches = false;
-    try {
-      matches = sha256Hex(NodeFS.readFileSync(destPath)) === expectedSha256;
-    } catch {
-      matches = false;
+): Promise<WriteHomeFileOutcome> =>
+  inHomeFileTurn(folder, homeDir, rel, async () => {
+    const place = await locateFile(folder, homeDir, rel, { create: true });
+    const label = placeLabel(folder, rel);
+    if (place.kind === "invalid") {
+      return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
     }
-    if (matches) {
+    if (place.path === null) return { ok: false, kind: "write", reason: `no folder for ${label}` };
+    const destPath = place.path;
+    const finalMode = folder.fileMode(opts?.mode);
+
+    if (place.kind === "file" && (await hasSameContent(destPath, place.stat.size, bytes, sha256))) {
       const currentMode = place.stat.mode & 0o777;
       if (
         folder.ownerOnly &&
         ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
       ) {
         try {
-          NodeFS.chmodSync(destPath, finalMode);
+          await NodeFS.promises.chmod(destPath, finalMode);
         } catch (cause) {
           return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
         }
       }
       return { ok: true, path: destPath, size: bytes.byteLength, written: false };
     }
-  }
 
-  const tmp = `${destPath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
-  try {
-    NodeFS.writeFileSync(tmp, bytes, { mode: finalMode });
     try {
-      NodeFS.chmodSync(tmp, finalMode);
-    } catch {
-      // Best effort on filesystems without POSIX chmod.
+      await replaceFile(destPath, bytes, finalMode, opts?.mtimeMs);
+      return { ok: true, path: destPath, size: bytes.byteLength, written: true };
+    } catch (cause) {
+      return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
     }
-    NodeFS.renameSync(tmp, destPath);
-    if (opts?.mtimeMs != null && Number.isFinite(opts.mtimeMs) && opts.mtimeMs > 0) {
-      const sec = opts.mtimeMs / 1000;
-      try {
-        NodeFS.utimesSync(destPath, sec, sec);
-      } catch {
-        // Best-effort mtime preservation.
-      }
-    }
-    return { ok: true, path: destPath, size: bytes.byteLength, written: true };
-  } catch (cause) {
-    try {
-      NodeFS.unlinkSync(tmp);
-    } catch {
-      // Temp file never created or already removed.
-    }
-    return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
-  }
-}
+  });
 
 export interface CopyLimits {
   /** Stop when no request has succeeded for this long. */
@@ -509,8 +516,8 @@ export interface CopyLimits {
 interface CopySession {
   readonly stopReason: () => string | null;
   readonly request: <T>(label: string, run: (timeoutMs: number) => Promise<T>) => Promise<T>;
-  /** Lets other work run between two chunks of synchronous comparing. Throws when time is up. */
-  readonly breathe: () => Promise<void>;
+  /** Counts a chunk of comparing as progress. Throws when time is up. */
+  readonly compared: () => void;
 }
 
 function makeCopySession(limits: CopyLimits): CopySession {
@@ -542,10 +549,9 @@ function makeCopySession(limits: CopyLimits): CopySession {
         }
       }
     },
-    breathe: async () => {
+    compared: () => {
       const stop = stopReason();
       if (stop !== null) throw new Error(stop);
-      await new Promise((resolve) => setImmediate(resolve));
       lastProgressAt = performance.now();
     },
   };
@@ -686,7 +692,7 @@ async function pullLargeFile(input: {
   readonly notes: PullNotes;
 }): Promise<boolean> {
   const { folder, homeDir, rel, size, mtimeMs, session, notes } = input;
-  const dir = NodePath.dirname(destinationPath(folder, homeDir, rel));
+  const dir = NodePath.dirname(await destinationPath(folder, homeDir, rel));
   const partPrefix = `.${sha256Hex(NodePath.basename(rel)).slice(0, 16)}.t4-part-`;
   const partName = `${partPrefix}${size}-${Math.trunc(mtimeMs)}`;
   const isShared = partsInUse.has(NodePath.join(dir, partName));
@@ -734,7 +740,9 @@ async function pullLargeFile(input: {
         ) {
           throw new Error(`changed while copying (${rel})`);
         }
-        const { bytesWritten } = await handle.write(chunk.bytes, 0, chunk.bytes.byteLength, offset);
+        const { bytesWritten } = await withCopySlot(() =>
+          handle.write(chunk.bytes, 0, chunk.bytes.byteLength, start),
+        );
         // A nearly full disk can take part of a range: ask for the rest again.
         offset += bytesWritten;
       }
@@ -743,23 +751,25 @@ async function pullLargeFile(input: {
     } finally {
       await handle.close();
     }
-    const dest = destinationPath(folder, homeDir, rel);
-    if (!folder.ownerOnly) {
-      // Threads on mserv write here too, also while this file was on its way.
-      const local = locateFile(folder, homeDir, rel, { create: false });
-      const decision =
-        local.kind === "file" ? folder.decideCopy(local.stat, { rel, size, mtimeMs }) : "copy";
-      if (decision === "copied" || decision === "mserv_stays") {
-        await NodeFS.promises.rm(partPath, { force: true });
-        if (decision === "mserv_stays") noteName(notes.mservKept, rel);
-        return false;
+    return await inHomeFileTurn(folder, homeDir, rel, async () => {
+      const dest = await destinationPath(folder, homeDir, rel);
+      if (!folder.ownerOnly) {
+        // Threads on mserv write here too, also while this file was on its way.
+        const local = await locateFile(folder, homeDir, rel, { create: false });
+        const decision =
+          local.kind === "file" ? folder.decideCopy(local.stat, { rel, size, mtimeMs }) : "copy";
+        if (decision === "copied" || decision === "mserv_stays") {
+          await NodeFS.promises.rm(partPath, { force: true });
+          if (decision === "mserv_stays") noteName(notes.mservKept, rel);
+          return false;
+        }
+        if (decision === "copy_beside" && local.kind === "file") {
+          noteName(notes.movedAside, `${rel} -> ${await keepBeside(local.path, local.stat)}`);
+        } else if (local.kind === "file" && local.stat.size < size) noteName(notes.replaced, rel);
       }
-      if (decision === "copy_beside" && local.kind === "file") {
-        noteName(notes.movedAside, `${rel} -> ${await keepBeside(local.path, local.stat)}`);
-      } else if (local.kind === "file" && local.stat.size < size) noteName(notes.replaced, rel);
-    }
-    await NodeFS.promises.rename(partPath, dest);
-    return true;
+      await NodeFS.promises.rename(partPath, dest);
+      return true;
+    });
   } finally {
     partsInUse.delete(partPath);
   }
@@ -774,7 +784,7 @@ async function pullFile(
   file: RemoteFile,
   notes: PullNotes,
 ): Promise<boolean> {
-  const local = locateFile(folder, homeDir, file.rel, { create: false });
+  const local = await locateFile(folder, homeDir, file.rel, { create: false });
   if (local.kind === "invalid") throw new Error(local.reason, { cause: local.cause });
   if (local.kind === "file") {
     const decision = folder.decideCopy(local.stat, file);
@@ -800,7 +810,7 @@ async function pullFile(
 
   const first = readRequest === null ? null : await readRequest;
   if (first !== null && !first.truncated) {
-    const written = writeHomeFileSync(
+    const written = await writeHomeFile(
       folder,
       homeDir,
       file.rel,
@@ -868,8 +878,8 @@ async function pullFolder(
     const needed: Array<RemoteFile> = [];
     const seen = new Map<string, LocalDir>();
     for (const [index, file] of listed.entries()) {
-      if (index > 0 && index % COMPARE_CHUNK_FILES === 0) await session.breathe();
-      const local = locateFile(folder, input.homeDir, file.rel, { create: false, seen });
+      if (index > 0 && index % COMPARE_CHUNK_FILES === 0) session.compared();
+      const local = await locateFile(folder, input.homeDir, file.rel, { create: false, seen });
       if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") continue;
       needed.push(file);
     }
@@ -1022,7 +1032,7 @@ export async function restorePrivateFiles(input: {
   );
   const needed: Array<HomeFileEntry> = [];
   for (const rel of input.relPaths) {
-    const local = locateFile(PRIVATE_FOLDER, input.homeDir, rel, { create: false });
+    const local = await locateFile(PRIVATE_FOLDER, input.homeDir, rel, { create: false });
     if (local.kind !== "file") continue;
     const remote = onBox.get(rel);
     if (
@@ -1183,7 +1193,7 @@ export async function restoreArtifactFiles(input: {
   }
 
   const send = async (rel: string): Promise<string | null> => {
-    const local = locateFile(ARTIFACTS_FOLDER, homeDir, rel, { create: false });
+    const local = await locateFile(ARTIFACTS_FOLDER, homeDir, rel, { create: false });
     if (local.kind !== "file") return null;
     const remotePath = `${REMOTE_HOME}/artifacts/${rel}`;
     if ((await agentFsStat(target, remotePath)).exists) return null;

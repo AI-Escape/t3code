@@ -12,6 +12,7 @@ import {
   type StartedMockSessionAgent,
 } from "./SessionBoxMockAgent.testkit.ts";
 import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
+import { inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
   collectSafeFiles,
@@ -268,6 +269,32 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     expect(NodeFS.existsSync(artifact("USA-1/report.pdf"))).toBe(true);
   });
 
+  it("keeps the later of two copies of one file, and a failed one holds nobody up", async () => {
+    writeArtifact("USA-1/report.pdf", "first", MTIME_MS);
+    writeArtifact("USA-1/folder/inside.txt", "stays", MTIME_MS);
+    const report = artifact("USA-1/report.pdf");
+    const slowDisk = Promise.withResolvers<void>();
+    const older = inFileTurn(report, async () => {
+      await slowDisk.promise;
+      await replaceFile(report, "older copy", 0o644);
+    });
+    const newer = inFileTurn(report, () => replaceFile(report, "newer copy", 0o644));
+    // Another file does not wait for the slow one. This one fails: a folder is in its place.
+    const folder = artifact("USA-1/folder");
+    await expect(inFileTurn(folder, () => replaceFile(folder, "x", 0o644))).rejects.toThrow();
+    await inFileTurn(folder, () => replaceFile(`${folder}/next.txt`, "written", 0o644));
+    expect(NodeFS.readFileSync(report, "utf8")).toBe("first");
+    slowDisk.resolve();
+    await Promise.all([older, newer]);
+    expect(NodeFS.readFileSync(report, "utf8")).toBe("newer copy");
+    expect(NodeFS.readdirSync(artifact("USA-1"), { recursive: true }).toSorted()).toEqual([
+      "folder",
+      "folder/inside.txt",
+      "folder/next.txt",
+      "report.pdf",
+    ]);
+  });
+
   it("lets other work run while it compares a folder mserv already has", async () => {
     for (let i = 0; i < 3_000; i += 1) {
       agent.writeArtifactFile(`USA-5727/${i}.json`, "{}", { mtimeMs: MTIME_MS });
@@ -301,11 +328,15 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     agent.writeArtifactFile("USA-5727/written-by-thread.txt", "from the thread");
     agent.syncArtifacts(NodePath.join(tmp, "nowhere"));
 
-    const restore = (maxFiles = 100) =>
+    const restore = async (maxFiles = 100) =>
       restoreArtifactFiles({
         target,
         homeDir,
-        files: collectSafeFiles(ARTIFACTS_FOLDER, NodePath.join(homeDir, "artifacts"), "USA-5727"),
+        files: await collectSafeFiles(
+          ARTIFACTS_FOLDER,
+          NodePath.join(homeDir, "artifacts"),
+          "USA-5727",
+        ),
         maxBytes: 25 * MIB,
         maxFiles,
         shouldStop: () => false,

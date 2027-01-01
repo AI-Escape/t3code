@@ -74,10 +74,12 @@ import {
   normalizeSafeArtifactRelPath,
 } from "./sessionBoxArtifactRules.ts";
 import { sendChangedFolders, type SessionBoxFolderBundle } from "./sessionBoxDefaultsSync.ts";
+import { inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
   artifactsSafeToUnpack,
   collectSafeFiles,
+  hasSameContent,
   isExcludedPrivateDirSegment,
   isUnsafePrivateSegment,
   normalizeSafePrivateRelPath,
@@ -86,7 +88,7 @@ import {
   pullLinkedArtifacts,
   restoreArtifactFiles,
   restorePrivateFiles,
-  writeHomeFileSync,
+  writeHomeFile,
   type HomeFileEntry,
 } from "./sessionBoxHomeFolders.ts";
 import {
@@ -787,19 +789,6 @@ interface TrackedRemotePty {
 
 function sha256Hex(content: Buffer | Uint8Array | string): string {
   return NodeCrypto.createHash("sha256").update(content).digest("hex");
-}
-
-function writeFileAtomicallySync(filePath: string, data: Buffer | string, mode = 0o644): void {
-  const dir = NodePath.dirname(filePath);
-  NodeFS.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
-  NodeFS.writeFileSync(tmp, data, { mode });
-  try {
-    NodeFS.chmodSync(tmp, mode);
-  } catch {
-    // Best effort on filesystems without POSIX chmod.
-  }
-  NodeFS.renameSync(tmp, filePath);
 }
 
 function runExecFile(
@@ -1717,7 +1706,7 @@ function openVerifiedDevboxJobArchiveFdSync(input: {
   }
 }
 
-function markDevboxJobFetchedSync(metaPath: string, nowMs: number): void {
+async function markDevboxJobFetched(metaPath: string, nowMs: number): Promise<void> {
   const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
   const lstat = NodeFS.lstatSync(metaPath);
   if (lstat.isSymbolicLink() || !lstat.isFile()) return;
@@ -1737,7 +1726,7 @@ function markDevboxJobFetchedSync(metaPath: string, nowMs: number): void {
     fetched_by_box: true,
     fetched_by_box_at: nowMs / 1000,
   };
-  writeFileAtomicallySync(metaPath, `${JSON.stringify(updated, null, 1)}\n`, 0o600);
+  await writeFileAtomically(metaPath, `${JSON.stringify(updated, null, 1)}\n`, 0o600);
 }
 
 function postJsonHttp(url: string, body: unknown, timeoutMs = 10_000): Promise<number> {
@@ -2598,7 +2587,8 @@ function readLocalPortReservationsFromFiles(files: ReadonlyArray<string>): Set<n
   return used;
 }
 
-function writeLocalPortReservationToFiles(
+// Both rewrite the whole file: call them inside `withReservationLocks`, and let them finish there.
+async function writeLocalPortReservationToFiles(
   files: ReadonlyArray<string>,
   explicitFile: string | null,
   entry: {
@@ -2608,7 +2598,7 @@ function writeLocalPortReservationToFiles(
     readonly hi: number;
     readonly leasedAt: string;
   },
-): void {
+): Promise<void> {
   const key = `session-box:${entry.boxId}`;
   for (const file of files) {
     const exists = NodeFS.existsSync(file);
@@ -2632,14 +2622,17 @@ function writeLocalPortReservationToFiles(
       } else {
         doc[key] = [entry.lo, entry.hi];
       }
-      writeFileAtomicallySync(file, `${JSON.stringify(doc, null, 2)}\n`, 0o644);
+      await writeFileAtomically(file, `${JSON.stringify(doc, null, 2)}\n`, 0o644);
     } catch {
       // Ignore unwritable/malformed local reservation files.
     }
   }
 }
 
-function removeLocalPortReservationFromFiles(files: ReadonlyArray<string>, boxId: string): void {
+async function removeLocalPortReservationFromFiles(
+  files: ReadonlyArray<string>,
+  boxId: string,
+): Promise<void> {
   const key = `session-box:${boxId}`;
   for (const file of files) {
     if (!NodeFS.existsSync(file)) continue;
@@ -2663,7 +2656,7 @@ function removeLocalPortReservationFromFiles(files: ReadonlyArray<string>, boxId
         mutated = true;
       }
       if (mutated) {
-        writeFileAtomicallySync(file, `${JSON.stringify(doc, null, 2)}\n`, 0o644);
+        await writeFileAtomically(file, `${JSON.stringify(doc, null, 2)}\n`, 0o644);
       }
     } catch {
       // Ignore unwritable/malformed local reservation files.
@@ -3387,19 +3380,19 @@ function isExcludedDefaultsRelPath(rel: string): boolean {
   );
 }
 
-function computeDefaultsFingerprint(rootDir: string): string | null {
+async function computeDefaultsFingerprint(rootDir: string): Promise<string | null> {
   try {
-    if (!NodeFS.existsSync(rootDir) || !NodeFS.statSync(rootDir).isDirectory()) {
+    if (!(await NodeFS.promises.stat(rootDir)).isDirectory()) {
       return null;
     }
   } catch {
     return null;
   }
   const hash = NodeCrypto.createHash("sha256");
-  const walk = (dir: string, relPrefix: string) => {
+  const walk = async (dir: string, relPrefix: string) => {
     let entries: NodeFS.Dirent[];
     try {
-      entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+      entries = (await NodeFS.promises.readdir(dir, { withFileTypes: true })).toSorted((a, b) =>
         a.name.localeCompare(b.name),
       );
     } catch {
@@ -3410,13 +3403,13 @@ function computeDefaultsFingerprint(rootDir: string): string | null {
       if (isExcludedDefaultsRelPath(rel)) continue;
       const full = NodePath.join(dir, entry.name);
       try {
-        const st = NodeFS.lstatSync(full);
+        const st = await NodeFS.promises.lstat(full);
         if (st.isSymbolicLink()) {
-          const target = NodeFS.readlinkSync(full);
+          const target = await NodeFS.promises.readlink(full);
           hash.update(`L:${rel}:${target}\0`);
         } else if (st.isDirectory()) {
           hash.update(`D:${rel}\0`);
-          walk(full, rel);
+          await walk(full, rel);
         } else if (st.isFile()) {
           hash.update(`F:${rel}:${st.size}:${Math.trunc(st.mtimeMs)}\0`);
         }
@@ -3425,7 +3418,7 @@ function computeDefaultsFingerprint(rootDir: string): string | null {
       }
     }
   };
-  walk(rootDir, "");
+  await walk(rootDir, "");
   return hash.digest("hex");
 }
 
@@ -3597,22 +3590,22 @@ function countFittingUncompressed(files: ReadonlyArray<HomeFileEntry>, maxBytes:
   return end === -1 ? files.length : end;
 }
 
-function persistCollectedMediaFile(
+async function persistCollectedMediaFile(
   imagesDir: string,
   file: {
     readonly fileName: string;
     readonly contentB64: string;
     readonly sha256: string;
   },
-): string | null {
+): Promise<string | null> {
   try {
     const bytes = Buffer.from(file.contentB64, "base64");
     const sha = file.sha256 || sha256Hex(bytes);
     const safeName = NodePath.basename(file.fileName);
     const dest = NodePath.join(imagesDir, `${sha.slice(0, 10)}-${safeName}`);
-    if (!NodeFS.existsSync(dest)) {
-      writeFileAtomicallySync(dest, bytes, 0o644);
-    }
+    await inFileTurn(dest, async () => {
+      if (!NodeFS.existsSync(dest)) await writeFileAtomically(dest, bytes);
+    });
     return dest;
   } catch {
     return null;
@@ -4913,6 +4906,25 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }),
     );
 
+  // One thread attaching while another detaches must not write back the other's old list.
+  const changeAttachedThreads = (boxId: string, change: (threadIds: Set<string>) => void) =>
+    withBoxMetaLock(
+      boxId,
+      Effect.gen(function* () {
+        const box = yield* getBoxById(boxId);
+        if (box === null) return null;
+        const threadIds = new Set(parseAttachedThreadsJson(box.attachedThreadsJson));
+        change(threadIds);
+        const now = yield* nowIso;
+        return yield* store
+          .updateBox(boxId, {
+            attachedThreadsJson: serializeAttachedThreadsJson([...threadIds].toSorted()),
+            updatedAt: now,
+          })
+          .pipe(Effect.orElseSucceed(() => box));
+      }),
+    );
+
   const attachThreadToWorktree: T4SessionBoxManager["Service"]["attachThreadToWorktree"] =
     Effect.fn("T4SessionBoxManager.attachThreadToWorktree")(function* (input) {
       const box = yield* getBoxForPath(input.worktreePath);
@@ -4925,16 +4937,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           attachedThreadsByBox.set(box.boxId, members);
         }
         members.add(input.threadId);
-        const persisted = new Set<string>(parseAttachedThreadsJson(box.attachedThreadsJson));
-        for (const id of members) persisted.add(id);
-        persisted.delete(box.threadId);
-        const now = yield* nowIso;
-        const updated = yield* store
-          .updateBox(box.boxId, {
-            attachedThreadsJson: serializeAttachedThreadsJson([...persisted].toSorted()),
-            updatedAt: now,
-          })
-          .pipe(Effect.orElseSucceed(() => box));
+        const attached = members;
+        const updated = yield* changeAttachedThreads(box.boxId, (persisted) => {
+          for (const id of attached) persisted.add(id);
+          persisted.delete(box.threadId);
+        });
         return updated ?? box;
       }
       return box;
@@ -4957,16 +4964,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ? yield* getBoxById(cachedBoxId)
         : yield* store.findByAttachedThread(threadId).pipe(Effect.orElseSucceed(() => null));
     if (box !== null && box.threadId !== threadId) {
-      const remaining = parseAttachedThreadsJson(box.attachedThreadsJson).filter(
-        (id) => id !== threadId,
-      );
-      const now = yield* nowIso;
-      yield* store
-        .updateBox(box.boxId, {
-          attachedThreadsJson: serializeAttachedThreadsJson(remaining),
-          updatedAt: now,
-        })
-        .pipe(Effect.ignore);
+      yield* changeAttachedThreads(box.boxId, (persisted) => persisted.delete(threadId));
     }
   });
 
@@ -5558,15 +5556,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           return { ok: true, accepted: false, broadcastCount: 0 } as const;
         }
 
-        yield* Effect.try({
-          try: () => writeFileAtomicallySync(authPath, input.authJson, 0o600),
+        yield* Effect.tryPromise({
+          try: () => writeFileAtomically(authPath, input.authJson, 0o600),
           catch: (cause) =>
             new T4SessionBoxError({
               operation: "codex-auth-sync",
               reason: "failed writing auth.json",
               cause,
             }),
-        });
+        }).pipe(Effect.uninterruptible);
         const lastRefreshIso =
           input.lastRefresh ??
           (typeof parsed.last_refresh === "string"
@@ -5910,8 +5908,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
 
         const finalSha = sha256Hex(finalBuf);
-        yield* Effect.try({
-          try: () => writeFileAtomicallySync(targetPath, finalBuf, 0o644),
+        yield* Effect.tryPromise({
+          try: () => writeFileAtomically(targetPath, finalBuf),
           catch: (cause) =>
             new T4SessionBoxError({
               operation: "shared-home-sync",
@@ -5919,7 +5917,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               reason: "failed writing shared-home file",
               cause,
             }),
-        });
+        }).pipe(Effect.uninterruptible);
         if (isMergeable) {
           rememberSharedHomeBase(normRel, finalSha, finalBuf.toString("utf8"));
         }
@@ -5992,20 +5990,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: "artifact path escapes ~/artifacts",
       });
     }
-    const isIdenticalExisting = yield* Effect.sync(() => {
-      try {
-        const st = NodeFS.lstatSync(destPath);
-        if (!st.isFile() || st.size !== bytes.byteLength) return false;
-        return sha256Hex(NodeFS.readFileSync(destPath)) === actualSha;
-      } catch {
-        return false;
-      }
-    });
-    if (isIdenticalExisting) {
-      return { ok: true, path: destPath, size: bytes.byteLength } as const;
-    }
-    yield* Effect.try({
-      try: () => writeFileAtomicallySync(destPath, bytes, 0o644),
+    yield* Effect.tryPromise({
+      try: () =>
+        inFileTurn(destPath, async () => {
+          const st = await NodeFS.promises.lstat(destPath).catch(() => null);
+          if (st?.isFile() && (await hasSameContent(destPath, st.size, bytes, actualSha))) return;
+          await writeFileAtomically(destPath, bytes);
+        }),
       catch: (cause) =>
         new T4SessionBoxError({
           operation: "artifact-sync-write",
@@ -6013,7 +6004,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           reason: "failed writing artifact file",
           cause,
         }),
-    });
+    }).pipe(Effect.uninterruptible);
     return { ok: true, path: destPath, size: bytes.byteLength } as const;
   });
 
@@ -6050,12 +6041,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`,
       });
     }
-    const outcome = yield* Effect.sync(() =>
-      writeHomeFileSync(PRIVATE_FOLDER, homeDir, normRel, bytes, actualSha, {
+    const outcome = yield* Effect.promise(() =>
+      writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, bytes, actualSha, {
         mode: input.mode,
         mtimeMs: input.mtimeMs,
       }),
-    );
+    ).pipe(Effect.uninterruptible);
     if (!outcome.ok) {
       return yield* new T4SessionBoxError({
         operation: outcome.kind === "validation" ? "private-sync" : "private-sync-write",
@@ -6223,13 +6214,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 .pipe(Effect.ignore);
             }
             if (reservationFiles.length > 0) {
-              writeLocalPortReservationToFiles(reservationFiles, explicitReservationFile, {
+              const lease = {
                 boxId: input.boxId,
                 threadId: input.threadId,
                 lo: pickedLo,
                 hi: pickedHi,
                 leasedAt: now,
-              });
+              };
+              yield* Effect.promise(() =>
+                writeLocalPortReservationToFiles(reservationFiles, explicitReservationFile, lease),
+              ).pipe(Effect.uninterruptible);
             }
             return { chosenLo: pickedLo, chosenHi: pickedHi, privateIp: ip };
           }),
@@ -6296,7 +6290,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (reservationFiles.length > 0) {
           yield* withReservationLocks(
             reservationFiles,
-            Effect.sync(() => removeLocalPortReservationFromFiles(reservationFiles, boxId)),
+            Effect.promise(() => removeLocalPortReservationFromFiles(reservationFiles, boxId)).pipe(
+              Effect.uninterruptible,
+            ),
           ).pipe(
             Effect.tapError((cause) =>
               Effect.logWarning("t4 preview-ports local reservation cleanup lock failed", {
@@ -6435,14 +6431,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
 
       const snapshotPath = NodePath.join(cfg.snapshotDir, `${box.boxId}.tar.zst`);
-      yield* Effect.try({
-        try: () => {
-          writeFileAtomicallySync(snapshotPath, archiveBytes, 0o600);
-          const verifiedSha = sha256Hex(NodeFS.readFileSync(snapshotPath));
-          if (verifiedSha !== result.sha256) {
-            throw new Error(`disk readback sha256 mismatch (${verifiedSha} !== ${result.sha256})`);
-          }
-        },
+      yield* Effect.tryPromise({
+        try: () =>
+          inFileTurn(snapshotPath, async () => {
+            await writeFileAtomically(snapshotPath, archiveBytes, 0o600);
+            const verifiedSha = sha256Hex(await NodeFS.promises.readFile(snapshotPath));
+            if (verifiedSha !== result.sha256) {
+              throw new Error(
+                `disk readback sha256 mismatch (${verifiedSha} !== ${result.sha256})`,
+              );
+            }
+          }),
         catch: (cause) =>
           new T4SessionBoxError({
             operation: "snapshot-export",
@@ -6450,7 +6449,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             reason: cause instanceof Error ? cause.message : "failed saving snapshot",
             cause,
           }),
-      });
+      }).pipe(Effect.uninterruptible);
 
       const latestAfterExport = (yield* getBoxById(box.boxId)) ?? freshBox;
       const activeAfter = markStaleIfActive
@@ -8135,11 +8134,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   };
 
   /** The ~/artifacts files a box's threads work with: review records first, then issue folders. */
-  const collectArtifactGroups = (
+  const collectArtifactGroups = async (
     box: T4SessionBoxRow,
     threadIds: ReadonlyArray<string>,
     linkedIssueIds: ReadonlyArray<string>,
-  ): ReadonlyArray<ReadonlyArray<HomeFileEntry>> => {
+  ): Promise<ReadonlyArray<ReadonlyArray<HomeFileEntry>>> => {
     const artifactsRoot = NodePath.join(homeDir, "artifacts");
     const cachedGitStatusBranch = parseValidBranchFromGitStatusJson(box.cachedGitStatusJson);
     const issueIds = extractDistinctIssueIds([
@@ -8148,9 +8147,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       box.branch,
       NodePath.basename(box.worktreePath),
     ]);
-    const isRealDir = (dirPath: string): boolean => {
+    const isRealDir = async (dirPath: string): Promise<boolean> => {
       try {
-        return NodeFS.lstatSync(dirPath).isDirectory();
+        return (await NodeFS.promises.lstat(dirPath)).isDirectory();
       } catch {
         return false;
       }
@@ -8160,7 +8159,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (issueIds.length > 0) {
       let rootEntries: Array<NodeFS.Dirent>;
       try {
-        rootEntries = NodeFS.readdirSync(artifactsRoot, { withFileTypes: true });
+        rootEntries = await NodeFS.promises.readdir(artifactsRoot, { withFileTypes: true });
       } catch {
         rootEntries = [];
       }
@@ -8168,7 +8167,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       for (const entry of rootEntries) {
         if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
         if (!/^[A-Za-z]+-\d+$/.test(entry.name)) continue;
-        if (!isRealDir(NodePath.join(artifactsRoot, entry.name))) continue;
+        if (!(await isRealDir(NodePath.join(artifactsRoot, entry.name)))) continue;
         const upperKey = entry.name.toUpperCase();
         const bucket = dirsByUpperIssueId.get(upperKey);
         if (bucket === undefined) {
@@ -8208,7 +8207,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     };
 
     const gatesRoot = NodePath.join(artifactsRoot, "t4-review-gates");
-    if (isRealDir(gatesRoot)) {
+    if (await isRealDir(gatesRoot)) {
       const worktreeCandidates = new Set<string>();
       if (box.worktreePath) {
         worktreeCandidates.add(box.worktreePath);
@@ -8222,13 +8221,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
       for (const wt of worktreeCandidates) {
         const wtDir = `t4-review-gates/wt-${sha256Hex(wt).slice(0, 16)}`;
-        for (const file of collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, wtDir)) {
+        for (const file of await collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, wtDir)) {
           pushPriority0(file);
         }
       }
       for (const tid of threadIds) {
         const thDir = `t4-review-gates/th-${sha256Hex(tid).slice(0, 16)}`;
-        for (const file of collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, thDir)) {
+        for (const file of await collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, thDir)) {
           pushPriority0(file);
         }
       }
@@ -8245,12 +8244,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     for (const folderName of orderedIssueFolders) {
       for (const proofSubdir of proofSubdirs) {
         const proofSubdirAbs = NodePath.join(artifactsRoot, folderName, proofSubdir);
-        if (!isRealDir(proofSubdirAbs)) continue;
+        if (!(await isRealDir(proofSubdirAbs))) continue;
         let runEntries: Array<NodeFS.Dirent>;
         try {
-          runEntries = NodeFS.readdirSync(proofSubdirAbs, { withFileTypes: true }).toSorted(
-            (a, b) => a.name.localeCompare(b.name),
-          );
+          runEntries = (
+            await NodeFS.promises.readdir(proofSubdirAbs, { withFileTypes: true })
+          ).toSorted((a, b) => a.name.localeCompare(b.name));
         } catch {
           continue;
         }
@@ -8263,13 +8262,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             continue;
           }
           const runDirAbs = NodePath.join(proofSubdirAbs, runEntry.name);
-          if (!isRealDir(runDirAbs)) continue;
+          if (!(await isRealDir(runDirAbs))) continue;
           for (const metaFile of ["review.json", "summary.json"] as const) {
             const rel = `${folderName}/${proofSubdir}/${runEntry.name}/${metaFile}`;
             if (normalizeSafeArtifactRelPath(rel) === null) continue;
             const fileAbs = NodePath.join(runDirAbs, metaFile);
             try {
-              const st = NodeFS.lstatSync(fileAbs);
+              const st = await NodeFS.promises.lstat(fileAbs);
               if (!st.isSymbolicLink() && st.isFile()) {
                 pushPriority0({ rel, size: st.size });
               }
@@ -8284,7 +8283,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const groups: Array<ReadonlyArray<HomeFileEntry>> = [priority0Files];
     for (const folderName of orderedIssueFolders) {
       groups.push(
-        collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, folderName).filter(
+        (await collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, folderName)).filter(
           (file) => !priority0Set.has(file.rel),
         ),
       );
@@ -8305,7 +8304,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const linkedIssueIds = yield* store
         .listLinkedIssuesForThreads(threadIds)
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
-      return yield* Effect.sync(() => collectArtifactGroups(box, threadIds, linkedIssueIds));
+      return yield* Effect.promise(() => collectArtifactGroups(box, threadIds, linkedIssueIds));
     },
   );
 
@@ -8392,7 +8391,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     let rootEntries: Array<NodeFS.Dirent>;
     try {
-      rootEntries = NodeFS.readdirSync(privateRoot, { withFileTypes: true });
+      rootEntries = await NodeFS.promises.readdir(privateRoot, { withFileTypes: true });
     } catch {
       return { bundleB64: undefined, overflow: [], keptCount: 0 };
     }
@@ -8404,7 +8403,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const full = NodePath.join(privateRoot, entry.name);
       let st: NodeFS.Stats;
       try {
-        st = NodeFS.lstatSync(full);
+        st = await NodeFS.promises.lstat(full);
       } catch {
         continue;
       }
@@ -8444,7 +8443,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         for (const folderName of sortedFolders) {
           if (seenFolders.has(folderName)) continue;
           seenFolders.add(folderName);
-          const files = collectSafeFiles(PRIVATE_FOLDER, privateRoot, folderName);
+          const files = await collectSafeFiles(PRIVATE_FOLDER, privateRoot, folderName);
           if (files.length > 0) groups.push(files);
         }
       }
@@ -8627,7 +8626,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     readonly defaultsHash: string;
   } | null> => {
     const defaultsDir = env.T4_DEFAULTS_DIR?.trim() || "/defaults";
-    const fingerprint = computeDefaultsFingerprint(defaultsDir);
+    const fingerprint = await computeDefaultsFingerprint(defaultsDir);
     if (fingerprint === null) return null;
     if (
       cachedDefaultsBundle !== null &&
@@ -12423,9 +12422,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       jobId,
       Effect.gen(function* () {
         const nowMs = yield* managerClock.currentTimeMillis;
-        yield* Effect.sync(() => {
-          markDevboxJobFetchedSync(metaPath, nowMs);
-        });
+        yield* Effect.promise(() => markDevboxJobFetched(metaPath, nowMs)).pipe(
+          Effect.uninterruptible,
+        );
       }),
     ).pipe(
       Effect.catchCause((cause) =>
@@ -14245,7 +14244,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         const replacements = new Map<string, string>();
         for (const file of collected) {
           if (SECRET_NAME_RE.test(file.fileName)) continue;
-          const dest = persistCollectedMediaFile(imagesDir, file);
+          const dest = yield* Effect.promise(() => persistCollectedMediaFile(imagesDir, file)).pipe(
+            Effect.uninterruptible,
+          );
           if (dest !== null) {
             replacements.set(file.sourcePath, dest);
           }

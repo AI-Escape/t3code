@@ -168,7 +168,10 @@ Fork-owned tables in their own database, `<userdata>/t4.sqlite` (T4Sql),
 with their own migration ledger (`t4_sql_migrations`). T3's `statev2.sqlite`
 is untouched: no upstream migration-id collisions
 (`docs/internals/legacy-orchestration-migration.md`), no effect on T3's
-planner statistics, and rolling back means ignoring one file. Tables:
+planner statistics, and rolling back means ignoring one file. Its statements
+run in a worker, so a slow disk never stops T3 (AI-827), and other callers run
+between any two of them: a value read, changed and written back needs one
+transaction, or a lock that is not held while a message is delivered. Tables:
 
 - `t4_handoffs` (id, kind, from, from_title, to, project, summary, created_at,
   updated_at, settled_at)

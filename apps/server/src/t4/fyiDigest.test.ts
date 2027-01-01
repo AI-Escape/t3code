@@ -52,4 +52,51 @@ describe("t4 fyi digests", () => {
       }).pipe(Effect.provide(services));
     },
   );
+
+  it.effect("delivers every fyi when several senders write at once or during a sweep", () => {
+    const meta = new Map<string, string>();
+    const delivered: Array<string> = [];
+    const fyi = (from: string, body: string) =>
+      FyiDigest.queueIfRecent({ from, fromTitle: from, to: "t4-pm", body });
+    // As the file database: other callers run while one waits for its answer.
+    const store = Layer.mock(T4Store.T4Store)({
+      meta: (key: string) => Effect.yieldNow.pipe(Effect.map(() => meta.get(key))),
+      setMeta: (key: string, value: string) =>
+        Effect.yieldNow.pipe(Effect.map(() => void meta.set(key, value))),
+    });
+    const services = Layer.mergeAll(
+      store,
+      Layer.mock(T4Delivery.T4Delivery)({
+        deliver: (input) =>
+          Effect.gen(function* () {
+            delivered.push(input.text);
+            if (delivered.length === 1) expect(yield* fyi("t4-late", "late")).toBe(true);
+            return { delivery: "started", how: "" } as never;
+          }).pipe(Effect.provide(store)),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed({ id, deletedAt: null, archivedAt: null } as never),
+      }),
+    );
+    return Effect.gen(function* () {
+      const senders = ["t4-one", "t4-two", "t4-three"];
+      for (const from of senders) yield* FyiDigest.noteDelivered(from, "t4-pm");
+      yield* Effect.all(
+        senders.flatMap((from) => [fyi(from, `${from} a`), fyi(from, `${from} b`)]),
+        { concurrency: "unbounded" },
+      );
+      yield* TestClock.adjust("9 minutes");
+      yield* FyiDigest.noteDelivered("t4-late", "t4-pm");
+      yield* TestClock.adjust("1 minute");
+      yield* FyiDigest.sweep;
+      expect(delivered).toHaveLength(3);
+      for (const [index, from] of senders.entries()) {
+        expect(delivered[index]).toContain(`${from} a\n\n---\n\n${from} b`);
+      }
+      yield* TestClock.adjust("9 minutes");
+      yield* FyiDigest.sweep;
+      expect(delivered).toHaveLength(4);
+      expect(delivered[3]).toContain("late");
+    }).pipe(Effect.provide(services));
+  });
 });

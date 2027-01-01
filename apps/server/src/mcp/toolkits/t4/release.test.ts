@@ -275,57 +275,64 @@ const ledgerLayer = Layer.effect(
   }),
 );
 
-const layer = McpHttpServer.layerT4Toolkit.pipe(
-  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provideMerge(ledgerLayer),
-  Layer.provideMerge(T4Store.layer),
-  Layer.provideMerge(T4Sql.layerMemory),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      Layer.mock(ThreadManagement.ThreadManagementService)({
-        getThreadShell: (id) => Effect.succeed(shells.get(id as ThreadId) ?? null),
-        getProjectThreadRecords: (thread) => {
-          const found = threadRecords.get(`${thread.projectId}:${thread.threadId}`);
-          return found === undefined
-            ? Effect.fail("no records" as never)
-            : Effect.succeed(found as never);
-        },
-        dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command as never);
-            return {} as never;
-          }),
-      }),
-      Layer.mock(T4Delivery.T4Delivery)({
-        deliver: (input) =>
-          Effect.sync(() => {
-            delivered.push({
-              to: input.target.id,
-              text: input.text,
-              notice: input.notice === true,
-              patient: input.patient === true,
-            });
-            return { delivery: "started", how: "started a turn" } as never;
-          }),
-      }),
-      Layer.mock(Project.ProjectService)({
-        getById: (id) =>
-          Effect.succeedSome({ id, title: "app", workspaceRoot: "/srv/Code/app" } as never),
-        listShells: () =>
-          Effect.succeed([
-            { id: McpToolAccessTestkit.liveThreadShell(OWNER).projectId, title: "app" },
-          ] as never),
-      }),
-      Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
-      Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
-      Layer.mock(ScheduledTasks.ScheduledTaskService)({
-        list: () => Effect.succeed({ tasks: [] } as never),
-      }),
-      Layer.mock(T4ReplyWatch.T4ReplyWatch)({}),
-      Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+const layerOn = <E, R>(sql: Layer.Layer<SqlClient.SqlClient, E, R>) =>
+  McpHttpServer.layerT4Toolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(ledgerLayer),
+    Layer.provideMerge(T4Store.layer),
+    Layer.provideMerge(sql),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(shells.get(id as ThreadId) ?? null),
+          getProjectThreadRecords: (thread) => {
+            const found = threadRecords.get(`${thread.projectId}:${thread.threadId}`);
+            return found === undefined
+              ? Effect.fail("no records" as never)
+              : Effect.succeed(found as never);
+          },
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command as never);
+              return {} as never;
+            }),
+        }),
+        Layer.mock(T4Delivery.T4Delivery)({
+          deliver: (input) =>
+            Effect.sync(() => {
+              delivered.push({
+                to: input.target.id,
+                text: input.text,
+                notice: input.notice === true,
+                patient: input.patient === true,
+              });
+              return { delivery: "started", how: "started a turn" } as never;
+            }),
+        }),
+        Layer.mock(Project.ProjectService)({
+          getById: (id) =>
+            Effect.succeedSome({ id, title: "app", workspaceRoot: "/srv/Code/app" } as never),
+          listShells: () =>
+            Effect.succeed([
+              { id: McpToolAccessTestkit.liveThreadShell(OWNER).projectId, title: "app" },
+            ] as never),
+        }),
+        Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+        Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
+        Layer.mock(ScheduledTasks.ScheduledTaskService)({
+          list: () => Effect.succeed({ tasks: [] } as never),
+        }),
+        Layer.mock(T4ReplyWatch.T4ReplyWatch)({}),
+        Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),
+      ),
     ),
-  ),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+const layer = layerOn(T4Sql.layerMemory);
+// Only on a real file do other calls run between two statements of one.
+const layerFile = layerOn(T4Sql.layer).pipe(
+  Layer.provide(ServerConfig.layerTest("/work", { prefix: "t4-handoff-" })),
+  Layer.provide(NodeServices.layer),
 );
 
 const call = (as: ThreadId, name: string, args: Record<string, unknown>) =>
@@ -622,7 +629,14 @@ it.effect(
       expect(keyed.isError).toBe(false);
       expect(keyedAgain.body.notes[0]).toMatch(/clientRequestId - not sent again$/);
       expect(delivered).toHaveLength(2);
-    }).pipe(Effect.provide(layer)),
+
+      // Nor is the same one sent twice at the same moment.
+      const pair = { message: "PR #79 is green" };
+      yield* Effect.all([call(OWNER, "t3_handoff", pair), call(OWNER, "t3_handoff", pair)], {
+        concurrency: 2,
+      });
+      expect(delivered).toHaveLength(3);
+    }).pipe(Effect.provide(layerFile)),
 );
 
 it.effect(

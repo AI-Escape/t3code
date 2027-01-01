@@ -29,6 +29,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 
+import * as ServerConfig from "../../config.ts";
 import * as T4Sql from "../T4Sql.ts";
 import * as T4Store from "../T4Store.ts";
 import { isSessionBoxThreadActive } from "../T4Threads.ts";
@@ -402,6 +403,85 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).toBe("");
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("keeps every change when box updates overlap, and the newest list in the index", () =>
+    Effect.gen(function* () {
+      const f = yield* Effect.acquireRelease(
+        Effect.sync(() => makeFixture()),
+        (fixture) => Effect.sync(() => fixture.cleanup()),
+      );
+      const now = "2026-12-31T10:00:00.000Z";
+      const boxIds = Array.from({ length: 6 }, (_, index) => `box-${index}`);
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        for (const boxId of boxIds) {
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: `t-${boxId}`,
+              worktreePath: `/t3/worktrees/${boxId}`,
+              state: "running",
+              lastActiveAt: now,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          );
+        }
+        yield* Effect.all(
+          boxIds.flatMap((boxId) => [
+            store.updateBox(boxId, { state: "stopped", updatedAt: now }),
+            store.updateBox(boxId, { privateIp: "172.31.1.9", updatedAt: now }),
+            store.updateBox(boxId, { preferredPortLo: 20_100, updatedAt: now }),
+            store.syncActiveIndex(),
+          ]),
+          { concurrency: "unbounded" },
+        );
+        const rows = yield* store.listAll();
+        expect(rows.map((row) => [row.state, row.privateIp, row.preferredPortLo])).toEqual(
+          boxIds.map(() => ["stopped", "172.31.1.9", 20_100]),
+        );
+        expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).toBe(
+          boxIds.map((boxId) => `/t3/worktrees/${boxId}\t${boxId}\tstopped\n`).join(""),
+        );
+
+        // A slow write of an older list must not land after a newer one.
+        const started = Promise.withResolvers<void>();
+        const slowDisk = Promise.withResolvers<void>();
+        const rename = NodeFS.promises.rename;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(NodeFS.promises, "rename").mockImplementationOnce(async (from, to) => {
+              started.resolve();
+              await slowDisk.promise;
+              await rename(from, to);
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const older = yield* Effect.forkChild(store.syncActiveIndex());
+        yield* Effect.promise(() => started.promise);
+        const newer = yield* Effect.forkChild(store.deleteBox("box-0"));
+        // Room for the newer write to land first if nothing orders the two.
+        yield* Effect.promise(
+          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- turns of the event loop for real file I/O; nothing is timed
+          () => new Promise<void>((resolve) => setImmediate(resolve)),
+        ).pipe(Effect.repeat({ times: 200 }));
+        slowDisk.resolve();
+        yield* Fiber.join(older);
+        yield* Fiber.join(newer);
+        expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).not.toContain("box-0");
+      }).pipe(
+        Effect.provide(
+          T4SessionBoxStore.layerWithOptions({ activeIndexPath: f.activeIndexPath }).pipe(
+            // A real file: only there do other callers run between two statements.
+            Layer.provide(T4Sql.layer),
+            Layer.provide(ServerConfig.layerTest("/work", NodePath.join(f.tmp, "t3"))),
+            Layer.provide(PlatformNodeServices.layer),
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect(
