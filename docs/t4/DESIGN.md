@@ -180,7 +180,10 @@ database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (T4UsageStoreThread). Nor does t4 start a process from T3's own, on any thread:
 the kernel copies T3's memory map for it and holds up the main thread meanwhile,
-so code outside Effect starts them with `launchProcess.ts`. Tables:
+so code outside Effect starts them with `launchProcess.ts`. Session Boxes are
+read from memory, so only T4SessionBoxStore may write `t4_session_boxes`, and the
+last use saved there can be a minute old, except after a snapshot: a box's disk
+is deleted only when its snapshot is newer than its last use. Tables:
 
 - `t4_handoffs` (id, kind, from, from_title, to, project, summary, created_at,
   updated_at, settled_at)
