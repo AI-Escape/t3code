@@ -15,7 +15,7 @@ const UNPACK_SCRIPT = `umask 022
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work" "$1"' EXIT
 mkdir "$work/new" && tar -xf "$1" -C "$work/new" && rm -f "$3" &&
-  rsync -a --force "$work/new/" "$2/" && echo "$4" > "$3"`;
+  rsync -a --checksum --force "$work/new/" "$2/" && echo "$4" > "$3"`;
 
 export interface SessionBoxFolderBundle {
   readonly folder: keyof typeof VERSION_FILES;

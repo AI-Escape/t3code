@@ -3498,6 +3498,8 @@ if (op === "launch") {
         const file = NodePath.join(f.tmp, root, rel);
         NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
         NodeFS.writeFileSync(file, text);
+        // One time for every version: an edit of the same length must still arrive.
+        NodeFS.utimesSync(file, BASE_TIME_MS / 1000, BASE_TIME_MS / 1000);
       };
       const read = (root: string, rel: string) => {
         const file = NodePath.join(f.tmp, root, rel);
