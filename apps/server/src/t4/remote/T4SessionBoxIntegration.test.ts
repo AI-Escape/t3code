@@ -102,7 +102,6 @@ import {
 import {
   codexAccountFromSessionId,
   codexAccountSessionBoxId,
-  codexBoxIdFromSessionId,
   resetCodexAccountState,
   resolveCodexReusableSessionId,
 } from "../codexAccounts.ts";
@@ -132,6 +131,7 @@ import {
   probeAntigravityPendingReply,
 } from "./antigravityRemoteProbe.ts";
 import { ensureSessionBoxKeyPair, type SessionBoxConfig } from "./sessionBoxConfig.ts";
+import { connectionBoxId } from "./sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
 import { startMockSessionAgent } from "./SessionBoxMockAgent.testkit.ts";
@@ -165,11 +165,11 @@ describe("t4 Session Box cross-seam integrations", () => {
     const id = codexAccountSessionBoxId("fleet-2", "box-99a");
     expect(id).toBe("provider-session:codex:t4-acct:fleet-2:box:box-99a");
     expect(codexAccountFromSessionId(id)).toBe("fleet-2");
-    expect(codexBoxIdFromSessionId(id)).toBe("box-99a");
+    expect(connectionBoxId(id)).toBe("box-99a");
 
     // Backwards compatibility for local non-box account session IDs.
     expect(codexAccountFromSessionId("provider-session:codex:t4-acct:fleet-2")).toBe("fleet-2");
-    expect(codexBoxIdFromSessionId("provider-session:codex:t4-acct:fleet-2")).toBeNull();
+    expect(connectionBoxId("provider-session:codex:t4-acct:fleet-2")).toBeNull();
 
     // Without accounts file configured, remote Session Box still gets a dedicated per-box id.
     const resolved = resolveCodexReusableSessionId(
@@ -3173,6 +3173,7 @@ exit 0
             ProviderSessionManager.ProviderSessionManagerV2.of({
               shutdown: Effect.void,
               checkCompatible: () => Effect.void,
+              connectionFor: (input) => Effect.succeed(input.providerSessionId),
               open: () => Effect.die("unused"),
               get: (id) =>
                 Effect.succeed(id === ctrlSessionId ? Option.some(fakeCtrlSession) : Option.none()),
@@ -4939,6 +4940,7 @@ exit 0
             ProviderSessionManager.ProviderSessionManagerV2.of({
               shutdown: Effect.void,
               checkCompatible: () => Effect.void,
+              connectionFor: (input) => Effect.succeed(input.providerSessionId),
               open: () => Effect.die("unused"),
               get: (id) =>
                 Effect.succeed(id === ctrlSessionId ? Option.some(fakeCtrlSession) : Option.none()),

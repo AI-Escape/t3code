@@ -42,8 +42,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { CODEX_INSTANCE_ID, resolveCodexReusableSessionId } from "../t4/codexAccounts.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
 
 export const ROLLBACK_FAILED_MESSAGE =
   "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
@@ -323,11 +323,10 @@ export const layer: Layer.Layer<
       const boxes = Option.getOrNull(
         yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
       );
-      let box = boxes === null ? null : yield* boxes.getBoxForThread(input.threadId);
-      if (boxes !== null && worktreePath !== null && (box === null || box.state === "terminated")) {
-        box = yield* boxes.getBoxForPath(worktreePath);
-      }
-      if (box?.state === "terminated") box = null;
+      const box =
+        boxes === null
+          ? null
+          : yield* sessionBoxForThread(boxes, { threadId: input.threadId, folder: worktreePath });
 
       if (boxes !== null && box !== null) {
         yield* ensureProviderCanOpen;
@@ -457,19 +456,13 @@ export const layer: Layer.Layer<
         modelSelection,
       });
       const existingSession = context.providerSession;
-      // t4 fork (AI-769): migrated Codex threads must roll back on their per-box session id rather
-      // than reopening the shared local account session.
-      let rollbackProviderSessionId = providerThread.providerSessionId;
-      if (modelSelection.instanceId === CODEX_INSTANCE_ID && box !== null) {
-        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        rollbackProviderSessionId =
-          resolveCodexReusableSessionId(
-            providerThread.providerSessionId,
-            nowMs,
-            undefined,
-            box.boxId,
-          ) ?? providerThread.providerSessionId;
-      }
+      // t4 fork (AI-769, AI-831): roll back on the machine the thread runs on now.
+      const rollbackProviderSessionId = yield* sessions.connectionFor({
+        threadId: input.threadId,
+        providerSessionId: providerThread.providerSessionId,
+        instanceId: modelSelection.instanceId,
+        cwd: resolvedRuntimePolicy.cwd,
+      });
       const resumeSessionForOpen =
         existingSession !== undefined && existingSession.id === rollbackProviderSessionId
           ? existingSession

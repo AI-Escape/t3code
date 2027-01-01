@@ -10,14 +10,15 @@ import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- join account home and state paths.
 import * as NodePath from "node:path";
 
-import { ProviderSessionId } from "@t3tools/contracts";
+import { ProviderInstanceId, ProviderSessionId } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+
+import { connectionBoxId, connectionOnBox } from "./remote/sessionBoxConnection.ts";
 
 const MAIN_CODEX_ACCOUNT = "main";
 /** The Codex provider instance t4 clients run (settings.json `providerInstances.codex`). */
 export const CODEX_INSTANCE_ID = "codex";
 const CODEX_ACCOUNT_SESSION_PREFIX = "provider-session:codex:t4-acct:";
-// t4 fork (AI-770): per-box Codex session suffix so each Session Box runs its own codex app-server.
-const CODEX_SESSION_BOX_MARKER = ":box:";
 const UNKNOWN_RESET_MS = 60 * 60 * 1000;
 
 export interface CodexAccount {
@@ -381,27 +382,13 @@ export const codexAccountSessionId = (key: string): ProviderSessionId =>
 
 // t4 fork (AI-770): per-box Codex providerSessionId (`provider-session:codex:t4-acct:<key>:box:<boxId>`).
 export const codexAccountSessionBoxId = (key: string, boxId: string): ProviderSessionId =>
-  ProviderSessionId.make(
-    `${CODEX_ACCOUNT_SESSION_PREFIX}${key}${CODEX_SESSION_BOX_MARKER}${boxId}`,
-  );
-
-export const codexBoxIdFromSessionId = (sessionId: string | null | undefined): string | null => {
-  if (typeof sessionId !== "string" || !sessionId.startsWith(CODEX_ACCOUNT_SESSION_PREFIX)) {
-    return null;
-  }
-  const idx = sessionId.indexOf(CODEX_SESSION_BOX_MARKER, CODEX_ACCOUNT_SESSION_PREFIX.length);
-  if (idx === -1) return null;
-  const boxId = sessionId.slice(idx + CODEX_SESSION_BOX_MARKER.length);
-  return boxId.length > 0 ? boxId : null;
-};
+  connectionOnBox(codexAccountSessionId(key), boxId);
 
 export const codexAccountFromSessionId = (sessionId: string | null | undefined): string | null => {
   if (typeof sessionId !== "string" || !sessionId.startsWith(CODEX_ACCOUNT_SESSION_PREFIX)) {
     return null;
   }
-  const rest = sessionId.slice(CODEX_ACCOUNT_SESSION_PREFIX.length);
-  const boxIdx = rest.indexOf(CODEX_SESSION_BOX_MARKER);
-  const key = boxIdx === -1 ? rest : rest.slice(0, boxIdx);
+  const key = connectionOnBox(sessionId, null).slice(CODEX_ACCOUNT_SESSION_PREFIX.length);
   return key.length > 0 ? key : null;
 };
 
@@ -456,38 +443,35 @@ export const pickCodexAccount = (
 
 /**
  * Keep a thread's current Codex account session while that account is still listed, has
- * credentials, and is not used up; otherwise move it to `pickCodexAccount(nowMs)`.
+ * credentials, and is not used up; otherwise move it to `pickCodexAccount(nowMs)`. Either way the
+ * session is the one on the thread's Session Box, or on this machine without a box.
  */
 export const resolveCodexReusableSessionId = (
   existingSessionId: ProviderSessionId | null,
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
-  boxId?: string | null,
+  boxId: string | null = null,
 ): ProviderSessionId | null => {
-  // t4 fork (AI-770): Session Box threads always bind to a per-box Codex app-server session.
-  if (boxId) {
-    const existingBoxId = codexBoxIdFromSessionId(existingSessionId);
-    if (!hasCodexAccounts(env)) {
-      return existingBoxId === boxId && existingSessionId !== null
+  const currentKey = codexAccountFromSessionId(existingSessionId);
+  if (hasCodexAccounts(env)) {
+    return connectionOnBox(
+      existingSessionId !== null &&
+        currentKey !== null &&
+        !isCodexAccountExhausted(currentKey, nowMs, env)
         ? existingSessionId
-        : codexAccountSessionBoxId(MAIN_CODEX_ACCOUNT, boxId);
-    }
-    if (existingSessionId !== null && existingBoxId === boxId) {
-      const currentKey = codexAccountFromSessionId(existingSessionId);
-      if (currentKey !== null && !isCodexAccountExhausted(currentKey, nowMs, env)) {
-        return existingSessionId;
-      }
-    }
-    return codexAccountSessionBoxId(pickCodexAccount(nowMs, env).key, boxId);
+        : codexAccountSessionId(pickCodexAccount(nowMs, env).key),
+      boxId,
+    );
   }
-  if (!hasCodexAccounts(env)) return existingSessionId;
-  if (existingSessionId !== null) {
-    const currentKey = codexAccountFromSessionId(existingSessionId);
-    if (currentKey !== null && !isCodexAccountExhausted(currentKey, nowMs, env)) {
-      return existingSessionId;
-    }
+  if (existingSessionId === null && boxId === null) return null;
+  if (existingSessionId !== null && connectionBoxId(existingSessionId) === boxId) {
+    return existingSessionId;
   }
-  return codexAccountSessionId(pickCodexAccount(nowMs, env).key);
+  if (boxId !== null) return codexAccountSessionBoxId(MAIN_CODEX_ACCOUNT, boxId);
+  // t4 fork (AI-831): back from a deleted box, share the connection every thread without one uses.
+  return IdAllocator.derive.providerSession({
+    providerInstanceId: ProviderInstanceId.make(CODEX_INSTANCE_ID),
+  });
 };
 
 const shadowMemo = new Map<
