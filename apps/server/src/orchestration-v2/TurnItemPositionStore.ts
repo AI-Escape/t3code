@@ -88,6 +88,20 @@ export function preparePosition(
   return { writes, position, ordinal: sql`(${position})` };
 }
 
+export const positionInput = (
+  item: OrchestrationV2TurnItem,
+  runOrdinal: number | undefined,
+  moveToEnd: boolean,
+): Parameters<TurnItemPositionStoreV2Shape["allocate"]>[0] => ({
+  threadId: item.threadId,
+  turnItemId: item.id,
+  runId: item.runId,
+  // Queued steers keep their submission order until their run starts (see Orchestrator).
+  keepExisting: item.status === "pending",
+  moveToEnd,
+  ...(runOrdinal === undefined ? {} : { runOrdinal }),
+});
+
 export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlClient> = Layer.effect(
   TurnItemPositionStoreV2,
   Effect.gen(function* () {
@@ -125,15 +139,9 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
       allocate,
       // Per-event normalization shares the enclosing orchestration span.
       normalize: Effect.fnUntraced(function* (item, runOrdinal, moveToEnd = false) {
-        return yield* allocate({
-          threadId: item.threadId,
-          turnItemId: item.id,
-          runId: item.runId,
-          // Queued steers keep their submission order until their run starts (see Orchestrator).
-          keepExisting: item.status === "pending",
-          moveToEnd,
-          ...(runOrdinal === undefined ? {} : { runOrdinal }),
-        }).pipe(Effect.map((ordinal) => (item.ordinal === ordinal ? item : { ...item, ordinal })));
+        return yield* allocate(positionInput(item, runOrdinal, moveToEnd)).pipe(
+          Effect.map((ordinal) => (item.ordinal === ordinal ? item : { ...item, ordinal })),
+        );
       }),
     });
   }),

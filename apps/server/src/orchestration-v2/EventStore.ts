@@ -51,6 +51,7 @@ export interface EventStoreV2Shape {
   readonly prepareProgressInsert?: NonNullable<
     OrchestrationEventStore.OrchestrationEventStore["Service"]["prepareProgressInsert"]
   >;
+  readonly prepareAppend: OrchestrationEventStore.OrchestrationEventStore["Service"]["prepareAppend"];
   readonly append: (input: {
     readonly commandId?: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -113,6 +114,7 @@ const layerBase: Layer.Layer<EventStoreV2, never, OrchestrationEventStore.Orches
         ...(applicationEvents.prepareProgressInsert && {
           prepareProgressInsert: applicationEvents.prepareProgressInsert,
         }),
+        prepareAppend: applicationEvents.prepareAppend,
         append: Effect.fn("EventStoreV2.append")(function (input) {
           return applicationEvents.appendAgentEvents(input).pipe(
             Effect.mapError(
