@@ -466,6 +466,31 @@ them told the user three times that it waited for an answer it already had.
 - **A typed message keeps its place.** The session does not wait for it, and the composer shows the line
   with "Send now" beside it.
 
+## A stopped release manager can change its model (AI-871)
+
+USA-RS's release manager stopped on a used-up model, and the user answered its card with "Switch to sol".
+The card knew only Wait and Retry, so the answer went to the used-up model as a message and failed. Two
+of the 29 waiting messages named that model themselves, and moving the thread alone left them behind.
+
+- **The thread and all its waiting messages move in one command** (`moveQueued`). In two steps, a failure
+  in between leaves messages that pull the thread back to the used-up model. They then follow the
+  thread's model, so the next switch needs nothing special. Wakes of the old session move too.
+- **The answer starts before everything that waits**, and it carries every note the user saved meanwhile.
+  A note read one turn later comes after the release it was meant to hold.
+- **The same holds when the limit resets.** T3 resumes the thread seconds later, long before a sweep, so
+  the saved note goes out as that resume. A message from another thread can come first and brings the
+  note along. The note can then arrive more than once: nobody knows yet whether that turn will run.
+- **After an error only an answer starts it again.** T3 does not resume that stop, and a sweep that sent
+  a saved note would restart the old model while the question still asks which one to use.
+- **It is saved before it is sent.** After a crash in between, the sweep sends it again under its key.
+- **A switch nobody asked for is worse than asking again.** A picked option stands, whatever the note
+  below it says. Of typed text only a sentence that is nothing but the command counts. Anything else
+  stays a note, and the same question stays open under a new request id.
+  The dashboard then shows the reason, and a late answer to the old one changes nothing.
+- **The card lists only models with known quota; a typed name may also be unknown.** What T3 reports for
+  Gemini has no quota, because t4's clients do not give it the Google login, so the dashboard's own
+  reading is used.
+
 ## What a moved conversation left out (AI-872)
 
 When a conversation moves to a new session, the record of the move named every left-out item by ID,

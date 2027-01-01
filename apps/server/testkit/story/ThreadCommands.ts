@@ -584,7 +584,11 @@ export const Thread = {
       }),
   }),
 
-  setModel: (threadId: ThreadId, modelSelection: ModelSelection): CommandBuilder => ({
+  setModel: (
+    threadId: ThreadId,
+    modelSelection: ModelSelection,
+    options: { readonly moveQueued?: true } = {},
+  ): CommandBuilder => ({
     _tag: "CommandBuilder",
     label: `setModel (${modelSelection.instanceId}/${modelSelection.model})`,
     threadId,
@@ -594,6 +598,7 @@ export const Thread = {
         commandId: ctx.nextCommandId("set-model"),
         threadId: tid,
         modelSelection,
+        ...options,
       }),
   }),
 

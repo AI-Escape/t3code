@@ -210,6 +210,8 @@ const AnswerBody = Schema.Struct({
   answers: Schema.optional(Schema.Record(Schema.String, AnswerValue)),
   /** t4 fork (AI-167): one per answer the user gives; a retry sends the same id. */
   submissionId: Schema.optional(Schema.String),
+  /** t4 fork (AI-871): the model chosen on a stopped release manager's card. */
+  rmModel: Schema.optional(Schema.Struct({ model: Schema.String, effort: Schema.String })),
 });
 // Reject mixed answers instead of dropping the extra keys when decoding the union.
 const saveSecret = { requestId: TurnItemId, decline: Schema.optional(Schema.Literal(false)) };
@@ -715,7 +717,16 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
 /** Sends a stopped thread on. `fresh` is the thread as just read, `queued` as it was listed. */
 const sendResume = Effect.fn("t4.T4Http.sendResume")(function* (queued: Shell, fresh: Shell) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const delivery = yield* T4Delivery.T4Delivery;
   const nowMs = yield* Clock.currentTimeMillis;
+  const withNotes = yield* T4ReleaseAlert.resumeWithHeldNotes({
+    store: yield* T4Store.T4Store,
+    delivery,
+    threads,
+    threadId: fresh.id,
+    now: nowMs,
+  }).pipe(Effect.orElseSucceed(() => null));
+  if (withNotes !== false) return withNotes === true;
   // A due Claude or Codex retry can race the scheduled worker. Use its guarded command and identity.
   if (
     fresh.providerInstanceId === CLAUDE_INSTANCE_ID ||
@@ -725,7 +736,6 @@ const sendResume = Effect.fn("t4.T4Http.sendResume")(function* (queued: Shell, f
     if (due?.type === "message.dispatch")
       return yield* threads.dispatch(due).pipe(Effect.isSuccess);
   }
-  const delivery = yield* T4Delivery.T4Delivery;
   const pendingQuestion = fresh.pendingRuntimeRequest;
   let interruptedQuestionId: OrchestrationV2RuntimeRequest["id"] | undefined;
   if (pendingQuestion !== null && isNonBlockingMessageQuestion(pendingQuestion)) {
@@ -2697,8 +2707,10 @@ export const layer = Layer.mergeAll(
           ...(input.answer === undefined ? {} : { answer: input.answer }),
           ...(input.answers === undefined ? {} : { answers: input.answers }),
           ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+          ...(input.rmModel === undefined ? {} : { rmModel: input.rmModel }),
           store: storeOpt.value,
           delivery: deliveryOpt.value,
+          threads,
           now: yield* Clock.currentTimeMillis,
         });
         if (res.status === 200) pendingByThread.clear();

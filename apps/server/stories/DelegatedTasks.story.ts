@@ -858,7 +858,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     }).pipe(
       Effect.provide(
         T4Delivery.layer.pipe(
-          Layer.provide(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+          Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
           Layer.provideMerge(NodeCrypto.layer),
         ),
       ),
