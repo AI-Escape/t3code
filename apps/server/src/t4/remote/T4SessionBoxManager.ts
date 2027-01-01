@@ -11,6 +11,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -35,6 +36,7 @@ import {
 import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ServerConfig from "../../config.ts";
 import * as LaunchProcess from "../launchProcess.ts";
+import { OutsideEffectLane } from "../outsideEffectLane.ts";
 import { hasBlockingRuntimeRequest, isRunning, isSettled, isSnoozed } from "../T4Threads.ts";
 
 import {
@@ -219,6 +221,8 @@ export interface SessionBoxAwsDriver {
     readonly boxId: string;
     readonly instanceId: string;
   }) => Promise<AwsDescribeResult>;
+  /** All of the client's boxes in one AWS call, by instance id. Without it they are asked one by one. */
+  readonly describeAll?: () => Promise<ReadonlyMap<string, AwsDescribeResult>>;
   readonly gc?: (input: {
     readonly knownInstanceIds: ReadonlyArray<string>;
     readonly ttlHours?: number;
@@ -249,7 +253,6 @@ export interface ReadySessionBox {
 export interface ReapOptions {
   readonly nowMs?: number;
   readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
-  readonly excludeBoxIds?: ReadonlySet<string>;
 }
 
 export interface ReapResult {
@@ -632,6 +635,7 @@ export interface T4SessionBoxManagerOptions {
   readonly runningHealthRecheckMs?: number;
   readonly slotWaitTimeoutMs?: number;
   readonly slotPollIntervalMs?: number;
+  readonly stopConcurrency?: number;
   readonly maxArtifactsBundleBytes?: number;
   readonly maxPrivateBundleBytes?: number;
   readonly maxArtifactsRestoreBytes?: number;
@@ -711,6 +715,16 @@ const DEFAULT_HOME_PULL_BACKOFF_MS = 10 * 60_000;
 const MAX_HOME_PULL_BACKOFF_MS = 60 * 60_000;
 const STOPPED_HOME_PULL_CONCURRENCY = 4;
 const STOPPED_BOX_LOOKUP_INTERVAL_MS = 15 * 60_000;
+// AI-844: each stop copies the box's files to this machine. The sweep and the queue share these.
+const STOP_CONCURRENCY = 8;
+// While sessions wait for a place, a box may stop after this long without work.
+const QUEUE_STOP_IDLE_MS = 3 * 60_000;
+const QUEUE_STOP_RETRY_MS = 60_000;
+// AWS can refuse another machine below `maxRunning`. Then this many more are tried each minute.
+const AWS_FULL_RETRY_MS = 60_000;
+const AWS_FULL_RETRY_BOXES = 5;
+const AWS_FULL_RE =
+  /VcpuLimitExceeded|vCPU limit|MaxSpotInstanceCountExceeded|Max spot instance count|InstanceLimitExceeded/i;
 const LINKED_ARTIFACTS_PULL_MAX_MS = 5 * 60_000;
 const DEFAULT_MAX_ARTIFACTS_RESTORE_BYTES = 1024 ** 3;
 // The box saves its whole list of sent files after each one: about 3 ms at 5,000 files, 14 at 20,000.
@@ -771,8 +785,16 @@ type RunningRecoveryHint =
   | { readonly kind: "rebootstrap"; readonly observedGeneration: number }
   | { readonly kind: "health_failed"; readonly observedGeneration: number };
 
+/** One caller of a shared wake. Without `waitUntilFree` it gives up after `slotWaitTimeoutMs` in the queue. */
+interface WakeCaller {
+  readonly waitUntilFree: boolean;
+  readonly sinceMs: number;
+  readonly gaveUp: Deferred.Deferred<never, T4SessionBoxError>;
+}
+
 interface InFlightWake {
   readonly deferred: Deferred.Deferred<ReadySessionBox, T4SessionBoxError>;
+  readonly callers: Set<WakeCaller>;
   readonly statusListeners: Set<(status: string) => Effect.Effect<void>>;
   touchesActivity: boolean;
   touchedActivity: boolean;
@@ -780,6 +802,14 @@ interface InFlightWake {
   released: boolean;
   runningRecovery: RunningRecoveryHint | null;
   onlyIfRunning: boolean;
+}
+
+/** A box in the queue for one of the `maxRunning` places (AI-844). */
+interface SlotWaiter {
+  readonly boxId: string;
+  readonly entry: InFlightWake;
+  readonly sinceMs: number;
+  readonly place: Deferred.Deferred<void, T4SessionBoxError>;
 }
 
 function isHealthUnbootstrapped(
@@ -859,6 +889,7 @@ export type DevboxAwsCommand =
       readonly op: "describe";
       readonly input: { readonly boxId: string; readonly instanceId: string };
     }
+  | { readonly op: "describe-all" }
   | {
       readonly op: "gc";
       readonly input: {
@@ -918,6 +949,8 @@ function buildDevboxAwsArgs(
       return ["session-box-aws", "terminate", "--instance-id", command.input.instanceId];
     case "describe":
       return ["session-box-aws", "describe", "--instance-id", command.input.instanceId];
+    case "describe-all":
+      return ["session-box-aws", "describe-all"];
     case "gc":
       return [
         "session-box-aws",
@@ -931,6 +964,33 @@ function buildDevboxAwsArgs(
   }
 }
 
+function parseAwsDescribeResult(res: Record<string, unknown>): AwsDescribeResult {
+  const rawLifecycle = res.lifecycle ?? res.instanceLifecycle ?? res.instance_lifecycle;
+  const lifecycle =
+    typeof rawLifecycle === "string" ? rawLifecycle : rawLifecycle === null ? null : undefined;
+  const rawSpotRequestId = res.spotRequestId ?? res.spot_request_id ?? res.spotInstanceRequestId;
+  const spotRequestId =
+    typeof rawSpotRequestId === "string"
+      ? rawSpotRequestId
+      : rawSpotRequestId === null
+        ? null
+        : undefined;
+  const rawSpotInterrupted = res.spotInterrupted ?? res.spot_interrupted;
+  const spotInterrupted = typeof rawSpotInterrupted === "boolean" ? rawSpotInterrupted : undefined;
+  return {
+    state: String(res.state ?? "unknown"),
+    privateIp:
+      typeof res.privateIp === "string"
+        ? res.privateIp
+        : typeof res.private_ip === "string"
+          ? res.private_ip
+          : null,
+    ...(lifecycle !== undefined ? { lifecycle } : {}),
+    ...(spotRequestId !== undefined ? { spotRequestId } : {}),
+    ...(spotInterrupted !== undefined ? { spotInterrupted } : {}),
+  };
+}
+
 export function createDefaultAwsDriver(getConfig: () => SessionBoxConfig): SessionBoxAwsDriver {
   const invokeDevbox = async (command: DevboxAwsCommand) => {
     const config = getConfig();
@@ -940,7 +1000,7 @@ export function createDefaultAwsDriver(getConfig: () => SessionBoxConfig): Sessi
     });
     if (code !== 0) {
       throw new Error(
-        `devbox session-box-aws ${command.op} exited ${code}: ${(stderr || stdout).trim().slice(0, 400)}`,
+        `devbox session-box-aws ${command.op} exited ${code}: ${(stderr || stdout).trim().slice(-400)}`,
       );
     }
     const trimmed = stdout.trim();
@@ -1013,33 +1073,18 @@ export function createDefaultAwsDriver(getConfig: () => SessionBoxConfig): Sessi
       if (getConfig().mockEndpoint !== null) {
         return { state: "running", privateIp: "127.0.0.1" };
       }
-      const res = await invokeDevbox({ op: "describe", input });
-      const rawLifecycle = res.lifecycle ?? res.instanceLifecycle ?? res.instance_lifecycle;
-      const lifecycle =
-        typeof rawLifecycle === "string" ? rawLifecycle : rawLifecycle === null ? null : undefined;
-      const rawSpotRequestId =
-        res.spotRequestId ?? res.spot_request_id ?? res.spotInstanceRequestId;
-      const spotRequestId =
-        typeof rawSpotRequestId === "string"
-          ? rawSpotRequestId
-          : rawSpotRequestId === null
-            ? null
-            : undefined;
-      const rawSpotInterrupted = res.spotInterrupted ?? res.spot_interrupted;
-      const spotInterrupted =
-        typeof rawSpotInterrupted === "boolean" ? rawSpotInterrupted : undefined;
-      return {
-        state: String(res.state ?? "unknown"),
-        privateIp:
-          typeof res.privateIp === "string"
-            ? res.privateIp
-            : typeof res.private_ip === "string"
-              ? res.private_ip
-              : null,
-        ...(lifecycle !== undefined ? { lifecycle } : {}),
-        ...(spotRequestId !== undefined ? { spotRequestId } : {}),
-        ...(spotInterrupted !== undefined ? { spotInterrupted } : {}),
-      };
+      return parseAwsDescribeResult(await invokeDevbox({ op: "describe", input }));
+    },
+    describeAll: async () => {
+      if (getConfig().mockEndpoint !== null) return new Map();
+      const res = await invokeDevbox({ op: "describe-all" });
+      if (!Array.isArray(res.instances)) throw new Error("describe-all gave no list of machines");
+      return new Map(
+        (res.instances as ReadonlyArray<Record<string, unknown>>).map((machine) => [
+          String(machine.instanceId),
+          parseAwsDescribeResult(machine),
+        ]),
+      );
     },
     gc: async (input) => {
       if (getConfig().mockEndpoint !== null) {
@@ -3735,6 +3780,11 @@ export class T4SessionBoxManager extends Context.Service<
       options?: {
         readonly onStatus?: (status: string) => Effect.Effect<void>;
         readonly touchActivity?: boolean;
+        /**
+         * With every place taken, a session keeps its place in the queue until it has a box. Anything
+         * else that wants the box gives up after a minute.
+         */
+        readonly waitUntilFree?: boolean;
       },
     ) => Effect.Effect<ReadySessionBox, T4SessionBoxError>;
     /** Builds transport target for an already-running box without waking it. */
@@ -3751,6 +3801,8 @@ export class T4SessionBoxManager extends Context.Service<
     readonly setThreadActivityChecker: (
       fn: ((threadId: string) => Effect.Effect<boolean>) | null,
     ) => void;
+    /** Closes the idle agents on a box, so it can stop early for a session that waits (AI-844). */
+    readonly setIdleAgentCloser: (fn: (boxId: string) => Effect.Effect<void>) => void;
     readonly updateCachedGitStatus: (boxId: string, statusJson: string) => Effect.Effect<void>;
     readonly getCachedGitStatus: (worktreePath: string) => Effect.Effect<string | null>;
     /** Acquires an active-process refcount token so reaper never stops the box mid-operation. */
@@ -3979,10 +4031,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   // When AWS last said a box's machine is stopped and not Spot. Every call that changes the machine
   // goes through `awsDriver`, which drops the answer.
   const awsSaidStoppedAtMs = new Map<string, number>();
+  // Boxes whose machine changed since a pass asked AWS about all of them: that answer is old.
+  const changedSinceLookup = new Set<string>();
   const changesMachine =
     <I extends { readonly boxId: string }, A>(call: (input: I) => Promise<A>) =>
     (input: I): Promise<A> => {
       awsSaidStoppedAtMs.delete(input.boxId);
+      changedSinceLookup.add(input.boxId);
       return call(input);
     };
   const awsDriver: SessionBoxAwsDriver = {
@@ -3992,6 +4047,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     terminate: changesMachine((input) => machineDriver.terminate(input)),
     describe: (input) => machineDriver.describe(input),
   };
+  const describeAllMachines = machineDriver.describeAll;
   const devboxJobDriver = options.devboxJobDriver ?? createDefaultDevboxJobDriver(getConfig, env);
   const previewProxyDriver = options.previewProxyDriver ?? defaultPreviewProxyDriver;
   const healthPollIntervalMs = options.healthPollIntervalMs ?? 500;
@@ -4096,6 +4152,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const stoppingBoxes = new Set<string>();
   const homePullingBoxes = new Set<string>();
   const stoppedPullSlots = Semaphore.makeUnsafe(STOPPED_HOME_PULL_CONCURRENCY);
+  const stopConcurrency = options.stopConcurrency ?? STOP_CONCURRENCY;
+  const stopSlots = Semaphore.makeUnsafe(stopConcurrency);
   const queuedStoppedPulls = new Set<string>();
   const homePullRetry = new Map<
     string,
@@ -4107,7 +4165,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const inFlightWakes = new Map<string, InFlightWake>();
   const wakingBoxCounts = new Map<string, number>();
   const activityWakingBoxCounts = new Map<string, number>();
-  const slotWaitingBoxCounts = new Map<string, number>();
+  // First come, first served. One keeper loop runs while anyone waits.
+  const slotWaiters: Array<SlotWaiter> = [];
+  let slotKeeperRunning = false;
   const activeProvisioningSlotCounts = new Map<string, number>();
   const attachedThreadToBox = new Map<string, string>();
   const attachedThreadsByBox = new Map<string, Set<string>>();
@@ -4905,6 +4965,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     fn,
   ) => {
     defaultThreadActivityChecker = fn;
+  };
+
+  let closeIdleAgents: (boxId: string) => Effect.Effect<void> = () => Effect.void;
+  const setIdleAgentCloser: T4SessionBoxManager["Service"]["setIdleAgentCloser"] = (fn) => {
+    closeIdleAgents = fn;
   };
 
   const acquireActiveRefSync = (boxId: string): (() => void) => {
@@ -7933,11 +7998,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     "T4SessionBoxManager.snapshotAndHibernateStoppedBox",
   )(function* (boxId: string) {
     if ((yield* getBoxById(boxId))?.state !== "stopped") return;
-    const occupied = yield* store
-      .listByState(["running", "provisioning"])
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
+    const held = yield* boxesInRunningSlots;
     // All the retries that can run at once must leave a slot for a thread; a later sweep tries again.
-    if (occupied.length + STOPPED_HOME_PULL_CONCURRENCY >= getConfig().maxRunning) return;
+    if (held === null || slotWaiters.length > 0) return;
+    if (held.size + STOPPED_HOME_PULL_CONCURRENCY >= runningPlaces()) return;
     yield* ensureBoxReady(boxId, { touchActivity: false }).pipe(
       Effect.tapError(() => backOffStoppedBox(boxId)),
     );
@@ -7956,6 +8020,34 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     });
   });
 
+  /**
+   * AI-844: one AWS call for all the stopped boxes of a pass, by instance id. A box that is not in
+   * the answer, and every box when AWS did not answer, is left for the next pass.
+   */
+  const lookUpStoppedBoxes = Effect.fn("T4SessionBoxManager.lookUpStoppedBoxes")(function* (
+    describeAll: () => Promise<ReadonlyMap<string, AwsDescribeResult>>,
+  ) {
+    changedSinceLookup.clear();
+    return yield* Effect.tryPromise({
+      try: () => describeAll(),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "reap-describe",
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    }).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("t4 session box reap could not ask AWS about the stopped boxes", {
+          cause,
+        }),
+      ),
+      Effect.orElseSucceed(() => new Map<string, AwsDescribeResult>()),
+    );
+  });
+
+  // One pass at a time: the minute job and the operator API can both ask for one.
+  const reapLock = Semaphore.makeUnsafe(1);
   const reap: T4SessionBoxManager["Service"]["reap"] = Effect.fn("T4SessionBoxManager.reap")(
     function* (opts) {
       const cfg = getConfig();
@@ -7973,27 +8065,40 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const hibernated: Array<string> = [];
       const terminated: Array<string> = [];
       const skipped: Array<{ readonly boxId: string; readonly reason: string }> = [];
+      // Started after the pass, when it is known how many places the boxes still hold.
+      const snapshotRetries: Array<string> = [];
       let prunedSnapshots = 0;
 
       const checkThreadActive = opts?.isThreadActive ?? defaultThreadActivityChecker;
-      const excludeBoxIds = opts?.excludeBoxIds;
 
-      for (const box of all) {
-        if (excludeBoxIds?.has(box.boxId)) continue;
+      const shouldAskAws = (box: T4SessionBoxRow) =>
+        box.state === "stopped" &&
+        box.instanceId !== null &&
+        nowMs - (awsSaidStoppedAtMs.get(box.boxId) ?? -Infinity) >=
+          STOPPED_BOX_LOOKUP_INTERVAL_MS &&
+        (box.pricingMode === "on-demand" ||
+          cfg.pricingMode === "on-demand" ||
+          parseSessionMetadataJson(box.sessionMetadataJson).needsOnDemandMigration === true);
+      const machines =
+        describeAllMachines !== undefined && all.some(shouldAskAws)
+          ? yield* lookUpStoppedBoxes(describeAllMachines)
+          : null;
+
+      const sweepBox = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
         if ((wakingBoxCounts.get(box.boxId) ?? 0) > 0) {
           skipped.push({ boxId: box.boxId, reason: "waking" });
-          continue;
+          return;
         }
         if (homePullingBoxes.has(box.boxId) || queuedStoppedPulls.has(box.boxId)) {
           skipped.push({ boxId: box.boxId, reason: "private_pull_in_progress" });
-          continue;
+          return;
         }
         if (box.state === "running") {
           const lastMs = Date.parse(box.lastActiveAt);
-          if (!Number.isFinite(lastMs) || nowMs - lastMs < idleMs) continue;
+          if (!Number.isFinite(lastMs) || nowMs - lastMs < idleMs) return;
           if ((activeRefCounts.get(box.boxId) ?? 0) > 0) {
             skipped.push({ boxId: box.boxId, reason: "active_refs" });
-            continue;
+            return;
           }
           const threadActive =
             checkThreadActive !== null
@@ -8001,7 +8106,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               : false;
           if (threadActive) {
             skipped.push({ boxId: box.boxId, reason: "thread_active" });
-            continue;
+            return;
           }
           // Also check attached child threads (both in-memory and persisted across restarts)!
           const attached = getAttachedThreadsForBox(box);
@@ -8015,14 +8120,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             }
             if (childActive) {
               skipped.push({ boxId: box.boxId, reason: "child_thread_active" });
-              continue;
+              return;
             }
           }
-          const outcome = yield* stopBox(box.boxId, {
-            closeIdlePtys: true,
-            idleBeforeMs: nowMs - idleMs,
-            ...(checkThreadActive !== null ? { isThreadActive: checkThreadActive } : {}),
-          }).pipe(Effect.orElseSucceed(() => ({ ok: false, reason: "stop_error" }) as const));
+          const outcome = yield* stopSlots
+            .withPermit(
+              stopBox(box.boxId, {
+                closeIdlePtys: true,
+                idleBeforeMs: nowMs - idleMs,
+                ...(checkThreadActive !== null ? { isThreadActive: checkThreadActive } : {}),
+              }),
+            )
+            .pipe(Effect.orElseSucceed(() => ({ ok: false, reason: "stop_error" }) as const));
           if (outcome.ok) {
             const afterStop = yield* getBoxById(box.boxId);
             if (afterStop?.state === "hibernated") hibernated.push(box.boxId);
@@ -8034,17 +8143,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           const stoppedMeta = parseSessionMetadataJson(box.sessionMetadataJson);
           const needsHomePull = box.instanceId !== null && stoppedMeta.homeFoldersCopied !== true;
           const pullBackedOff = needsHomePull && isHomePullBackedOff(box.boxId, nowMs);
-          const askedAwsRecently =
-            nowMs - (awsSaidStoppedAtMs.get(box.boxId) ?? -Infinity) <
-            STOPPED_BOX_LOOKUP_INTERVAL_MS;
           let ghostHandled = false;
-          if (
-            box.instanceId !== null &&
-            !askedAwsRecently &&
-            (stoppedMeta.needsOnDemandMigration === true ||
-              box.pricingMode === "on-demand" ||
-              cfg.pricingMode === "on-demand")
-          ) {
+          if (shouldAskAws(box)) {
             const ghostAction = yield* withBoxLock(
               box.boxId,
               Effect.gen(function* () {
@@ -8058,26 +8158,33 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 ) {
                   return { kind: "none" as const };
                 }
-                const described = yield* Effect.tryPromise({
-                  try: () =>
-                    awsDriver.describe({ boxId: fresh.boxId, instanceId: fresh.instanceId! }),
-                  catch: (cause) =>
-                    new T4SessionBoxError({
-                      operation: "reap-describe",
-                      boxId: fresh.boxId,
-                      reason: cause instanceof Error ? cause.message : String(cause),
-                      cause,
-                    }),
-                }).pipe(
-                  Effect.tapError((cause) =>
-                    Effect.logWarning("t4 session box reap describe failed for stopped box", {
-                      boxId: fresh.boxId,
-                      instanceId: fresh.instanceId,
-                      cause,
-                    }),
-                  ),
-                  Effect.orElseSucceed(() => null),
-                );
+                // The answer for all boxes came before this lock. A machine that t4 changed since is
+                // asked about again in the next pass.
+                const described =
+                  machines !== null
+                    ? changedSinceLookup.has(fresh.boxId)
+                      ? null
+                      : (machines.get(fresh.instanceId) ?? null)
+                    : yield* Effect.tryPromise({
+                        try: () =>
+                          awsDriver.describe({ boxId: fresh.boxId, instanceId: fresh.instanceId! }),
+                        catch: (cause) =>
+                          new T4SessionBoxError({
+                            operation: "reap-describe",
+                            boxId: fresh.boxId,
+                            reason: cause instanceof Error ? cause.message : String(cause),
+                            cause,
+                          }),
+                      }).pipe(
+                        Effect.tapError((cause) =>
+                          Effect.logWarning("t4 session box reap describe failed for stopped box", {
+                            boxId: fresh.boxId,
+                            instanceId: fresh.instanceId,
+                            cause,
+                          }),
+                        ),
+                        Effect.orElseSucceed(() => null),
+                      );
                 const ec2State = described?.state.trim().toLowerCase() ?? "";
                 if (ec2State === "stopped" && isAwsSpotInstance(described)) {
                   const safety = verifySnapshotSafeForHibernation(fresh);
@@ -8214,10 +8321,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               ghostHandled = true;
             }
           }
-          if (ghostHandled) continue;
+          if (ghostHandled) return;
 
           const stoppedMs = box.stoppedAt ? Date.parse(box.stoppedAt) : Date.parse(box.updatedAt);
-          if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) continue;
+          if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) return;
           const snapshotSafety = verifySnapshotSafeForHibernation(box);
           if (needsHomePull && snapshotSafety.safe) {
             if (!pullBackedOff) yield* startStoppedPull(box.boxId);
@@ -8225,7 +8332,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               boxId: box.boxId,
               reason: pullBackedOff ? "private_pull_backoff" : "private_pull_started",
             });
-            continue;
+            return;
           }
           // Another try cannot make an oversized worktree smaller, so that one waits for its thread.
           if (
@@ -8234,13 +8341,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             snapshotSafety.reason !== "snapshot_too_large"
           ) {
             if (!isHomePullBackedOff(box.boxId, nowMs)) {
-              yield* finishStoppedBoxInBackground(
-                box.boxId,
-                snapshotAndHibernateStoppedBox(box.boxId),
-              );
+              snapshotRetries.push(box.boxId);
             }
             skipped.push({ boxId: box.boxId, reason: snapshotSafety.reason });
-            continue;
+            return;
           }
           const outcome = yield* hibernateStoppedBox(box.boxId).pipe(
             Effect.orElseSucceed(() => ({ ok: false, reason: "hibernate_error" }) as const),
@@ -8262,115 +8366,269 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               .pipe(Effect.ignore);
           }
         }
+      });
+      yield* Effect.forEach(all, sweepBox, { concurrency: stopConcurrency, discard: true });
+      for (const boxId of snapshotRetries) {
+        yield* finishStoppedBoxInBackground(boxId, snapshotAndHibernateStoppedBox(boxId));
       }
 
       return { ok: true, stopped, hibernated, terminated, prunedSnapshots, skipped } as const;
     },
+    (pass) => reapLock.withPermit(pass),
   );
 
-  const tryClaimRunningSlot = Effect.fn("T4SessionBoxManager.tryClaimRunningSlot")(function* (
-    boxId: string,
-    fromWaitQueue: boolean,
-  ) {
-    return yield* slotClaimLock.withPermit(
+  const leaveSlotQueue = (waiter: SlotWaiter) => {
+    const index = slotWaiters.indexOf(waiter);
+    if (index >= 0) slotWaiters.splice(index, 1);
+  };
+
+  /**
+   * The boxes that hold one of the `maxRunning` places: the ones with a machine, and the ones this
+   * T3 is starting. A row without a machine holds none, or a session that gave up would keep its
+   * place forever. Null when the rows cannot be read: then nobody gets a place.
+   */
+  const boxesInRunningSlots = store.listByState(["running", "provisioning"]).pipe(
+    Effect.map((rows) => {
+      const held = new Set(activeProvisioningSlotCounts.keys());
+      for (const row of rows) {
+        if (row.state === "running" || row.instanceId !== null) held.add(row.boxId);
+      }
+      return held;
+    }),
+    Effect.tapError((cause) =>
+      Effect.logWarning("t4 session box places could not be counted", { cause }),
+    ),
+    Effect.orElseSucceed(() => null),
+  );
+
+  let awsFull: { readonly places: number; readonly retryAtMs: number } | null = null;
+  const runningPlaces = () => {
+    const { maxRunning } = getConfig();
+    const nowMs = performance.now();
+    if (awsFull !== null && nowMs >= awsFull.retryAtMs) {
+      awsFull = {
+        places: awsFull.places + AWS_FULL_RETRY_BOXES,
+        retryAtMs: nowMs + AWS_FULL_RETRY_MS,
+      };
+    }
+    if (awsFull !== null && awsFull.places >= maxRunning) awsFull = null;
+    return awsFull?.places ?? maxRunning;
+  };
+
+  const holdRunningSlot = (boxId: string) =>
+    activeProvisioningSlotCounts.set(boxId, (activeProvisioningSlotCounts.get(boxId) ?? 0) + 1);
+
+  const releaseRunningSlot = (boxId: string) => {
+    const left = (activeProvisioningSlotCounts.get(boxId) ?? 1) - 1;
+    if (left <= 0) activeProvisioningSlotCounts.delete(boxId);
+    else activeProvisioningSlotCounts.set(boxId, left);
+  };
+
+  /** For a wake that finds under its box lock that it needs a place. Never ahead of the queue. */
+  const tryClaimRunningSlot = (boxId: string) =>
+    slotClaimLock.withPermit(
       Effect.gen(function* () {
-        const cfg = getConfig();
-        const occupiedRows = yield* store
-          .listByState(["running", "provisioning"])
-          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
-        const occupiedIds = new Set<string>();
-        for (const row of occupiedRows) {
-          if (row.boxId === boxId) continue;
-          if (row.state === "running") {
-            occupiedIds.add(row.boxId);
-          } else if (
-            (activeProvisioningSlotCounts.get(row.boxId) ?? 0) > 0 ||
-            row.instanceId !== null ||
-            (slotWaitingBoxCounts.get(row.boxId) ?? 0) === 0
-          ) {
-            occupiedIds.add(row.boxId);
-          }
+        const held = yield* boxesInRunningSlots;
+        if (held === null) return false;
+        if (!held.has(boxId) && (slotWaiters.length > 0 || held.size >= runningPlaces())) {
+          return false;
         }
-        for (const [id, refs] of activeProvisioningSlotCounts) {
-          if (refs > 0 && id !== boxId) occupiedIds.add(id);
-        }
-        if (occupiedIds.size < cfg.maxRunning) {
-          if (fromWaitQueue) {
-            const nextWait = (slotWaitingBoxCounts.get(boxId) ?? 1) - 1;
-            if (nextWait <= 0) slotWaitingBoxCounts.delete(boxId);
-            else slotWaitingBoxCounts.set(boxId, nextWait);
-          }
-          activeProvisioningSlotCounts.set(
-            boxId,
-            (activeProvisioningSlotCounts.get(boxId) ?? 0) + 1,
-          );
-          return {
-            claimed: true as const,
-            count: occupiedIds.size,
-            maxRunning: cfg.maxRunning,
-          };
-        }
-        return {
-          claimed: false as const,
-          count: occupiedIds.size,
-          maxRunning: cfg.maxRunning,
-        };
+        holdRunningSlot(boxId);
+        return true;
       }),
     );
+
+  /** Gives free places to the boxes that waited longest, and returns how many places are held. */
+  const handOutRunningSlots = slotClaimLock.withPermit(
+    Effect.gen(function* () {
+      const held = yield* boxesInRunningSlots;
+      if (held === null) return null;
+      for (const waiter of slotWaiters.slice()) {
+        // A box whose machine is being replaced already has its place.
+        if (!held.has(waiter.boxId) && held.size >= runningPlaces()) continue;
+        leaveSlotQueue(waiter);
+        held.add(waiter.boxId);
+        holdRunningSlot(waiter.boxId);
+        const waitedMs = Math.round(performance.now() - waiter.sinceMs);
+        if (waitedMs >= slotPollIntervalMs) {
+          yield* Effect.logInfo("t4 session box got a place", {
+            boxId: waiter.boxId,
+            waitedMs,
+            waiting: slotWaiters.length,
+          });
+        }
+        yield* Deferred.succeed(waiter.place, undefined);
+      }
+      return held.size;
+    }),
+  );
+
+  /** AWS refused the box's machine: until it allows more, a place comes free only when a box stops. */
+  const giveBackRefusedSlot = (boxId: string) =>
+    slotClaimLock.withPermit(
+      Effect.gen(function* () {
+        releaseRunningSlot(boxId);
+        const held = yield* boxesInRunningSlots;
+        if (held === null) return;
+        held.delete(boxId);
+        awsFull = { places: held.size, retryAtMs: performance.now() + AWS_FULL_RETRY_MS };
+        yield* Effect.logWarning("t4 session box: AWS allows no more machines now", {
+          boxId,
+          running: held.size,
+          maxRunning: getConfig().maxRunning,
+        });
+      }),
+    );
+
+  const slotGaveUpError = (boxId: string) =>
+    new T4SessionBoxError({
+      operation: "wait-slot",
+      boxId,
+      reason: `maxRunning cap (${getConfig().maxRunning}) reached and no idle box freed in time`,
+    });
+
+  /** Callers past their minute give up. A box nobody waits for any more leaves the queue. */
+  const dropSlotWaiters = Effect.gen(function* () {
+    const nowMs = performance.now();
+    for (const waiter of slotWaiters.slice()) {
+      for (const caller of waiter.entry.callers) {
+        if (caller.waitUntilFree) continue;
+        if (nowMs - Math.max(caller.sinceMs, waiter.sinceMs) < slotWaitTimeoutMs) continue;
+        waiter.entry.callers.delete(caller);
+        yield* Deferred.fail(caller.gaveUp, slotGaveUpError(waiter.boxId));
+      }
+      if (waiter.entry.callers.size > 0 || !slotWaiters.includes(waiter)) continue;
+      // In one step, so a caller that comes now starts a wake of its own.
+      leaveSlotQueue(waiter);
+      if (inFlightWakes.get(waiter.boxId) === waiter.entry) inFlightWakes.delete(waiter.boxId);
+      yield* Deferred.fail(waiter.place, slotGaveUpError(waiter.boxId));
+    }
+  });
+
+  /** In real time: a place has to come as fast when the clock of a test stands still. */
+  const slotPollPause = Effect.promise(() => NodeTimersPromises.setTimeout(slotPollIntervalMs));
+
+  const queueStops = new Set<string>();
+  const queueStopTriedAtMs = new Map<string, number>();
+
+  /**
+   * Stops a box without work before its idle time is over. Every check of a normal stop holds, and
+   * an open terminal keeps the box too. The agent of a finished turn stays open for a while and would
+   * keep the box, so T3 closes it first, when the box has nothing else to do.
+   */
+  const stopIdleBoxForSlotQueue = Effect.fn("T4SessionBoxManager.stopIdleBoxForSlotQueue")(
+    function* (box: T4SessionBoxRow, idleBeforeMs: number) {
+      if ((activeRefCounts.get(box.boxId) ?? 0) > 0) {
+        const target = buildTarget(box);
+        if (target === null) return { ok: false, reason: "no_address" } as const;
+        if (yield* isAnyBoxThreadActive(box)) {
+          return { ok: false, reason: "thread_active" } as const;
+        }
+        const work = yield* askBoxWork(box, target);
+        if (work !== null) return { ok: false, reason: work } as const;
+        yield* closeIdleAgents(box.boxId);
+        // Its process ends a moment after T3 let go of it.
+        for (let round = 0; round < 10 && (activeRefCounts.get(box.boxId) ?? 0) > 0; round += 1) {
+          yield* slotPollPause;
+        }
+      }
+      return yield* stopBox(box.boxId, { idleBeforeMs });
+    },
+  );
+
+  /** While sessions wait, stops the boxes that were idle longest: as many as are missing, 8 at once. */
+  const stopIdleBoxesForSlotQueue = Effect.gen(function* () {
+    const missing = Math.min(slotWaiters.length, stopConcurrency) - stoppingBoxes.size;
+    const wanted = missing - [...queueStops].filter((boxId) => !stoppingBoxes.has(boxId)).length;
+    if (wanted <= 0) return;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const idleBeforeMs = nowMs - Math.min(QUEUE_STOP_IDLE_MS, getConfig().idleMinutes * 60_000);
+    const triedBeforeMs = performance.now() - QUEUE_STOP_RETRY_MS;
+    for (const [boxId, triedAtMs] of queueStopTriedAtMs) {
+      if (triedAtMs <= triedBeforeMs) queueStopTriedAtMs.delete(boxId);
+    }
+    const idle = (yield* store.listByState(["running"]))
+      .filter(
+        ({ boxId, lastActiveAt }) =>
+          Date.parse(lastActiveAt) <= idleBeforeMs &&
+          !stoppingBoxes.has(boxId) &&
+          !queueStops.has(boxId) &&
+          !wakingBoxCounts.has(boxId) &&
+          !activePtysByBox.has(boxId) &&
+          !queueStopTriedAtMs.has(boxId),
+      )
+      .toSorted((a, b) => a.lastActiveAt.localeCompare(b.lastActiveAt));
+    for (const box of idle.slice(0, wanted)) {
+      queueStops.add(box.boxId);
+      queueStopTriedAtMs.set(box.boxId, performance.now());
+      yield* stopSlots.withPermit(stopIdleBoxForSlotQueue(box, idleBeforeMs)).pipe(
+        Effect.tap((outcome) =>
+          Effect.logInfo("t4 session box asked to stop for a waiting session", {
+            boxId: box.boxId,
+            threadId: box.threadId,
+            idleMinutes: Math.floor((nowMs - Date.parse(box.lastActiveAt)) / 60_000),
+            stopped: outcome.ok,
+            ...(outcome.ok ? {} : { reason: outcome.reason }),
+          }),
+        ),
+        Effect.ensuring(Effect.sync(() => queueStops.delete(box.boxId))),
+        Effect.ignoreCause({ log: true }),
+        Effect.forkIn(managerScope),
+      );
+    }
+  });
+
+  const keepSlotQueue = Effect.gen(function* () {
+    while (true) {
+      yield* dropSlotWaiters.pipe(
+        Effect.andThen(handOutRunningSlots),
+        Effect.andThen(stopIdleBoxesForSlotQueue),
+        Effect.ignoreCause({ log: true }),
+      );
+      // Read and cleared in one step: a box that queues after this starts a new keeper.
+      if (slotWaiters.length === 0) {
+        slotKeeperRunning = false;
+        return;
+      }
+      yield* slotPollPause;
+    }
   });
 
   const waitForRunningSlot = Effect.fn("T4SessionBoxManager.waitForRunningSlot")(function* (
     boxId: string,
-    onStatus?: (status: string) => Effect.Effect<void>,
+    entry: InFlightWake,
+    refusedByAws: boolean,
+    onStatus: (status: string) => Effect.Effect<void>,
   ) {
-    const startClockMs = yield* Clock.currentTimeMillis;
-    const startWallMs = performance.now();
-    let inWaitQueue = true;
-    slotWaitingBoxCounts.set(boxId, (slotWaitingBoxCounts.get(boxId) ?? 0) + 1);
-
-    const leaveWaitQueue = Effect.sync(() => {
-      if (!inWaitQueue) return;
-      inWaitQueue = false;
-      const next = (slotWaitingBoxCounts.get(boxId) ?? 1) - 1;
-      if (next <= 0) slotWaitingBoxCounts.delete(boxId);
-      else slotWaitingBoxCounts.set(boxId, next);
-    });
-
-    return yield* Effect.gen(function* () {
-      let swept = false;
-      while (true) {
-        const attempt = yield* tryClaimRunningSlot(boxId, true);
-        if (attempt.claimed) {
-          inWaitQueue = false;
-          return;
-        }
-        const msg = `Waiting for a free session box slot (${attempt.count}/${attempt.maxRunning} running)`;
+    const waiter: SlotWaiter = {
+      boxId,
+      entry,
+      sinceMs: performance.now(),
+      place: yield* Deferred.make<void, T4SessionBoxError>(),
+    };
+    // Refused after its turn came, so it is next again.
+    if (refusedByAws) slotWaiters.unshift(waiter);
+    else slotWaiters.push(waiter);
+    yield* Effect.gen(function* () {
+      const held = yield* handOutRunningSlots;
+      if (!Deferred.isDoneUnsafe(waiter.place)) {
+        const maxRunning = runningPlaces();
         yield* Effect.logInfo("t4 session box at maxRunning cap", {
           boxId,
-          running: attempt.count,
-          maxRunning: attempt.maxRunning,
+          running: held,
+          maxRunning,
+          waiting: slotWaiters.length,
         });
-        if (onStatus) yield* onStatus(msg);
-        if (!swept) {
-          swept = true;
-          yield* reap({ excludeBoxIds: new Set([boxId]) });
-          continue;
+        yield* onStatus(
+          `Waiting for a free session box slot (${held ?? "?"}/${maxRunning} running)`,
+        );
+        if (!slotKeeperRunning) {
+          slotKeeperRunning = true;
+          yield* keepSlotQueue.pipe(Effect.forkIn(managerScope));
         }
-        const nowClockMs = yield* Clock.currentTimeMillis;
-        if (
-          nowClockMs - startClockMs >= slotWaitTimeoutMs ||
-          performance.now() - startWallMs >= slotWaitTimeoutMs
-        ) {
-          return yield* new T4SessionBoxError({
-            operation: "wait-slot",
-            boxId,
-            reason: `maxRunning cap (${attempt.maxRunning}) reached and no idle box freed in time`,
-          });
-        }
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, slotPollIntervalMs)));
-        yield* reap({ excludeBoxIds: new Set([boxId]) });
       }
-    }).pipe(Effect.ensuring(leaveWaitQueue));
+      yield* Deferred.await(waiter.place);
+    }).pipe(Effect.ensuring(Effect.sync(() => leaveSlotQueue(waiter))));
   });
 
   /**
@@ -9520,6 +9778,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   ): Effect.Effect<ReadySessionBox, T4SessionBoxError> => {
     const boxId = initial.boxId;
     let claimedSlot = false;
+    let refusedByAws = false;
     let guardsAcquired = false;
 
     const acquireWakeGuards = Effect.sync(() => {
@@ -9547,9 +9806,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
       if (claimedSlot) {
         claimedSlot = false;
-        const nextSlot = (activeProvisioningSlotCounts.get(boxId) ?? 1) - 1;
-        if (nextSlot <= 0) activeProvisioningSlotCounts.delete(boxId);
-        else activeProvisioningSlotCounts.set(boxId, nextSlot);
+        releaseRunningSlot(boxId);
       }
     });
 
@@ -9587,7 +9844,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
         // Acquire a running slot BEFORE holding withBoxLock so reap() never deadlocks (B1).
         if (preBox.state !== "running" && !claimedSlot) {
-          yield* waitForRunningSlot(preBox.boxId, emitStatus);
+          yield* waitForRunningSlot(preBox.boxId, entry, refusedByAws, emitStatus);
           claimedSlot = true;
         }
 
@@ -9852,12 +10109,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               }
             }
 
-            if (!claimedSlot && box.state !== "running") {
-              const claim = yield* tryClaimRunningSlot(box.boxId, false);
-              if (!claim.claimed) {
-                return { kind: "retry-slot" as const };
-              }
+            if (!claimedSlot && (runningNeedsStart || runningNeedsFreshLaunch)) {
+              // It had a place as a running box, and keeps it while its machine is replaced.
+              holdRunningSlot(boxId);
               claimedSlot = true;
+            }
+            if (!claimedSlot && box.state !== "running") {
+              claimedSlot = yield* tryClaimRunningSlot(box.boxId);
+              if (!claimedSlot) return { kind: "retry-slot" as const };
             }
 
             const cfg = getConfig();
@@ -11055,10 +11314,23 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               ),
             );
           }),
+        ).pipe(
+          Effect.catchIf(
+            (err) =>
+              claimedSlot &&
+              AWS_FULL_RE.test(err.reason) &&
+              [...entry.callers].some((caller) => caller.waitUntilFree),
+            () => Effect.succeed({ kind: "refused-by-aws" as const }),
+          ),
         );
 
         if (attempt.kind === "ready") {
           return attempt.value;
+        }
+        if (attempt.kind === "refused-by-aws") {
+          refusedByAws = true;
+          claimedSlot = false;
+          yield* giveBackRefusedSlot(boxId);
         }
       }
     }).pipe(
@@ -11080,14 +11352,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       readonly onStatus?: ((status: string) => Effect.Effect<void>) | undefined;
       readonly runningRecovery: RunningRecoveryHint | null;
       readonly onlyIfRunning: boolean;
+      readonly waitUntilFree?: boolean | undefined;
     },
   ): Effect.Effect<ReadySessionBox, T4SessionBoxError> => {
     const boxId = initial.boxId;
     const shouldTouch = opts.touchActivity;
     return Effect.acquireUseRelease(
       Effect.gen(function* () {
+        const caller: WakeCaller = {
+          waitUntilFree: opts.waitUntilFree === true,
+          sinceMs: performance.now(),
+          gaveUp: Deferred.makeUnsafe<never, T4SessionBoxError>(),
+        };
         const existing = inFlightWakes.get(boxId);
         if (existing !== undefined) {
+          existing.callers.add(caller);
           if (opts.onStatus !== undefined) {
             existing.statusListeners.add(opts.onStatus);
           }
@@ -11104,11 +11383,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               activityWakingBoxCounts.set(boxId, (activityWakingBoxCounts.get(boxId) ?? 0) + 1);
             }
           }
-          return { entry: existing, listener: opts.onStatus };
+          return { entry: existing, caller, listener: opts.onStatus };
         }
 
         const created: InFlightWake = {
           deferred: Deferred.makeUnsafe<ReadySessionBox, T4SessionBoxError>(),
+          callers: new Set([caller]),
           statusListeners: new Set(),
           touchesActivity: shouldTouch,
           touchedActivity: false,
@@ -11149,11 +11429,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             );
           }
         }
-        return { entry: created, listener: opts.onStatus };
+        return { entry: created, caller, listener: opts.onStatus };
       }),
       (handle) =>
         Effect.gen(function* () {
-          const ready = yield* Deferred.await(handle.entry.deferred);
+          const outsideLane = yield* OutsideEffectLane;
+          const ready = yield* outsideLane(
+            Effect.raceFirst(
+              Deferred.await(handle.entry.deferred),
+              Deferred.await(handle.caller.gaveUp),
+            ),
+          );
           if (shouldTouch && !handle.entry.touchedActivity) {
             yield* touchActivity(ready.box.boxId);
             const refreshed = (yield* getBoxById(ready.box.boxId)) ?? ready.box;
@@ -11163,6 +11449,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }),
       (handle) =>
         Effect.sync(() => {
+          handle.entry.callers.delete(handle.caller);
           if (handle.listener !== undefined) {
             handle.entry.statusListeners.delete(handle.listener);
           }
@@ -11178,6 +11465,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       readonly observedGeneration?: number;
       readonly onStatus?: ((status: string) => Effect.Effect<void>) | undefined;
       readonly onlyIfRunning?: boolean;
+      readonly waitUntilFree?: boolean | undefined;
     },
   ): Effect.fn.Return<ReadySessionBox, T4SessionBoxError> {
     const observedGeneration =
@@ -11189,6 +11477,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       onStatus: opts?.onStatus,
       runningRecovery: { kind: "rebootstrap", observedGeneration },
       onlyIfRunning,
+      waitUntilFree: opts?.waitUntilFree,
     });
     // If we joined a prior wake that completed before our observed reboot, run one fresh re-bootstrap.
     const currentGen = verifiedBootstrapByBox.get(box.boxId)?.generation ?? 0;
@@ -11200,6 +11489,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           onStatus: opts?.onStatus,
           runningRecovery: { kind: "rebootstrap", observedGeneration },
           onlyIfRunning,
+          waitUntilFree: opts?.waitUntilFree,
         });
       }
     }
@@ -11458,6 +11748,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               observedGeneration: prev?.generation ?? 0,
               onStatus: opts?.onStatus,
               onlyIfRunning: false,
+              waitUntilFree: opts?.waitUntilFree,
             });
           }
         } else {
@@ -11483,6 +11774,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       onStatus: opts?.onStatus,
       runningRecovery,
       onlyIfRunning: false,
+      waitUntilFree: opts?.waitUntilFree,
     });
   });
 
@@ -11548,7 +11840,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           }),
       ),
     );
-    return yield* ensureBoxReady(boxId);
+    return yield* ensureBoxReady(boxId, { waitUntilFree: true });
   });
 
   const isStrictlyInsideDir = (parentDir: string, candidatePath: string): boolean => {
@@ -13817,7 +14109,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           (yield* getBoxForThread(threadId)) ??
           (worktreePath ? yield* getBoxForPath(worktreePath) : null);
         if (box === null || box.state === "terminated") return mapped;
-        const ready = yield* ensureBoxReady(box.boxId).pipe(
+        const ready = yield* ensureBoxReady(box.boxId, { waitUntilFree: true }).pipe(
           Effect.tapError((cause) =>
             Effect.logWarning("t4 session box stageInboundAttachments failed to ready box", {
               boxId: box.boxId,
@@ -13910,7 +14202,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (files.length === 0) {
           return empty;
         }
-        const readyOutcome = yield* ensureBoxReady(box.boxId).pipe(
+        const readyOutcome = yield* ensureBoxReady(box.boxId, { waitUntilFree: true }).pipe(
           Effect.map((ready) => ({ ok: true as const, ready })),
           Effect.catch((cause) =>
             Effect.logWarning("t4 session box stageReferencedArtifacts failed to ready box", {
@@ -14214,7 +14506,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
         const wakeIfStopped = opts?.wakeIfStopped !== false;
         const readyOutcome = wakeIfStopped
-          ? yield* ensureBoxReady(box.boxId).pipe(
+          ? yield* ensureBoxReady(box.boxId, { waitUntilFree: true }).pipe(
               Effect.map((ready) => ({ ok: true as const, ready })),
               Effect.catch((cause) =>
                 Effect.logWarning("t4 session box stageSecretFilesForThread failed to ready box", {
@@ -14764,6 +15056,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     markWorkingBoxes,
     setSessionMetadata,
     setThreadActivityChecker,
+    setIdleAgentCloser,
     updateCachedGitStatus,
     getCachedGitStatus,
     withActiveRef,

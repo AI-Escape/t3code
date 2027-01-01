@@ -2324,16 +2324,18 @@ export const openCodexAppServerClient: (
       folder: input.runtimePolicy.cwd,
     });
     if (matchedBox !== null) {
-      const ready = yield* sessionBoxesOpt.value.ensureBoxReady(matchedBox.boxId).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderAdapter.ProviderAdapterOpenSessionError({
-              driver: CODEX_PROVIDER,
-              providerSessionId: input.providerSessionId,
-              cause,
-            }),
-        ),
-      );
+      const ready = yield* sessionBoxesOpt.value
+        .ensureBoxReady(matchedBox.boxId, { waitUntilFree: true })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: CODEX_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
       const acctKey = codexAccountFromSessionId(input.providerSessionId);
       const remoteCodexHome = input.settings.homePath?.startsWith("/run/t4-secrets/")
         ? input.settings.homePath

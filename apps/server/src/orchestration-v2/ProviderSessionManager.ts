@@ -364,6 +364,12 @@ export interface ProviderSessionManagerV2Shape {
     readonly detail?: string;
   }) => Effect.Effect<boolean, ProviderSessionManagerV2Error>;
   /**
+   * t4 fork (AI-844): closes the idle agents on a Session Box now instead of after the idle
+   * timeout, so the box can stop for a session that waits for one. An agent with a turn or other
+   * work, and one that could not take up its conversation again, stays.
+   */
+  readonly releaseIdleOnBox: (boxId: string) => Effect.Effect<void>;
+  /**
    * Other threads with a run or background work on this session's shared process; empty when
    * it serves one thread.
    */
@@ -799,6 +805,9 @@ export const layerWithOptions = (
         const loaded = entry.loadedProviderThreadKeyByThread.get(pending.threadId);
         return loaded !== undefined && isLoadKeyFor(loaded, pending.providerThread);
       };
+      const canResumeLater = (runtime: ProviderAdapter.ProviderAdapterSessionRuntime) =>
+        runtime.canResumeAfterRestart ??
+        runtime.providerSession.capabilities.turns.supportsNativeResume === true;
       const checkWhenIdle = Effect.fnUntraced(function* (
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
         check: Effect.Effect<void | "retry">,
@@ -806,9 +815,7 @@ export const layerWithOptions = (
         requestIdleRelease?: Deferred.Deferred<void>,
       ) {
         const override = options.idleTimeoutMs ?? runtime.idleTimeoutMs;
-        const canResume =
-          runtime.canResumeAfterRestart ??
-          runtime.providerSession.capabilities.turns.supportsNativeResume === true;
+        const canResume = canResumeLater(runtime);
         const timeout = Math.max(
           1,
           override ?? (canResume ? DEFAULT_IDLE_TIMEOUT_MS : NO_RESUME_IDLE_TIMEOUT_MS),
@@ -2047,6 +2054,8 @@ export const layerWithOptions = (
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
           readonly idleFiber: Fiber.Fiber<unknown, unknown>;
+          /** Before the idle timeout, pending work keeps the session without starting its pin budget. */
+          readonly early?: boolean;
         }): Effect.fn.Return<void | "retry"> {
           const current = yield* Ref.get(sessions);
           const key = sessionKey(input.providerSessionId);
@@ -2088,6 +2097,7 @@ export const layerWithOptions = (
               ),
             );
           if (hasPendingWork) {
+            if (input.early === true) return;
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
             // Closing the process would kill work that ends with it, so only cap pins it would survive.
@@ -3824,16 +3834,18 @@ export const layerWithOptions = (
                 T4SessionBoxManager.T4SessionBoxManager,
               );
               if (Option.isSome(sessionBoxesOpt) && targetRemoteBoxId !== null) {
-                yield* sessionBoxesOpt.value.ensureBoxReady(targetRemoteBoxId).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new ProviderSessionOpenError({
-                        instanceId: input.modelSelection.instanceId,
-                        providerSessionId: input.providerSessionId,
-                        cause,
-                      }),
-                  ),
-                );
+                yield* sessionBoxesOpt.value
+                  .ensureBoxReady(targetRemoteBoxId, { waitUntilFree: true })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
+                    ),
+                  );
               }
               if (cwd !== null && targetRemoteBoxId === null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
@@ -4237,6 +4249,18 @@ export const layerWithOptions = (
           // The stopped turn's markBusy cancelled the idle timer and its markIdle may never come.
           if (!released) yield* scheduleIdleReleaseInternal(input.providerSessionId);
           return released;
+        }),
+        releaseIdleOnBox: Effect.fn("ProviderSessionManager.releaseIdleOnBox")(function* (boxId) {
+          for (const { remoteSessionBoxId, runtime, idleFiber } of (yield* Ref.get(
+            sessions,
+          )).values()) {
+            if (remoteSessionBoxId !== boxId || idleFiber === null) continue;
+            if (!canResumeLater(runtime)) continue;
+            const { providerSessionId } = runtime;
+            yield* releaseIfStillIdle({ providerSessionId, idleFiber, early: true });
+            const left = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+            if (left?.runtime !== runtime) yield* cancelIdleFiber(idleFiber);
+          }
         }),
         otherWorkingThreads: Effect.fn("ProviderSessionManager.otherWorkingThreads")(
           function* (input) {
