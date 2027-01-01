@@ -361,6 +361,7 @@ describe("Spec: Hung T3 tools (AI-865)", () => {
     }).pipe(
       Effect.provide(
         T4Delivery.layer.pipe(
+          Layer.provideMerge(T4PlanBriefGate.layer),
           Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
           Layer.provideMerge(
             Layer.succeed(T4Config.T4ServerConfig, {
@@ -368,7 +369,6 @@ describe("Spec: Hung T3 tools (AI-865)", () => {
               stallRecovery: { enabled: true, silenceMinutes: 15, repeatHours: 6 },
             }),
           ),
-          Layer.provideMerge(T4PlanBriefGate.layer),
           Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
           Layer.orDie,
         ),

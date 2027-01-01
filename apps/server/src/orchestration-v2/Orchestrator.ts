@@ -20912,6 +20912,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return;
         }
 
+        yield* planBriefHold.forgetMark(threadId, held.runtimeRequest.id);
         yield* Effect.logWarning("t4: stopped Plan brief repair loop after repeated failures", {
           threadId,
           runId: asking.id,

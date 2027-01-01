@@ -5493,7 +5493,7 @@ exit 0
           stubProcessRunner,
           stubServerConfig,
           layerNode,
-          T4PlanBriefGate.layer,
+          T4PlanBriefGate.layer.pipe(Layer.provide(t4StoreLayer)),
           Layer.succeed(Clock.Clock, clock),
         );
         const fullLayer = Layer.merge(deps, T4Jobs.layer.pipe(Layer.provide(deps)));
@@ -6452,7 +6452,7 @@ exit 0
           stubProcessRunner,
           stubServerConfig,
           layerNode,
-          T4PlanBriefGate.layer,
+          T4PlanBriefGate.layer.pipe(Layer.provide(t4StoreLayer)),
           Layer.succeed(Clock.Clock, clock),
         );
         const fullLayer = Layer.merge(deps, T4Jobs.layer.pipe(Layer.provide(deps)));
