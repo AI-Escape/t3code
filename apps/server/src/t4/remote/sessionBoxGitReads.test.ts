@@ -141,17 +141,22 @@ const makeBoxes = Effect.fn("makeBoxes")(function* (boxes: ReadonlyArray<"health
     worktreesDir: NodePath.join(server, "worktrees"),
   };
   const starts: Array<string> = [];
+  /** What the cloud says about the machines. */
+  const machines: { state: "running" | "stopped" } = { state: "running" };
   const layerBoxes = T4SessionBoxManager.layerWithOptions({
     config: () => config,
     awsDriver: {
-      launch: async (input) => ({ instanceId: `i-${input.boxId}`, privateIp: "127.0.0.1" }),
+      launch: async (input) => {
+        starts.push(input.boxId);
+        return { instanceId: `i-${input.boxId}`, privateIp: "127.0.0.1" };
+      },
       start: async (input) => {
         starts.push(input.boxId);
         return { instanceId: input.instanceId, privateIp: "127.0.0.1" };
       },
       stop: async () => {},
       terminate: async () => {},
-      describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+      describe: async () => ({ state: machines.state, privateIp: "127.0.0.1" }),
     },
     homeDir,
     healthPollIntervalMs: 20,
@@ -204,7 +209,7 @@ const makeBoxes = Effect.fn("makeBoxes")(function* (boxes: ReadonlyArray<"health
     ),
     NodeServices.layer,
   ).pipe(Layer.provideMerge(layerBoxes));
-  return { tmp, git, serverRepo, boxes: made, starts, register, layer };
+  return { tmp, git, serverRepo, boxes: made, machines, starts, register, layer };
 });
 
 const unused = () => Effect.die(new Error("A status refresh does not need this"));
@@ -387,8 +392,10 @@ it.live("the refresh after a turn reads a box in few trips and shows what its fo
 
       write("b.txt", "two\n");
       write("a.txt", "changed\n");
-      git("add", "b.txt");
-      assert.include(yield* check("files changed", 4), "b.txt");
+      write("new dir.txt", "three\n");
+      // New files are first learned here, then counted with one more call.
+      assert.include(yield* check("new files", 6), "b.txt");
+      yield* check("the same new files again", 4);
 
       git("add", ".");
       git("commit", "-q", "-m", "second");
@@ -426,24 +433,49 @@ it.live("the refresh after a turn reads a box in few trips and shows what its fo
   }).pipe(Effect.scoped),
 );
 
-it.live("a stopped box gets no call and stays off", () =>
+it.live("no status read starts a box, also when it has just stopped", () =>
   Effect.gen(function* () {
-    const world = yield* makeBoxes(["healthy"]);
-    const box = world.boxes[0]!;
+    const world = yield* makeBoxes(["healthy", "healthy"]);
+    const [box, stopsNow] = [world.boxes[0]!, world.boxes[1]!];
     yield* Effect.gen(function* () {
       yield* world.register;
       const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
       const status = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
-      yield* background(status.getStatus({ cwd: box.cwd }));
-      yield* status.refreshLocalStatus(box.cwd);
+      /** Every way in, as a browser tab, a finished turn and T3's own tools use them. */
+      const readAll = (cwd: string) =>
+        Effect.all(
+          [
+            Effect.ignore(status.getStatus({ cwd })),
+            Effect.ignore(status.refreshStatus(cwd)),
+            Effect.ignore(status.refreshStatus(cwd, { localOnly: true })),
+            Effect.ignore(status.refreshBranchStatus({ cwd })),
+            Effect.ignore(status.refreshLocalStatus(cwd)),
+            Effect.ignore(status.refreshPullRequestStatus(cwd)),
+            Effect.ignore(status.refreshAfterCheckout(cwd)),
+            Effect.ignore(background(driver.statusDetails(cwd))),
+          ],
+          { discard: true },
+        );
+      yield* readAll(box.cwd);
+      yield* readAll(stopsNow.cwd);
+      assert.isAbove(stopsNow.agent.state.spawns.length, 0);
+
       yield* store.updateBox(box.boxId, { state: "stopped", updatedAt: NOW });
       const before = box.agent.state.spawns.length;
-      assert.equal((yield* status.refreshLocalStatus(box.cwd)).refName, box.branch);
-      yield* Effect.ignore(status.refreshPullRequestStatus(box.cwd));
+      yield* readAll(box.cwd);
       assert.equal(box.agent.state.spawns.length, before);
+      assert.equal((yield* status.refreshStatus(box.cwd)).refName, box.branch);
+
+      // Its record still says that it runs, as in the moments before T3 notices.
+      world.machines.state = "stopped";
+      yield* Effect.promise(() => stopsNow.agent.close());
+      yield* readAll(stopsNow.cwd);
+
+      for (const { boxId } of world.boxes) {
+        assert.equal((yield* store.getByBoxId(boxId))?.lastActiveAt, NOW);
+      }
       assert.deepEqual(world.starts, []);
-      const row = yield* store.getByBoxId(box.boxId);
-      assert.deepEqual([row?.state, row?.lastActiveAt], ["stopped", NOW]);
     }).pipe(
       Effect.scoped,
       Effect.provide(makeStatusLayer(world.tmp).pipe(Layer.provideMerge(world.layer))),
@@ -483,6 +515,123 @@ it.live("a branch that came meanwhile counts at once for whoever asks in the for
       assert.equal(yield* background(ahead), 1);
       world.git(box.onBox, "branch", "parent");
       assert.equal(yield* ahead, 0);
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("new files of a box count and show in its changes before they are added", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    const git = (...args: ReadonlyArray<string>) => world.git(box.onBox, ...args);
+    const write = (name: string, text: string) => {
+      NodeFS.mkdirSync(NodePath.dirname(NodePath.join(box.onBox, name)), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(box.onBox, name), text);
+    };
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const totals = (cwd: string) =>
+        Effect.map(
+          driver.statusDetailsLocal(cwd, { includeBranchChanges: true }),
+          (status) => status.branchChanges,
+        );
+      const newFile = 'new dir/it\'s "new" $HOME.txt';
+      const changes = (cwd: string, path?: string) =>
+        Effect.map(
+          driver.getReviewDiffPreview({
+            cwd,
+            ...(path === undefined
+              ? {}
+              : { file: { path, previousPath: null, sourceKind: "working-tree" as const } }),
+          }),
+          ({ sources }) =>
+            sources.map(({ kind, diff, files, truncated }) => ({
+              kind,
+              diff,
+              truncated,
+              files: files?.map((file) => [file.path, file.additions, file.deletions]),
+            })),
+        );
+      /** The same as the folder read right on its own disk. */
+      const check = Effect.fn("check")(function* (step: string) {
+        const seen = yield* changes(box.cwd);
+        assert.deepEqual(seen, yield* changes(box.onBox), step);
+        assert.deepEqual(yield* background(totals(box.cwd)), yield* totals(box.onBox), step);
+        return seen;
+      });
+
+      write("a.txt", "changed\n");
+      write(newFile, "one\ntwo\n");
+      write("-dash.txt", "three\n");
+      const seen = yield* check("new files");
+      assert.include(JSON.stringify(seen), "-dash.txt");
+      assert.deepEqual(yield* changes(box.cwd, newFile), yield* changes(box.onBox, newFile));
+      assert.equal((yield* changes(box.cwd, newFile))[0]?.files?.length, 1);
+
+      git("rm", "-q", "--cached", "a.txt");
+      git("init", "-q", "empty nested");
+      yield* check("a file deleted from git only, and a nested repository without a commit");
+
+      NodeFS.writeFileSync(NodePath.join(box.onBox, "huge.bin"), "");
+      NodeFS.truncateSync(NodePath.join(box.onBox, "huge.bin"), 300 * 1024 * 1024);
+      assert.isUndefined((yield* check("more than git may read"))[0]?.files);
+      NodeFS.rmSync(NodePath.join(box.onBox, "huge.bin"));
+
+      git("checkout", "-q", "--orphan", "fresh");
+      yield* check("no commit yet");
+
+      // Folders of earlier runs go, and one that may be in use stays.
+      const temp = (name: string, ageMinutes: number) => {
+        const folder = NodeFS.mkdtempSync(
+          NodePath.join(NodeOS.tmpdir(), `t3code-review-index-${name}-`),
+        );
+        const at = Date.parse(NOW) / 1_000;
+        if (ageMinutes > 0) NodeFS.utimesSync(folder, at, at);
+        return folder;
+      };
+      const [old, recent] = [temp("old", 20), temp("recent", 0)];
+      yield* changes(box.cwd);
+      assert.deepEqual([NodeFS.existsSync(old), NodeFS.existsSync(recent)], [false, true]);
+      NodeFS.rmSync(recent, { recursive: true });
+
+      // A box that cannot do it says so. "No new files" would hide them again.
+      writeProgram(box.bin, "mktemp", "exit 1");
+      assert.include((yield* Effect.flip(changes(box.cwd))).detail, "new files");
+      assert.isUndefined(yield* background(totals(box.cwd)));
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("the unchanged lines around an edit on a box can be shown", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      NodeFS.writeFileSync(NodePath.join(box.onBox, "a.txt"), "one\nmore\n");
+      NodeFS.writeFileSync(NodePath.join(world.tmp, "outside.txt"), "private\n");
+      NodeFS.symlinkSync(
+        NodePath.join(world.tmp, "outside.txt"),
+        NodePath.join(box.onBox, "link.txt"),
+      );
+      const contents = (path: string, changeType: "change" | "new") =>
+        driver.getReviewDiffFileContents({
+          cwd: box.cwd,
+          sourceKind: "working-tree",
+          changeType,
+          baseRef: "HEAD",
+          headRef: null,
+          oldPath: path,
+          newPath: path,
+        });
+      assert.deepEqual(yield* contents("a.txt", "change"), {
+        oldContents: "one\n",
+        newContents: "one\nmore\n",
+      });
+      assert.include((yield* Effect.flip(contents("link.txt", "new"))).detail, "outside");
+      assert.include((yield* Effect.flip(contents("gone.txt", "new"))).detail, "resolve");
     }).pipe(Effect.scoped, Effect.provide(world.layer));
   }).pipe(Effect.scoped),
 );

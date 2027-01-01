@@ -13,13 +13,17 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 
-/** This machine's disk says nothing about such a folder. */
-export const isOnSessionBox = Effect.fnUntraced(function* (cwd: string) {
+/** The box that holds a folder, or null for a folder on this machine. */
+export const sessionBoxOfFolder = Effect.fnUntraced(function* (cwd: string) {
   const boxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-  if (Option.isNone(boxes)) return false;
+  if (Option.isNone(boxes)) return null;
   const box = yield* boxes.value.getBoxForPath(cwd);
-  return box !== null && box.state !== "terminated";
+  return box !== null && box.state !== "terminated" ? { boxes: boxes.value, box } : null;
 });
+
+/** This machine's disk says nothing about such a folder. */
+export const isOnSessionBox = (cwd: string) =>
+  Effect.map(sessionBoxOfFolder(cwd), (folder) => folder !== null);
 
 const FOREGROUND_PLACES = 4;
 const BACKGROUND_PLACES = 2;
@@ -286,7 +290,11 @@ export const isSharedSessionBoxRead = (read: SessionBoxGitRead) => {
           rest.every((arg) => arg === "--quiet" || arg === "--short" || arg === "HEAD")) ||
         (command === "remote" && (rest.length === 0 || rest[0] === "get-url"));
   return (
-    reads && readKey(read).length <= MAX_READ_CHARS && !read.args.some((arg) => arg.includes("\0"))
+    reads &&
+    // Made for one comparison, so the next refresh must not ask for it again.
+    read.env["GIT_INDEX_FILE"] === undefined &&
+    readKey(read).length <= MAX_READ_CHARS &&
+    !read.args.some((arg) => arg.includes("\0"))
   );
 };
 
@@ -295,7 +303,7 @@ const MAX_ANSWER_BYTES = 1024 * 1024;
 const READ_LANES = 4;
 const TRIP_TIMEOUT_MS = 30_000;
 
-const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
+export const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 
 /** One script, and the environment that all of its commands have in common. */
 const makeTrip = (reads: ReadonlyArray<SessionBoxGitRead>) => {
@@ -337,7 +345,8 @@ done
   return { env, script };
 };
 
-const parseTrip = (output: Buffer, count: number) => {
+/** Answers framed as `code outBytes errBytes` and a line end, or `- 0 0` for one that is too long. */
+export const parseFramedAnswers = (output: Buffer, count: number) => {
   const answers: Array<SessionBoxGitAnswer | null> = [];
   let at = 0;
   while (answers.length < count) {
@@ -396,7 +405,7 @@ export const readFromSessionBox = (
         Effect.map((result) =>
           result === null || result.timedOut || result.code !== 0
             ? null
-            : parseTrip(Buffer.concat(chunks), input.reads.length),
+            : parseFramedAnswers(Buffer.concat(chunks), input.reads.length),
         ),
         Effect.orElseSucceed(() => null),
       );
