@@ -70,6 +70,7 @@ import {
 import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
+import { isSessionBoxThreadActive } from "../t4/T4Threads.ts";
 import {
   makeMessage,
   makeProviderThread,
@@ -2302,6 +2303,55 @@ it.effect(
         ) === true,
       );
       assert.equal(settledAwaitingDelivery?.runningSubagentCount, 0);
+
+      // AI-835: a command or a child that still runs keeps the thread's Session Box on, a finished
+      // child whose result waits for this thread does not.
+      assert.isTrue(isSessionBoxThreadActive(settledAwaitingDelivery));
+      yield* store.apply({
+        id: EventId.make("event:running-subagent-count:command-ended"),
+        type: "turn-item.updated",
+        threadId,
+        ...(baseItem.runId === null ? {} : { runId: baseItem.runId }),
+        driver,
+        occurredAt: at,
+        payload: { ...baseItem, status: "completed", completedAt: at },
+      });
+      const onlyOwedChild = yield* store.getThreadShell(threadId);
+      assert.deepEqual(
+        onlyOwedChild?.pendingBackgroundTasks?.map((task) => task.kind),
+        ["subagent"],
+      );
+      assert.isFalse(isSessionBoxThreadActive(onlyOwedChild));
+      for (const status of ["running", "completed"] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:running-subagent-count:child-after-run:${status}`),
+          type: "turn-item.updated",
+          threadId,
+          runId: earlierRun.id,
+          driver,
+          occurredAt: at,
+          payload: {
+            ...itemBase,
+            id: TurnItemId.make("item:running-subagent-count:child-after-run"),
+            runId: earlierRun.id,
+            nodeId: NodeId.make("node:running-subagent-count:child-after-run"),
+            type: "subagent",
+            subagentId: NodeId.make("node:running-subagent-count:child-after-run"),
+            origin: "app_owned",
+            driver,
+            providerInstanceId,
+            childThreadId: ThreadId.make("thread:running-subagent-count:child-after-run"),
+            prompt: "Review",
+            result: null,
+            status,
+            completedAt: status === "completed" ? at : null,
+          },
+        });
+        assert.equal(
+          isSessionBoxThreadActive(yield* store.getThreadShell(threadId)),
+          status === "running",
+        );
+      }
 
       const activeRun = {
         ...initial.runs[0]!,
