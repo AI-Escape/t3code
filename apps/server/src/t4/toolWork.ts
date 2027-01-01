@@ -3,6 +3,7 @@
  * cleanup of what it stopped, and that hangs with the box or the host it talks to, so the work runs
  * in a fiber of its own and nobody waits for it past the limit.
  */
+import { Quiescence } from "@t3tools/shared/Quiescence";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -20,15 +21,14 @@ export interface ToolWork<A, E> {
   readonly stop: Effect.Effect<void>;
 }
 
-export const start = <A, E, R>(
-  work: Effect.Effect<A, E, R>,
-): Effect.Effect<ToolWork<A, E>, never, R> =>
-  Effect.forkDetach(work, { startImmediately: true }).pipe(
-    Effect.map((fiber) => ({
-      ended: (limit) => Fiber.await(fiber).pipe(Effect.timeoutOption(limit)),
-      stop: Effect.sync(() => fiber.interruptUnsafe()),
-    })),
-  );
+export const start = Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect<A, E, R>) {
+  const quiescence = yield* Quiescence;
+  const fiber = yield* quiescence.busy(work).pipe(Effect.forkDetach({ startImmediately: true }));
+  return {
+    ended: (limit) => quiescence.waiting(Fiber.await(fiber)).pipe(Effect.timeoutOption(limit)),
+    stop: Effect.sync(() => fiber.interruptUnsafe()),
+  } satisfies ToolWork<A, E>;
+});
 
 /** How far the work had come when its time was up. */
 export interface ToolWorkProgress {
