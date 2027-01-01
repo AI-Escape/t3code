@@ -1356,6 +1356,13 @@ export const layer = Layer.mergeAll(
           worktreePath,
           branch: thread.branch,
           attachedThreadIds,
+          checkpointRefPrefixes: [
+            ...new Set(
+              projectionsOpt.value.flatMap(({ checkpoints }) =>
+                checkpoints.map(({ ref }) => ref.replace(/\/ordinal\/\d+$/, "")),
+              ),
+            ),
+          ],
           provider,
           nativeSessionId,
           nativeSessionIds: [...nativeSessionIdSet],

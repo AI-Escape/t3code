@@ -550,6 +550,8 @@ export interface MigrateLocalThreadInput {
   readonly branch: string | null;
   readonly repoName?: string | null;
   readonly attachedThreadIds?: ReadonlyArray<string>;
+  /** AI-823: ref prefixes of the checkpoints these threads made, without a trailing slash. */
+  readonly checkpointRefPrefixes?: ReadonlyArray<string>;
   readonly provider?: string | null;
   readonly nativeSessionId?: string | null;
   readonly nativeSessionIds?: ReadonlyArray<string>;
@@ -3816,6 +3818,11 @@ export class T4SessionBoxManager extends Context.Service<
         readonly wakeIfStopped?: boolean;
         /** Defaults to `true` when waking, or `false` when `wakeIfStopped === false`. */
         readonly touchActivity?: boolean;
+        /**
+         * AI-823: interruption and the time limit stop the process with SIGTERM and wait for it to
+         * end, SIGKILL after this long. Without it an interrupted command runs on unobserved.
+         */
+        readonly stopGraceMs?: number;
       },
     ) => Effect.Effect<RemoteCommandRunResult | null, T4SessionBoxError>;
     readonly spawnNodeChildProcess: (
@@ -3854,6 +3861,8 @@ export class T4SessionBoxManager extends Context.Service<
         readonly content: Buffer | Uint8Array | string;
         readonly mode?: number;
       },
+      /** With `wakeIfStopped: false` a box that is not running fails the write. */
+      options?: { readonly wakeIfStopped?: boolean },
     ) => Effect.Effect<{ readonly ok: boolean; readonly size: number }, T4SessionBoxError>;
     readonly fsRm: (
       box: T4SessionBoxRow,
@@ -11419,6 +11428,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               destPath: snapshotPath,
               threadId: input.threadId,
               attachedThreadIds: dedupedAttached,
+              checkpointRefPrefixes: input.checkpointRefPrefixes ?? [],
               homeDir,
               provider: normalizedProvider,
               nativeSessionId: input.nativeSessionId ?? null,
@@ -11496,6 +11506,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           return exportOutcome.response;
         }
         const exported = exportOutcome.result;
+        if (exported.checkpointsLeftBehind !== null) {
+          yield* Effect.logWarning("t4 session box move left the thread's checkpoints behind", {
+            threadId: input.threadId,
+            boxId,
+            reason: exported.checkpointsLeftBehind,
+          });
+        }
 
         const effectiveBranch =
           exported.branch && exported.branch !== "HEAD"
@@ -13275,18 +13292,33 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       operation: "runCommand",
       allowTransientWake: wakeIfStopped,
     });
+    const toError = (cause: unknown) =>
+      new T4SessionBoxError({
+        operation: "run-command",
+        boxId: ready.box.boxId,
+        reason: cause instanceof Error ? cause.message : String(cause),
+        cause,
+      });
+    const { stopGraceMs } = input;
     return yield* withActiveRef(
       ready.box.boxId,
-      Effect.tryPromise({
-        try: () => runRemoteCommand(ready.target, input, retryOptions),
-        catch: (cause) =>
-          new T4SessionBoxError({
-            operation: "run-command",
-            boxId: ready.box.boxId,
-            reason: cause instanceof Error ? cause.message : String(cause),
-            cause,
+      stopGraceMs === undefined
+        ? Effect.tryPromise({
+            try: () => runRemoteCommand(ready.target, input, retryOptions),
+            catch: toError,
+          })
+        : Effect.callback<RemoteCommandRunResult, T4SessionBoxError>((resume, signal) => {
+            const ended = runRemoteCommand(
+              ready.target,
+              { ...input, stop: { signal, graceMs: stopGraceMs } },
+              retryOptions,
+            ).then(
+              (result) => resume(Effect.succeed(result)),
+              (cause) => resume(Effect.fail(toError(cause))),
+            );
+            // An interrupted caller goes on only once the process has ended.
+            return Effect.promise(() => ended);
           }),
-      }),
     );
   });
 
@@ -13349,8 +13381,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const fsWrite: T4SessionBoxManager["Service"]["fsWrite"] = Effect.fn(
     "T4SessionBoxManager.fsWrite",
-  )(function* (box, input) {
-    const ready = yield* resolveTargetForOperation(box, true);
+  )(function* (box, input, opts) {
+    const ready = yield* resolveTargetForOperation(box, opts?.wakeIfStopped !== false);
     if (ready === null) {
       return yield* new T4SessionBoxError({
         operation: "fs-write",

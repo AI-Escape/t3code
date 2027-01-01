@@ -20,8 +20,12 @@ export interface VcsCaptureCheckpointInput {
   readonly previousCheckpointRef?: CheckpointRef;
   /** Folders below `cwd` (relative, `/`-separated) that other checkpoints own, such as nested clones. */
   readonly excludePaths?: ReadonlyArray<string>;
-  /** A slow first add can prepare blobs for a future snapshot without publishing a checkpoint. */
-  readonly onStagingTimeout?: (prepare: Effect.Effect<void, VcsError>) => void;
+  /**
+   * A slow first add can prepare blobs for a future snapshot without publishing a checkpoint.
+   * t4 fork (AI-823): `objectsIn` is the git common directory it fills, for a caller on another
+   * machine that cannot run `prepare`.
+   */
+  readonly onStagingTimeout?: (prepare: Effect.Effect<void, VcsError>, objectsIn?: string) => void;
 }
 
 /**

@@ -16,6 +16,8 @@ const DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES = 524_288_000;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP_ENVELOPE_RESERVE_BYTES = 112 * 1024 * 1024;
 const MAX_SNAPSHOT_ENCODED_B64_BYTES = MAX_BOOTSTRAP_BODY_BYTES - BOOTSTRAP_ENVELOPE_RESERVE_BYTES;
+const MAX_CHECKPOINT_BUNDLE_BYTES = 64 * 1024 * 1024;
+const CHECKPOINT_BUNDLE_TIMEOUT_MS = 20_000;
 
 export type LocalSnapshotProvider = "claude" | "codex" | "antigravity" | null;
 
@@ -34,6 +36,8 @@ export interface LocalSnapshotExportInput {
   readonly destPath: string;
   readonly threadId: string;
   readonly attachedThreadIds?: ReadonlyArray<string>;
+  /** AI-823: ref prefixes of the checkpoints these threads made, without a trailing slash. */
+  readonly checkpointRefPrefixes?: ReadonlyArray<string>;
   readonly homeDir: string;
   readonly provider: LocalSnapshotProvider;
   readonly nativeSessionId?: string | null;
@@ -55,6 +59,8 @@ export interface LocalSnapshotExportResult {
   readonly head: string;
   readonly hasGitRepo: boolean;
   readonly hasBundle: boolean;
+  /** Why the session's checkpoints stay behind; null when they came along or there are none. */
+  readonly checkpointsLeftBehind: string | null;
   readonly untrackedCount: number;
   readonly skippedPlaudCount: number;
   readonly providerFileCount: number;
@@ -1350,6 +1356,54 @@ async function stageIsolatedGitArtifacts(
   return { isGit: true, hasBundle, head, branch, items };
 }
 
+/**
+ * AI-823: the shared clone holds every session's checkpoints, and the box only gets this one's.
+ * In a file of their own, so an agent that does not know it ignores it, and best effort: they are
+ * measured first because an oversized snapshot is refused whole.
+ */
+async function stageCheckpointBundle(input: {
+  readonly worktreeReal: string;
+  readonly gitStageDir: string;
+  readonly refPrefixes: ReadonlyArray<string>;
+  readonly maxBytes: number;
+}): Promise<{ readonly sizeBytes: number; readonly leftBehind: string | null }> {
+  if (input.refPrefixes.length === 0) return { sizeBytes: 0, leftBehind: null };
+  const bundlePath = NodePath.join(input.gitStageDir, "checkpoints.bundle");
+  const deadline = performance.now() + CHECKPOINT_BUNDLE_TIMEOUT_MS;
+  const git = (args: ReadonlyArray<string>) =>
+    execFileBuffer("git", ["-C", input.worktreeReal, ...args], {
+      // Zero would mean no limit.
+      timeoutMs: Math.max(1, Math.ceil(deadline - performance.now())),
+      env: buildGitEnv(),
+    });
+  const discard = (leftBehind: string) => {
+    for (const file of [bundlePath, `${bundlePath}.lock`]) NodeFS.rmSync(file, { force: true });
+    return { sizeBytes: 0, leftBehind };
+  };
+  try {
+    const refs = (await git(["for-each-ref", "--format=%(refname)", ...input.refPrefixes]))
+      .toString("utf8")
+      .split("\n")
+      .filter(Boolean);
+    if (refs.length === 0) return { sizeBytes: 0, leftBehind: null };
+    const exclude = await resolveMainlineExcludeRef(input.worktreeReal);
+    await git([
+      "bundle",
+      "create",
+      "--quiet",
+      bundlePath,
+      ...refs,
+      ...(exclude === null ? [] : ["--not", exclude.ref]),
+    ]);
+    const sizeBytes = NodeFS.statSync(bundlePath).size;
+    return sizeBytes > input.maxBytes
+      ? discard(`their bundle of ${sizeBytes} bytes is over ${input.maxBytes}`)
+      : { sizeBytes, leftBehind: null };
+  } catch (err) {
+    return discard(err instanceof Error ? err.message : String(err));
+  }
+}
+
 function collectProviderFiles(input: {
   readonly homeDir: string;
   readonly worktreePath: string;
@@ -1582,6 +1636,19 @@ export async function exportLocalWorktreeSnapshot(
       });
     }
 
+    const checkpoints = await stageCheckpointBundle({
+      worktreeReal,
+      gitStageDir: NodePath.join(stageDir, "git"),
+      refPrefixes: gitState.isGit ? (input.checkpointRefPrefixes ?? []) : [],
+      // Base64 takes four bytes for three, and a bundle hardly compresses.
+      maxBytes: Math.min(
+        MAX_CHECKPOINT_BUNDLE_BYTES,
+        maxBytes - totalBytes,
+        Math.floor((maxEncodedBytes / 4) * 3) - totalBytes,
+      ),
+    });
+    totalBytes += checkpoints.sizeBytes;
+
     const untrackedRoot = NodePath.join(stageDir, "untracked");
     for (const node of untracked) copyNodeToDest(node, untrackedRoot);
     const copiedProviderFiles: Array<ProviderFileEntry> = [];
@@ -1679,6 +1746,7 @@ export async function exportLocalWorktreeSnapshot(
       head: gitState.head,
       hasGitRepo: gitState.isGit,
       hasBundle: gitState.hasBundle,
+      checkpointsLeftBehind: checkpoints.leftBehind,
       untrackedCount: untracked.filter((u) => u.kind !== "dir").length,
       skippedPlaudCount,
       providerFileCount: copiedProviderFiles.length,

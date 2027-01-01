@@ -233,7 +233,8 @@ t4's doctrine and skills are updated to name the MCP tools.
 ## 8. Build and deploy
 
 - The t4 image builds this fork (pnpm 11, Node 24) and runs the server bundle
-  (`apps/server` `build:bundle`, `node dist/bin.mjs`), pinned to a fork commit.
+  (`node apps/server/scripts/cli.ts build`, `node dist/bin.mjs`), pinned to a fork commit.
+  `build:bundle` alone leaves out the checkpoint worker for Session Boxes.
 - Upstream releases merge into `t4`; fork code lives in new files where
   possible, with small marked hooks in upstream files.
 
@@ -285,3 +286,30 @@ entry that only a real event can close, and a guard that nudges whoever owes it.
   named event wakes that manager for a fresh decision and never grants approval. Unresolved
   work gets an individual check after two hours and a combined daily follow-up after a day.
   `T4_RELEASE_WATCH=off` stops the GitHub deploy checks.
+
+## Checkpoints of a Session Box (AI-823)
+
+A box's worktree exists only on the box. `VcsProcess` already ran git there, while the file steps
+between those commands (private object folder, scratch index, recreating the folder) ran on the
+server, so every capture failed with "not a git repository".
+
+- **Whole operations move, not single file steps.** `sessionBoxCheckpoints.ts` sends capture,
+  restore, copy-if-unchanged and the clean check to `session-box-checkpoint-worker.ts`, which is
+  the same `GitVcsDriver` code running on the box. Splitting them further would put a network
+  round trip and a half-finished state between every two steps. Operations that only run git stay
+  on the server and go through `VcsProcess`. A new checkpoint operation that touches files belongs
+  in the worker too.
+- **The worker is one file for the Node 22 of the boxes**, sent over the existing `/fs/write`
+  under a name made from its content, when the box says it is missing. That reaches boxes that are
+  already running, without a new image or agent.
+- **Errors keep their class** across the two machines, because `CheckpointService` treats a
+  timeout and an unsupported folder differently.
+- **An interrupted operation has ended on the box before the caller goes on.** Going back restores
+  the earlier snapshot after a failure, which must not run beside a restore that is still writing.
+  A time limit inside Effect releases the folder lock before that, so the router holds its own.
+- **A turn end never starts a box.** `RunningSessionBoxOnly` makes its commands fail on a box that
+  is not running. The empty success `VcsProcess` gives a status poll for such a box must never
+  reach checkpoint code, where it reads as an empty repository.
+- **Moving a session to a box** brings the checkpoints of the threads in that worktree in
+  `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
+  file so that an agent that does not know it ignores it, and it never fails the move.

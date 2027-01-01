@@ -92,11 +92,22 @@ export const CheckpointPreparation = Context.Reference<boolean>("t3/vcs/Checkpoi
   defaultValue: () => false,
 });
 
+/**
+ * t4 fork (AI-823): set by the turn-end capture. A Session Box that is not running then fails the
+ * command: it is not started for it, and its empty answer to a status poll is no checkpoint.
+ */
+export const RunningSessionBoxOnly = Context.Reference<boolean>("t3/vcs/RunningSessionBoxOnly", {
+  defaultValue: () => false,
+});
+
+export const SESSION_BOX_NOT_RUNNING_DETAIL = "The Session Box is not running.";
+
 /** Shown to users when a Git command fails because another process holds the index lock. */
 export const GIT_INDEX_LOCKED_DETAIL =
   "Git's index is locked. Wait for other Git operations to finish, then try again.";
 
-export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
+const CHECKPOINT_OPERATION_PREFIX = "GitVcsDriver.checkpoints.";
+export const CHECKPOINT_CAPTURE_OPERATION = `${CHECKPOINT_OPERATION_PREFIX}captureCheckpoint`;
 
 export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
   "-c",
@@ -326,7 +337,16 @@ export const make = Effect.gen(function* () {
       const remoteBox = yield* boxesOpt.value.getBoxForPath(input.cwd);
       if (remoteBox !== null && remoteBox.state !== "terminated") {
         const isBackground = (yield* Background) || (yield* BackgroundGitWork);
-        if (remoteBox.state !== "running" && isBackground) {
+        const runningOnly = yield* RunningSessionBoxOnly;
+        // t4 fork (AI-823): only a status poll may read a box that is not running as empty.
+        const emptyWhenStopped =
+          isBackground && !runningOnly && !input.operation.startsWith(CHECKPOINT_OPERATION_PREFIX);
+        const notRunning = () =>
+          new VcsProcessSpawnError({
+            ...baseError,
+            cause: new Error(SESSION_BOX_NOT_RUNNING_DETAIL),
+          });
+        if (remoteBox.state !== "running" && emptyWhenStopped) {
           return {
             code: ChildProcessSpawner.ExitCode(0),
             stdout: "",
@@ -359,7 +379,7 @@ export const make = Effect.gen(function* () {
             maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
             ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
             ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
-            wakeIfStopped: !isBackground,
+            wakeIfStopped: !isBackground && !runningOnly,
             ...(isBackground ? { touchActivity: false } : {}),
           })
           .pipe(
@@ -372,6 +392,7 @@ export const make = Effect.gen(function* () {
             ),
           );
         if (runRes === null) {
+          if (!emptyWhenStopped) return yield* notRunning();
           return {
             code: ChildProcessSpawner.ExitCode(0),
             stdout: "",

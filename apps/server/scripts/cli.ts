@@ -88,6 +88,16 @@ const buildCmd = Command.make(
         }),
       );
 
+      // t4 fork (AI-823): one self-contained file for Session Boxes, after the pack emptied dist.
+      yield* runCommand(
+        ChildProcess.make(process.execPath, ["scripts/checkpoint-worker-pack.ts", "dist"], {
+          cwd: serverDir,
+          stdout: "inherit",
+          stderr: "inherit",
+          shell: false,
+        }),
+      );
+
       const webDist = path.join(repoRoot, "apps/web/dist");
       const clientTarget = path.join(serverDir, "dist/client");
 

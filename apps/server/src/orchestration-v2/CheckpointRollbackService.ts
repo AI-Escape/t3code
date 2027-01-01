@@ -319,7 +319,20 @@ export const layer: Layer.Layer<
         expectedDriver,
       });
 
-      if (taskFolder !== null && branch != null) {
+      // t4 fork (AI-823): a Session Box holds the folder, so none is recreated on this machine.
+      const boxes = Option.getOrNull(
+        yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
+      );
+      let box = boxes === null ? null : yield* boxes.getBoxForThread(input.threadId);
+      if (boxes !== null && worktreePath !== null && (box === null || box.state === "terminated")) {
+        box = yield* boxes.getBoxForPath(worktreePath);
+      }
+      if (box?.state === "terminated") box = null;
+
+      if (boxes !== null && box !== null) {
+        yield* ensureProviderCanOpen;
+        yield* boxes.ensureBoxReady(box.boxId);
+      } else if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
         // Cleanup can remove any of the folder's checkouts; the linked project folder has none.
         yield* taskFolders.restore({
@@ -447,23 +460,15 @@ export const layer: Layer.Layer<
       // t4 fork (AI-769): migrated Codex threads must roll back on their per-box session id rather
       // than reopening the shared local account session.
       let rollbackProviderSessionId = providerThread.providerSessionId;
-      if (modelSelection.instanceId === CODEX_INSTANCE_ID) {
-        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-        if (Option.isSome(boxesOpt)) {
-          const box =
-            (yield* boxesOpt.value.getBoxForThread(input.threadId)) ??
-            (worktreePath !== null ? yield* boxesOpt.value.getBoxForPath(worktreePath) : null);
-          if (box !== null && box.state !== "terminated") {
-            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-            rollbackProviderSessionId =
-              resolveCodexReusableSessionId(
-                providerThread.providerSessionId,
-                nowMs,
-                undefined,
-                box.boxId,
-              ) ?? providerThread.providerSessionId;
-          }
-        }
+      if (modelSelection.instanceId === CODEX_INSTANCE_ID && box !== null) {
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        rollbackProviderSessionId =
+          resolveCodexReusableSessionId(
+            providerThread.providerSessionId,
+            nowMs,
+            undefined,
+            box.boxId,
+          ) ?? providerThread.providerSessionId;
       }
       const resumeSessionForOpen =
         existingSession !== undefined && existingSession.id === rollbackProviderSessionId
