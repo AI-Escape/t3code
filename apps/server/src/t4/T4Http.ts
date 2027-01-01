@@ -108,6 +108,7 @@ import {
 import * as T4Usage from "./T4Usage.ts";
 // t4 fork (AI-770): Session Box control-plane manager.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
+import { previewPortCapacity } from "./remote/sessionBoxPreviewPorts.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
@@ -1073,12 +1074,15 @@ export const layer = Layer.mergeAll(
       const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
       if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
       const request = yield* HttpServerRequest.HttpServerRequest;
-      const includeTerminated =
-        new URL(request.url, "http://t4.local").searchParams.get("all") === "1";
-      const [boxes, ports] = yield* Effect.all([
-        boxesOpt.value.listBoxes({ includeTerminated }),
-        boxesOpt.value.listPreviewPorts(),
-      ]);
+      const query = new URL(request.url, "http://t4.local").searchParams;
+      // `boxes=0`: the settings alone. The list is a megabyte with 500 boxes.
+      const [boxes, ports] =
+        query.get("boxes") === "0"
+          ? [[], []]
+          : yield* Effect.all([
+              boxesOpt.value.listBoxes({ includeTerminated: query.get("all") === "1" }),
+              boxesOpt.value.listPreviewPorts(),
+            ]);
       const cfg = boxesOpt.value.getConfig();
       return json({
         boxes,
@@ -1092,6 +1096,7 @@ export const layer = Layer.mergeAll(
           snapshotRetentionDays: cfg.snapshotRetentionDays,
           maxRunning: cfg.maxRunning,
           pricingMode: cfg.pricingMode,
+          previewPorts: previewPortCapacity(cfg),
         },
       });
     }),
