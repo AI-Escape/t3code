@@ -14980,6 +14980,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         observedGeneration,
         touchActivity: shouldTouch,
         operation: "spawnEffectHandle",
+        // AI-854: a background read whose box just stopped must not start it again.
+        allowTransientWake: shouldTouch,
       }),
     ).pipe(
       Effect.tapError(() => releaseAndTouch),

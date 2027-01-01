@@ -141,17 +141,22 @@ const makeBoxes = Effect.fn("makeBoxes")(function* (boxes: ReadonlyArray<"health
     worktreesDir: NodePath.join(server, "worktrees"),
   };
   const starts: Array<string> = [];
+  /** What the cloud says about the machines. */
+  const machines: { state: "running" | "stopped" } = { state: "running" };
   const layerBoxes = T4SessionBoxManager.layerWithOptions({
     config: () => config,
     awsDriver: {
-      launch: async (input) => ({ instanceId: `i-${input.boxId}`, privateIp: "127.0.0.1" }),
+      launch: async (input) => {
+        starts.push(input.boxId);
+        return { instanceId: `i-${input.boxId}`, privateIp: "127.0.0.1" };
+      },
       start: async (input) => {
         starts.push(input.boxId);
         return { instanceId: input.instanceId, privateIp: "127.0.0.1" };
       },
       stop: async () => {},
       terminate: async () => {},
-      describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+      describe: async () => ({ state: machines.state, privateIp: "127.0.0.1" }),
     },
     homeDir,
     healthPollIntervalMs: 20,
@@ -204,7 +209,7 @@ const makeBoxes = Effect.fn("makeBoxes")(function* (boxes: ReadonlyArray<"health
     ),
     NodeServices.layer,
   ).pipe(Layer.provideMerge(layerBoxes));
-  return { tmp, git, serverRepo, boxes: made, starts, register, layer };
+  return { tmp, git, serverRepo, boxes: made, machines, starts, register, layer };
 });
 
 const unused = () => Effect.die(new Error("A status refresh does not need this"));
@@ -428,24 +433,49 @@ it.live("the refresh after a turn reads a box in few trips and shows what its fo
   }).pipe(Effect.scoped),
 );
 
-it.live("a stopped box gets no call and stays off", () =>
+it.live("no status read starts a box, also when it has just stopped", () =>
   Effect.gen(function* () {
-    const world = yield* makeBoxes(["healthy"]);
-    const box = world.boxes[0]!;
+    const world = yield* makeBoxes(["healthy", "healthy"]);
+    const [box, stopsNow] = [world.boxes[0]!, world.boxes[1]!];
     yield* Effect.gen(function* () {
       yield* world.register;
       const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
       const status = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
-      yield* background(status.getStatus({ cwd: box.cwd }));
-      yield* status.refreshLocalStatus(box.cwd);
+      /** Every way in, as a browser tab, a finished turn and T3's own tools use them. */
+      const readAll = (cwd: string) =>
+        Effect.all(
+          [
+            Effect.ignore(status.getStatus({ cwd })),
+            Effect.ignore(status.refreshStatus(cwd)),
+            Effect.ignore(status.refreshStatus(cwd, { localOnly: true })),
+            Effect.ignore(status.refreshBranchStatus({ cwd })),
+            Effect.ignore(status.refreshLocalStatus(cwd)),
+            Effect.ignore(status.refreshPullRequestStatus(cwd)),
+            Effect.ignore(status.refreshAfterCheckout(cwd)),
+            Effect.ignore(background(driver.statusDetails(cwd))),
+          ],
+          { discard: true },
+        );
+      yield* readAll(box.cwd);
+      yield* readAll(stopsNow.cwd);
+      assert.isAbove(stopsNow.agent.state.spawns.length, 0);
+
       yield* store.updateBox(box.boxId, { state: "stopped", updatedAt: NOW });
       const before = box.agent.state.spawns.length;
-      assert.equal((yield* status.refreshLocalStatus(box.cwd)).refName, box.branch);
-      yield* Effect.ignore(status.refreshPullRequestStatus(box.cwd));
+      yield* readAll(box.cwd);
       assert.equal(box.agent.state.spawns.length, before);
+      assert.equal((yield* status.refreshStatus(box.cwd)).refName, box.branch);
+
+      // Its record still says that it runs, as in the moments before T3 notices.
+      world.machines.state = "stopped";
+      yield* Effect.promise(() => stopsNow.agent.close());
+      yield* readAll(stopsNow.cwd);
+
+      for (const { boxId } of world.boxes) {
+        assert.equal((yield* store.getByBoxId(boxId))?.lastActiveAt, NOW);
+      }
       assert.deepEqual(world.starts, []);
-      const row = yield* store.getByBoxId(box.boxId);
-      assert.deepEqual([row?.state, row?.lastActiveAt], ["stopped", NOW]);
     }).pipe(
       Effect.scoped,
       Effect.provide(makeStatusLayer(world.tmp).pipe(Layer.provideMerge(world.layer))),
@@ -548,7 +578,7 @@ it.live("new files of a box count and show in its changes before they are added"
       assert.isUndefined((yield* check("more than git may read"))[0]?.files);
       NodeFS.rmSync(NodePath.join(box.onBox, "huge.bin"));
 
-      git("switch", "-q", "--orphan", "fresh");
+      git("checkout", "-q", "--orphan", "fresh");
       yield* check("no commit yet");
 
       // Folders of earlier runs go, and one that may be in use stays.

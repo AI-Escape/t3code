@@ -456,7 +456,15 @@ export const make = Effect.gen(function* () {
   /** t4 fork (AI-854): a `refresh` names work that ends, whose git reads share trips to the box. */
   const withSessionBoxBackgroundGit = <A, E, R>(
     cwd: string,
-    refresh: "local" | "opened" | "branch" | "remote" | "pullRequest" | "checkout" | null,
+    refresh:
+      | "local"
+      | "opened"
+      | "branch"
+      | "remote"
+      | "pullRequest"
+      | "checkout"
+      | "status"
+      | null,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E, R> =>
     Effect.flatMap(sessionBoxOfPath(cwd), (box) => {
@@ -767,10 +775,7 @@ export const make = Effect.gen(function* () {
 
   const withFileSystem = Effect.provideService(FileSystem.FileSystem, fs);
 
-  const getStatus: VcsStatusBroadcaster["Service"]["getStatus"] = Effect.fn(
-    "VcsStatusBroadcaster.getStatus",
-  )(function* (input) {
-    const cwd = yield* withFileSystem(normalizeCwd(input.cwd));
+  const readStatus = Effect.fn("VcsStatusBroadcaster.getStatus")(function* (cwd: string) {
     yield* acquireBranchChangesDemand(cwd);
     yield* getOrLoadLocalStatus(cwd);
     const cached = yield* getCachedStatus(cwd);
@@ -789,6 +794,10 @@ export const make = Effect.gen(function* () {
       }),
     );
   }, Effect.scoped);
+  const getStatus: VcsStatusBroadcaster["Service"]["getStatus"] = (input) =>
+    withFileSystem(normalizeCwd(input.cwd)).pipe(
+      Effect.flatMap((cwd) => withSessionBoxBackgroundGit(cwd, null, readStatus(cwd))),
+    );
 
   const refreshLocalStatusCore = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(
     function* (cwd: string) {
@@ -1051,10 +1060,11 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const refreshStatus: VcsStatusBroadcaster["Service"]["refreshStatus"] = Effect.fn(
-    "VcsStatusBroadcaster.refreshStatus",
-  )(function* (rawCwd, options) {
-    const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+  const readFreshStatus = Effect.fn("VcsStatusBroadcaster.refreshStatus")(function* (
+    rawCwd: string,
+    cwd: string,
+    options: Parameters<VcsStatusBroadcaster["Service"]["refreshStatus"]>[1],
+  ) {
     yield* acquireBranchChangesDemand(cwd);
     // Lets the client keep its cached branch list when refs and worktree paths match its last refresh.
     const withRefsDigest = (status: VcsStatusResult, refs: string | null) =>
@@ -1074,13 +1084,26 @@ export const make = Effect.gen(function* () {
       return withRefsDigest(mergeGitStatusParts(parts.local, parts.remote), refs);
     }
     const refsBeforeLocalRead = yield* workflow.readStatusRefreshRefs(cwd);
-    yield* refreshLocalStatusCore(cwd);
-    const { status, refs } = yield* refreshRemoteAndLocalTotals(cwd, rawCwd, refsBeforeLocalRead);
+    const { status, refs } = yield* withSessionBoxBackgroundGit(
+      cwd,
+      "status",
+      Effect.andThen(
+        refreshLocalStatusCore(cwd),
+        refreshRemoteAndLocalTotals(cwd, rawCwd, refsBeforeLocalRead),
+      ),
+    );
     return withRefsDigest(
       status,
       refs === null ? null : yield* workflow.readRefSnapshot(cwd, refs),
     );
   }, Effect.scoped);
+  // t4 fork (AI-854): a browser asks for this whenever its tab wakes, which must not start a box.
+  const refreshStatus: VcsStatusBroadcaster["Service"]["refreshStatus"] = (rawCwd, options) =>
+    withFileSystem(normalizeCwd(rawCwd)).pipe(
+      Effect.flatMap((cwd) =>
+        withSessionBoxBackgroundGit(cwd, null, readFreshStatus(rawCwd, cwd, options)),
+      ),
+    );
 
   const refreshAfterCheckout: VcsStatusBroadcaster["Service"]["refreshAfterCheckout"] = Effect.fn(
     "VcsStatusBroadcaster.refreshAfterCheckout",
@@ -1088,7 +1111,7 @@ export const make = Effect.gen(function* () {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     const localDone = yield* Deferred.make<void>();
     // Owned by the broadcaster so a client disconnecting mid-switch still leaves status correct.
-    yield* refreshLocalStatusCore(cwd).pipe(
+    yield* withSessionBoxBackgroundGit(cwd, null, refreshLocalStatusCore(cwd)).pipe(
       Effect.ensuring(Deferred.succeed(localDone, undefined)),
       Effect.andThen(
         withSessionBoxBackgroundGit(
@@ -1783,10 +1806,9 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const refreshBranchStatus: VcsStatusBroadcaster["Service"]["refreshBranchStatus"] = Effect.fn(
-    "VcsStatusBroadcaster.refreshBranchStatus",
-  )(function* (input) {
-    const cwd = yield* withFileSystem(normalizeCwd(input.cwd));
+  const readFreshBranch = Effect.fn("VcsStatusBroadcaster.refreshBranchStatus")(function* (
+    cwd: string,
+  ) {
     if (!detailedSubscribers.has(cwd)) {
       const { refName, isRepo } = yield* refreshBranchStatusCore(cwd);
       return { refName, isRepo };
@@ -1804,6 +1826,10 @@ export const make = Effect.gen(function* () {
     );
     return { refName, isRepo };
   });
+  const refreshBranchStatus: VcsStatusBroadcaster["Service"]["refreshBranchStatus"] = (input) =>
+    withFileSystem(normalizeCwd(input.cwd)).pipe(
+      Effect.flatMap((cwd) => withSessionBoxBackgroundGit(cwd, null, readFreshBranch(cwd))),
+    );
 
   const streamBranchStatus: VcsStatusBroadcaster["Service"]["streamBranchStatus"] = (input) =>
     Stream.unwrap(

@@ -1779,7 +1779,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const remoteBox = yield* boxes.getBoxForPath(input.cwd);
     if (remoteBox === null || remoteBox.state === "terminated") return null;
     const isBackground = (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
-    if (remoteBox.state !== "running" && isBackground) {
+    if (isBackground) {
+      // t4 fork (AI-854): never `ensureBoxReady`, which starts a box that is just stopping again.
+      const target = boxes.targetForRunningBox(remoteBox);
+      if (target !== null) return { boxes, ready: { box: remoteBox, target }, isBackground };
       return yield* new GitCommandError({
         ...gitCommandContext(input),
         detail: "Session box is not running; skipped background git command without waking.",
@@ -1787,10 +1790,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     const ready = yield* withGitTimeout(
       input,
-      (isBackground
-        ? boxes.ensureBoxReady(remoteBox.boxId, { touchActivity: false })
-        : boxes.ensureBoxReady(remoteBox.boxId)
-      ).pipe(
+      boxes.ensureBoxReady(remoteBox.boxId).pipe(
         Effect.mapError(
           (cause) =>
             new GitCommandError({
