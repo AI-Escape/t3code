@@ -43,10 +43,10 @@ export const cronRetryAt = (
 };
 
 /**
- * t4 fork (AI-539): whether a usage limit is still on when a retry would run. Such a retry can only
- * be refused again, and for a task bound to no thread each one opens another thread beside the one
- * the limit stopped - which T3 already resumes at the reset or hands to a free Claude account.
- * real-time's daily Sentry triage opened four threads in 17 minutes on Antigravity's 54-hour quota.
+ * t4 fork (AI-539): whether a usage limit is still on when a retry would run. Such a retry is only
+ * refused again, and for a task bound to no thread each one opens another thread. It decides only
+ * when T3 does not resume the stopped thread itself; otherwise `recordRunOutcome` plans no retry
+ * at all (AI-838).
  */
 export const limitOutlastsRetry = (
   resetAt: string | null | undefined,

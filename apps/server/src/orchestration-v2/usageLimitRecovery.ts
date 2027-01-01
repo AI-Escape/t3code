@@ -10,6 +10,13 @@ import type * as ProjectionStore from "./ProjectionStore.ts";
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * t4 fork (AI-838): whether a usage limit resets after the run it stopped ended, so the thread can
+ * resume then. An already-expired window reported with a fresh failure cannot start a retry loop.
+ */
+export const limitResetsAfterStop = (resetAt: string, stoppedAt: DateTime.DateTime): boolean =>
+  Date.parse(resetAt) > DateTime.toEpochMillis(stoppedAt);
+
+/**
  * t4 fork (AI-561, AI-832): whether an open request keeps a limited thread from resuming. A
  * message-mode question card does not. `getLimitRecoveryCandidates` spells the same rule in SQL.
  */
@@ -41,13 +48,11 @@ export function limitRecoveryCommand(
     (thread.pendingRuntimeRequest !== null && !hasOpenMessageCard)
   )
     return null;
-  const resetMs = Date.parse(thread.usageLimitResetAt);
-  // An already-expired window reported with a fresh failure cannot start a retry loop.
   if (
-    !Number.isFinite(resetMs) ||
-    resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt)
+    !limitResetsAfterStop(thread.usageLimitResetAt, thread.latestRunCompletedAt ?? thread.updatedAt)
   )
     return null;
+  const resetMs = Date.parse(thread.usageLimitResetAt);
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
   const recovery = thread.limitRecovery;
   if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {

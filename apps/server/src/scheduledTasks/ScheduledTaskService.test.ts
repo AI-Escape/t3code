@@ -55,6 +55,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { resetClaudeAccountState } from "../t4/claudeAccounts.ts";
 import { resetCodexAccountState } from "../t4/codexAccounts.ts";
 import { cronRetryAt } from "../t4/scheduleRetry.ts";
@@ -1807,6 +1808,7 @@ it.effect(
           Layer.provide(
             Layer.mergeAll(
               ManagedPolicy.layerTest(),
+              ServerSettings.layerTest(),
               Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
               Layer.mock(ThreadManagementService.ThreadManagementService)({}),
               Layer.mock(SecretRequests.SecretRequests)({}),
@@ -1832,17 +1834,32 @@ it.effect.each([
     retry: true,
   },
   { status: "failed", failureClass: "unknown", error: "Provider failed", retry: false },
+  // AI-838: the recovery worker resumes the stopped thread, so a retry would run the work twice.
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Limit reached; continues on another account",
+    resetAt: "2026-11-01T07:03:00.000Z",
+    autoResume: true,
+    retry: false,
+  },
 ] as const)("a one-time task records $error and retries only eligible failures", (outcome) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
     const projectId = ProjectId.make("project:test");
     const ended = yield* Deferred.make<void>();
     const sent = yield* Ref.make<ReadonlyArray<string>>([]);
-    const run = { id: "run:1", status: outcome.status, rootNodeId: "node:root" };
+    const run = {
+      id: "run:1",
+      status: outcome.status,
+      rootNodeId: "node:root",
+      completedAt: DateTime.makeUnsafe("2026-11-01T07:02:00.000Z"),
+    };
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest({ autoResumeLimitedThreads: "autoResume" in outcome }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadEventSequence: () => Effect.succeed(0),
@@ -1865,7 +1882,11 @@ it.effect.each([
                             status: "failed",
                             runId: run.id,
                             nodeId: run.rootNodeId,
-                            failure: { class: outcome.failureClass, message: outcome.error },
+                            failure: {
+                              class: outcome.failureClass,
+                              message: outcome.error,
+                              ...("resetAt" in outcome ? { resetAt: outcome.resetAt } : {}),
+                            },
                           },
                         ],
                 } as never;
@@ -1961,6 +1982,39 @@ it.effect.each([
     resetAt: "2026-11-15T07:01:00.000Z",
     retry: true,
   },
+  // AI-838: the recovery worker resumes the stopped thread, so a retry would run the work twice.
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Limit reached; continues on another account",
+    resetAt: "2026-11-15T07:01:05.000Z",
+    autoResume: true,
+    retry: false,
+  },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Limit reached; recorded after its reset",
+    stoppedAt: "2026-11-15T07:00:01.000Z",
+    resetAt: "2026-11-15T07:00:03.000Z",
+    autoResume: true,
+    retry: false,
+  },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Limit reached; reset already past at the stop",
+    resetAt: "2026-11-15T07:00:03.000Z",
+    autoResume: true,
+    retry: true,
+  },
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Limit reached; no reset time",
+    autoResume: true,
+    retry: true,
+  },
 ] as const)(
   "a recurring cron task retries $error with bounded backoff and cap without crossing next tick (AI-232)",
   (outcome) =>
@@ -1975,12 +2029,14 @@ it.effect.each([
           readonly failureClass?: string | undefined;
           readonly error?: string | undefined;
           readonly resetAt?: string | undefined;
+          readonly stoppedAt?: string | undefined;
         }>
       >([outcome, outcome, outcome, outcome, { status: "completed" }, outcome]);
       const layer = ScheduledTaskService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest({ autoResumeLimitedThreads: "autoResume" in outcome }),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadEventSequence: () => Effect.succeed(0),
@@ -2035,9 +2091,18 @@ it.effect.each([
                   const gate = (yield* Ref.get(gates))[index];
                   if (gate !== undefined) yield* Deferred.await(gate);
                   const current = (yield* Ref.get(outcomes))[index] ?? outcome;
+                  const completedAt =
+                    current.stoppedAt === undefined
+                      ? yield* DateTime.now
+                      : DateTime.makeUnsafe(current.stoppedAt);
                   return {
                     threadId: input.threadId,
-                    run: { id: input.runId, status: current.status, rootNodeId: "node:root" },
+                    run: {
+                      id: input.runId,
+                      status: current.status,
+                      rootNodeId: "node:root",
+                      completedAt,
+                    },
                     timedOut: false,
                   } as never;
                 }),
@@ -2141,6 +2206,7 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadEventSequence: () => Effect.succeed(0),
@@ -2253,6 +2319,7 @@ it.effect("a run for an archived thread unarchives it and is sent (AI-167)", () 
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadEventSequence: () => Effect.succeed(0),
@@ -2380,6 +2447,7 @@ it.effect(
                 Layer.mock(ThreadManagementService.ThreadManagementService)({}),
                 Layer.mock(SecretRequests.SecretRequests)({}),
                 ManagedPolicy.layerTest(),
+                ServerSettings.layerTest(),
                 NodeCrypto.layer,
                 Scheduler.layer,
               ),
@@ -2497,6 +2565,7 @@ it.effect(
                 Layer.mock(ThreadManagementService.ThreadManagementService)({}),
                 Layer.mock(SecretRequests.SecretRequests)({}),
                 ManagedPolicy.layerTest(),
+                ServerSettings.layerTest(),
                 NodeCrypto.layer,
                 Scheduler.layer,
               ),
@@ -2538,6 +2607,7 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadEventSequence: () => Effect.succeed(0),
@@ -2630,8 +2700,19 @@ it.effect.each([
     retry: true,
     removed: false,
   },
+  // AI-838: resuming the limited turn would not carry a prompt it never read.
+  {
+    status: "failed",
+    failureClass: "usage_limit",
+    error: "Limit reached before the wake was read",
+    resetAt: "2026-11-01T07:03:00.000Z",
+    autoResume: true,
+    unread: true,
+    retry: true,
+    removed: false,
+  },
 ] as const)(
-  "recordRunOutcome follows a steered one-shot wake via runForMessageId when active run ends $status (AI-421)",
+  "recordRunOutcome follows a steered one-shot wake via runForMessageId when active run ends $status with $error (AI-421)",
   (outcome) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
@@ -2644,15 +2725,24 @@ it.effect.each([
         status: outcome.status,
         rootNodeId: "node:root",
         userMessageId: "message:earlier-user-turn",
+        completedAt: DateTime.makeUnsafe("2026-11-01T07:02:00.000Z"),
       };
+      const unread = "unread" in outcome;
+      const waitingForRead = yield* Deferred.make<void>();
       const layer = ScheduledTaskService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest({ autoResumeLimitedThreads: "autoResume" in outcome }),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadEventSequence: () => Effect.succeed(0),
-              streamStoredEventsFrom: () => Stream.never,
+              streamStoredEventsFrom: (input) =>
+                input?.eventType === "turn-item.updated"
+                  ? Stream.unwrap(
+                      Deferred.succeed(waitingForRead, undefined).pipe(Effect.as(Stream.never)),
+                    )
+                  : Stream.never,
               awaitActiveSteerDelivery: () => Effect.void,
               sendToThread: (input) =>
                 Ref.update(sent, (all) => [...all, input.messageId]).pipe(Effect.as({} as never)),
@@ -2669,7 +2759,11 @@ it.effect.each([
                     return { runs: [steeredRun] } as never;
                   }
                   if (filter?.turnItemTypes?.includes("user_message")) {
-                    return { turnItems: [] } as never;
+                    return {
+                      turnItems: unread
+                        ? [{ type: "user_message", status: "pending", messageId }]
+                        : [],
+                    } as never;
                   }
                   return {
                     runs: [steeredRun],
@@ -2683,7 +2777,11 @@ it.effect.each([
                               status: "failed",
                               runId: activeRunId,
                               nodeId: "node:root",
-                              failure: { class: outcome.failureClass, message: outcome.error },
+                              failure: {
+                                class: outcome.failureClass,
+                                message: outcome.error,
+                                ...("resetAt" in outcome ? { resetAt: outcome.resetAt } : {}),
+                              },
                             },
                           ],
                   } as never;
@@ -2734,6 +2832,10 @@ it.effect.each([
         yield* TestClock.adjust("2 minutes");
         assert.lengthOf(yield* Ref.get(sent), 1);
         yield* Deferred.succeed(ended, undefined);
+        if (unread) {
+          yield* Deferred.await(waitingForRead);
+          yield* TestClock.adjust("30 seconds");
+        }
         yield* Fiber.join(settled);
         const listed = (yield* service.list()).tasks;
         if (outcome.removed) {
@@ -2741,7 +2843,10 @@ it.effect.each([
         } else {
           assert.lengthOf(listed, 1);
           assert.equal(listed[0]?.lastRunError, outcome.error);
-          assert.equal(listed[0]?.nextRunAt, outcome.retry ? "2026-11-01T07:04:00.000Z" : null);
+          assert.equal(
+            listed[0]?.nextRunAt,
+            unread ? "2026-11-01T07:04:30.000Z" : "2026-11-01T07:04:00.000Z",
+          );
         }
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -2767,6 +2872,7 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadEventSequence: () => Effect.succeed(0),
@@ -2884,6 +2990,7 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadEventSequence: () => Effect.succeed(0),
