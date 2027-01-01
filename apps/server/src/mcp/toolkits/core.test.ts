@@ -466,7 +466,7 @@ it.effect("posts a durable question using the calling provider session", () => {
   const dispatched: OrchestrationV2ServerCommand[] = [];
   return Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
-    const result = yield* server
+    const ask = server
       .callTool({
         name: "request_user_input_async",
         arguments: {
@@ -483,6 +483,7 @@ it.effect("posts a durable question using the calling provider session", () => {
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, client),
       );
+    const result = yield* ask;
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
       message: expect.stringContaining("End your turn"),
@@ -505,6 +506,30 @@ it.effect("posts a durable question using the calling provider session", () => {
         ],
       },
     ]);
+
+    // On usa-rs a Plan card waits for the end of its turn, and a cut-off turn loses it (AI-829).
+    expect(result.structuredContent).not.toMatchObject({
+      message: expect.stringContaining("the card is lost"),
+    });
+    // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+    const previous = process.env.T4_CLIENT;
+    // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+    process.env.T4_CLIENT = "usa-rs";
+    const held = yield* ask.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+          if (previous === undefined) delete process.env.T4_CLIENT;
+          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
+          else process.env.T4_CLIENT = previous;
+        }),
+      ),
+    );
+    expect(held.structuredContent).toMatchObject({
+      message: expect.stringMatching(
+        /when this turn ends.*the card is lost.*ask it again. End your turn now/,
+      ),
+    });
   }).pipe(
     Effect.provide(
       McpHttpServer.layerMessageToolkit.pipe(
