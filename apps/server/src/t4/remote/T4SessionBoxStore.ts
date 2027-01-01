@@ -238,7 +238,7 @@ export class T4SessionBoxStore extends Context.Service<
       patch: T4SessionBoxPatch,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
     readonly deleteBox: (boxId: string) => Effect.Effect<boolean, SqlError.SqlError>;
-    readonly syncActiveIndex: (overridePath?: string) => Effect.Effect<void, SqlError.SqlError>;
+    readonly syncActiveIndex: () => Effect.Effect<void, SqlError.SqlError>;
     readonly listPreviewPorts: () => Effect.Effect<
       ReadonlyArray<T4PreviewPortRow>,
       SqlError.SqlError
@@ -288,20 +288,35 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
   // List and write in one turn, or an older list could land last and stay. Call it after the commit:
   // from inside a transaction the two would wait for each other.
   const indexLock = yield* Semaphore.make(1);
+  // True from the start, so the first write repairs what a killed server left behind.
+  let indexStale = true;
+  const writeActiveIndex = Effect.gen(function* () {
+    // The write before this one listed our row too: a queue of callers costs one write, not one each.
+    if (!indexStale) return;
+    indexStale = false;
+    const active = yield* listAll({ includeTerminated: false });
+    const content = formatSessionBoxesActiveIndex(active);
+    // Best-effort mirror; SQLite remains authoritative. The next box write tries again.
+    indexStale = yield* Effect.promise(() =>
+      writeFileAtomically(resolveIndexPath(), content).then(
+        () => indexStale,
+        () => true,
+      ),
+    );
+  }).pipe(
+    Effect.onError(() =>
+      Effect.sync(() => {
+        indexStale = true;
+      }),
+    ),
+    indexLock.withPermits(1),
+  );
   const syncActiveIndex: T4SessionBoxStore["Service"]["syncActiveIndex"] = Effect.fn(
     "T4SessionBoxStore.syncActiveIndex",
-  )(
-    function* (overridePath) {
-      const active = yield* listAll({ includeTerminated: false });
-      const content = formatSessionBoxesActiveIndex(active);
-      // Best-effort mirror; SQLite remains authoritative.
-      yield* Effect.promise(() =>
-        writeFileAtomically(overridePath ?? resolveIndexPath(), content).catch(() => undefined),
-      );
-    },
-    indexLock.withPermits(1),
-    Effect.uninterruptible,
-  );
+  )(function* () {
+    indexStale = true;
+    yield* writeActiveIndex;
+  }, Effect.uninterruptible);
 
   const getByBoxId: T4SessionBoxStore["Service"]["getByBoxId"] = Effect.fn(
     "T4SessionBoxStore.getByBoxId",
@@ -495,15 +510,22 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
       updatedAt: patch.updatedAt,
     };
     yield* writeBoxRow(merged);
-    return merged;
+    return {
+      merged,
+      inIndexChanged:
+        merged.state !== existing.state || merged.worktreePath !== existing.worktreePath,
+    };
   });
 
   const updateBox: T4SessionBoxStore["Service"]["updateBox"] = Effect.fn(
     "T4SessionBoxStore.updateBox",
   )(function* (boxId, patch) {
     const updated = yield* sql.withTransaction(mergeBoxRow(boxId, patch));
-    if (updated !== null) yield* syncActiveIndex();
-    return updated;
+    if (updated === null) return null;
+    // Every use of a box saves its time here. Waiting for the file each time queued 25 callers
+    // behind a slow disk, and a server that stops waits for them all (AI-834).
+    if (updated.inIndexChanged || indexStale) yield* syncActiveIndex();
+    return updated.merged;
   }, Effect.uninterruptible);
 
   const deleteBox: T4SessionBoxStore["Service"]["deleteBox"] = Effect.fn(

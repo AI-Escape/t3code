@@ -442,7 +442,8 @@ const inHomeFileTurn = <T>(
   homeDir: string,
   rel: string,
   work: () => Promise<T>,
-): Promise<T> => inFileTurn(NodePath.resolve(homeDir, folder.name, rel), work);
+  signal?: AbortSignal,
+): Promise<T> => inFileTurn(NodePath.resolve(homeDir, folder.name, rel), work, signal);
 
 /** Whether `filePath`, a file of `size` bytes, already holds this content. */
 export async function hasSameContent(
@@ -468,40 +469,51 @@ export const writeHomeFile = (
   opts?: {
     readonly mode?: number | null | undefined;
     readonly mtimeMs?: number | null | undefined;
+    readonly signal?: AbortSignal;
   },
 ): Promise<WriteHomeFileOutcome> =>
-  inHomeFileTurn(folder, homeDir, rel, async () => {
-    const place = await locateFile(folder, homeDir, rel, { create: true });
-    const label = placeLabel(folder, rel);
-    if (place.kind === "invalid") {
-      return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
-    }
-    if (place.path === null) return { ok: false, kind: "write", reason: `no folder for ${label}` };
-    const destPath = place.path;
-    const finalMode = folder.fileMode(opts?.mode);
-
-    if (place.kind === "file" && (await hasSameContent(destPath, place.stat.size, bytes, sha256))) {
-      const currentMode = place.stat.mode & 0o777;
-      if (
-        folder.ownerOnly &&
-        ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
-      ) {
-        try {
-          await NodeFS.promises.chmod(destPath, finalMode);
-        } catch (cause) {
-          return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
-        }
+  inHomeFileTurn(
+    folder,
+    homeDir,
+    rel,
+    async () => {
+      const place = await locateFile(folder, homeDir, rel, { create: true });
+      const label = placeLabel(folder, rel);
+      if (place.kind === "invalid") {
+        return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
       }
-      return { ok: true, path: destPath, size: bytes.byteLength, written: false };
-    }
+      if (place.path === null)
+        return { ok: false, kind: "write", reason: `no folder for ${label}` };
+      const destPath = place.path;
+      const finalMode = folder.fileMode(opts?.mode);
 
-    try {
-      await replaceFile(destPath, bytes, finalMode, opts?.mtimeMs);
-      return { ok: true, path: destPath, size: bytes.byteLength, written: true };
-    } catch (cause) {
-      return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
-    }
-  });
+      if (
+        place.kind === "file" &&
+        (await hasSameContent(destPath, place.stat.size, bytes, sha256))
+      ) {
+        const currentMode = place.stat.mode & 0o777;
+        if (
+          folder.ownerOnly &&
+          ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
+        ) {
+          try {
+            await NodeFS.promises.chmod(destPath, finalMode);
+          } catch (cause) {
+            return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
+          }
+        }
+        return { ok: true, path: destPath, size: bytes.byteLength, written: false };
+      }
+
+      try {
+        await replaceFile(destPath, bytes, finalMode, opts?.mtimeMs);
+        return { ok: true, path: destPath, size: bytes.byteLength, written: true };
+      } catch (cause) {
+        return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
+      }
+    },
+    opts?.signal,
+  );
 
 export interface CopyLimits {
   /** Stop when no request has succeeded for this long. */
