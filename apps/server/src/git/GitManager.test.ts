@@ -58,6 +58,7 @@ import {
   decodeJsonReply,
 } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { openPullRequest } from "../t4/openPullRequest.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "../vcs/VcsProjectConfig.ts";
@@ -3763,6 +3764,147 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* repo.create("off");
         expect(repo.hooksRun()).toEqual([]);
         expect(yield* repo.pushed).toBe(true);
+      }),
+    );
+  });
+
+  describe("createPullRequest for a tool that must answer (AI-865)", () => {
+    const open: FakeChangeRequest = {
+      number: 7,
+      title: "Feature",
+      url: "https://github.com/pingdotgg/codething-mvp/pull/7",
+      baseRefName: "main",
+      headRefName: "feature/hung",
+      state: "open",
+    };
+    /** A feature branch with one commit to push, opened through a host with its own create. */
+    const opening = Effect.fn(function* (input: {
+      readonly listings: ReadonlyArray<ReadonlyArray<FakeChangeRequest>>;
+      readonly create: SourceControlProvider["Service"]["createChangeRequest"];
+      readonly gitSpawnGate?: NonNullable<Parameters<typeof makeManager>[0]>["gitSpawnGate"];
+    }) {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(repoDir, ["checkout", "-b", open.headRefName]);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "first.txt"), "first\n");
+      yield* runGit(repoDir, ["add", "first.txt"]);
+      yield* runGit(repoDir, ["commit", "-m", "First commit"]);
+      const { service, calls } = createFakeSourceControlProvider({
+        prListSequence: input.listings,
+      });
+      const { manager } = yield* makeManager({
+        sourceControlProvider: {
+          ...service,
+          createChangeRequest: (request) =>
+            service.createChangeRequest(request).pipe(Effect.andThen(input.create(request))),
+        },
+        ...(input.gitSpawnGate === undefined ? {} : { gitSpawnGate: input.gitSpawnGate }),
+      });
+      const ended = yield* Deferred.make<void>();
+      const answer = openPullRequest({
+        limit: "90 seconds",
+        lookupCwd: repoDir,
+        create: (onProgress) =>
+          manager
+            .createPullRequest({
+              cwd: repoDir,
+              projectId: ProjectId.make("project-1"),
+              title: "Feature",
+              body: "Body",
+              onProgress,
+            })
+            .pipe(Effect.ensuring(Deferred.succeed(ended, undefined))),
+      });
+      const asked = (operation: FakeProviderCall["operation"]) =>
+        calls.filter((call) => call.operation === operation).length;
+      return { answer, ended, asked };
+    });
+    const providerError = (detail: string) =>
+      new SourceControlProviderFailure({
+        provider: SourceControlProviderKind.make("github"),
+        operation: "createChangeRequest",
+        cwd: "/repo",
+        detail,
+      });
+
+    it.effect("takes the PR from the host's answer, without looking it up again", () =>
+      Effect.gen(function* () {
+        const { answer, asked } = yield* opening({
+          listings: [[]],
+          create: () =>
+            Effect.succeed({
+              ...open,
+              provider: SourceControlProviderKind.make("github"),
+              state: "open",
+              updatedAt: Option.none(),
+            }),
+        });
+        expect(yield* answer).toMatchObject({
+          _tag: "opened",
+          result: { status: "created", number: 7, url: open.url },
+        });
+        expect(asked("listChangeRequests")).toBe(1);
+      }),
+    );
+
+    it.effect("returns the PR an earlier create opened when the host refuses a second one", () =>
+      Effect.gen(function* () {
+        const { answer } = yield* opening({
+          listings: [[], [open]],
+          create: () => Effect.fail(providerError("A pull request already exists.")),
+        });
+        expect(yield* answer).toMatchObject({
+          _tag: "opened",
+          result: { status: "opened_existing", number: 7 },
+        });
+      }),
+    );
+
+    it.effect("finds the PR of a create the host accepted and never answered", () =>
+      Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>();
+        const { answer, asked } = yield* opening({
+          listings: [[], [], [open]],
+          create: () =>
+            Deferred.succeed(reached, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.uninterruptible,
+            ),
+        });
+        const answering = yield* Effect.forkChild(answer);
+        yield* Deferred.await(reached);
+        yield* TestClock.adjust("93 seconds");
+        expect(yield* Fiber.join(answering)).toMatchObject({
+          _tag: "opened",
+          result: { number: 7 },
+          rest: undefined,
+        });
+        expect(asked("createChangeRequest")).toBe(1);
+      }),
+    );
+
+    it.effect("stops a hung push, which opens no PR once git goes on", () =>
+      Effect.gen(function* () {
+        const gate = {
+          matches: (args: ReadonlyArray<string>) => args.includes("push"),
+          reached: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        const { answer, ended, asked } = yield* opening({
+          listings: [[]],
+          create: () => Effect.void,
+          gitSpawnGate: gate,
+        });
+        const answering = yield* Effect.forkChild(answer);
+        yield* Deferred.await(gate.reached);
+        yield* TestClock.adjust("90 seconds");
+        expect(yield* Fiber.join(answering)).toEqual({ _tag: "stopped", during: "pushing" });
+        yield* Deferred.succeed(gate.release, undefined);
+        yield* Deferred.await(ended);
+        expect(asked("createChangeRequest")).toBe(0);
       }),
     );
   });

@@ -199,6 +199,21 @@ export interface GitCreatePullRequestResult {
   readonly notDrafted?: string;
 }
 
+/** Where `createPullRequest` is, for a caller that answers before all of it is done. */
+export type GitCreatePullRequestProgress =
+  | { readonly _tag: "pushing" | "pushed" }
+  | {
+      /** The host is asked once the callback ends, so interrupting there opens nothing. */
+      readonly _tag: "asking";
+      /** The open pull request this request would make, looked up from any checkout of its repository. */
+      readonly findOpen: (
+        cwd: string,
+      ) => Effect.Effect<GitCreatePullRequestResult | null, GitManagerServiceError>;
+    }
+  /** Labels, a draft set afterwards and status refreshes are still to come. */
+  | { readonly _tag: "opened"; readonly result: GitCreatePullRequestResult };
+type OnCreatePullRequestProgress = (progress: GitCreatePullRequestProgress) => Effect.Effect<void>;
+
 export class GitManager extends Context.Service<
   GitManager,
   {
@@ -313,6 +328,7 @@ export class GitManager extends Context.Service<
        * `GitPushHooksUnapprovedError` before pushing. "off", or no hook to run, pushes with none.
        */
       readonly pushHooks?: { readonly approvedDigest: string | null } | "off" | undefined;
+      readonly onProgress?: OnCreatePullRequestProgress | undefined;
     }) => Effect.Effect<
       GitCreatePullRequestResult,
       GitManagerServiceError | GitPushHooksUnapprovedError | GitPullRequestNotOpenedError
@@ -2606,8 +2622,9 @@ export const make = Effect.gen(function* () {
     >,
     ownerHeadSelector?: string,
     baseBranch?: string,
+    from?: SourceControlProvider.SourceControlProvider["Service"],
   ) {
-    const provider = yield* branchChangeRequestProvider(cwd, headContext.remoteName);
+    const provider = from ?? (yield* branchChangeRequestProvider(cwd, headContext.remoteName));
     const probe = headBranchProbe(provider, headContext.headSelectors, "open", ownerHeadSelector);
     for (const headSelector of probe.headSelectors) {
       const pullRequests = yield* provider.listChangeRequests({
@@ -3181,6 +3198,104 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  type OpenedChangeRequest = Pick<
+    ChangeRequest,
+    "url" | "number" | "baseRefName" | "headRefName" | "title"
+  >;
+  const openedResult = (
+    status: GitCreatePullRequestResult["status"],
+    pr: OpenedChangeRequest,
+  ): GitCreatePullRequestResult => ({
+    status,
+    url: pr.url,
+    number: pr.number,
+    baseBranch: pr.baseRefName,
+    headBranch: pr.headRefName,
+    title: pr.title,
+  });
+
+  /** Asks the host for the change request, whose head it has by now and none is open for. */
+  const openChangeRequest = Effect.fn("GitManager.openChangeRequest")(function* (input: {
+    readonly provider: SourceControlProvider.SourceControlProvider["Service"];
+    readonly request: Omit<
+      Parameters<SourceControlProvider.SourceControlProvider["Service"]["createChangeRequest"]>[0],
+      "bodyFile"
+    >;
+    readonly body: string;
+    readonly headBranch: string;
+    readonly findOpen: (
+      cwd: string,
+    ) => Effect.Effect<OpenedChangeRequest | null, GitManagerServiceError>;
+    readonly beforeAsking?: Effect.Effect<void, GitManagerServiceError>;
+    readonly onProgress: OnCreatePullRequestProgress;
+  }) {
+    const { provider, request, findOpen, onProgress } = input;
+    const { cwd } = request;
+    const bodyFile = path.join(
+      tempDir,
+      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
+    );
+    yield* fileSystem.writeFileString(bodyFile, input.body).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitManagerError({
+            operation: "runPrStep",
+            cwd,
+            reason: "body-not-written",
+            detail: "Failed to write pull request body temp file.",
+            cause,
+          }),
+      ),
+    );
+    if (input.beforeAsking !== undefined) yield* input.beforeAsking;
+    yield* onProgress({
+      _tag: "asking",
+      findOpen: (from) =>
+        findOpen(from).pipe(
+          Effect.map((found) => (found === null ? null : openedResult("opened_existing", found))),
+        ),
+    });
+    const answered = yield* provider.createChangeRequest({ ...request, bodyFile }).pipe(
+      Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)),
+      Effect.map((created) => (created ? openedResult("created", created) : undefined)),
+      // A request whose answer was lost may have opened it, and the host refuses a second one.
+      Effect.catch((error) =>
+        findOpen(cwd).pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.flatMap((found) =>
+            found === null
+              ? Effect.fail(error)
+              : Effect.succeed(openedResult("opened_existing", found)),
+          ),
+        ),
+      ),
+    );
+    const listed =
+      answered === undefined
+        ? // The PR already exists at this point, so a failed lookup only loses its metadata.
+          yield* findOpen(cwd).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("GitManager.runPrStep lookup after create failed", {
+                provider: provider.kind,
+                errorTag: error._tag,
+              }).pipe(Effect.as(null)),
+            ),
+          )
+        : null;
+    const result: GitCreatePullRequestResult =
+      answered ??
+      (listed === null
+        ? {
+            status: "created",
+            baseBranch: request.baseRefName,
+            headBranch: input.headBranch,
+            title: request.title,
+          }
+        : openedResult("created", listed));
+    yield* onProgress({ _tag: "opened", result });
+    return result;
+  });
+
   const openPrFromBranch = Effect.fn("openPrFromBranch")(function* <E>(
     cwd: string,
     fallbackBranch: string | null,
@@ -3195,6 +3310,7 @@ export const make = Effect.gen(function* () {
       readonly headBranch: string;
     }) => Effect.Effect<{ readonly title: string; readonly body: string }, E>,
     expectedBranch?: string,
+    onProgress: OnCreatePullRequestProgress = () => Effect.void,
   ) {
     const provider = yield* sourceControlProvider(cwd);
     const terms = sourceControlDefinitions.get(provider.kind).changeRequest;
@@ -3235,14 +3351,9 @@ export const make = Effect.gen(function* () {
     // A head can have open PRs into several bases; only one into the requested base is this PR.
     const existing = yield* findOpenPr(cwd, headContext, undefined, requestedBase);
     if (existing) {
-      return {
-        status: "opened_existing" as const,
-        url: existing.url,
-        number: existing.number,
-        baseBranch: existing.baseRefName,
-        headBranch: existing.headRefName,
-        title: existing.title,
-      };
+      const result = openedResult("opened_existing", existing);
+      yield* onProgress({ _tag: "opened", result });
+      return result;
     }
 
     // A PR opened from the remote branch would leave out commits not pushed yet. The ahead
@@ -3263,29 +3374,9 @@ export const make = Effect.gen(function* () {
       baseRef: requestedBase ?? resolved.baseRef,
       headBranch: headContext.headBranch,
     });
-    const bodyFile = path.join(
-      tempDir,
-      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
-    );
-    yield* fileSystem.writeFileString(bodyFile, generated.body).pipe(
-      Effect.mapError(
-        (cause) =>
-          new GitManagerError({
-            operation: "runPrStep",
-            cwd,
-            reason: "body-not-written",
-            detail: "Failed to write pull request body temp file.",
-            cause,
-          }),
-      ),
-    );
-    yield* emit({
-      kind: "phase_started",
-      phase: "pr",
-      label: `Creating ${terms.singular}...`,
-    });
-    yield* provider
-      .createChangeRequest({
+    return yield* openChangeRequest({
+      provider,
+      request: {
         cwd,
         baseRefName: baseBranch,
         headSelector: headContext.preferredHeadSelector,
@@ -3300,37 +3391,18 @@ export const make = Effect.gen(function* () {
             }
           : {}),
         title: generated.title,
-        bodyFile,
         ...(draft ? { draft: true } : {}),
-      })
-      .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
-
-    // The PR already exists at this point, so a failed lookup only loses its metadata.
-    const created = yield* findOpenPr(cwd, headContext, undefined, baseBranch).pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("GitManager.runPrStep lookup after create failed", {
-          provider: provider.kind,
-          errorTag: error._tag,
-        }).pipe(Effect.as(null)),
-      ),
-    );
-    if (!created) {
-      return {
-        status: "created" as const,
-        baseBranch,
-        headBranch: headContext.headBranch,
-        title: generated.title,
-      };
-    }
-
-    return {
-      status: "created" as const,
-      url: created.url,
-      number: created.number,
-      baseBranch: created.baseRefName,
-      headBranch: created.headRefName,
-      title: created.title,
-    };
+      },
+      body: generated.body,
+      headBranch: headContext.headBranch,
+      findOpen: (from) => findOpenPr(from, headContext, undefined, baseBranch, provider),
+      beforeAsking: emit({
+        kind: "phase_started",
+        phase: "pr",
+        label: `Creating ${terms.singular}...`,
+      }),
+      onProgress,
+    });
   });
 
   const runPrStep = (
@@ -3403,7 +3475,7 @@ export const make = Effect.gen(function* () {
   const openPrivatePullRequest = Effect.fn("GitManager.openPrivatePullRequest")(function* (
     input: Parameters<GitManager["Service"]["createPullRequest"]>[0],
   ) {
-    const { cwd } = input;
+    const { cwd, onProgress = () => Effect.void } = input;
     const provider = yield* sourceControlProvider(cwd);
     const definition = sourceControlDefinitions.get(provider.kind);
     const terms = definition.changeRequest;
@@ -3467,6 +3539,7 @@ export const make = Effect.gen(function* () {
           })
         : gitCore.writeConfigValue({ cwd, key: pushRemoteKey, value: previousPushRemote });
     }).pipe(Effect.ignore);
+    yield* onProgress({ _tag: "pushing" });
     yield* gitCore
       .execute({
         operation: "GitManager.openPrivatePullRequest.push",
@@ -3490,6 +3563,7 @@ export const make = Effect.gen(function* () {
         ),
         Effect.tapError(() => invalidateStatus(cwd)),
       );
+    yield* onProgress({ _tag: "pushed" });
     const afterPush = notOpenedAfter({
       cwd,
       branch,
@@ -3500,64 +3574,41 @@ export const make = Effect.gen(function* () {
     yield* gitCore
       .setBranchUpstream({ cwd, branch, remoteName, remoteBranch: branch })
       .pipe(Effect.ensuring(invalidateStatus(cwd)), afterPush);
-    const findOpen = provider
-      .listChangeRequests({ cwd, headSelector: branch, state: "open" })
-      .pipe(
-        Effect.map(
-          (listed) =>
-            listed.find(
-              (pr) =>
-                pr.headRefName === branch &&
-                pr.headRepositoryNameWithOwner?.toLowerCase() ===
-                  companion.repository.toLowerCase(),
-            ) ?? null,
-        ),
-      );
-    const existing = yield* findOpen.pipe(afterPush);
+    const findOpen = (from: string) =>
+      provider
+        .listChangeRequests({ cwd: from, headSelector: branch, state: "open" })
+        .pipe(
+          Effect.map(
+            (listed) =>
+              listed.find(
+                (pr) =>
+                  pr.headRefName === branch &&
+                  pr.headRepositoryNameWithOwner?.toLowerCase() ===
+                    companion.repository.toLowerCase(),
+              ) ?? null,
+          ),
+        );
+    const existing = yield* findOpen(cwd).pipe(afterPush);
     if (existing) {
-      return {
-        status: "opened_existing" as const,
-        url: existing.url,
-        number: existing.number,
-        baseBranch: existing.baseRefName,
-        headBranch: existing.headRefName,
-        title: existing.title,
-      };
+      const result = openedResult("opened_existing", existing);
+      yield* onProgress({ _tag: "opened", result });
+      return result;
     }
-    const bodyFile = path.join(
-      tempDir,
-      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
-    );
-    yield* fileSystem.writeFileString(bodyFile, input.body).pipe(
-      Effect.mapError((cause) =>
-        fail("body-not-written", "Failed to write pull request body temp file.", cause),
-      ),
-      afterPush,
-    );
-    yield* provider
-      .createChangeRequest({
+    return yield* openChangeRequest({
+      provider,
+      request: {
         cwd,
         baseRefName: baseBranch,
         headSelector: branch,
         title: input.title,
-        bodyFile,
         private: true,
         ...(input.draft === true ? { draft: true } : {}),
-      })
-      .pipe(
-        Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)),
-        Effect.ensuring(invalidateStatus(cwd)),
-        afterPush,
-      );
-    // The PR already exists at this point, so a failed lookup only loses its metadata.
-    const created = yield* findOpen.pipe(Effect.orElseSucceed(() => null));
-    return {
-      status: "created" as const,
-      ...(created ? { url: created.url, number: created.number } : {}),
-      baseBranch: created?.baseRefName ?? baseBranch,
-      headBranch: created?.headRefName ?? branch,
-      title: created?.title ?? input.title,
-    };
+      },
+      body: input.body,
+      headBranch: branch,
+      findOpen,
+      onProgress,
+    }).pipe(Effect.ensuring(invalidateStatus(cwd)), afterPush);
   });
 
   const notOpenedAfter =
@@ -3581,6 +3632,8 @@ export const make = Effect.gen(function* () {
       );
       yield* requireApprovedPushHooks(input.cwd, status.branch);
     }
+    const { onProgress = () => Effect.void } = input;
+    if (needsPush) yield* onProgress({ _tag: "pushing" });
     const push = needsPush
       ? yield* pushCurrentBranch(input.cwd, status.branch, input.headBranch).pipe(
           Effect.mapError(
@@ -3596,6 +3649,7 @@ export const make = Effect.gen(function* () {
           ),
         )
       : null;
+    if (needsPush) yield* onProgress({ _tag: "pushed" });
     const result = yield* Effect.gen(function* () {
       // Publishing records the upstream, which the PR step needs to find the head branch.
       if (!status.hasUpstream && push?.status === "pushed" && push.setUpstream === false) {
@@ -3617,6 +3671,7 @@ export const make = Effect.gen(function* () {
         input.draft === true,
         () => Effect.succeed({ title: input.title, body: input.body }),
         input.headBranch,
+        onProgress,
       );
       if (!status.branch || (push === null && !status.hasUpstream)) return yield* opened;
       return yield* opened.pipe(
@@ -3717,6 +3772,7 @@ export const make = Effect.gen(function* () {
           ),
         );
     const openedAsDraft =
+      input.draft === true &&
       opened.status === "created" &&
       (yield* sourceControlProvider(input.cwd)).createsDraftChangeRequests === true;
     // The pull request is open either way, so a draft that could not be made is reported with it.

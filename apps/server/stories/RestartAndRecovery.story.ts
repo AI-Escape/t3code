@@ -1,4 +1,18 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as CommandReceiptStore from "../src/orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
+import * as ServerSettings from "../src/serverSettings.ts";
+import * as T4ProviderActivity from "../src/t4/providerActivity.ts";
+import * as T4Config from "../src/t4/T4Config.ts";
+import * as T4Delivery from "../src/t4/T4Delivery.ts";
+import * as T4Sql from "../src/t4/T4Sql.ts";
+import * as T4Stalls from "../src/t4/T4Stalls.ts";
+import * as T4Store from "../src/t4/T4Store.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Server Restart Continuation & Recovery", () => {
@@ -331,5 +345,82 @@ describe("Regressions: Restart Continuation", () => {
         Story.runs(t1, ["cancelled", "cancelled", "completed"]),
       );
     },
+  );
+});
+
+describe("Spec: Hung T3 tools (AI-865)", () => {
+  const story = Story.make({
+    name: "hung-t3-tools",
+    providers: { claudeAgent: { driver: "claudeAgent" } },
+  });
+  const layerThreads = ThreadManagementService.layer.pipe(
+    Layer.provide(Layer.mergeAll(CommandReceiptStore.layer, ServerSettings.layerTest())),
+  );
+  const stallSweep = Story.job(
+    "stall sweep",
+    T4Stalls.sweep.pipe(
+      Effect.provide(
+        T4Delivery.layer.pipe(
+          Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+          Layer.provideMerge(layerThreads),
+          Layer.provideMerge(
+            Layer.succeed(T4Config.T4ServerConfig, {
+              ...T4Config.defaultT4ServerConfig,
+              stallRecovery: { enabled: true, silenceMinutes: 15, repeatHours: 6 },
+            }),
+          ),
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          Layer.orDie,
+        ),
+      ),
+    ),
+  );
+  const t1 = Thread.ref("hung-t3-tools");
+  const running = (id: string, toolName: string) =>
+    Story.emit(
+      Provider.turnItem(t1, {
+        id,
+        type: "dynamic_tool",
+        status: "running",
+        toolName,
+        input: {},
+        output: null,
+      }),
+    );
+  const claudeSends = Story.job("a frame", T4ProviderActivity.touch(t1, "received", "assistant"));
+
+  it.effect("goes on by itself after a batch whose T3 tool never answers", () =>
+    story(
+      Story.runningTurn(t1, "open the pull request"),
+      claudeSends,
+      running("create", "mcp__t3-code__pull_request_create"),
+      running("schedule", "mcp__t3-code__schedule_task"),
+      running("queued-read", "Read"),
+
+      // A query of another MCP server may take this long, so it keeps the turn.
+      running("query", "mcp__warehouse__query"),
+      Story.advance("16 minutes"),
+      stallSweep,
+      Story.runs(t1, ["running"]),
+
+      Story.emit(
+        Provider.turnItem(t1, {
+          id: "query",
+          type: "dynamic_tool",
+          status: "completed",
+          toolName: "mcp__warehouse__query",
+          input: {},
+          output: "done",
+        }),
+      ),
+      Story.advance("10 minutes"),
+      stallSweep,
+      Story.runs(t1, ["running"]),
+      Story.advance("6 minutes"),
+      stallSweep,
+      Story.turnInterrupts(t1),
+      Story.turnStarts(t1, /never answered: pull_request_create, schedule_task/),
+      Story.runs(t1, ["interrupted", "running"]),
+    ),
   );
 });

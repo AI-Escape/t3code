@@ -20,6 +20,12 @@ export const LOGGED_TOOLS: ReadonlySet<string> = new Set([
   "t3_thread_organize",
   "release_queue",
   "link_issue",
+  "pull_request_create",
+  "pull_request_update",
+  "pull_request_respond",
+  "pull_request_review",
+  "pull_request_merge",
+  "ci_rerun",
 ]);
 
 const clip = (text: string, max: number) => {
@@ -38,6 +44,9 @@ export const callSummary = (tool: string, args: unknown): string => {
     "title",
     "pr",
     "prs",
+    "number",
+    "head",
+    "verdict",
     "identifier",
     "scheduledTaskId",
   ]) {

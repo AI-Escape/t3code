@@ -420,6 +420,14 @@ const run = Effect.fn("Story.run")(function* (
         yield* TestClock.adjust(step.by);
         return yield* settle;
       }
+      case "Job": {
+        const fiber = yield* Effect.forkChild(step.job.pipe(Effect.provideContext(runtime)));
+        while (fiber.pollUnsafe() === undefined) {
+          yield* settle;
+          yield* TestClock.adjust("1 second");
+        }
+        return yield* settle;
+      }
       case "Reconcile": {
         if (step.abortInFlightCalls) {
           const unchecked = calls.pending().filter((pending) => !pending.checked);

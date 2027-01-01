@@ -29,6 +29,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ToolWork from "../t4/toolWork.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -166,6 +167,7 @@ const make = Effect.gen(function* () {
     scope: McpThreadInvocationScope,
     input: WorktreeMcpHandoffInput,
     resumeRunId: RunId | null,
+    beforeCreating: Effect.Effect<void>,
   ) {
     const alreadyInWorktree = (worktreePath: string) =>
       failure(
@@ -286,6 +288,7 @@ const make = Effect.gen(function* () {
     }
 
     const ids = yield* handoffIds(scope);
+    yield* beforeCreating;
 
     // Mask interruption after worktree creation through setup; binding can detach and interrupt the caller.
     return yield* Effect.uninterruptibleMask((restore) =>
@@ -521,11 +524,47 @@ const make = Effect.gen(function* () {
             );
           }
           handoffThreadsInFlight.add(scope.thread.threadId);
-          return restore(performHandoff(scope, input, activeRunId)).pipe(
-            Effect.ensuring(
-              Effect.sync(() => handoffThreadsInFlight.delete(scope.thread.threadId)),
-            ),
-          );
+          // t4 fork (AI-865): reading and fetching stop at the limit. A worktree being made goes on
+          // behind the answer, since cutting it there would leave half of one.
+          let creating = false;
+          let gaveUp = false;
+          const beforeCreating = Effect.suspend(() => {
+            if (gaveUp) return Effect.interrupt;
+            creating = true;
+            return Effect.void;
+          });
+          return Effect.gen(function* () {
+            const work = yield* ToolWork.start(
+              performHandoff(scope, input, activeRunId, beforeCreating).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => handoffThreadsInFlight.delete(scope.thread.threadId)),
+                ),
+              ),
+            );
+            const ended = yield* restore(work.ended(ToolWork.TOOL_WORK_LIMIT)).pipe(
+              Effect.onInterrupt(() =>
+                Effect.andThen(
+                  work.stop,
+                  Effect.suspend(() =>
+                    creating ? work.ended(ToolWork.TOOL_WORK_LIMIT) : Effect.void,
+                  ),
+                ),
+              ),
+            );
+            if (Option.isSome(ended)) return yield* ended.value;
+            if (creating) {
+              return yield* failure(
+                "handoff_in_progress",
+                "Making the worktree takes longer than 90 seconds and goes on. Do not call this again or edit files here. Call t3_worktree_status until it shows the worktree: this turn then ends and goes on there.",
+              );
+            }
+            gaveUp = true;
+            yield* work.stop;
+            return yield* failure(
+              "operation_failed",
+              "Reading and fetching the repository took longer than 90 seconds, so the handoff was stopped. Nothing was changed. Call again.",
+            );
+          });
         }),
       );
     },
