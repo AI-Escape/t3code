@@ -1,3 +1,5 @@
+import * as DateTime from "effect/DateTime";
+
 /**
  * t4 fork: limit-stopped threads resume a few at a time, oldest stop first, at
  * the reset and from the dashboard's Resume all (one shared pace): ~20 at once
@@ -24,6 +26,25 @@ export const resumePace = (env: NodeJS.ProcessEnv = process.env): ResumePace => 
 /** Not paced: the adapter reports a reset a minute past the stop when another account is free. */
 export const isAccountHandOff = (stoppedAtMs: number, resetAtMs: number): boolean =>
   resetAtMs - stoppedAtMs <= HAND_OFF_MS;
+
+/**
+ * t4 fork (AI-852): when to resume a limit stop that T3 saves at `savedAt`. A resume is set up only
+ * if it is later than the run's saved end, so a stop saved late keeps its wait from now on. The
+ * minute past a hand-off covers the run's end, saved after this, so a real reset stays paced. A
+ * limit that had already reset when the turn ended keeps its time: it must not be retried.
+ */
+export const limitResumeAt = (
+  resetAt: string,
+  endedAt: DateTime.DateTime,
+  savedAt: DateTime.DateTime,
+): string => {
+  const resetMs = Date.parse(resetAt);
+  const waitMs = resetMs - DateTime.toEpochMillis(endedAt);
+  const earliestMs = DateTime.toEpochMillis(savedAt) + Math.min(waitMs, HAND_OFF_MS + 60_000);
+  return waitMs > 0 && earliestMs > resetMs
+    ? DateTime.formatIso(DateTime.makeUnsafe(earliestMs))
+    : resetAt;
+};
 
 let recent: ReadonlyArray<number> = [];
 
