@@ -297,11 +297,10 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     const active = yield* listAll({ includeTerminated: false });
     const content = formatSessionBoxesActiveIndex(active);
     // Best-effort mirror; SQLite remains authoritative. The next box write tries again.
-    indexStale = yield* Effect.promise(() =>
-      writeFileAtomically(resolveIndexPath(), content).then(
-        () => indexStale,
-        () => true,
-      ),
+    yield* Effect.promise(() =>
+      writeFileAtomically(resolveIndexPath(), content).catch(() => {
+        indexStale = true;
+      }),
     );
   }).pipe(
     Effect.onError(() =>
@@ -522,8 +521,8 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
   )(function* (boxId, patch) {
     const updated = yield* sql.withTransaction(mergeBoxRow(boxId, patch));
     if (updated === null) return null;
-    // Every use of a box saves its time here. Waiting for the file each time queued 25 callers
-    // behind a slow disk, and a server that stops waits for them all (AI-834).
+    // Every use of a box saves its time here. A file write each time queued 25 callers behind a slow
+    // disk, and a server that stops waits for them all (AI-834).
     if (updated.inIndexChanged || indexStale) yield* syncActiveIndex();
     return updated.merged;
   }, Effect.uninterruptible);

@@ -4096,7 +4096,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       };
 
       const createdSession = session;
-      // Once the session is visible as starting, finish startup even if the opener disconnects.
+      // Once the session is visible as starting, finish startup even if the opener disconnects. Only
+      // the wait for a Session Box can be cut off, and then the terminal ends as failed.
       yield* modifyManagerState((state) => {
         const sessions = new Map(state.sessions);
         sessions.set(sessionKey, createdSession);
