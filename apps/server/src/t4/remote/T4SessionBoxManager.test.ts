@@ -12817,7 +12817,9 @@ if (id === "i-camel") {
           expect(
             f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-force-term-pull"),
           ).toBe(true);
-          expect(agentForceTerm.state.fsListCalls).toContain("/home/max/private");
+          expect(NodeFS.existsSync(NodePath.join(privRoot, "AI-807", "force-pulled.json"))).toBe(
+            true,
+          );
 
           // 6. Unverified stopped persistent Spot box woken via ensureBoxReady keeps EBS (starts
           //    existing instance instead of terminating it) and unforced terminateBox on stopped
@@ -13285,8 +13287,13 @@ if (id === "i-camel") {
 
           // A message to a box that is being copied gets the running machine, not a stop and start.
           const wanted = yield* startAgent("box-818-wanted");
+          NodeFS.mkdirSync(NodePath.join(privRoot, "AI-818/many"), { recursive: true });
           for (let i = 0; i < 200; i += 1) {
             wanted.writePrivateFile(`AI-818/many/${i}.json`, String(i), { mtimeMs: BASE_TIME_MS });
+            // An older copy on mserv: these come one by one, not in an archive.
+            const older = NodePath.join(privRoot, `AI-818/many/${i}.json`);
+            NodeFS.writeFileSync(older, "older");
+            NodeFS.utimesSync(older, 1, 1);
           }
           wanted.state.fsReadDelayMs = 50;
           yield* store.upsertBox(boxRow("box-818-wanted", wanted, "stopped"));
@@ -13484,6 +13491,7 @@ if (id === "i-camel") {
       readonly config?: Partial<SessionBoxConfig>;
       /** Called for each start of the machine, which then fails. */
       readonly startFails?: () => void;
+      readonly isSpot?: boolean;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -13564,7 +13572,11 @@ if (id === "i-camel") {
             ...(options.config !== undefined ? { config: options.config } : {}),
             awsDriver: {
               ...f.awsDriver,
-              describe: async () => ({ state: "stopped", privateIp: "172.31.10.20" }),
+              describe: async () => ({
+                state: "stopped",
+                privateIp: "172.31.10.20",
+                ...(options.isSpot === true ? { lifecycle: "spot" } : {}),
+              }),
               start: async (input) => {
                 if (options.startFails === undefined) return f.awsDriver.start(input);
                 options.startFails();
@@ -13664,6 +13676,78 @@ if (id === "i-camel") {
             error: null,
           });
         }),
+      ),
+  );
+
+  it.effect(
+    "starts a stopped box only for its files at first, and fully once such a copy has failed (AI-835)",
+    () =>
+      withPrivateHeavyBox(({ f, agent, row, calls, missingOnMserv }) =>
+        Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const snapshotPath = NodePath.join(f.tmp, "good-snapshot.tar.zst");
+          NodeFS.writeFileSync(snapshotPath, "good snapshot");
+          const withGoodSnapshot = {
+            ...stoppedAfterFailedCopy,
+            error: null,
+            snapshotPath,
+            snapshotSha256: NodeCrypto.createHash("sha256").update("good snapshot").digest("hex"),
+            snapshotCreatedAt: stoppedAfterFailedCopy.stoppedAt,
+          };
+          const unreadable = "/home/max/private/AI-835/usa-rs/src/7.ts";
+          agent.state.failFsReadPaths.add(unreadable);
+          agent.state.bootstrapped = false;
+          yield* store.upsertBox(row(withGoodSnapshot));
+
+          yield* TestClock.adjust("5 hours");
+          yield* sweepAndWait;
+          expect([calls("start"), calls("terminate")]).toEqual([1, 0]);
+          expect(agent.state.bootstraps).toHaveLength(0);
+          expect(agent.state.spawns).toHaveLength(0);
+          expect((yield* store.getByBoxId("box-835"))?.error).toBe("private_pull_failed");
+
+          agent.state.failFsReadPaths.clear();
+          yield* TestClock.adjust("1 hour");
+          yield* sweepAndWait;
+          expect(agent.state.bootstraps).toHaveLength(1);
+          expect(missingOnMserv()).toEqual([]);
+          expect([calls("start"), calls("terminate")]).toEqual([2, 1]);
+          expect(yield* store.getByBoxId("box-835")).toMatchObject({
+            state: "hibernated",
+            instanceId: null,
+            error: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
+    "waits longer after each failed copy from a stopped spot machine instead of starting it on every sweep (AI-835)",
+    () =>
+      withPrivateHeavyBox(
+        ({ agent, row, calls, missingOnMserv }) =>
+          Effect.gen(function* () {
+            const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+            agent.state.failFsReadPaths.add("/home/max/private/AI-835/usa-rs/src/7.ts");
+            yield* store.upsertBox(row(stoppedAfterFailedCopy));
+            yield* TestClock.adjust("5 hours");
+            for (let sweep = 0; sweep < 4; sweep += 1) yield* sweepAndWait;
+            expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([1, 1, 0]);
+
+            yield* TestClock.adjust("11 minutes");
+            for (let sweep = 0; sweep < 4; sweep += 1) yield* sweepAndWait;
+            expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([2, 2, 0]);
+
+            agent.state.failFsReadPaths.clear();
+            yield* TestClock.adjust("11 minutes");
+            yield* sweepAndWait;
+            expect(calls("start")).toBe(2);
+            yield* TestClock.adjust("11 minutes");
+            yield* sweepAndWait;
+            expect([calls("start"), calls("terminate")]).toEqual([3, 1]);
+            expect(missingOnMserv()).toEqual([]);
+          }),
+        { isSpot: true },
       ),
   );
 
