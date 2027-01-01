@@ -341,12 +341,12 @@ it.effect("a T3 tool's heartbeat is no sign of a working turn, a command's is (A
         Effect.provide(
           makeTestQueryRunner({
             query: () =>
-              ({
-                close: () => {},
-                async *[Symbol.asyncIterator]() {
+              Object.assign(
+                (async function* () {
                   yield* frames;
-                },
-              }) as unknown as ClaudeSdk.Query,
+                })(),
+                { close: () => {}, [Symbol.asyncDispose]: async () => {} },
+              ) as unknown as ClaudeSdk.Query,
           }),
         ),
       );

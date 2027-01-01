@@ -1581,7 +1581,7 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
             },
           });
           const respond = (body: string) =>
-            Effect.flip(harness.call("pull_request_respond", { body }));
+            Effect.flip(harness.call("pull_request_respond", { number: 42, body }));
           expect((yield* respond("lost")).message).toContain(
             "The host never answered: the comment",
           );
