@@ -798,7 +798,10 @@ export const Thread = {
       readonly worktreePath?: string | null;
       readonly expectedWorktreePath?: string | null;
       readonly expectedEmpty?: boolean;
-      readonly continuation?: { readonly text: string } | "resume";
+      /** `requestedByRun` is the asking run's index. Default: the active run, else the last one. */
+      readonly continuation?:
+        | { readonly text: string; readonly requestedByRun?: number }
+        | "resume";
     },
   ): CommandBuilder => ({
     _tag: "CommandBuilder",
@@ -806,15 +809,22 @@ export const Thread = {
     threadId,
     build: Effect.fn("Story.Thread.updateMetadata")(function* (ctx, tid) {
       const { continuation, ...rest } = fields;
+      const askingRunId = Effect.fnUntraced(function* (index?: number) {
+        const projection = yield* projectionOf(ctx.orchestrator, tid);
+        return yield* orFail(
+          index === undefined ? activeRunId(projection) : projection.runs[index]?.id,
+          "thread.metadata.update: no run asked for the move",
+        );
+      });
       const input =
-        continuation === "resume"
-          ? {
-              resumeRunId: yield* orFail(
-                activeRunId(yield* projectionOf(ctx.orchestrator, tid)),
-                "thread.metadata.update: no run to resume",
-              ),
-            }
-          : continuation;
+        continuation === undefined
+          ? undefined
+          : continuation === "resume"
+            ? { resumeRunId: yield* askingRunId() }
+            : {
+                text: continuation.text,
+                requestedByRunId: yield* askingRunId(continuation.requestedByRun),
+              };
       return {
         type: "thread.metadata.update",
         commandId: ctx.nextCommandId("metadata"),

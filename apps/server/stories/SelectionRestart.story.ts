@@ -345,6 +345,182 @@ describe("Regressions: Selection Restart & Workspace Handoff", () => {
       }),
   );
 
+  const lateMove = Effect.fnUntraced(function* (mode: "pooled" | "exclusive") {
+    const cwd = yield* checkpointWorkspace(`story-late-move-${mode}`);
+    const handoffCwd = yield* checkpointWorkspace(`story-late-move-${mode}-target`);
+    const t1 = Thread.ref(`late-move-${mode}`);
+    const story = Story.make({
+      name: `late-move-${mode}`,
+      defaultModel: codexModel,
+      providers: {
+        codex: {
+          driver: "codex",
+          capabilities:
+            mode === "exclusive"
+              ? {
+                  sessions: {
+                    supportsMultipleProviderThreadsPerSession: false,
+                    supportsModelSwitchInSession: false,
+                  },
+                }
+              : {},
+        },
+      },
+    });
+    return {
+      cwd,
+      handoffCwd,
+      t1,
+      story,
+      asks: [
+        Story.when(Thread.create(t1, { worktreePath: cwd })),
+        Story.when(Thread.send(t1, "move to a worktree")),
+        Story.turnStarts(t1, "move to a worktree"),
+      ].flat(),
+      // The worktree is ready; the first run asked for it.
+      move: Story.when(
+        Thread.updateMetadata(t1, {
+          branch: "late-move",
+          worktreePath: handoffCwd,
+          continuation: { text: "continue in the worktree", requestedByRun: 0 },
+        }),
+      ),
+      // Only a pooled session outlives the thread it unloads.
+      unloads:
+        mode === "pooled"
+          ? [
+              Story.call(Provider.unloadThread, { threadId: t1 }),
+              Story.succeed(Provider.unloadThread),
+            ]
+          : [],
+      ends: (worktreePath: string, messages: ReadonlyArray<string>) =>
+        Story.projection(t1, (p) => {
+          assert.equal(p.thread.worktreePath, worktreePath);
+          assert.deepEqual(
+            p.messages.filter((message) => message.role === "user").map((message) => message.text),
+            messages,
+          );
+        }),
+    };
+  });
+  const sessionModes = ["pooled", "exclusive"] as const;
+
+  it.effect.each(
+    sessionModes.flatMap((mode) =>
+      (["the asking run", "the thread after that run ended", "a later run"] as const).map(
+        (stopped) => ({ mode, stopped }),
+      ),
+    ),
+  )(
+    "[AI-874] a worktree ready after Stop reached $stopped moves a $mode session and starts nothing",
+    ({ mode, stopped }) =>
+      Effect.gen(function* () {
+        const { t1, story, asks, move, unloads, ends, handoffCwd } = yield* lateMove(mode);
+        const later = stopped === "a later run";
+        yield* story(
+          asks,
+          ...(stopped === "the asking run"
+            ? [Story.when(Thread.stop(t1)), Story.turnInterrupts(t1)]
+            : [Story.emit(Provider.turnCompleted(t1))]),
+          ...(stopped === "the thread after that run ended" ? [Story.when(Thread.stop(t1))] : []),
+          ...(later
+            ? [
+                Story.when(Thread.send(t1, "something else")),
+                Story.turnStarts(t1, "something else"),
+                Story.when(Thread.stop(t1)),
+                Story.turnInterrupts(t1),
+              ]
+            : []),
+          move,
+          unloads,
+          Story.runs(
+            t1,
+            later
+              ? ["completed", "interrupted"]
+              : [stopped === "the asking run" ? "interrupted" : "completed"],
+          ),
+          ends(handoffCwd, ["move to a worktree", ...(later ? ["something else"] : [])]),
+        );
+      }),
+  );
+
+  it.effect.each(
+    sessionModes.flatMap((mode) =>
+      (["stopped", "completed"] as const).map((asking) => ({ mode, asking })),
+    ),
+  )(
+    "[AI-874] a worktree ready after a new run replaced the $asking one leaves that run on a $mode session alone",
+    ({ mode, asking }) =>
+      Effect.gen(function* () {
+        const { t1, story, asks, move, ends, cwd } = yield* lateMove(mode);
+        yield* story(
+          asks,
+          ...(asking === "stopped"
+            ? [Story.when(Thread.stop(t1)), Story.turnInterrupts(t1)]
+            : [Story.emit(Provider.turnCompleted(t1))]),
+          Story.when(Thread.send(t1, "something else")),
+          Story.turnStarts(t1, "something else"),
+          move,
+          Story.rejected("OrchestratorDispatchError", /Another run took over the thread/),
+          Story.emit(Provider.turnCompleted(t1)),
+          Story.runs(t1, [asking === "stopped" ? "interrupted" : "completed", "completed"]),
+          ends(cwd, ["move to a worktree", "something else"]),
+        );
+      }),
+  );
+
+  it.effect.each(sessionModes)(
+    "[AI-874] a worktree ready after its run ended delivers the prompt once on a %s session",
+    (mode) =>
+      Effect.gen(function* () {
+        const { t1, story, asks, move, unloads, ends, handoffCwd } = yield* lateMove(mode);
+        yield* story(
+          asks,
+          Story.emit(Provider.turnCompleted(t1)),
+          move,
+          unloads,
+          Story.call(Provider.startTurn, {
+            threadId: t1,
+            text: /continue in the worktree/,
+            cwd: handoffCwd,
+          }),
+          Story.succeed(Provider.startTurn),
+          Story.emit(Provider.turnRunning(t1)),
+          Story.emit(Provider.turnCompleted(t1)),
+          Story.runs(t1, ["completed", "completed"]),
+          ends(handoffCwd, ["move to a worktree", "continue in the worktree"]),
+        );
+      }),
+  );
+
+  it.effect.each(sessionModes)(
+    "[AI-874] a message queued behind a stopping run is all that runs in the new worktree on a %s session",
+    (mode) =>
+      Effect.gen(function* () {
+        const { t1, story, asks, move, unloads, ends, handoffCwd } = yield* lateMove(mode);
+        yield* story(
+          asks,
+          Story.when(Thread.stop(t1)),
+          Story.call(Provider.interruptTurn, { threadId: t1 }),
+          Story.when(Thread.queue(t1, "something else")),
+          move,
+          Story.succeed(Provider.interruptTurn),
+          Story.emit(Provider.noWait(Provider.turnInterrupted(t1))),
+          unloads,
+          Story.call(Provider.startTurn, {
+            threadId: t1,
+            text: /something else/,
+            cwd: handoffCwd,
+          }),
+          Story.succeed(Provider.startTurn),
+          Story.emit(Provider.turnRunning(t1)),
+          Story.emit(Provider.turnCompleted(t1)),
+          Story.runs(t1, ["interrupted", "completed"]),
+          ends(handoffCwd, ["move to a worktree", "something else"]),
+        );
+      }),
+  );
+
   it.effect(
     "[PR #27141] Stop during a restart interrupts the turn the restart could not stop",
     () => {
