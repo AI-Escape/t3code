@@ -449,6 +449,8 @@ export async function startMockSessionAgent(
           socket: null,
         };
         procs.set(procId, tracked);
+        // As on the real agent: a command may end before it has read its input.
+        child.stdin.on("error", () => {});
 
         // Held until the process ends, so no chunk border can cut a path in two.
         const heldStdout: Array<Buffer> = [];
