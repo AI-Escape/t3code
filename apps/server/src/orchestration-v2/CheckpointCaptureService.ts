@@ -23,6 +23,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 // Git processes are already capped server-wide; this keeps one thread from taking every slot.
 const REPOSITORY_CAPTURE_CONCURRENCY = 6;
@@ -418,6 +419,8 @@ export const layer: Layer.Layer<
     return CheckpointCaptureServiceV2.of({
       execute: Effect.fn("CheckpointCaptureServiceV2.execute")(function (input) {
         return execute(input).pipe(
+          // t4 fork (AI-823): a turn that ended after its Session Box stopped must not start it.
+          Effect.provideService(VcsProcess.RunningSessionBoxOnly, true),
           Effect.mapError((cause) =>
             isCheckpointCaptureExecutionError(cause)
               ? cause

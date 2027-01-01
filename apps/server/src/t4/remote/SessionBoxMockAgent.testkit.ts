@@ -99,6 +99,21 @@ export interface StartedMockSessionAgent {
   readonly close: () => Promise<void>;
 }
 
+/** Replaces each `from` with its `to` in bytes, so NUL-delimited git output survives. */
+function rewriteBytes(
+  input: Buffer,
+  pairs: ReadonlyArray<readonly [from: string, to: string]>,
+): Buffer {
+  let text = input.toString("latin1");
+  for (const [from, to] of pairs) {
+    text = text.replaceAll(
+      Buffer.from(from).toString("latin1"),
+      Buffer.from(to).toString("latin1"),
+    );
+  }
+  return Buffer.from(text, "latin1");
+}
+
 interface TrackedProc {
   readonly procId: string;
   readonly child: NodeChildProcess.ChildProcessWithoutNullStreams;
@@ -176,6 +191,11 @@ export interface MockSessionAgentOptions {
   readonly privateSync?: boolean;
   /** When true, omits `privateSync` from `/health` to simulate a pre-bake AMI. */
   readonly omitPrivateSync?: boolean;
+  /**
+   * AI-823: paths as T3 names them, and where they really are on this box. A box has its own disk:
+   * with these, a path T3 made on its own side is missing for a process here, as in production.
+   */
+  readonly pathView?: ReadonlyArray<readonly [server: string, box: string]>;
   /** When true, `/health` includes live spawned procs in `activeProcs` (additive with `state.activeProcs`). */
   readonly trackLiveProcs?: boolean;
   readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
@@ -229,6 +249,10 @@ export async function startMockSessionAgent(
 
   const procs = new Map<string, TrackedProc>();
   const openSockets = new Set<NodeNet.Socket>();
+  const toBox = input.pathView ?? [];
+  const toServer = toBox.map(([server, box]) => [box, server] as const);
+  const onBox = (text: string) =>
+    toBox.reduce((value, [server, box]) => value.replaceAll(server, box), text);
 
   const checkAuth = (authHeader: string | undefined): boolean => {
     if (state.failAuth) return false;
@@ -343,7 +367,18 @@ export async function startMockSessionAgent(
           pty?: boolean;
         };
         const procId = `proc-${NodeCrypto.randomBytes(6).toString("hex")}`;
-        const mappedCwd = body.cwd ? mapPath(state.fsRoot, body.cwd) : state.fsRoot;
+        const boxCwd = body.cwd === undefined ? undefined : onBox(body.cwd);
+        // The real agent refuses a missing cwd; older tests rely on this mock making it.
+        if (input.pathView !== undefined && boxCwd !== undefined && !NodeFS.existsSync(boxCwd)) {
+          sendJson(400, { error: `invalid cwd: ${body.cwd}` });
+          return;
+        }
+        const mappedCwd =
+          input.pathView !== undefined && boxCwd !== undefined
+            ? boxCwd
+            : body.cwd
+              ? mapPath(state.fsRoot, body.cwd)
+              : state.fsRoot;
         NodeFS.mkdirSync(mappedCwd, { recursive: true });
         state.spawns.push({
           procId,
@@ -354,9 +389,12 @@ export async function startMockSessionAgent(
           ...(body.env ? { env: body.env } : {}),
           ...(body.pty !== undefined ? { pty: body.pty } : {}),
         });
-        const child = NodeChildProcess.spawn(body.command, [...(body.args ?? [])], {
+        const boxEnv = Object.fromEntries(
+          Object.entries(body.env ?? {}).map(([name, value]) => [name, onBox(value)]),
+        );
+        const child = NodeChildProcess.spawn(body.command, (body.args ?? []).map(onBox), {
           cwd: mappedCwd,
-          env: { ...process.env, ...body.env },
+          env: { ...process.env, ...boxEnv },
           stdio: ["pipe", "pipe", "pipe"],
         });
         const tracked: TrackedProc = {
@@ -369,7 +407,13 @@ export async function startMockSessionAgent(
         };
         procs.set(procId, tracked);
 
+        // Held until the process ends, so no chunk border can cut a path in two.
+        const heldStdout: Array<Buffer> = [];
         child.stdout.on("data", (chunk: Buffer) => {
+          if (toBox.length > 0) {
+            heldStdout.push(chunk);
+            return;
+          }
           if (tracked.socket && !tracked.socket.destroyed) {
             tracked.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDOUT, chunk));
           } else {
@@ -384,6 +428,14 @@ export async function startMockSessionAgent(
           }
         });
         child.on("close", (code, signal) => {
+          if (heldStdout.length > 0) {
+            const output = rewriteBytes(Buffer.concat(heldStdout), toServer);
+            if (tracked.socket && !tracked.socket.destroyed) {
+              tracked.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDOUT, output));
+            } else {
+              tracked.stdoutBacklog.push(output);
+            }
+          }
           tracked.exited = { code, signal };
           if (tracked.socket && !tracked.socket.destroyed) {
             tracked.socket.write(
@@ -697,7 +749,9 @@ export async function startMockSessionAgent(
       for (const frame of decoder.push(buf)) {
         switch (frame.type) {
           case STDIO_FRAME_TYPE.STDIN:
-            if (!tracked.child.stdin.destroyed) tracked.child.stdin.write(frame.payload);
+            if (!tracked.child.stdin.destroyed) {
+              tracked.child.stdin.write(rewriteBytes(frame.payload, toBox));
+            }
             break;
           case STDIO_FRAME_TYPE.STDIN_EOF:
             if (!tracked.child.stdin.destroyed) tracked.child.stdin.end();

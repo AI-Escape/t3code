@@ -59,6 +59,9 @@
       "entry": [
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
+        // t4 fork (AI-823): packed on its own, for Session Boxes.
+        "src/t4/remote/session-box-checkpoint-worker.ts!",
+        "scripts/checkpoint-worker-pack.ts",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
         "scripts/probe-claude-fork-local-rollback-replay.ts",

@@ -57,6 +57,7 @@ import { indexHasFlaggedEntries } from "./gitIndexStat.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 // t4 fork (AI-770): recognize Session Box paths during probeWorkTree without local fs.exists.
+import * as SessionBoxCheckpoints from "../t4/remote/sessionBoxCheckpoints.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export interface ExecuteGitInput {
@@ -2058,6 +2059,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                       Effect.catchTags({ StaleCaptureIndex: (error) => Effect.die(error) }),
                       Effect.asVoid,
                     ),
+                  gitCommonDir,
                 );
               }),
             ),
@@ -3259,7 +3261,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
   return {
     execute,
-    checkpoints,
+    // t4 fork (AI-823): a Session Box's files are not on this machine.
+    checkpoints: yield* SessionBoxCheckpoints.routeCheckpointsToSessionBox(checkpoints),
     detectRepository,
     isInsideWorkTree,
     listWorkspaceFiles,

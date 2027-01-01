@@ -1120,6 +1120,30 @@ export class RemoteStdioConnection {
     this.pendingFrames.push(encodeStdioFrame(STDIO_FRAME_TYPE.SIGNAL, signal));
   }
 
+  /**
+   * AI-823: after the connection broke. The box stops a process whose connection is gone, with five
+   * seconds to clean up, so this asks until it reports the end or `timeoutMs` is over.
+   */
+  async stopAndConfirm(timeoutMs: number): Promise<void> {
+    const procId = this.procId;
+    if (procId === null) return;
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      const gone = await requestJson<{ readonly delivered?: boolean }>(this.target, {
+        method: "POST",
+        path: "/proc/signal",
+        body: { procId, signal: "SIGTERM" },
+        timeoutMs: 2_000,
+        allowErrorStatus: true,
+      }).then(
+        ({ status, data }) => status === 404 || (status === 200 && data.delivered === false),
+        () => false,
+      );
+      if (gone) return;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
   private finishExit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exited) return;
     this.exited = true;
@@ -1723,6 +1747,9 @@ export interface RemoteCommandRunResult {
   readonly timedOut: boolean;
 }
 
+/** Longer than the five seconds the box gives a process whose connection is gone. */
+const LOST_PROCESS_WAIT_MS = 10_000;
+
 /**
  * Runs a single remote command to completion over `/proc/spawn` + `Upgrade: t4-stdio/1`.
  * Used by server-side hooks, settle scripts, VCS commands, and Claude history worker.
@@ -1740,6 +1767,11 @@ export async function runRemoteCommand(
     readonly maxOutputBytes?: number;
     readonly onStdoutChunk?: (chunk: Uint8Array) => void;
     readonly onSpawn?: () => void;
+    /**
+     * AI-823: for a command that must clean up after itself. An abort or the time limit sends
+     * SIGTERM and this settles only once the process is gone; SIGKILL follows after the grace.
+     */
+    readonly stop?: { readonly signal: AbortSignal; readonly graceMs: number };
   },
   retryOptions?: RemoteStdioRetryOptions,
 ): Promise<RemoteCommandRunResult> {
@@ -1766,6 +1798,7 @@ export async function runRemoteCommand(
       if (settled) return;
       settled = true;
       clearCommandTimer();
+      input.stop?.signal.removeEventListener("abort", stop);
       resolve({
         code,
         signal,
@@ -1785,14 +1818,15 @@ export async function runRemoteCommand(
         cwd: input.cwd,
         ...(input.env !== undefined ? { env: input.env } : {}),
         cgroup: input.cgroup,
-        timeoutMs: input.timeoutMs ?? 0,
+        // The box gives a timed-out process five seconds; leave the longer grace to this side.
+        timeoutMs: input.timeoutMs ? input.timeoutMs + (input.stop?.graceMs ?? 0) : 0,
       },
       {
         onSpawn: () => {
           input.onSpawn?.();
         },
         onRecoveryStart: () => {
-          clearCommandTimer();
+          if (!stopping) clearCommandTimer();
         },
         onRecoveryEnd: () => {
           armCommandTimer();
@@ -1823,21 +1857,45 @@ export async function runRemoteCommand(
           if (settled) return;
           settled = true;
           clearCommandTimer();
-          reject(err);
+          input.stop?.signal.removeEventListener("abort", stop);
+          if (input.stop === undefined) {
+            reject(err);
+            return;
+          }
+          void conn.stopAndConfirm(LOST_PROCESS_WAIT_MS).then(() => reject(err));
         },
       },
       retryOptions,
     );
 
+    let stopping = false;
+    const stop = () => {
+      if (settled || stopping) return;
+      stopping = true;
+      clearCommandTimer();
+      conn.sendSignal("SIGTERM");
+      timer = setTimeout(() => {
+        conn.sendSignal("SIGKILL");
+        timer = setTimeout(() => finish(null, "SIGKILL"), LOST_PROCESS_WAIT_MS);
+      }, input.stop?.graceMs ?? 0);
+    };
+
     const armCommandTimer = () => {
+      if (stopping) return;
       clearCommandTimer();
       if (settled || input.timeoutMs === undefined || input.timeoutMs <= 0) return;
       timer = setTimeout(() => {
         timedOut = true;
+        if (input.stop !== undefined) {
+          stop();
+          return;
+        }
         conn.sendSignal("SIGKILL");
         finish(null, "SIGKILL");
       }, input.timeoutMs);
     };
+
+    input.stop?.signal.addEventListener("abort", stop, { once: true });
 
     armCommandTimer();
 
