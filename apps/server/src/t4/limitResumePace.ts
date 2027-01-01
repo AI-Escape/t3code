@@ -72,7 +72,7 @@ export interface StartRequest {
 }
 
 /** The login to start on now, or when to ask again. `blocked`: no login can run it, slot or not. */
-export type StartOutcome =
+type StartOutcome =
   | { readonly login: string }
   | { readonly login?: undefined; readonly retryAt: number; readonly blocked: boolean };
 
