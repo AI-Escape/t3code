@@ -151,7 +151,9 @@ const handlers = {
         return {
           withdrawn: false,
           requestIds: [],
-          message: "No open async question or secret card to withdraw on this thread.",
+          message:
+            "No open async question or secret card to withdraw on this thread. A Plan card still " +
+            "held until this turn ends, if there was one, is dropped and will not be posted.",
         };
       }
       return {
