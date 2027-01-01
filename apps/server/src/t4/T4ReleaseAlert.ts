@@ -779,7 +779,7 @@ const unavailableReason = (label: string, capacity: RmCapacity, now: number): st
 const withNotes = (lead: string | null, notes: ReadonlyArray<string>): string =>
   [
     ...(lead === null ? [] : [lead]),
-    ...(notes.length === 0 ? [] : [`The user wrote while you were stopped:`, ...notes]),
+    ...(notes.length === 0 ? [] : ["The user wrote this while you were stopped:", ...notes]),
   ].join("\n\n");
 
 /** False when it did not reach the thread; `outgoing` is saved then. */
@@ -897,15 +897,19 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
   if (submissionId !== undefined && stored.submissionIds.includes(submissionId)) {
     return { status: 200, body: { ok: true, replayed: true } };
   }
+  const answerKey = `${requestId}:${submissionId ?? text}`;
+  const unsent = stored.outgoing;
   const state: BlockedReleaseManagerState = {
     ...stored,
+    // What a crash kept from being sent goes along with this answer.
+    notes: unsent !== null && unsent.key !== answerKey ? [unsent.text] : stored.notes,
+    outgoing: null,
     submissionIds:
       submissionId === undefined
         ? stored.submissionIds
         : [...stored.submissionIds, submissionId].slice(-KEPT_SUBMISSIONS),
   };
   const isCurrent = state.acknowledgedAt === null && isRequestOf(thread.id, state, requestId);
-  const answerKey = `${requestId}:${submissionId ?? text}`;
 
   const save = (next: BlockedReleaseManagerState, body: Record<string, unknown> = { ok: true }) =>
     store.setMeta(key, serializeBlockedState(next)).pipe(
@@ -933,8 +937,6 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
     target: ModelSelection,
     body?: Record<string, unknown>,
   ) {
-    // An earlier answer is still on its way; the sweep sends it within two minutes.
-    if (state.outgoing !== null && state.outgoing.key !== answerKey) return TRY_AGAIN;
     const outgoing = { key: answerKey, text: withNotes(lead, state.notes) };
     if (!(yield* sendOutgoing({ store, delivery, rm: thread, state: stored, outgoing }))) {
       yield* store.setMeta(key, serializeBlockedState(stored)).pipe(Effect.ignore);
@@ -946,7 +948,6 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
         providerInstanceId: target.instanceId,
         model: target.model,
         notes: [],
-        outgoing: null,
       },
       body,
     );
