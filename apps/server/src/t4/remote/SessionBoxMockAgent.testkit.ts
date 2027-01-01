@@ -256,6 +256,8 @@ export interface MockSessionAgentOptions {
    * with these, a path T3 made on its own side is missing for a process here, as in production.
    */
   readonly pathView?: ReadonlyArray<readonly [server: string, box: string]>;
+  /** AI-854: programs in this folder win over this computer's, such as a `git` that hangs. */
+  readonly binDir?: string;
   /** When true, `/health` includes live spawned procs in `activeProcs` (additive with `state.activeProcs`). */
   readonly trackLiveProcs?: boolean;
   readonly onBeforeSnapshotExport?: (req: unknown) => Promise<void>;
@@ -477,6 +479,9 @@ export async function startMockSessionAgent(
         const boxEnv = Object.fromEntries(
           Object.entries(body.env ?? {}).map(([name, value]) => [name, onBox(value)]),
         );
+        if (input.binDir !== undefined) {
+          boxEnv["PATH"] = `${input.binDir}:${process.env["PATH"] ?? ""}`;
+        }
         let args = (body.args ?? []).map(onBox);
         if (args.some((arg) => arg.includes("/proc/loadavg"))) {
           const { containers = [], dockerExit = 0, load5 = 0, failure } = state.work;

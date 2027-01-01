@@ -379,3 +379,28 @@ connection ran on a box under the plain name made every Codex thread without a b
   the whole wait. Each step of a detach has a limit of its own, but there is one per subagent.
 - **The conversation of a deleted box does not come back with it.** Codex keeps it in a file on the
   box, so the thread goes on in a new Codex conversation with its visible history.
+
+## Git of a Session Box (AI-854)
+
+A refresh after a turn took 7 minutes on usa-rs with 180 boxes, while git itself needed 0.2 seconds.
+All boxes shared the two places for background git on this machine, and a refresh made about 20 calls,
+one after another. It makes 3 now.
+
+- **Git of a box takes a place of that box** (`inSessionBoxPlace`), never one of this machine's. The
+  places here protect this machine's processor and disk, where that git does not run. One box that
+  hangs must hold up only its own session. Calls to GitHub keep their limits, because those protect
+  the GitHub account.
+- **A refresh makes one trip for the reads it will need.** More trips at once would only move the wait
+  to T3's main thread, where every call costs work. What to ask for is what the last refresh of that
+  folder used. For a new folder, or one whose situation changed (its branch has no upstream yet), it
+  is what the project's other folders used, with the branch name replaced. The git code knows nothing
+  about this, and a wrong guess costs one more trip, never a wrong answer.
+- **An answer belongs to the refresh that fetched it and serves one read.** It is dropped when the
+  refresh ends, after a command that may change something (everything `isSharedSessionBoxRead` does not
+  name), and after 5 seconds. A second read of the branch in one refresh asks whether the branch moved,
+  so it goes to the box. Foreground git never takes one.
+- **This machine's disk says nothing about a folder on a box.** Code that looks there for a repository,
+  an index or a lock finds nothing and asks the box again, or hashes the server's own 21 MB of refs for
+  each box. Ask `isOnSessionBox` first. The status may therefore use a box's base branch for up to 5
+  minutes after only its refs changed. Foreground git always looks it up.
+- **Trips never start a box and never count as activity**, like every background read.

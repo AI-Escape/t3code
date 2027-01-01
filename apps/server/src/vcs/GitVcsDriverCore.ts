@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -49,6 +50,7 @@ import { createLegacyTextEncodingDetector } from "@t3tools/shared/filePreview";
 import { dedupeRemoteBranchesWithLocalMatches, refSearchMatches } from "@t3tools/shared/git";
 import { RAISE_OOM_SCORE_LINE } from "@t3tools/shared/AgentScope";
 // t4 fork (AI-770): route Session Box git commands remotely and keep background polls non-waking.
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -1801,9 +1803,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { boxes, ready, isBackground };
   });
 
+  const sessionBoxGitEnv = (input: GitVcsDriver.ExecuteGitInput) => {
+    const env: Record<string, string> = { GIT_OPTIONAL_LOCKS: "0" };
+    const merged = { ...input.env, ...serverGitConfigEnv({ ...input.env }, hostPlatform) };
+    for (const [name, value] of Object.entries(merged)) {
+      if (typeof value === "string") env[name] = value;
+    }
+    return env;
+  };
+
   const executeOn = Effect.fnUntraced(function* (
     input: GitVcsDriver.ExecuteGitInput,
-    sessionBox: Effect.Success<ReturnType<typeof readySessionBox>>,
+    sessionBox:
+      | Effect.Success<ReturnType<typeof readySessionBox>>
+      | { readonly answer: SessionBoxGitReads.SessionBoxGitAnswer },
   ) {
     const commandInput = {
       ...input,
@@ -1815,36 +1828,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const runGitCommand = Effect.fn("runGitCommand")(function* () {
       // t4 fork (AI-770): route Session Box git commands over `/proc/spawn` (`cgroup: "work"`).
       if (sessionBox !== null) {
-        const { boxes, ready, isBackground } = sessionBox;
-        const remoteEnv: Record<string, string> = {
-          GIT_OPTIONAL_LOCKS: "0",
-        };
-        const merged = {
-          ...input.env,
-          ...serverGitConfigEnv({ ...input.env }, hostPlatform),
-        };
-        for (const [k, v] of Object.entries(merged)) {
-          if (typeof v === "string") remoteEnv[k] = v;
-        }
-        const remoteChild = yield* boxes
-          .spawnEffectHandle(ready, {
-            command: "git",
-            args: commandInput.args,
-            cwd: commandInput.cwd,
-            env: remoteEnv,
-            cgroup: "work",
-            ...(isBackground ? { touchActivity: false } : {}),
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new GitCommandError({
-                  ...gitCommandContext(commandInput),
-                  detail: "Failed to spawn remote Git process on Session Box.",
-                  cause,
-                }),
-            ),
-          );
+        const remoteChild: Pick<
+          ChildProcessSpawner.ChildProcessHandle,
+          "stdin" | "stdout" | "stderr" | "exitCode" | "kill"
+        > = yield* "answer" in sessionBox
+          ? Effect.succeed({
+              stdout: Stream.make(sessionBox.answer.stdout),
+              stderr: Stream.make(sessionBox.answer.stderr),
+              stdin: Sink.drain,
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(sessionBox.answer.exitCode)),
+              kill: () => Effect.void,
+            })
+          : sessionBox.boxes
+              .spawnEffectHandle(sessionBox.ready, {
+                command: "git",
+                args: commandInput.args,
+                cwd: commandInput.cwd,
+                env: sessionBoxGitEnv(input),
+                cgroup: "work",
+                ...(sessionBox.isBackground ? { touchActivity: false } : {}),
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new GitCommandError({
+                      ...gitCommandContext(commandInput),
+                      detail: "Failed to spawn remote Git process on Session Box.",
+                      cause,
+                    }),
+                ),
+              );
         const endRemoteGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
           effect.pipe(
             Effect.onError(() =>
@@ -2148,28 +2161,68 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // subfolders of one repository) fail with "Cannot fast-forward to multiple branches".
   const withPullLock = makeRepositoryLock();
 
-  const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
-    readySessionBox(input).pipe(
-      Effect.flatMap((sessionBox) =>
-        executeOn(input, sessionBox).pipe(
-          withMetrics({
-            counter: gitCommandsTotal,
-            timer: gitCommandDuration,
-            attributes: {
-              operation: input.operation,
-            },
-          }),
-          (execution) =>
-            input.timeoutMs === null || (input.timeoutMs ?? DEFAULT_TIMEOUT_MS) > DEFAULT_TIMEOUT_MS
-              ? execution
-              : Effect.gen(function* () {
-                  const lane = (yield* GitVcsDriver.BackgroundGitWork)
-                    ? backgroundGitProcesses
-                    : gitProcesses;
-                  return yield* lane.withPermits(1)(execution);
-                }),
-        ),
+  const executeInPlace = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
+    const sessionBox = yield* readySessionBox(input);
+    const execution = executeOn(input, sessionBox).pipe(
+      withMetrics({
+        counter: gitCommandsTotal,
+        timer: gitCommandDuration,
+        attributes: {
+          operation: input.operation,
+        },
+      }),
+    );
+    if (input.timeoutMs === null || (input.timeoutMs ?? DEFAULT_TIMEOUT_MS) > DEFAULT_TIMEOUT_MS) {
+      return yield* execution;
+    }
+    // t4 fork (AI-854): the places below protect this machine, where git of a box does not run.
+    if (sessionBox !== null) {
+      return yield* SessionBoxGitReads.inSessionBoxPlace(
+        sessionBox.ready.box.boxId,
+        sessionBox.isBackground,
+        execution,
+      );
+    }
+    const lane = (yield* GitVcsDriver.BackgroundGitWork) ? backgroundGitProcesses : gitProcesses;
+    return yield* lane.withPermits(1)(execution);
+  });
+
+  /**
+   * t4 fork (AI-854): a read takes its answer from a trip to the Session Box that the refresh it
+   * belongs to made already, or makes now together with the reads that follow.
+   */
+  const executeInRefresh = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
+    const refresh = yield* SessionBoxGitReads.CurrentSessionBoxGitRefresh;
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (
+      refresh === null ||
+      refresh.cwd !== input.cwd ||
+      Option.isNone(boxesOpt) ||
+      !(yield* GitVcsDriver.BackgroundGitWork)
+    ) {
+      return yield* executeInPlace(input);
+    }
+    const read = { args: input.args, env: sessionBoxGitEnv(input) };
+    if (input.stdin !== undefined || !SessionBoxGitReads.isSharedSessionBoxRead(read)) {
+      return yield* executeInPlace(input).pipe(Effect.ensuring(Effect.sync(refresh.forget)));
+    }
+    const boxes = boxesOpt.value;
+    const answer = yield* refresh.answer(read, (reads) =>
+      Effect.flatMap(boxes.getBoxForPath(input.cwd), (box) =>
+        box?.state === "running"
+          ? SessionBoxGitReads.readFromSessionBox(boxes, {
+              boxId: box.boxId,
+              cwd: input.cwd,
+              reads,
+            })
+          : Effect.succeed(null),
       ),
+    );
+    return yield* answer === null ? executeInPlace(input) : executeOn(input, { answer });
+  });
+
+  const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
+    executeInRefresh(input).pipe(
       Effect.withSpan(input.operation, {
         kind: "client",
         attributes: {
@@ -4066,6 +4119,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         { allowNonZeroExit: true },
       );
       if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
+      if (yield* SessionBoxGitReads.isOnSessionBox(cwd)) {
+        // A box's refs cannot be seen from here, so only the status may use an answer again.
+        return (yield* GitVcsDriver.BackgroundGitWork)
+          ? yield* sha256Hex(effectiveConfig.stdout)
+          : null;
+      }
       const statToken = (target: string) =>
         fileSystem.stat(target).pipe(
           Effect.map(
@@ -4893,8 +4952,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : [];
     const indexResult = index === undefined ? yield* readPaths("--git-path", "index") : undefined;
     if (indexResult === null) return NON_REPOSITORY_STATUS_DETAILS;
-    const indexPath =
-      index ?? (indexResult?.exitCode === 0 ? indexResult.stdout.replace(/\n$/, "") : undefined);
+    const onSessionBox = yield* SessionBoxGitReads.isOnSessionBox(cwd);
+    const indexPath = onSessionBox
+      ? undefined
+      : (index ??
+        (indexResult?.exitCode === 0 ? indexResult.stdout.replace(/\n$/, "") : undefined));
     if (indexPath) {
       const lockPath = `${path.resolve(cwd, indexPath)}.lock`;
       const lockError = new GitCommandError({
@@ -4985,14 +5047,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // that copy when killed. Give the scan storage that is removed with it; tmp_objdir- lets gc
     // collect it if the server dies first.
     const hostEnv = yield* HostProcess.Environment;
-    const privateLfs = repositoryPaths
-      ? fileSystem
-          .makeTempDirectory({
-            directory: path.join(repositoryPaths.gitCommonDir, "objects"),
-            prefix: "tmp_objdir-t3-status-",
-          })
-          .pipe(Effect.orElseSucceed(() => undefined))
-      : Effect.undefined;
+    const privateLfs =
+      repositoryPaths && !onSessionBox
+        ? fileSystem
+            .makeTempDirectory({
+              directory: path.join(repositoryPaths.gitCommonDir, "objects"),
+              prefix: "tmp_objdir-t3-status-",
+            })
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : Effect.undefined;
     const withPrivateLfs = <A, E, R>(
       use: (env: NodeJS.ProcessEnv | undefined) => Effect.Effect<A, E, R>,
     ) =>
