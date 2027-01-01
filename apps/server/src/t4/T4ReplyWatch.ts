@@ -618,7 +618,7 @@ const make = Effect.gen(function* () {
   const inFlight = new Set<string>();
   const delivering = new Set<string>();
   const resolving = new Set<string>();
-  // A stream event whose wait could not be marked: the next sweep checks every event-driven wait.
+  // A stream event whose wait could not be marked: the next sweep catches up as after a reset.
   let missedEvents = false;
   const retriggerWhileInFlight = new Set<string>();
   const pendingScheduled = new Map<string, { trigger: "event" | "reset" }>();
@@ -1362,14 +1362,13 @@ const make = Effect.gen(function* () {
       if (w.pending !== undefined && redeliverDue(w.pending, sweptAt)) yield* startDelivery(w);
     }
 
-    const catchUp = missedEvents;
-    missedEvents = false;
+    if (missedEvents) {
+      missedEvents = false;
+      yield* handleStreamReset("reset");
+    }
     let ranAny = false;
     for (const ref of active) {
-      if (inFlight.has(ref.id) || hasBgQueued(ref.id)) {
-        if (catchUp) missedEvents = true;
-        continue;
-      }
+      if (inFlight.has(ref.id) || hasBgQueued(ref.id)) continue;
       // Re-read fresh watch state before each check so earlier checks or concurrent event/reset workers cannot leave stale cursors.
       const w = (yield* load).find((c) => sameWatchIdentity(c, ref));
       if (w === undefined || w.pending !== undefined) continue;
@@ -1386,7 +1385,7 @@ const make = Effect.gen(function* () {
 
       let trigger: CheckTrigger | null = null;
       if (eventDriven) {
-        if (w.pendingEventCheck === true || catchUp) {
+        if (w.pendingEventCheck === true) {
           trigger = "startup";
         } else if (w.follow === true && now >= w.deadline) {
           trigger = "deadline";

@@ -321,6 +321,8 @@ export interface T4StoreShape {
     readonly fromThreadId: string;
     readonly toThreadId: string;
     readonly exceptReleases?: { readonly projectId: string; readonly prs: ReadonlyArray<number> };
+    /** Leaves what was asked after this (ISO time): the answer being settled can't cover it. */
+    readonly askedBy?: string;
   }) => Effect.Effect<number, StoreError>;
   readonly insertHandoffRow: (row: T4Handoff) => Effect.Effect<void, StoreError>;
 
@@ -675,6 +677,7 @@ const make = Effect.gen(function* () {
       UPDATE t4_handoffs SET settled_at = ${at}
       WHERE from_thread_id = ${input.fromThreadId} AND to_thread_id = ${input.toThreadId}
         AND settled_at IS NULL
+        ${input.askedBy === undefined ? sql`` : sql`AND COALESCE(updated_at, created_at) <= ${input.askedBy}`}
         ${
           input.exceptReleases
             ? sql`AND NOT EXISTS (

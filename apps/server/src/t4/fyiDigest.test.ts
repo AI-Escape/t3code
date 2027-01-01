@@ -58,7 +58,8 @@ describe("t4 fyi digests", () => {
     () => {
       const meta = new Map<string, string>();
       const delivered: Array<string> = [];
-      let broken: "deliver" | "thread" | "store" | null = null;
+      let broken: "deliver" | "thread" | "store" | "clear" | null = null;
+      const accepted = new Set<string | undefined>();
       const services = Layer.mergeAll(
         Layer.mock(T4Store.T4Store)({
           meta: (key: string) =>
@@ -67,14 +68,20 @@ describe("t4 fyi digests", () => {
                 ? Effect.fail(new Error("disk") as never)
                 : Effect.succeed(meta.get(key)),
             ),
-          setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
+          setMeta: (key: string, value: string) =>
+            Effect.suspend(() =>
+              broken === "clear" && value === "[]"
+                ? Effect.fail(new Error("disk") as never)
+                : Effect.sync(() => void meta.set(key, value)),
+            ),
         }),
         Layer.mock(T4Delivery.T4Delivery)({
           deliver: (input) =>
             Effect.suspend(() => {
               if (broken === "deliver")
                 return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
-              delivered.push(input.text);
+              if (!accepted.has(input.idempotencyKey)) delivered.push(input.text);
+              accepted.add(input.idempotencyKey);
               return Effect.succeed({ delivery: "started", how: "" } as never);
             }),
         }),
@@ -96,12 +103,18 @@ describe("t4 fyi digests", () => {
         // Can't be queued without reading the queue: the caller delivers it itself.
         expect(yield* fyi("two")).toBe(false);
         yield* TestClock.adjust("10 minutes");
-        for (const part of ["store", "thread", "deliver", null, null] as const) {
+        for (const part of ["store", "thread", "deliver", "clear"] as const) {
           broken = part;
           yield* FyiDigest.sweep;
         }
-        expect(delivered).toHaveLength(1);
-        expect(delivered[0]).toContain("one");
+        broken = null;
+        // Delivered but not cleared: a later update must not take the earlier one along again.
+        expect(yield* fyi("three")).toBe(true);
+        for (let i = 0; i < 3; i++) {
+          yield* TestClock.adjust("10 minutes");
+          yield* FyiDigest.sweep;
+        }
+        expect(delivered.map((text) => text.split("\n\n").slice(1))).toEqual([["one"], ["three"]]);
       }).pipe(Effect.provide(services));
     },
   );

@@ -23,7 +23,12 @@ const queueKey = (from: string, to: string) => `fyi-queue:${from}:${to}`;
 const pairsLock = Semaphore.makeUnsafe(1);
 
 const Pair = Schema.Struct({ from: Schema.String, to: Schema.String, fromTitle: Schema.String });
-const Item = Schema.Struct({ at: Schema.Number, body: Schema.String });
+const Item = Schema.Struct({
+  at: Schema.Number,
+  body: Schema.String,
+  /** The bundle it goes out in, set before the first try: a retry must send the same messages. */
+  batch: Schema.optional(Schema.Number),
+});
 const Pairs = Schema.fromJsonString(Schema.Array(Pair));
 const Items = Schema.fromJsonString(Schema.Array(Item));
 const decodePairs = Schema.decodeEffect(Pairs);
@@ -110,7 +115,7 @@ export const noteDelivered = Effect.fn("t4.fyiDigest.noteDelivered")(
   (effect) => Effect.ignore(effect),
 );
 
-/** A pair's queued messages once its window has passed; undefined while it still runs. */
+/** A pair's next bundle once its window has passed; undefined while it still runs. */
 const readDue = Effect.fn("t4.fyiDigest.readDue")(function* (
   store: T4Store.T4StoreShape,
   pair: typeof Pair.Type,
@@ -118,7 +123,13 @@ const readDue = Effect.fn("t4.fyiDigest.readDue")(function* (
 ) {
   const last = yield* lastSent(store, pair.from, pair.to);
   if (last !== undefined && now - last < FYI_WINDOW_MS) return undefined;
-  return yield* readItems(store, queueKey(pair.from, pair.to));
+  const key = queueKey(pair.from, pair.to);
+  const items = yield* readItems(store, key);
+  const batch = items[0]?.batch;
+  if (batch !== undefined) return items.filter((item) => item.batch === batch);
+  const bundle = items.map((item) => ({ ...item, batch: now }));
+  yield* writeItems(store, key, bundle);
+  return bundle;
 }, pairsLock.withPermit);
 
 /** Takes the first `count` messages off a pair's queue, and an emptied pair off the list. */
@@ -166,7 +177,7 @@ export const sweep = Effect.gen(function* () {
           senderThreadId: ThreadId.make(pair.from),
           notice: true,
           patient: true,
-          idempotencyKey: `fyi-digest:${pair.from}:${items.map((item) => item.at).join(",")}`,
+          idempotencyKey: `fyi-digest:${pair.from}:${items[0]!.batch}`,
         });
         yield* noteDelivered(pair.from, pair.to);
       }

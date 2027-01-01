@@ -516,6 +516,26 @@ describe("idempotencyKey", () => {
         );
         assert.lengthOf(attempts, 5);
         assert.instanceOf(exhausted.cause, Orchestrator.OrchestratorCommandPreviouslyRejectedError);
+
+        // A job's key gets the same slots: one refusal must not silence a run watch or a release
+        // notice for good. With every slot refused it sends without the key (AI-837).
+        attempts.length = 0;
+        const job = { target: currentShell, text: "Run finished", deliveryKey: "workflow:1" };
+        failOnceWithDispatchError = true;
+        yield* Effect.flip(delivery.deliver(job));
+        const jobBase = attempts[0]!.commandId;
+        rejectedSlots.add(jobBase);
+        const posted = yield* delivery.deliver(job);
+        assert.equal(posted.messageId, MessageId.make(`message:${jobBase}:retry:1`));
+        assert.equal((yield* delivery.deliver(job)).messageId, posted.messageId);
+        for (let slot = 1; slot < 5; slot += 1) rejectedSlots.add(`${jobBase}:retry:${slot}`);
+        attempts.length = 0;
+        yield* delivery.deliver(job);
+        assert.lengthOf(attempts, 6);
+        assert.isFalse(attempts[5]!.commandId.startsWith(jobBase));
+        attempts.length = 0;
+        yield* Effect.flip(delivery.deliver({ ...job, stillCurrent: Effect.succeed(false) }));
+        assert.lengthOf(attempts, 0);
       }),
   );
 

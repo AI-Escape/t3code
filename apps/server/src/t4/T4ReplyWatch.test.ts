@@ -768,6 +768,8 @@ interface FakeStreamProc {
 }
 
 interface StreamHarnessOptions {
+  /** True while the list of waits can't be read. */
+  readonly listDown?: () => boolean;
   readonly meta?: Map<string, string>;
   readonly fallbackAfterSeconds?: number;
   readonly heartbeatTimeoutSeconds?: number;
@@ -855,7 +857,12 @@ const makeStreamHarness = Effect.fn("test.makeStreamHarness")(function* (
 
   const defaultAnswer = { stdout: "", code: 0, stderr: "" };
   const storeLayer = Layer.mock(T4Store.T4Store)({
-    meta: (key: string) => Effect.sync(() => meta.get(key)),
+    meta: (key: string) =>
+      Effect.suspend(() =>
+        key === "reply-watches" && options?.listDown?.() === true
+          ? Effect.fail(new Error("disk") as never)
+          : Effect.succeed(meta.get(key)),
+      ),
     setMeta: (key: string, value: string) =>
       Effect.sync(() => {
         meta.set(key, value);
@@ -1008,7 +1015,9 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
     () =>
       Effect.gen(function* () {
         let replyOnMatch = "";
+        let listDown = false;
         const h = yield* makeStreamHarness({
+          listDown: () => listDown,
           // Long heartbeat window so multi-hour TestClock deadline jumps exercise deadline logic rather than heartbeat timeout.
           heartbeatTimeoutSeconds: 90_000,
           onRun: (call) =>
@@ -1021,7 +1030,8 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
                   "utf8",
                 );
               }
-              return { stdout: call.check === "check-a" ? replyOnMatch : "", code: 0, stderr: "" };
+              const mine = call.check === "check-a" || replyOnMatch.startsWith("Bob");
+              return { stdout: mine ? replyOnMatch : "", code: 0, stderr: "" };
             }),
         });
         yield* Effect.addFinalizer(() => h.close);
@@ -1054,6 +1064,16 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
         expect(h.delivered).toHaveLength(1);
         expect(h.delivered[0]!.text).toContain("confirmed net 30");
         expect((yield* h.watch.watches).map((w) => w.who)).toEqual(["Bob"]);
+
+        // An event that comes while the list can't be read is caught up by the next sweep (AI-837).
+        replyOnMatch = "Bob: shipped";
+        listDown = true;
+        h.spawned[0]!.emitStdout('{"id":14,"kind":"chat","key":"USA-2"}\n');
+        yield* h.streams.drain;
+        listDown = false;
+        yield* h.watch.sweep;
+        yield* h.watch.drain;
+        expect(h.delivered[1]!.text).toContain("Bob: shipped");
       }),
   );
 

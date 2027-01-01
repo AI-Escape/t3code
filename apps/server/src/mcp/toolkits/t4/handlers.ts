@@ -767,7 +767,11 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     };
   }
 
-  const settleOwed = store.settleHandoffs({ fromThreadId: target.id, toThreadId: me.id });
+  const settleOwed = store.settleHandoffs({
+    fromThreadId: target.id,
+    toThreadId: me.id,
+    askedBy: DateTime.formatIso(yield* DateTime.now),
+  });
   // An answer to a thread whose work is closed has no one to read it: the debt is void.
   if (done && !ask && isRetired(target)) {
     const settled = yield* settleOwed.pipe(Effect.mapError(ledgerUnavailable));
@@ -1899,6 +1903,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                   continue;
                 }
                 told.add(target.id);
+                const askedBy = DateTime.formatIso(yield* DateTime.now);
                 const heard = yield* send(
                   target,
                   handoffHeader(me, ["answers your handoff", "no reply needed"]) +
@@ -1911,6 +1916,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                     fromThreadId: target.id,
                     toThreadId: me.id,
                     exceptReleases: { projectId: me.projectId, prs: ownerRows.map((r) => r.pr) },
+                    askedBy,
                   })
                   .pipe(Effect.mapError(ledgerUnavailable));
               }
