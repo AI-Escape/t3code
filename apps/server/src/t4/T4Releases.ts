@@ -342,7 +342,17 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
       .pipe(
         Effect.result,
         Effect.tap((sent) =>
-          Result.isSuccess(sent) ? store.finishReleaseNotices(rows, manager) : Effect.void,
+          Result.isSuccess(sent)
+            ? store.finishReleaseNotices(rows, manager).pipe(
+                // Nobody reads this failure once the send goes on in the background.
+                Effect.tapError((cause) =>
+                  Effect.logWarning("t4: a sent release notice could not be closed", {
+                    threadId: target.id,
+                    cause,
+                  }),
+                ),
+              )
+            : Effect.void,
         ),
       );
     const sent = yield* waitAtMost(

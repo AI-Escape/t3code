@@ -387,7 +387,7 @@ then held the release manager for 16 minutes, and no other owner heard that thei
 - **A turn that could not get its box shows the box's own error.** The folder of a box is never on this
   machine, so "the folder is gone" is always true for it and says nothing. The automatic recovery also
   knows a failed box by that text.
-- **One recipient never holds up the others.** A release notice waits 20 seconds for each owner, then the
+- **One owner does not hold up the others.** `deliverReleases` waits 20 seconds for each owner, then the
   send goes on in the background. It is the same send: the next pass leaves it alone until it ends.
 
 ## Connections of a Session Box (AI-831)
