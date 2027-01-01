@@ -329,7 +329,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
         (yield* boxesOpt.value.getBoxForPath(worktreePath));
       if (remoteBox !== null && remoteBox.state !== "terminated") {
         // Nothing on this disk depends on the wait, and the box wakes without us (AI-834).
-        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
           Effect.mapError(
             (cause) =>
               new WorktreeRecreateError({

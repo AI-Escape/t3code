@@ -3191,6 +3191,7 @@ exit 0
               detach: () => Effect.void,
               otherWorkingThreads: () => Effect.succeed([]),
               releaseUnlessBusy: () => Effect.succeed(true),
+              releaseIdleOnBox: () => Effect.void,
               holdForTurnStart: (_input, effect) => effect,
               forgetLoadedProviderThread: () => Effect.void,
               subscribePromptSuggestion: () => Stream.empty,
@@ -4958,6 +4959,7 @@ exit 0
               detach: () => Effect.void,
               otherWorkingThreads: () => Effect.succeed([]),
               releaseUnlessBusy: () => Effect.succeed(true),
+              releaseIdleOnBox: () => Effect.void,
               holdForTurnStart: (_input, effect) => effect,
               forgetLoadedProviderThread: () => Effect.void,
               subscribePromptSuggestion: () => Stream.empty,
@@ -5462,8 +5464,14 @@ exit 0
           Layer.provide(layerNode),
         );
 
+        const stubProviderSessions = Layer.succeed(
+          ProviderSessionManager.ProviderSessionManagerV2,
+          {} as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"],
+        );
+
         const deps = Layer.mergeAll(
           schedulerLayer,
+          stubProviderSessions,
           managerLayer,
           t4StoreLayer,
           threadsLayer,
@@ -6408,8 +6416,14 @@ exit 0
           Layer.provide(layerNode),
         );
 
+        const stubProviderSessions = Layer.succeed(
+          ProviderSessionManager.ProviderSessionManagerV2,
+          {} as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"],
+        );
+
         const deps = Layer.mergeAll(
           schedulerLayer,
+          stubProviderSessions,
           managerLayer,
           t4StoreLayer,
           threadsLayer,

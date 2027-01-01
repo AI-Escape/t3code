@@ -339,6 +339,26 @@ first asks the machine, with the same rule as `working()` in t4's `devbox`: a jo
 5-minute load of 0.6 or more keeps the box, and so does a healthy box that cannot answer. The question
 never counts as activity, so the box stops at the first sweep after its job. A forced stop does not ask.
 
+## Waiting for a place (AI-844)
+
+`maxRunning` limits how many boxes run. Waiting for a place once was a loop in each waiting session,
+and every loop swept all boxes, held a git place and took the place of whoever looked last.
+
+- **The line belongs to the manager, not to those who wait.** One keeper loop hands places out in
+  order. `handOutRunningSlots` and `tryClaimRunningSlot` are the only two ways to a place, and the
+  second never goes ahead of the line.
+- **What holds a place is counted from machines**, not from rows: a box with a machine, or one this T3
+  is starting. Rows that cannot be read mean that nobody gets a place.
+- **Whoever waits holds nothing that others need.** `wakeSessionBox` runs before git takes its place,
+  and `OutsideEffectLane` gives the worker's lane place back. A new limited resource around a call
+  that can wake a box needs the same.
+- **Only a caller with `waitUntilFree` waits without an end**: turns, saves and setup, which would
+  otherwise be lost. Each other caller of a shared wake has its own 60 seconds.
+- **An early stop is a normal stop with a shorter idle time.** It never closes a terminal. An agent that
+  could not go on later (`canResumeLater`) keeps its box.
+- **A sweep asks AWS once.** A box missing from that answer, or changed since, waits for the next sweep,
+  because "not in the answer" must never read as "gone".
+
 ## Connections of a Session Box (AI-831)
 
 Codex and OpenCode threads share live connections, and find them by name alone. A connection runs

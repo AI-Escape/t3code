@@ -581,7 +581,32 @@ export const make = Effect.gen(function* () {
     } satisfies VcsProcessOutput;
   });
 
+  /**
+   * t4 fork (AI-844): starts the Session Box that holds the folder before the command takes one of
+   * the places below. A box can take minutes, and the saves of every other session share them.
+   */
+  const wakeSessionBox = Effect.fnUntraced(function* (input: VcsProcessInput) {
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isNone(boxesOpt)) return;
+    if ((yield* Background) || (yield* BackgroundGitWork) || (yield* RunningSessionBoxOnly)) return;
+    const box = yield* boxesOpt.value.getBoxForPath(input.cwd);
+    if (box === null || box.state === "terminated") return;
+    yield* boxesOpt.value.ensureBoxReady(box.boxId, { touchActivity: false }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            argumentCount: input.args.length,
+            cause,
+          }),
+      ),
+    );
+  });
+
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
+    yield* wakeSessionBox(input);
     // Even a background slot can block submit through a queued PR sweep's shared repository probe.
     if (input.command === "git" && (yield* CheckpointPreparation)) {
       return yield* runUnbounded(input);
