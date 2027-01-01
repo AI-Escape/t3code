@@ -374,6 +374,37 @@ and every loop swept all boxes, held a git place and took the place of whoever l
 - **A sweep asks AWS once.** A box missing from that answer, or changed since, waits for the next sweep,
   because "not in the answer" must never read as "gone".
 
+## Messages to a Session Box (AI-863)
+
+Sending a message once waited until the recipient's box was ready. One release notice to a stopped box
+then held the release manager for 16 minutes, and no other owner heard that their work was live.
+
+- **A send stores the message and returns. Only the turn waits for the box.** Turn start wakes it and
+  has the recovery when it fails. A worktree on this machine is still restored before the message is
+  stored, so that the sender hears at once when that is impossible.
+- **Ask "is it on a box" before `ThreadWorktreeRestore.restore`, never inside it.** `restore` takes the
+  folder's lock, and a turn that waits for its box holds that lock: the second message would wait again.
+- **A turn that could not get its box shows the box's own error.** The folder of a box is never on this
+  machine, so "the folder is gone" is always true for it and says nothing. The automatic recovery also
+  knows a failed box by that text.
+- **One owner does not hold up the others.** `deliverReleases` waits 20 seconds for each owner, then the
+  send goes on in the background. It is the same send: the next pass leaves it alone until it ends.
+
+## The answer to a card is read next (AI-866)
+
+A card answer that could not be steered stood behind every older message. A release manager with 12 of
+them told the user three times that it waited for an answer it already had.
+
+- **`answerReceipts.ts` is the one place that knows which messages bring an answer**, by their ids: a
+  question's, one for a card closed meanwhile, a secret's, a link's, and each of them sent again after
+  Stop. A new kind of card needs its id there, or its answer is read last.
+- **It takes both the place and the order of delivery.** `queuePosition` says nothing between messages
+  and notifications, and the answer to a secret or link card is a notification.
+- **Answers keep their order, and a `/goal` that is first stays first.** It can have stopped a turn so
+  that nothing else runs under the old goal.
+- **A typed message keeps its place.** The session does not wait for it, and the composer shows the line
+  with "Send now" beside it.
+
 ## Connections of a Session Box (AI-831)
 
 Codex and OpenCode threads share live connections, and find them by name alone. A connection runs
