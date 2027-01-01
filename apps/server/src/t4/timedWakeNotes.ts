@@ -38,7 +38,7 @@ type TurnMessage = Pick<
 >;
 
 /** The user's own words, as opposed to a resume, which the same button or API sends as the user. */
-export const isOwnWord = (message: TurnMessage): boolean =>
+const isOwnWord = (message: TurnMessage): boolean =>
   message.createdBy === "user" &&
   message.scheduledTaskId === undefined &&
   message.notification === undefined &&
@@ -79,7 +79,7 @@ const quoted = (wake: TimedWake): string => {
   return `The step: ${JSON.stringify(step.length <= MAX_STEP_CHARS ? step : `${step.slice(0, MAX_STEP_CHARS).toWellFormed()}…`)}`;
 };
 
-export const notDoneNote = (wake: TimedWake, now: number, ownWord: boolean): string =>
+const notDoneNote = (wake: TimedWake, now: number, ownWord: boolean): string =>
   [
     `Note from T3: a step of this thread was right only at ${formatPacificTime(wake.dueAt, now)} and was not done then. It is ${formatPacificTime(now, now)} now.`,
     ownWord
@@ -88,7 +88,7 @@ export const notDoneNote = (wake: TimedWake, now: number, ownWord: boolean): str
     quoted(wake),
   ].join("\n");
 
-export const startedNote = (wake: TimedWake, now: number, ownWord: boolean): string => {
+const startedNote = (wake: TimedWake, now: number, ownWord: boolean): string => {
   const late = now > wake.dueAt + TIMED_WAKE_GRACE_MS;
   return [
     `Note from T3: you had started on a step that was for ${formatPacificTime(wake.dueAt, now)} when your turn was cut off. It is ${formatPacificTime(now, now)} now. Parts of the step may be done: a reboot, for example, cuts off the turn that asked for it.`,
@@ -101,7 +101,7 @@ export const startedNote = (wake: TimedWake, now: number, ownWord: boolean): str
 };
 
 /** For a wake or a resume whose sender did not say that it is right only at one time. */
-export const lateNote = (what: string, at: number, now: number): string =>
+const lateNote = (what: string, at: number, now: number): string =>
   `Note from T3: ${what} ${formatPacificTime(at, now)}, and it is ${formatPacificTime(now, now)} now. If a step that is still open was right only at that time, such as a reboot or a send the user approved for then, ask the user before you do it, unless they already said to do it later.`;
 
 /**

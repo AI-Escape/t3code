@@ -329,7 +329,7 @@ export const describeStop = (run: TimedWakeRun, now: number): string => {
     return `${model} was used up${until === null ? "" : ` until ${until}`}`;
   }
   if (run.failure !== null)
-    return `${model} stopped on an error: ${clip(run.failure.message, 160)}`;
+    return `${model} stopped on an error: ${clip(run.failure.message, 160).replace(/\.$/, "")}`;
   if (run.status === "cancelled") return "it was taken out of the queue before it ran";
   if (run.status === "interrupted") return `${model} was cut off`;
   return `${model} ended its turn without reading it`;
