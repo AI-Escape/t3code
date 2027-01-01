@@ -19412,26 +19412,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.metadata.update": {
         let continuation = metadataUpdateContinuation(command);
-        if (command.continuation !== undefined && "resumeRunId" in command.continuation) {
+        if (command.continuation !== undefined) {
+          const resumes = "resumeRunId" in command.continuation;
+          // t4 fork (AI-874): a worktree can be ready long after its tool call was answered, so an
+          // explicit prompt gives way to Stop and to a newer run as the automatic resume does.
+          const askingRunId =
+            "resumeRunId" in command.continuation
+              ? command.continuation.resumeRunId
+              : command.continuation.requestedByRunId;
           const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
             runStatuses: ["preparing", "starting", "running", "waiting"],
+            includeLatestExecutedRun: true,
           });
-          const run = runs[0];
+          const run = runs.find(isActiveRun);
           // A late workspace change would detach the replacement run's session.
-          if (run !== undefined && run.id !== command.continuation.resumeRunId) {
+          if (run !== undefined && askingRunId !== undefined && run.id !== askingRunId) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
-              cause: "Another run took over the thread during the worktree handoff.",
+              cause:
+                "Another run took over the thread during the worktree handoff, so nothing was moved or sent.",
             });
           }
+          // Stop on an idle thread marks its latest executed run.
+          const latestRunId = latestExecutedRun(runs)?.id;
+          const stopped =
+            (askingRunId !== undefined &&
+              (yield* stopReachedRun(command, command.threadId, askingRunId))) ||
+            (latestRunId !== undefined &&
+              latestRunId !== askingRunId &&
+              (yield* stopReachedRun(command, command.threadId, latestRunId)));
           if (
-            run?.status !== "running" ||
-            run.providerThreadId === null ||
-            (yield* stopReachedRun(command, command.threadId, run.id))
+            stopped ||
+            (resumes && (run?.status !== "running" || run.providerThreadId === null))
           ) {
             continuation = undefined;
-          } else if (continuation !== undefined) {
+          } else if (resumes && run !== undefined && continuation !== undefined) {
             continuation = {
               ...continuation,
               modelSelection: run.modelSelection,

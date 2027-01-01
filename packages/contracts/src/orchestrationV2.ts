@@ -3765,7 +3765,12 @@ export const OrchestrationV2Command = Schema.Union([
     /** Queue the next run in the same commit as the workspace change. */
     continuation: Schema.optional(
       Schema.Union([
-        Schema.Struct({ messageId: MessageId, text: Schema.String }),
+        Schema.Struct({
+          messageId: MessageId,
+          text: Schema.String,
+          // t4 fork (AI-874): the run that asked. Its Stop, or a newer run, outranks the prompt.
+          requestedByRunId: Schema.optional(RunId),
+        }),
         Schema.Struct({ messageId: MessageId, resumeRunId: RunId }),
       ]),
     ),

@@ -14,6 +14,7 @@ import {
   type VcsListRefsInput,
   type VcsListRefsResult,
 } from "@t3tools/contracts";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -192,6 +193,19 @@ const make = Effect.gen(function* () {
         `Thread '${scope.thread.threadId}' is archived and cannot be handed off to a worktree.`,
       );
     }
+
+    // t4 fork (AI-874): named before Git works, since the user can stop or replace the run until the
+    // worktree is ready. A background helper asks after its turn ended, for the thread's last run.
+    const requestedByRunId =
+      resumeRunId ??
+      latestExecutedRun(
+        (yield* threadManagement
+          .getThreadRecords(scope.thread.threadId, ["runs"], {
+            runStatuses: [],
+            includeLatestExecutedRun: true,
+          })
+          .pipe(asOperationFailed("Unable to read the thread's last run"))).runs,
+      )?.id;
 
     const project = yield* loadProject(scope, projection.thread.projectId);
     const projectCwd = project.workspaceRoot;
@@ -411,6 +425,7 @@ const make = Effect.gen(function* () {
                     continuation: {
                       messageId: ids.continuationMessageId,
                       text: input.continuationPrompt,
+                      ...(requestedByRunId === undefined ? {} : { requestedByRunId }),
                     },
                   }
                 : resumeRunId === null

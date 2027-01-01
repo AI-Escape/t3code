@@ -2,8 +2,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
+import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -262,7 +266,7 @@ describe("silentTurn with a hung T3 tool (AI-865)", () => {
     ];
     const silent = hung(batch);
     expect(silent?.hungT3Tools).toEqual(["pull_request_create", "schedule_task"]);
-    expect(stallNote(silent!)).toContain("pull_request_create, schedule_task");
+    expect(stallNote(silent!, null)).toContain("pull_request_create, schedule_task");
     // Codex runs them side by side and does not say that its command still runs.
     expect(hung(batch, false)).toBeUndefined();
   });
@@ -290,28 +294,34 @@ describe("silentTurn with a hung T3 tool (AI-865)", () => {
   });
 });
 
+const sweepLayer = (
+  threads: Partial<ThreadManagementService.ThreadManagementServiceShape>,
+  delivery: Partial<T4Delivery.T4DeliveryShape> = {},
+) =>
+  Layer.mergeAll(
+    Layer.succeed(T4Config.T4ServerConfig, {
+      ...T4Config.defaultT4ServerConfig,
+      stallRecovery: { ...T4Config.defaultT4ServerConfig.stallRecovery, enabled: true },
+    }),
+    T4Store.layer.pipe(Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer))),
+    Layer.succeed(T4Delivery.T4Delivery, delivery as T4Delivery.T4DeliveryShape),
+    Layer.succeed(
+      ThreadManagementService.ThreadManagementService,
+      threads as ThreadManagementService.ThreadManagementServiceShape,
+    ),
+    NodeCrypto.layer,
+  );
+
 describe("T4Stalls.sweep scoping (AI-770)", () => {
   it.effect("queries only active activityCandidatesOnly threads", () => {
     const calls: Array<unknown> = [];
-    const storeLayer = T4Store.layer.pipe(
-      Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer)),
-    );
-    const layer = Layer.mergeAll(
-      Layer.succeed(T4Config.T4ServerConfig, {
-        ...T4Config.defaultT4ServerConfig,
-        stallRecovery: { ...T4Config.defaultT4ServerConfig.stallRecovery, enabled: true },
-      }),
-      storeLayer,
-      Layer.succeed(T4Delivery.T4Delivery, {} as T4Delivery.T4DeliveryShape),
-      Layer.succeed(ThreadManagementService.ThreadManagementService, {
-        getShellSnapshot: (options: unknown) =>
-          Effect.sync(() => {
-            calls.push(options);
-            return { threads: [], archivedThreads: [] } as never;
-          }),
-      } as unknown as ThreadManagementService.ThreadManagementServiceShape),
-      NodeCrypto.layer,
-    );
+    const layer = sweepLayer({
+      getShellSnapshot: (options: unknown) =>
+        Effect.sync(() => {
+          calls.push(options);
+          return { threads: [], archivedThreads: [] } as never;
+        }),
+    });
     return T4Stalls.sweep.pipe(
       Effect.provide(layer),
       Effect.map(() => {
@@ -319,4 +329,73 @@ describe("T4Stalls.sweep scoping (AI-770)", () => {
       }),
     );
   });
+});
+
+describe("T4Stalls.sweep's note about questions (AI-875)", () => {
+  const noteAfter = (pendingAfterCut: OrchestrationV2ThreadShell["pendingRuntimeRequest"]) => {
+    const stalled = McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-stalled"));
+    const notes: Array<string> = [];
+    const layer = sweepLayer(
+      {
+        getShellSnapshot: () =>
+          Effect.succeed({ threads: [stalled], archivedThreads: [] } as never),
+        getProjectThreadRecords: () =>
+          Effect.succeed({
+            runs: [{ id: stalled.activeRunId, startedAt: utcAt(40) }],
+            turnItems: [
+              { ...item(1, "assistant_message", "completed", 20), runId: stalled.activeRunId },
+            ],
+          } as never),
+        interruptThread: () => Effect.succeed({} as never),
+        getThreadShell: () =>
+          Effect.succeed({
+            ...stalled,
+            activeRunId: null,
+            status: "interrupted",
+            pendingRuntimeRequest: pendingAfterCut,
+          }),
+      },
+      {
+        deliver: (input) =>
+          Effect.sync(() => {
+            notes.push(input.text);
+            return {} as never;
+          }),
+      },
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const sweep = yield* Effect.forkChild(T4Stalls.sweep);
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(sweep);
+      expect(notes).toHaveLength(1);
+      return notes[0]!;
+    }).pipe(Effect.provide(layer));
+  };
+
+  it.effect("tells it to ask a question again that was lost with the turn", () =>
+    Effect.gen(function* () {
+      const note = yield* noteAfter(null);
+      expect(note).toContain("No question of yours to the user is open");
+      expect(note).toContain("ask it again");
+      expect(note).not.toContain("still open");
+    }),
+  );
+
+  it.effect("tells it not to ask an open question again, and dates it", () =>
+    Effect.gen(function* () {
+      const note = yield* noteAfter({
+        id: "msg-card" as never,
+        kind: "user_input",
+        createdAt: DateTime.makeUnsafe("2027-01-01T19:20:00Z"),
+        blocking: false,
+      });
+      expect(note).toContain(
+        "What you asked the user at Fri 11:20 AM PT is still open: don't ask it again",
+      );
+      expect(note).toContain(
+        "If you asked anything after that and see no answer to it, it was lost",
+      );
+    }),
+  );
 });
