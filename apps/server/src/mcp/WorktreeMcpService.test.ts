@@ -676,7 +676,8 @@ describe("t3_worktree_handoff", () => {
         yield* TestClock.adjust("90 seconds");
         expectTypedFailure(yield* Fiber.join(fiber), { code: "handoff_in_progress" });
         const progress = service.status(harness.scope).pipe(Effect.map((status) => status.handoff));
-        expect(yield* progress).toBe("The worktree is still being made.");
+        yield* TestClock.adjust("3 minutes");
+        expect(yield* progress).toContain("still being made, 3 minutes after");
         yield* Deferred.succeed(gate, undefined);
         yield* Deferred.await(failed);
         expect(yield* progress).toContain("The disk is full.");

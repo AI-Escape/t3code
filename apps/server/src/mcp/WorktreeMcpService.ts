@@ -18,6 +18,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -90,7 +91,10 @@ const make = Effect.gen(function* () {
   // Serialize handoffs per thread to avoid creating two worktrees and orphaning one.
   const handoffThreadsInFlight = new Set<string>();
   /** How each handoff that outlived its call is doing, until the thread's next one. */
-  const lateHandoffs = new Map<string, string>();
+  const lateHandoffs = new Map<
+    string,
+    { readonly answeredAt: number; readonly failure?: string }
+  >();
 
   const requireThreadScope = (scope: McpInvocationScope) =>
     scope.thread === undefined
@@ -543,16 +547,16 @@ const make = Effect.gen(function* () {
                 Effect.onExit((exit) => {
                   const { threadId } = scope.thread;
                   handoffThreadsInFlight.delete(threadId);
-                  if (!lateHandoffs.has(threadId)) return Effect.void;
+                  const late = lateHandoffs.get(threadId);
+                  if (late === undefined) return Effect.void;
                   if (Exit.isSuccess(exit)) {
                     lateHandoffs.delete(threadId);
                     return Effect.void;
                   }
-                  const detail = errorMessage(Cause.squash(exit.cause));
-                  lateHandoffs.set(
-                    threadId,
-                    `It failed, so call t3_worktree_handoff again: ${detail}`,
-                  );
+                  lateHandoffs.set(threadId, {
+                    ...late,
+                    failure: errorMessage(Cause.squash(exit.cause)),
+                  });
                   return Effect.logWarning(
                     "a worktree handoff failed after its call was answered",
                     {
@@ -575,10 +579,13 @@ const make = Effect.gen(function* () {
             );
             if (Option.isSome(ended)) return yield* ended.value;
             if (creating) {
-              lateHandoffs.set(scope.thread.threadId, "The worktree is still being made.");
+              const answeredAt = yield* Clock.currentTimeMillis;
+              if (handoffThreadsInFlight.has(scope.thread.threadId)) {
+                lateHandoffs.set(scope.thread.threadId, { answeredAt });
+              }
               return yield* failure(
                 "handoff_in_progress",
-                "Making the worktree takes longer than 90 seconds and goes on. Do not edit files here or end your turn: once it is made, T3 moves this turn there, and work you ended does not go on by itself. Check t3_worktree_status every minute. It says when the handoff failed, and only then call this again.",
+                "Making the worktree takes longer than 90 seconds and goes on. Do not edit files here or end your turn: once it is made, T3 moves this turn there, and work you ended does not go on by itself. Check t3_worktree_status every minute. Call this again only when it says that the handoff failed, or shows neither a worktree nor a handoff.",
               );
             }
             gaveUp = true;
@@ -616,14 +623,25 @@ const make = Effect.gen(function* () {
         yield* vcsStatusBroadcaster.refreshAfterCheckout(worktreePath);
       }
 
-      const lateHandoff = lateHandoffs.get(scope.thread.threadId);
+      const late = worktreePath === null ? lateHandoffs.get(scope.thread.threadId) : undefined;
+      const lateMinutes =
+        late === undefined
+          ? 0
+          : Math.floor(((yield* Clock.currentTimeMillis) - late.answeredAt) / 60_000);
       const result: WorktreeMcpStatusResult = {
         attached: worktreePath !== null,
         worktreePath,
         branch: checkedOutBranch ?? recordedBranch,
         projectWorkspaceRoot: project.workspaceRoot,
         defaultStartFromOrigin,
-        ...(worktreePath === null && lateHandoff !== undefined ? { handoff: lateHandoff } : {}),
+        ...(late === undefined
+          ? {}
+          : {
+              handoff:
+                late.failure === undefined
+                  ? `The worktree is still being made, ${lateMinutes} minutes after the call was answered. Past 20 minutes, tell the user instead of checking on.`
+                  : `It failed, so call t3_worktree_handoff again: ${late.failure}`,
+            }),
       };
       return result;
     },
