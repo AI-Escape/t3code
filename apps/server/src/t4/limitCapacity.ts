@@ -1,8 +1,8 @@
 /**
- * t4 fork (AI-556): unified provider-capacity check for limit-stopped threads.
- * Shared across `POST /api/t4/resume-limited` (initial selection and mid-batch recheck), the pace
- * of resumes (limitResumePace.ts), `T4ReleaseGuard` (suppressing follow-ups while a release manager is limit-stopped) and
- * `DelegateLaunches` (one used-up account does not hold delegated starts, AI-832).
+ * t4 fork (AI-556): unified provider-capacity check for limit-stopped threads. Shared by
+ * `POST /api/t4/resume-limited`, the pace of resumes (limitResumePace.ts), `T4ReleaseGuard` (no
+ * follow-ups to a limit-stopped release manager) and `DelegateLaunches` (one used-up account does
+ * not hold delegated starts, AI-832).
  */
 import type { OrchestrationV2ThreadShell, ProviderInstanceId } from "@t3tools/contracts";
 

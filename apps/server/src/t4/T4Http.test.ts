@@ -17,6 +17,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   ProviderSessionId,
   RunId,
   RuntimeRequestId,
@@ -79,8 +80,8 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
 import { accountStateWritten } from "./accountStateFile.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
-import { findStart, resetResumePace, takeStart } from "./limitResumePace.ts";
-import { resetCodexAccountState } from "./codexAccounts.ts";
+import { bookedLogin, findStart, resetResumePace, takeStart } from "./limitResumePace.ts";
+import { codexAccountSessionId, resetCodexAccountState } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -1488,6 +1489,7 @@ const claudeLogins = (keys: ReadonlyArray<string>) =>
         vi.unstubAllEnvs();
         await accountStateWritten(NodePath.join(dir, "state.json"));
         resetClaudeAccountState();
+        resetCodexAccountState();
         resetResumePace();
         NodeFS.rmSync(dir, { recursive: true, force: true });
       }),
@@ -1559,12 +1561,16 @@ it.effect(
   "POST /api/t4/resume-pace books the dashboard's starts on the logins that have room",
   () =>
     Effect.gen(function* () {
-      yield* claudeLogins(["a", "b", "c", "d"]);
+      const dir = yield* claudeLogins(["a", "b", "c", "d"]);
       const shells = new Map<string, OrchestrationV2ThreadShell>();
       const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
       yield* Effect.addFinalizer(() => Effect.promise(dispose));
       const services = yield* operatorServices([], {
         getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+        getProjectThreadRecords: () =>
+          Effect.succeed({
+            providerThreads: [{ id: "on-y", providerSessionId: codexAccountSessionId("y") }],
+          } as never),
       });
       const post = (body: unknown) =>
         Effect.promise(async () => {
@@ -1637,12 +1643,37 @@ it.effect(
       });
       shells.set("antigravity-1", {
         ...antigravityLimited("antigravity-1", "2099-01-01T00:00:00.000Z"),
-        latestRunCompletedAt: DateTime.makeUnsafe(FUTURE_EXHAUSTION_EPOCH_MS),
+        latestRunCompletedAt: DateTime.makeUnsafe(yield* Effect.sync(Date.now)),
       });
       expect((yield* post({ items: single.slice(1), probe: true })).body).toMatchObject({
         granted: [],
         batch: 0,
       });
+
+      // A Codex thread is booked on the login it last ran on, a new one on the first.
+      const accounts = ["x", "y"].map((key) => ({ key, home: NodePath.join(dir, key) }));
+      for (const { key, home } of accounts) {
+        NodeFS.mkdirSync(home);
+        NodeFS.writeFileSync(
+          NodePath.join(home, "auth.json"),
+          JSON.stringify({ OPENAI_API_KEY: key }),
+        );
+      }
+      NodeFS.writeFileSync(NodePath.join(dir, "codex.json"), JSON.stringify({ accounts }));
+      vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", NodePath.join(dir, "codex.json"));
+      vi.stubEnv("T4_CODEX_ACCOUNTS_STATE", NodePath.join(dir, "codex-state.json"));
+      resetCodexAccountState();
+      shells.set("codex-1", {
+        ...antigravityLimited("codex-1", "2000-01-01T00:00:00.000Z"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        activeProviderThreadId: ProviderThreadId.make("on-y"),
+      });
+      expect((yield* post({ items: items("codex", 1, 2), probe: false })).body).toMatchObject({
+        granted: ids("codex", 1, 2),
+        batch: 6,
+      });
+      const booked = yield* Effect.sync(Date.now);
+      expect(ids("codex", 1, 2).map((id) => bookedLogin(id, "codex", booked))).toEqual(["y", "x"]);
     }),
 );
 

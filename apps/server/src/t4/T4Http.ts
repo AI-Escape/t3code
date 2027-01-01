@@ -2974,14 +2974,12 @@ export const layer = Layer.mergeAll(
       for (const provider of new Set(input.items.map((item) => item.provider))) {
         for (const start of singleLoginStarts(provider, startedMs, pace)) {
           const thread = yield* readShell(ThreadId.make(start.threadId));
-          const stoppedMs = thread?.latestRunCompletedAt;
-          if (
-            thread?.providerInstanceId === provider &&
-            stoppedByLimit(thread) &&
-            stoppedMs != null &&
-            DateTime.toEpochMillis(stoppedMs) >= start.at
-          )
-            loginRefused(provider, startedMs, pace);
+          if (thread?.providerInstanceId !== provider || !stoppedByLimit(thread)) continue;
+          const stoppedMs =
+            thread.latestRunCompletedAt == null
+              ? 0
+              : DateTime.toEpochMillis(thread.latestRunCompletedAt);
+          if (stoppedMs >= start.at) loginRefused(provider, stoppedMs, pace);
         }
       }
       const logins = loginReader();

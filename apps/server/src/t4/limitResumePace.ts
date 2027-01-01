@@ -288,15 +288,16 @@ export const cancelStart = (threadId: string): void => {
 };
 
 /**
- * A start was refused on a provider's only login: it takes none for a gap. The logins of a pool are
- * marked by their adapter, each until its own reset.
+ * A start was refused at `atMs` on a provider's only login: it takes none for a gap. The logins of a
+ * pool are marked by their adapter, each until its own reset.
  */
 export const loginRefused = (
   instanceId: string,
-  nowMs: number,
+  atMs: number,
   { gapMs }: ResumePace = resumePace(),
 ): void => {
-  if (!hasPool(instanceId)) refusedUntil.set(instanceId, nowMs + gapMs);
+  if (!hasPool(instanceId))
+    refusedUntil.set(instanceId, Math.max(refusedUntil.get(instanceId) ?? 0, atMs + gapMs));
 };
 
 /** The starts still counted on a provider's only login; none for a pool. */
