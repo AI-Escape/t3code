@@ -13261,7 +13261,8 @@ if (id === "i-camel") {
             });
           }),
         {
-          config: { maxRunning: 1 },
+          // The four retries that may run at once, and one for a thread.
+          config: { maxRunning: 5 },
           startFails: () => {
             starts += 1;
           },

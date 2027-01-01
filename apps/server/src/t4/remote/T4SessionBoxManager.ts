@@ -7670,17 +7670,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const occupied = yield* store
       .listByState(["running", "provisioning"])
       .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
-    // A thread that waits for a free slot goes first; the next sweep tries again.
-    if (occupied.length >= getConfig().maxRunning) return;
+    // All the retries that can run at once must leave a slot for a thread; a later sweep tries again.
+    if (occupied.length + STOPPED_HOME_PULL_CONCURRENCY >= getConfig().maxRunning) return;
     yield* ensureBoxReady(boxId, { touchActivity: false }).pipe(
       Effect.tapError(() => backOffStoppedBox(boxId)),
     );
     homePullRetry.delete(boxId);
     const stopped = yield* stopBox(boxId);
-    const meta = parseSessionMetadataJson((yield* getBoxById(boxId))?.sessionMetadataJson);
+    const after = yield* getBoxById(boxId);
     // A copy that failed just now would only start the machine again: leave it to a later sweep.
-    const outcome =
-      stopped.ok && meta.homeFoldersCopied === true ? yield* hibernateStoppedBox(boxId) : stopped;
+    const canHibernate =
+      after?.state === "stopped" &&
+      parseSessionMetadataJson(after.sessionMetadataJson).homeFoldersCopied === true;
+    const outcome = canHibernate ? yield* hibernateStoppedBox(boxId) : stopped;
     yield* Effect.logInfo("t4 session box retried the snapshot of a stopped box", {
       boxId,
       state: (yield* getBoxById(boxId))?.state,
