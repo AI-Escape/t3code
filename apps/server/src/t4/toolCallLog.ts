@@ -104,7 +104,7 @@ export const restartToolCallsNote = Effect.fn("t4.restartToolCallsNote")(functio
   const lines: Array<string> = [];
   if (cut.length > 0) {
     lines.push(
-      "These T3 tool calls of yours were still running when T3 restarted, so they may have run only in part. Check their effect (`t3_owed`, `t3_thread_list`, `list_scheduled_tasks`, `release_queue`) before you repeat one; a `t3_handoff` repeated with the same message (or `clientRequestId`) is sent only once:",
+      "These T3 tool calls of yours were still running when T3 restarted, so they may have run only in part. Check their effect (`t3_owed`, `t3_thread_list`, `list_scheduled_tasks`, `release_queue`, `pull_request_read`) before you repeat one; a `t3_handoff` repeated with the same message (or `clientRequestId`) is sent only once:",
       ...cut.slice(0, 8).map((call) => `- ${call.summary}`),
     );
   }

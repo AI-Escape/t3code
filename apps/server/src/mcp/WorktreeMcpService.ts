@@ -528,6 +528,7 @@ const make = Effect.gen(function* () {
           // behind the answer, since cutting it there would leave half of one.
           let creating = false;
           let gaveUp = false;
+          let goesOn = false;
           const beforeCreating = Effect.suspend(() => {
             if (gaveUp) return Effect.interrupt;
             creating = true;
@@ -538,6 +539,14 @@ const make = Effect.gen(function* () {
               performHandoff(scope, input, activeRunId, beforeCreating).pipe(
                 Effect.ensuring(
                   Effect.sync(() => handoffThreadsInFlight.delete(scope.thread.threadId)),
+                ),
+                Effect.tapCause((cause) =>
+                  goesOn
+                    ? Effect.logWarning("a worktree handoff failed after its call was answered", {
+                        threadId: scope.thread.threadId,
+                        cause,
+                      })
+                    : Effect.void,
                 ),
               ),
             );
@@ -553,16 +562,17 @@ const make = Effect.gen(function* () {
             );
             if (Option.isSome(ended)) return yield* ended.value;
             if (creating) {
+              goesOn = true;
               return yield* failure(
                 "handoff_in_progress",
-                "Making the worktree takes longer than 90 seconds and goes on. Do not call this again or edit files here. Call t3_worktree_status until it shows the worktree: this turn then ends and goes on there.",
+                "Making the worktree takes longer than 90 seconds and goes on. Do not edit files here or end your turn: once it is made, T3 moves this turn there, and work you ended does not go on by itself. If t3_worktree_status still shows none after five minutes, call this again with the same input. That is refused while the first one runs, and tries again if it failed.",
               );
             }
             gaveUp = true;
             yield* work.stop;
             return yield* failure(
               "operation_failed",
-              "Reading and fetching the repository took longer than 90 seconds, so the handoff was stopped. Nothing was changed. Call again.",
+              "Reading and fetching the repository took longer than 90 seconds, so the handoff was stopped. Nothing was changed, and calling again is safe.",
             );
           });
         }),

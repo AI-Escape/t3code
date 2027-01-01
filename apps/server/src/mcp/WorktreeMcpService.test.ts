@@ -22,6 +22,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -601,7 +602,7 @@ describe("t3_worktree_handoff", () => {
       yield* TestClock.adjust("90 seconds");
       expectTypedFailure(yield* Fiber.join(fiber), {
         code: "operation_failed",
-        message: expect.stringContaining("Nothing was changed. Call again."),
+        message: expect.stringContaining("Nothing was changed"),
       });
       expect(harness.createWorktree).not.toHaveBeenCalled();
     }),
@@ -637,6 +638,47 @@ describe("t3_worktree_handoff", () => {
         yield* Deferred.await(bound);
         expect(harness.dispatch).toHaveBeenCalledTimes(1);
       }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("tries again after a slow worktree failed behind its answer", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const failed = yield* Deferred.make<void>();
+      let attempts = 0;
+      const harness = makeHarness({
+        git: {
+          createWorktree: () =>
+            Effect.suspend(() => {
+              attempts += 1;
+              return attempts > 1
+                ? Effect.succeed({
+                    worktree: { path: "/worktrees/project/feature/slow", refName: "feature/slow" },
+                  })
+                : Deferred.succeed(reached, undefined).pipe(
+                    Effect.andThen(Deferred.await(gate)),
+                    Effect.andThen(Effect.die("The disk is full.")),
+                  );
+            }),
+        },
+      });
+      const failures = Logger.make(({ message }) => {
+        if (String(message).includes("failed after its call was answered")) {
+          Deferred.doneUnsafe(failed, Exit.void);
+        }
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* WorktreeMcpService.WorktreeMcpService;
+        const handoff = service.handoff(harness.scope, { branch: "feature/slow" }, null);
+        const fiber = yield* Effect.forkChild(Effect.exit(handoff));
+        yield* Deferred.await(reached);
+        yield* TestClock.adjust("90 seconds");
+        expectTypedFailure(yield* Fiber.join(fiber), { code: "handoff_in_progress" });
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(failed);
+        expect(yield* handoff).toMatchObject({ worktreePath: "/worktrees/project/feature/slow" });
+      }).pipe(Effect.provide([harness.layer, Logger.layer([failures])]));
     }),
   );
 

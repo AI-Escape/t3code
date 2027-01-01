@@ -390,7 +390,7 @@ const lateFailure = ({ done, unanswered }: ToolWork.ToolWorkProgress) =>
             `Sent, but never answered: ${unanswered}. Nobody knows yet whether it happened, so read the PR before you repeat it.`,
           ]),
       done.length === 0 && unanswered === undefined
-        ? "Nothing was changed. Call again."
+        ? "Nothing was changed. You can call again once."
         : "Nothing else was started.",
     ].join(" "),
   });
