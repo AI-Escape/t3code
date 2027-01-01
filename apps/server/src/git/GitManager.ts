@@ -100,6 +100,7 @@ import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { type GitManagerFailureReason, GitManagerServiceError } from "@t3tools/contracts";
 import { graphemePrefix } from "../utils/graphemePrefix.ts";
+import * as SessionBoxFileSystem from "../t4/remote/sessionBoxFileSystem.ts";
 import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isAliasOfUpstreamHead, isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
@@ -1190,18 +1191,23 @@ export const make = Effect.gen(function* () {
 
   const readRepositoryInstructions = Effect.fn("GitManager.readRepositoryInstructions")(
     function* (cwd: string, fileName: string) {
-      const root = yield* fileSystem.realPath(cwd);
-      const instructionPath = yield* fileSystem.realPath(path.join(root, fileName));
+      const files = yield* SessionBoxFileSystem.fileSystemOfFolder(cwd, fileSystem);
+      const root = yield* files.realPath(cwd);
+      const instructionPath = yield* files.realPath(path.join(root, fileName));
       const relative = path.relative(root, instructionPath);
       if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
         return "";
       }
-      const info = yield* fileSystem.stat(instructionPath);
+      const info = yield* files.stat(instructionPath);
       if (info.type !== "File" || info.size > ByteSize.bytes(20_000)) {
         return "";
       }
-      return (yield* fileSystem.readFileString(instructionPath)).trim();
+      return (yield* files.readFileString(instructionPath)).trim();
     },
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
+    Effect.tapError((cause) =>
+      Effect.logWarning("could not read the repository's instructions for a message", { cause }),
+    ),
     Effect.orElseSucceed(() => ""),
   );
 
@@ -3676,11 +3682,15 @@ export const make = Effect.gen(function* () {
           cwd: checkout,
           args: ["rev-parse", "--git-common-dir"],
         });
+        const files = yield* SessionBoxFileSystem.fileSystemOfFolder(checkout, fileSystem);
         // Without --path-format, which Git before 2.31 lacks: absolute, or from the physical
         // `checkout`, so a symlinked subdirectory resolves `..` the way Git did.
-        return yield* fileSystem.realPath(
-          path.resolve(yield* fileSystem.realPath(checkout), result.stdout.replace(/\n$/, "")),
+        const directory = yield* files.realPath(
+          path.resolve(yield* files.realPath(checkout), result.stdout.replace(/\n$/, "")),
         );
+        // t4 fork (AI-862): a box's own clone has the path of this machine's clone.
+        const sessionBox = yield* SessionBoxGitReads.sessionBoxOfFolder(checkout);
+        return `${sessionBox?.box.boxId ?? ""}\0${directory}`;
       },
       Effect.orElseSucceed(() => null),
     );

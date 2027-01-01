@@ -1,0 +1,276 @@
+// oxlint-disable effecttsgo/node-builtin-import -- mock boxes with disks of their own, made with real git.
+/** t4 fork (AI-862): T3's own commits and pull requests for a session on a Session Box. */
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  CodexSettings,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as Quiescence from "@t3tools/shared/Quiescence";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Calls from "../../../testkit/story/Calls.ts";
+import * as StubAdapter from "../../../testkit/story/StubAdapter.ts";
+import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
+import * as TextGenerators from "../../textGeneration/TextGenerators.ts";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as ServerConfig from "../../config.ts";
+import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as TextGeneration from "../../textGeneration/TextGeneration.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import {
+  makeBoxes,
+  makeForgeLayer,
+  makeStatusLayer,
+  NOW,
+  writeProgram,
+} from "./sessionBoxGit.testkit.ts";
+
+/** The server's own writer of messages, with the Codex in `directory`. */
+const makeCodexLayer = (directory: string) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver = ProviderDriverKind.make("codex");
+      const snapshot: ServerProvider = {
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        version: null,
+        checkedAt: NOW,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      };
+      const instance: ProviderInstance = {
+        instanceId,
+        driverKind: driver,
+        continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+        displayName: undefined,
+        enabled: true,
+        snapshot: {
+          resolveMaintenance: () =>
+            Effect.succeed({ provider: driver, packageName: null, update: null }),
+          getSnapshot: Effect.succeed(snapshot),
+          refresh: Effect.succeed(snapshot),
+          streamChanges: Stream.empty,
+          applyUsageLimits: () => Effect.void,
+        },
+        orchestrationAdapter: StubAdapter.make({
+          key: instanceId,
+          config: { driver },
+          calls: Calls.make(Quiescence.makeController().tracker),
+          turns: new Map(),
+        }),
+        textGeneration: yield* makeCodexTextGeneration(
+          Schema.decodeSync(CodexSettings)({ binaryPath: NodePath.join(directory, "codex") }),
+        ),
+      };
+      const layerRegistry = Layer.effect(
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+        Effect.map(ProviderInstanceRegistry.ProviderInstanceRegistry, (empty) =>
+          ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+            ...empty,
+            listInstances: Effect.succeed([instance]),
+            getInstance: () => Effect.succeed(instance),
+          }),
+        ),
+      ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty));
+      return TextGeneration.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerRegistry,
+            makeForgeLayer(),
+            ProviderInstallationGate.layer,
+            TextGenerators.layer.pipe(
+              Layer.provide(
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make(() => Effect.die("unexpected http request")),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+      );
+    }),
+  ).pipe(
+    Layer.provide(ServerConfig.layerTest(directory, { prefix: "t4-commit-text-" })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+it.live("T3's commit on a box does what it does on the folder's own disk", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    // A second worktree of the box's repository, read right on its own disk.
+    const direct = NodePath.join(NodePath.dirname(box.onBox), "here");
+    world.git(box.onBox, "worktree", "add", "-q", "-b", "feat/here", direct);
+    const folders = [box.onBox, direct];
+    const write = (name: string, text: string) => {
+      for (const folder of folders) NodeFS.writeFileSync(NodePath.join(folder, name), text);
+    };
+    const git = (...args: ReadonlyArray<string>) => {
+      for (const folder of folders) world.git(folder, ...args);
+    };
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitDir = (folder: string) => world.git(folder, "rev-parse", "--absolute-git-dir");
+      const holds = (folder: string) => ({
+        message: world.git(folder, "log", "-1", "--format=%B"),
+        parents: world.git(folder, "log", "-1", "--format=%p").split(" ").length,
+        files: world.git(folder, "ls-tree", "-r", "HEAD"),
+        status: world.git(folder, "status", "--porcelain", "--untracked-files=all"),
+        left: NodeFS.readdirSync(gitDir(folder)).filter((name) => name.includes("t3code")),
+      });
+      /** Commits in both folders. The draft, the outcome and what the folders hold must be equal. */
+      const commit = Effect.fn("commit")(function* (subject: string, filePaths?: Array<string>) {
+        const [onBox, here] = yield* Effect.forEach([box.cwd, direct], (cwd) =>
+          Effect.gen(function* () {
+            const detail = { onFailure: (error: { readonly detail: string }) => error.detail };
+            const draft = yield* driver
+              .prepareCommitContext(cwd, filePaths)
+              .pipe(Effect.match({ ...detail, onSuccess: (context) => context }));
+            const stage = { unverified: true, ...(filePaths ? { filePaths } : {}) };
+            const outcome = yield* driver.commit(cwd, subject, "Why.", { stage }).pipe(
+              Effect.match({
+                ...detail,
+                onSuccess: ({ indexSyncFailed }) => ({ indexSyncFailed }),
+              }),
+            );
+            return { draft, outcome };
+          }),
+        );
+        assert.deepEqual(onBox, here, subject);
+        const held = holds(box.onBox);
+        assert.deepEqual(held, holds(direct), subject);
+        assert.deepEqual(held.left, [], subject);
+        return { ...held, outcome: onBox!.outcome };
+      });
+
+      write("a.txt", "staged\n");
+      write("new.txt", "two\n");
+      git("add", "a.txt");
+      write("a.txt", "staged and edited\n");
+      assert.include(yield* commit("everything"), { message: "everything\n\nWhy.", status: "" });
+
+      write("b.txt", "three\n");
+      write("c.txt", "four\n");
+      git("rm", "-q", "new.txt");
+      assert.include((yield* commit("chosen files", ["b.txt", "new.txt"])).status, "c.txt");
+
+      assert.include(String((yield* commit("nothing", ["a.txt"])).outcome), "no changes");
+
+      // Staged, so a commit that is refused must leave it that way.
+      git("add", "c.txt");
+      write("d.txt", "five\n");
+      const hook = NodePath.join(world.git(box.onBox, "rev-parse", "--git-common-dir"), "hooks");
+      writeProgram(hook, "pre-commit", "exit 1");
+      const refused = yield* commit("refused by a hook");
+      assert.include(refused.status, "A  c.txt");
+      assert.include(refused.status, "?? d.txt");
+      // A hook that adds a file of its own makes T3 update the index under git's lock.
+      writeProgram(hook, "pre-commit", "echo made > made.txt && git add made.txt");
+      assert.include((yield* commit("a hook adds a file", ["d.txt"])).files, "made.txt");
+      NodeFS.rmSync(NodePath.join(hook, "pre-commit"));
+
+      for (const folder of folders) NodeFS.writeFileSync(`${gitDir(folder)}/index.lock`, "");
+      assert.include(String((yield* commit("locked by another git")).outcome), "index");
+      for (const folder of folders) NodeFS.rmSync(`${gitDir(folder)}/index.lock`);
+
+      yield* commit("the rest");
+      for (const folder of folders) {
+        world.git(folder, "switch", "-q", "--detach");
+        world.git(folder, "commit", "-q", "--allow-empty", "-m", "side");
+        const side = world.git(folder, "rev-parse", "HEAD");
+        world.git(folder, "switch", "-q", "-");
+        world.git(folder, "merge", "-q", "--no-commit", "--no-ff", "-s", "ours", side);
+      }
+      const during = yield* commit("chosen files during a merge", ["a.txt"]);
+      assert.include(String(during.outcome), "during a merge");
+      assert.equal((yield* commit("a merge without changes")).parents, 2);
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("the Commit button of a session on a box writes the message and the pull request", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    // Starts only in a folder of this machine, as every program does.
+    const asked = NodePath.join(world.tmp, "asked.txt");
+    const answer = JSON.stringify({ subject: "Written", title: "Written", body: "By the model" });
+    writeProgram(
+      world.tmp,
+      "codex",
+      `case " $* " in
+  *" --version "*) echo "codex-cli 0.174.0"; exit 0 ;;
+  *" mcp "*) echo "[]"; exit 0 ;;
+esac
+printf '%s\\n' "$@" >>'${asked}'
+cat >>'${asked}'
+while [ $# -gt 0 ]; do
+  [ "$1" = --output-last-message ] && printf '%s' '${answer}' >"$2"
+  shift
+done`,
+    );
+    const created: Array<{ readonly title: string; readonly body: string }> = [];
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const press = (action: "commit" | "commit_push_pr", commitMessage?: string) =>
+        workflow.runStackedAction({
+          actionId: "action-1",
+          cwd: box.cwd,
+          action,
+          ...(commitMessage === undefined ? {} : { commitMessage }),
+        });
+      const write = (name: string, text: string) =>
+        NodeFS.writeFileSync(NodePath.join(box.onBox, name), text);
+      const last = () => world.git(box.onBox, "log", "-1", "--format=%B");
+
+      write("typed.txt", "one\n");
+      yield* press("commit", "Typed by hand");
+      assert.equal(last(), "Typed by hand");
+      assert.isFalse(NodeFS.existsSync(asked));
+
+      write("AGENTS.md", "Say why in every message.\n");
+      yield* press("commit");
+      assert.equal(last(), "Written\n\nBy the model");
+      const prompt = NodeFS.readFileSync(asked, "utf8");
+      for (const part of ["Say why in every message.", "Typed by hand", "AGENTS.md"]) {
+        assert.include(prompt, part);
+      }
+
+      write("more.txt", "two\n");
+      yield* press("commit_push_pr", "More");
+      assert.deepEqual(created, [{ title: "Written", body: "By the model" }]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        makeStatusLayer(world.tmp, {
+          layerTextGeneration: makeCodexLayer(world.tmp),
+          created,
+        }).pipe(Layer.provideMerge(world.layer)),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);

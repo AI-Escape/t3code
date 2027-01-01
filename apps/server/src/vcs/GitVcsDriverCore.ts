@@ -51,6 +51,7 @@ import { dedupeRemoteBranchesWithLocalMatches, refSearchMatches } from "@t3tools
 import { RAISE_OOM_SCORE_LINE } from "@t3tools/shared/AgentScope";
 // t4 fork (AI-770): route Session Box git commands remotely and keep background polls non-waking.
 import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
+import * as SessionBoxFileSystem from "../t4/remote/sessionBoxFileSystem.ts";
 import * as SessionBoxReviewFiles from "../t4/remote/sessionBoxReviewFiles.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -5530,8 +5531,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...inProgressHeads.flatMap(({ head }) => ["--git-path", head]),
         ]);
         const resolvedHeadPaths = headPaths.trim().split("\n");
+        const files = yield* SessionBoxFileSystem.fileSystemOfFolder(cwd, fileSystem);
         // Git's relative paths use the physical cwd, even when the project uses a symlink.
-        const physicalCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
+        const physicalCwd = yield* files.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
         // Reftable keeps CHERRY_PICK_HEAD and REVERT_HEAD as refs with no file under .git. A
         // same-named branch resolves to its full name; an ambiguity warning would blank stdout.
         const operationRefs = new Set<string>(["CHERRY_PICK_HEAD", "REVERT_HEAD"]);
@@ -5551,7 +5553,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             true,
           ).pipe(Effect.map((ref) => ref.trim() === head));
         const inProgress = yield* Effect.findFirst(inProgressHeads, ({ head }, index) =>
-          fileSystem.exists(path.resolve(physicalCwd, resolvedHeadPaths[index] ?? "")).pipe(
+          files.exists(path.resolve(physicalCwd, resolvedHeadPaths[index] ?? "")).pipe(
             Effect.filterOrElse(
               (exists) => exists || !operationRefs.has(head),
               () => isOperationRef(head),
@@ -5722,10 +5724,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             cwd,
             ["rev-parse", "--git-path", "index", "--git-path", "objects"],
           )).split("\n");
+          // t4 fork (AI-862): a Session Box's index is on that box.
+          const files = yield* SessionBoxFileSystem.fileSystemOfFolder(cwd, fileSystem);
           // Git's relative paths use the physical cwd, even when the project uses a symlink.
-          const physicalCwd = yield* fileSystem.realPath(cwd);
+          const physicalCwd = yield* files.realPath(cwd);
           const indexPath = path.resolve(physicalCwd, indexValue.trim());
-          const directory = yield* fileSystem.makeTempDirectoryScoped({
+          const directory = yield* files.makeTempDirectoryScoped({
             prefix: "t3code-commit-index-",
           });
           const tempIndexPath = path.join(directory, "index");
@@ -5736,7 +5740,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ["count-objects", "-v"],
           );
           const tempObjectsPath = path.join(directory, "objects");
-          yield* fileSystem.makeDirectory(tempObjectsPath);
+          yield* files.makeDirectory(tempObjectsPath);
           const env = {
             GIT_INDEX_FILE: tempIndexPath,
             ...privateObjectDirectoryEnv(
@@ -5751,13 +5755,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "-c",
             "splitIndex.sharedIndexExpire=never",
           ];
-          if (yield* fileSystem.exists(indexPath)) {
-            const { mtime } = yield* fileSystem.stat(indexPath);
-            yield* fileSystem.copyFile(indexPath, tempIndexPath);
-            const indexTime = Option.isSome(mtime)
-              ? Math.max(0, Math.floor(mtime.value.getTime() / 1000))
-              : 0;
-            yield* fileSystem.utimes(tempIndexPath, indexTime, indexTime);
+          if (yield* files.exists(indexPath)) {
+            yield* files.copyIndex(indexPath, tempIndexPath);
             yield* runGit(
               "GitVcsDriver.prepareCommitContext.expandSplitIndex",
               cwd,
@@ -5788,7 +5787,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               cwd,
               ["rev-parse", "--git-path", "MERGE_HEAD"],
             );
-            if (!(yield* fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())))) {
+            if (!(yield* files.exists(path.resolve(physicalCwd, mergeHeadPath.trim())))) {
               return null;
             }
           }
@@ -5836,17 +5835,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     });
 
-  // Keep the index mtime so Git's racy-clean check still distrusts entries from that second.
-  const copyIndexFile = Effect.fnUntraced(function* (from: string, to: string) {
-    const { mtime } = yield* fileSystem.stat(from);
-    yield* fileSystem.copyFile(from, to);
-    const indexTime = Option.match(mtime, {
-      onNone: () => 0,
-      onSome: (date) => Math.max(0, Math.floor(date.getTime() / 1000)),
-    });
-    yield* fileSystem.utimes(to, indexTime, indexTime);
-  });
-
   // A failed git commit rolls back its index lock. Staging into the real index beforehand needs
   // the same rollback, or a rejected commit replaces what the user had staged.
   const snapshotCommitIndex = Effect.fn("GitVcsDriver.commit.snapshotIndex")(
@@ -5856,19 +5844,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "--git-path",
         "index",
       ]);
-      const physicalCwd = yield* fileSystem.realPath(cwd);
+      const files = yield* SessionBoxFileSystem.fileSystemOfFolder(cwd, fileSystem);
+      const physicalCwd = yield* files.realPath(cwd);
       const indexLink = path.resolve(physicalCwd, indexLocation.replace(/\n$/, ""));
-      const hasIndex = yield* fileSystem.exists(indexLink);
+      const hasIndex = yield* files.exists(indexLink);
       const indexPath = hasIndex
-        ? yield* fileSystem.realPath(indexLink)
-        : path.join(yield* fileSystem.realPath(path.dirname(indexLink)), path.basename(indexLink));
-      const directory = yield* fileSystem.makeTempDirectoryScoped({
+        ? yield* files.realPath(indexLink)
+        : path.join(yield* files.realPath(path.dirname(indexLink)), path.basename(indexLink));
+      const directory = yield* files.makeTempDirectoryScoped({
         directory: path.dirname(indexPath),
         prefix: "t3code-commit-index-",
       });
       const backup = path.join(directory, "index");
       if (hasIndex) {
-        yield* copyIndexFile(indexPath, backup);
+        yield* files.copyIndex(indexPath, backup);
       } else {
         // A repository that never staged anything has no index yet; an empty one restores the same state.
         yield* runGit("GitVcsDriver.commit.snapshotIndex", cwd, ["read-tree", "--empty"], {
@@ -5903,7 +5892,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ).pipe(Effect.map((result) => indexEntriesByPath(result.stdout)));
       let staged: Map<string, string> | undefined;
       const restore = Effect.acquireUseRelease(
-        fileSystem.writeFile(lockPath, new Uint8Array(), { flag: "wx" }),
+        files.writeFile(lockPath, new Uint8Array(), { flag: "wx" }),
         () =>
           Effect.gen(function* () {
             // The index belongs to whatever is checked out now; a stale snapshot would undo a switch.
@@ -5929,9 +5918,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 );
               }
             }
-            yield* fileSystem.rename(backup, indexPath).pipe(Effect.uninterruptible);
+            yield* files.rename(backup, indexPath).pipe(Effect.uninterruptible);
           }),
-        () => fileSystem.remove(lockPath).pipe(Effect.ignore({ log: "Debug" })),
+        () => files.remove(lockPath).pipe(Effect.ignore({ log: "Debug" })),
       ).pipe(Effect.ignore({ log: true }));
       return {
         recordStaged: listEntries.pipe(
@@ -5965,28 +5954,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const indexLocation = yield* runGitStdout(operation, cwd, ["rev-parse", "--git-path", "index"]);
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const physicalCwd = yield* fileSystem.realPath(cwd);
-        const indexPath = yield* fileSystem.realPath(
+        const files = yield* SessionBoxFileSystem.fileSystemOfFolder(cwd, fileSystem);
+        const physicalCwd = yield* files.realPath(cwd);
+        const indexPath = yield* files.realPath(
           path.resolve(physicalCwd, indexLocation.replace(/\n$/, "")),
         );
         const lockPath = `${indexPath}.lock`;
-        const directory = yield* fileSystem.makeTempDirectoryScoped({
+        const directory = yield* files.makeTempDirectoryScoped({
           directory: path.dirname(indexPath),
           prefix: "t3code-commit-index-",
         });
         const copy = path.join(directory, "index");
         // Git owns writes to the scratch index. Hold the real lock across the snapshot and install.
         return yield* Effect.acquireUseRelease(
-          fileSystem.writeFile(lockPath, new Uint8Array(), { flag: "wx" }),
+          files.writeFile(lockPath, new Uint8Array(), { flag: "wx" }),
           () =>
             Effect.gen(function* () {
-              yield* copyIndexFile(indexPath, copy);
+              yield* files.copyIndex(indexPath, copy);
               const indexSyncFailed = yield* update({ GIT_INDEX_FILE: copy });
               // Node's rename can still publish after interruption. Keep the lock until it returns.
-              yield* fileSystem.rename(copy, indexPath).pipe(Effect.uninterruptible);
+              yield* files.rename(copy, indexPath).pipe(Effect.uninterruptible);
               return indexSyncFailed;
             }),
-          () => fileSystem.remove(lockPath).pipe(Effect.ignore({ log: "Debug" })),
+          () => files.remove(lockPath).pipe(Effect.ignore({ log: "Debug" })),
         );
       }),
     ).pipe(
@@ -6085,10 +6075,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "--git-path",
               "MERGE_HEAD",
             ]);
-            const merging = yield* fileSystem.realPath(cwd).pipe(
+            const files = yield* SessionBoxFileSystem.fileSystemOfFolder(cwd, fileSystem);
+            const merging = yield* files.realPath(cwd).pipe(
               Effect.orElseSucceed(() => cwd),
               Effect.flatMap((physicalCwd) =>
-                fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())),
+                files.exists(path.resolve(physicalCwd, mergeHeadPath.trim())),
               ),
               Effect.mapError(
                 (cause) =>

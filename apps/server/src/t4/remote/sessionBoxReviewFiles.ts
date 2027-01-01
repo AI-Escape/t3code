@@ -20,7 +20,7 @@ export class SessionBoxReviewError extends Schema.TaggedError<SessionBoxReviewEr
   { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {}
 
-interface SessionBoxFolder {
+export interface SessionBoxFolder {
   readonly boxes: T4SessionBoxManager.T4SessionBoxManager["Service"];
   readonly box: T4SessionBoxRow;
   readonly cwd: string;
@@ -30,12 +30,14 @@ interface SessionBoxFolder {
 
 const SCRIPT_TIMEOUT_MS = 60_000;
 
-const runScript = Effect.fnUntraced(function* (
+export const runSessionBoxScript = Effect.fnUntraced(function* (
   folder: SessionBoxFolder,
   input: {
     readonly script: string;
     readonly env?: Readonly<Record<string, string>>;
     readonly stdin?: string;
+    /** A step between git commands: the box runs already, and a lost connection must not repeat it. */
+    readonly once?: boolean;
   },
 ) {
   const chunks: Array<Uint8Array> = [];
@@ -51,8 +53,10 @@ const runScript = Effect.fnUntraced(function* (
       // Collected as bytes here: file contents and names need not be UTF-8.
       onStdoutChunk: (chunk) => chunks.push(chunk),
       maxOutputBytes: 1,
-      wakeIfStopped: !folder.isBackground,
+      wakeIfStopped: !folder.isBackground && input.once !== true,
       touchActivity: !folder.isBackground,
+      // An interrupted step ends before the steps that undo it, such as removing git's lock.
+      ...(input.once ? { stopGraceMs: 5_000 } : {}),
     })
     .pipe(
       Effect.mapError(
@@ -146,7 +150,7 @@ fi`
 }
 exit 0
 `;
-  const result = yield* runScript(folder, {
+  const result = yield* runSessionBoxScript(folder, {
     script,
     env: input.env,
     stdin: input.untrackedPaths.map((path) => `${path}\0`).join(""),
@@ -190,7 +194,7 @@ export const readSessionBoxReviewFile = Effect.fn("SessionBoxReview.readFile")(f
   folder: SessionBoxFolder,
   input: { readonly root: string; readonly file: string; readonly maxBytes: number },
 ) {
-  const { code, stdout } = yield* runScript(folder, {
+  const { code, stdout } = yield* runSessionBoxScript(folder, {
     script: `r=$(realpath -e -- ${shellQuote(input.root)}) && f=$(realpath -e -- ${shellQuote(input.file)}) || exit 3
 case $f in "$r"/*) ;; *) exit 4 ;; esac
 [ -f "$f" ] || exit 5
