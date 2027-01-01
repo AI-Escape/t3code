@@ -2121,10 +2121,28 @@ export const layer: Layer.Layer<
         const deliveredItemIds = new Set(
           settledHandoffs.flatMap((handoff) => handoff.delivery?.itemIds ?? []),
         );
-        const coveredItemIds = new Set([
-          ...deliveredItemIds,
-          ...settledHandoffs.flatMap((handoff) => handoff.delivery?.omittedItemIds ?? []),
-        ]);
+        // t4 fork (AI-872): a handoff lists its newest left-out items by ID and the others as one
+        // position per run. A position counts only for the item's own run: a queued message can
+        // sit in an earlier run's range. Older records list every ID.
+        const coveredItemIds = new Set<string>(deliveredItemIds);
+        const coveredThrough = new Map<number, number>();
+        for (const { history, delivery } of settledHandoffs) {
+          for (const id of history?.omittedItemIds ?? []) coveredItemIds.add(id);
+          for (const id of delivery?.omittedItemIds ?? []) coveredItemIds.add(id);
+          for (const [runOrdinal, through] of history?.omittedThrough ?? []) {
+            coveredThrough.set(
+              runOrdinal,
+              Math.max(coveredThrough.get(runOrdinal) ?? through, through),
+            );
+          }
+        }
+        const runOrdinals = new Map(projection.runs.map((source) => [source.id, source.ordinal]));
+        const isCovered = (item: OrchestrationV2TurnItem) => {
+          if (coveredItemIds.has(item.id)) return true;
+          const runOrdinal = item.runId === null ? undefined : runOrdinals.get(item.runId);
+          const through = runOrdinal === undefined ? undefined : coveredThrough.get(runOrdinal);
+          return through !== undefined && item.ordinal <= through;
+        };
         const droppedAttemptIds = new Set(
           projection.providerTurns
             .filter((turn) => !isDeliveredProviderTurn(turn))
@@ -2177,7 +2195,7 @@ export const layer: Layer.Layer<
                   item.runId !== null &&
                   (nativeInputRunIds.has(item.runId) ||
                     (legacyInputRunIds.has(item.runId) &&
-                      !coveredItemIds.has(item.id) &&
+                      !isCovered(item) &&
                       !legacyRecoveredRunIds.has(item.runId) &&
                       !rolledBackRunIds.has(item.runId)));
                 if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
@@ -2215,7 +2233,7 @@ export const layer: Layer.Layer<
           sameNativeThread,
           handoffUsage,
           deliveredItemIds,
-          coveredItemIds,
+          isCovered,
           acceptedAttempts,
           nativeInputRunIds,
           legacyInputRunIds,
@@ -2238,7 +2256,7 @@ export const layer: Layer.Layer<
       };
       const prepareRetryHandoff = Effect.fn("ProviderTurnStartService.prepareRetryHandoff")(
         function* (context: ReturnType<typeof handoffContextForThread>) {
-          const { missedRunIds, coveredItemIds, missedRuns, acceptedAttempts } = context;
+          const { missedRunIds, isCovered, missedRuns, acceptedAttempts } = context;
           const missedHistory =
             missedRunIds.size === 0
               ? []
@@ -2246,7 +2264,7 @@ export const layer: Layer.Layer<
                   ...missedRunIds,
                 ])).filter((item) => item.runId !== null && missedRunIds.has(item.runId));
           const missedItems = missedHistory.filter(
-            (item) => !coveredItemIds.has(item.id) && historicalMessage(item) !== null,
+            (item) => !isCovered(item) && historicalMessage(item) !== null,
           );
           // The resume fallback summary already covers every earlier run in order. A
           // retry copy after it would rank older missed requests as the newest history.

@@ -562,10 +562,9 @@ describe("handoff delivery", () => {
           durable.delivery?.itemIds,
           messages.map((item) => item.itemId),
         );
-        assert.deepEqual(durable.delivery?.omittedItemIds, [
-          omittedBeforeDelivery,
-          oversized.itemId,
-        ]);
+        // AI-872: each left-out item is stored once. A later turn start reads both lists as covered.
+        assert.deepEqual(durable.history?.omittedItemIds, [omittedBeforeDelivery]);
+        assert.deepEqual(durable.delivery?.omittedItemIds, [oversized.itemId]);
         assert.deepEqual(decodeHandoff(durable).delivery, durable.delivery);
       }),
   );

@@ -131,12 +131,10 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
                     nativeThreadId,
                     status,
                     ...(input.runId === undefined ? {} : { runId: input.runId }),
-                    omittedItemIds: [
-                      ...(handoff.history?.omittedItemIds ?? []),
-                      ...(handoff.history?.messages ?? [])
-                        .filter((message) => omittedItemIds.has(message.itemId))
-                        .map((message) => message.itemId),
-                    ],
+                    // t4 fork (AI-872): only what delivery dropped. The rest is in `history`.
+                    omittedItemIds: (handoff.history?.messages ?? [])
+                      .filter((message) => omittedItemIds.has(message.itemId))
+                      .map((message) => message.itemId),
                     itemIds: selected.messages
                       .filter((message) =>
                         handoff.history?.messages.some(

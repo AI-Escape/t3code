@@ -8,6 +8,7 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
+  type TurnItemId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -24,6 +25,7 @@ import {
   handoffCoverage,
   historicalMessage,
   limitCommandOutput,
+  MAX_LISTED_OMITTED_ITEMS,
   renderHistory,
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
@@ -149,6 +151,36 @@ export function visibleConversationItems(
     items,
   });
   return items.filter(visible);
+}
+
+/**
+ * t4 fork (AI-872): what a handoff left out, in a size that does not grow with each item. Only
+ * items of this thread that belong to a run are ever looked up again, so only those get a pair.
+ */
+function omittedHistory(
+  threadId: ThreadId,
+  items: ReadonlyArray<ProviderSwitchHistoryItem>,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "ordinal">>,
+  omittedItemIds: ReadonlyArray<TurnItemId>,
+): Pick<
+  NonNullable<OrchestrationV2ContextHandoff["history"]>,
+  "omittedItemIds" | "omittedThrough"
+> {
+  const omitted = new Set(omittedItemIds);
+  const runOrdinals = new Map(runs.map((run) => [run.id, run.ordinal]));
+  const through = new Map<number, number>();
+  const listed = new Set(omittedItemIds.slice(-MAX_LISTED_OMITTED_ITEMS));
+  for (const item of items) {
+    if ("skipped" in item || item.threadId !== threadId || item.runId === null) continue;
+    if (!omitted.has(item.id)) continue;
+    const runOrdinal = runOrdinals.get(item.runId);
+    if (runOrdinal === undefined) listed.add(item.id);
+    else through.set(runOrdinal, Math.max(through.get(runOrdinal) ?? 0, item.ordinal));
+  }
+  return {
+    omittedItemIds: omittedItemIds.filter((id) => listed.has(id)),
+    ...(through.size === 0 ? {} : { omittedThrough: Array.from(through) }),
+  };
 }
 
 type ForkHistoryStore = Pick<
@@ -525,7 +557,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             messages: selected.messages,
             coverage,
             omittedItems: selected.omittedItems,
-            omittedItemIds: selected.omittedItemIds,
+            ...omittedHistory(input.threadId, input.items, [], selected.omittedItemIds),
           },
           createdByProviderInstanceId: null,
           createdAt: input.createdAt,
@@ -596,7 +628,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             messages: selected.messages,
             coverage,
             omittedItems: selected.omittedItems,
-            omittedItemIds: selected.omittedItemIds,
+            ...omittedHistory(input.targetThreadId, input.deltaItems, [], selected.omittedItemIds),
           },
           createdByProviderInstanceId: null,
           createdAt: input.createdAt,
@@ -687,7 +719,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           messages: selected.messages,
           coverage,
           omittedItems: selected.omittedItems,
-          omittedItemIds: selected.omittedItemIds,
+          ...omittedHistory(input.threadId, input.items, input.runs ?? [], selected.omittedItemIds),
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

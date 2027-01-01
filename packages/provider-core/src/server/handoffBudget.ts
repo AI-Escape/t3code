@@ -262,7 +262,7 @@ export function historyCost(
   );
 }
 
-const MAX_LISTED_OMITTED_ITEMS = 20;
+export const MAX_LISTED_OMITTED_ITEMS = 20;
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "proposed_plan", "error"]);
 
 export function selectHistory(input: {

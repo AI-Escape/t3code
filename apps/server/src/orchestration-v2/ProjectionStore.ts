@@ -7446,8 +7446,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes
               WHERE thread_id = ${threadId} AND scope_id IN ${sql.in(nodes.flatMap((node) => (node.checkpointScopeId === null ? [] : [node.checkpointScopeId])))} ORDER BY ordinal_within_parent ASC, scope_id ASC
             `.pipe(Effect.flatMap(decodeRows(decodeCheckpointScopePayload, threadId)));
+            const startingProviderThreadId =
+              runs.find((candidate) => candidate.id === runId)?.providerThreadId ?? null;
+            const startingProviderThread = providerThreads.find(
+              (candidate) => candidate.id === startingProviderThreadId,
+            );
+            // t4 fork (AI-872): a long thread's handoffs list megabytes of omitted item IDs. Cut them
+            // in SQLite unless this start can deliver the handoff, count it as covered or write it
+            // back: a rewind resends fork history on any provider thread, and settling a cut turn
+            // rewrites what its session took.
             const contextHandoffs = yield* sql<PayloadRow>`
-              SELECT payload_json FROM orchestration_v2_projection_context_handoffs
+              SELECT CASE
+                WHEN target_run_id = ${runId}
+                  OR to_provider_thread_id IS ${startingProviderThreadId}
+                  OR json_type(payload_json, '$.delivery') IS NULL
+                  OR json_extract(payload_json, '$.delivery.nativeThreadId') IS ${startingProviderThread?.nativeThreadRef?.nativeId ?? null}
+                  OR json_extract(payload_json, '$.transferId') IN (
+                    SELECT context_transfer_id FROM orchestration_v2_projection_context_transfers
+                    WHERE target_thread_id = ${threadId} AND type = 'fork'
+                  )
+                THEN payload_json
+                ELSE json_remove(payload_json, '$.history.omittedItemIds', '$.history.omittedThrough', '$.delivery.omittedItemIds')
+              END AS payload_json
+              FROM orchestration_v2_projection_context_handoffs
               WHERE thread_id = ${threadId} ORDER BY rowid ASC
             `.pipe(Effect.flatMap(decodeRows(decodeContextHandoffPayload, threadId)));
             // The fork into this thread and the transfers its handoffs came from, not the thousands of delegated results.

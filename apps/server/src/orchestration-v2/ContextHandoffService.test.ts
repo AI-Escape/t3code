@@ -5,19 +5,25 @@ import {
   ContextTransferId,
   EnvironmentId,
   MessageId,
+  NodeId,
+  OrchestrationV2ContextHandoffJson,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 
+import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -127,6 +133,111 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
 
       assert.include(handoff.summaryText, "Assistant:\n... final words");
       assert.notInclude(handoff.summaryText, "OLDER_TURN");
+    }),
+  );
+});
+
+it.layer(layerTest)("ContextHandoffService stored size", (it) => {
+  const encodeRecord = Schema.encodeEffect(
+    Schema.fromJsonString(OrchestrationV2ContextHandoffJson),
+  );
+
+  it.effect("stores a small record of what a very long thread leaves out (AI-872)", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const now = DateTime.makeUnsafe("2027-01-01T00:00:00.000Z");
+      const instanceId = ProviderInstanceId.make("codex");
+      const toProviderThreadId = ProviderThreadId.make("provider-thread:target");
+      const runs = Array.from({ length: 16_000 }, (_, index): OrchestrationV2Run => ({
+        id: RunId.make(`run:${index + 1}`),
+        threadId: ThreadId.make("thread:legacy-context"),
+        ordinal: index + 1,
+        providerInstanceId: instanceId,
+        modelSelection: { instanceId, model: "test" },
+        providerThreadId: ProviderThreadId.make("provider-thread:source"),
+        userMessageId: MessageId.make(`message:${index + 1}`),
+        rootNodeId: NodeId.make(`node:${index + 1}`),
+        activeAttemptId: null,
+        status: "completed",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        checkpointId: null,
+        contextHandoffId: null,
+      }));
+      const items = Array.from({ length: 120_000 }, (_, index): OrchestrationV2TurnItem => {
+        const run = runs[Math.floor((index * runs.length) / 120_000)]!;
+        return {
+          ...importedItem({
+            role: "assistant",
+            // As long as the IDs of a real thread, which carry the thread and message IDs.
+            id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}:${"x".repeat(32)}`,
+            text: `Answer ${index}`,
+            ordinal: run.ordinal * 1_000_000 + index,
+          }),
+          runId: run.id,
+        };
+      });
+      const prepared = yield* service.prepareProviderHandoff({
+        threadId: ThreadId.make("thread:legacy-context"),
+        targetRunId: RunId.make("run:handoff"),
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source")],
+        toProviderThreadId,
+        fromProviderInstanceId: instanceId,
+        toProviderInstanceId: ProviderInstanceId.make("claude"),
+        coveredRunOrdinals: { from: 1, to: runs.length },
+        runs,
+        strategy: "full_thread_summary",
+        items,
+        createdAt: now,
+      });
+      const stored = [prepared];
+      const delivery = yield* deliverContextHandoffs({
+        handoffs: [prepared],
+        providerThread: {
+          id: toProviderThreadId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: ProviderInstanceId.make("claude"),
+          providerSessionId: null,
+          appThreadId: prepared.threadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            strength: "strong",
+            nativeId: "native:target",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        budget: 32_000,
+        alreadyDeliveredItemIds: new Set(),
+        persist: (handoff) => Effect.sync(() => void stored.push(handoff)),
+      });
+      yield* delivery.delivered;
+      assert.deepEqual(
+        stored.map((handoff) => handoff.delivery?.status),
+        [undefined, "pending", "inline"],
+      );
+      for (const handoff of stored) {
+        assert.isBelow(Buffer.byteLength(yield* encodeRecord(handoff)), 1_000_000);
+      }
+
+      // The agent still reads the exact count and the newest left-out IDs.
+      const carried = new Set<string>(stored.at(-1)!.delivery!.itemIds);
+      const leftOut = items.flatMap((item) => (carried.has(item.id) ? [] : [item.id]));
+      assert.isAbove(carried.size, 0);
+      assert.include(delivery.context, `; omitted ${leftOut.length} items.`);
+      assert.include(
+        delivery.context,
+        ` Omitted item IDs, newest last: ${leftOut.slice(-20).join(", ")}. ${leftOut.length - 20} older omitted items are not listed.`,
+      );
     }),
   );
 });
