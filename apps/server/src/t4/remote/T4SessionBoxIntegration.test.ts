@@ -108,7 +108,7 @@ import {
 import { codexAskGuard } from "../codexAskGuard.ts";
 import { persistAssistantImages } from "../durableImages.ts";
 import { handoffGuard } from "../handoffGuard.ts";
-import { planBriefGuard } from "../planBriefGate.ts";
+import * as T4PlanBriefGate from "../planBriefGate.ts";
 import * as T4Config from "../T4Config.ts";
 import * as T4Delivery from "../T4Delivery.ts";
 import * as T4Http from "../T4Http.ts";
@@ -345,7 +345,7 @@ exit 0
           expect(handoffRefused).toBe("remote-hook-denied:thread-int");
 
           // 4. Remote planBriefGuard runs on the Session Box (both deny & allow).
-          const planDenied = yield* planBriefGuard({
+          const planDenied = yield* T4PlanBriefGate.planBriefGuard({
             threadId: "thread-int",
             cwd: "/t3/worktrees/int-1",
             questions: [{ id: "q1", header: "Plan", question: "Approve?" }],
@@ -357,7 +357,7 @@ exit 0
             kind: "refusal",
             reason: "remote-hook-denied:thread-int",
           });
-          const planAllowed = yield* planBriefGuard({
+          const planAllowed = yield* T4PlanBriefGate.planBriefGuard({
             threadId: "thread-int",
             cwd: "/t3/worktrees/int-1",
             questions: [{ id: "q1", header: "Plan", question: "Approve?" }],
@@ -5493,6 +5493,7 @@ exit 0
           stubProcessRunner,
           stubServerConfig,
           layerNode,
+          T4PlanBriefGate.layer,
           Layer.succeed(Clock.Clock, clock),
         );
         const fullLayer = Layer.merge(deps, T4Jobs.layer.pipe(Layer.provide(deps)));
@@ -6451,6 +6452,7 @@ exit 0
           stubProcessRunner,
           stubServerConfig,
           layerNode,
+          T4PlanBriefGate.layer,
           Layer.succeed(Clock.Clock, clock),
         );
         const fullLayer = Layer.merge(deps, T4Jobs.layer.pipe(Layer.provide(deps)));

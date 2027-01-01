@@ -18,7 +18,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4ProviderActivity from "./providerActivity.ts";
-import { restartQuestionNote } from "./questionsAsMessages.ts";
+import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Store from "./T4Store.ts";
 import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
 import { limitedT3Tool } from "./t3ToolTime.ts";
@@ -129,11 +129,18 @@ export function silentTurn(input: {
 
 export const stallNote = (
   { minutes, hungT3Tools }: SilentTurn,
-  restarted: Parameters<typeof restartQuestionNote>[0],
+  lost: { readonly question: boolean; readonly secret: boolean },
 ) =>
   `(Thread tools: your turn stalled - no output for ${minutes} minutes - and was restarted. Any ` +
-  "messages that arrived meanwhile are above in the conversation. Pick up where you were." +
-  restartQuestionNote(restarted) +
+  "messages that arrived meanwhile are above in the conversation. Pick up where you were. " +
+  (lost.question
+    ? "The question you asked the user was lost with that turn, they never saw it: ask it again."
+    : "If you had asked the user a question, it is still open: don't ask again, the answer comes " +
+      "as a message.") +
+  (lost.secret
+    ? " Your request for a secret was cancelled with that turn: make it again, with a new " +
+      "`clientRequestId`."
+    : "") +
   (hungT3Tools.length === 0
     ? ""
     : ` These T3 tools never answered: ${hungT3Tools.join(", ")}. Each may still have done its ` +
@@ -190,13 +197,21 @@ const readSilentTurn = Effect.fn("t4.readSilentTurn")(function* (
   if (records === null) return undefined;
   const run = records.runs.find((candidate) => candidate.id === thread.activeRunId);
   const items = records.turnItems.filter((item) => item.runId === thread.activeRunId);
-  return silentTurn({
+  const silent = silentTurn({
     items,
     runStartedAt: run?.startedAt,
     now: yield* Clock.currentTimeMillis,
     silenceMinutes,
     reportsCommands: T4ProviderActivity.of(thread.id)?.received !== undefined,
   });
+  return silent === undefined
+    ? undefined
+    : {
+        ...silent,
+        asksForSecret: items.some(
+          (item) => item.type === "secret_request" && item.status === "waiting",
+        ),
+      };
 });
 
 /**
@@ -228,6 +243,7 @@ export const sweep = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
   const delivery = yield* T4Delivery.T4Delivery;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const held = yield* T4PlanBriefGate.T4PlanBriefHold;
   const crypto = yield* SecureRandom.SecureRandom;
   const snapshot = yield* threads.getShellSnapshot({
     location: "active",
@@ -273,6 +289,10 @@ export const sweep = Effect.gen(function* () {
     );
     const previous = yield* store.recentStalls(thread.id, since);
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
+    // AI-875: what the cut takes with it is read before it: a held card, and a secret card of this
+    // turn. Every other card stays open.
+    const heldCard =
+      thread.activeRunId === null ? undefined : yield* held.peek(thread.id, thread.activeRunId);
     const interrupted = yield* threads
       .interruptThread({
         projectId: thread.projectId,
@@ -306,11 +326,15 @@ export const sweep = Effect.gen(function* () {
       continue;
     }
     yield* Effect.sleep(Duration.seconds(2));
-    const fresh = yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null));
+    const fresh =
+      (yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null))) ?? thread;
     yield* delivery
       .deliver({
-        target: fresh ?? thread,
-        text: stallNote(silent, fresh),
+        target: fresh,
+        text: stallNote(silent, {
+          question: heldCard !== undefined,
+          secret: silent.asksForSecret,
+        }),
         force: true,
         createdBy: "system",
         creationSource: "server",
