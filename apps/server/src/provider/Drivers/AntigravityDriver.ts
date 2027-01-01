@@ -889,17 +889,19 @@ export const AntigravityDriver: ProviderDriver<
               : null;
         if (remoteBox !== null && remoteBox.state !== "terminated") {
           isRemoteSessionBox = true;
-          const ready = yield* sessionBoxes.ensureBoxReady(remoteBox.boxId).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderSetupError({
-                  instanceId,
-                  operation: "start",
-                  detail: `Failed to wake Session Box '${remoteBox.boxId}' for Antigravity.`,
-                  cause,
-                }),
-            ),
-          );
+          const ready = yield* sessionBoxes
+            .ensureBoxReady(remoteBox.boxId, { waitUntilFree: true })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderSetupError({
+                    instanceId,
+                    operation: "start",
+                    detail: `Failed to wake Session Box '${remoteBox.boxId}' for Antigravity.`,
+                    cause,
+                  }),
+              ),
+            );
           const linkSharedOAuthToken =
             sharedLogin !== undefined && (yield* sharedLogin.usesSharedLogin);
           const remotePrep = yield* prepareRemoteAntigravityProfile({

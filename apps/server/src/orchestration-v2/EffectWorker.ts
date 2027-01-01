@@ -24,6 +24,7 @@ import {
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import { DelegateLaunches, type LaunchSlot } from "./DelegateLaunches.ts";
+import { OutsideEffectLane } from "../t4/outsideEffectLane.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -1185,6 +1186,31 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                 const free = config.hardCap - inFlight;
                 inFlight++;
                 const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
+                // t4 fork (AI-844): an execution that waits for a Session Box gives its place back
+                // meanwhile, and takes one again once the box is ready.
+                let holdsPlace = true;
+                const outsideLane = <A, E, R>(wait: Effect.Effect<A, E, R>) =>
+                  Effect.suspend(() => {
+                    if (!holdsPlace) return wait;
+                    holdsPlace = false;
+                    inFlight--;
+                    return hardSemaphore.release(1).pipe(
+                      Effect.andThen(Deferred.succeed(slot, "worked")),
+                      Effect.andThen(wait),
+                      Effect.tap(() =>
+                        Effect.uninterruptibleMask((restoreTake) =>
+                          restoreTake(hardSemaphore.take(1)).pipe(
+                            Effect.andThen(
+                              Effect.sync(() => {
+                                holdsPlace = true;
+                                inFlight++;
+                              }),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  });
                 yield* restore(
                   worker
                     .runOnce({
@@ -1208,17 +1234,17 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                           Effect.as("failed" as const),
                         ),
                       ),
+                      Effect.provideService(OutsideEffectLane, outsideLane),
                     ),
                 ).pipe(
                   Effect.onExit((exit) => {
-                    inFlight--;
-                    return hardSemaphore
-                      .release(1)
-                      .pipe(
-                        Effect.andThen(
-                          Deferred.succeed(slot, Exit.isSuccess(exit) ? exit.value : "idle"),
-                        ),
-                      );
+                    const released = holdsPlace ? hardSemaphore.release(1) : Effect.void;
+                    if (holdsPlace) inFlight--;
+                    return released.pipe(
+                      Effect.andThen(
+                        Deferred.succeed(slot, Exit.isSuccess(exit) ? exit.value : "idle"),
+                      ),
+                    );
                   }),
                   Effect.forkIn(scope),
                 );

@@ -330,7 +330,7 @@ export const layer: Layer.Layer<
 
       if (boxes !== null && box !== null) {
         yield* ensureProviderCanOpen;
-        yield* boxes.ensureBoxReady(box.boxId);
+        yield* boxes.ensureBoxReady(box.boxId, { waitUntilFree: true });
       } else if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
         // Cleanup can remove any of the folder's checkouts; the linked project folder has none.

@@ -16,6 +16,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  ProviderThreadId,
   ThreadId,
   ServerSettingsError,
   type ThreadToolOverrides,
@@ -3356,6 +3357,93 @@ it.effect(
                   ...CodexProviderCapabilities.sessions,
                   supportsMultipleProviderThreadsPerSession: false,
                 },
+              },
+            }),
+            Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect.each([true, false])(
+  "closes only the idle agents of one Session Box early, when they can resume: %s (AI-844)",
+  (canResume) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const hasBackgroundWork = yield* Ref.make(true);
+      const mockSessionBoxes = {
+        getBoxForThread: (threadId: string) =>
+          Effect.succeed({
+            boxId: threadId.includes("other") ? "box-other" : "box-full",
+            threadId,
+            state: "running",
+          }),
+        getBoxForPath: () => Effect.succeed(null),
+        ensureBoxReady: () => Effect.succeed({}),
+      } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const open = Effect.fnUntraced(function* (name: string) {
+          const threadId = ThreadId.make(`thread-early-close-${name}`);
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+          });
+          yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+          return {
+            isLive: manager.isLive(providerSessionId),
+            turn: <A, E>(effect: Effect.Effect<A, E>) =>
+              manager.holdForTurnStart(
+                {
+                  providerSessionId,
+                  providerThreadId: ProviderThreadId.make(`provider-thread-${name}`),
+                  runOrdinal: 1,
+                },
+                effect,
+              ),
+          };
+        });
+        const idle = yield* open("idle");
+        const other = yield* open("other");
+        const busy = yield* open("busy");
+        yield* idle.turn(Effect.void);
+        yield* other.turn(Effect.void);
+        const inTurn = yield* Deferred.make<void>();
+        yield* busy
+          .turn(Deferred.succeed(inTurn, undefined).pipe(Effect.andThen(Effect.never)))
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(inTurn);
+
+        yield* manager.releaseIdleOnBox("box-full");
+        assert.isTrue(yield* idle.isLive, "closed with background work");
+
+        yield* Ref.set(hasBackgroundWork, false);
+        yield* manager.releaseIdleOnBox("box-full");
+        assert.equal(yield* idle.isLive, !canResume);
+        assert.isTrue(yield* busy.isLive);
+        assert.isTrue(yield* other.isLive);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerTest({
+              state,
+              hasPendingBackgroundWork: Ref.get(hasBackgroundWork),
+              capabilities: {
+                ...CodexProviderCapabilities,
+                sessions: {
+                  ...CodexProviderCapabilities.sessions,
+                  supportsMultipleProviderThreadsPerSession: false,
+                },
+                turns: { ...CodexProviderCapabilities.turns, supportsNativeResume: canResume },
               },
             }),
             Layer.succeed(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),

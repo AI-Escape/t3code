@@ -26,6 +26,7 @@ import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSettings from "../serverSettings.ts";
+import { OutsideEffectLane } from "../t4/outsideEffectLane.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
@@ -911,6 +912,72 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
           ).pipe(Effect.orDie),
         ),
       );
+    }),
+  );
+
+  // t4 fork (AI-844)
+  it.effect("a turn start that waits for a Session Box leaves its place to the other threads", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const key = "outbox-box-wait";
+      const starts = (names: ReadonlyArray<string>) =>
+        names.map((name) => ({
+          id: `effect:${key}:${name}`,
+          commandId: CommandId.make(`command:${key}:${name}`),
+          threadId: ThreadId.make(`thread:${key}:${name}`),
+          request: {
+            type: "provider-turn.start" as const,
+            runId: RunId.make(`run:${key}:${name}`),
+          },
+        }));
+      const waiting = ["wait-0", "wait-1", "wait-2", "wait-3", "wait-4"];
+      const boxReady = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const waits = yield* Queue.unbounded<void>();
+      const working = yield* Queue.unbounded<void>();
+      let inside = 0;
+      let mostInside = 0;
+      const work = Effect.gen(function* () {
+        inside += 1;
+        mostInside = Math.max(mostInside, inside);
+        yield* Queue.offer(working, undefined);
+        yield* Deferred.await(release);
+        inside -= 1;
+      });
+      const layerWorker = makeWorkerLayer("box-wait-worker", outbox, (effect) =>
+        effect.threadId.includes(":wait-")
+          ? Effect.gen(function* () {
+              const outsideLane = yield* OutsideEffectLane;
+              yield* outsideLane(
+                Queue.offer(waits, undefined).pipe(Effect.andThen(Deferred.await(boxReady))),
+              );
+              yield* work;
+            })
+          : work,
+      );
+      yield* Effect.gen(function* () {
+        yield* EffectWorker.runDaemonWithOptions({
+          livenessPollIntervalMs: 10_000_000,
+          lanes: { turns: { concurrency: 2, hardCap: 2, slotWait: Duration.seconds(30) } },
+        }).pipe(Effect.forkScoped);
+        yield* outbox.enqueue(starts(waiting));
+        yield* outbox.notifyAvailable(["turns"], waiting.length);
+        yield* Queue.takeN(waits, waiting.length);
+
+        // Five wait and only two can run at once: both places are still free.
+        yield* outbox.enqueue(starts(["run-0", "run-1"]));
+        yield* outbox.notifyAvailable(["turns"], 2);
+        yield* Queue.takeN(working, 2);
+
+        // Once their boxes are ready they take places again, never more than the lane has.
+        yield* Deferred.succeed(boxReady, undefined);
+        yield* Deferred.succeed(release, undefined);
+        for (const { id } of starts([...waiting, "run-0", "run-1"])) {
+          yield* outbox.awaitSettled(id);
+          assert.equal(Option.getOrThrow(yield* outbox.get(id)).status, "succeeded");
+        }
+        assert.equal(mostInside, 2);
+      }).pipe(Effect.provide(layerWorker), Effect.scoped);
     }),
   );
 
