@@ -51,6 +51,7 @@ export function effectiveAccount(
   );
 }
 
+const decodePullDetail = Schema.decodeOption(Schema.fromJsonString(Json.SourcePullDetail));
 const decodeUser = Schema.decodeEffect(Schema.fromJsonString(Json.SourceUser));
 
 const authAccounts = (accounts: ReturnType<typeof parseTanStackSourceAuthStatus>) =>
@@ -456,7 +457,7 @@ export const make = Effect.gen(function* () {
               ),
             ),
           );
-        yield* api
+        const created = yield* api
           .request({
             host: target.host,
             operation: "createChangeRequest",
@@ -476,6 +477,9 @@ export const make = Effect.gen(function* () {
               error("createChangeRequest", input.cwd, cause.detail, cause),
             ),
           );
+        // The pull request is open by now, so an answer without its details is no failure.
+        const pull = Option.getOrUndefined(decodePullDetail(created));
+        return pull === undefined ? undefined : toChangeRequest(target, pull);
       },
     ),
     getRepositoryCloneUrls: Effect.fn("TanStackSourceSourceControlProvider.getRepositoryCloneUrls")(

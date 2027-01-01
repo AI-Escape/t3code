@@ -83,6 +83,8 @@ export const WorktreeMcpStatusResult = Schema.Struct({
   defaultStartFromOrigin: Schema.Boolean.annotate({
     description: "`startFromOrigin` default for `t3_worktree_handoff`.",
   }),
+  /** How a handoff that goes on after its call was answered is doing. */
+  handoff: Schema.optional(Schema.String),
 });
 export type WorktreeMcpStatusResult = typeof WorktreeMcpStatusResult.Type;
 
