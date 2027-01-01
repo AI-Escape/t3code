@@ -6428,19 +6428,28 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (privateIp !== null) privateIpByBox.set(boxId, privateIp);
         }
         const lost = findLostPreviewRoutes(yield* store.listPreviewPorts(), privateIpByBox, routes);
-        yield* Effect.forEach(
+        // One refused route does not keep the others away.
+        const outcomes = yield* Effect.forEach(
           lost,
           (route) =>
             tryPreviewPorts(
               () => previewProxyDriver.register({ previewProxyUrl, ...route }),
               route.boxId,
+            ).pipe(
+              Effect.as(true),
+              Effect.tapError((cause) =>
+                Effect.logWarning("t4 session box did not get its preview routes back", {
+                  boxId: route.boxId,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => false),
             ),
-          { concurrency: PREVIEW_PORTS_CONCURRENCY, discard: true },
+          { concurrency: PREVIEW_PORTS_CONCURRENCY },
         );
-        if (lost.length > 0) {
-          yield* Effect.logInfo("t4 session boxes got their lost preview routes back", {
-            boxes: lost.length,
-          });
+        const boxes = outcomes.filter(Boolean).length;
+        if (boxes > 0) {
+          yield* Effect.logInfo("t4 session boxes got their lost preview routes back", { boxes });
         }
       }),
     );

@@ -114,8 +114,10 @@ function makeFixture() {
 
   // What the relay holds in memory: port -> box and address.
   const proxyRoutes = new Map<number, { readonly boxId: string; readonly targetHost: string }>();
+  const proxyRefuses = new Set<string>();
   const previewProxyDriver: T4SessionBoxManager.PreviewProxyDriver = {
     register: async (input) => {
+      if (proxyRefuses.has(input.boxId)) throw new Error("HTTP 409");
       proxyRegisters.push({ boxId: input.boxId, ports: input.ports });
       for (const port of input.ports) {
         proxyRoutes.set(port, { boxId: input.boxId, targetHost: input.privateIp });
@@ -166,6 +168,7 @@ function makeFixture() {
     proxyRegisters,
     proxyUnregisters,
     proxyRoutes,
+    proxyRefuses,
     agentByBoxId,
     setDefaultAgent: (agent: StartedMockSessionAgent) => {
       defaultAgent = agent;
@@ -3825,9 +3828,14 @@ if (op === "launch") {
           });
 
           // The relay restarts and has forgotten everything; the sleeping box stays out of it.
+          // A route it refuses does not keep the others away, and is tried again.
           f.proxyRoutes.clear();
+          f.proxyRefuses.add("box-first");
           expect(yield* mgr.syncPreviewPorts()).toBe(0);
-          expect(pairs()).toEqual([...firstPair, ...latePair]);
+          expect(pairs()).toEqual(latePair);
+          f.proxyRefuses.clear();
+          expect(yield* mgr.syncPreviewPorts()).toBe(0);
+          expect(pairs()).toEqual([...latePair, ...firstPair]);
           expect([first, late, asleep].map(({ bootstraps }) => bootstraps.length)).toEqual([
             1, 3, 1,
           ]);
