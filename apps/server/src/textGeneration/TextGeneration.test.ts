@@ -80,6 +80,11 @@ const layerProviderInstanceRegistry = (instances: ReadonlyArray<ProviderInstance
     ),
   ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty));
 
+/** Where a writer runs for a folder that is not on this machine. */
+const layerWriterFolder = ServerConfig.layerTest(process.cwd(), {
+  prefix: "t3code-text-generation-test-",
+}).pipe(Layer.provideMerge(NodeServices.layer));
+
 const layerEmptySourceControlRegistry = Layer.effect(
   SourceControlProviderRegistry.SourceControlProviderRegistry,
   SourceControlProviderRegistry.makeWithProviders([]),
@@ -212,6 +217,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
           ),
           layerEmptySourceControlRegistry,
           ProviderInstallationGate.layer,
+          layerWriterFolder,
         ).pipe(Layer.provideMerge(settingsLayer)),
       ),
     );
@@ -314,6 +320,7 @@ it.effect.each(["openrouter", "opencode"] as const)(
               ),
               layerEmptySourceControlRegistry,
               ProviderInstallationGate.layer,
+              layerWriterFolder,
             ).pipe(
               Layer.provideMerge(
                 ServerSettings.layerTest({

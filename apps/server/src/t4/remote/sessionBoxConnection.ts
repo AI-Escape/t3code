@@ -3,10 +3,9 @@
  * runs on one machine, so the name a thread on a Session Box uses ends in `:box:<boxId>`.
  */
 import { ProviderSessionId } from "@t3tools/contracts";
-import { Quiescence } from "@t3tools/shared/Quiescence";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 
+import { waitAtMost } from "../waitAtMost.ts";
 import type * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 
 // Names end in it, and box ids always start with `box-`, so a provider instance called "box" is no match.
@@ -42,9 +41,5 @@ export const sessionBoxForThread = Effect.fn("sessionBoxForThread")(function* (
 export const detachFromBox = Effect.fn("detachFromBox")(function* <E, R>(
   detach: Effect.Effect<void, E, R>,
 ) {
-  const quiescence = yield* Quiescence;
-  const detaching = yield* quiescence
-    .busy(detach)
-    .pipe(Effect.forkDetach({ startImmediately: true }));
-  yield* quiescence.waiting(Fiber.join(detaching)).pipe(Effect.timeoutOption("25 seconds"));
+  yield* waitAtMost(detach, "25 seconds");
 });

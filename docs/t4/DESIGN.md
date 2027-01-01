@@ -374,6 +374,22 @@ and every loop swept all boxes, held a git place and took the place of whoever l
 - **A sweep asks AWS once.** A box missing from that answer, or changed since, waits for the next sweep,
   because "not in the answer" must never read as "gone".
 
+## Messages to a Session Box (AI-863)
+
+Sending a message once waited until the recipient's box was ready. One release notice to a stopped box
+then held the release manager for 16 minutes, and no other owner heard that their work was live.
+
+- **A send stores the message and returns. Only the turn waits for the box.** Turn start wakes it and
+  has the recovery when it fails. A worktree on this machine is still restored before the message is
+  stored, so that the sender hears at once when that is impossible.
+- **Ask "is it on a box" before `ThreadWorktreeRestore.restore`, never inside it.** `restore` takes the
+  folder's lock, and a turn that waits for its box holds that lock: the second message would wait again.
+- **A turn that could not get its box shows the box's own error.** The folder of a box is never on this
+  machine, so "the folder is gone" is always true for it and says nothing. The automatic recovery also
+  knows a failed box by that text.
+- **One owner does not hold up the others.** `deliverReleases` waits 20 seconds for each owner, then the
+  send goes on in the background. It is the same send: the next pass leaves it alone until it ends.
+
 ## Connections of a Session Box (AI-831)
 
 Codex and OpenCode threads share live connections, and find them by name alone. A connection runs
@@ -430,3 +446,12 @@ one after another. It makes 3 now.
   A script that fails is an error, never "no new files". Each run removes its predecessors' folders
   after 10 minutes, because the views that read them end on this machine. Change it together with
   `prepareReviewIndex`; the tests compare both on the same folder.
+- **Between two git commands, use the disk that holds the folder** (AI-862, `fileSystemOfFolder`). A commit
+  prepares an index, locks it and puts it in place with file steps between its git commands. On this
+  machine's disk those fail for a box, so the Commit button never worked there. A step on a box is one
+  call that never starts the box and is never repeated. A box that does not answer is an error, never
+  "the file is not there". A folder on this machine keeps Effect's own file system.
+- **A box's own clone has the path of this machine's clone.** To ask whether two worktrees belong to one
+  repository, compare the box and the path, or T3 pushes the server's branch in place of the box's.
+- **A writer of text runs on this machine**, in a fixed folder of the server when the session's folder is
+  on a box. It needs nothing from the folder: the prompt carries the changes and the repository's rules.

@@ -1,6 +1,8 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import type { ModelSelection, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import {
   isProviderAvailable,
@@ -14,10 +16,12 @@ import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { TextGenerationError } from "@t3tools/contracts";
 
+import * as ServerConfig from "../config.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -74,6 +78,32 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
   const textGenerators = yield* TextGenerators.TextGenerators;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  /**
+   * t4 fork (AI-862): a writer is a program on this machine, and a Session Box's folder is not here.
+   * It needs nothing from the folder: the prompt carries the changes and the repository's rules.
+   */
+  const inFolderOfThisMachine = Effect.fnUntraced(function* <I extends { readonly cwd: string }>(
+    operation: TextGenerationOp,
+    input: I,
+  ) {
+    if (!(yield* SessionBoxGitReads.isOnSessionBox(input.cwd))) return input;
+    // One fixed folder, as for Claude's titles: Claude Code keeps an entry for every folder it ran in.
+    const cwd = path.join(serverConfig.providerStatusCacheDir, "session-box-text");
+    yield* fileSystem.makeDirectory(cwd, { recursive: true }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Could not make a folder to write in.",
+            cause,
+          }),
+      ),
+    );
+    return { ...input, cwd };
+  });
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
@@ -179,7 +209,10 @@ export const make = Effect.gen(function* () {
         "generateCommitMessage",
         input.modelSelection,
         input.projectId,
-        (service, modelSelection) => service.generateCommitMessage({ ...input, modelSelection }),
+        (service, modelSelection) =>
+          Effect.flatMap(inFolderOfThisMachine("generateCommitMessage", input), (here) =>
+            service.generateCommitMessage({ ...here, modelSelection }),
+          ),
       );
     }),
     generatePrContent: Effect.fn("TextGeneration.generatePrContent")(function (input) {
@@ -187,7 +220,10 @@ export const make = Effect.gen(function* () {
         "generatePrContent",
         input.modelSelection,
         input.projectId,
-        (service, modelSelection) => service.generatePrContent({ ...input, modelSelection }),
+        (service, modelSelection) =>
+          Effect.flatMap(inFolderOfThisMachine("generatePrContent", input), (here) =>
+            service.generatePrContent({ ...here, modelSelection }),
+          ),
       );
     }),
     generateBranchName: Effect.fn("TextGeneration.generateBranchName")(function (input) {
@@ -195,7 +231,10 @@ export const make = Effect.gen(function* () {
         "generateBranchName",
         input.modelSelection,
         input.projectId,
-        (service, modelSelection) => service.generateBranchName({ ...input, modelSelection }),
+        (service, modelSelection) =>
+          Effect.flatMap(inFolderOfThisMachine("generateBranchName", input), (here) =>
+            service.generateBranchName({ ...here, modelSelection }),
+          ),
       );
     }),
     generateReviewGuide: Effect.fn("TextGeneration.generateReviewGuide")(function (input) {
