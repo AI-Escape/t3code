@@ -387,8 +387,10 @@ it.live("the refresh after a turn reads a box in few trips and shows what its fo
 
       write("b.txt", "two\n");
       write("a.txt", "changed\n");
-      git("add", "b.txt");
-      assert.include(yield* check("files changed", 4), "b.txt");
+      write("new dir.txt", "three\n");
+      // New files are first learned here, then counted with one more call.
+      assert.include(yield* check("new files", 6), "b.txt");
+      yield* check("the same new files again", 4);
 
       git("add", ".");
       git("commit", "-q", "-m", "second");
@@ -483,6 +485,123 @@ it.live("a branch that came meanwhile counts at once for whoever asks in the for
       assert.equal(yield* background(ahead), 1);
       world.git(box.onBox, "branch", "parent");
       assert.equal(yield* ahead, 0);
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("new files of a box count and show in its changes before they are added", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    const git = (...args: ReadonlyArray<string>) => world.git(box.onBox, ...args);
+    const write = (name: string, text: string) => {
+      NodeFS.mkdirSync(NodePath.dirname(NodePath.join(box.onBox, name)), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(box.onBox, name), text);
+    };
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const totals = (cwd: string) =>
+        Effect.map(
+          driver.statusDetailsLocal(cwd, { includeBranchChanges: true }),
+          (status) => status.branchChanges,
+        );
+      const newFile = "new dir/it's \"new\" $HOME.txt";
+      const changes = (cwd: string, path?: string) =>
+        Effect.map(
+          driver.getReviewDiffPreview({
+            cwd,
+            ...(path === undefined
+              ? {}
+              : { file: { path, previousPath: null, sourceKind: "working-tree" as const } }),
+          }),
+          ({ sources }) =>
+            sources.map(({ kind, diff, files, truncated }) => ({
+              kind,
+              diff,
+              truncated,
+              files: files?.map((file) => [file.path, file.additions, file.deletions]),
+            })),
+        );
+      /** The same as the folder read right on its own disk. */
+      const check = Effect.fn("check")(function* (step: string) {
+        const seen = yield* changes(box.cwd);
+        assert.deepEqual(seen, yield* changes(box.onBox), step);
+        assert.deepEqual(yield* background(totals(box.cwd)), yield* totals(box.onBox), step);
+        return seen;
+      });
+
+      write("a.txt", "changed\n");
+      write(newFile, "one\ntwo\n");
+      write("-dash.txt", "three\n");
+      const seen = yield* check("new files");
+      assert.include(JSON.stringify(seen), "-dash.txt");
+      assert.deepEqual(yield* changes(box.cwd, newFile), yield* changes(box.onBox, newFile));
+      assert.equal((yield* changes(box.cwd, newFile))[0]?.files?.length, 1);
+
+      git("rm", "-q", "--cached", "a.txt");
+      git("init", "-q", "empty nested");
+      yield* check("a file deleted from git only, and a nested repository without a commit");
+
+      NodeFS.writeFileSync(NodePath.join(box.onBox, "huge.bin"), "");
+      NodeFS.truncateSync(NodePath.join(box.onBox, "huge.bin"), 300 * 1024 * 1024);
+      assert.isUndefined((yield* check("more than git may read"))[0]?.files);
+      NodeFS.rmSync(NodePath.join(box.onBox, "huge.bin"));
+
+      git("switch", "-q", "--orphan", "fresh");
+      yield* check("no commit yet");
+
+      // Folders of earlier runs go, and one that may be in use stays.
+      const temp = (name: string, ageMinutes: number) => {
+        const folder = NodeFS.mkdtempSync(
+          NodePath.join(NodeOS.tmpdir(), `t3code-review-index-${name}-`),
+        );
+        const at = Date.parse(NOW) / 1_000;
+        if (ageMinutes > 0) NodeFS.utimesSync(folder, at, at);
+        return folder;
+      };
+      const [old, recent] = [temp("old", 20), temp("recent", 0)];
+      yield* changes(box.cwd);
+      assert.deepEqual([NodeFS.existsSync(old), NodeFS.existsSync(recent)], [false, true]);
+      NodeFS.rmSync(recent, { recursive: true });
+
+      // A box that cannot do it says so. "No new files" would hide them again.
+      writeProgram(box.bin, "mktemp", "exit 1");
+      assert.include((yield* Effect.flip(changes(box.cwd))).detail, "new files");
+      assert.isUndefined(yield* background(totals(box.cwd)));
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("the unchanged lines around an edit on a box can be shown", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      NodeFS.writeFileSync(NodePath.join(box.onBox, "a.txt"), "one\nmore\n");
+      NodeFS.writeFileSync(NodePath.join(world.tmp, "outside.txt"), "private\n");
+      NodeFS.symlinkSync(
+        NodePath.join(world.tmp, "outside.txt"),
+        NodePath.join(box.onBox, "link.txt"),
+      );
+      const contents = (path: string, changeType: "change" | "new") =>
+        driver.getReviewDiffFileContents({
+          cwd: box.cwd,
+          sourceKind: "working-tree",
+          changeType,
+          baseRef: "HEAD",
+          headRef: null,
+          oldPath: path,
+          newPath: path,
+        });
+      assert.deepEqual(yield* contents("a.txt", "change"), {
+        oldContents: "one\n",
+        newContents: "one\nmore\n",
+      });
+      assert.include((yield* Effect.flip(contents("link.txt", "new"))).detail, "outside");
+      assert.include((yield* Effect.flip(contents("gone.txt", "new"))).detail, "resolve");
     }).pipe(Effect.scoped, Effect.provide(world.layer));
   }).pipe(Effect.scoped),
 );

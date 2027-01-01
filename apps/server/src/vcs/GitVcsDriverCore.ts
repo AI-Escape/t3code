@@ -51,6 +51,7 @@ import { dedupeRemoteBranchesWithLocalMatches, refSearchMatches } from "@t3tools
 import { RAISE_OOM_SCORE_LINE } from "@t3tools/shared/AgentScope";
 // t4 fork (AI-770): route Session Box git commands remotely and keep background polls non-waking.
 import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
+import * as SessionBoxReviewFiles from "../t4/remote/sessionBoxReviewFiles.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -1803,7 +1804,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { boxes, ready, isBackground };
   });
 
-  const sessionBoxGitEnv = (input: GitVcsDriver.ExecuteGitInput) => {
+  const sessionBoxGitEnv = (input: Pick<GitVcsDriver.ExecuteGitInput, "env">) => {
     const env: Record<string, string> = { GIT_OPTIONAL_LOCKS: "0" };
     const merged = { ...input.env, ...serverGitConfigEnv({ ...input.env }, hostPlatform) };
     for (const [name, value] of Object.entries(merged)) {
@@ -7214,6 +7215,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     Effect.catch((error) => Effect.logDebug("Review index copy unavailable", error)),
   );
 
+  /** t4 fork (AI-855): a git command that a Session Box runs against the index it just made. */
+  type SessionBoxComparison = {
+    readonly args: ReadonlyArray<string>;
+    readonly env?: NodeJS.ProcessEnv;
+  };
+
   const prepareReviewIndex = Effect.fn("prepareReviewIndex")(function* (
     cwd: string,
     untrackedPaths: ReadonlyArray<string>,
@@ -7221,7 +7228,48 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     knownIndexPath: string | undefined,
     isolated: boolean,
     gitConfigArgs: ReadonlyArray<string>,
+    compare: SessionBoxComparison | undefined,
   ) {
+    // t4 fork (AI-855): on this machine's disk every new file of a box looks deleted.
+    const sessionBox = yield* SessionBoxGitReads.sessionBoxOfFolder(cwd);
+    if (sessionBox !== null) {
+      const prepared = yield* SessionBoxReviewFiles.prepareSessionBoxReviewIndex(
+        { ...sessionBox, cwd, isBackground: yield* GitVcsDriver.BackgroundGitWork },
+        {
+          env: sessionBoxGitEnv(compare?.env ? { env: compare.env } : {}),
+          untrackedPaths,
+          maxBytes: REVIEW_UNTRACKED_MAX_BYTES,
+          allowPartial,
+          indexPath: knownIndexPath,
+          isolated,
+          gitConfigArgs,
+          compare: compare?.args,
+        },
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitCommandError({
+              operation: "GitVcsDriver.prepareReviewIndex",
+              cwd,
+              command: "git add --intent-to-add",
+              detail: cause.message,
+              cause,
+            }),
+        ),
+      );
+      (yield* SessionBoxGitReads.CurrentSessionBoxGitRefresh)?.forget();
+      if (prepared.changed) {
+        return { unavailable: "Untracked files changed while they were being counted." };
+      }
+      const { indexFile, omitted } = prepared;
+      if (indexFile === undefined) return { env: undefined, omitted };
+      const compared = "compared" in prepared ? prepared.compared : undefined;
+      return {
+        env: { GIT_INDEX_FILE: indexFile } satisfies NodeJS.ProcessEnv,
+        omitted,
+        ...(compared ? { compared } : {}),
+      };
+    }
     const [stagedDeletionsStdout, indexValue] = yield* Effect.all(
       [
         isolated
@@ -7391,6 +7439,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     allowPartial: boolean,
     knownIndexPath?: string,
     gitConfigArgs: ReadonlyArray<string> = [],
+    compare?: SessionBoxComparison,
   ) {
     // Only the untracked path itself in the pathspec: a rename's tracked previous path needs its
     // real index entry.
@@ -7444,6 +7493,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       knownIndexPath,
       isolated,
       gitConfigArgs,
+      compare,
     ).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
@@ -7579,6 +7629,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         detail: remembered.detail,
       });
     }
+    // Plumbing: porcelain diff refreshes and rewrites the real index, taking index.lock.
+    const numstatArgs = (ref: string) => [
+      ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+      "diff-index",
+      "-M",
+      "--numstat",
+      "-z",
+      ref,
+      "--",
+    ];
     // Status always lists untracked files, so no roots means there are none to scan.
     const untracked =
       roots.length === 0
@@ -7590,6 +7650,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             false,
             options?.indexPath,
             WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+            { args: numstatArgs(mergeBase), ...(options?.env ? { env: options.env } : {}) },
           );
     if ("unavailable" in untracked) {
       const latestRoots = untrackedRootsGenerations.get(cwd);
@@ -7630,18 +7691,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     untrackedTotalsFailures.delete(cwd);
     const readNumstat = (ref: string) =>
-      executeGit(
-        "GitVcsDriver.readBranchChangeTotals",
-        cwd,
-        // Plumbing: porcelain diff refreshes and rewrites the real index, taking index.lock.
-        [...WORKSPACE_GIT_HARDENED_CONFIG_ARGS, "diff-index", "-M", "--numstat", "-z", ref, "--"],
-        {
-          allowNonZeroExit: true,
-          maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
-          env: { ...options?.env, ...untracked.env },
-        },
-      );
-    let result = yield* readNumstat(mergeBase).pipe(
+      executeGit("GitVcsDriver.readBranchChangeTotals", cwd, numstatArgs(ref), {
+        allowNonZeroExit: true,
+        maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
+        env: { ...options?.env, ...untracked.env },
+      });
+    const compared = "compared" in untracked ? untracked.compared : undefined;
+    let result = yield* (
+      compared === undefined
+        ? readNumstat(mergeBase)
+        : Effect.succeed({
+            exitCode: compared.exitCode,
+            stdout: decodeGitText(compared.stdout),
+            stderr: decodeGitText(compared.stderr),
+          })
+    ).pipe(
       Effect.tapError((error) =>
         Effect.gen(function* () {
           if (diffKey === null) return;
@@ -9238,48 +9302,70 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
-    const [realRepositoryRoot, realTarget] = yield* Effect.all([
-      fileSystem.realPath(repositoryRoot),
-      fileSystem.realPath(requestedPath),
-    ]).pipe(
-      Effect.mapError((cause) =>
-        fileError("fs.realPath", `Could not resolve diff file '${input.newPath}'.`, cause),
-      ),
-    );
-    if (!isPathWithinRoot(realRepositoryRoot, realTarget)) {
-      return yield* fileError(
-        "fs.realPath",
-        `Diff file '${input.newPath}' resolves outside the review workspace.`,
-      );
-    }
-    if (yield* isServerInternalPath(realTarget)) {
-      return yield* fileError("fs.realPath", `Diff file '${input.newPath}' is not available.`);
-    }
-
-    const info = yield* fileSystem
-      .stat(realTarget)
-      .pipe(
+    const readFromThisMachine = Effect.fnUntraced(function* () {
+      const [realRepositoryRoot, realTarget] = yield* Effect.all([
+        fileSystem.realPath(repositoryRoot),
+        fileSystem.realPath(requestedPath),
+      ]).pipe(
         Effect.mapError((cause) =>
-          fileError("fs.stat", `Could not inspect diff file '${input.newPath}'.`, cause),
+          fileError("fs.realPath", `Could not resolve diff file '${input.newPath}'.`, cause),
         ),
       );
-    if (info.type !== "File") {
-      return yield* fileError("fs.stat", `Diff path '${input.newPath}' is not a file.`);
-    }
-    if (info.size > BigInt(REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES)) {
-      return yield* fileError(
-        "fs.stat",
-        `Diff file '${input.newPath}' exceeds the 1 MB expansion limit.`,
-      );
-    }
+      if (!isPathWithinRoot(realRepositoryRoot, realTarget)) {
+        return yield* fileError(
+          "fs.realPath",
+          `Diff file '${input.newPath}' resolves outside the review workspace.`,
+        );
+      }
+      if (yield* isServerInternalPath(realTarget)) {
+        return yield* fileError("fs.realPath", `Diff file '${input.newPath}' is not available.`);
+      }
 
-    const bytes = yield* fileSystem
-      .readFile(realTarget)
-      .pipe(
-        Effect.mapError((cause) =>
-          fileError("fs.readFile", `Could not read diff file '${input.newPath}'.`, cause),
-        ),
-      );
+      const info = yield* fileSystem
+        .stat(realTarget)
+        .pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.stat", `Could not inspect diff file '${input.newPath}'.`, cause),
+          ),
+        );
+      if (info.type !== "File") {
+        return yield* fileError("fs.stat", `Diff path '${input.newPath}' is not a file.`);
+      }
+      if (info.size > BigInt(REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES)) {
+        return yield* fileError(
+          "fs.stat",
+          `Diff file '${input.newPath}' exceeds the 1 MB expansion limit.`,
+        );
+      }
+
+      return yield* fileSystem
+        .readFile(realTarget)
+        .pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.readFile", `Could not read diff file '${input.newPath}'.`, cause),
+          ),
+        );
+    });
+    // t4 fork (AI-855): the file of a Session Box is on that box.
+    const sessionBox = yield* SessionBoxGitReads.sessionBoxOfFolder(repositoryRoot);
+    const bytes = yield* sessionBox === null
+      ? readFromThisMachine()
+      : SessionBoxReviewFiles.readSessionBoxReviewFile(
+          {
+            ...sessionBox,
+            cwd: repositoryRoot,
+            isBackground: yield* GitVcsDriver.BackgroundGitWork,
+          },
+          {
+            root: repositoryRoot,
+            file: requestedPath,
+            maxBytes: REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES,
+          },
+        ).pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.readFile", `Diff file '${input.newPath}': ${cause.message}`, cause),
+          ),
+        );
     if (bytes.includes(0)) {
       return yield* fileError("fs.readFile", `Cannot expand binary file '${input.newPath}'.`);
     }
