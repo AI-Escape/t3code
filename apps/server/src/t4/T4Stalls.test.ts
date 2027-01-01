@@ -297,11 +297,6 @@ describe("silentTurn with a hung T3 tool (AI-865)", () => {
   });
 });
 
-const storeLayer = T4Store.layer.pipe(
-  Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer)),
-);
-const holdLayer = T4PlanBriefGate.layer.pipe(Layer.provide(storeLayer));
-
 const sweepLayer = (
   threads: Partial<ThreadManagementService.ThreadManagementServiceShape>,
   delivery: Partial<T4Delivery.T4DeliveryShape> = {},
@@ -311,7 +306,7 @@ const sweepLayer = (
       ...T4Config.defaultT4ServerConfig,
       stallRecovery: { ...T4Config.defaultT4ServerConfig.stallRecovery, enabled: true },
     }),
-    storeLayer,
+    T4Store.layer.pipe(Layer.provide(Layer.merge(T4Sql.layerMemory, NodeCrypto.layer))),
     Layer.succeed(T4Delivery.T4Delivery, delivery as T4Delivery.T4DeliveryShape),
     Layer.succeed(
       ThreadManagementService.ThreadManagementService,
@@ -331,7 +326,7 @@ describe("T4Stalls.sweep scoping (AI-770)", () => {
         }),
     });
     return T4Stalls.sweep.pipe(
-      Effect.provide(Layer.merge(layer, holdLayer)),
+      Effect.provide(Layer.merge(layer, T4PlanBriefGate.layer)),
       Effect.map(() => {
         expect(calls).toEqual([{ location: "active", activityCandidatesOnly: true }]);
       }),
@@ -354,12 +349,7 @@ describe("T4Stalls.sweep's note about a question (AI-875)", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
       const held = yield* T4PlanBriefGate.T4PlanBriefHold;
-      if (card === "held")
-        yield* held.hold({
-          threadId: stalled.id,
-          runId,
-          runtimeRequest: { id: "req-held", createdAt: utcAt(20) },
-        } as never);
+      if (card === "held") yield* held.hold({ threadId: stalled.id, runId } as never);
       const notes: Array<string> = [];
       const layer = sweepLayer(
         {
@@ -395,6 +385,6 @@ describe("T4Stalls.sweep's note about a question (AI-875)", () => {
       expect(notes[0]!.includes("was lost with that turn")).toBe(card === "held");
       expect(notes[0]!.includes("it is still open: don't ask again")).toBe(card !== "held");
       expect(notes[0]!.includes("request for a secret was cancelled")).toBe(card === "secret");
-    }).pipe(Effect.provide(holdLayer)),
+    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
   );
 });

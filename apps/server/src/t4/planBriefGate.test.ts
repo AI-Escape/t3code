@@ -218,7 +218,7 @@ const makeTestLayer = () =>
           ProjectionStore.layer,
           ThreadCommandExecutor.layer,
           GitVcsDriver.layer,
-          T4.layerPlanBriefHold,
+          T4PlanBriefGate.layer,
         ),
       ),
     ),
@@ -226,8 +226,8 @@ const makeTestLayer = () =>
     ProjectionStore.layer,
     EffectOutbox.layer,
     IdAllocator.layer,
-    T4.layerPlanBriefHold,
   ).pipe(
+    Layer.provideMerge(T4.layerPlanBriefHold),
     Layer.provide(McpSessionRegistryTestkit.layer),
     Layer.provideMerge(McpProviderSessions.layer),
     Layer.provide(SqlitePersistence.layerMemory),

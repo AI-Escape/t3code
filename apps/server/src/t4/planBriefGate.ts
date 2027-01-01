@@ -423,32 +423,37 @@ export const layer = Layer.effect(
     const heldByRun = yield* Ref.make(new Map<string, HeldPlanCard>());
     const beingChecked = yield* Ref.make<ReadonlySet<RuntimeRequestId>>(new Set());
     const refusalsByThread = yield* Ref.make(new Map<ThreadId, number>());
-    const store = yield* T4Store.T4Store;
+    // Only the running server provides it (`layerPlanBriefHold`); elsewhere no mark is kept.
+    const store = Option.getOrUndefined(yield* Effect.serviceOption(T4Store.T4Store));
 
     const forgetMarks = (threadId: ThreadId, keyPrefix: string) =>
-      store
-        .deleteMeta(keyPrefix)
-        .pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("t4: a held Plan card's mark stays", { threadId, cause }),
-          ),
-        );
+      store === undefined
+        ? Effect.void
+        : store
+            .deleteMeta(keyPrefix)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("t4: a held Plan card's mark stays", { threadId, cause }),
+              ),
+            );
 
     const hold = Effect.fn("T4PlanBriefHold.hold")(function* (card: NewHeldPlanCard) {
       const { threadId } = card;
-      const requestId = card.runtimeRequest.id;
-      const askedAt = DateTime.toEpochMillis(card.runtimeRequest.createdAt);
-      yield* store.deleteMeta(marksOf(threadId)).pipe(
-        Effect.andThen(
-          store.setMeta(
-            markKey(threadId, requestId),
-            encodeMark({ threadId, runId: card.runId, requestId, askedAt }),
+      if (store !== undefined) {
+        const requestId = card.runtimeRequest.id;
+        const askedAt = DateTime.toEpochMillis(card.runtimeRequest.createdAt);
+        yield* store.deleteMeta(marksOf(threadId)).pipe(
+          Effect.andThen(
+            store.setMeta(
+              markKey(threadId, requestId),
+              encodeMark({ threadId, runId: card.runId, requestId, askedAt }),
+            ),
           ),
-        ),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("t4: a held Plan card could not be marked", { threadId, cause }),
-        ),
-      );
+          Effect.catchCause((cause) =>
+            Effect.logWarning("t4: a held Plan card could not be marked", { threadId, cause }),
+          ),
+        );
+      }
       yield* Ref.update(heldByRun, (current) => {
         const next = new Map(current);
         const key = holdKey(card.threadId, card.runId);
@@ -600,8 +605,11 @@ export const layer = Layer.effect(
       });
     });
 
-    const marks = store.metaByPrefix(MARK_PREFIX).pipe(
-      Effect.map((rows) => [...rows.values()].flatMap((raw) => Option.toArray(decodeMark(raw)))),
+    const marks = Effect.gen(function* () {
+      if (store === undefined) return [];
+      const rows = yield* store.metaByPrefix(MARK_PREFIX);
+      return [...rows.values()].flatMap((raw) => Option.toArray(decodeMark(raw)));
+    }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("t4: the marks of held Plan cards could not be read", { cause }).pipe(
           Effect.as([]),

@@ -20,7 +20,7 @@ import * as T4SessionBoxStore from "./remote/T4SessionBoxStore.ts";
 // T4Store and T4SessionBoxStore share t4's own database; nothing else sees that SqlClient.
 export const layerStore = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
 
-// Used by reference everywhere, so the whole server shares one set of held cards.
+/** For the server alone: everything below it uses `T4PlanBriefGate.layer`, which is then this one. */
 export const layerPlanBriefHold = T4PlanBriefGate.layer.pipe(Layer.provide(layerStore));
 
 // t4 fork (AI-770): memoized Session Box persistence + manager sharing t4.sqlite.
