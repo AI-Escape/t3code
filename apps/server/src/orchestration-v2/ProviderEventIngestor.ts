@@ -48,6 +48,7 @@ import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 // t4 fork: persistAssistantImages (durableImages.ts), planBriefGate, Session Box media fallback.
 import { persistAssistantImages } from "../t4/durableImages.ts";
+import { limitResumeAt } from "../t4/limitResumePace.ts";
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 import { textsShownToUser } from "../t4/remote/sessionBoxArtifactLinks.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
@@ -1034,7 +1035,18 @@ export const layer: Layer.Layer<
                         usageLimitResets.resetAt(input.event.driver, endpoint, model),
                       ),
                     );
-              const failure = hubResetAt === null ? reported : { ...reported, resetAt: hubResetAt };
+              const limit = hubResetAt === null ? reported : { ...reported, resetAt: hubResetAt };
+              // t4 fork (AI-852): the stored turn has the adapter's own end; this save can be
+              // minutes later.
+              const turnEndedAt =
+                limit.class === "usage_limit" && limit.resetAt != null
+                  ? (yield* storedProviderTurn(input.threadId, input.event.providerTurnId))
+                      ?.completedAt
+                  : null;
+              const failure =
+                limit.resetAt == null || turnEndedAt == null
+                  ? limit
+                  : { ...limit, resetAt: limitResumeAt(limit.resetAt, turnEndedAt, occurredAt) };
               return [
                 ...ended,
                 yield* makeDomainEvent(input, {

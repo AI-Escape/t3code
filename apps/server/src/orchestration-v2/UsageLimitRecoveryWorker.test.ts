@@ -1,3 +1,5 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
@@ -9,6 +11,9 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -16,6 +21,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
@@ -31,18 +37,22 @@ import * as TestClock from "effect/testing/TestClock";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import * as ServerConfig from "../config.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { nextResumeSlotAt, resetResumePace } from "../t4/limitResumePace.ts";
+import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "../t4/limitResumePace.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
@@ -50,6 +60,8 @@ import {
   makeRun,
   makeThread,
   runEvent,
+  TEST_PROVIDER_DRIVER,
+  TEST_PROVIDER_INSTANCE_ID,
   threadCreatedEvent,
   turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
@@ -221,12 +233,19 @@ describe("limitRecoveryCommand arming", () => {
   });
 
   it.effect.each([
-    { cancel: "after its limit", cancelStatus: "failed", resumed: false },
-    { cancel: "as its limit lands", cancelStatus: "cancel_requested", resumed: false },
-    { cancel: "never", cancelStatus: null, resumed: true },
+    { cancel: "after its limit", cancelStatus: "failed", resumed: false, savedLate: 0 },
+    {
+      cancel: "as its limit lands",
+      cancelStatus: "cancel_requested",
+      resumed: false,
+      savedLate: 0,
+    },
+    { cancel: "never", cancelStatus: null, resumed: true, savedLate: 0 },
+    // t4 fork (AI-852)
+    { cancel: "never", cancelStatus: null, resumed: true, savedLate: 6 },
   ] as const)(
-    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed",
-    ({ cancel, cancelStatus, resumed }) =>
+    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed (limit saved $savedLate minutes late)",
+    ({ cancel, cancelStatus, resumed, savedLate }) =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("claudeAgent");
         const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -413,6 +432,7 @@ describe("limitRecoveryCommand arming", () => {
             limitInFlight = hitLimit;
             cancelled = yield* cancelTask;
           } else {
+            yield* TestClock.adjust(`${savedLate} minutes`);
             yield* hitLimit;
           }
           yield* Fiber.join(childFailed);
@@ -899,6 +919,158 @@ describe("a limited thread with an open request (AI-832)", () => {
         yield* endTurn({ reply: "The phone view is fine." });
         assert.deepEqual(yield* brief, ["ready", plan]);
       }).pipe(Effect.provide(layerSweep.pipe(Layer.provideMerge(base))));
+    }),
+  );
+});
+
+// t4 fork (AI-852)
+describe("a limit stop that T3 saves late", () => {
+  const MINUTE = 60_000;
+  it.effect.each([
+    { limit: "another account is free", reset: 1, late: 6, resumesAt: 7, slots: 0 },
+    { limit: "reset while T3 was behind", reset: 120, late: 126, resumesAt: 129, slots: 1 },
+    { limit: "resets later", reset: 120, late: 6, resumesAt: 120, slots: 1 },
+    { limit: "had reset when the turn ended", reset: -1, late: 6, resumesAt: null, slots: 0 },
+  ] as const)("$limit: resumes at minute $resumesAt", ({ reset, late, resumesAt, slots }) =>
+    Effect.gen(function* () {
+      const endedMs = Date.parse("2027-01-01T17:28:00.000Z");
+      yield* TestClock.setTime(endedMs);
+      const endedAt = yield* DateTime.now;
+      const minutesAfterEnd = (ms: number) => (ms - endedMs) / MINUTE;
+      resetResumePace();
+      yield* Effect.addFinalizer(() => Effect.sync(resetResumePace));
+      const settings = { autoResumeLimitedThreads: true, snoozeLimitedThreads: false };
+      const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+        { name: "usage-limit-saved-late" },
+        ProviderAdapterRegistry.layerFromAdapters([]),
+        { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false, settings },
+      );
+      const resumes: number[] = [];
+      const layerThreads = Layer.effect(
+        ThreadManagementService.ThreadManagementService,
+        Effect.map(ThreadManagementService.ThreadManagementService, (threads) =>
+          ThreadManagementService.ThreadManagementService.of({
+            ...threads,
+            dispatch: () =>
+              Clock.currentTimeMillis.pipe(
+                Effect.tap((at) => Effect.sync(() => resumes.push(minutesAfterEnd(at)))),
+                Effect.andThen(Effect.die("no provider runs in this test")),
+              ),
+          }),
+        ),
+      );
+      const layerIngestor = ProviderEventIngestor.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            ProviderInstanceRegistry.layerEmpty,
+            GitVcsDriver.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "limit-late-" })),
+            ),
+          ),
+        ),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:limit-late");
+        const nodeId = NodeId.make("node:limit-late");
+        const providerThreadId = ProviderThreadId.make("provider-thread:limit-late");
+        const providerTurnId = ProviderTurnId.make("provider-turn:limit-late");
+        const run = makeRun(threadId, RunId.make("run:limit-late"), endedAt, {
+          status: "running",
+          rootNodeId: nodeId,
+        });
+        yield* sink.write({
+          events: [
+            threadCreatedEvent("event:limit-late:thread", makeThread(threadId, endedAt), endedAt),
+            runEvent("event:limit-late:run", "run.created", run),
+          ],
+        });
+        yield* Layer.build(UsageLimitRecoveryWorker.layer);
+
+        yield* TestClock.adjust(late * MINUTE);
+        const events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> = [
+          {
+            type: "provider_turn.updated",
+            driver: TEST_PROVIDER_DRIVER,
+            providerTurn: {
+              id: providerTurnId,
+              providerThreadId,
+              nodeId,
+              runAttemptId: RunAttemptId.make("attempt:limit-late"),
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "failed",
+              startedAt: endedAt,
+              completedAt: endedAt,
+            },
+          },
+          {
+            type: "turn.terminal",
+            driver: TEST_PROVIDER_DRIVER,
+            providerThreadId,
+            providerTurnId,
+            runOrdinal: 1,
+            failureItemOrdinal: 1,
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              message: "Usage limit reached.",
+              code: null,
+              retryable: null,
+              resetAt: DateTime.formatIso(DateTime.add(endedAt, { minutes: reset })),
+            },
+            threadDisposition: "reusable",
+          },
+        ];
+        yield* Effect.forEach(events, (event) =>
+          ingestor.ingestNormalized({
+            providerSessionId: ProviderSessionId.make("session:limit-late"),
+            providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
+            threadId,
+            runId: run.id,
+            nodeId,
+            event,
+          }),
+        );
+        // The run's end is saved a few seconds after the failure.
+        yield* TestClock.adjust("5 seconds");
+        yield* sink.write({
+          events: [
+            runEvent(
+              "event:limit-late:run-ended",
+              "run.updated",
+              { ...run, status: "failed", completedAt: yield* DateTime.now },
+              yield* DateTime.now,
+            ),
+          ],
+        });
+        yield* TestClock.adjust("5 seconds");
+        const { limitRecovery } = yield* projections.getThread(threadId);
+        assert.equal(
+          limitRecovery == null ? null : minutesAfterEnd(Date.parse(limitRecovery.resetAt)),
+          resumesAt,
+        );
+
+        yield* TestClock.setTime(endedMs + (resumesAt ?? late + 10) * MINUTE);
+        assert.deepEqual(resumes, resumesAt === null ? [] : [resumesAt]);
+        const now = yield* Clock.currentTimeMillis;
+        const free = [1, 2, 3].filter(() => takeResumeSlot(now));
+        assert.lengthOf(free, 3 - slots);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerIngestor,
+            layerThreads,
+            Scheduler.layer,
+            ServerSettings.layerTest(settings),
+          ).pipe(Layer.provideMerge(baseRuntime)),
+        ),
+      );
     }),
   );
 });
