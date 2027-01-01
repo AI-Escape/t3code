@@ -79,7 +79,7 @@ import {
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -2398,8 +2398,15 @@ const make = Effect.gen(function* () {
               turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
             })
             .pipe(Effect.mapError(threadManagementFailure));
-    const resultText = (run: OrchestrationV2Run) =>
-      subagentResultForRun(
+    const resultText = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      // t4 fork (AI-856)
+      const limitStop =
+        run.status === "failed"
+          ? yield* threadManagement
+              .helperLimitStop(run)
+              .pipe(Effect.mapError(threadManagementFailure))
+          : null;
+      return subagentResultForRun(
         {
           providerTurns: childControls.providerTurns,
           messages: [...childControls.messages, ...resultRecords.messages],
@@ -2407,10 +2414,12 @@ const make = Effect.gen(function* () {
           runs: run.id === taskResultRun?.id ? reportRuns : [],
         },
         run,
+        limitStop?.note,
       ).text;
-    const derivedResult = summaryRun === undefined ? task.result : resultText(summaryRun);
+    });
+    const derivedResult = summaryRun === undefined ? task.result : yield* resultText(summaryRun);
     const latestTerminalSummary =
-      latestSummaryRun === undefined ? null : resultText(latestSummaryRun);
+      latestSummaryRun === undefined ? null : yield* resultText(latestSummaryRun);
     const resultTransfers = childControls.contextTransfers.filter(
       (transfer) =>
         transfer.type === "subagent_result" &&
@@ -3865,17 +3874,30 @@ const make = Effect.gen(function* () {
         );
         return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
       }).pipe(Effect.mapError(threadManagementFailure));
-      if (isTerminalTaskStatus(current.status)) {
+      const child = yield* loadThreadRecords(childThreadId, ["runs"]);
+      // t4 fork (AI-856): a helper T3 is about to resume has no turn to interrupt. Like one already
+      // reported as failed, it is stopped with its coming resume.
+      const stopped = latestExecutedRun(child.runs);
+      const limitHeld =
+        stopped?.status === "failed" &&
+        (yield* threadManagement
+          .helperLimitStop(stopped)
+          .pipe(Effect.mapError(threadManagementFailure)))?.held === true;
+      const ended = isTerminalTaskStatus(current.status)
+        ? current.status
+        : limitHeld
+          ? "failed"
+          : undefined;
+      if (ended !== undefined) {
         // The child can still run work for another turn, so it is stopped either way.
         yield* stopWithinLimit;
         const cancelled = yield* cancelOrphan;
         yield* disposeCompletionDelivery;
         return {
           taskId: input.taskId,
-          status: cancelled ? "cancelled" : current.status,
+          status: cancelled ? "cancelled" : ended,
         } satisfies OrchestratorMcpTaskCancelResult;
       }
-      const child = yield* loadThreadRecords(childThreadId, ["runs"]);
       if (
         current.workState !== "waiting_for_children" &&
         ThreadManagementService.latestActiveRun(child) === undefined &&

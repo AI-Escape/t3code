@@ -1,13 +1,17 @@
-import type {
-  MessageId,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
+import {
+  parseGoalCommand,
+  type MessageId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { carriesCardAnswer } from "../t4/answerReceipts.ts";
+
 // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
-// across lanes, so each lane is ordered by itself.
+// across lanes, so each lane is ordered by itself. A card answer is first in its lane
+// (`cardAnswerQueuePosition`), and its lane is then first.
 const LANES = ["completion", "notification", "message"] as const;
 
 function queueLane(
@@ -34,23 +38,35 @@ export function queuedRunsInDeliveryOrder(
   if (queued.length < 2) return queued;
 
   const queuedIds = new Set(queued.map((run) => run.userMessageId));
-  const laneByMessageId = new Map<MessageId, (typeof LANES)[number]>();
+  const queuedMessages = new Map<MessageId, OrchestrationV2ConversationMessage>();
   for (const message of projection.messages) {
-    if (queuedIds.has(message.id)) laneByMessageId.set(message.id, queueLane(message));
+    if (queuedIds.has(message.id)) queuedMessages.set(message.id, message);
   }
   queued.sort(
     (left, right) =>
       (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
       left.ordinal - right.ordinal,
   );
-  const laneOf = (run: OrchestrationV2Run) => laneByMessageId.get(run.userMessageId) ?? "message";
+  const laneOf = (run: OrchestrationV2Run) => {
+    const message = queuedMessages.get(run.userMessageId);
+    return message === undefined ? "message" : queueLane(message);
+  };
   if (queued.every((run) => laneOf(run) === "message")) return queued;
+  const goesBefore = (left: OrchestrationV2Run, right: OrchestrationV2Run) => {
+    const leftAnswers = carriesCardAnswer(left.userMessageId);
+    if (leftAnswers !== carriesCardAnswer(right.userMessageId)) {
+      const other = queuedMessages.get((leftAnswers ? right : left).userMessageId);
+      if (other === undefined || parseGoalCommand(other) === null) return leftAnswers;
+    }
+    return DateTime.toEpochMillis(left.requestedAt) < DateTime.toEpochMillis(right.requestedAt);
+  };
   const lanes = LANES.map((lane) => ({
     runs: queued.filter((run) => laneOf(run) === lane),
     index: 0,
   }));
   // Each lane keeps its queue order and the lanes interleave by request time, so no kind can
-  // hold another back while more of it keeps arriving.
+  // hold another back while more of it keeps arriving. The session waits for a card answer, so
+  // only a goal command sent before it goes ahead.
   const ordered: Array<OrchestrationV2Run> = [];
   for (;;) {
     let next:
@@ -58,11 +74,7 @@ export function queuedRunsInDeliveryOrder(
       | undefined;
     for (const lane of lanes) {
       const run = lane.runs[lane.index];
-      if (
-        run !== undefined &&
-        (next === undefined ||
-          DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(next.run.requestedAt))
-      ) {
+      if (run !== undefined && (next === undefined || goesBefore(run, next.run))) {
         next = { lane, run };
       }
     }
@@ -70,4 +82,26 @@ export function queuedRunsInDeliveryOrder(
     ordered.push(next.run);
     next.lane.index += 1;
   }
+}
+
+/**
+ * The place of a card answer: after the answers of its lane that still wait, else first. A goal
+ * command that is first stays first, as it can have stopped a turn to apply next.
+ */
+export function cardAnswerQueuePosition(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  answer: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
+): number {
+  const messages = new Map(projection.messages.map((message) => [message.id, message]));
+  const waiting = queuedRunsInDeliveryOrder(projection).flatMap((run) => {
+    const message = messages.get(run.userMessageId);
+    return message !== undefined && queueLane(message) === queueLane(answer)
+      ? [{ run, message }]
+      : [];
+  });
+  const ahead = waiting.filter(
+    ({ message }, index) =>
+      carriesCardAnswer(message.id) || (index === 0 && parseGoalCommand(message) !== null),
+  );
+  return Math.max(0, ...ahead.map(({ run }) => run.queuePosition ?? run.ordinal)) + 1;
 }

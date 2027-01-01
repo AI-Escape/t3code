@@ -377,6 +377,112 @@ describe("Spec: Thread Stop & Held Queues", () => {
     },
   );
 
+  it.effect("reads the answers to cards before older messages, in the order given (AI-866)", () => {
+    const t1 = Thread.ref("card-answer-after-stop");
+    const fromAgent = { createdBy: "agent", creationSource: "mcp" } as const;
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.emit(
+        Provider.userInputRequest(t1, {
+          id: "card",
+          responseMode: "message",
+          question: "Carry on?",
+        }),
+      ),
+      Story.when(
+        Thread.queue(t1, "older-1", fromAgent),
+        Thread.queue(t1, "older-2", {
+          ...fromAgent,
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "alt-model" },
+        }),
+      ),
+      Story.advance("1 second"),
+
+      // The user answers while the stopped turn still closes, so nothing can be steered.
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      Story.runs(t1, ["running", "queued:held", "queued:held"]),
+      Story.when(Thread.respond(t1, "card", { answers: { answer: "Carry on" } })),
+      Story.advance("1 millis"),
+      Story.when(
+        Thread.queue(t1, "The secret is saved", {
+          createdBy: "agent",
+          creationSource: "server",
+          messageId: "message:secret-request:token",
+          notification: {
+            source: { kind: "command" },
+            outcome: "updated",
+            summary: "Secret saved",
+          },
+        }),
+      ),
+      Story.runs(t1, ["running", "queued", "queued", "queued", "queued"]),
+
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnInterrupted(t1)),
+      // Not on the model that the last waiting message switches to.
+      Story.turnStarts(t1, /Carry on/, { model: "test-model" }),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /The secret is saved/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /older-1/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /older-2/),
+    );
+  });
+
+  it.effect("reads an answer next when the running turn was still starting (AI-866)", () => {
+    const t1 = Thread.ref("card-answer-while-starting");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.emit(
+        Provider.userInputRequest(t1, {
+          id: "card",
+          responseMode: "message",
+          question: "Carry on?",
+        }),
+      ),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.when(Thread.queue(t1, "notice", { createdBy: "agent", creationSource: "mcp" })),
+      Story.call(Provider.startTurn, { threadId: t1 }),
+      Story.when(Thread.queue(t1, "older", { createdBy: "agent", creationSource: "mcp" })),
+      Story.when(Thread.respond(t1, "card", { answers: { answer: "Carry on" } })),
+
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(t1)),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /Carry on/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /older/),
+    );
+  });
+
+  it.effect("keeps an answer that Stop dropped unread first in the held queue (AI-866)", () => {
+    const t1 = Thread.ref("card-answer-dropped-by-stop");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.queue(t1, "older", { createdBy: "agent", creationSource: "mcp" })),
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      // T4UnreadSteerReactor sends it again under this id.
+      Story.when(
+        Thread.queue(t1, "You were stopped before you read this: Carry on", {
+          createdBy: "agent",
+          creationSource: "server",
+          messageId: "message:t4-unread-steer:async-answer:card",
+        }),
+      ),
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnInterrupted(t1)),
+      Story.runs(t1, ["interrupted", "queued:held", "queued:held"]),
+
+      Story.when(Thread.resumeQueue(t1)),
+      Story.turnStarts(t1, /Carry on/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /older/),
+    );
+  });
+
   it.effect(
     "reaches the provider with Stop even while a steer on the same turn is still in flight",
     () => {

@@ -3,10 +3,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
-import * as CommandReceiptStore from "../src/orchestration-v2/CommandReceiptStore.ts";
-import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
-import * as ServerSettings from "../src/serverSettings.ts";
 import * as T4ProviderActivity from "../src/t4/providerActivity.ts";
 import * as T4Config from "../src/t4/T4Config.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
@@ -353,16 +351,16 @@ describe("Spec: Hung T3 tools (AI-865)", () => {
     name: "hung-t3-tools",
     providers: { claudeAgent: { driver: "claudeAgent" } },
   });
-  const layerThreads = ThreadManagementService.layer.pipe(
-    Layer.provide(Layer.mergeAll(CommandReceiptStore.layer, ServerSettings.layerTest())),
-  );
-  const stallSweep = Story.job(
+  const stallSweep = Story.server(
     "stall sweep",
-    T4Stalls.sweep.pipe(
+    Effect.gen(function* () {
+      const sweeping = yield* Effect.forkChild(T4Stalls.sweep);
+      // It pauses between the interrupt and the restart.
+      while (sweeping.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
+    }).pipe(
       Effect.provide(
         T4Delivery.layer.pipe(
           Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
-          Layer.provideMerge(layerThreads),
           Layer.provideMerge(
             Layer.succeed(T4Config.T4ServerConfig, {
               ...T4Config.defaultT4ServerConfig,
@@ -387,7 +385,10 @@ describe("Spec: Hung T3 tools (AI-865)", () => {
         output: null,
       }),
     );
-  const claudeSends = Story.job("a frame", T4ProviderActivity.touch(t1, "received", "assistant"));
+  const claudeSends = Story.server(
+    "a frame",
+    T4ProviderActivity.touch(t1, "received", "assistant"),
+  );
 
   it.effect("goes on by itself after a batch whose T3 tool never answers", () =>
     story(

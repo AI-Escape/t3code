@@ -1,7 +1,28 @@
-import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it, vi } from "@effect/vitest";
+import { ProviderSessionId, type ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
+import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
-import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
+import * as UsageLimitRecoveryWorker from "../src/orchestration-v2/UsageLimitRecoveryWorker.ts";
+import * as Scheduler from "../src/scheduling/Scheduler.ts";
+import * as ServerSettings from "../src/serverSettings.ts";
+import { resetClaudeAccountState } from "../src/t4/claudeAccounts.ts";
+import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
+import { resetResumePace, resumePace } from "../src/t4/limitResumePace.ts";
+import * as T4Delivery from "../src/t4/T4Delivery.ts";
+import * as T4Http from "../src/t4/T4Http.ts";
+import * as T4Sql from "../src/t4/T4Sql.ts";
+import * as T4Store from "../src/t4/T4Store.ts";
+import { Provider, Story, type StoryOptions, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Delegated Completion Delivery", () => {
   const story = Story.make({ name: "delegated-completion" });
@@ -550,5 +571,426 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         }),
       );
     },
+  );
+});
+
+// t4 fork (AI-856)
+describe("A delegated child that a usage limit stops [AI-856]", () => {
+  const parent = Thread.ref("limit-parent");
+  const child = Thread.ref("limit-child");
+  const RESUME = "Continue where you left off.";
+  const ANSWER = /\[completed\]:\nREVIEWED$/;
+  const PROVIDER_LINE = "You've hit your weekly limit · resets Jan 2, 12pm (America/Los_Angeles)";
+
+  /** A server that resumes limited threads by itself. Every story stops its helper at 7:13 AM PT. */
+  const limitServer = Effect.fn("limitServer")(function* (
+    options: Pick<StoryOptions, "name" | "databaseLayer"> & {
+      readonly provider?: "codex" | "claudeAgent";
+      readonly autoResume?: boolean;
+    } = {},
+  ) {
+    const { provider = "codex", autoResume = true, ...storyOptions } = options;
+    const settings = Context.get(
+      yield* Layer.build(
+        ServerSettings.layerTest({
+          autoResumeLimitedThreads: autoResume,
+          promptSuggestionsEnabled: false,
+          responseStreamingMode: "turn",
+          providerInstances: { [provider]: { driver: provider, enabled: true } },
+        }),
+      ),
+      ServerSettings.ServerSettingsService,
+    );
+    const sweep = Story.server(
+      "usage-limit recovery sweep",
+      Effect.gen(function* () {
+        let run: Effect.Effect<void> = Effect.void;
+        yield* Layer.build(
+          UsageLimitRecoveryWorker.layer.pipe(
+            Layer.provide(
+              Layer.succeed(Scheduler.Scheduler, {
+                register: Effect.fnUntraced(function* <E, R>(
+                  _name: string,
+                  work: Effect.Effect<void, E, R>,
+                ) {
+                  const context = yield* Effect.context<R>();
+                  run = work.pipe(Effect.provideContext(context), Effect.orDie);
+                }),
+              }),
+            ),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
+          ),
+        );
+        yield* run;
+      }).pipe(Effect.scoped),
+    );
+    const story = Story.make({
+      name: "delegated-limit",
+      ...storyOptions,
+      serverSettings: settings,
+      providers: { [provider]: { driver: provider } },
+    });
+    return { story, settings, sweep };
+  });
+
+  const atStopTime = Effect.fn("atStopTime")(function* <A, E, R>(test: Effect.Effect<A, E, R>) {
+    yield* TestClock.setTime(Date.parse("2027-01-01T15:13:00.000Z"));
+    yield* Effect.acquireRelease(Effect.sync(resetResumePace), () => Effect.sync(resetResumePace));
+    return yield* test;
+  }, Effect.scoped);
+
+  const delegates = [
+    ...Story.runningTurn(parent, "Delegate a review"),
+    Story.when(
+      Thread.delegate(parent, "Review the change", { as: child, completionWake: "always" }),
+    ),
+    ...Story.turnStarts(child),
+    Story.emit(Provider.turnCompleted(parent)),
+  ];
+  const stops = (resetInMinutes: number) =>
+    Story.emit(
+      Provider.turnFailed(child, {
+        class: "usage_limit",
+        message: PROVIDER_LINE,
+        resetInMs: resetInMinutes * 60_000,
+      }),
+    );
+  const wakes = (text: RegExp) => [
+    ...Story.turnStarts(parent, text),
+    Story.emit(Provider.turnCompleted(parent)),
+  ];
+  const answers = (from: ThreadId = child, text = "REVIEWED") => [
+    Story.emit(Provider.assistantMessage(from, text)),
+    Story.emit(Provider.turnCompleted(from)),
+    ...wakes(new RegExp(`\\[completed\\]:\\n${text}$`)),
+  ];
+  /** Every message the parent got about its helper so far. */
+  const told = (...expected: ReadonlyArray<RegExp>) =>
+    Story.projection(parent, ({ messages, subagents }) => {
+      const texts = messages.flatMap((message) =>
+        message.delegatedCompletion === undefined ? [] : [message.text],
+      );
+      assert.lengthOf(texts, expected.length, texts.join("\n\n"));
+      expected.forEach((text, index) => assert.match(texts[index]!, text));
+      // Each message is about its own task, and one the parent heard nothing about is still open.
+      assert.deepEqual(
+        subagents.slice(0, expected.length).filter((task) => task.result === null),
+        [],
+      );
+      assert.deepEqual(
+        subagents.slice(expected.length).filter((task) => task.result !== null),
+        [],
+      );
+    });
+
+  /** Another agent waits for the helper's stopped run and the work it leads to. */
+  const parentWait = () => {
+    let waiting: Fiber.Fiber<
+      ThreadManagementService.ThreadManagementWaitResult,
+      ThreadManagementService.ThreadManagementError
+    >;
+    return {
+      starts: Story.server(
+        "a wait for the helper starts",
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const { thread, subagents } = yield* threads.getThreadProjection(parent);
+          const threadId = subagents.at(-1)!.childThreadId!;
+          waiting = yield* threads
+            .waitForThread({
+              projectId: thread.projectId,
+              threadId,
+              runId: (yield* threads.getThreadProjection(threadId)).runs.at(-1)!.id,
+              timeoutMs: 60 * 60_000,
+              untilDelegatedWorkSettled: true,
+            })
+            .pipe(Effect.forkDetach);
+        }),
+      ),
+      endsWith: (status: "completed" | "failed") =>
+        Story.server(
+          `the wait ends with the ${status} run`,
+          Effect.gen(function* () {
+            const { timedOut, resultRun } = yield* Fiber.join(waiting);
+            assert.deepEqual([timedOut, resultRun?.status], [false, status]);
+          }),
+        ),
+    };
+  };
+
+  it.effect.each([{ task: "its first task" }, { task: "a follow-up" }])(
+    "tells its parent only the answer of $task once T3 resumed it, also after a second stop",
+    ({ task }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer();
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        const wait = parentWait();
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up"
+            ? [
+                ...answers(child, "FIRST_ANSWER"),
+                Story.when(
+                  Thread.send(child, "Check the tests too", {
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    senderThreadId: parent,
+                  }),
+                ),
+                ...Story.turnStarts(child),
+              ]
+            : []),
+          stops(1),
+          told(...earlier),
+          wait.starts,
+          sweep,
+          Story.advance("1 minute"),
+          sweep,
+          ...Story.turnStarts(child, RESUME),
+          // The first stop's 5 minutes end while the helper works.
+          Story.advance("5 minutes"),
+          told(...earlier),
+          stops(1),
+          Story.advance("299 seconds"),
+          told(...earlier),
+          sweep,
+          sweep,
+          ...Story.turnStarts(child, RESUME),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...earlier, ANSWER),
+          Story.projection(parent, ({ subagents }) =>
+            assert.deepEqual(
+              subagents.map(({ status }) => status),
+              [...earlier.map(() => "completed" as const), "completed"],
+            ),
+          ),
+          wait.endsWith("completed"),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect("tells its parent once when no resume comes within 5 minutes", () =>
+    Effect.gen(function* () {
+      const { story, sweep } = yield* limitServer();
+      const wait = parentWait();
+      const due =
+        /\[failed\]:\n.* T3 resumes it by itself as soon as it can \(it was due at about 7:14 AM PT\), and its answer then comes as a new message\./;
+      yield* story(
+        ...delegates,
+        stops(1),
+        wait.starts,
+        Story.advance("299 seconds"),
+        told(),
+        Story.advance("1 second"),
+        ...wakes(due),
+        wait.endsWith("failed"),
+        Story.advance("10 minutes"),
+        told(due),
+        sweep,
+        sweep,
+        ...Story.turnStarts(child, RESUME),
+        ...answers(),
+        told(due, ANSWER),
+      );
+    }).pipe(atStopTime),
+  );
+
+  /** Two accounts. `useUp` marks one of them used up for the next 3 hours. */
+  const twoAccounts = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t4-limit-accounts-" });
+    const keys = ["acct-1", "acct-2"];
+    for (const key of keys) {
+      yield* fs.writeFileString(`${root}/${key}.token`, "token");
+      yield* fs.makeDirectory(`${root}/${key}`);
+      yield* fs.writeFileString(`${root}/${key}/auth.json`, '{"OPENAI_API_KEY":"test"}');
+    }
+    yield* fs.writeFileString(
+      `${root}/codex.json`,
+      `{"accounts":[${keys.map((key) => `{"key":"${key}","home":"${root}/${key}"}`).join(",")}]}`,
+    );
+    const resetState = Effect.sync(() => {
+      resetClaudeAccountState();
+      resetCodexAccountState();
+    });
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        vi.stubEnv("T4_CLAUDE_ACCOUNTS", keys.map((key) => `${root}/${key}.token`).join(","));
+        vi.stubEnv("CLAUDE_CONFIG_DIR", root);
+        vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", `${root}/codex.json`);
+      }).pipe(Effect.andThen(resetState)),
+      () => Effect.sync(() => vi.unstubAllEnvs()).pipe(Effect.andThen(resetState)),
+    );
+    return (...used: ReadonlyArray<string>) =>
+      Story.server(
+        `${used.join(" and ")} used up`,
+        Effect.gen(function* () {
+          const until = (yield* Clock.currentTimeMillis) + 180 * 60_000;
+          yield* fs.writeFileString(
+            `${root}/state.json`,
+            `{"exhaustedUntil":{${used.map((key) => `"${key}":${until}`).join(",")}}}`,
+          );
+        }),
+      );
+  }).pipe(Effect.provide(NodeServices.layer));
+
+  const dashboardResume = Story.server(
+    "the dashboard resumes the helper",
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { subagents } = yield* threads.getThreadProjection(parent);
+      const shell = yield* threads.getThreadShell(subagents[0]!.childThreadId!);
+      assert.isTrue(yield* T4Http.resumeOnPace(shell!, resumePace()));
+    }).pipe(
+      Effect.provide(
+        T4Delivery.layer.pipe(
+          Layer.provide(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+          Layer.provideMerge(NodeCrypto.layer),
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    {
+      stop: "resets tomorrow",
+      resetInMinutes: 30 * 60,
+      note: "It stopped at a usage limit. T3 resumes it by itself at about Jan 2, 1:13 PM PT, and its answer then comes as a new message. To use another model now, first stop this one with `task_cancel`.",
+      resumedBy: "T3",
+    },
+    {
+      stop: "comes while automatic resume is off",
+      autoResume: false,
+      resetInMinutes: 1,
+      note: "It stopped at a usage limit and will not go on by itself.",
+      resumedBy: "the dashboard",
+    },
+    {
+      stop: "uses up the last account",
+      provider: "claudeAgent",
+      resetInMinutes: 1,
+      note: "It stopped at a usage limit. T3 resumes it by itself at about 10:13 AM PT, and its answer then comes as a new message. To use another model now, first stop this one with `task_cancel`.",
+      resumedBy: null,
+    },
+  ] as const)(
+    "tells its parent at once about a limit that $stop, and later the answer",
+    ({ resetInMinutes, note, resumedBy, ...server }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer(server);
+        const usedUp = resumedBy === null ? [(yield* twoAccounts)("acct-1", "acct-2")] : [];
+        const stopped = new RegExp(
+          `\\[failed\\]:\\n${RegExp.escape(note)}\n\nLast assistant message before the run failed:\n\nHALF DONE$`,
+        );
+        yield* story(
+          ...delegates,
+          Story.emit(Provider.assistantMessage(child, "HALF DONE")),
+          Story.emit(Provider.assistantMessage(child, PROVIDER_LINE)),
+          ...usedUp,
+          stops(resetInMinutes),
+          ...wakes(stopped),
+          sweep,
+          Story.advance(`${resetInMinutes} minutes`),
+          ...(resumedBy === null
+            ? [Story.advance("10 minutes"), told(stopped)]
+            : [
+                resumedBy === "T3" ? sweep : dashboardResume,
+                ...Story.turnStarts(child),
+                ...answers(),
+                told(stopped, ANSWER),
+              ]),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([
+    { ended: "automatic resume is switched off" },
+    { ended: "the helper is stopped by hand" },
+    { ended: "the helper is settled by hand" },
+  ] as const)("tells its parent at once when $ended before the resume", ({ ended }) =>
+    Effect.gen(function* () {
+      const { story, settings, sweep } = yield* limitServer();
+      const stopped = /\[failed\]:\nIt stopped at a usage limit and will not go on by itself\.$/;
+      yield* story(
+        ...delegates,
+        stops(1),
+        sweep,
+        told(),
+        ended === "automatic resume is switched off"
+          ? Story.server(ended, settings.updateSettings({ autoResumeLimitedThreads: false }))
+          : Story.when(
+              ended === "the helper is stopped by hand" ? Thread.stop(child) : Thread.settle(child),
+            ),
+        ...wakes(stopped),
+        Story.advance("10 minutes"),
+        sweep,
+        told(stopped),
+        Story.runs(child, ["failed"]),
+      );
+    }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ resumed: true }, { resumed: false }])(
+    "keeps its 5 minutes over a T3 restart (resumed in them: $resumed)",
+    ({ resumed }) =>
+      Effect.gen(function* () {
+        const databaseLayer = Layer.succeedContext(
+          yield* Layer.build(SqlitePersistence.layerMemory),
+        );
+        let helper: ThreadId = child;
+        const before = yield* limitServer({ databaseLayer });
+        yield* before.story(
+          ...delegates,
+          stops(1),
+          before.sweep,
+          Story.advance("2 minutes"),
+          Story.projection(parent, ({ subagents }) => {
+            helper = subagents[0]!.childThreadId!;
+          }),
+        );
+        const { story, sweep } = yield* limitServer({ name: "restarted", databaseLayer });
+        const due = /\[failed\]:\n.* \(it was due at about 7:14 AM PT\)/;
+        yield* story(
+          Story.reconcile("startup"),
+          Story.advance("179 seconds"),
+          told(),
+          ...(resumed
+            ? [
+                sweep,
+                ...Story.turnStarts(helper, RESUME),
+                Story.advance("10 minutes"),
+                ...answers(helper),
+                told(ANSWER),
+              ]
+            : [Story.advance("1 second"), ...wakes(due), told(due)]),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect("goes on with its helper on the free Codex account", () =>
+    Effect.gen(function* () {
+      const { story, sweep } = yield* limitServer();
+      const useUp = yield* twoAccounts;
+      const isOn = (account: string) =>
+        Story.projection(child, ({ providerThreads }) =>
+          assert.equal(
+            providerThreads[0]?.providerSessionId,
+            ProviderSessionId.make(`provider-session:codex:t4-acct:${account}`),
+          ),
+        );
+      yield* story(
+        ...delegates,
+        isOn("acct-1"),
+        useUp("acct-1"),
+        stops(1),
+        sweep,
+        Story.advance("1 minute"),
+        sweep,
+        Story.call(Provider.unloadThread),
+        Story.succeed(Provider.unloadThread),
+        ...Story.turnStarts(child, RESUME),
+        isOn("acct-2"),
+      );
+    }).pipe(atStopTime),
   );
 });

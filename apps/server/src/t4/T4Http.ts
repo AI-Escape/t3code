@@ -50,7 +50,10 @@ import * as Project from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { limitRecoveryCommand } from "../orchestration-v2/usageLimitRecovery.ts";
+import {
+  LIMIT_RESUME_MESSAGE_PREFIX,
+  limitRecoveryCommand,
+} from "../orchestration-v2/usageLimitRecovery.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
@@ -737,8 +740,15 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
       }
     }
     const briefResumeQuestionId = interruptedQuestionId;
-    const briefResumeMessageId =
-      briefResumeQuestionId === undefined
+    // t4 fork (AI-856): either prefix tells the orchestrator that a helper goes on with its task.
+    const resumeMessagePrefix =
+      briefResumeQuestionId !== undefined
+        ? briefResumeMessagePrefix(briefResumeQuestionId)
+        : fresh.lineage.relationshipToParent === "subagent"
+          ? LIMIT_RESUME_MESSAGE_PREFIX
+          : undefined;
+    const resumeMessageId =
+      resumeMessagePrefix === undefined
         ? undefined
         : yield* Effect.serviceOption(SecureRandom.SecureRandom).pipe(
             Effect.flatMap((cryptoOpt) =>
@@ -746,9 +756,7 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
                 ? cryptoOpt.value.uuidV4().pipe(Effect.orDie)
                 : Effect.succeed(String(nowMs)),
             ),
-            Effect.map((suffix) =>
-              MessageId.make(`${briefResumeMessagePrefix(briefResumeQuestionId)}${suffix}`),
-            ),
+            Effect.map((suffix) => MessageId.make(`${resumeMessagePrefix}${suffix}`)),
           );
     return yield* delivery
       .deliver({
@@ -757,7 +765,7 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
           briefResumeQuestionId === undefined
             ? RESUME_NOTE
             : `${RESUME_NOTE}\n\n${RESUME_OPEN_CARD_NOTE}`,
-        ...(briefResumeMessageId === undefined ? {} : { messageId: briefResumeMessageId }),
+        ...(resumeMessageId === undefined ? {} : { messageId: resumeMessageId }),
         force: true,
         createdBy: "system",
         creationSource: "server",
