@@ -1188,6 +1188,22 @@ printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision"
               });
               yield* orchestrator.dispatch({
                 type: "runtime-request.ask",
+                commandId: CommandId.make("ask-withdrawn"),
+                threadId,
+                mcpCredentialId,
+                questions: [planQuestion()],
+              });
+              const withdrawn = (yield* hold.marks)[0]!.requestId;
+              assert.isTrue(yield* hold.isHeld(withdrawn));
+              yield* orchestrator.dispatch({
+                type: "runtime-request.withdraw",
+                commandId: CommandId.make("withdraw-held"),
+                threadId,
+              });
+              assert.isFalse(yield* hold.isHeld(withdrawn));
+              assert.deepEqual(yield* hold.marks, [], "a withdrawn card is not asked for again");
+              yield* orchestrator.dispatch({
+                type: "runtime-request.ask",
                 commandId: CommandId.make("ask-interrupted"),
                 threadId,
                 mcpCredentialId,

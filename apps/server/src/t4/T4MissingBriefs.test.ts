@@ -338,7 +338,16 @@ describe("a Plan card held when its turn was cut (AI-888)", () => {
         posted,
         newer,
         stopped: stop("stopped", "Stopped by user"),
+        rewound: planSession("rewound", [
+          { ...cutByLimit, status: "rolled_back" },
+          answeredSibling,
+        ]),
         wrote: planSession("wrote", [cutByLimit, { ...answeredSibling, from: "user" }]),
+        "lost every time": planSession("lost every time", [
+          { ...answeredSibling, userMessageId: "t4:plan-card-again:req-a:1", endedMinutesAgo: 9 },
+          { ...answeredSibling, userMessageId: "t4:plan-card-again:req-b:1", endedMinutesAgo: 7 },
+          { ...answeredSibling, userMessageId: "t4:plan-card-again:req-c:1" },
+        ]),
         settled: planSession("settled", turns, { settledOverride: "settled" }),
       };
       for (const [name, quiet] of Object.entries(over)) {
@@ -353,14 +362,19 @@ describe("a Plan card held when its turn was cut (AI-888)", () => {
     }).pipe(Effect.provide(storeLayer)),
   );
 
-  it.effect("waits while the background turn that asked it has still to come", () =>
+  it.effect("waits for the background turn that asked it, and for a check still running", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
       const held = yield* hold("wake").pipe(Effect.provide(T4PlanBriefGate.layer));
       const holdLayer = Layer.succeed(T4PlanBriefGate.T4PlanBriefHold, held);
       const quiet = planSession("wake", turns) as never;
-      expect(yield* sweep(quiet, { holdLayer: holdLayer as never })).toEqual([]);
-      expect(yield* sweep(quiet)).toHaveLength(1);
+      const sweepHeld = sweep(quiet, { holdLayer: holdLayer as never });
+      expect(yield* sweepHeld).toEqual([]);
+      yield* Effect.gen(function* () {
+        yield* held.take(ThreadId.make("t4-wake"), RunId.make("run:wake:1"));
+        expect(yield* sweepHeld, "the check is running").toEqual([]);
+      }).pipe(Effect.scoped);
+      expect(yield* sweepHeld, "the check came to nothing").toHaveLength(1);
     }).pipe(Effect.provide(storeLayer)),
   );
 });

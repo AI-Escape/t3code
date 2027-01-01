@@ -118,7 +118,7 @@ Claude adapter switches (environment, set in t4's compose):
   off first has to ask again: five cards were lost that way in 12 days while their
   sessions thought them open, one for 14 hours (AI-829). Sessions missed that too, so a
   saved mark outlives the cut, and T3 tells a session at rest to ask the card again
-  (AI-888). The card itself is not saved: all six cut in a week had no finished brief.
+  (AI-888), also when the turn reads as completed but its card was never checked. The card itself is not saved: all six cut in a week had no finished brief.
 - `T4_CLAUDE_DECLINE_SAFETY_CHECKS=1` — a full-access thread never shows an
   approval card. Under `bypassPermissions` Claude Code still forwards its own
   safety checks (e.g. the dangerous-rm guard on a relative glob after a

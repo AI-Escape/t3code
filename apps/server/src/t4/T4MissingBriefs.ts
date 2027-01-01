@@ -41,7 +41,11 @@ export const MISSING_BRIEF_NOTE =
   "wrote it in an earlier turn, because the card can't show that one: everything they decide from, " +
   "with the screenshots or videos a UI card needs. Don't ask the question again.)";
 
-const askAgainPrefix = (requestId: RuntimeRequestId) => `t4:plan-card-again:${requestId}:`;
+/** A card lost in every turn that asks it stays lost, as after a hook that stops each of them. */
+const LOST_IN_A_ROW = 3;
+
+const ASK_AGAIN_PREFIX = "t4:plan-card-again:";
+const askAgainPrefix = (requestId: RuntimeRequestId) => `${ASK_AGAIN_PREFIX}${requestId}:`;
 
 /** The thread's card and last turn: one pair is judged once. */
 const cardKey = (thread: Shell) =>
@@ -58,7 +62,11 @@ const isAtRest = (thread: Shell, now: number): boolean =>
   now - lastActivityMs(thread) >= AT_REST_MS &&
   !isThreadProviderBlocked(thread, now);
 
-/** Whether the held card `mark` stands for was never posted and the session still has to ask it. */
+/**
+ * Whether the card `mark` stands for, no longer held, was never posted and the session still has to
+ * ask it. Its turn can read as completed: a restart can fall before the check, and a provider can
+ * end a turn early and still report it completed.
+ */
 const isLost = Effect.fn("t4.isLostPlanCard")(function* (
   threads: ThreadManagementService.ThreadManagementServiceShape,
   thread: Shell,
@@ -88,7 +96,19 @@ const isLost = Effect.fn("t4.isLostPlanCard")(function* (
       (run.userMessageId.startsWith(askAgainPrefix(mark.requestId)) ||
         T4PlanBriefGate.isPlanBriefRepairOf(run.userMessageId, mark.requestId)),
   );
-  if (postedOrReplaced || stopped || toldAlready) return false;
+  const rewound = runs.some((run) => run.id === mark.runId && run.status === "rolled_back");
+  const newestFirst = runs.toSorted((left, right) => right.ordinal - left.ordinal);
+  const lostInARow = newestFirst
+    .slice(0, LOST_IN_A_ROW)
+    .filter((run) => run.userMessageId.startsWith(ASK_AGAIN_PREFIX)).length;
+  if (postedOrReplaced || stopped || rewound || toldAlready) return false;
+  if (lostInARow === LOST_IN_A_ROW) {
+    yield* Effect.logWarning("t4: stopped asking for a Plan card that is lost every time", {
+      threadId: thread.id,
+      requestId: mark.requestId,
+    });
+    return false;
+  }
   const since = runs.filter(
     (run) => run.completedAt !== null && DateTime.toEpochMillis(run.completedAt) > mark.askedAt,
   );
@@ -158,8 +178,8 @@ export const sweep = Effect.gen(function* () {
       continue;
     }
     if (!isAtRest(thread, now) || askedAgain.get(threadId) === cardKey(thread)) continue;
-    // AI-850: it still waits for the background turn that asked it.
-    if ((yield* held.peek(threadId, mark.runId)) !== undefined) continue;
+    // It waits for the background turn that asked it (AI-850), or its check is still running.
+    if (yield* held.isHeld(requestId)) continue;
     const lost = yield* isLost(threads, thread, mark).pipe(Effect.orElseSucceed(() => undefined));
     if (lost === undefined) continue;
     if (!lost) {
