@@ -22,6 +22,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { OPEN_CARD_BRIEF_NOTE } from "../t4/questionBrief.ts";
 import { restartToolCallsNote } from "../t4/toolCallLog.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
@@ -42,9 +43,6 @@ import {
 
 const CONTINUE_PROMPT =
   "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
-
-const OPEN_CARD_BRIEF_NOTE =
-  "Your open question card is still open on the dashboard, but your last turn was cut short before its full brief finished. Write the complete brief (including any required UI screenshots/videos for UI cards) as your final reply without reposting a duplicate card.";
 
 const REDELIVERY_NOTE = "T3 Code restarted before this message reached you, so it is sent again:";
 

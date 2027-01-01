@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -127,6 +128,9 @@ interface RawPreviewPortRow {
   readonly leased_at: string;
 }
 
+/** A crash makes a box look at most this much less recently used. */
+const USE_SAVE_EVERY = "1 minute";
+
 const VALID_STATES: ReadonlySet<string> = new Set([
   "provisioning",
   "running",
@@ -183,15 +187,65 @@ function mapPreviewPortRow(row: RawPreviewPortRow): T4PreviewPortRow {
   };
 }
 
-function attachedThreadsContains(raw: string | null, threadId: string): boolean {
-  if (!raw) return false;
+function attachedThreadIds(raw: string | null | undefined): ReadonlyArray<string> {
+  if (!raw) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) && parsed.some((entry) => entry === threadId);
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : [];
   } catch {
-    return false;
+    return [];
   }
 }
+
+const isLater = (time: string, than: string) => {
+  const timeMs = Date.parse(time);
+  const thanMs = Date.parse(than);
+  return Number.isFinite(timeMs) && Number.isFinite(thanMs) ? timeMs > thanMs : time > than;
+};
+const later = (a: string, b: string) => (isLater(a, b) ? a : b);
+
+interface KnownBox {
+  /** The order of the rows in the table, which decides between equal times. */
+  readonly place: number;
+  /** What the database has. */
+  saved: T4SessionBoxRow;
+  /** What everyone reads: `saved`, or a copy of it with a later use that is not saved yet. */
+  row: T4SessionBoxRow;
+}
+
+const encodeUses = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String, Schema.String]))),
+);
+
+const withUse = (row: T4SessionBoxRow, usedAt: string, updatedAt: string): T4SessionBoxRow =>
+  isLater(usedAt, row.lastActiveAt)
+    ? Object.freeze({ ...row, lastActiveAt: usedAt, updatedAt: later(updatedAt, row.updatedAt) })
+    : row;
+
+/** After a crash the saved row would call the snapshot newer than this box's last use. */
+const savedSnapshotHidesUse = ({ row, saved }: KnownBox) =>
+  row !== saved &&
+  saved.snapshotCreatedAt !== null &&
+  !isLater(saved.lastActiveAt, saved.snapshotCreatedAt);
+
+type BoxOrder = (a: KnownBox, b: KnownBox) => number;
+const compare = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0);
+const byLatestUpdate: BoxOrder = (a, b) =>
+  compare(b.row.updatedAt, a.row.updatedAt) || compare(a.place, b.place);
+const byLatestUpdateThenId: BoxOrder = (a, b) =>
+  compare(b.row.updatedAt, a.row.updatedAt) || compare(a.row.boxId, b.row.boxId);
+const byNewest: BoxOrder = (a, b) =>
+  compare(b.row.createdAt, a.row.createdAt) || compare(a.row.boxId, b.row.boxId);
+
+const firstRow = (boxes: Iterable<KnownBox>, order: BoxOrder): T4SessionBoxRow | null => {
+  let first: KnownBox | null = null;
+  for (const box of boxes) if (first === null || order(box, first) < 0) first = box;
+  return first?.row ?? null;
+};
+
+type BoxIndex = Map<string, Set<KnownBox>>;
+const activeIn = (index: BoxIndex, key: string) =>
+  [...(index.get(key) ?? [])].filter((box) => box.row.state !== "terminated");
 
 /**
  * Formats active Session Box index rows (`<worktreePath>\t<boxId>\t<state>\n`).
@@ -237,8 +291,14 @@ export class T4SessionBoxStore extends Context.Service<
       boxId: string,
       patch: T4SessionBoxPatch,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
+    /**
+     * Notes that a box was in use at `usedAt`. Everyone sees it at once; it is saved within a
+     * minute, and before this returns when the saved row would otherwise call a snapshot newer than
+     * this use (the box's disk may be deleted on that).
+     */
+    readonly touchBox: (boxId: string, usedAt: string) => Effect.Effect<void, SqlError.SqlError>;
     readonly deleteBox: (boxId: string) => Effect.Effect<boolean, SqlError.SqlError>;
-    readonly syncActiveIndex: () => Effect.Effect<void, SqlError.SqlError>;
+    readonly syncActiveIndex: (overridePath?: string) => Effect.Effect<void, SqlError.SqlError>;
     readonly listPreviewPorts: () => Effect.Effect<
       ReadonlyArray<T4PreviewPortRow>,
       SqlError.SqlError
@@ -267,146 +327,204 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
   options: T4SessionBoxStoreOptions = {},
 ) {
   const sql = yield* SqlClient.SqlClient;
+  const scope = yield* Effect.scope;
   const resolveIndexPath = () => options.activeIndexPath ?? loadSessionBoxConfig().activeIndexPath;
 
-  const listAll: T4SessionBoxStore["Service"]["listAll"] = Effect.fn("T4SessionBoxStore.listAll")(
-    function* (opts) {
-      const rows =
-        opts?.includeTerminated === true
-          ? yield* sql<RawSessionBoxRow>`
-              SELECT * FROM t4_session_boxes ORDER BY created_at DESC, box_id ASC
-            `
-          : yield* sql<RawSessionBoxRow>`
-              SELECT * FROM t4_session_boxes
-              WHERE state != 'terminated'
-              ORDER BY created_at DESC, box_id ASC
-            `;
-      return rows.map(mapBoxRow);
-    },
-  );
+  // AI-827: this is the only writer of `t4_session_boxes`, so every read of a box is answered from
+  // here. It changes only after the database has the new row.
+  const boxes = new Map<string, KnownBox>();
+  const byWorktreePath: BoxIndex = new Map();
+  const byThread: BoxIndex = new Map();
+  const byAttachedThread: BoxIndex = new Map();
+  let nextPlace = 0;
 
+  const indexKeys = ({ row }: KnownBox): ReadonlyArray<readonly [BoxIndex, string]> => [
+    [byWorktreePath, row.worktreePath],
+    [byThread, row.threadId],
+    ...attachedThreadIds(row.attachedThreadsJson).map((id) => [byAttachedThread, id] as const),
+  ];
+  const forget = (box: KnownBox) => {
+    boxes.delete(box.saved.boxId);
+    for (const [index, key] of indexKeys(box)) {
+      const members = index.get(key);
+      members?.delete(box);
+      if (members?.size === 0) index.delete(key);
+    }
+  };
+  /** Takes over a row the database has now. A use noted while it was being saved stays. */
+  const remember = (saved: T4SessionBoxRow, usedMeanwhile?: T4SessionBoxRow): KnownBox => {
+    const before = boxes.get(saved.boxId);
+    if (before !== undefined) forget(before);
+    Object.freeze(saved);
+    const box: KnownBox = {
+      place: before?.place ?? nextPlace++,
+      saved,
+      row:
+        usedMeanwhile === undefined
+          ? saved
+          : withUse(saved, usedMeanwhile.lastActiveAt, usedMeanwhile.updatedAt),
+    };
+    boxes.set(saved.boxId, box);
+    for (const [index, key] of indexKeys(box)) {
+      const members = index.get(key);
+      if (members === undefined) index.set(key, new Set([box]));
+      else members.add(box);
+    }
+    return box;
+  };
+
+  const isMissingTableError = (error: SqlError.SqlError): boolean => {
+    const reason = error.reason as
+      | { readonly cause?: unknown; readonly message?: unknown }
+      | undefined;
+    const candidates = [
+      error.message,
+      reason?.message,
+      reason?.cause instanceof Error ? reason.cause.message : reason?.cause,
+      error.cause instanceof Error ? error.cause.message : error.cause,
+    ];
+    return candidates.some((part) => typeof part === "string" && /no such table/i.test(part));
+  };
+
+  const savedRows = yield* sql<RawSessionBoxRow>`
+    SELECT * FROM t4_session_boxes ORDER BY rowid
+  `.pipe(
+    // Tolerate minimal test DBs, as listLinkedIssuesForThreads does.
+    Effect.catchIf(isMissingTableError, () =>
+      Effect.succeed([] as ReadonlyArray<RawSessionBoxRow>),
+    ),
+  );
+  for (const row of savedRows) remember(mapBoxRow(row));
+
+  const listAll: T4SessionBoxStore["Service"]["listAll"] = (opts) =>
+    Effect.sync(() =>
+      [...boxes.values()]
+        .filter((box) => opts?.includeTerminated === true || box.row.state !== "terminated")
+        .toSorted(byNewest)
+        .map((box) => box.row),
+    );
+
+  // What the file holds, or null when that is not known. Without a box on record it is left alone.
+  let writtenIndex = boxes.size === 0 ? "" : null;
   // List and write in one turn, or an older list could land last and stay. Call it after the commit:
   // from inside a transaction the two would wait for each other.
   const indexLock = yield* Semaphore.make(1);
-  // True from the start, so the first write repairs what a killed server left behind.
-  let indexStale = true;
-  const writeActiveIndex = Effect.gen(function* () {
-    // The write before this one listed our row too: a queue of callers costs one write, not one each.
-    if (!indexStale) return;
-    indexStale = false;
-    const active = yield* listAll({ includeTerminated: false });
-    const content = formatSessionBoxesActiveIndex(active);
-    // Best-effort mirror; SQLite remains authoritative. The next box write tries again.
-    yield* Effect.promise(() =>
-      writeFileAtomically(resolveIndexPath(), content).catch(() => {
-        indexStale = true;
-      }),
-    );
-  }).pipe(
-    Effect.onError(() =>
-      Effect.sync(() => {
-        indexStale = true;
-      }),
-    ),
-    indexLock.withPermits(1),
-  );
   const syncActiveIndex: T4SessionBoxStore["Service"]["syncActiveIndex"] = Effect.fn(
     "T4SessionBoxStore.syncActiveIndex",
-  )(function* () {
-    indexStale = true;
-    yield* writeActiveIndex;
-  }, Effect.uninterruptible);
+  )(
+    function* (overridePath) {
+      const content = formatSessionBoxesActiveIndex([...boxes.values()].map((box) => box.row));
+      if (overridePath === undefined && content === writtenIndex) return;
+      // Best-effort mirror; SQLite remains authoritative.
+      const written = yield* Effect.promise(() =>
+        writeFileAtomically(overridePath ?? resolveIndexPath(), content).then(
+          () => true,
+          () => false,
+        ),
+      );
+      if (overridePath !== undefined) return;
+      writtenIndex = written ? content : null;
+      if (!written) yield* catchUpSoon;
+    },
+    indexLock.withPermits(1),
+    Effect.uninterruptible,
+  );
 
-  const getByBoxId: T4SessionBoxStore["Service"]["getByBoxId"] = Effect.fn(
-    "T4SessionBoxStore.getByBoxId",
-  )(function* (boxId) {
-    const rows = yield* sql<RawSessionBoxRow>`
-        SELECT * FROM t4_session_boxes WHERE box_id = ${boxId} LIMIT 1
-      `;
-    return rows[0] ? mapBoxRow(rows[0]) : null;
-  });
+  const getByBoxId: T4SessionBoxStore["Service"]["getByBoxId"] = (boxId) =>
+    Effect.sync(() => boxes.get(boxId)?.row ?? null);
 
-  const findByAttachedThread: T4SessionBoxStore["Service"]["findByAttachedThread"] = Effect.fn(
-    "T4SessionBoxStore.findByAttachedThread",
-  )(function* (threadId) {
-    const rows = yield* sql<RawSessionBoxRow>`
-        SELECT * FROM t4_session_boxes
-        WHERE state != 'terminated' AND attached_threads_json IS NOT NULL
-        ORDER BY updated_at DESC, box_id ASC
-      `;
-    for (const row of rows) {
-      if (attachedThreadsContains(row.attached_threads_json, threadId)) {
-        return mapBoxRow(row);
+  const attachedTo = (threadId: string) =>
+    firstRow(activeIn(byAttachedThread, threadId), byLatestUpdateThenId);
+
+  const findByAttachedThread: T4SessionBoxStore["Service"]["findByAttachedThread"] = (threadId) =>
+    Effect.sync(() => attachedTo(threadId));
+
+  const getByThreadId: T4SessionBoxStore["Service"]["getByThreadId"] = (threadId) =>
+    Effect.sync(
+      () =>
+        firstRow(activeIn(byThread, threadId), byLatestUpdate) ??
+        attachedTo(threadId) ??
+        firstRow(byThread.get(threadId) ?? [], byLatestUpdate),
+    );
+
+  const activeAtPath = (path: string, order: BoxOrder) =>
+    firstRow(activeIn(byWorktreePath, path), order);
+
+  const getByWorktreePath: T4SessionBoxStore["Service"]["getByWorktreePath"] = (worktreePath) =>
+    Effect.sync(() => activeAtPath(normalizePath(worktreePath), byLatestUpdate));
+
+  const findOwningBoxByPath: T4SessionBoxStore["Service"]["findOwningBoxByPath"] = (targetPath) =>
+    Effect.sync(() => {
+      if (!targetPath || !NodePath.isAbsolute(targetPath)) return null;
+      const normalized = normalizePath(targetPath);
+      let owner = activeAtPath(normalized, byLatestUpdate);
+      let folder = NodePath.dirname(normalized);
+      while (owner === null && folder !== NodePath.dirname(folder)) {
+        owner = activeAtPath(folder, byNewest);
+        folder = NodePath.dirname(folder);
       }
-    }
-    return null;
+      return owner;
+    });
+
+  const listByState: T4SessionBoxStore["Service"]["listByState"] = (states) =>
+    Effect.sync(() =>
+      [...boxes.values()]
+        .filter((box) => states.includes(box.row.state))
+        .toSorted(byLatestUpdateThenId)
+        .map((box) => box.row),
+    );
+
+  // Reading a row, changing it and saving it is one turn, until memory has the new row. Take it
+  // before a transaction: the database has one writer, so the two would wait for each other.
+  const writeLock = yield* Semaphore.make(1);
+
+  /** Saves uses that are only in memory, of one box or of all, in one statement. */
+  const saveUses = Effect.fn("T4SessionBoxStore.saveUses")(function* (boxId?: string) {
+    const unsaved = [...boxes.values()].filter(
+      ({ row, saved }) => row !== saved && (boxId === undefined || row.boxId === boxId),
+    );
+    if (unsaved.length === 0) return;
+    const uses = unsaved.map(({ row }) => [row.boxId, row.lastActiveAt, row.updatedAt] as const);
+    yield* sql`
+      UPDATE t4_session_boxes
+      SET last_active_at = used.value ->> 1, updated_at = used.value ->> 2
+      FROM json_each(${encodeUses(uses)}) AS used
+      WHERE box_id = used.value ->> 0
+    `;
+    unsaved.forEach((box, index) => {
+      const [, lastActiveAt, updatedAt] = uses[index]!;
+      box.saved = Object.freeze({ ...box.saved, lastActiveAt, updatedAt });
+      box.row = withUse(box.saved, box.row.lastActiveAt, box.row.updatedAt);
+    });
   });
 
-  const getByThreadId: T4SessionBoxStore["Service"]["getByThreadId"] = Effect.fn(
-    "T4SessionBoxStore.getByThreadId",
-  )(function* (threadId) {
-    const rows = yield* sql<RawSessionBoxRow>`
-        SELECT * FROM t4_session_boxes
-        WHERE thread_id = ${threadId}
-        ORDER BY CASE WHEN state != 'terminated' THEN 0 ELSE 1 END ASC, updated_at DESC
-        LIMIT 1
-      `;
-    const primary = rows[0] ? mapBoxRow(rows[0]) : null;
-    if (primary !== null && primary.state !== "terminated") return primary;
-    const attached = yield* findByAttachedThread(threadId);
-    return attached ?? primary;
+  const saveAllUses = writeLock
+    .withPermit(saveUses())
+    .pipe(Effect.ignoreCause({ log: true }), Effect.uninterruptible);
+
+  const isBehind = () =>
+    writtenIndex === null || [...boxes.values()].some(({ row, saved }) => row !== saved);
+  let catchingUp = false;
+  /** In a minute, saves what only memory has. Repeats while something is left or a write fails. */
+  const catchUpSoon = Effect.suspend(() => {
+    if (catchingUp) return Effect.void;
+    catchingUp = true;
+    return Effect.sleep(USE_SAVE_EVERY).pipe(
+      Effect.andThen(saveAllUses),
+      Effect.andThen(syncActiveIndex()),
+      // Decided in one step: a use after this starts a new minute.
+      Effect.repeat({ while: () => (catchingUp = isBehind()) }),
+      Effect.forkIn(scope),
+      Effect.asVoid,
+    );
   });
 
-  const getByWorktreePath: T4SessionBoxStore["Service"]["getByWorktreePath"] = Effect.fn(
-    "T4SessionBoxStore.getByWorktreePath",
-  )(function* (worktreePath) {
-    const normalized = normalizePath(worktreePath);
-    const rows = yield* sql<RawSessionBoxRow>`
-        SELECT * FROM t4_session_boxes
-        WHERE worktree_path = ${normalized} AND state != 'terminated'
-        ORDER BY updated_at DESC
-        LIMIT 1
-      `;
-    return rows[0] ? mapBoxRow(rows[0]) : null;
-  });
-
-  const findOwningBoxByPath: T4SessionBoxStore["Service"]["findOwningBoxByPath"] = Effect.fn(
-    "T4SessionBoxStore.findOwningBoxByPath",
-  )(function* (targetPath) {
-    if (!targetPath || !NodePath.isAbsolute(targetPath)) return null;
-    const normalized = normalizePath(targetPath);
-    const exact = yield* getByWorktreePath(normalized);
-    if (exact !== null) return exact;
-    const active = yield* listAll({ includeTerminated: false });
-    let best: T4SessionBoxRow | null = null;
-    for (const box of active) {
-      const root = normalizePath(box.worktreePath);
-      if (normalized === root || normalized.startsWith(`${root}${NodePath.sep}`)) {
-        if (best === null || root.length > normalizePath(best.worktreePath).length) {
-          best = box;
-        }
-      }
-    }
-    return best;
-  });
-
-  const listByState: T4SessionBoxStore["Service"]["listByState"] = Effect.fn(
-    "T4SessionBoxStore.listByState",
-  )(function* (states) {
-    if (states.length === 0) return [];
-    const rows = yield* sql<RawSessionBoxRow>`
-        SELECT * FROM t4_session_boxes
-        WHERE state IN ${sql.in(states)}
-        ORDER BY updated_at DESC, box_id ASC
-      `;
-    return rows.map(mapBoxRow);
-  });
-
-  const writeBoxRow = Effect.fnUntraced(function* (row: T4SessionBoxRow) {
+  const saveRow = Effect.fnUntraced(function* (row: T4SessionBoxRow) {
+    const rowBefore = boxes.get(row.boxId)?.row;
     const normalizedWorktree = normalizePath(row.worktreePath);
     const sessionMetadataJson = row.sessionMetadataJson ?? null;
     const attachedThreadsJson = row.attachedThreadsJson ?? null;
-    yield* sql`
+    const [saved] = yield* sql<RawSessionBoxRow>`
         INSERT INTO t4_session_boxes (
           box_id, thread_id, project_id, worktree_path, branch,
           instance_id, private_ip, direct_endpoint, az, instance_type,
@@ -448,94 +566,111 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
           attached_threads_json = excluded.attached_threads_json,
           error = excluded.error,
           updated_at = excluded.updated_at
+        RETURNING *
       `;
+    const rowNow = boxes.get(row.boxId)?.row;
+    const box = remember(mapBoxRow(saved!), rowNow === rowBefore ? undefined : rowNow);
+    // A use that came during this save saw the row before the snapshot.
+    if (savedSnapshotHidesUse(box)) yield* saveUses(box.saved.boxId).pipe(Effect.ignore);
+    return box.row;
   });
 
-  // Uninterruptible like the other two writers below: a saved row whose index write is skipped would
+  // Uninterruptible like the other writers below: a saved row whose index write is skipped would
   // leave the old state in the file until the next write.
   const upsertBox: T4SessionBoxStore["Service"]["upsertBox"] = Effect.fn(
     "T4SessionBoxStore.upsertBox",
   )(function* (row) {
-    yield* writeBoxRow(row);
+    yield* writeLock.withPermit(saveRow(row));
     yield* syncActiveIndex();
   }, Effect.uninterruptible);
 
-  const mergeBoxRow = Effect.fnUntraced(function* (boxId: string, patch: T4SessionBoxPatch) {
-    const existing = yield* getByBoxId(boxId);
-    if (existing === null) return null;
-    const merged: T4SessionBoxRow = {
-      ...existing,
-      threadId: patch.threadId ?? existing.threadId,
-      projectId: patch.projectId ?? existing.projectId,
-      worktreePath:
-        patch.worktreePath !== undefined
-          ? normalizePath(patch.worktreePath)
-          : existing.worktreePath,
-      branch: patch.branch !== undefined ? patch.branch : existing.branch,
-      instanceId: patch.instanceId !== undefined ? patch.instanceId : existing.instanceId,
-      privateIp: patch.privateIp !== undefined ? patch.privateIp : existing.privateIp,
-      directEndpoint:
-        patch.directEndpoint !== undefined ? patch.directEndpoint : existing.directEndpoint,
-      az: patch.az !== undefined ? patch.az : existing.az,
-      instanceType: patch.instanceType !== undefined ? patch.instanceType : existing.instanceType,
-      pricingMode: patch.pricingMode ?? existing.pricingMode,
-      state: patch.state ?? existing.state,
-      lastActiveAt: patch.lastActiveAt ?? existing.lastActiveAt,
-      stoppedAt: patch.stoppedAt !== undefined ? patch.stoppedAt : existing.stoppedAt,
-      hibernatedAt: patch.hibernatedAt !== undefined ? patch.hibernatedAt : existing.hibernatedAt,
-      terminatedAt: patch.terminatedAt !== undefined ? patch.terminatedAt : existing.terminatedAt,
-      snapshotPath: patch.snapshotPath !== undefined ? patch.snapshotPath : existing.snapshotPath,
-      snapshotSha256:
-        patch.snapshotSha256 !== undefined ? patch.snapshotSha256 : existing.snapshotSha256,
-      snapshotCreatedAt:
-        patch.snapshotCreatedAt !== undefined
-          ? patch.snapshotCreatedAt
-          : existing.snapshotCreatedAt,
-      cachedGitStatusJson:
-        patch.cachedGitStatusJson !== undefined
-          ? patch.cachedGitStatusJson
-          : existing.cachedGitStatusJson,
-      preferredPortLo:
-        patch.preferredPortLo !== undefined ? patch.preferredPortLo : existing.preferredPortLo,
-      sessionMetadataJson:
-        patch.sessionMetadataJson !== undefined
-          ? patch.sessionMetadataJson
-          : (existing.sessionMetadataJson ?? null),
-      attachedThreadsJson:
-        patch.attachedThreadsJson !== undefined
-          ? patch.attachedThreadsJson
-          : (existing.attachedThreadsJson ?? null),
-      error: patch.error !== undefined ? patch.error : existing.error,
-      updatedAt: patch.updatedAt,
-    };
-    yield* writeBoxRow(merged);
-    return {
-      merged,
-      inIndexChanged:
-        merged.state !== existing.state || merged.worktreePath !== existing.worktreePath,
-    };
+  const mergeBoxRow = (existing: T4SessionBoxRow, patch: T4SessionBoxPatch): T4SessionBoxRow => ({
+    ...existing,
+    threadId: patch.threadId ?? existing.threadId,
+    projectId: patch.projectId ?? existing.projectId,
+    worktreePath:
+      patch.worktreePath !== undefined ? normalizePath(patch.worktreePath) : existing.worktreePath,
+    branch: patch.branch !== undefined ? patch.branch : existing.branch,
+    instanceId: patch.instanceId !== undefined ? patch.instanceId : existing.instanceId,
+    privateIp: patch.privateIp !== undefined ? patch.privateIp : existing.privateIp,
+    directEndpoint:
+      patch.directEndpoint !== undefined ? patch.directEndpoint : existing.directEndpoint,
+    az: patch.az !== undefined ? patch.az : existing.az,
+    instanceType: patch.instanceType !== undefined ? patch.instanceType : existing.instanceType,
+    pricingMode: patch.pricingMode ?? existing.pricingMode,
+    state: patch.state ?? existing.state,
+    lastActiveAt: later(patch.lastActiveAt ?? existing.lastActiveAt, existing.lastActiveAt),
+    stoppedAt: patch.stoppedAt !== undefined ? patch.stoppedAt : existing.stoppedAt,
+    hibernatedAt: patch.hibernatedAt !== undefined ? patch.hibernatedAt : existing.hibernatedAt,
+    terminatedAt: patch.terminatedAt !== undefined ? patch.terminatedAt : existing.terminatedAt,
+    snapshotPath: patch.snapshotPath !== undefined ? patch.snapshotPath : existing.snapshotPath,
+    snapshotSha256:
+      patch.snapshotSha256 !== undefined ? patch.snapshotSha256 : existing.snapshotSha256,
+    snapshotCreatedAt:
+      patch.snapshotCreatedAt !== undefined ? patch.snapshotCreatedAt : existing.snapshotCreatedAt,
+    cachedGitStatusJson:
+      patch.cachedGitStatusJson !== undefined
+        ? patch.cachedGitStatusJson
+        : existing.cachedGitStatusJson,
+    preferredPortLo:
+      patch.preferredPortLo !== undefined ? patch.preferredPortLo : existing.preferredPortLo,
+    sessionMetadataJson:
+      patch.sessionMetadataJson !== undefined
+        ? patch.sessionMetadataJson
+        : (existing.sessionMetadataJson ?? null),
+    attachedThreadsJson:
+      patch.attachedThreadsJson !== undefined
+        ? patch.attachedThreadsJson
+        : (existing.attachedThreadsJson ?? null),
+    error: patch.error !== undefined ? patch.error : existing.error,
+    updatedAt: patch.updatedAt,
   });
 
   const updateBox: T4SessionBoxStore["Service"]["updateBox"] = Effect.fn(
     "T4SessionBoxStore.updateBox",
   )(function* (boxId, patch) {
-    const updated = yield* sql.withTransaction(mergeBoxRow(boxId, patch));
-    if (updated === null) return null;
-    // Every use of a box saves its time here. A file write each time queued 25 callers behind a slow
-    // disk, and a server that stops waits for them all (AI-834).
-    if (updated.inIndexChanged || indexStale) yield* syncActiveIndex();
-    return updated.merged;
+    const change = yield* writeLock.withPermit(
+      Effect.gen(function* () {
+        const existing = boxes.get(boxId)?.row;
+        if (existing === undefined) return null;
+        return { existing, updated: yield* saveRow(mergeBoxRow(existing, patch)) };
+      }),
+    );
+    if (change === null) return null;
+    if (
+      formatSessionBoxesActiveIndex([change.existing]) !==
+      formatSessionBoxesActiveIndex([change.updated])
+    ) {
+      yield* syncActiveIndex();
+    }
+    return change.updated;
+  }, Effect.uninterruptible);
+
+  const touchBox: T4SessionBoxStore["Service"]["touchBox"] = Effect.fnUntraced(function* (
+    boxId,
+    usedAt,
+  ) {
+    const box = boxes.get(boxId);
+    if (box === undefined) return;
+    box.row = withUse(box.row, usedAt, usedAt);
+    if (box.row !== box.saved) yield* catchUpSoon;
+    if (savedSnapshotHidesUse(box)) yield* writeLock.withPermit(saveUses(boxId));
   }, Effect.uninterruptible);
 
   const deleteBox: T4SessionBoxStore["Service"]["deleteBox"] = Effect.fn(
     "T4SessionBoxStore.deleteBox",
   )(function* (boxId) {
-    const deleted = yield* sql.withTransaction(
+    const deleted = yield* writeLock.withPermit(
       Effect.gen(function* () {
-        const existing = yield* getByBoxId(boxId);
-        if (existing === null) return false;
-        yield* sql`DELETE FROM t4_preview_ports WHERE box_id = ${boxId}`;
-        yield* sql`DELETE FROM t4_session_boxes WHERE box_id = ${boxId}`;
+        const existing = boxes.get(boxId);
+        if (existing === undefined) return false;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM t4_preview_ports WHERE box_id = ${boxId}`;
+            yield* sql`DELETE FROM t4_session_boxes WHERE box_id = ${boxId}`;
+          }),
+        );
+        forget(existing);
         return true;
       }),
     );
@@ -594,19 +729,6 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
       return count;
     });
 
-  const isMissingTableError = (error: SqlError.SqlError): boolean => {
-    const reason = error.reason as
-      | { readonly cause?: unknown; readonly message?: unknown }
-      | undefined;
-    const candidates = [
-      error.message,
-      reason?.message,
-      reason?.cause instanceof Error ? reason.cause.message : reason?.cause,
-      error.cause instanceof Error ? error.cause.message : error.cause,
-    ];
-    return candidates.some((part) => typeof part === "string" && /no such table/i.test(part));
-  };
-
   const listLinkedIssuesForThreads: T4SessionBoxStore["Service"]["listLinkedIssuesForThreads"] =
     Effect.fn("T4SessionBoxStore.listLinkedIssuesForThreads")(function* (threadIds) {
       const uniqueThreadIds = [
@@ -637,6 +759,10 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
       return ordered;
     });
 
+  // At a stop: after the last box work, and before the database closes.
+  yield* Effect.addFinalizer(() => saveAllUses);
+  if (boxes.size > 0) yield* Effect.forkScoped(syncActiveIndex());
+
   return T4SessionBoxStore.of({
     getByBoxId,
     getByThreadId,
@@ -647,6 +773,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     listByState,
     upsertBox,
     updateBox,
+    touchBox,
     deleteBox,
     syncActiveIndex,
     listPreviewPorts,

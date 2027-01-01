@@ -108,6 +108,8 @@ Claude adapter switches (environment, set in t4's compose):
   That need not be the turn the card is filed under: a live background wake that
   asks while another turn is queued gets its card filed under that other turn, and
   its call and brief land in the wake's own turn, later (AI-850).
+  After a restart, a finished turn's brief gives way only to the answer to a note that
+  asked for the brief (`OPEN_CARD_BRIEF_NOTE`); any other answer is a work update (AI-858).
   A usa-rs `Plan` card is held until the turn with the call ends
   (`t4/planBriefGate.ts`), in memory only. Its note says so, and that a turn cut
   off first has to ask again: five cards were lost that way in 12 days while their
@@ -184,7 +186,10 @@ database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (T4UsageStoreThread). Nor does t4 start a process from T3's own, on any thread:
 the kernel copies T3's memory map for it and holds up the main thread meanwhile,
-so code outside Effect starts them with `launchProcess.ts`. Tables:
+so code outside Effect starts them with `launchProcess.ts`. Session Boxes are
+read from memory, so only T4SessionBoxStore may write `t4_session_boxes`, and the
+last use saved there can be a minute old, except after a snapshot: a box's disk
+is deleted only when its snapshot is newer than its last use. Tables:
 
 - `t4_handoffs` (id, kind, from, from_title, to, project, summary, created_at,
   updated_at, settled_at)
@@ -432,4 +437,15 @@ one after another. It makes 3 now.
   an index or a lock finds nothing and asks the box again, or hashes the server's own 21 MB of refs for
   each box. Ask `isOnSessionBox` first. The status may therefore use a box's base branch for up to 5
   minutes after only its refs changed. Foreground git always looks it up.
-- **Trips never start a box and never count as activity**, like every background read.
+- **No status read starts a box or counts as activity**, whoever asks: `VcsStatusBroadcaster` marks them
+  all as background. A browser tab asks for a fresh status of every session it shows each time it wakes,
+  and that started stopped boxes. Background git uses `targetForRunningBox`, never `ensureBoxReady`,
+  which repairs a box whose record says "running" and so started one that was just stopping.
+- **New files of a box are prepared on the box** (AI-855, `sessionBoxReviewFiles.ts`). Git compares new
+  files only through a temporary index, and the steps between the git commands read the disk: on this
+  machine every new file of a box looked deleted, so agents' new files were missing from Changes. It is
+  a shell script because a box holds no T3 code for this, and one call costs T3's main thread less than
+  a call per step. It also runs the comparison for the total, so a refresh makes 4 calls with new files.
+  A script that fails is an error, never "no new files". Each run removes its predecessors' folders
+  after 10 minutes, because the views that read them end on this machine. Change it together with
+  `prepareReviewIndex`; the tests compare both on the same folder.
