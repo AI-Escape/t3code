@@ -12,7 +12,10 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { useLauncher } from "../launchProcess.testkit.ts";
+import * as T4Jobs from "../T4Jobs.ts";
 import * as T4Sql from "../T4Sql.ts";
 import {
   startMockSessionAgent,
@@ -388,6 +391,56 @@ describe("the queue for a Session Box (AI-844)", () => {
         }),
       );
     },
+  );
+
+  it.effect("T4Jobs connects it: a queued save keeps its box, and an idle agent's box stops", () =>
+    withWorld({ maxRunning: 2, boxes: ["box-save", "box-agent", "box-new"] }, (world) =>
+      Effect.gen(function* () {
+        const { mgr, agents } = world;
+        const closed: Array<string> = [];
+        const idleThread = {
+          deletedAt: null,
+          activeRunId: null,
+          status: "idle",
+          pendingRuntimeRequest: null,
+          pendingBackgroundTasks: [],
+          runningSubagentCount: 0,
+        };
+        yield* world.addBox("box-agent", running("box-agent"));
+        const agent = mgr.spawnNodeChildProcess(yield* mgr.ensureBoxReady("box-agent"), {
+          command: "sleep",
+          args: ["600"],
+          cwd: "/",
+          cgroup: "ai-cli",
+        });
+        yield* T4Jobs.connectSessionBoxes(mgr).pipe(
+          Effect.provideService(ThreadManagementService.ThreadManagementService, {
+            getThreadShell: () => Effect.succeed(idleThread),
+            hasUnsettledCheckpointCapture: (threadId: string) =>
+              Effect.succeed(threadId === "t-box-save"),
+          } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+          Effect.provideService(ProviderSessionManager.ProviderSessionManagerV2, {
+            releaseIdleOnBox: (boxId: string) =>
+              Effect.sync(() => {
+                closed.push(boxId);
+                agent.kill("SIGKILL");
+              }),
+          } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+        );
+        yield* until(() => agents.get("box-agent")!.state.spawns.length > 0);
+        yield* world.addBox("box-save", running("box-save", 9));
+        yield* world.addBox("box-agent", running("box-agent", 6));
+        world.aws.length = 0;
+
+        assert.equal((yield* Fiber.join(yield* world.session("box-new"))).box.state, "running");
+        assert.deepEqual(
+          world.aws.filter((call) => !call.startsWith("describe")),
+          ["stop box-agent", "launch box-new"],
+        );
+        assert.deepEqual(closed, ["box-agent"]);
+        assert.equal(yield* world.stateOf("box-save"), "running");
+      }),
+    ),
   );
 
   it.effect.each([

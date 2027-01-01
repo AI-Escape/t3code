@@ -1076,6 +1076,7 @@ export function createDefaultAwsDriver(getConfig: () => SessionBoxConfig): Sessi
       return parseAwsDescribeResult(await invokeDevbox({ op: "describe", input }));
     },
     describeAll: async () => {
+      if (getConfig().mockEndpoint !== null) return new Map();
       const res = await invokeDevbox({ op: "describe-all" });
       if (!Array.isArray(res.instances)) throw new Error("describe-all gave no list of machines");
       return new Map(
@@ -8543,6 +8544,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const nowMs = yield* Clock.currentTimeMillis;
     const idleBeforeMs = nowMs - Math.min(QUEUE_STOP_IDLE_MS, getConfig().idleMinutes * 60_000);
     const triedBeforeMs = performance.now() - QUEUE_STOP_RETRY_MS;
+    for (const [boxId, triedAtMs] of queueStopTriedAtMs) {
+      if (triedAtMs <= triedBeforeMs) queueStopTriedAtMs.delete(boxId);
+    }
     const idle = (yield* store.listByState(["running"]))
       .filter(
         ({ boxId, lastActiveAt }) =>
@@ -8551,7 +8555,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           !queueStops.has(boxId) &&
           !wakingBoxCounts.has(boxId) &&
           !activePtysByBox.has(boxId) &&
-          (queueStopTriedAtMs.get(boxId) ?? -Infinity) <= triedBeforeMs,
+          !queueStopTriedAtMs.has(boxId),
       )
       .toSorted((a, b) => a.lastActiveAt.localeCompare(b.lastActiveAt));
     for (const box of idle.slice(0, wanted)) {

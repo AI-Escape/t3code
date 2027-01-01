@@ -981,6 +981,84 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
     }),
   );
 
+  // t4 fork (AI-844)
+  it.effect.each(["ends", "begins and fails"] as const)(
+    "a wait for a Session Box that %s after its turn start gives and takes no place",
+    (when) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const key = `outbox-box-late-${when.replaceAll(" ", "-")}`;
+        const start = (name: string) => ({
+          id: `effect:${key}:${name}`,
+          commandId: CommandId.make(`command:${key}:${name}`),
+          threadId: ThreadId.make(`thread:${key}:${name}`),
+          request: {
+            type: "provider-turn.start" as const,
+            runId: RunId.make(`run:${key}:${name}`),
+          },
+        });
+        const othersGoOn = Effect.yieldNow.pipe(Effect.repeat({ times: 200 }));
+        const scope = yield* Effect.scope;
+        const boxReady = yield* Deferred.make<void>();
+        const waits = yield* Deferred.make<void>();
+        const lane = yield* Deferred.make<typeof OutsideEffectLane.Service>();
+        const lateWait = yield* Deferred.make<Fiber.Fiber<void>>();
+        const working = yield* Queue.unbounded<string>();
+        const release = yield* Deferred.make<void>();
+        const layerWorker = makeWorkerLayer("box-late-worker", outbox, (effect) =>
+          Effect.gen(function* () {
+            const outsideLane = yield* OutsideEffectLane;
+            if (effect.threadId.endsWith(":keeps-lane")) {
+              yield* Deferred.succeed(lane, outsideLane);
+            } else if (effect.threadId.endsWith(":leaves-wait")) {
+              const fiber = yield* outsideLane(
+                Deferred.succeed(waits, undefined).pipe(Effect.andThen(Deferred.await(boxReady))),
+              ).pipe(Effect.forkIn(scope));
+              yield* Deferred.succeed(lateWait, fiber);
+              yield* Deferred.await(waits);
+            } else {
+              yield* Queue.offer(working, effect.threadId);
+              yield* Deferred.await(release);
+            }
+          }),
+        );
+        const run = Effect.fnUntraced(function* (name: string) {
+          yield* outbox.enqueue([start(name)]);
+          yield* outbox.notifyAvailable(["turns"], 1);
+        });
+        yield* Effect.gen(function* () {
+          yield* EffectWorker.runDaemonWithOptions({
+            livenessPollIntervalMs: 10_000_000,
+            // Two loops for the one place, so a place too many is used at once.
+            lanes: { turns: { concurrency: 2, hardCap: 1, slotWait: Duration.seconds(30) } },
+          }).pipe(Effect.forkScoped);
+
+          if (when === "ends") {
+            yield* run("leaves-wait");
+            yield* outbox.awaitSettled(start("leaves-wait").id);
+            yield* Deferred.succeed(boxReady, undefined);
+            yield* Fiber.join(yield* Deferred.await(lateWait));
+          } else {
+            yield* run("keeps-lane");
+            yield* outbox.awaitSettled(start("keeps-lane").id);
+            // It is settled a moment before its place is given back.
+            yield* othersGoOn;
+            yield* (yield* Deferred.await(lane))(Effect.fail("no box")).pipe(Effect.ignore);
+          }
+
+          // The one place is still there, and it is still only one.
+          yield* run("first");
+          assert.match(yield* Queue.take(working), /:first$/);
+          yield* run("second");
+          yield* othersGoOn;
+          assert.equal(yield* Queue.size(working), 0);
+          yield* Deferred.succeed(release, undefined);
+          assert.match(yield* Queue.take(working), /:second$/);
+          yield* outbox.awaitSettled(start("second").id);
+        }).pipe(Effect.provide(layerWorker), Effect.scoped);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "preserves per-thread FIFO across lanes and wakes turns immediately when housekeeping settles",
     () =>

@@ -1187,8 +1187,22 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                 inFlight++;
                 const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
                 // t4 fork (AI-844): an execution that waits for a Session Box gives its place back
-                // meanwhile, and takes one again once the box is ready.
+                // meanwhile, and takes one again once the box is ready. What it started may still
+                // wait after its end: that place is settled, so then it gives and takes none.
                 let holdsPlace = true;
+                let ended = false;
+                const takePlaceAgain = Effect.uninterruptibleMask((restoreTake) =>
+                  Effect.gen(function* () {
+                    if (ended) return;
+                    yield* restoreTake(hardSemaphore.take(1));
+                    if (ended) {
+                      yield* hardSemaphore.release(1);
+                      return;
+                    }
+                    holdsPlace = true;
+                    inFlight++;
+                  }),
+                );
                 const outsideLane = <A, E, R>(wait: Effect.Effect<A, E, R>) =>
                   Effect.suspend(() => {
                     if (!holdsPlace) return wait;
@@ -1197,18 +1211,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                     return hardSemaphore.release(1).pipe(
                       Effect.andThen(Deferred.succeed(slot, "worked")),
                       Effect.andThen(wait),
-                      Effect.tap(() =>
-                        Effect.uninterruptibleMask((restoreTake) =>
-                          restoreTake(hardSemaphore.take(1)).pipe(
-                            Effect.andThen(
-                              Effect.sync(() => {
-                                holdsPlace = true;
-                                inFlight++;
-                              }),
-                            ),
-                          ),
-                        ),
-                      ),
+                      Effect.tap(() => takePlaceAgain),
                     );
                   });
                 yield* restore(
@@ -1240,6 +1243,8 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                   Effect.onExit((exit) => {
                     const released = holdsPlace ? hardSemaphore.release(1) : Effect.void;
                     if (holdsPlace) inFlight--;
+                    holdsPlace = false;
+                    ended = true;
                     return released.pipe(
                       Effect.andThen(
                         Deferred.succeed(slot, Exit.isSuccess(exit) ? exit.value : "idle"),
