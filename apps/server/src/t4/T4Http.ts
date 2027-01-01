@@ -74,6 +74,7 @@ import * as T4Spawn from "./T4Spawn.ts";
 import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Store from "./T4Store.ts";
 import { threadOfCodexTurn, wakeSourcesFor } from "./T4WakeSources.ts";
+import { limitResumeOrder } from "./limitResumeOrder.ts";
 import {
   claimResumeRun,
   nextResumeSlotAt,
@@ -505,26 +506,21 @@ const body = <S extends Schema.Top>(schema: S) =>
     Effect.flatMap(Schema.decodeUnknownEffect(schema)),
   );
 
-/** `limited_threads()`: open threads stopped on a usage limit, release managers first, oldest stop first. */
-const limitedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape, nowMs: number) =>
+/** Open threads whose last turn failed, on a usage limit or otherwise, in the order they resume. */
+const stoppedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape) =>
   world.threads
     .filter(
-      (thread) =>
-        thread.archivedAt === null &&
-        !isSettled(thread) &&
-        thread.status === "failed" &&
-        thread.lastErrorClass === "usage_limit" &&
-        !isThreadProviderBlocked(thread, nowMs, process.env),
+      (thread) => thread.archivedAt === null && !isSettled(thread) && thread.status === "failed",
     )
-    .toSorted((left, right) => {
-      const rm =
-        Number(!ledger.isReleaseManager(world, left)) -
-        Number(!ledger.isReleaseManager(world, right));
-      if (rm !== 0) return rm;
-      const at = (t: Shell) =>
-        t.latestRunCompletedAt == null ? 0 : DateTime.toEpochMillis(t.latestRunCompletedAt);
-      return at(left) - at(right);
-    });
+    .toSorted(limitResumeOrder(world, ledger.isReleaseManager));
+
+/** `limited_threads()`: those a usage limit stopped and whose accounts can run again. */
+const limitedThreads = (stopped: ReadonlyArray<Shell>, nowMs: number) =>
+  stopped.filter(
+    (thread) =>
+      thread.lastErrorClass === "usage_limit" &&
+      !isThreadProviderBlocked(thread, nowMs, process.env),
+  );
 
 const RESUME_NOTE =
   "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset. Re-read " +
@@ -2786,15 +2782,18 @@ export const layer = Layer.mergeAll(
       const ledger = yield* T4Ledger.T4Ledger;
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const world = yield* ledger.world({ location: "active", unsettledOnly: true });
-      const todo = limitedThreads(world, ledger, yield* Clock.currentTimeMillis);
+      const stopped = stoppedThreads(world, ledger);
+      // Also those that cannot resume yet: the dashboard sorts its own paced queue by it.
+      const order = stopped.map((thread) => thread.id);
+      const todo = limitedThreads(stopped, yield* Clock.currentTimeMillis);
       const listed = todo.map((thread) => ({
         threadId: thread.id,
         shortId: shortId(thread.id),
         title: thread.title,
       }));
       if (todo.length === 0 || input.dryRun === true)
-        return json({ started: false, threads: listed });
-      if (!claimResumeRun()) return json({ started: false, running: true, threads: listed });
+        return json({ started: false, threads: listed, order });
+      if (!claimResumeRun()) return json({ started: false, running: true, threads: listed, order });
       const pace = resumePace();
       const stillLimited = (threadId: Shell["id"]) =>
         threads.getThreadShell(threadId).pipe(
@@ -2831,7 +2830,7 @@ export const layer = Layer.mergeAll(
           startedMs + Math.max(0, Math.ceil(todo.length / pace.batch) - 1) * pace.gapMs + 20_000,
         ),
       );
-      return json({ started: true, threads: listed, finishesAt });
+      return json({ started: true, threads: listed, order, finishesAt });
     }),
   ),
 );

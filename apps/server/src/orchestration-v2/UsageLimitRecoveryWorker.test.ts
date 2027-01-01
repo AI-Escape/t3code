@@ -47,6 +47,8 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "../t4/limitResumePace.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
+import * as T4Ledger from "../t4/T4Ledger.ts";
+import * as T4LedgerTestkit from "../t4/T4Ledger.testkit.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -61,6 +63,7 @@ import {
   makeMessage,
   makeRun,
   makeThread,
+  messageUpdatedEvent,
   runEvent,
   TEST_PROVIDER_DRIVER,
   TEST_PROVIDER_INSTANCE_ID,
@@ -69,6 +72,8 @@ import {
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+
+const layerWorker = UsageLimitRecoveryWorker.layer.pipe(Layer.provide(T4LedgerTestkit.layerMemory));
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -138,7 +143,7 @@ it.effect("idle sweeps skip SQL until the next wake time or a relevant event", (
         ],
       });
 
-      yield* Layer.build(UsageLimitRecoveryWorker.layer);
+      yield* Layer.build(layerWorker);
 
       assert.equal(yield* Queue.take(queries), 0);
       // Eleven idle ticks before the recorded wake time, then the wake tick itself.
@@ -288,7 +293,7 @@ describe("limitRecoveryCommand arming", () => {
         });
         const layerTest = Layer.merge(
           OrchestratorMcpService.layer,
-          UsageLimitRecoveryWorker.layer.pipe(
+          layerWorker.pipe(
             Layer.provide(
               Layer.succeed(Scheduler.Scheduler, {
                 register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
@@ -692,7 +697,7 @@ it.effect("a resume that keeps failing is tried at 0, 1, 3, 7 and 12 minutes", (
           }),
         ],
       });
-      yield* Layer.build(UsageLimitRecoveryWorker.layer);
+      yield* Layer.build(layerWorker);
       yield* TestClock.adjust("2 minutes");
       assert.deepEqual(attempts, [0, 1]);
       // Two of the pace's three slots are taken: the waiting command took none.
@@ -740,7 +745,7 @@ describe("a limited thread with an open request (AI-832)", () => {
         ),
         settings: { autoResumeLimitedThreads: true },
       });
-      const layerSweep = UsageLimitRecoveryWorker.layer.pipe(
+      const layerSweep = layerWorker.pipe(
         Layer.provide(
           Layer.succeed(Scheduler.Scheduler, {
             register: <E, R>(_name: string, work: Effect.Effect<void, E, R>) =>
@@ -1078,7 +1083,7 @@ describe("a limit stop that T3 saves late", () => {
             runEvent("event:limit-late:run", "run.created", run),
           ],
         });
-        yield* Layer.build(UsageLimitRecoveryWorker.layer);
+        yield* Layer.build(layerWorker);
 
         yield* TestClock.adjust(late * MINUTE);
         const events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> = [
@@ -1159,6 +1164,216 @@ describe("a limit stop that T3 saves late", () => {
           ).pipe(Layer.provideMerge(baseRuntime)),
         ),
       );
+    }),
+  );
+});
+
+// t4 fork (AI-868)
+describe("the order in which a usage limit's threads resume", () => {
+  const MINUTE = 60_000;
+  const resetMs = Date.parse("2027-01-01T22:00:00.000Z");
+  const ago = (minutes: number) => DateTime.makeUnsafe(resetMs - minutes * MINUTE);
+  const NOTE = "Note from t4, not the user: your detached job finished.";
+
+  /** Minutes before the reset at which each thread stopped and its messages arrived. */
+  const sessions: ReadonlyArray<{
+    readonly name: string;
+    readonly stop: number;
+    readonly title?: string;
+    readonly parent?: string;
+    readonly messages?: ReadonlyArray<readonly [minutes: number, text: string]>;
+  }> = [
+    { name: "no-word", stop: 90 },
+    {
+      name: "only-a-note",
+      stop: 80,
+      messages: [
+        [3_000, "Fix the import"],
+        [81, NOTE],
+      ],
+    },
+    { name: "older-word", stop: 70, messages: [[300, "Ship it"]] },
+    { name: "newer-word", stop: 60, messages: [[65, "Also the phone view"]] },
+    { name: "helper", stop: 50, parent: "newer-word" },
+    { name: "release-manager", stop: 40, title: "Release manager — shop" },
+    { name: "late-no-word", stop: 30 },
+  ];
+
+  const seed = Effect.fnUntraced(function* (names: ReadonlyArray<string>) {
+    const sink = yield* EventSink.EventSinkV2;
+    const resetAt = DateTime.formatIso(DateTime.makeUnsafe(resetMs));
+    for (const session of sessions.filter(({ name }) => names.includes(name))) {
+      const { name } = session;
+      const stoppedAt = ago(session.stop);
+      const threadId = ThreadId.make(`thread:${name}`);
+      const runId = RunId.make(`run:${name}`);
+      const nodeId = NodeId.make(`node:${name}`);
+      const parentThreadId =
+        session.parent === undefined ? null : ThreadId.make(`thread:${session.parent}`);
+      yield* sink.write({
+        events: [
+          threadCreatedEvent(
+            `event:${name}:thread`,
+            makeThread(threadId, stoppedAt, {
+              ...(session.title === undefined ? {} : { title: session.title }),
+              lineage: {
+                parentThreadId,
+                relationshipToParent: parentThreadId === null ? null : "subagent",
+                rootThreadId: parentThreadId ?? threadId,
+              },
+              limitRecovery: { runId, resetAt, autoResume: true },
+            }),
+          ),
+          ...(session.messages ?? []).map(([minutes, text]) =>
+            messageUpdatedEvent(
+              `event:${name}:message:${minutes}`,
+              makeMessage(threadId, MessageId.make(`message:${name}:${minutes}`), ago(minutes), {
+                role: "user",
+                text,
+              }),
+            ),
+          ),
+          runEvent(
+            `event:${name}:run`,
+            "run.created",
+            makeRun(threadId, runId, stoppedAt, {
+              status: "failed",
+              rootNodeId: nodeId,
+              completedAt: stoppedAt,
+            }),
+          ),
+          turnItemUpdatedEvent(`event:${name}:error`, {
+            id: TurnItemId.make(`item:${name}`),
+            type: "error",
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: null,
+            startedAt: stoppedAt,
+            completedAt: stoppedAt,
+            updatedAt: stoppedAt,
+            failure: {
+              class: "usage_limit",
+              message: "Usage limit reached.",
+              code: null,
+              retryable: null,
+              resetAt,
+            },
+          }),
+        ],
+      });
+    }
+  });
+
+  /** Runs the sweep from the reset on, for threads that leave the list once they are resumed. */
+  const resumesOf = (names: ReadonlyArray<string>, ledgerFails: boolean) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(resetMs);
+      resetResumePace();
+      yield* Effect.addFinalizer(() => Effect.sync(resetResumePace));
+      const settings = { autoResumeLimitedThreads: true, snoozeLimitedThreads: false };
+      const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+        { name: "usage-limit-order" },
+        ProviderAdapterRegistry.layerFromAdapters([]),
+        { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false, settings },
+      );
+      const minute = Clock.currentTimeMillis.pipe(Effect.map((at) => (at - resetMs) / MINUTE));
+      const resumes: Array<readonly [minute: number, name: string]> = [];
+      const ledgerReads: number[] = [];
+      const layerThreads = Layer.effect(
+        ThreadManagementService.ThreadManagementService,
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const sink = yield* EventSink.EventSinkV2;
+          return ThreadManagementService.ThreadManagementService.of({
+            ...threads,
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                if (command.type !== "message.dispatch") return yield* Effect.die(command.type);
+                const now = yield* DateTime.now;
+                resumes.push([yield* minute, command.threadId.slice("thread:".length)]);
+                const run = makeRun(command.threadId, RunId.make(command.commandId), now, {
+                  ordinal: 2,
+                  status: "running",
+                });
+                yield* sink
+                  .write({ events: [runEvent(`event:${command.commandId}`, "run.created", run)] })
+                  .pipe(Effect.orDie);
+                return { sequence: 0 } as never;
+              }),
+          });
+        }),
+      );
+      const layerCountedLedger = Layer.effect(
+        T4Ledger.T4Ledger,
+        Effect.map(T4Ledger.T4Ledger, (ledger) =>
+          T4Ledger.T4Ledger.of({
+            ...ledger,
+            world: (options) =>
+              minute.pipe(
+                Effect.tap((at) => Effect.sync(() => ledgerReads.push(at))),
+                Effect.andThen(
+                  ledgerFails
+                    ? Effect.fail(new T4Ledger.T4LedgerError({ cause: "t4.sqlite is gone" }))
+                    : ledger.world(options),
+                ),
+              ),
+          }),
+        ),
+      ).pipe(Layer.provide(T4LedgerTestkit.layerMemory));
+      yield* Effect.gen(function* () {
+        yield* seed(names);
+        yield* Layer.build(UsageLimitRecoveryWorker.layer.pipe(Layer.provide(layerCountedLedger)));
+        yield* TestClock.adjust("20 minutes");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(layerThreads, Scheduler.layer, ServerSettings.layerTest(settings)).pipe(
+            Layer.provideMerge(baseRuntime),
+          ),
+        ),
+      );
+      return { resumes, ledgerReads };
+    });
+
+  it.effect("release manager, then the user's newest word, then the oldest stop", () =>
+    Effect.gen(function* () {
+      const { resumes, ledgerReads } = yield* resumesOf(
+        sessions.map(({ name }) => name),
+        false,
+      );
+      assert.deepEqual(resumes, [
+        [0, "release-manager"],
+        [0, "newer-word"],
+        [0, "helper"],
+        [5, "older-word"],
+        [5, "no-word"],
+        [5, "only-a-note"],
+        [10, "late-no-word"],
+      ]);
+      // Not while the pace has no free slot, and not for the last thread: there is nothing to order.
+      assert.deepEqual(ledgerReads, [0, 5]);
+    }),
+  );
+
+  it.effect("oldest stop first when the ledger cannot be read", () =>
+    Effect.gen(function* () {
+      const { resumes, ledgerReads } = yield* resumesOf(
+        ["release-manager", "newer-word", "older-word", "no-word"],
+        true,
+      );
+      assert.deepEqual(resumes, [
+        [0, "no-word"],
+        [0, "older-word"],
+        [0, "newer-word"],
+        [5, "release-manager"],
+      ]);
+      assert.deepEqual(ledgerReads, [0]);
     }),
   );
 });

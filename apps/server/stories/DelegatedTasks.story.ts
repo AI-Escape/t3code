@@ -20,6 +20,7 @@ import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
 import { resetResumePace, resumePace } from "../src/t4/limitResumePace.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
 import * as T4Http from "../src/t4/T4Http.ts";
+import * as T4LedgerTestkit from "../src/t4/T4Ledger.testkit.ts";
 import * as T4Sql from "../src/t4/T4Sql.ts";
 import * as T4Store from "../src/t4/T4Store.ts";
 import { Provider, Story, type StoryOptions, Thread } from "../testkit/story/Story.ts";
@@ -619,6 +620,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
               }),
             ),
             Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
+            Layer.provide(T4LedgerTestkit.layerMemory),
           ),
         );
         yield* run;
