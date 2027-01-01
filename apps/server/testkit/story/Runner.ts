@@ -53,6 +53,8 @@ export interface StoryOptions extends Pick<
   | "continueThreadsAfterServerUpdate"
   | "responseStreamingMode"
   | "wrapProjectionStore"
+  | "databaseLayer"
+  | "serverSettings"
 > {
   readonly name?: string;
   readonly defaultModel?: ModelSelection;
@@ -80,6 +82,7 @@ const run = Effect.fn("Story.run")(function* (
     defaultModel,
     providers,
     settings,
+    databaseLayer: layerDatabase = SqlitePersistence.layerMemory,
     ...harnessOptions
   }: StoryOptions & {
     readonly providers: ReadonlyArray<readonly [string, StubAdapter.StoryProviderConfig]>;
@@ -102,7 +105,6 @@ const run = Effect.fn("Story.run")(function* (
       )
     : undefined;
 
-  const layerDatabase = SqlitePersistence.layerMemory;
   const runtime = yield* Layer.build(
     Layer.merge(
       layerDatabase,
@@ -418,6 +420,10 @@ const run = Effect.fn("Story.run")(function* (
       }
       case "Advance": {
         yield* TestClock.adjust(step.by);
+        return yield* settle;
+      }
+      case "Server": {
+        yield* step.work.pipe(Effect.provideContext(runtime));
         return yield* settle;
       }
       case "Reconcile": {

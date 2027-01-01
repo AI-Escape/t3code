@@ -13,8 +13,9 @@ import * as T4Store from "./T4Store.ts";
 import {
   SUPERSEDED_COMMAND_SILENCE_MINUTES,
   isStallEligible,
+  silentTurn,
   stallDecision,
-  turnSilentMinutes,
+  stallNote,
   type StallTurnItem,
 } from "./T4Stalls.ts";
 
@@ -26,7 +27,7 @@ const item = (
   type: string,
   status: string,
   minutesAgo: number,
-  extra?: Partial<Pick<StallTurnItem, "title" | "monitor">>,
+  extra?: Partial<Pick<StallTurnItem, "title" | "monitor" | "toolName">>,
 ): StallTurnItem => ({
   ordinal,
   type,
@@ -83,18 +84,18 @@ describe("stallDecision (AI-165)", () => {
   });
 });
 
-describe("turnSilentMinutes (AI-424)", () => {
+describe("silentTurn (AI-424)", () => {
   const silent = (
     items: ReadonlyArray<StallTurnItem>,
     runStartedAtMinutesAgo = 60,
     silenceMinutes = 15,
   ) =>
-    turnSilentMinutes({
+    silentTurn({
       items,
       runStartedAt: utcAt(runStartedAtMinutesAgo),
       now: NOW,
       silenceMinutes,
-    });
+    })?.minutes;
 
   it("recovers a PER-130-style run with old running commands superseded by later replies", () => {
     // PER-130 run 5: three backgrounded commands stayed `running` while the agent moved on,
@@ -231,6 +232,61 @@ describe("turnSilentMinutes (AI-424)", () => {
         },
       }),
     ).toBe(false);
+  });
+});
+
+describe("silentTurn with a hung T3 tool (AI-865)", () => {
+  const hung = (items: ReadonlyArray<StallTurnItem>, reportsCommands = true) =>
+    silentTurn({ items, runStartedAt: utcAt(70), now: NOW, silenceMinutes: 15, reportsCommands });
+  const tool = (ordinal: number, toolName: string, minutesAgo = 55) =>
+    item(ordinal, "dynamic_tool", "running", minutesAgo, { toolName });
+
+  it.each([
+    ["Claude", "mcp__t3-code__pull_request_create"],
+    ["Codex", "t3-code.pull_request_create"],
+    ["Antigravity", "mcp_t3-code_pull_request_create"],
+    ["OpenCode", "t3-code_pull_request_create"],
+  ])("recovers %s's turn and names the tool", (_, toolName) => {
+    expect(hung([item(1, "reasoning", "completed", 56), tool(2, toolName)])).toEqual({
+      minutes: 55,
+      hungT3Tools: ["pull_request_create"],
+    });
+  });
+
+  it("recovers a whole batch: later T3 tools, and what Claude never started behind them", () => {
+    const batch = [
+      tool(2, "mcp__t3-code__pull_request_create"),
+      tool(3, "mcp__t3-code__schedule_task"),
+      item(4, "command_execution", "running", 55),
+      tool(5, "Read"),
+    ];
+    const silent = hung(batch);
+    expect(silent?.hungT3Tools).toEqual(["pull_request_create", "schedule_task"]);
+    expect(stallNote(silent!)).toContain("pull_request_create, schedule_task");
+    // Codex runs them side by side and does not say that its command still runs.
+    expect(hung(batch, false)).toBeUndefined();
+  });
+
+  it.each([
+    ["a turn silent for less than the limit", [tool(2, "mcp__t3-code__schedule_task", 14)]],
+    [
+      "a command that ran before the T3 tool",
+      [item(2, "command_execution", "running", 55), tool(3, "mcp__t3-code__schedule_task")],
+    ],
+    ["a subagent", [tool(2, "mcp__t3-code__schedule_task"), item(3, "subagent", "running", 55)]],
+    [
+      "a monitor",
+      [
+        tool(2, "mcp__t3-code__schedule_task"),
+        item(3, "command_execution", "running", 55, { monitor: true }),
+      ],
+    ],
+    ["another MCP server's tool", [tool(2, "mcp__t3-code__schedule_task"), tool(3, "mcp__db__q")]],
+    ["a question", [tool(2, "mcp__t3-code__schedule_task"), tool(3, "AskUserQuestion")]],
+    ["a T3 tool that waits for a person", [tool(2, "mcp__t3-code__request_secret")]],
+    ["a T3 tool that builds", [tool(2, "mcp__t3-code__device_open")]],
+  ])("leaves %s alone", (_, items) => {
+    expect(hung(items)).toBeUndefined();
   });
 });
 

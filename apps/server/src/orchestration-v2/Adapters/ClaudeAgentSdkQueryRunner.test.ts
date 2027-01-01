@@ -24,6 +24,7 @@ import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEven
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import * as T4ProviderActivity from "../../t4/providerActivity.ts";
 import {
   ClaudeAgentSdkQueryRunner,
   type ClaudeAgentSdkBindings,
@@ -324,6 +325,51 @@ it.effect(
       assert.deepEqual(delivered.value, message);
       assert.isFalse(delivered.done);
     }),
+);
+
+it.effect("a T3 tool's heartbeat is no sign of a working turn, a command's is (AI-865)", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread-tool-heartbeat");
+    const heartbeat = (toolName: string) => ({
+      type: "tool_progress",
+      tool_name: toolName,
+      tool_use_id: "toolu_1",
+      heartbeat: true,
+    });
+    const lastFrameAfter = Effect.fnUntraced(function* (frames: ReadonlyArray<unknown>) {
+      const runner = yield* ClaudeAgentSdkQueryRunner.pipe(
+        Effect.provide(
+          makeTestQueryRunner({
+            query: () =>
+              Object.assign(
+                (async function* () {
+                  yield* frames;
+                })(),
+                { close: () => {}, [Symbol.asyncDispose]: async () => {} },
+              ) as unknown as ClaudeSdk.Query,
+          }),
+        ),
+      );
+      const session = yield* runner.open({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-tool-heartbeat"),
+        options: {
+          sessionId: FORK_SESSION_ID,
+          model: "claude-sonnet-4-6",
+          tools: [],
+          permissionMode: "default",
+        },
+      });
+      yield* Stream.runDrain(session.messages);
+      return T4ProviderActivity.of(threadId)?.lastFrameType;
+    });
+    const asked = { type: "assistant", message: { role: "assistant", content: [] } };
+    assert.equal(
+      yield* lastFrameAfter([asked, heartbeat("mcp__t3-code__pull_request_create")]),
+      "assistant",
+    );
+    assert.equal(yield* lastFrameAfter([asked, heartbeat("Bash")]), "tool_progress");
+  }),
 );
 
 it.effect("drops the user's MCP servers when registration stalls on the retry too", () =>

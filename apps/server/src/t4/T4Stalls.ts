@@ -1,9 +1,9 @@
 // oxlint-disable effecttsgo/process-env-in-effect -- t4 settings come from the client container's env.
 /**
  * t4 fork: recover hung turns, like t4's `tick_stalled_turns`. A running turn silent for
- * `silenceMinutes` (no run item updated, not waiting on the user, no tool call still executing) is
- * interrupted and restarted with a note; one that stalls again within `repeatHours` is stopped and
- * pushed to the user instead of looped.
+ * `silenceMinutes` (no run item updated, not waiting on the user, no tool call still executing but
+ * T3's own, which end long before that) is interrupted and restarted with a note; one that stalls
+ * again within `repeatHours` is stopped and pushed to the user instead of looped.
  */
 import { CommandId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -20,6 +20,7 @@ import * as T4Delivery from "./T4Delivery.ts";
 import * as T4ProviderActivity from "./providerActivity.ts";
 import * as T4Store from "./T4Store.ts";
 import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
+import { limitedT3Tool } from "./t3ToolTime.ts";
 
 const TOOL_ITEM_TYPES = new Set([
   "command_execution",
@@ -49,31 +50,63 @@ export interface StallTurnItem {
   readonly updatedAt: DateTime.Utc;
   readonly title?: string | null | undefined;
   readonly monitor?: boolean | undefined;
+  /** A `dynamic_tool`'s name as its provider spells it. */
+  readonly toolName?: string | null | undefined;
 }
 
+export interface SilentTurn {
+  readonly minutes: number;
+  /** The T3 tools that never answered, in call order. */
+  readonly hungT3Tools: ReadonlyArray<string>;
+}
+
+const isUnfinishedTool = (item: StallTurnItem) =>
+  TOOL_ITEM_TYPES.has(item.type) && (item.status === "running" || item.status === "pending");
+
+/** Claude's tools that wait for the user, and another MCP server's, which may run as they like. */
+const mayRunUnheard = (item: StallTurnItem) =>
+  item.type === "dynamic_tool" &&
+  (item.toolName == null || /^(?:mcp__|AskUserQuestion$|ExitPlanMode$)/.test(item.toolName));
+
 /**
- * Silent minutes for a running turn, or undefined while an active tool blocks it.
- * AI-424: non-subagent/monitor/schedule tools before later model output are superseded.
+ * How long a running turn was silent, or undefined while an active tool blocks it. AI-424: tools
+ * before later model output are superseded. AI-865: a T3 tool running this long hangs. Claude
+ * starts a batch's calls one by one and sends frames while a command runs, so with
+ * `reportsCommands` the calls after a hung one never started.
  */
-export function turnSilentMinutes(input: {
+export function silentTurn(input: {
   readonly items: ReadonlyArray<StallTurnItem>;
   readonly runStartedAt: DateTime.Utc | null | undefined;
   readonly now: number;
   readonly silenceMinutes: number;
-}): number | undefined {
+  readonly reportsCommands?: boolean;
+}): SilentTurn | undefined {
   let latestModelOutputOrdinal = -1;
   for (const item of input.items) {
     if (MODEL_OUTPUT_ITEM_TYPES.has(item.type) && item.ordinal > latestModelOutputOrdinal) {
       latestModelOutputOrdinal = item.ordinal;
     }
   }
+  const hung = input.items
+    .filter((item) => isUnfinishedTool(item) && item.type === "dynamic_tool")
+    .flatMap((item) => {
+      const tool = limitedT3Tool(item.toolName);
+      return tool === null ? [] : [{ tool, ordinal: item.ordinal }];
+    })
+    .sort((left, right) => left.ordinal - right.ordinal);
+  const waitsBehindHungTool = (item: StallTurnItem) =>
+    input.reportsCommands === true &&
+    hung[0] !== undefined &&
+    item.ordinal > hung[0].ordinal &&
+    !mayRunUnheard(item);
   let hasSupersededCommand = false;
   for (const item of input.items) {
-    if (!TOOL_ITEM_TYPES.has(item.type)) continue;
-    if (item.status !== "running" && item.status !== "pending") continue;
+    if (!isUnfinishedTool(item)) continue;
     if (item.type === "subagent") return undefined;
     if (item.type === "command_execution" && item.monitor === true) return undefined;
     if (item.title != null && SCHEDULE_TOOL_TITLES.has(item.title)) return undefined;
+    if (item.type === "dynamic_tool" && limitedT3Tool(item.toolName) !== null) continue;
+    if (waitsBehindHungTool(item)) continue;
     if (item.ordinal >= latestModelOutputOrdinal) return undefined;
     if (item.type === "command_execution") {
       hasSupersededCommand = true;
@@ -88,13 +121,21 @@ export function turnSilentMinutes(input: {
   const threshold = hasSupersededCommand
     ? Math.max(input.silenceMinutes, SUPERSEDED_COMMAND_SILENCE_MINUTES)
     : input.silenceMinutes;
-  return minutes >= threshold ? Math.round(minutes) : undefined;
+  return minutes >= threshold
+    ? { minutes: Math.round(minutes), hungT3Tools: [...new Set(hung.map(({ tool }) => tool))] }
+    : undefined;
 }
 
-const stallNote = (minutes: number) =>
+export const stallNote = ({ minutes, hungT3Tools }: SilentTurn) =>
   `(Thread tools: your turn stalled - no output for ${minutes} minutes - and was restarted. Any ` +
   "messages that arrived meanwhile are above in the conversation. Pick up where you were. If you " +
-  "had asked the user a question, it is still open: don't ask again, the answer comes as a message.)";
+  "had asked the user a question, it is still open: don't ask again, the answer comes as a message." +
+  (hungT3Tools.length === 0
+    ? ""
+    : ` These T3 tools never answered: ${hungT3Tools.join(", ")}. Each may still have done its ` +
+      "work, so check for its effect before you call it again. Other calls of that step may not " +
+      "have run at all.") +
+  ")";
 
 /** A phone push (Pushover; keys from the environment) linking the t4 dashboard. */
 const pushUser = Effect.fn("t4.T4Stalls.pushUser")(function* (title: string, message: string) {
@@ -128,7 +169,7 @@ export const isStallEligible = (
 ): boolean =>
   isRunning(thread) && !hasBlockingRuntimeRequest(thread) && thread.activeRunId !== null;
 
-const silentMinutes = Effect.fn("t4.silentMinutes")(function* (
+const readSilentTurn = Effect.fn("t4.readSilentTurn")(function* (
   thread: OrchestrationV2ThreadShell,
   silenceMinutes: number,
 ) {
@@ -145,11 +186,12 @@ const silentMinutes = Effect.fn("t4.silentMinutes")(function* (
   if (records === null) return undefined;
   const run = records.runs.find((candidate) => candidate.id === thread.activeRunId);
   const items = records.turnItems.filter((item) => item.runId === thread.activeRunId);
-  return turnSilentMinutes({
+  return silentTurn({
     items,
     runStartedAt: run?.startedAt,
     now: yield* Clock.currentTimeMillis,
     silenceMinutes,
+    reportsCommands: T4ProviderActivity.of(thread.id)?.received !== undefined,
   });
 });
 
@@ -188,8 +230,9 @@ export const sweep = Effect.gen(function* () {
     activityCandidatesOnly: true,
   });
   for (const thread of snapshot.threads.filter((t) => t.deletedAt === null && isRunning(t))) {
-    const minutes = yield* silentMinutes(thread, config.stallRecovery.silenceMinutes);
-    if (minutes === undefined) continue;
+    const silent = yield* readSilentTurn(thread, config.stallRecovery.silenceMinutes);
+    if (silent === undefined) continue;
+    const { minutes, hungT3Tools } = silent;
     const now = yield* Clock.currentTimeMillis;
     // AI-165: a silent record is not a silent agent. While the provider still sends frames,
     // T3's record of the turn is behind, not the agent stuck: interrupting cut working turns.
@@ -250,6 +293,7 @@ export const sweep = Effect.gen(function* () {
       yield* Effect.logInfo("t4: stalled again - interrupted, left for the user", {
         threadId: thread.id,
         minutes,
+        hungT3Tools,
       });
       yield* pushUser(
         `${process.env.T4_LABEL ?? "t4"} · ${thread.title.slice(0, 80)}`,
@@ -263,7 +307,7 @@ export const sweep = Effect.gen(function* () {
     yield* delivery
       .deliver({
         target: fresh,
-        text: stallNote(minutes),
+        text: stallNote(silent),
         force: true,
         createdBy: "system",
         creationSource: "server",
@@ -272,6 +316,7 @@ export const sweep = Effect.gen(function* () {
     yield* Effect.logInfo("t4: stalled turn interrupted and restarted", {
       threadId: shortId(thread.id),
       minutes,
+      hungT3Tools,
     });
   }
 }).pipe(Effect.ignoreCause({ log: true }));

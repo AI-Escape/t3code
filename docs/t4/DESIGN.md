@@ -165,12 +165,12 @@ newline; selecting the message copies it back as a `copy` fence.
 | Wake delivery            | `tick_wakes`                  | T3's `Scheduler`.                                                                                                                                                                                                                                                                                                                                                                 |
 | Settle cancel rule       | `tick_settles`                | On message dispatch.                                                                                                                                                                                                                                                                                                                                                              |
 | Release-manager model    | `deliver` (`RM_MODEL`)        | Every turn delivered to a release manager by these tools runs on `releaseManager.model` within its provider.                                                                                                                                                                                                                                                                      |
-| Stall recovery           | `tick_stalled_turns`          | 15 min silence (no output, no tool call executing, not waiting on the user) → interrupt + restart note; a second stall within 6 h → stop + push.                                                                                                                                                                                                                                  |
+| Stall recovery           | `tick_stalled_turns`          | 15 min silence (no output, no tool call executing, not waiting on the user) → interrupt + restart note; a second stall within 6 h → stop + push. A T3 tool still running then has hung (AI-865): PR tools and the worktree handoff answer within 2 min, and one that may run longer is in `UNLIMITED_T3_TOOLS`.                                                                   |
 | Orphaned questions       | `tick_orphan_questions`       | Ported only where V2's own restart handling of pending requests doesn't already cover it (verified first).                                                                                                                                                                                                                                                                        |
 | Interrupted background   | `tick_interrupted_background` | Same: V2 already reports background work killed by a restart; ours fills gaps only.                                                                                                                                                                                                                                                                                               |
 | Unstarted runs           | (new, AI-88)                  | A run a restart catches before Claude took its prompt (no provider turn) gets `provider-runtime.continue`; it sends that run's own message again, not "continue". Upstream cancelled it and the message (a wake, a handoff) was lost.                                                                                                                                             |
 | Unread steers after Stop | (new, AI-96)                  | The Claude adapter stamps each steer with a uuid and follows Claude's `command_lifecycle` frames; a steer Claude never started when the turn is stopped or fails is `steer.updated` cancelled, and `T4UnreadSteerReactor` sends it again as the next turn (`queue_after_active`). Claude holds a steer until its running command returns, and Stop closes the CLI with the queue. |
-| Limited-thread resume    | `cmd_resume`                  | Operator action: probe one thread, then 3 at a time 60 s apart, release managers first, skipping threads already moving.                                                                                                                                                                                                                                                          |
+| Limited-thread resume    | `cmd_resume`                  | Operator action: probe one thread, then a few at a time at T3's shared pace, in the order below, skipping threads already moving.                                                                                                                                                                                                                                                 |
 
 ## 5. State
 
@@ -232,12 +232,24 @@ bearer token:
 - `POST /api/t4/threads/:id/delete` — `t4 run`'s throwaway threads
 - `POST /api/t4/launch` — launch with a preset and linked issues (the dashboard's Linear spawn)
 - `POST /api/t4/threads/:id/restore` — unarchive / unsettle / unsnooze
-- `POST /api/t4/resume-limited` — the limited-thread resume
+- `POST /api/t4/resume-limited` — the limited-thread resume. Every reply, `dryRun`
+  included, carries `order`: the ids of all open threads whose last turn failed,
+  in the order they resume, also those whose logins are still used up. The
+  dashboard sorts its own paced queue by it.
 - `POST /api/t4/threads/:id/message` — operator message
 - `GET /api/t4/threads/:id/context` — what the user typed in the thread, their
   card answers, what is open, and up to three open threads outside its launch
   family whose titles look like the same work (AI-172; read by t4's
   `t4-rules-hook` after a compaction and before a card goes up)
+
+After a usage limit only a few threads resume at a time, so one order decides who
+waits hours (`t4/limitResumeOrder.ts`; T3's own sweep, this route and the
+dashboard all use it): release managers, then threads with a word from the user
+no more than 24 hours before their stop, newest word first, then the oldest
+stop. A helper takes the place of the thread it works for. The user's last word
+is `latestUserAuthoredMessageAt`, which leaves out t4's own notes
+(`t4/t4Notes.ts`): they arrive as `createdBy: "user"`, and signing them `system`
+would reopen no task for a helper's parent and leave queued messages on hold.
 
 The t4 dashboard and reaper move to these plus V2's read routes, adapted to
 the V2 thread shape. Dashboard features are unchanged.
@@ -340,6 +352,25 @@ server, so every capture failed with "not a git repository".
 - **Moving a session to a box** brings the checkpoints of the threads in that worktree in
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
+
+## A helper that a usage limit stops (AI-856)
+
+T3 resumes most limit stops within minutes, on another account. The parent was told `failed` one second
+after the stop and started the same work again, so both were paid for.
+
+- **The parent waits at most 5 minutes.** When T3 resumes the helper within that time, the task stays
+  open and the resumed run continues it: the parent gets one result. The wait has to end, because a
+  helper's task is the only word its parent gets.
+- **One rule says whether T3 resumes a thread** (`automaticLimitResume`), for the parent's wait, for
+  auto-settle and for the settlement sweep. A second answer to that question would leave a parent
+  waiting for a resume that another part of T3 does not plan.
+- **The timer is in memory; the wait is not.** It counts from the saved end of the run, so a restart
+  only sets the timer again. A resume that is called off (stopped, settled, automatic resume switched
+  off) writes no run update, so the orchestrator listens for those events while a helper is held.
+- **A longer stop is told at once, with T3's own resume time.** The provider's line ("resets Jan 2,
+  12pm") is the reset of one account, and a parent that read it planned around the wrong time.
+- **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
+  helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
 
 ## How T3 stops (AI-834)
 

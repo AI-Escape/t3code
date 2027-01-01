@@ -19,6 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 import type * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type * as Project from "../project/ProjectService.ts";
 import { isThreadProviderBlocked, limitStillOn } from "./limitCapacity.ts";
+import { formatPacificTime } from "./pacificTime.ts";
 import { readRmModelAnswer } from "./rmModelAnswer.ts";
 import {
   describeModel,
@@ -260,29 +261,6 @@ const collectActionableWork = (
 };
 
 const serializeBlockedState = (state: BlockedReleaseManagerState): string => JSON.stringify(state);
-
-const pacificDateKey = (ms: number): string =>
-  new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(ms);
-
-/** Format an ISO timestamp in Pacific time with `PT` (omitting date when same PT calendar day). */
-const formatPacificTime = (isoOrMs: string | number | null, nowMs: number): string | null => {
-  const ms = typeof isoOrMs === "number" ? isoOrMs : isoOrMs ? Date.parse(isoOrMs) : NaN;
-  if (!Number.isFinite(ms)) return null;
-  const sameDay = pacificDateKey(ms) === pacificDateKey(nowMs);
-  const formatted = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/Los_Angeles",
-    ...(sameDay ? {} : { month: "short", day: "numeric" }),
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  }).format(ms);
-  return `${formatted} PT`;
-};
 
 const stoppedOn = (rm: Shell) => ({
   runId: rm.latestRunId,

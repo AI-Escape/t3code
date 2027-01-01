@@ -19,8 +19,10 @@ export const PRE_ASK_SEND_GAP_MS = 2 * 60_000;
 
 export type BriefStatus = "pending" | "interrupted" | "ready";
 
+export const BRIEF_RESUME_MESSAGE_PREFIX = "t4:brief-resume:";
+
 export const briefResumeMessagePrefix = (requestId: string): string =>
-  `t4:brief-resume:${requestId}:`;
+  `${BRIEF_RESUME_MESSAGE_PREFIX}${requestId}:`;
 
 /** The paragraph of a restart note that asks for the open card's brief; only then is the answer one. */
 export const OPEN_CARD_BRIEF_NOTE =
