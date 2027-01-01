@@ -12246,10 +12246,18 @@ if (id === "i-camel") {
             reason: "private_pull_failed",
           });
           expect(calls("start", "box-818-failing")).toBe(1);
+          for (const [failures, waitMinutes] of [10, 20, 40, 60].entries()) {
+            yield* TestClock.adjust(`${waitMinutes - 1} minutes`);
+            expect((yield* mgr.hibernateBox("box-818-failing")).ok).toBe(false);
+            expect(calls("start", "box-818-failing")).toBe(failures + 1);
+            yield* TestClock.adjust("1 minute");
+            expect((yield* mgr.hibernateBox("box-818-failing")).ok).toBe(false);
+            expect(calls("start", "box-818-failing")).toBe(failures + 2);
+          }
           failing.state.failFsReadPaths.clear();
-          yield* TestClock.adjust("10 minutes");
+          yield* TestClock.adjust("60 minutes");
           expect(yield* mgr.hibernateBox("box-818-failing")).toEqual({ ok: true });
-          expect(calls("start", "box-818-failing")).toBe(2);
+          expect(calls("start", "box-818-failing")).toBe(6);
           expect(NodeFS.existsSync(NodePath.join(privRoot, "AI-818/blocked.json"))).toBe(true);
 
           // A message to a box that is being copied gets the running machine, not a stop and start.
@@ -12271,6 +12279,17 @@ if (id === "i-camel") {
             reason: "private_pull_failed",
           });
           expect(wanted.state.fsReadCalls.length).toBeLessThan(200);
+          expect(calls("stop", "box-818-wanted")).toBe(0);
+          expect(calls("terminate", "box-818-wanted")).toBe(0);
+
+          // The same when the thread had just settled and its running box was being deleted.
+          wanted.state.fsReadCalls.length = 0;
+          const terminating = yield* Effect.forkChild(mgr.terminateBox("box-818-wanted"));
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(wanted.state.fsReadCalls.length).toBeGreaterThan(0)),
+          );
+          expect((yield* mgr.ensureBoxReady("box-818-wanted")).box.state).toBe("running");
+          expect(yield* Fiber.join(terminating)).toEqual({ ok: false, reason: "waking" });
           expect(calls("stop", "box-818-wanted")).toBe(0);
           expect(calls("terminate", "box-818-wanted")).toBe(0);
         }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));

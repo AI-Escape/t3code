@@ -583,8 +583,9 @@ async function pullLargePrivateFile(input: {
       ) {
         throw new Error(`changed while copying (${rel})`);
       }
-      await handle.write(chunk.bytes, 0, chunk.bytes.byteLength, offset);
-      offset += chunk.bytes.byteLength;
+      const { bytesWritten } = await handle.write(chunk.bytes, 0, chunk.bytes.byteLength, offset);
+      // A nearly full disk can take part of a range: ask for the rest again.
+      offset += bytesWritten;
     }
     await handle.chmod(privateFileMode(input.mode));
     await handle.utimes(input.mtimeMs / 1000, input.mtimeMs / 1000);

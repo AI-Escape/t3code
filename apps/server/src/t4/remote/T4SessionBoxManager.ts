@@ -7380,7 +7380,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   : null;
 
               if (failure === null) {
-                const pullRes = yield* pullPrivateTreeFromBox(box, target);
+                const pullRes = yield* pullPrivateTreeFromBox(box, target, {
+                  shouldYield: () => (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0,
+                });
+                if (!pullRes.ok && pullRes.reason === PRIVATE_PULL_YIELDED) {
+                  // A thread wrote to this box meanwhile: leave it running for that thread.
+                  return { ok: false, reason: "waking" } as const;
+                }
                 if (pullRes.ok) {
                   const verifiedAt = yield* nowIso;
                   yield* withBoxMetaLock(
