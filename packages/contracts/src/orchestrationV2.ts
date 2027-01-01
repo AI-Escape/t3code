@@ -1494,6 +1494,11 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
       coverage: Schema.String,
       omittedItems: NonNegativeInt,
       omittedItemIds: Schema.optional(Schema.Array(TurnItemId)),
+      /**
+       * t4 fork (AI-872): per run of this thread, `[run ordinal, last left-out item ordinal]`.
+       * Records with it list only the newest left-out IDs; older records list every ID.
+       */
+      omittedThrough: Schema.optional(Schema.Array(Schema.Tuple([NonNegativeInt, NonNegativeInt]))),
     }),
   ),
   delivery: Schema.optional(
@@ -3760,7 +3765,12 @@ export const OrchestrationV2Command = Schema.Union([
     /** Queue the next run in the same commit as the workspace change. */
     continuation: Schema.optional(
       Schema.Union([
-        Schema.Struct({ messageId: MessageId, text: Schema.String }),
+        Schema.Struct({
+          messageId: MessageId,
+          text: Schema.String,
+          // t4 fork (AI-874): the run that asked. Its Stop, or a newer run, outranks the prompt.
+          requestedByRunId: Schema.optional(RunId),
+        }),
         Schema.Struct({ messageId: MessageId, resumeRunId: RunId }),
       ]),
     ),

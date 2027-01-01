@@ -37,6 +37,7 @@ import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ServerConfig from "../../config.ts";
 import * as LaunchProcess from "../launchProcess.ts";
 import { OutsideEffectLane } from "../outsideEffectLane.ts";
+import { restartQuestionNote } from "../questionsAsMessages.ts";
 import { hasBlockingRuntimeRequest, isRunning, isSettled, isSnoozed } from "../T4Threads.ts";
 
 import {
@@ -111,6 +112,7 @@ import {
   type PreviewRoute,
 } from "./sessionBoxPreviewPorts.ts";
 import {
+  DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES,
   exportLocalWorktreeSnapshot,
   isT4LocalSnapshotError,
   isT4LocalSnapshotTooLargeError,
@@ -481,6 +483,7 @@ export type SpotReclaimResumeThreadShell = Pick<
   | "latestRunStartedAt"
   | "latestRunCompletedAt"
   | "latestRunStopRequested"
+  | "pendingRuntimeRequest"
   | "updatedAt"
 >;
 
@@ -696,12 +699,11 @@ const DEVBOX_JOB_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const DEVBOX_JOB_FETCH_CHUNK_BYTES = 64 * 1024;
 const DEVBOX_JOB_MAX_LOG_BYTES = 4_194_304;
 const DEVBOX_JOB_MAX_CMD_ARGS = 64;
-const SPOT_RECLAIM_RESUME_NOTE =
+const spotReclaimResumeNote = (thread: SpotReclaimResumeThreadShell) =>
   "(Thread tools: AWS Spot reclaimed the previous Session Box mid-turn, so your session is resuming " +
   "on an on-demand EC2 Session Box. Check `git status` and `git diff`, rebuild `.venv` or " +
   "`node_modules` if needed, re-run any command that was cut off, and carry on from where you left " +
-  "off. If you had asked the user a question, it is still open: don't ask again, the answer comes " +
-  "as a message.)";
+  `off.${restartQuestionNote(thread)})`;
 const DEVBOX_EXEC_TIMEOUT_MS = 360_000;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
 // Cap on one /private-sync request body, not on what is kept: larger files come with the pull.
@@ -719,6 +721,8 @@ const DEFAULT_HOME_PULL_BACKOFF_MS = 10 * 60_000;
 const MAX_HOME_PULL_BACKOFF_MS = 60 * 60_000;
 const STOPPED_HOME_PULL_CONCURRENCY = 4;
 const STOPPED_BOX_LOOKUP_INTERVAL_MS = 15 * 60_000;
+// AWS can still say "running" for some seconds after a stop, so a box is no ghost this soon.
+const JUST_STOPPED_MS = 2 * 60_000;
 // AI-844: each stop copies the box's files to this machine. The sweep and the queue share these.
 const STOP_CONCURRENCY = 8;
 // While sessions wait for a place, a box may stop after this long without work.
@@ -750,9 +754,11 @@ const PTY_CLOSE_KILL_TIMEOUT_MS = 1_000;
 const VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS = 15_000;
 const HEALTH_REBOOT_UPTIME_REGRESSION_MS = 10_000;
 const FAST_PATH_HEALTH_TIMEOUT_MS = 4_000;
-// AI-839: the same rule as `working()` in t4's defaults/bin/devbox. Docker has its own, shorter
-// limit so that the load still arrives when it hangs.
-const BOX_WORK_COMMAND = `timeout 5 docker ps --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.oneoff"}}' 2>/dev/null; echo "--- $?"; cat /proc/loadavg`;
+// AI-839: the same rule as `working()` in t4's defaults/bin/devbox and `parseJobContainers` in its
+// session-agent/host-probes.ts. Docker has its own, shorter limit so that the load still arrives when
+// it hangs. Compose puts its project label on the images it builds, so a `docker run` job carries that
+// too: only `oneoff=False` marks a stack's own service.
+const BOX_WORK_COMMAND = `timeout 5 docker ps --format '{{.Names}}|{{.Label "com.docker.compose.oneoff"}}' 2>/dev/null; echo "--- $?"; cat /proc/loadavg`;
 const BOX_WORK_TIMEOUT_MS = 10_000;
 const BOX_BUSY_LOAD = 0.6;
 const BOX_KEPT_LOG_INTERVAL_MS = 60 * 60_000;
@@ -766,8 +772,8 @@ function sessionBoxWorkReason(answer: string) {
     .slice(0, end.index)
     .split("\n")
     .flatMap((line) => {
-      const [name, project, oneoff] = line.split("|");
-      return name && (!project || oneoff === "True") ? [name] : [];
+      const [name, oneoff] = line.split("|");
+      return name && oneoff !== "False" ? [name] : [];
     });
   if (jobs.length > 0) return `job_running:${jobs.slice(0, 3).join(",")}` as const;
   if (Number(load) >= BOX_BUSY_LOAD) return `busy:${load}` as const;
@@ -6798,6 +6804,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return null;
   };
 
+  /**
+   * Whether a snapshot refused for the worktree's size would pass that limit now (AI-835). The error
+   * holds the size and the limit of that try. A refusal for the packed size names a size within its
+   * limit, and another try cannot change that.
+   */
+  const fitsSnapshotLimitNow = (error: string | null): boolean => {
+    const refusal = /^snapshot_too_large: (\d+) > (\d+)/.exec(error ?? "");
+    if (refusal === null) return false;
+    const totalBytes = Number(refusal[1]);
+    return totalBytes > Number(refusal[2]) && totalBytes <= getConfig().maxSnapshotBytes;
+  };
+
   type SnapshotSafety = { readonly safe: true } | { readonly safe: false; readonly reason: string };
 
   /** What a box's row alone says about its snapshot. */
@@ -7228,6 +7246,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const target = buildTarget(box);
       let homeFoldersCopiedOnStop = false;
       let homePullFailed = false;
+      let sentFiles = false;
       if (target !== null) {
         if (!opts?.force) {
           const health = yield* Effect.tryPromise({
@@ -7280,7 +7299,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
 
         // Export fail-closed snapshot BEFORE stopping EC2.
-        yield* exportAndVerifySnapshot(
+        const exported = yield* exportAndVerifySnapshot(
           box,
           target,
           opts?.isThreadActive !== undefined ? { isThreadActive: opts.isThreadActive } : undefined,
@@ -7305,6 +7324,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             : () => (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0,
         });
         homeFoldersCopiedOnStop = pullRes.ok;
+        sentFiles = exported.ok || exported.tooLarge || pullRes.ok;
         if (!pullRes.ok) {
           homePullFailed = true;
           yield* Effect.logWarning("t4 session box pre-stop home folder copy failed", {
@@ -7349,7 +7369,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (postHealth !== null && postHealth.activeProcs > 0) {
             return { ok: false, reason: "activity_during_export" } as const;
           }
-          const work = postHealth !== null ? yield* askBoxWork(box, target) : null;
+          // A busy T3 can miss the health answer of a box that is there.
+          const work = postHealth !== null || sentFiles ? yield* askBoxWork(box, target) : null;
           if (work !== null) return { ok: false, reason: work } as const;
         }
       }
@@ -8297,6 +8318,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   if (ec2State === "stopped") awsSaidStoppedAtMs.set(fresh.boxId, nowMs);
                   return { kind: "none" as const };
                 }
+                if (nowMs - Date.parse(fresh.stoppedAt ?? fresh.updatedAt) < JUST_STOPPED_MS) {
+                  return { kind: "none" as const };
+                }
                 yield* Effect.logWarning(
                   "t4 session box reap detected ghost-running EC2 instance for stopped box",
                   {
@@ -8401,11 +8425,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             });
             return;
           }
-          // Another try cannot make an oversized worktree smaller, so that one waits for its thread.
+          // Another try cannot make an oversized worktree smaller, so that one waits for its thread,
+          // unless it was refused under a smaller limit.
           if (
             !snapshotSafety.safe &&
             box.instanceId !== null &&
-            snapshotSafety.reason !== "snapshot_too_large"
+            (snapshotSafety.reason !== "snapshot_too_large" || fitsSnapshotLimitNow(box.error))
           ) {
             if (!isHomePullBackedOff(box.boxId, nowMs)) {
               fullStarts.push({ boxId: box.boxId });
@@ -12149,7 +12174,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ? NodePath.basename(NodePath.resolve(input.project.workspaceRoot))
             : null) ||
           null;
-        const maxBytes = input.maxBytes ?? cfg.maxSnapshotBytes;
+        const maxBytes =
+          input.maxBytes ?? Math.min(cfg.maxSnapshotBytes, DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES);
 
         const exportOutcome = yield* Effect.tryPromise({
           try: () =>
@@ -12862,7 +12888,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 const delivered = yield* sweepOptions
                   .deliver({
                     target: shell,
-                    text: SPOT_RECLAIM_RESUME_NOTE,
+                    text: spotReclaimResumeNote(shell),
                     force: true,
                     createdBy: "system",
                     creationSource: "server",

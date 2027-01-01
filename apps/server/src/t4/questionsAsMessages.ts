@@ -1,3 +1,8 @@
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+
+import { pacific } from "./pacificTime.ts";
+
 /**
  * t4 fork: with summarized thinking, Claude's prose between tool calls can reach the user only as a
  * summary; just a turn's final text is verbatim. With `T4_CLAUDE_QUESTIONS_AS_MESSAGES=1`,
@@ -29,6 +34,30 @@ export const QUESTION_HELD_NOTE =
   "answer will arrive as your next message. If the turn is cut off first (a restart, a usage " +
   "limit), the card is lost: when you carry on, it is not open, so ask it again. " +
   END_WITH_BRIEF;
+
+/**
+ * What a restart note says about the user's open questions (AI-875). A cut turn can take its
+ * question with it, so this goes by the thread as read after the cut: null when that read failed,
+ * and a pending approval can hide a question behind it, so neither says anything.
+ */
+export const restartQuestionNote = (
+  thread: Pick<OrchestrationV2ThreadShell, "pendingRuntimeRequest"> | null,
+): string => {
+  if (thread === null) return "";
+  const pending = thread.pendingRuntimeRequest;
+  if (pending === null) {
+    return (
+      " No question of yours to the user is open. If you asked one and see no answer to it, it was " +
+      "lost: ask it again."
+    );
+  }
+  if (pending.kind !== "user_input") return "";
+  return (
+    ` What you asked the user at ${pacific(DateTime.toEpochMillis(pending.createdAt))} is still ` +
+    "open: don't ask it again, the answer comes as a message. If you asked anything after that and " +
+    "see no answer to it, it was lost: ask it again."
+  );
+};
 
 /**
  * Upstream names a question's subject as a use of send_to_user; with message-mode questions the

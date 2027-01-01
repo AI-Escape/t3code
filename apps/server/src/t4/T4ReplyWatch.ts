@@ -30,6 +30,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4Store from "./T4Store.ts";
+import { pacific } from "./pacificTime.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
 // t4 fork (AI-770): never execute local reply watch commands inside a remote Session Box worktreePath.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
@@ -205,15 +206,6 @@ export class T4ReplyWatchError extends Schema.TaggedError<T4ReplyWatchError>()(
     notFound: Schema.optional(Schema.Boolean),
   },
 ) {}
-
-const PACIFIC = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/Los_Angeles",
-  weekday: "short",
-  hour: "numeric",
-  minute: "2-digit",
-});
-/** "Mon 2:40 PM PT" - the user reads these notes, and the user reads Pacific (AI-142). */
-export const pacific = (ms: number) => `${PACIFIC.format(ms)} PT`;
 
 /** "90s", "5m", "1h", "2d" (or a bare number of minutes) to milliseconds. */
 export const parseDuration = (text: string): number | null => {

@@ -330,7 +330,7 @@ describe("the queue for a Session Box (AI-844)", () => {
             rows: 24,
             env: {},
           });
-          agents.get("box-job")!.state.work = { containers: ["usa6316||"] };
+          agents.get("box-job")!.state.work = { containers: [{ name: "usa6316" }] };
           // The agent of a finished turn is still open on three of them.
           const openAgents = new Map(
             yield* Effect.forEach(["box-turn", "box-job", "box-agent"], (boxId) =>
@@ -562,6 +562,58 @@ describe("the queue for a Session Box (AI-844)", () => {
               "describe box-off-07",
               "stop box-off-07",
             ]);
+          }),
+      );
+    },
+  );
+
+  it.effect.each([
+    { stoppedBy: "t4", lookup: "describeAll" },
+    { stoppedBy: "the box itself", lookup: "describe" },
+  ] as const)(
+    "a box just stopped by $stoppedBy is no ghost while AWS still says running ($lookup)",
+    ({ stoppedBy, lookup }) => {
+      const machine = { state: "running", privateIp: "127.0.0.1" };
+      return withWorld(
+        {
+          maxRunning: 10,
+          boxes: ["box-off"],
+          driver: (aws) => ({
+            describe: async () => {
+              aws.push("ask");
+              return machine;
+            },
+            ...(lookup === "describeAll"
+              ? {
+                  describeAll: async () => {
+                    aws.push("ask");
+                    return new Map([["i-box-off", machine]]);
+                  },
+                }
+              : {}),
+          }),
+        },
+        (world) =>
+          Effect.gen(function* () {
+            yield* world.addBox("box-off", running("box-off"));
+            yield* stoppedBy === "t4"
+              ? world.mgr.stopBox("box-off", { force: true })
+              : world.mgr.recordBoxEvent({ boxId: "box-off", event: "idle_poweroff" });
+            const pass = Effect.fnUntraced(function* (msAfterStop: number) {
+              world.aws.length = 0;
+              const result = yield* world.mgr.reap({ nowMs: NOW_MS + msAfterStop });
+              return { caught: [...result.stopped, ...result.hibernated], aws: [...world.aws] };
+            });
+
+            for (const msAfterStop of [-1_000, 2_000, 119_999]) {
+              assert.deepEqual(yield* pass(msAfterStop), { caught: [], aws: ["ask"] });
+              assert.equal(yield* world.stateOf("box-off"), "stopped");
+            }
+            // t4's own stop saved everything, so that disk can go. The other may hold unsaved work.
+            assert.deepEqual(yield* pass(120_000), {
+              caught: ["box-off"],
+              aws: ["ask", stoppedBy === "t4" ? "terminate box-off" : "stop box-off"],
+            });
           }),
       );
     },

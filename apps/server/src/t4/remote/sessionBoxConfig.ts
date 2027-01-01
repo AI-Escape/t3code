@@ -81,7 +81,11 @@ const DEFAULT_IDLE_MINUTES = 10;
 const DEFAULT_DELETE_STOPPED_HOURS = 4;
 const DEFAULT_SNAPSHOT_RETENTION_DAYS = 30;
 const DEFAULT_MAX_RUNNING = 150;
-const DEFAULT_MAX_SNAPSHOT_BYTES = 524_288_000; // 500 MiB
+/**
+ * The worktree's size before packing: 2 GiB, the most the dashboard's setting allows. A separate
+ * limit on the packed answer protects T3's memory, and 610 MB of build output packs to 109 MB.
+ */
+const DEFAULT_MAX_SNAPSHOT_BYTES = 2_147_483_648;
 const DEFAULT_DEVBOX_BIN = "/defaults/bin/devbox";
 const DEFAULT_WORKTREES_DIR = "/t3/worktrees";
 

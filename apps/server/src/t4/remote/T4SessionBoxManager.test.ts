@@ -327,6 +327,7 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         T4_SESSION_BOX_DEVBOX_CONFIG: NodePath.join(tmp, "missing.json"),
       });
       expect(offCfg.enabled).toBe(false);
+      expect(offCfg.maxSnapshotBytes).toBe(2_147_483_648);
       expect(
         isProjectOptedIn(offCfg, { id: "p1", title: "usa-rs", workspaceRoot: "/srv/Code/usa-rs" }),
       ).toBe(false);
@@ -2201,13 +2202,26 @@ if (op === "launch") {
           const quietSince = (yield* box)?.lastActiveAt;
           yield* TestClock.adjust("10 minutes");
 
-          const stack = "app-db-1|app|False";
+          // As Docker reports them. `docker compose build` puts the first three on the image itself.
+          const built = {
+            "com.docker.compose.project": "app",
+            "com.docker.compose.service": "web",
+            "com.docker.compose.version": "5.8.1",
+          };
+          const stack = {
+            name: "app-web-1",
+            labels: { ...built, "com.docker.compose.oneoff": "False" },
+          };
+          const composeRun = {
+            name: "app-web-run-1",
+            labels: { ...built, "com.docker.compose.oneoff": "True" },
+          };
           const cases: ReadonlyArray<readonly [StartedMockSessionAgent["state"]["work"], string]> =
             [
-              [{ containers: [stack, "usa6316||"] }, "job_running:usa6316"],
-              [{ containers: [stack, "usa6316||"] }, "job_running:usa6316"],
-              [{ containers: ["app-web-run-1|app|True"] }, "job_running:app-web-run-1"],
-              [{ containers: ["a||", "b||", "c||", "d||"] }, "job_running:a,b,c"],
+              [{ containers: [stack, { name: "usa6316", labels: built }] }, "job_running:usa6316"],
+              [{ containers: [stack, { name: "usa6316" }] }, "job_running:usa6316"],
+              [{ containers: [stack, composeRun] }, "job_running:app-web-run-1"],
+              [{ containers: ["a", "b", "c", "d"].map((name) => ({ name })) }, "job_running:a,b,c"],
               [{ load5: 0.6 }, "busy:0.60"],
               [{ dockerExit: 124 }, "work_unknown"],
               [{ failure: "cut" }, "work_unknown"],
@@ -2253,8 +2267,20 @@ if (op === "launch") {
           expect(awsStops()).toBe(0);
         }),
       (agent) => {
-        agent.state.work = { containers: ["late||"] };
+        agent.state.work = { containers: [{ name: "late" }] };
       },
+    ),
+  );
+
+  it.effect("asks a box that sends its files although its health check failed (AI-839)", () =>
+    withIdleBox(({ agent, sweepAfterMinute, awsStops }) =>
+      Effect.gen(function* () {
+        agent.state.work = { containers: [{ name: "usa6316" }] };
+        agent.state.failHealth = true;
+        yield* TestClock.adjust("10 minutes");
+        expect(yield* sweepAfterMinute).toEqual({ stopped: [], reason: "job_running:usa6316" });
+        expect(awsStops()).toBe(0);
+      }),
     ),
   );
 
@@ -2263,7 +2289,7 @@ if (op === "launch") {
     (name) =>
       withIdleBox(({ agent, mgr, sweepAfterMinute, awsStops }) =>
         Effect.gen(function* () {
-          agent.state.work = { containers: ["usa6316||"] };
+          agent.state.work = { containers: [{ name: "usa6316" }] };
           yield* TestClock.adjust("10 minutes");
           if (name === "a forced stop") {
             expect(yield* mgr.stopBox("box-job", { force: true })).toEqual({ ok: true });
@@ -5119,11 +5145,25 @@ if (op === "launch") {
           kind: "monitor" as const,
           awaited: true as const,
         };
-        for (const [pendingBackgroundTasks, active] of [
-          [[pullRequestWatch], false],
-          [[pullRequestWatch, ...bgTaskShell.pendingBackgroundTasks!], true],
+        const review = {
+          taskId: "node:delegated-task:review",
+          kind: "subagent" as const,
+          childThreadId: ThreadId.make("t-review"),
+        };
+        for (const [pendingBackgroundTasks, runningSubagentCount, active] of [
+          [[pullRequestWatch], 0, false],
+          [[pullRequestWatch, ...bgTaskShell.pendingBackgroundTasks!], 0, true],
+          // AI-835: a review stays pending until this thread reads it, also after it ended.
+          [[review], 1, true],
+          [[review], 0, false],
         ] as const) {
-          expect(isSessionBoxThreadActive({ ...bgTaskShell, pendingBackgroundTasks })).toBe(active);
+          expect(
+            isSessionBoxThreadActive({
+              ...bgTaskShell,
+              pendingBackgroundTasks,
+              runningSubagentCount,
+            }),
+          ).toBe(active);
         }
         expect(isSessionBoxThreadActive(shells.get("t-subagent")!)).toBe(true);
         expect(isSessionBoxThreadActive(shells.get("t-running")!)).toBe(true);
@@ -6094,6 +6134,7 @@ if (op === "launch") {
 
         for (const boxId of [
           "box-spot-fail",
+          "box-spot-asked",
           "box-spot-clean",
           "box-spot-idle",
           "box-spot-stale",
@@ -6119,6 +6160,7 @@ if (op === "launch") {
           latestRunStartedAt: DateTime.makeUnsafe(BASE_TIME_MS - 25_000),
           latestRunCompletedAt: null,
           latestRunStopRequested: false,
+          pendingRuntimeRequest: null,
           updatedAt: DateTime.makeUnsafe(BASE_TIME_MS - 10_000),
           ...overrides,
         });
@@ -6130,6 +6172,7 @@ if (op === "launch") {
 
           const activeSet = new Set<string>([
             "t-spot-fail",
+            "t-spot-asked",
             "t-spot-clean",
             "t-spot-stale",
             "t-spot-newer",
@@ -6138,6 +6181,7 @@ if (op === "launch") {
 
           for (const [boxId, threadId, attached] of [
             ["box-spot-fail", "t-spot-fail", ["t-spot-child-idle"]],
+            ["box-spot-asked", "t-spot-asked", []],
             ["box-spot-clean", "t-spot-clean", []],
             ["box-spot-idle", "t-spot-idle", []],
             ["box-spot-stale", "t-spot-stale", []],
@@ -6198,6 +6242,7 @@ if (op === "launch") {
 
           const shells = new Map<string, T4SessionBoxManager.SpotReclaimResumeThreadShell>([
             ["t-spot-fail", makeShell("t-spot-fail")],
+            ["t-spot-asked", makeShell("t-spot-asked")],
             ["t-spot-clean", makeShell("t-spot-clean")],
             ["t-spot-stale", makeShell("t-spot-stale")],
             ["t-spot-newer", makeShell("t-spot-newer")],
@@ -6237,6 +6282,7 @@ if (op === "launch") {
           expect(tick1.cleared).toEqual([]);
           expect(tick1.pruned).toEqual([]);
           expect(tick1.pending.toSorted()).toEqual([
+            "t-spot-asked",
             "t-spot-clean",
             "t-spot-fail",
             "t-spot-newer",
@@ -6245,19 +6291,33 @@ if (op === "launch") {
           expect(lookedUp).not.toContain("t-spot-idle");
           expect(delivered).toHaveLength(0);
 
-          // Tick 2 (+30s): fail resumes once (cleared before deliver); clean completion and newer failed turn clear with zero delivery.
+          // Tick 2 (+30s): fail and asked resume once (cleared before deliver); clean completion and newer failed turn clear with zero delivery.
           yield* TestClock.adjust("15 seconds");
           const nowT30 = yield* Clock.currentTimeMillis;
-          shells.set(
-            "t-spot-fail",
-            makeShell("t-spot-fail", {
-              status: "failed",
-              activeRunId: null,
-              latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
-              latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 2_000),
-              updatedAt: DateTime.makeUnsafe(nowT30 - 2_000),
-            }),
-          );
+          for (const [id, pendingRuntimeRequest] of [
+            ["t-spot-fail", null],
+            [
+              "t-spot-asked",
+              {
+                id: RuntimeRequestId.make("req-card"),
+                kind: "user_input",
+                createdAt: DateTime.makeUnsafe(BASE_TIME_MS - 20_000),
+                blocking: false,
+              },
+            ],
+          ] as const) {
+            shells.set(
+              id,
+              makeShell(id, {
+                status: "failed",
+                activeRunId: null,
+                latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 30_000),
+                latestRunCompletedAt: DateTime.makeUnsafe(nowT30 - 2_000),
+                pendingRuntimeRequest,
+                updatedAt: DateTime.makeUnsafe(nowT30 - 2_000),
+              }),
+            );
+          }
           shells.set(
             "t-spot-clean",
             makeShell("t-spot-clean", {
@@ -6280,15 +6340,20 @@ if (op === "launch") {
           );
 
           const tick2 = yield* runSweep();
-          expect(tick2.resumed).toEqual(["t-spot-fail"]);
+          expect(tick2.resumed.toSorted()).toEqual(["t-spot-asked", "t-spot-fail"]);
           expect(tick2.cleared.toSorted()).toEqual(["t-spot-clean", "t-spot-newer"]);
           expect(tick2.pending).toEqual(["t-spot-stale"]);
-          expect(delivered).toHaveLength(1);
-          expect(delivered[0]?.threadId).toBe("t-spot-fail");
-          expect(delivered[0]?.clearedBeforeDeliver).toBe(true);
-          expect(delivered[0]?.text).toContain("Spot");
-          expect(delivered[0]?.text).toContain("on-demand");
-          expect(delivered[0]?.text).toContain("git status");
+          expect(delivered).toHaveLength(2);
+          for (const { clearedBeforeDeliver, text } of delivered) {
+            expect(clearedBeforeDeliver).toBe(true);
+            expect(text).toContain("Spot");
+            expect(text).toContain("on-demand");
+            expect(text).toContain("git status");
+          }
+          // AI-875: a question lost with the turn is asked again, an open one is not.
+          const textFor = (id: string) => delivered.find((sent) => sent.threadId === id)?.text;
+          expect(textFor("t-spot-fail")).toContain("No question of yours to the user is open");
+          expect(textFor("t-spot-asked")).toContain("is still open: don't ask it again");
 
           // Tick 3 (+10m1s from BASE_TIME_MS): stale entry pruned with zero delivery.
           yield* TestClock.adjust("10 minutes");
@@ -6297,7 +6362,7 @@ if (op === "launch") {
           expect(tick3.pruned).toEqual(["t-spot-stale"]);
           expect(tick3.resumed).toEqual([]);
           expect(lookedUp).toEqual([]);
-          expect(delivered).toHaveLength(1);
+          expect(delivered).toHaveLength(2);
 
           // Tick 4: fast-returns immediately with zero shell lookups.
           const tick4 = yield* runSweep();
@@ -8199,6 +8264,7 @@ if (op === "launch") {
           // 3. Reap catches ghost-running persistent Spot auto-restart while DB says stopped:
           //    (a) Unsafe snapshot (spot_reclaim_snapshot_failed) -> calls awsDriver.stop, keeps EBS & instanceId.
           describeStateByInstance.set("i-sir-mig", "running");
+          yield* TestClock.adjust("2 minutes");
           const reapGhostUnsafe = yield* mgr.reap();
           expect(reapGhostUnsafe.stopped).toContain("box-spot-mig");
           expect(reapGhostUnsafe.hibernated).not.toContain("box-spot-mig");
@@ -8292,6 +8358,7 @@ if (op === "launch") {
               updatedAt: nowT,
             }),
           );
+          yield* TestClock.adjust("2 minutes");
           const reapGhostSafe = yield* mgr.reap();
           expect(reapGhostSafe.hibernated).toContain("box-ghost-safe");
           const afterGhostSafe = yield* store.getByBoxId("box-ghost-safe");
@@ -10065,6 +10132,7 @@ if (id === "i-camel") {
             lifecycle: "spot",
             spotRequestId: "sir-unsynced",
           });
+          yield* TestClock.adjust("2 minutes");
           const reapGhost = yield* mgr.reap();
           expect(reapGhost.stopped).toContain("box-spot-unsynced");
           expect(reapGhost.hibernated).not.toContain("box-spot-unsynced");
@@ -13537,7 +13605,7 @@ if (id === "i-camel") {
         `import { createHash } from "node:crypto";
          export const exportSnapshot = (config, request) => {
            if (!config.homeDir || config.fsOps.allowedRoots[0] !== "/t3/worktrees") throw new Error("config");
-           if (request.threadId === "t-835-large") {
+           if (request.threadId === "t-835-large" && 600_000_000 > request.maxBytes) {
              const body = { error: "snapshot_too_large", totalBytes: 600_000_000, maxBytes: request.maxBytes, offenders: [] };
              throw Object.assign(new Error("snapshot_too_large"), { status: 413, body });
            }
@@ -13702,6 +13770,36 @@ if (id === "i-camel") {
             error: null,
           });
         }),
+      ),
+  );
+
+  it.effect.each([
+    { refused: "600000000 > 524288000", limit: 2_147_483_648, retried: true },
+    { refused: "600000000 > 524288000", limit: 524_288_000, retried: false },
+    // Refused for its packed size: the worktree itself was within the limit.
+    { refused: "600000000 > 2147483648", limit: 2_147_483_648, retried: false },
+  ])(
+    "a stopped box refused with $refused is tried again under a limit of $limit: $retried (AI-835)",
+    ({ refused, limit, retried }) =>
+      withPrivateHeavyBox(
+        ({ row, calls, missingOnMserv }) =>
+          Effect.gen(function* () {
+            const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+            const error = `snapshot_too_large: ${refused} (.timing/dist/index.js.map (21MB))`;
+            yield* store.upsertBox(
+              row({ ...stoppedAfterFailedCopy, threadId: "t-835-large", error }),
+            );
+            yield* TestClock.adjust("5 hours");
+            yield* sweepAndWait;
+            expect([calls("start"), calls("terminate")]).toEqual(retried ? [1, 1] : [0, 0]);
+            if (retried) expect(missingOnMserv()).toEqual([]);
+            expect(yield* store.getByBoxId("box-835")).toMatchObject(
+              retried
+                ? { state: "hibernated", instanceId: null, error: null }
+                : { state: "stopped", instanceId: "i-835", error },
+            );
+          }),
+        { config: { maxSnapshotBytes: limit } },
       ),
   );
 
