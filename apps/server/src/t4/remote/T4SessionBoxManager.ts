@@ -753,9 +753,11 @@ const PTY_CLOSE_KILL_TIMEOUT_MS = 1_000;
 const VERIFIED_BOOTSTRAP_FAST_PATH_TTL_MS = 15_000;
 const HEALTH_REBOOT_UPTIME_REGRESSION_MS = 10_000;
 const FAST_PATH_HEALTH_TIMEOUT_MS = 4_000;
-// AI-839: the same rule as `working()` in t4's defaults/bin/devbox. Docker has its own, shorter
-// limit so that the load still arrives when it hangs.
-const BOX_WORK_COMMAND = `timeout 5 docker ps --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.oneoff"}}' 2>/dev/null; echo "--- $?"; cat /proc/loadavg`;
+// AI-839: the same rule as `working()` in t4's defaults/bin/devbox and `parseJobContainers` in its
+// session-agent/host-probes.ts. Docker has its own, shorter limit so that the load still arrives when
+// it hangs. Compose puts its project label on the images it builds, so a `docker run` job carries that
+// too: only `oneoff=False` marks a stack's own service.
+const BOX_WORK_COMMAND = `timeout 5 docker ps --format '{{.Names}}|{{.Label "com.docker.compose.oneoff"}}' 2>/dev/null; echo "--- $?"; cat /proc/loadavg`;
 const BOX_WORK_TIMEOUT_MS = 10_000;
 const BOX_BUSY_LOAD = 0.6;
 const BOX_KEPT_LOG_INTERVAL_MS = 60 * 60_000;
@@ -769,8 +771,8 @@ function sessionBoxWorkReason(answer: string) {
     .slice(0, end.index)
     .split("\n")
     .flatMap((line) => {
-      const [name, project, oneoff] = line.split("|");
-      return name && (!project || oneoff === "True") ? [name] : [];
+      const [name, oneoff] = line.split("|");
+      return name && oneoff !== "False" ? [name] : [];
     });
   if (jobs.length > 0) return `job_running:${jobs.slice(0, 3).join(",")}` as const;
   if (Number(load) >= BOX_BUSY_LOAD) return `busy:${load}` as const;
@@ -7243,6 +7245,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const target = buildTarget(box);
       let homeFoldersCopiedOnStop = false;
       let homePullFailed = false;
+      let sentFiles = false;
       if (target !== null) {
         if (!opts?.force) {
           const health = yield* Effect.tryPromise({
@@ -7295,7 +7298,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
 
         // Export fail-closed snapshot BEFORE stopping EC2.
-        yield* exportAndVerifySnapshot(
+        const exported = yield* exportAndVerifySnapshot(
           box,
           target,
           opts?.isThreadActive !== undefined ? { isThreadActive: opts.isThreadActive } : undefined,
@@ -7320,6 +7323,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             : () => (activityWakingBoxCounts.get(box.boxId) ?? 0) > 0,
         });
         homeFoldersCopiedOnStop = pullRes.ok;
+        sentFiles = exported.ok || exported.tooLarge || pullRes.ok;
         if (!pullRes.ok) {
           homePullFailed = true;
           yield* Effect.logWarning("t4 session box pre-stop home folder copy failed", {
@@ -7364,7 +7368,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (postHealth !== null && postHealth.activeProcs > 0) {
             return { ok: false, reason: "activity_during_export" } as const;
           }
-          const work = postHealth !== null ? yield* askBoxWork(box, target) : null;
+          // A busy T3 can miss the health answer of a box that is there.
+          const work = postHealth !== null || sentFiles ? yield* askBoxWork(box, target) : null;
           if (work !== null) return { ok: false, reason: work } as const;
         }
       }

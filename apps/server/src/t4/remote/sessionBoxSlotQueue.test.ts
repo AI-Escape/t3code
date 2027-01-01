@@ -330,7 +330,7 @@ describe("the queue for a Session Box (AI-844)", () => {
             rows: 24,
             env: {},
           });
-          agents.get("box-job")!.state.work = { containers: ["usa6316||"] };
+          agents.get("box-job")!.state.work = { containers: [{ name: "usa6316" }] };
           // The agent of a finished turn is still open on three of them.
           const openAgents = new Map(
             yield* Effect.forEach(["box-turn", "box-job", "box-agent"], (boxId) =>
