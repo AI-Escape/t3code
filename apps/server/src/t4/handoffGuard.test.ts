@@ -8,6 +8,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import { handoffGuard, handoffGuardCommands, handoffGuardPayload } from "./handoffGuard.ts";
+import { useLauncher } from "./launchProcess.testkit.ts";
 
 const sampleInput = {
   threadId: "thread-42",
@@ -19,6 +20,8 @@ const sampleInput = {
 };
 
 describe("t4 handoff guard (AI-609)", () => {
+  const { startedHere } = useLauncher();
+
   it("parses comma-separated commands from T4_HANDOFF_GUARD", () => {
     expect(handoffGuardCommands({})).toEqual([]);
     expect(handoffGuardCommands({ T4_HANDOFF_GUARD: "" })).toEqual([]);
@@ -173,6 +176,8 @@ if ((data.tool_input?.message ?? "").includes("BLOCK_SECOND")) {
 
           process.env.T4_HANDOFF_GUARD = `${badJsonScript},${emptyReasonScript}`;
           expect(yield* handoffGuard(sampleInput)).toBeUndefined();
+
+          expect(startedHere(dir)).toEqual([]);
 
           // Missing script followed by a denying hook still runs the denying hook.
           process.env.T4_HANDOFF_GUARD = `${NodePath.join(dir, "missing-hook")},${firstScript}`;

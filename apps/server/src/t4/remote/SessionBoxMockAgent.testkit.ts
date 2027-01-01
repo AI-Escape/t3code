@@ -70,6 +70,8 @@ export interface MockAgentState {
   rejectSecretsSyncWhenUnbootstrapped: boolean;
   healthCalls: number;
   snapshotTooLarge: boolean;
+  /** AI-835: a box that cannot send its ~/private files in 10 seconds refuses the export. */
+  refuseSnapshotForPrivate: boolean;
   snapshotPayloadText: string;
   failAuth: boolean;
   sendPingOnUpgrade: boolean;
@@ -258,6 +260,7 @@ export async function startMockSessionAgent(
     rejectSecretsSyncWhenUnbootstrapped: false,
     healthCalls: 0,
     snapshotTooLarge: false,
+    refuseSnapshotForPrivate: false,
     snapshotPayloadText: "mock-tar-zst-snapshot-contents",
     failAuth: false,
     sendPingOnUpgrade: input.sendPingOnUpgrade ?? false,
@@ -699,6 +702,10 @@ export async function startMockSessionAgent(
         state.snapshotExports.push(body);
         if (input.onBeforeSnapshotExport !== undefined) {
           await input.onBeforeSnapshotExport(body);
+        }
+        if (state.refuseSnapshotForPrivate) {
+          sendJson(503, { error: "private sync flush incomplete before snapshot export" });
+          return;
         }
         if (state.snapshotTooLarge) {
           sendJson(413, {

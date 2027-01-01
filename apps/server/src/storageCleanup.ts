@@ -56,7 +56,7 @@ import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointServi
 import { providerThreadLogPath } from "./provider/EventNdjsonLogger.ts";
 import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
-import { MAX_OVERDUE_ARM_MS } from "./orchestration-v2/usageLimitRecovery.ts";
+import { limitResetsAfterStop, MAX_OVERDUE_ARM_MS } from "./orchestration-v2/usageLimitRecovery.ts";
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
@@ -232,8 +232,10 @@ function heldForLimitRecovery(
   // Like the worker, skip a reset that had already passed when the run ended
   // or that is too overdue to arm.
   if (
-    !Number.isFinite(resetMs) ||
-    resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt) ||
+    !limitResetsAfterStop(
+      thread.usageLimitResetAt,
+      thread.latestRunCompletedAt ?? thread.updatedAt,
+    ) ||
     now - resetMs > MAX_OVERDUE_ARM_MS
   )
     return false;

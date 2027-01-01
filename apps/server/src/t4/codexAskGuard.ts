@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- short hook process per question, outside the adapter's layers.
 // oxlint-disable effecttsgo/global-timers -- the hook's own kill timer, inside a plain Promise.
 /**
  * t4 fork (AI-172, AI-200): Codex and MCP async questions get the card checks Claude gets from
@@ -6,11 +5,11 @@
  * one or more comma-separated commands in `T4_CODEX_ASK_GUARD`). A refused question is returned
  * with the reason instead of being posted.
  */
-import * as NodeChildProcess from "node:child_process";
 
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import * as LaunchProcess from "./launchProcess.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 export interface GuardQuestion {
@@ -103,7 +102,7 @@ const runHook = (
       }
     };
     try {
-      const child = NodeChildProcess.spawn(command, [], {
+      const child = LaunchProcess.spawn(command, [], {
         env: { ...process.env, T3CODE_THREAD_ID: threadId },
         stdio: ["pipe", "pipe", "ignore"],
       });
