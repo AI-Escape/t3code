@@ -700,6 +700,7 @@ const FORCED_HOME_PULL_MAX_MS = 10_000;
 const DEFAULT_HOME_PULL_BACKOFF_MS = 10 * 60_000;
 const MAX_HOME_PULL_BACKOFF_MS = 60 * 60_000;
 const STOPPED_HOME_PULL_CONCURRENCY = 4;
+const STOPPED_BOX_LOOKUP_INTERVAL_MS = 15 * 60_000;
 const LINKED_ARTIFACTS_PULL_MAX_MS = 5 * 60_000;
 const DEFAULT_MAX_ARTIFACTS_RESTORE_BYTES = 1024 ** 3;
 // The box saves its whole list of sent files after each one: about 3 ms at 5,000 files, 14 at 20,000.
@@ -3928,7 +3929,23 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     (options.remoteSecretsDir?.trim() || DEFAULT_REMOTE_SECRETS_DIR).replace(/\/+$/, "") ||
     DEFAULT_REMOTE_SECRETS_DIR;
   const getConfig = options.config ?? (() => loadSessionBoxConfig(env));
-  const awsDriver = options.awsDriver ?? createDefaultAwsDriver(getConfig);
+  const machineDriver = options.awsDriver ?? createDefaultAwsDriver(getConfig);
+  // When AWS last said a box's machine is stopped and not Spot. Every call that changes the machine
+  // goes through `awsDriver`, which drops the answer.
+  const awsSaidStoppedAtMs = new Map<string, number>();
+  const changesMachine =
+    <I extends { readonly boxId: string }, A>(call: (input: I) => Promise<A>) =>
+    (input: I): Promise<A> => {
+      awsSaidStoppedAtMs.delete(input.boxId);
+      return call(input);
+    };
+  const awsDriver: SessionBoxAwsDriver = {
+    launch: changesMachine((input) => machineDriver.launch(input)),
+    start: changesMachine((input) => machineDriver.start(input)),
+    stop: changesMachine((input) => machineDriver.stop(input)),
+    terminate: changesMachine((input) => machineDriver.terminate(input)),
+    describe: (input) => machineDriver.describe(input),
+  };
   const devboxJobDriver = options.devboxJobDriver ?? createDefaultDevboxJobDriver(getConfig, env);
   const previewProxyDriver = options.previewProxyDriver ?? defaultPreviewProxyDriver;
   const healthPollIntervalMs = options.healthPollIntervalMs ?? 500;
@@ -7734,9 +7751,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           const stoppedMeta = parseSessionMetadataJson(box.sessionMetadataJson);
           const needsHomePull = box.instanceId !== null && stoppedMeta.homeFoldersCopied !== true;
           const pullBackedOff = needsHomePull && isHomePullBackedOff(box.boxId, nowMs);
+          const askedAwsRecently =
+            nowMs - (awsSaidStoppedAtMs.get(box.boxId) ?? -Infinity) <
+            STOPPED_BOX_LOOKUP_INTERVAL_MS;
           let ghostHandled = false;
           if (
             box.instanceId !== null &&
+            !askedAwsRecently &&
             (stoppedMeta.needsOnDemandMigration === true ||
               box.pricingMode === "on-demand" ||
               cfg.pricingMode === "on-demand")
@@ -7816,6 +7837,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   return { kind: "none" as const };
                 }
                 if (ec2State !== "running" && ec2State !== "pending") {
+                  if (ec2State === "stopped") awsSaidStoppedAtMs.set(fresh.boxId, nowMs);
                   return { kind: "none" as const };
                 }
                 yield* Effect.logWarning(
