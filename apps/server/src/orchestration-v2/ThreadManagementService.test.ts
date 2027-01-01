@@ -18,14 +18,22 @@ import {
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as T4Delivery from "../t4/T4Delivery.ts";
+import * as T4Releases from "../t4/T4Releases.ts";
+import * as T4Sql from "../t4/T4Sql.ts";
+import * as T4Store from "../t4/T4Store.ts";
 import {
   ThreadWorktreeRestore,
   WorktreeRecreateError,
@@ -33,10 +41,15 @@ import {
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
@@ -342,6 +355,194 @@ it.effect.each([
     }
   }).pipe(Effect.provide(layer));
 });
+
+/** A project with threads in folders that are only on a Session Box. */
+const makeBoxFixture = Effect.fn("makeBoxFixture")(function* (
+  name: string,
+  ensureBoxReady: Effect.Effect<void, T4SessionBoxManager.T4SessionBoxError>,
+) {
+  const projectId = ProjectId.make(`project:${name}`);
+  const boxThreadId = ThreadId.make(`thread:${name}:box`);
+  const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+  const boxes = {
+    getBoxForThread: (threadId: string) =>
+      Effect.succeed(threadId === boxThreadId ? { boxId: "box-1", state: "stopped" } : null),
+    getBoxForPath: () => Effect.succeed(null),
+    ensureBoxReady: () => ensureBoxReady,
+  } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+  const layer = makeLayer({
+    adapters: [makeCapturingCodexAdapter(capturedTurns, { response: "ok", modelSelection })],
+  });
+  const createThread = Effect.fn("createThread")(function* (
+    threadId: ThreadId,
+    worktreePath: string | null,
+  ) {
+    yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`${threadId}:create`),
+      threadId,
+      projectId,
+      title: threadId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: worktreePath === null ? null : "t3/box",
+      worktreePath,
+      createdBy: "user",
+      creationSource: "web",
+    });
+  });
+  const send = Effect.fn("send")(function* (text: string) {
+    return yield* (yield* ThreadManagementService.ThreadManagementService).sendToThread({
+      projectId,
+      threadId: boxThreadId,
+      commandId: CommandId.make(`${boxThreadId}:${text}`),
+      messageId: MessageId.make(`${boxThreadId}:${text}`),
+      text,
+      attachments: [],
+      mode: "queue",
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+  });
+  const userTexts = Effect.fn("userTexts")(function* (threadId: ThreadId) {
+    const { messages } = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(threadId);
+    return messages.filter((message) => message.role === "user").map((message) => message.text);
+  });
+  const onBoxes = Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes);
+  return { projectId, boxThreadId, capturedTurns, layer, createThread, send, userTexts, onBoxes };
+});
+
+it.effect(
+  "a message to a Session Box is stored at once and starts one turn when the box is ready (AI-863)",
+  () =>
+    Effect.gen(function* () {
+      const waiting = yield* Deferred.make<void>();
+      const ready = yield* Deferred.make<void>();
+      const box = yield* makeBoxFixture(
+        "box-ready-later",
+        Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(ready))),
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* box.createThread(box.boxThreadId, "/session-box/ready-later");
+        expect(yield* box.send("first")).toMatchObject({ delivery: "started" });
+
+        const turn = yield* worker.drain().pipe(Effect.forkChild);
+        yield* Deferred.await(waiting);
+        // That turn holds the folder's lock while it waits for the box.
+        yield* box.send("second");
+        expect(yield* box.userTexts(box.boxThreadId)).toEqual(["first", "second"]);
+        expect(yield* Ref.get(box.capturedTurns)).toEqual([]);
+
+        yield* Deferred.succeed(ready, undefined);
+        yield* Fiber.join(turn);
+        const firstTurns = (yield* Ref.get(box.capturedTurns)).filter((turn) =>
+          turn.text.includes("first"),
+        );
+        expect(firstTurns).toHaveLength(1);
+      }).pipe(Effect.provide(box.layer), box.onBoxes);
+    }),
+);
+
+it.effect("a Session Box that fails to start ends the turn with the box's own error (AI-863)", () =>
+  Effect.gen(function* () {
+    const failure = new T4SessionBoxManager.T4SessionBoxError({
+      operation: "ensureReady",
+      boxId: "box-1",
+      reason: "no machine in this zone",
+    });
+    const boxWorks = yield* Ref.make(false);
+    const box = yield* makeBoxFixture(
+      "box-fails",
+      Ref.get(boxWorks).pipe(
+        Effect.flatMap((works) => (works ? Effect.void : Effect.fail(failure))),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      yield* box.createThread(box.boxThreadId, "/session-box/fails");
+      yield* box.send("first");
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        yield* worker.drain();
+        yield* TestClock.adjust("10 minutes");
+      }
+      const failed = yield* orchestrator.getThreadProjection(box.boxThreadId);
+      expect(failed.runs.map((run) => run.status)).toEqual(["failed"]);
+      // The automatic recovery finds a failed box by this text.
+      expect(failed.turnItems.find((item) => item.type === "error")).toMatchObject({
+        title: "Couldn't start the Session Box",
+        failure: { message: failure.message, code: null },
+      });
+
+      yield* Ref.set(boxWorks, true);
+      yield* box.send("second");
+      yield* worker.drain();
+      const turns = yield* Ref.get(box.capturedTurns);
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.text).toContain("first");
+      expect(turns[0]!.text).toContain("second");
+    }).pipe(Effect.provide(box.layer), box.onBoxes);
+  }),
+);
+
+it.effect(
+  "a release tells every owner while the first one's Session Box never starts (AI-863)",
+  () =>
+    Effect.gen(function* () {
+      const box = yield* makeBoxFixture("box-release", Effect.never);
+      const owners = [
+        box.boxThreadId,
+        ThreadId.make("thread:box-release:second"),
+        ThreadId.make("thread:box-release:third"),
+      ];
+      const layer = T4Delivery.layer.pipe(
+        Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+        Layer.provideMerge(box.layer),
+      );
+      yield* Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        yield* store.setReleaseManager(box.projectId, "release-manager");
+        for (const [index, owner] of owners.entries()) {
+          yield* box.createThread(owner, index === 0 ? "/session-box/release" : null);
+          yield* store.recordHandoff({
+            kind: "handoff",
+            projectId: box.projectId,
+            fromThreadId: owner,
+            toThreadId: "release-manager",
+            fromTitle: owner,
+            summary: `Ship #${index + 1}`,
+          });
+          yield* store.updateRelease({
+            projectId: box.projectId,
+            pr: index + 1,
+            state: "shipped",
+            ownerThreadId: owner,
+            notice: { batch: "release" },
+          });
+        }
+
+        const { notified } = yield* T4Releases.deliverReleases();
+        expect(notified).toHaveLength(3);
+        expect(yield* store.openHandoffs()).toEqual([]);
+        yield* T4Releases.deliverReleases();
+        for (const owner of owners) {
+          const texts = yield* box.userTexts(owner);
+          expect(texts).toHaveLength(1);
+          expect(texts[0]).toContain("live in production");
+        }
+      }).pipe(
+        Effect.provide(layer),
+        // Only a waiter's notice names its project.
+        Effect.provideService(
+          ProjectService.ProjectService,
+          {} as unknown as ProjectService.ProjectService["Service"],
+        ),
+        box.onBoxes,
+      );
+    }),
+);
 
 it.effect(
   "waitForThread waits past an ended run for delegated work, not for an independent queued message",
