@@ -108,6 +108,8 @@ Claude adapter switches (environment, set in t4's compose):
   That need not be the turn the card is filed under: a live background wake that
   asks while another turn is queued gets its card filed under that other turn, and
   its call and brief land in the wake's own turn, later (AI-850).
+  After a restart, a finished turn's brief gives way only to the answer to a note that
+  asked for the brief (`OPEN_CARD_BRIEF_NOTE`); any other answer is a work update (AI-858).
   A usa-rs `Plan` card is held until the turn with the call ends
   (`t4/planBriefGate.ts`), in memory only. Its note says so, and that a turn cut
   off first has to ask again: five cards were lost that way in 12 days while their

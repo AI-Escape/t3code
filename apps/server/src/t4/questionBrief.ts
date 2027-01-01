@@ -22,6 +22,10 @@ export type BriefStatus = "pending" | "interrupted" | "ready";
 export const briefResumeMessagePrefix = (requestId: string): string =>
   `t4:brief-resume:${requestId}:`;
 
+/** The paragraph of a restart note that asks for the open card's brief; only then is the answer one. */
+export const OPEN_CARD_BRIEF_NOTE =
+  "Your open question card is still open on the dashboard, but your last turn was cut short before its full brief finished. Write the complete brief (including any required UI screenshots/videos for UI cards) as your final reply without reposting a duplicate card.";
+
 const QUESTION_TOOL_RE = /^(?:AskUserQuestion|ask_question)$|(?:^|[:._-])request_user_input_async$/;
 const QUESTION_POSTED_MARKER = "Your question is posted to the user";
 
@@ -288,6 +292,16 @@ const resolveBriefContinuationRuns = (input: {
     input.messages === undefined
       ? undefined
       : new Map(input.messages.map((message) => [message.id, message]));
+  // AI-858: a finished turn's brief stands, and a note about its background work gets a status line.
+  const answersWorkNote = (run: OrchestrationV2Run): boolean => {
+    const note = triggerMessageById?.get(run.userMessageId);
+    return (
+      note !== undefined &&
+      !note.text.includes(OPEN_CARD_BRIEF_NOTE) &&
+      input.runs.find((source) => source.id === run.restartContinuationOfRunId)?.status ===
+        "completed"
+    );
+  };
   const resumePrefix = briefResumeMessagePrefix(input.openRequestId);
   const eligible: Array<OrchestrationV2Run> = [asked];
   const eligibleIds = new Set<RunId>([asked.id]);
@@ -302,7 +316,8 @@ const resolveBriefContinuationRuns = (input: {
     if (laterAskRunIds.has(run.id)) break;
     const continues =
       (run.restartContinuationOfRunId !== undefined &&
-        eligibleIds.has(run.restartContinuationOfRunId)) ||
+        eligibleIds.has(run.restartContinuationOfRunId) &&
+        !answersWorkNote(run)) ||
       (run.usageLimitContinuationOfRunId !== undefined &&
         eligibleIds.has(run.usageLimitContinuationOfRunId)) ||
       (run.manualContinuationOfRunId !== undefined &&
