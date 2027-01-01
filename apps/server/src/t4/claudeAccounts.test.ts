@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { accountStateWritten } from "./accountStateFile.ts";
 import {
   anotherClaudeAccountFree,
   claudeAccountEnvironment,
@@ -57,22 +58,24 @@ describe("t4 claudeAccounts", () => {
     expect(pickClaudeAccount(50_000, env).key).toBe("1");
   });
 
-  it("keeps what was used up across a restart, an hour when Claude gave no reset", () => {
+  it("keeps what was used up across a restart, an hour when Claude gave no reset", async () => {
     const { env, dir } = setup();
     markClaudeAccountExhausted("1", null, 1_000, env);
+    await accountStateWritten(NodePath.join(dir, "state.json"));
     resetClaudeAccountState();
     expect(isClaudeAccountExhausted("1", 1_000 + 60 * 60 * 1000 - 1, env)).toBe(true);
     expect(isClaudeAccountExhausted("1", 1_000 + 60 * 60 * 1000, env)).toBe(false);
     expect(NodeFS.statSync(NodePath.join(dir, "state.json")).mode & 0o777).toBe(0o600);
   });
 
-  it("sees a mark cleared in the state file by someone else (the dashboard)", () => {
+  it("sees a mark cleared in the state file by someone else (the dashboard)", async () => {
     const { env, dir } = setup();
     markClaudeAccountExhausted("1", 50_000, 1_000, env);
     markClaudeAccountExhausted("2", 50_000, 1_000, env);
     markClaudeAccountExhausted("main", 900_000, 1_000, env);
     expect(markClaudeAccountExhausted("2", 50_000, 1_000, env)).toBe(50_000);
     const file = NodePath.join(dir, "state.json");
+    await accountStateWritten(file);
     NodeFS.writeFileSync(file, JSON.stringify({ exhaustedUntil: { "1": 50_000, "2": 50_000 } }));
     const later = NodeFS.statSync(file).mtimeMs / 1000 + 5;
     NodeFS.utimesSync(file, later, later);
@@ -81,7 +84,26 @@ describe("t4 claudeAccounts", () => {
     expect(isClaudeAccountExhausted("1", 2_000, env)).toBe(true);
   });
 
-  it("takes the order from the dashboard's list file, the main login anywhere in it", () => {
+  it("goes by the newest marks while they are written, and keeps both of two in a row (AI-827)", async () => {
+    const { env, dir } = setup();
+    const file = NodePath.join(dir, "state.json");
+    NodeFS.writeFileSync(file, JSON.stringify({ exhaustedUntil: { main: 40_000 } }));
+    markClaudeAccountExhausted("1", 50_000, 1_000, env);
+    markClaudeAccountExhausted("2", 60_000, 1_000, env);
+    // Our write has not landed yet, and another process touches the older file.
+    NodeFS.utimesSync(file, 5, 5);
+    expect(everyClaudeAccountUsedUp(2_000, env)).toBe(true);
+    await accountStateWritten(file);
+    expect(everyClaudeAccountUsedUp(2_000, env)).toBe(true);
+    expect(JSON.parse(NodeFS.readFileSync(file, "utf8"))).toEqual({
+      exhaustedUntil: { "1": 50_000, "2": 60_000, main: 40_000 },
+      fableExhaustedUntil: {},
+    });
+    resetClaudeAccountState();
+    expect(everyClaudeAccountUsedUp(2_000, env)).toBe(true);
+  });
+
+  it("takes the order from the dashboard's list file, the main login anywhere in it", async () => {
     const { dir } = setup();
     NodeFS.writeFileSync(NodePath.join(dir, "fallback.token"), "token-fallback\n");
     const list = NodePath.join(dir, "accounts.json");
@@ -111,6 +133,7 @@ describe("t4 claudeAccounts", () => {
     expect(pickClaudeAccount(1_000, env)).toEqual({ key: "main" });
     markClaudeAccountExhausted("main", 60_000, 1_000, env);
     expect(pickClaudeAccount(1_000, env)).toEqual({ key: "fallback", token: "token-fallback" });
+    await accountStateWritten(NodePath.join(dir, "state.json"));
     expect(NodeFS.existsSync(NodePath.join(dir, "state.json"))).toBe(true);
     // Reordered live; an account taken off the list counts as used up.
     write(["fallback", "2"], 5);
@@ -175,7 +198,7 @@ describe("t4 claudeAccounts", () => {
     expect(claudeSideProcessEnvironment({ A: "1" }, 1_000, { HOME: home })).toEqual({ A: "1" });
   });
 
-  it("keeps Fable's own limit apart: only Fable moves on, and the dashboard's write keeps it", () => {
+  it("keeps Fable's own limit apart: only Fable moves on, and the dashboard's write keeps it", async () => {
     const { dir, env } = setup();
     const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-home-"));
     const noLogin = { ...env, HOME: home } as NodeJS.ProcessEnv;
@@ -197,6 +220,7 @@ describe("t4 claudeAccounts", () => {
     markClaudeAccountExhausted("2", 90_000, 3_000, noLogin);
     expect(pickClaudeAccount(60_000, noLogin, fable).key).toBe("1");
     expect(pickClaudeAccount(85_000, noLogin, fable).key).toBe("1");
+    await accountStateWritten(NodePath.join(dir, "state.json"));
     const saved = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, "state.json"), "utf8"));
     expect(saved).toEqual({
       exhaustedUntil: { "2": 90_000 },

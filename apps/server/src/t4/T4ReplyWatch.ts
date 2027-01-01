@@ -7,6 +7,7 @@
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts";
@@ -720,13 +721,8 @@ const make = Effect.gen(function* () {
         ),
         Effect.catch((cause) => Effect.succeed({ kind: "failed", error: String(cause) } as const)),
         Effect.ensuring(
-          Effect.sync(() => {
-            try {
-              NodeFS.unlinkSync(eventsFile);
-            } catch {
-              // File was never created or already deleted.
-            }
-          }),
+          // File was never created or already deleted.
+          Effect.promise(() => NodeFSP.unlink(eventsFile).catch(() => undefined)),
         ),
       );
   });

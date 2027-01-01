@@ -1831,7 +1831,7 @@ export class T4UsageStoreError extends Schema.TaggedError<T4UsageStoreError>()(
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "The usage database could not be read or updated.";
+    return "Token usage could not be read or updated.";
   }
 }
 
@@ -2310,7 +2310,11 @@ const make = Effect.gen(function* () {
         }
         const activeStore = usageStore ?? new T4UsageStoreThread(usageDbPath);
         // The first call opens the database. If it cannot, the next one starts from the migration.
-        yield* maybeStartCompactor(activeStore);
+        yield* maybeStartCompactor(activeStore).pipe(
+          Effect.onError(() =>
+            usageStore === null ? Effect.promise(() => activeStore.close()) : Effect.void,
+          ),
+        );
         usageStore = activeStore;
 
         if (attribution !== undefined && !upstreamSeedChecked) {

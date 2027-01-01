@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { ProviderSessionId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { accountStateWritten } from "./accountStateFile.ts";
 import {
   anotherCodexAccountFree,
   codexAccountByKey,
@@ -110,7 +111,7 @@ describe("t4 codexAccounts", () => {
     ).toBe("provider-session:codex");
   });
 
-  it("picks accounts in order, marks exhaustion in state.json, and fails over cleanly", () => {
+  it("picks accounts in order, marks exhaustion in state.json, and fails over cleanly", async () => {
     const { env, cfgDir, home1, home2 } = setup();
     expect(hasCodexAccounts(env)).toBe(true);
     expect(pickCodexAccount(1_000, env)).toEqual({
@@ -141,6 +142,7 @@ describe("t4 codexAccounts", () => {
     });
 
     // Persisted with 0o600 and survives cache reset.
+    await accountStateWritten(NodePath.join(cfgDir, "state.json"));
     expect(NodeFS.statSync(NodePath.join(cfgDir, "state.json")).mode & 0o777).toBe(0o600);
     resetCodexAccountState();
     expect(everyCodexAccountUsedUp(49_999, env)).toBe(true);
@@ -154,7 +156,7 @@ describe("t4 codexAccounts", () => {
     expect(home2).toBeTruthy();
   });
 
-  it("sees state clears and list reorders made externally by the dashboard", () => {
+  it("sees state clears and list reorders made externally by the dashboard", async () => {
     const { env, cfgDir, listFile, home1, home2 } = setup();
     markCodexAccountExhausted("acct-1", 50_000, 1_000, env);
     markCodexAccountExhausted("acct-2", 90_000, 1_000, env);
@@ -162,6 +164,7 @@ describe("t4 codexAccounts", () => {
 
     // Dashboard clears state.json for acct-2.
     const stateFile = NodePath.join(cfgDir, "state.json");
+    await accountStateWritten(stateFile);
     NodeFS.writeFileSync(stateFile, JSON.stringify({ exhaustedUntil: { "acct-1": 50_000 } }));
     const later = NodeFS.statSync(stateFile).mtimeMs / 1000 + 5;
     NodeFS.utimesSync(stateFile, later, later);
@@ -180,6 +183,24 @@ describe("t4 codexAccounts", () => {
     expect(codexAccountByKey("acct-1", env)).toBeNull();
     expect(codexAccountByKey("acct-2", env)?.home).toBe(home2);
     expect(home1).toBeTruthy();
+  });
+
+  it("goes by the newest marks while they are written, and keeps both of two in a row (AI-827)", async () => {
+    const { env, cfgDir } = setup();
+    const file = NodePath.join(cfgDir, "state.json");
+    NodeFS.writeFileSync(file, JSON.stringify({ exhaustedUntil: {} }));
+    markCodexAccountExhausted("acct-1", 50_000, 1_000, env);
+    markCodexAccountExhausted("acct-2", 60_000, 1_000, env);
+    // Our write has not landed yet, and another process touches the older file.
+    NodeFS.utimesSync(file, 5, 5);
+    expect(everyCodexAccountUsedUp(2_000, env)).toBe(true);
+    await accountStateWritten(file);
+    expect(everyCodexAccountUsedUp(2_000, env)).toBe(true);
+    expect(JSON.parse(NodeFS.readFileSync(file, "utf8"))).toEqual({
+      exhaustedUntil: { "acct-1": 50_000, "acct-2": 60_000 },
+    });
+    resetCodexAccountState();
+    expect(everyCodexAccountUsedUp(2_000, env)).toBe(true);
   });
 
   it("keeps threads sticky on their current account until exhausted or removed, and migrates legacy sessions", () => {
