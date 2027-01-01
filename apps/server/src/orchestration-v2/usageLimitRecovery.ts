@@ -1,8 +1,23 @@
-import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2Command,
+  type OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * t4 fork (AI-561, AI-832): whether an open request keeps a limited thread from resuming. A
+ * message-mode question card does not. `getLimitRecoveryCandidates` spells the same rule in SQL.
+ */
+export const blocksLimitRecovery = (
+  request: Pick<OrchestrationV2RuntimeRequest, "kind" | "status" | "responseCapability">,
+): boolean =>
+  request.status === "pending" &&
+  !(request.kind === "user_input" && request.responseCapability.type === "message");
 
 const isNonBlockingMessageQuestion = (
   req: ProjectionStore.ProjectionLimitRecoveryCandidate["pendingRuntimeRequest"],

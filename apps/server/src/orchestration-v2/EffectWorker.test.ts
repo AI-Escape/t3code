@@ -1,4 +1,8 @@
-import { assert, it } from "@effect/vitest";
+// oxlint-disable effecttsgo/node-builtin-import -- the account pool test writes temporary token and state files.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CheckpointScopeId,
@@ -12,6 +16,7 @@ import {
   VcsProcessExitError,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -20,6 +25,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
@@ -28,6 +34,8 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { resetClaudeAccountState } from "../t4/claudeAccounts.ts";
+import { resetCodexAccountState } from "../t4/codexAccounts.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
@@ -184,6 +192,176 @@ it.effect(
         DelegateLaunches.layer.pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
       ),
     ),
+);
+
+// t4 fork (AI-832): t4 puts a pool of accounts behind the `claudeAgent` and `codex` instances.
+it.effect("a used-up account holds a delegated start only when its pool has no room", () =>
+  Effect.gen(function* () {
+    const startMs = Date.parse("2026-12-31T12:00:00.000Z");
+    yield* TestClock.setTime(startMs);
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "delegate-pool-"));
+    const resetAccounts = () => {
+      resetClaudeAccountState();
+      resetCodexAccountState();
+    };
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        vi.unstubAllEnvs();
+        resetAccounts();
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }),
+    );
+    const file = (name: string, content: string) => {
+      const path = NodePath.join(dir, name);
+      NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
+      NodeFS.writeFileSync(path, content);
+      return path;
+    };
+    const keys = ["one", "two"];
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    vi.stubEnv("T4_CLAUDE_ACCOUNTS_FILE", undefined);
+    vi.stubEnv("T4_CLAUDE_ACCOUNTS", keys.map((key) => file(`${key}.token`, key)).join(","));
+    vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "claude.json"));
+    vi.stubEnv("T4_CODEX_ACCOUNTS_STATE", NodePath.join(dir, "codex.json"));
+    const codexAccounts = keys.map((key) => {
+      file(`${key}/auth.json`, JSON.stringify({ OPENAI_API_KEY: key }));
+      return { key, home: NodePath.join(dir, key) };
+    });
+    vi.stubEnv(
+      "T4_CODEX_ACCOUNTS_FILE",
+      file("codex-accounts.json", JSON.stringify({ accounts: codexAccounts })),
+    );
+
+    const opus = "claude-opus-5-5";
+    const fable = "claude-fable-5-2";
+    const resetMs = 10 * 60_000;
+    const usedUp = (...accounts: ReadonlyArray<string>) =>
+      Object.fromEntries(accounts.map((key) => [key, startMs + resetMs]));
+    /** Which of `models` start at once, and which only at the pool's reset. */
+    const starts = (input: {
+      readonly instance: "claudeAgent" | "codex";
+      readonly report: "final" | "restored" | "retry";
+      readonly limited: string;
+      readonly all?: Record<string, number>;
+      readonly fable?: Record<string, number>;
+      readonly models: ReadonlyArray<string>;
+    }) =>
+      Effect.gen(function* () {
+        const since = yield* Clock.currentTimeMillis;
+        const shift = (marks: Record<string, number> = {}) =>
+          Object.fromEntries(
+            Object.entries(marks).map(([key, until]) => [key, until - startMs + since]),
+          );
+        const marks = { exhaustedUntil: shift(input.all), fableExhaustedUntil: shift(input.fable) };
+        file("claude.json", JSON.stringify(marks));
+        file("codex.json", JSON.stringify(marks));
+        resetAccounts();
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        const instance = ProviderInstanceId.make(input.instance);
+        const now = yield* DateTime.now;
+        const resetAt = DateTime.formatIso(DateTime.add(now, { minutes: 1 }));
+        yield* input.report === "restored"
+          ? launches.observe(instance, { resetAt, model: input.limited, updatedAt: now })
+          : launches.observe(
+              instance,
+              {
+                id: TurnItemId.make("limit"),
+                providerThreadId,
+                startedAt: now,
+                updatedAt: now,
+                status: input.report === "final" ? "failed" : "running",
+                failure: {
+                  class: "usage_limit",
+                  code: "api_error_429",
+                  message: "Claude API rate limit reached.",
+                  retryable: true,
+                  resetAt: input.report === "final" ? resetAt : null,
+                },
+                ...(input.report === "retry"
+                  ? { retry: { attempt: 1, maxAttempts: null, retryDelayMs: resetMs } }
+                  : {}),
+              },
+              { timedRetries: new Map(), model: input.limited },
+            );
+        const started: string[] = [];
+        const waiting = yield* Queue.unbounded<void>();
+        yield* Effect.forEach(
+          input.models,
+          (model, index) =>
+            Effect.gen(function* () {
+              const attempt = RunAttemptId.make(String(index));
+              const slot = { capacity: 8, release: Queue.offer(waiting, undefined) };
+              const { valid } = yield* launches.acquire(instance, threadId, attempt, slot, model);
+              assert.isTrue(yield* valid);
+              started.push(model);
+              yield* launches.accepted(attempt);
+              return yield* Effect.never;
+            }).pipe(Effect.scoped),
+          { concurrency: "unbounded", discard: true },
+        ).pipe(Effect.forkScoped);
+        yield* Queue.takeN(waiting, input.models.length);
+        yield* TestClock.adjust(1);
+        const atOnce = [...started];
+        yield* TestClock.adjust(resetMs);
+        return { atOnce, later: started.slice(atOnce.length) };
+      }).pipe(
+        Effect.provide(
+          Layer.fresh(
+            DelegateLaunches.layer.pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
+          ),
+        ),
+        Effect.scoped,
+      );
+
+    for (const report of ["final", "restored"] as const) {
+      for (const instance of ["claudeAgent", "codex"] as const) {
+        assert.deepEqual(
+          yield* starts({
+            instance,
+            report,
+            limited: opus,
+            all: usedUp("one"),
+            models: [opus, opus],
+          }),
+          { atOnce: [opus, opus], later: [] },
+          `${report} on ${instance}, another account free`,
+        );
+      }
+      // Fable's own weekly limit: every account has it, or the last one with Fable ran out.
+      for (const marks of [
+        { fable: usedUp("one", "two") },
+        { fable: usedUp("one"), all: usedUp("two") },
+      ]) {
+        assert.deepEqual(
+          yield* starts({
+            instance: "claudeAgent",
+            report,
+            limited: fable,
+            ...marks,
+            models: [fable, opus, opus],
+          }),
+          { atOnce: [opus, opus], later: [fable] },
+          `${report}, no Fable left`,
+        );
+      }
+    }
+    const usedUpPool = { limited: opus, all: usedUp("one", "two"), models: [opus, opus] } as const;
+    assert.deepEqual(
+      (yield* starts({ instance: "claudeAgent", report: "final", ...usedUpPool })).atOnce,
+      [],
+    );
+    // After a restart the gate lets one start probe the login, as it does without a pool.
+    assert.deepEqual(
+      (yield* starts({ instance: "claudeAgent", report: "restored", ...usedUpPool })).atOnce,
+      [opus],
+    );
+    // A 429 retry carries the same class, but no account is used up: the login stays under pressure.
+    assert.deepEqual(
+      (yield* starts({ instance: "claudeAgent", report: "retry", limited: opus, models: [opus] }))
+        .atOnce,
+      [],
+    );
+  }),
 );
 
 const lockedIndexMessage =

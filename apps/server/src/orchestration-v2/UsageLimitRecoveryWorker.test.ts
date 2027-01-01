@@ -2,14 +2,19 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -30,14 +35,18 @@ import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { nextResumeSlotAt, resetResumePace } from "../t4/limitResumePace.ts";
+import { assembleQuestionBrief } from "../t4/questionBrief.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
+  makeMessage,
   makeRun,
   makeThread,
   runEvent,
@@ -493,4 +502,403 @@ describe("limitRecoveryCommand arming", () => {
     };
     assert.isNull(limitRecoveryCommand(blocking, true, nowMs));
   });
+});
+
+// t4 fork (AI-832)
+it.effect("a resume that keeps failing is tried at 0, 1, 3, 7 and 12 minutes", () =>
+  Effect.gen(function* () {
+    const startMs = Date.parse("2026-12-31T12:00:00.000Z");
+    yield* TestClock.setTime(startMs);
+    resetResumePace();
+    yield* Effect.addFinalizer(() => Effect.sync(resetResumePace));
+    const settings = { autoResumeLimitedThreads: true, snoozeLimitedThreads: false };
+    const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+      { name: "usage-limit-recovery-retry" },
+      ProviderAdapterRegistry.layerFromAdapters([]),
+      { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false, settings },
+    );
+    const attempts: number[] = [];
+    const refusingThreads = Layer.effect(
+      ThreadManagementService.ThreadManagementService,
+      Effect.map(ThreadManagementService.ThreadManagementService, (threads) =>
+        ThreadManagementService.ThreadManagementService.of({
+          ...threads,
+          dispatch: () =>
+            Clock.currentTimeMillis.pipe(
+              Effect.tap((at) => Effect.sync(() => attempts.push((at - startMs) / 60_000))),
+              Effect.andThen(Effect.die("the resume is refused")),
+            ),
+        }),
+      ),
+    ).pipe(Layer.provide(baseRuntime));
+
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("thread:limit-retry");
+      const runId = RunId.make("run:limit-retry");
+      const rootNodeId = NodeId.make("node:limit-retry");
+      const failedAt = DateTime.makeUnsafe(startMs - 60 * 60_000);
+      const resetAt = DateTime.formatIso(DateTime.makeUnsafe(startMs - 1_000));
+      yield* sink.write({
+        events: [
+          threadCreatedEvent(
+            "event:limit-retry:thread",
+            makeThread(threadId, failedAt, {
+              limitRecovery: { runId, resetAt, autoResume: true },
+            }),
+            failedAt,
+          ),
+          runEvent(
+            "event:limit-retry:run",
+            "run.created",
+            makeRun(threadId, runId, failedAt, {
+              status: "failed",
+              rootNodeId,
+              completedAt: failedAt,
+            }),
+            failedAt,
+          ),
+          turnItemUpdatedEvent("event:limit-retry:error", {
+            id: TurnItemId.make("item:limit-retry"),
+            type: "error",
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: null,
+            startedAt: failedAt,
+            completedAt: failedAt,
+            updatedAt: failedAt,
+            failure: {
+              class: "usage_limit",
+              message: "Claude usage limit reached.",
+              code: null,
+              retryable: null,
+              resetAt,
+            },
+          }),
+        ],
+      });
+      yield* Layer.build(UsageLimitRecoveryWorker.layer);
+      yield* TestClock.adjust("2 minutes");
+      assert.deepEqual(attempts, [0, 1]);
+      // Two of the pace's three slots are taken: the waiting command took none.
+      assert.equal(nextResumeSlotAt(startMs + 2 * 60_000), startMs + 2 * 60_000);
+      yield* TestClock.adjust("11 minutes");
+      assert.deepEqual(attempts, [0, 1, 3, 7, 12]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          baseRuntime,
+          refusingThreads,
+          Scheduler.layer,
+          ServerSettings.layerTest(settings),
+        ),
+      ),
+    );
+  }),
+);
+
+describe("a limited thread with an open request (AI-832)", () => {
+  it.effect.each([
+    { request: "question card", queued: false },
+    { request: "question card", queued: true },
+    { request: "live question", queued: false },
+  ] as const)("$request, another message queued: $queued", ({ request, queued }) =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const modelSelection = { instanceId, model: "claude-test" };
+      const cwd = yield* checkpointWorkspace("limit-open-request");
+      const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      let runSweep: Effect.Effect<void> = Effect.void;
+      const base = McpToolkitSupport.makeMcpTestBaseLayer({
+        prefix: "t3-limit-open-request-",
+        name: "limit-open-request",
+        adapterRegistry: ProviderAdapterRegistry.layerSingle(
+          McpToolkitSupport.makeScriptedProviderAdapter({
+            instanceId,
+            driver,
+            model: modelSelection.model,
+            cwd,
+            capabilities: ClaudeProviderCapabilities,
+            turns,
+          }),
+        ),
+        settings: { autoResumeLimitedThreads: true },
+      });
+      const layerSweep = UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(_name: string, work: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const context = yield* Effect.context<R>();
+                runSweep = work.pipe(Effect.provideContext(context), Effect.orDie);
+              }),
+          }),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("thread:limit-open-request");
+        const requestId = RuntimeRequestId.make("request:limit-open-request");
+        const projection = orchestrator.getThreadProjection(threadId);
+        // Read the cursor before acting, so an event committed in between is not missed.
+        const waitFor = <A, E, R>(
+          act: Effect.Effect<A, E, R>,
+          predicate: (event: OrchestrationV2DomainEvent) => boolean,
+        ) =>
+          Effect.gen(function* () {
+            const cursor = yield* sink.latestSequence();
+            yield* act;
+            yield* orchestrator
+              .streamDomainEventsFrom(cursor)
+              .pipe(Stream.filter(predicate), Stream.take(1), Stream.runDrain);
+          });
+        const startsTurn = <A, E, R>(act: Effect.Effect<A, E, R>) =>
+          waitFor(
+            Effect.andThen(act, worker.drain()),
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+        const send = (
+          name: string,
+          text: string,
+          type: "start_immediately" | "queue_after_active",
+        ) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`send:${name}`),
+            threadId,
+            messageId: MessageId.make(`message:${name}`),
+            text,
+            attachments: [],
+            dispatchMode: { type },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        const endTurn = (outcome: { readonly reply: string } | { readonly resetAt: string }) =>
+          Effect.gen(function* () {
+            const { turn, events } = turns.at(-1)!;
+            const now = yield* DateTime.now;
+            const providerTurn = (yield* projection).providerTurns.find(
+              (candidate) => candidate.runAttemptId === turn.attemptId,
+            )!;
+            const status = "reply" in outcome ? "completed" : "failed";
+            const ended = {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: providerTurn.providerThreadId,
+              providerTurnId: providerTurn.id,
+              runOrdinal: turn.runOrdinal,
+              threadDisposition: "reusable",
+            } as const;
+            const providerEvents: Array<ProviderAdapter.ProviderAdapterEvent> = [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...providerTurn, status, completedAt: now },
+              },
+            ];
+            if ("reply" in outcome) {
+              const reply = makeMessage(
+                threadId,
+                MessageId.make(`message:reply:${turn.runId}`),
+                now,
+                { runId: turn.runId, nodeId: turn.rootNodeId, text: outcome.reply },
+              );
+              providerEvents.unshift({ type: "message.updated", driver, message: reply });
+              providerEvents.push({ ...ended, status: "completed", failure: null });
+            } else {
+              providerEvents.push({
+                ...ended,
+                status: "failed",
+                failureItemOrdinal: 10,
+                failure: {
+                  class: "usage_limit",
+                  message: "Claude usage limit reached.",
+                  code: null,
+                  retryable: null,
+                  resetAt: outcome.resetAt,
+                },
+              });
+            }
+            yield* waitFor(
+              Effect.forEach(providerEvents, (event) => Queue.offer(events, event)),
+              (event) =>
+                event.type === "run.updated" &&
+                event.payload.id === turn.runId &&
+                event.payload.status === status,
+            );
+          });
+        const openRequest = (
+          responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
+        ) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const run = (yield* projection).runs[0]!;
+            const nodeId = NodeId.make("node:limit-open-request");
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make("event:limit-open-request:request"),
+                  type: "runtime-request.updated",
+                  threadId,
+                  nodeId,
+                  occurredAt: now,
+                  payload: {
+                    id: requestId,
+                    nodeId,
+                    providerTurnId: null,
+                    nativeRequestRef: null,
+                    kind: "user_input",
+                    status: "pending",
+                    responseCapability,
+                    createdAt: now,
+                    resolvedAt: null,
+                  },
+                },
+                turnItemUpdatedEvent("event:limit-open-request:item", {
+                  id: TurnItemId.make("item:limit-open-request"),
+                  type: "user_input_request",
+                  threadId,
+                  runId: run.id,
+                  nodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 5,
+                  status: "waiting",
+                  title: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  requestId,
+                  questions: [
+                    {
+                      id: "plan",
+                      header: "Plan",
+                      question: "Build it?",
+                      options: [{ label: "Approve", description: "Build it" }],
+                    },
+                  ],
+                  responseMode: "message",
+                }),
+              ],
+            });
+          });
+        const brief = Effect.map(projection, (thread) => {
+          const card = thread.runtimeRequests.find((candidate) => candidate.id === requestId)!;
+          assert.equal(card.status, "pending");
+          const assembled = assembleQuestionBrief({
+            messages: thread.messages,
+            dynamicTools: thread.turnItems,
+            requestItems: thread.turnItems,
+            runtimeRequests: thread.runtimeRequests,
+            askedAt: DateTime.toEpochMillis(card.createdAt),
+            askedRunId: thread.runs[0]!.id,
+            openRequestId: requestId,
+            runs: thread.runs,
+            errorItems: thread.turnItems,
+            responseMode: "message",
+          });
+          return [assembled.briefStatus, assembled.brief?.text];
+        });
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId: ProjectId.make("project:limit-open-request"),
+          title: "Limited thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* startsTurn(send("first", "Plan the change", "start_immediately"));
+        if (request === "question card") yield* openRequest({ type: "message" });
+        if (queued) yield* send("second", "Also check the phone view", "queue_after_active");
+        const resetAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
+        yield* endTurn({ resetAt });
+        yield* worker.drain();
+        const limitedRun = (yield* projection).runs[0]!;
+
+        if (request === "live question") {
+          yield* openRequest({
+            type: "live",
+            providerSessionId: ProviderSessionId.make("session:limit-open-request"),
+          });
+          const refused = yield* orchestrator
+            .autoArmLimitRecovery({
+              commandId: CommandId.make("arm"),
+              threadId,
+              limitRecovery: { runId: limitedRun.id, resetAt, autoResume: true },
+            })
+            .pipe(Effect.flip);
+          assert.equal(
+            "cause" in refused ? refused.cause : null,
+            "The provider limit changed before recovery could be configured. The thread is waiting for an answer to an open question.",
+          );
+          return;
+        }
+
+        yield* runSweep;
+        assert.deepInclude((yield* projection).thread.limitRecovery, {
+          runId: limitedRun.id,
+          resetAt,
+          autoResume: true,
+        });
+        assert.deepEqual(yield* brief, ["interrupted", undefined]);
+        yield* TestClock.adjust("1 minute");
+        yield* startsTurn(Effect.suspend(() => runSweep));
+        assert.lengthOf(turns, 2);
+        const resumed = (yield* projection).runs.find((run) => run.id === turns[1]!.turn.runId);
+        assert.equal(resumed?.usageLimitContinuationOfRunId, limitedRun.id);
+
+        const plan = "## Plan\n\nThe finished brief.";
+        if (!queued) {
+          yield* endTurn({ reply: plan });
+          assert.deepEqual(yield* brief, ["ready", plan]);
+          return;
+        }
+        const waiting = (yield* projection).runs.find((run) => run.status === "queued")!;
+        yield* waitFor(
+          Effect.andThen(endTurn({ reply: plan }), worker.drain()),
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === waiting.id &&
+            event.payload.status === "starting",
+        );
+        yield* startsTurn(Effect.void);
+        assert.equal(turns[2]?.turn.message.text, "Also check the phone view");
+        // A later run that the limit stops is set up and resumed too, outside the card's brief.
+        yield* endTurn({
+          resetAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 })),
+        });
+        yield* worker.drain();
+        yield* runSweep;
+        yield* TestClock.adjust("1 minute");
+        yield* startsTurn(Effect.suspend(() => runSweep));
+        assert.equal(
+          (yield* projection).runs.find((run) => run.id === turns[3]?.turn.runId)
+            ?.usageLimitContinuationOfRunId,
+          waiting.id,
+        );
+        yield* endTurn({ reply: "The phone view is fine." });
+        assert.deepEqual(yield* brief, ["ready", plan]);
+      }).pipe(Effect.provide(layerSweep.pipe(Layer.provideMerge(base))));
+    }),
+  );
 });

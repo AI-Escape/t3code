@@ -2,7 +2,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type { CommandId, OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -32,26 +32,48 @@ const blockedUntilMs = ({ modelSelection }: ProjectionStore.ProjectionLimitRecov
       ? codexAccountsBlockedUntil()
       : 0;
 
+const RETRY_MIN_MS = 60_000;
+// A longer wait would itself make the thread late once the cause is gone.
+const RETRY_MAX_MS = 5 * 60_000;
+
+/** t4 fork (AI-832): the sweep's commands that failed, and when each may be tried again. */
+type FailedCommands = Map<CommandId, { readonly failures: number; readonly retryAt: number }>;
+
+const recordFailedCommand = (failed: FailedCommands, id: CommandId, nowMs: number) => {
+  const failures = (failed.get(id)?.failures ?? 0) + 1;
+  const waitMs = Math.min(RETRY_MIN_MS * 2 ** (failures - 1), RETRY_MAX_MS);
+  failed.set(id, { failures, retryAt: nowMs + waitMs });
+};
+
 /**
- * t4 fork: one sweep's commands, oldest stop first. Resumes take a slot of the
- * shared pace (limitResumePace.ts) unless the thread is being handed to
- * another free Claude account; `paced` counts those left due for a later sweep.
+ * t4 fork: one sweep's commands, oldest stop first. A resume takes a slot of the shared pace
+ * (limitResumePace.ts) unless the thread goes to another free account; `paced` counts those held
+ * for a later sweep. A command in `failed` waits for its retry time and takes no slot.
  */
 export function limitRecoveryCommands(
   candidates: ReadonlyArray<ProjectionStore.ProjectionLimitRecoveryCandidate>,
   autoResume: boolean,
   nowMs: number,
   snooze = false,
+  failed: FailedCommands = new Map(),
 ) {
   const stoppedAtMs = (thread: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
     DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt);
   let paced = 0;
   let blockedUntil = Infinity;
+  let retryAt = Infinity;
+  const produced = new Set<CommandId>();
   const commands = candidates
     .toSorted((left, right) => stoppedAtMs(left) - stoppedAtMs(right))
     .flatMap((thread) => {
       const command = limitRecoveryCommand(thread, autoResume, nowMs, snooze);
       if (command === null) return [];
+      produced.add(command.commandId);
+      const waitUntil = failed.get(command.commandId)?.retryAt ?? 0;
+      if (waitUntil > nowMs) {
+        retryAt = Math.min(retryAt, waitUntil);
+        return [];
+      }
       if (command.type === "message.dispatch") {
         const availableAt = blockedUntilMs(thread);
         if (availableAt > nowMs) {
@@ -69,7 +91,8 @@ export function limitRecoveryCommands(
       }
       return [{ thread, command }];
     });
-  return { commands, paced, blockedUntil };
+  for (const id of failed.keys()) if (!produced.has(id)) failed.delete(id);
+  return { commands, paced, blockedUntil, retryAt };
 }
 
 const makeSweep = Effect.gen(function* () {
@@ -78,6 +101,7 @@ const makeSweep = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
   const due = DueHint.make();
+  const failed: FailedCommands = new Map();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
       affectsLimitRecovery(event) ? due.invalidate : Effect.void,
@@ -95,11 +119,12 @@ const makeSweep = Effect.gen(function* () {
       autoResume: preferences.autoResumeLimitedThreads,
       snooze: preferences.snoozeLimitedThreads,
     });
-    const { commands, paced, blockedUntil } = limitRecoveryCommands(
+    const { commands, paced, blockedUntil, retryAt } = limitRecoveryCommands(
       candidates,
       preferences.autoResumeLimitedThreads,
       nowMs,
       preferences.snoozeLimitedThreads,
+      failed,
     );
     for (const { thread, command } of commands) {
       yield* Effect.gen(function* () {
@@ -113,13 +138,15 @@ const makeSweep = Effect.gen(function* () {
           // The previous dispatch can have exhausted the last account in this same sweep.
           yield* threads.dispatch(command);
         }
+        failed.delete(command.commandId);
       }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+        Effect.catchCause((cause) => {
+          recordFailedCommand(failed, command.commandId, nowMs);
+          return Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
             threadId: thread.id,
             cause,
-          }),
-        ),
+          });
+        }),
       );
     }
     // A sweep that acted, or failed to, re-checks on the next tick.
@@ -127,7 +154,11 @@ const makeSweep = Effect.gen(function* () {
     const wakeAt = yield* projections.getLimitRecoveryWakeAt(now);
     // t4 fork: threads the pace held back are due when its next slot frees.
     const pacedAt = paced > 0 ? nextResumeSlotAt(nowMs) : Infinity;
-    yield* due.record(readVersion, Math.min(wakeAt ?? Infinity, pacedAt, blockedUntil), nowMs);
+    yield* due.record(
+      readVersion,
+      Math.min(wakeAt ?? Infinity, pacedAt, blockedUntil, retryAt),
+      nowMs,
+    );
   });
 });
 
