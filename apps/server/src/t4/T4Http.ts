@@ -10,16 +10,13 @@ import {
   CommandId,
   MessageId,
   ModelSelection,
-  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadShell,
-  type OrchestrationV2TurnItem,
   ProjectId,
   ScheduledTaskId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
 } from "@t3tools/contracts";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ByteSize from "effect/ByteSize";
@@ -98,15 +95,16 @@ import {
   SUBMISSION_ID,
 } from "./answerReceipts.ts";
 import {
-  ACTIVE_RUN_STATUSES,
+  isNonBlockingMessageQuestion,
+  readOpenCard,
+  readOpenQuestionBrief,
+} from "./openQuestionBrief.ts";
+import {
   answerRequiresReadyBrief,
-  assembleQuestionBrief,
-  briefContinuationRuns,
   briefResumeMessagePrefix,
   type BriefStatus,
   hasUiMedia,
   isUiCard,
-  postedQuestionCall,
   type QuestionMessage,
 } from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
@@ -567,9 +565,6 @@ const RESUME_OPEN_CARD_NOTE =
   "stopped before its full brief landed. Finish writing the complete brief (including any " +
   "required UI screenshots/videos for UI cards) as your final reply without reposting a duplicate card.)";
 
-const isNonBlockingMessageQuestion = (req: Shell["pendingRuntimeRequest"]): boolean =>
-  req !== null && req.kind === "user_input" && req.blocking === false;
-
 // The list can be hours old by the time this thread gets a slot (AI-553).
 const stillWaiting = (queued: Shell, fresh: Shell | null, nowMs: number): fresh is Shell =>
   fresh !== null &&
@@ -594,126 +589,6 @@ const readShell = Effect.fnUntraced(function* (threadId: Shell["id"]) {
   return yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
 });
 
-const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(function* (input: {
-  readonly threads: ThreadManagementService.ThreadManagementServiceShape;
-  readonly thread: Shell;
-  readonly open: OrchestrationV2RuntimeRequest;
-  readonly item: Extract<OrchestrationV2TurnItem, { readonly type: "user_input_request" }>;
-  readonly requestItems: ReadonlyArray<OrchestrationV2TurnItem>;
-  readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
-}) {
-  const { threads, thread, open, item, requestItems, runtimeRequests } = input;
-  const askedAt = DateTime.toEpochMillis(open.createdAt);
-  const runs =
-    item.runId === null
-      ? []
-      : yield* threads
-          .getProjectThreadRecords({ projectId: thread.projectId, threadId: thread.id }, ["runs"])
-          .pipe(
-            Effect.map((r) => r.runs),
-            Effect.orElseSucceed(() => []),
-          );
-  const asked = runs.find((run) => run.id === item.runId);
-  // AI-850: the question call itself, in whichever turn recorded it.
-  const callRef = open.nativeRequestRef;
-  const callId = callRef?.nativeId ?? null;
-  const callItems =
-    callRef === null || callId === null
-      ? []
-      : yield* threads
-          .getProjectThreadRecords(
-            { projectId: thread.projectId, threadId: thread.id },
-            ["turnItems"],
-            {
-              turnItemTypes: ["dynamic_tool"],
-              turnItemNodeIds: [
-                IdAllocator.derive.nodeFromProviderItem({
-                  driver: callRef.driver,
-                  nativeItemId: callId,
-                }),
-              ],
-            },
-          )
-          .pipe(
-            Effect.map((r) => r.turnItems),
-            Effect.orElseSucceed(() => []),
-          );
-  const continuationRuns = briefContinuationRuns({
-    runs,
-    askedRunId: item.runId,
-    openRequestId: open.id,
-    askedAt,
-    requestItems,
-    runtimeRequests,
-    dynamicTools: callItems,
-  });
-  const recentRunIds =
-    asked === undefined
-      ? item.runId === null
-        ? []
-        : [item.runId]
-      : runs
-          .filter((run) => run.ordinal >= asked.ordinal)
-          .sort((a, b) => a.ordinal - b.ordinal)
-          .slice(0, 6)
-          .map((run) => run.id);
-  const briefRunIds = [
-    ...new Set([...continuationRuns.map((run) => run.id), ...recentRunIds]),
-  ].slice(0, 8);
-  // Until the call's result is recorded, a waiting wake can still bring it, however far back it queues.
-  const waitingRunIds =
-    callId === null || postedQuestionCall(callItems, callId) !== undefined
-      ? []
-      : runs.filter((run) => ACTIVE_RUN_STATUSES.has(run.status)).map((run) => run.id);
-  const runIds = [...new Set([...briefRunIds, ...waitingRunIds])];
-  const messages =
-    runIds.length === 0
-      ? []
-      : yield* threads
-          .getProjectThreadRecords(
-            { projectId: thread.projectId, threadId: thread.id },
-            ["messages"],
-            {
-              messageRunIds: runIds,
-            },
-          )
-          .pipe(
-            Effect.map((r) => r.messages),
-            Effect.orElseSucceed(() => []),
-          );
-  // AI-154 / AI-561: read send_to_user tool calls and provider error items for the asking + continuation runs.
-  // AI-850: and the reply items, for their order.
-  const runItems =
-    runIds.length === 0
-      ? []
-      : yield* threads
-          .getProjectThreadRecords(
-            { projectId: thread.projectId, threadId: thread.id },
-            ["turnItems"],
-            {
-              turnItemTypes: ["dynamic_tool", "error", "assistant_message"],
-              turnItemRunIds: runIds,
-            },
-          )
-          .pipe(
-            Effect.map((r) => r.turnItems),
-            Effect.orElseSucceed(() => []),
-          );
-  return assembleQuestionBrief({
-    messages,
-    dynamicTools: runItems,
-    errorItems: runItems,
-    requestItems,
-    runtimeRequests,
-    askedAt,
-    askedRunId: item.runId,
-    openRequestId: open.id,
-    runs,
-    responseMode: open.responseCapability.type,
-    questions: item.questions,
-  });
-});
-
 /** Sends a stopped thread on. `fresh` is the thread as just read, `queued` as it was listed. */
 const sendResume = Effect.fn("t4.T4Http.sendResume")(function* (queued: Shell, fresh: Shell) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -736,44 +611,8 @@ const sendResume = Effect.fn("t4.T4Http.sendResume")(function* (queued: Shell, f
     if (due?.type === "message.dispatch")
       return yield* threads.dispatch(due).pipe(Effect.isSuccess);
   }
-  const pendingQuestion = fresh.pendingRuntimeRequest;
-  let interruptedQuestionId: OrchestrationV2RuntimeRequest["id"] | undefined;
-  if (pendingQuestion !== null && isNonBlockingMessageQuestion(pendingQuestion)) {
-    const records = yield* threads
-      .getProjectThreadRecords(
-        { projectId: fresh.projectId, threadId: fresh.id },
-        ["turnItems", "runtimeRequests"],
-        { turnItemTypes: ["user_input_request"] },
-      )
-      .pipe(Effect.orElseSucceed(() => null));
-    const open = records?.runtimeRequests.find(
-      (candidate) => candidate.status === "pending" && candidate.id === pendingQuestion.id,
-    );
-    const item =
-      open === undefined
-        ? undefined
-        : records?.turnItems.find(
-            (candidate) =>
-              candidate.type === "user_input_request" && candidate.requestId === open.id,
-          );
-    if (
-      records !== null &&
-      open !== undefined &&
-      open.responseCapability.type === "message" &&
-      item?.type === "user_input_request"
-    ) {
-      const { briefStatus } = yield* readOpenQuestionBrief({
-        threads,
-        thread: fresh,
-        open,
-        item,
-        requestItems: records.turnItems,
-        runtimeRequests: records.runtimeRequests,
-      });
-      if (briefStatus === "interrupted") interruptedQuestionId = open.id;
-    }
-  }
-  const briefResumeQuestionId = interruptedQuestionId;
+  const open = yield* readOpenCard(threads, fresh);
+  const briefResumeQuestionId = open?.briefStatus === "interrupted" ? open.requestId : undefined;
   // t4 fork (AI-856): either prefix tells the orchestrator that a helper goes on with its task.
   const resumeMessagePrefix =
     briefResumeQuestionId !== undefined
