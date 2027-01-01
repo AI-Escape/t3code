@@ -537,6 +537,10 @@ export interface SweepSessionBoxInfraFailuresOptions<
   TThread extends SessionBoxInfraFailureThreadShell = OrchestrationV2ThreadShell,
 > {
   readonly nowMs?: number;
+  /** Which of these threads failed, in one read. Only those are read in full. */
+  readonly findFailedThreads: (
+    threadIds: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<string>, T4SessionBoxError>;
   readonly getThreadShell: (threadId: string) => Effect.Effect<TThread | null, T4SessionBoxError>;
   readonly getLatestFailureMessage?: (
     thread: TThread,
@@ -4380,7 +4384,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const box = yield* getBoxById(boxId);
     if (box === null || box.state !== "running" || stoppingBoxes.has(boxId)) return;
     const now = yield* nowIso;
-    yield* store.updateBox(boxId, { lastActiveAt: now, updatedAt: now }).pipe(Effect.ignore);
+    yield* store.touchBox(boxId, now).pipe(Effect.ignore);
   });
 
   const touchActivityFireAndForget = (boxId: string): void => {
@@ -5340,7 +5344,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             pendingCredentialRetryByBox.delete(fresh.boxId);
             yield* releasePreviewPorts(fresh.boxId).pipe(Effect.ignore);
             clearStagedUploadCacheForBox(fresh.boxId);
-            const safety = verifySnapshotSafeForHibernation(fresh);
+            const safety = yield* verifySnapshotSafeForHibernation(fresh);
             if (safety.safe) {
               const forceOnDemand =
                 isAwsSpotInstance(described) || getConfig().pricingMode === "on-demand";
@@ -6794,10 +6798,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return null;
   };
 
-  /** Verifies all fail-closed invariants required before EBS deletion (State 2 -> State 3). */
-  const verifySnapshotSafeForHibernation = (
-    box: T4SessionBoxRow,
-  ): { readonly safe: true } | { readonly safe: false; readonly reason: string } => {
+  type SnapshotSafety = { readonly safe: true } | { readonly safe: false; readonly reason: string };
+
+  /** What a box's row alone says about its snapshot. */
+  const snapshotRowSafety = (box: T4SessionBoxRow): SnapshotSafety => {
     const failClosedReason = failClosedHibernationErrorReason(box.error);
     if (failClosedReason !== null) {
       return { safe: false, reason: failClosedReason };
@@ -6810,19 +6814,40 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (!Number.isFinite(snapMs) || !Number.isFinite(activeMs) || snapMs < activeMs) {
       return { safe: false, reason: "stale_snapshot" };
     }
-    if (!NodeFS.existsSync(box.snapshotPath)) {
-      return { safe: false, reason: "snapshot_file_missing" };
-    }
-    try {
-      const diskSha = sha256Hex(NodeFS.readFileSync(box.snapshotPath));
-      if (diskSha !== box.snapshotSha256) {
-        return { safe: false, reason: "snapshot_sha256_mismatch" };
-      }
-    } catch {
-      return { safe: false, reason: "snapshot_unreadable" };
-    }
     return { safe: true };
   };
+
+  /**
+   * Verifies all fail-closed invariants required before EBS deletion (State 2 -> State 3). Reading
+   * the file takes time: a caller that deletes the disk asks `verifySnapshotBeforeDiskDelete`.
+   */
+  const verifySnapshotSafeForHibernation = Effect.fn(
+    "T4SessionBoxManager.verifySnapshotSafeForHibernation",
+  )(function* (box: T4SessionBoxRow): Effect.fn.Return<SnapshotSafety> {
+    const rowSafety = snapshotRowSafety(box);
+    if (!rowSafety.safe) return rowSafety;
+    const snapshotPath = box.snapshotPath!;
+    const unsafe = (reason: string) => ({ safe: false as const, reason });
+    return yield* Effect.promise(() =>
+      NodeFS.promises.readFile(snapshotPath).then(
+        (bytes) =>
+          sha256Hex(bytes) === box.snapshotSha256
+            ? { safe: true as const }
+            : unsafe("snapshot_sha256_mismatch"),
+        () =>
+          NodeFS.promises.access(snapshotPath).then(
+            () => unsafe("snapshot_unreadable"),
+            () => unsafe("snapshot_file_missing"),
+          ),
+      ),
+    );
+  });
+
+  /** The same, and the box was not used while its snapshot was read. */
+  const verifySnapshotBeforeDiskDelete = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
+    const safety = yield* verifySnapshotSafeForHibernation(box);
+    return safety.safe ? snapshotRowSafety((yield* getBoxById(box.boxId)) ?? box) : safety;
+  });
 
   const markPersistentSpotForOnDemandMigration = Effect.fn(
     "T4SessionBoxManager.markPersistentSpotForOnDemandMigration",
@@ -7377,8 +7402,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
       if (
         needsOnDemandMigration &&
-        verifySnapshotSafeForHibernation(latestAfterExport).safe &&
-        homeFoldersCopiedOnStop
+        homeFoldersCopiedOnStop &&
+        (yield* verifySnapshotBeforeDiskDelete(latestAfterExport)).safe
       ) {
         const instanceIdToTerminate = instanceIdToStop;
         if (instanceIdToTerminate) {
@@ -7528,7 +7553,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return { ok: false, reason: "private_sync_unverified" } as const;
       }
     }
-    const safety = verifySnapshotSafeForHibernation(current);
+    const safety = yield* verifySnapshotBeforeDiskDelete(current);
     if (!safety.safe) {
       yield* Effect.logWarning("t4 session box hibernation refused (fail-closed)", {
         boxId: current.boxId,
@@ -7651,7 +7676,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             !opts?.force &&
             box.instanceId !== null
           ) {
-            const safety = verifySnapshotSafeForHibernation(box);
+            const safety = yield* verifySnapshotBeforeDiskDelete(box);
             if (!safety.safe) {
               return { ok: false, reason: safety.reason } as const;
             }
@@ -7701,7 +7726,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 ),
               );
               const latest = (yield* getBoxById(box.boxId)) ?? box;
-              const safety = verifySnapshotSafeForHibernation(latest);
+              const safety = yield* verifySnapshotBeforeDiskDelete(latest);
               let failure = !exported.ok
                 ? {
                     errorText: exported.tooLarge
@@ -7828,7 +7853,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             box.instanceId !== null
           ) {
             // Fail-closed (N2/P1/AI-807): never delete EBS on a running/provisioning box without a verified snapshot & private sync.
-            const safety = verifySnapshotSafeForHibernation(box);
+            const safety = yield* verifySnapshotBeforeDiskDelete(box);
             const homeFoldersCopied =
               parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied === true;
             const refusalReason = !safety.safe
@@ -8229,7 +8254,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       );
                 const ec2State = described?.state.trim().toLowerCase() ?? "";
                 if (ec2State === "stopped" && isAwsSpotInstance(described)) {
-                  const safety = verifySnapshotSafeForHibernation(fresh);
+                  const safety = yield* verifySnapshotSafeForHibernation(fresh);
                   if (safety.safe && needsHomePull) {
                     return pullBackedOff
                       ? { kind: "skipped" as const, reason: "private_pull_backoff" }
@@ -8283,7 +8308,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   },
                 );
                 verifiedBootstrapByBox.delete(fresh.boxId);
-                const safety = verifySnapshotSafeForHibernation(fresh);
+                const safety = yield* verifySnapshotSafeForHibernation(fresh);
                 const pricingMode =
                   isAwsSpotInstance(described) || cfg.pricingMode === "on-demand"
                     ? ("on-demand" as const)
@@ -8367,7 +8392,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
           const stoppedMs = box.stoppedAt ? Date.parse(box.stoppedAt) : Date.parse(box.updatedAt);
           if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) return;
-          const snapshotSafety = verifySnapshotSafeForHibernation(box);
+          const snapshotSafety = yield* verifySnapshotSafeForHibernation(box);
           if (needsHomePull && snapshotSafety.safe) {
             if (!pullBackedOff) yield* copyStoppedBox(box);
             skipped.push({
@@ -9417,9 +9442,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const cfg = getConfig();
     let snapshotB64: string | undefined;
     if (opts.hydrateSnapshot && box.snapshotPath && box.snapshotSha256) {
-      const bytes = yield* Effect.try({
-        try: () => {
-          const raw = NodeFS.readFileSync(box.snapshotPath!);
+      const bytes = yield* Effect.tryPromise({
+        try: async () => {
+          const raw = await NodeFS.promises.readFile(box.snapshotPath!);
           const actual = sha256Hex(raw);
           if (actual !== box.snapshotSha256) {
             throw new Error(
@@ -10115,7 +10140,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                       reason: `EC2 instance ${box.instanceId} is ${described.state}`,
                     });
                   }
-                  const safety = verifySnapshotSafeForHibernation(box);
+                  const safety = yield* verifySnapshotSafeForHibernation(box);
                   if (!safety.safe) {
                     const err = new T4SessionBoxError({
                       operation: "describe",
@@ -10374,14 +10399,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   const wakeEc2State = wakeDescribed?.state.trim().toLowerCase() ?? "";
                   const instanceAlreadyGone = isEc2GoneState(wakeEc2State);
                   if (isAwsSpotInstance(wakeDescribed) || instanceAlreadyGone) {
-                    const safety = verifySnapshotSafeForHibernation(box);
+                    const safety = yield* instanceAlreadyGone
+                      ? verifySnapshotSafeForHibernation(box)
+                      : verifySnapshotBeforeDiskDelete(box);
                     const homeFoldersCopied =
                       parseSessionMetadataJson(box.sessionMetadataJson).homeFoldersCopied === true;
                     const canRecoverGoneArtifactsOnly =
                       instanceAlreadyGone &&
                       !safety.safe &&
                       safety.reason === "spot_reclaim_artifacts_unsynced" &&
-                      verifySnapshotSafeForHibernation({ ...box, error: null }).safe;
+                      (yield* verifySnapshotSafeForHibernation({ ...box, error: null })).safe;
                     const canRetireStoppedInstance = instanceAlreadyGone
                       ? safety.safe || canRecoverGoneArtifactsOnly
                       : safety.safe && homeFoldersCopied;
@@ -10811,11 +10838,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                           })
                           .pipe(Effect.orElseSucceed(() => null))) ?? updated);
                   } else if (isEc2GoneState(describedState)) {
-                    const safety = verifySnapshotSafeForHibernation(box);
+                    const safety = yield* verifySnapshotSafeForHibernation(box);
                     const canRecoverGoneArtifactsOnly =
                       !safety.safe &&
                       safety.reason === "spot_reclaim_artifacts_unsynced" &&
-                      verifySnapshotSafeForHibernation({ ...box, error: null }).safe;
+                      (yield* verifySnapshotSafeForHibernation({ ...box, error: null })).safe;
                     if (!safety.safe && !canRecoverGoneArtifactsOnly) {
                       const err = new T4SessionBoxError({
                         operation: "describe",
@@ -10861,8 +10888,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     });
                   }
                   if (box.snapshotSha256 !== null) {
-                    const diskSha = yield* Effect.try({
-                      try: () => sha256Hex(NodeFS.readFileSync(box.snapshotPath!)),
+                    const diskSha = yield* Effect.tryPromise({
+                      try: () => NodeFS.promises.readFile(box.snapshotPath!).then(sha256Hex),
                       catch: (cause) =>
                         new T4SessionBoxError({
                           operation: "ensure-ready",
@@ -12523,7 +12550,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const latestPreUpdate = (yield* getBoxById(box.boxId)) ?? box;
             const emergencyFlushIncomplete = isEmergencyFlushIncompleteDetail(input.detail);
             const snapshotSafe =
-              emergencyExportOk && verifySnapshotSafeForHibernation(latestPreUpdate).safe;
+              emergencyExportOk && (yield* verifySnapshotBeforeDiskDelete(latestPreUpdate)).safe;
             // Hibernate only if this emergency export succeeded fresh, passes fail-closed checks,
             // ~/artifacts finished flushing, and both home folders were copied; otherwise preserve EBS.
             const canHibernate = snapshotSafe && !emergencyFlushIncomplete && homeFoldersSynced;
@@ -13195,6 +13222,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const seenThreads = new Set<string>();
       const healedBoxesInSweep = new Map<string, { readonly forceRebootstrapped: boolean }>();
       const failedHealsInSweep = new Map<string, string>();
+      const failedThreads = yield* sweepOptions
+        .findFailedThreads([
+          ...new Set(boxes.flatMap((box) => [box.threadId, ...getAttachedThreadsForBox(box)])),
+        ])
+        .pipe(
+          Effect.map((threadIds) => new Set(threadIds)),
+          Effect.tapError((error) =>
+            Effect.logWarning("t4 session box recovery could not read which threads failed", {
+              error,
+            }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
 
       for (const box of boxes) {
         const preSweepSecretSyncFails = consecutiveSecretSyncFailures.get(box.boxId) ?? 0;
@@ -13207,6 +13247,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             skipped.push({ threadId, reason: "in_flight" });
             continue;
           }
+
+          if (failedThreads === null) {
+            skipped.push({ threadId, reason: "lookup_failed" });
+            continue;
+          }
+          if (!failedThreads.has(threadId)) continue;
 
           const shell = yield* sweepOptions
             .getThreadShell(threadId)
