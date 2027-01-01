@@ -759,7 +759,13 @@ it.effect("asks an agent to call again when its own turn has not opened in time"
       Effect.forkScoped({ startImmediately: true }),
     );
     yield* call("reads", ended);
+    const switchedAway = yield* answer("acts_as_caller", {
+      ...ended,
+      thread: { ...ended.thread!, providerInstanceId: claudeInstanceId },
+    }).pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* call("reads", ended);
     yield* TestClock.adjust("2 minutes");
+    expect(yield* Fiber.join(switchedAway)).toContain("no longer owns an active thread run");
     const refusal = yield* Fiber.join(acting);
     expect(refusal).toContain("parent_not_active");
     expect(refusal).toContain("make the same call again");

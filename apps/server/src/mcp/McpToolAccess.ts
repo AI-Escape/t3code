@@ -166,7 +166,9 @@ const liveCaller = Effect.fn("McpToolAccess.liveCaller")(function* <E, R>(
   yield* assertLiveCaller(current).pipe(
     // t4 fork (AI-890): an agent told that it has no turn gives up; this one only has to ask again.
     Effect.mapError((refusal) =>
-      Option.isNone(active) && runOnItsWay() !== undefined
+      Option.isNone(active) &&
+      runOnItsWay() !== undefined &&
+      current.caller?.providerInstanceId === thread?.providerInstanceId
         ? new OrchestratorMcpFailure({
             code: refusal.code,
             message:

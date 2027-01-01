@@ -596,4 +596,53 @@ describe("ProviderContinuationService", () => {
         assert.deepEqual(yield* statuses, ["completed", "starting", "queued"]);
       }).pipe(Effect.provide(harnessLayer("continuation-queued-wake")), Effect.scoped),
   );
+
+  it.effect.each([
+    ["stopped", { status: "cancelled" }],
+    ["held for the user", { queueHeld: true }],
+  ] as const)("lets a waking agent's tools go when its queued run is %s", ([name, change]) =>
+    Effect.gen(function* () {
+      yield* createThread(threadId);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:closing"),
+        threadId,
+        messageId: MessageId.make("message:closing"),
+        text: "closing",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const wakeQueued = yield* awaitEvent(
+        (event) => event.type === "run.created" && event.payload.ordinal === 2,
+      );
+      yield* requests.offer({ threadId, providerThreadId, driver, detail: null });
+      yield* Fiber.join(wakeQueued);
+      yield* TestClock.adjust("1 second");
+      const wake = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+      assert.equal(wake.status, "queued");
+      const nextRun = requests.settled!(threadId);
+      assert.isDefined(nextRun);
+
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`evt:${name}`),
+            type: "run.updated",
+            threadId,
+            runId: wake.id,
+            occurredAt: now,
+            payload: { ...wake, ...change },
+          },
+        ],
+      });
+      yield* nextRun!;
+      assert.isUndefined(requests.settled!(threadId));
+    }).pipe(Effect.provide(harnessLayer(`continuation-wake-${name}`)), Effect.scoped),
+  );
 });
