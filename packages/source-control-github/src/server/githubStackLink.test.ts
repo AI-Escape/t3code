@@ -50,8 +50,13 @@ interface FakePullRequest {
 const fakeRepository = (
   pullRequests: ReadonlyArray<FakePullRequest>,
   stacks: Array<{ number: number; layers: Array<number> }>,
+  branches: {
+    readonly protectedBranches?: ReadonlySet<string>;
+    readonly lookup?: { readonly status: number; readonly body: string };
+  } = {},
 ) => {
   const posts: Array<{ readonly path: string; readonly body: unknown }> = [];
+  const gets: Array<string> = [];
   const toPull = (pr: FakePullRequest) => ({
     number: pr.number,
     head: { ref: pr.head },
@@ -91,6 +96,11 @@ const fakeRepository = (
       const head = params.get("head")!.replace("acme:", "");
       return pullRequests.filter((pr) => pr.head === head).map(toPull);
     }
+    const branch = /^branches\/([^/]+)$/.exec(route!);
+    if (branch) {
+      const name = decodeURIComponent(branch[1]!);
+      return { name, protected: branches.protectedBranches?.has(name) ?? false };
+    }
     return toPull(pullRequests.find((pr) => `pulls/${pr.number}` === route)!);
   };
   const http = HttpClient.make((request) =>
@@ -102,9 +112,12 @@ const fakeRepository = (
           ? (JSON.parse(new TextDecoder().decode(request.body.body)) as unknown)
           : undefined;
       if (request.method === "POST") posts.push({ path, body });
+      else gets.push(path.replace("repos/acme/app/", ""));
+      const failed = path.startsWith("repos/acme/app/branches/") ? branches.lookup : undefined;
       return HttpClientResponse.fromWeb(
         request,
-        new Response(JSON.stringify(answer(path, body)), {
+        new Response(failed?.body ?? JSON.stringify(answer(path, body)), {
+          status: failed?.status ?? 200,
           headers: { "content-type": "application/json" },
         }),
       );
@@ -115,7 +128,7 @@ const fakeRepository = (
     Layer.provideMerge(GitHubQuota.layer),
     Layer.provideMerge(SourceControlRateLimit.layer),
   );
-  return { layer, posts, stacks };
+  return { layer, posts, gets, stacks };
 };
 
 const link = (number: number, repository: ReturnType<typeof fakeRepository>) =>
@@ -161,5 +174,89 @@ it.effect("refuses to branch a stack whose layer below already has one above it"
     const error = yield* Effect.flip(link(4, repository));
     expect(error._tag).toBe("GitHubStackBranchedError");
     expect(repository.posts).toEqual([]);
+  }),
+);
+
+it.effect.each(["staging", "Staging", "release/2026.1"])(
+  "leaves a PR on %s out of that branch's open release PR",
+  (base) =>
+    Effect.gen(function* () {
+      const repository = fakeRepository(
+        [
+          { number: 1, head: base, base: "main" },
+          { number: 2, head: "feature/a", base },
+        ],
+        [],
+      );
+      expect(yield* link(2, repository)).toBeNull();
+      expect(repository.posts).toEqual([]);
+      expect(repository.gets).toEqual(["stacks?pull_request=2", "pulls/2"]);
+    }),
+);
+
+it.effect("stacks a feature chain on staging without its release PR", () =>
+  Effect.gen(function* () {
+    const repository = fakeRepository(
+      [
+        { number: 1, head: "staging", base: "main" },
+        { number: 2, head: "feature/a", base: "staging" },
+        { number: 3, head: "feature/b", base: "feature/a" },
+      ],
+      [],
+    );
+    expect((yield* link(3, repository))?.layers.map((layer) => layer.number)).toEqual([2, 3]);
+    expect(repository.posts).toEqual([
+      { path: "repos/acme/app/stacks", body: { pull_requests: [2, 3] } },
+    ]);
+    expect(repository.gets.filter((path) => path.startsWith("branches/"))).toEqual([
+      "branches/feature%2Fa",
+    ]);
+  }),
+);
+
+const onLiveRc: ReadonlyArray<FakePullRequest> = [
+  { number: 1, head: "live-rc", base: "main" },
+  { number: 2, head: "feature/a", base: "live-rc" },
+  { number: 3, head: "feature/b", base: "feature/a" },
+  { number: 4, head: "hotfix", base: "main" },
+];
+
+it.effect("ends a stack at a protected branch, even when its own PR is already stacked", () =>
+  Effect.gen(function* () {
+    const protectedBranches = new Set(["live-rc"]);
+    const alone = fakeRepository(onLiveRc, [], { protectedBranches });
+    expect(yield* link(2, alone)).toBeNull();
+    expect(alone.posts).toEqual([]);
+
+    const chained = fakeRepository(onLiveRc, [], { protectedBranches });
+    expect((yield* link(3, chained))?.layers.map((layer) => layer.number)).toEqual([2, 3]);
+
+    // Top of its stack would be added to; anywhere lower would be refused as a branch.
+    for (const layers of [
+      [4, 1],
+      [1, 4],
+    ]) {
+      const stacked = fakeRepository(onLiveRc, [{ number: 7, layers }], { protectedBranches });
+      expect(yield* link(2, stacked)).toBeNull();
+      expect(stacked.posts).toEqual([]);
+    }
+  }),
+);
+
+it.effect("stacks nothing when the branch lookup fails, and reports all but a missing branch", () =>
+  Effect.gen(function* () {
+    const failing = (status: number, body: string) =>
+      fakeRepository(onLiveRc, [], { lookup: { status, body } });
+    for (const [repository, tag] of [
+      [failing(403, `{"message":"Forbidden"}`), "GitHubApiResponseError"],
+      [failing(500, `{"message":"Server Error"}`), "GitHubApiResponseError"],
+      [failing(200, `{"name":"live-rc"}`), "GitHubStackResponseInvalidError"],
+    ] as const) {
+      expect((yield* Effect.flip(link(2, repository)))._tag).toBe(tag);
+      expect(repository.posts).toEqual([]);
+    }
+    const missing = failing(404, `{"message":"Branch not found"}`);
+    expect(yield* link(2, missing)).toBeNull();
+    expect(missing.posts).toEqual([]);
   }),
 );

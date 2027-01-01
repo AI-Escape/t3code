@@ -45,13 +45,24 @@ const PullRequestRef = Schema.Struct({
 const decodePullRequest = Schema.decodeEffect(Schema.fromJsonString(PullRequestRef));
 const decodePullRequests = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(PullRequestRef)));
 
+const decodeBranch = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ protected: Schema.Boolean })),
+);
+
 // Well past any stack a person reviews; it only stops a base-branch cycle.
 const MAX_LAYERS = 30;
 
+// t4 fork: a stack ends at an integration or release branch, so a feature PR never joins that
+// branch's own open release PR (`staging -> main`).
+const LONG_LIVED_BRANCH =
+  /^(?:main|master|staging|stage|dev|develop|development|production|prod|release|beta|canary|next|qa|uat|trunk|integration|releases?\/.*)$/i;
+const isLongLivedBranchName = (ref: string): boolean => LONG_LIVED_BRANCH.test(ref);
+
 /**
  * Puts a pull request into a native stack with the open pull requests below it, which its base
- * branch chain names: extends the stack the layer below is the top of, or creates one. Null when
- * there is nothing below it to stack on, or the host has no stacks.
+ * branch chain names: extends the stack the layer below is the top of, or creates one. The chain
+ * ends at the default branch, a long-lived branch or a protected one. Null when there is nothing
+ * below it to stack on, or the host has no stacks.
  */
 export const linkGitHubPullRequestStack = Effect.fn("linkGitHubPullRequestStack")(
   function* (input: {
@@ -83,6 +94,14 @@ export const linkGitHubPullRequestStack = Effect.fn("linkGitHubPullRequestStack"
         return yield* invalid(Result.isFailure(decoded) ? decoded.failure : undefined);
       return decoded.success;
     });
+    // t4 fork: a protected branch is a trunk too. Only a 404 (the branch is gone) is settled here;
+    // any other failure reaches the caller rather than risk a wrong stack.
+    const isStackTrunk = (branch: string) =>
+      rest(`${endpoint}/branches/${encodeURIComponent(branch)}`).pipe(
+        Effect.flatMap((response) => decodeBranch(response.body).pipe(Effect.mapError(invalid))),
+        Effect.map((decoded) => decoded.protected),
+        Effect.catchTags({ GitHubApiNotFoundError: () => Effect.succeed(true) }),
+      );
 
     return yield* Effect.gen(function* () {
       const own = yield* stackOf(input.number);
@@ -94,14 +113,17 @@ export const linkGitHubPullRequestStack = Effect.fn("linkGitHubPullRequestStack"
       );
       // Top first; reversed into the host's bottom-to-top order when sent.
       const above = [input.number];
-      while (current.base.ref !== current.base.repo.default_branch) {
+      while (
+        current.base.ref !== current.base.repo.default_branch &&
+        !isLongLivedBranchName(current.base.ref)
+      ) {
         const head = encodeURIComponent(`${owner}:${current.base.ref}`);
         const [below] = yield* rest(`${endpoint}/pulls?state=open&head=${head}&per_page=1`).pipe(
           Effect.flatMap((response) =>
             decodePullRequests(response.body).pipe(Effect.mapError(invalid)),
           ),
         );
-        if (below === undefined) break;
+        if (below === undefined || (yield* isStackTrunk(current.base.ref))) break;
         const stack = yield* stackOf(below.number);
         if (stack !== null) {
           const top = stack.layers.at(-1);
