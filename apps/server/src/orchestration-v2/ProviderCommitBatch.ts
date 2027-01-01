@@ -16,7 +16,11 @@ import { estimateSerializedBytes } from "./LiveStreamBudget.ts";
 const MAX_EVENTS = 64;
 const MAX_BYTES = 1024 * 1024;
 // While another write waits, a shared transaction stops taking jobs after this long.
-const MAX_HOLD_NANOS = 100_000_000n;
+const MIN_HOLD_MILLIS = 100;
+// t4 fork (AI-853): on a busy server another write always waits, and every cut batch queues for the
+// writer again, so the snapshots fell minutes behind. A transaction may hold the writer as long as
+// its oldest job has waited, up to this. A waiting command still cuts it after the current job.
+const MAX_HOLD_MILLIS = 400;
 // A stream waiting this long ranks like a main thread, so subagents cannot starve.
 const STARVATION_MILLIS = 30_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
@@ -320,18 +324,27 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const outcomes = new Map<Job, Exit.Exit<void, CommitBatchError>>();
+        const oldest = Math.min(
+          ...units.flatMap(({ job, superseded }) =>
+            [job, ...superseded].map(({ queuedAt }) => queuedAt),
+          ),
+        );
         let taken = 0;
         const work = Effect.gen(function* () {
           // A retried transaction runs this again from the first unit.
           outcomes.clear();
           taken = 0;
           const startedAt = yield* Clock.monotonicTimeNanos;
+          const waited = (yield* Clock.currentTimeMillis) - oldest;
+          const maxHoldNanos =
+            BigInt(Math.min(MAX_HOLD_MILLIS, Math.max(MIN_HOLD_MILLIS, Math.trunc(waited)))) *
+            1_000_000n;
           for (const { job, superseded } of units) {
             // A waiting command needs only its own thread's earlier snapshots.
             if (taken > 0 && waitingWrites.size > 0) {
               const elapsed = (yield* Clock.monotonicTimeNanos) - startedAt;
               for (const [jobs, priority] of waitingWrites) {
-                if (priority !== "command" && elapsed < MAX_HOLD_NANOS) continue;
+                if (priority !== "command" && elapsed < maxHoldNanos) continue;
                 if (
                   !units.some(
                     (unit, index) =>

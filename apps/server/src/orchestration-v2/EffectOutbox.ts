@@ -30,6 +30,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as Statement from "effect/sql/Statement";
 
 import { forkParked } from "../serverActivation.ts";
 
@@ -293,6 +294,10 @@ export interface EffectOutboxV2Shape {
   readonly enqueue: (
     effects: ReadonlyArray<PendingOrchestrationEffectV2>,
   ) => Effect.Effect<void, EffectOutboxError>;
+  /** The statements of `enqueue`, for a caller that sends them with its own. */
+  readonly prepareEnqueue: (
+    effects: ReadonlyArray<PendingOrchestrationEffectV2>,
+  ) => Effect.Effect<ReadonlyArray<Statement.Statement<unknown>>, EffectOutboxError>;
   readonly get: (
     effectId: string,
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
@@ -548,46 +553,53 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) => new EffectOutboxError({ operation, cause })),
       );
 
+    const prepareEnqueue = Effect.fnUntraced(
+      function* (effects: ReadonlyArray<PendingOrchestrationEffectV2>) {
+        const now = yield* DateTime.now;
+        const nowIso = DateTime.formatIso(now);
+        const statements: Array<Statement.Statement<unknown>> = effects.map(
+          (effect) => sql`
+            INSERT INTO orchestration_v2_effect_outbox (
+              effect_id,
+              command_id,
+              thread_id,
+              effect_type,
+              payload_json,
+              status,
+              attempt_count,
+              available_at,
+              created_at,
+              updated_at
+            )
+            VALUES (
+              ${effect.id},
+              ${effect.commandId},
+              ${effect.threadId},
+              ${effect.request.type},
+              ${encodeRequest(effect.request)},
+              'pending',
+              0,
+              ${DateTime.formatIso(effect.availableAt ?? now)},
+              ${nowIso},
+              ${nowIso}
+            )
+            ON CONFLICT(effect_id) DO NOTHING
+          `,
+        );
+        return statements;
+      },
+      Effect.mapError((cause) => new EffectOutboxError({ operation: "enqueue", cause })),
+    );
+
     const service: EffectOutboxV2Shape = {
       enqueue: Effect.fn("EffectOutbox.enqueue")(
         function* (effects) {
-          const now = yield* DateTime.now;
-          const nowIso = DateTime.formatIso(now);
-          yield* Effect.forEach(
-            effects,
-            (effect) => sql`
-              INSERT INTO orchestration_v2_effect_outbox (
-                effect_id,
-                command_id,
-                thread_id,
-                effect_type,
-                payload_json,
-                status,
-                attempt_count,
-                available_at,
-                created_at,
-                updated_at
-              )
-              VALUES (
-                ${effect.id},
-                ${effect.commandId},
-                ${effect.threadId},
-                ${effect.request.type},
-                ${encodeRequest(effect.request)},
-                'pending',
-                0,
-                ${DateTime.formatIso(effect.availableAt ?? now)},
-                ${nowIso},
-                ${nowIso}
-              )
-              ON CONFLICT(effect_id) DO NOTHING
-            `,
-            { concurrency: 1, discard: true },
-          );
+          yield* sql.batch(yield* prepareEnqueue(effects));
           // EventSink owns the corresponding post-commit notification.
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "enqueue", cause })),
       ),
+      prepareEnqueue,
       get: (effectId) =>
         sql<EffectRow>`
           SELECT *
