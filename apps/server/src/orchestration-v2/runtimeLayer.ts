@@ -1,6 +1,7 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as T4 from "../t4/layer.ts";
+import * as T4Config from "../t4/T4Config.ts";
 import * as T4Jobs from "../t4/T4Jobs.ts";
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -337,6 +338,8 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
       ProcessRunner.layer,
+      // t4 fork (AI-889): the client's model list, for a wake whose own model has no quota.
+      T4Config.layer,
     ),
   ),
 );

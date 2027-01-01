@@ -15,11 +15,27 @@ const MESSAGE_ID_PREFIXES = ["t4:bulk-resume-msg:", BRIEF_RESUME_MESSAGE_PREFIX]
 const DELIVERY_NOTE_OPENING = "(Thread tools: ";
 const afterLastDeliveryNote = (opening: string) => `)\n\n${opening}`;
 
+const opensWith = (text: string, opening: string): boolean =>
+  text.startsWith(opening) ||
+  (text.startsWith(DELIVERY_NOTE_OPENING) && text.includes(afterLastDeliveryNote(opening)));
+
 export const isT4Note = (message: { readonly id: string; readonly text: string }): boolean =>
   MESSAGE_ID_PREFIXES.some((prefix) => message.id.startsWith(prefix)) ||
-  OPENINGS.some((opening) => message.text.startsWith(opening)) ||
-  (message.text.startsWith(DELIVERY_NOTE_OPENING) &&
-    OPENINGS.some((opening) => message.text.includes(afterLastDeliveryNote(opening))));
+  OPENINGS.some((opening) => opensWith(message.text, opening));
+
+/** Begins the note of the resume that follows a limit's reset (`POST /api/t4/resume-limited`). */
+export const LIMIT_RESET_OPENING =
+  "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset.";
+
+/**
+ * t4 fork (AI-889): a message that only makes a stopped session go on, so it asks for nothing new:
+ * T3's Resume button sends no text, every other resume one of these openings or a note.
+ */
+export const isResumeMessage = (message: { readonly id: string; readonly text: string }): boolean =>
+  message.text.trim() === "" ||
+  opensWith(message.text, "Continue where you left off.") ||
+  opensWith(message.text, LIMIT_RESET_OPENING) ||
+  isT4Note(message);
 
 /** `isT4Note` for a row of `orchestration_v2_projection_messages`. */
 export const isT4NoteSql = (sql: SqlClient.SqlClient, alias: string) => {

@@ -8658,6 +8658,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
       command.usageLimitContinuationOfRunId,
+      command.ifLatestRunId,
       command.steerFollowUpOfRunId,
       command.delegatedCompletion?.parentRunId,
       ...(command.dispatchMode.type === "steer_active" ||
@@ -8730,6 +8731,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (command.modelSelection ?? projection.thread.modelSelection).instanceId
     ) {
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+    }
+    // t4 fork (AI-889): decided again under the thread lock, so a resume that came first wins.
+    if (
+      command.ifLatestRunId !== undefined &&
+      latestExecutedRun(projection.runs)?.id !== command.ifLatestRunId
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Another run started in this thread since.",
+      });
     }
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);

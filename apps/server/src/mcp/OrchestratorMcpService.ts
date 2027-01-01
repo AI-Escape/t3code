@@ -217,6 +217,8 @@ const DEFAULT_THREAD_RUN_LIMIT = 1;
 // t4 fork (AI-93): long items cost agents their context; a cut item says how to read on.
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 1_500;
 const SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 120;
+const ONLY_AT_THIS_TIME_REFUSAL =
+  "onlyAtThisTime is for a one-time wake ({type:'once'}) of one thread. A repeating task or one that starts new threads can't have it.";
 const THREAD_READ_TRUNCATED_NOTE =
   "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`.";
 const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
@@ -2916,6 +2918,13 @@ const make = Effect.gen(function* () {
               ),
             }
           : input.schedule;
+      // t4 fork (AI-889): timedWakes.ts watches over one wake in one thread.
+      if (
+        input.onlyAtThisTime === true &&
+        (schedule.type !== "once" || (boundThread === undefined && !bindToCurrentThread))
+      ) {
+        return yield* failure("invalid_request", ONLY_AT_THIS_TIME_REFUSAL);
+      }
       // Scope the idempotency key by provider session so two callers
       // reusing the same clientRequestId cannot collide on one task row.
       const commandId =
@@ -2930,7 +2939,10 @@ const make = Effect.gen(function* () {
         title,
         prompt: input.prompt,
         enabled: input.enabled ?? true,
-        schedule,
+        schedule:
+          schedule.type === "once" && input.onlyAtThisTime !== undefined
+            ? { ...schedule, onlyAtThisTime: input.onlyAtThisTime }
+            : schedule,
         projectId,
         threadId:
           boundThread !== undefined
@@ -3059,26 +3071,31 @@ const make = Effect.gen(function* () {
           (threadId === null) === (existing.threadId === null)
             ? existing.workspaceStrategy
             : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
+        // t4 fork: {type:'once', delayMs} is stored as {type:'once', runAt}.
+        const schedule =
+          input.schedule === undefined
+            ? existing.schedule
+            : "delayMs" in input.schedule
+              ? {
+                  type: "once" as const,
+                  runAt: DateTime.formatIso(
+                    DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + input.schedule.delayMs),
+                  ),
+                }
+              : input.schedule;
+        if (input.onlyAtThisTime === true && (schedule.type !== "once" || threadId === null)) {
+          return yield* failure("invalid_request", ONLY_AT_THIS_TIME_REFUSAL);
+        }
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           requireExisting: true,
           title: firstLineTitle(input.title) ?? existing.title,
           prompt: input.prompt ?? existing.prompt,
           enabled: input.enabled ?? existing.enabled,
-          // t4 fork: {type:'once', delayMs} is stored as {type:'once', runAt}.
           schedule:
-            input.schedule === undefined
-              ? existing.schedule
-              : "delayMs" in input.schedule
-                ? {
-                    type: "once" as const,
-                    runAt: DateTime.formatIso(
-                      DateTime.makeUnsafe(
-                        (yield* Clock.currentTimeMillis) + input.schedule.delayMs,
-                      ),
-                    ),
-                  }
-                : input.schedule,
+            schedule.type === "once" && input.onlyAtThisTime !== undefined
+              ? { ...schedule, onlyAtThisTime: input.onlyAtThisTime }
+              : schedule,
           projectId: existing.projectId,
           threadId,
           threadMode:

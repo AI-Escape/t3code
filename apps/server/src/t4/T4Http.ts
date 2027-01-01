@@ -65,6 +65,8 @@ import * as T4Delivery from "./T4Delivery.ts";
 import { factsFor } from "./T4Facts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
+import * as T4TimedWakeCards from "./T4TimedWakeCards.ts";
+import { LIMIT_RESET_OPENING } from "./t4Notes.ts";
 import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
@@ -558,7 +560,7 @@ const limitedThreads = (stopped: ReadonlyArray<Shell>, nowMs: number) =>
   );
 
 const RESUME_NOTE =
-  "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset. Re-read " +
+  `${LIMIT_RESET_OPENING} Re-read ` +
   "real state (git, PRs, `t3_owed`, Linear) and carry on from where you were. Your local stack may " +
   "have been stopped while you were idle - bring it back only if you need it.)";
 
@@ -2089,6 +2091,22 @@ export const layer = Layer.mergeAll(
         }
       }
 
+      // t4 fork (AI-889): a wake that was right only at its time and was not done then.
+      const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+      if (Option.isSome(sqlOpt)) {
+        all.push(
+          ...(yield* T4TimedWakeCards.pendingTimedWakeCards({
+            sql: sqlOpt.value,
+            threads,
+            now,
+          }).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("t4.timed-wake-cards-unread", { cause }).pipe(Effect.as([])),
+            ),
+          )),
+        );
+      }
+
       return json({ pending: all });
     }),
   ),
@@ -2616,6 +2634,22 @@ export const layer = Layer.mergeAll(
           now: yield* Clock.currentTimeMillis,
         });
       });
+      const readTimedWake = Effect.fnUntraced(function* (wantedRequestId: string | null) {
+        const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+        if (Option.isNone(sqlOpt)) return null;
+        return yield* T4TimedWakeCards.readTimedWakeQuestion({
+          sql: sqlOpt.value,
+          thread,
+          requestId: wantedRequestId,
+          now: yield* Clock.currentTimeMillis,
+        });
+      });
+      if (T4TimedWakeCards.isTimedWakeRequestId(requestId)) {
+        const question = yield* readTimedWake(requestId);
+        return question === null
+          ? json({ error: "that question is no longer open" }, 409)
+          : json(question);
+      }
       if (T4ReleaseAlert.isRmBlockedRequestId(requestId)) {
         const alertQuestion = yield* readRmAlert(requestId);
         return alertQuestion === null
@@ -2633,7 +2667,7 @@ export const layer = Layer.mergeAll(
       );
       if (open === undefined) {
         if (requestId === null) {
-          const alertQuestion = yield* readRmAlert(null);
+          const alertQuestion = (yield* readRmAlert(null)) ?? (yield* readTimedWake(null));
           if (alertQuestion !== null) return json(alertQuestion);
         }
         return json({ error: "that question is no longer open" }, 409);
@@ -2714,6 +2748,19 @@ export const layer = Layer.mergeAll(
           now: yield* Clock.currentTimeMillis,
         });
         if (res.status === 200) pendingByThread.clear();
+        return json(res.body, res.status);
+      }
+      if (T4TimedWakeCards.isTimedWakeRequestId(input.requestId)) {
+        const given = input.answer ?? Object.values(input.answers ?? {})[0] ?? "";
+        const res = yield* T4TimedWakeCards.answerTimedWake({
+          sql: yield* SqlClient.SqlClient,
+          threads,
+          scheduled: yield* ScheduledTasks.ScheduledTaskService,
+          thread,
+          requestId: input.requestId,
+          answer: typeof given === "string" ? given : given.join("\n"),
+          now: yield* Clock.currentTimeMillis,
+        });
         return json(res.body, res.status);
       }
       const crypto = yield* SecureRandom.SecureRandom;

@@ -1,6 +1,7 @@
 /**
  * t4 fork (AI-871): the models a stopped release manager can move to, and whether each has quota
- * left. Only its card uses this: agents and the model pickers keep their own lists.
+ * left. Only its card and a wake that is right at one time (AI-889) use this: agents and the model
+ * pickers keep their own lists.
  */
 import {
   isProviderAvailable,
@@ -63,7 +64,8 @@ export interface RmModels {
   readonly offered: ReadonlyArray<RmModel>;
 }
 
-const identityOf = (slug: string) => {
+/** `opus` and `5.6` of `claude-opus-5-6`. */
+export const identityOf = (slug: string) => {
   const bare = slug.toLowerCase().replace(/^(?:claude|gpt|gemini)-/, "");
   const version = /\d+(?:[.-]\d+)*/.exec(bare)?.[0] ?? "";
   return {

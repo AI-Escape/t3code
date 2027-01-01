@@ -73,6 +73,8 @@ const ScheduledTaskOnceSchedule = Schema.Struct({
       (value) => isIsoWithOffset(value) || "Expected an ISO date and time with an offset.",
     ),
   ),
+  // t4 fork (AI-889): right only at `runAt`. Saves that leave it out keep the stored value.
+  onlyAtThisTime: Schema.optional(Schema.Boolean),
 });
 
 const ScheduledTaskWebhookSignatureFields = {
