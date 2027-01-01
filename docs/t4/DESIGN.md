@@ -404,6 +404,8 @@ and every loop swept all boxes, held a git place and took the place of whoever l
   could not go on later (`canResumeLater`) keeps its box.
 - **A sweep asks AWS once.** A box missing from that answer, or changed since, waits for the next sweep,
   because "not in the answer" must never read as "gone".
+- **A box that stopped less than 2 minutes ago is never a ghost.** AWS can still say "running" for some
+  seconds after a stop, by t4 or by the box itself, and a ghost with a safe snapshot loses its disk.
 
 ## Messages to a Session Box (AI-863)
 

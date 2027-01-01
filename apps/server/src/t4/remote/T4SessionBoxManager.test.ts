@@ -8214,6 +8214,7 @@ if (op === "launch") {
           // 3. Reap catches ghost-running persistent Spot auto-restart while DB says stopped:
           //    (a) Unsafe snapshot (spot_reclaim_snapshot_failed) -> calls awsDriver.stop, keeps EBS & instanceId.
           describeStateByInstance.set("i-sir-mig", "running");
+          yield* TestClock.adjust("2 minutes");
           const reapGhostUnsafe = yield* mgr.reap();
           expect(reapGhostUnsafe.stopped).toContain("box-spot-mig");
           expect(reapGhostUnsafe.hibernated).not.toContain("box-spot-mig");
@@ -8307,6 +8308,7 @@ if (op === "launch") {
               updatedAt: nowT,
             }),
           );
+          yield* TestClock.adjust("2 minutes");
           const reapGhostSafe = yield* mgr.reap();
           expect(reapGhostSafe.hibernated).toContain("box-ghost-safe");
           const afterGhostSafe = yield* store.getByBoxId("box-ghost-safe");
@@ -10080,6 +10082,7 @@ if (id === "i-camel") {
             lifecycle: "spot",
             spotRequestId: "sir-unsynced",
           });
+          yield* TestClock.adjust("2 minutes");
           const reapGhost = yield* mgr.reap();
           expect(reapGhost.stopped).toContain("box-spot-unsynced");
           expect(reapGhost.hibernated).not.toContain("box-spot-unsynced");
