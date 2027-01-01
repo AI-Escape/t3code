@@ -796,7 +796,52 @@ it.live(
         const updatedPt = providerThreads.find((pt) => pt.id === providerThreadId);
         assert.isDefined(updatedPt);
         assert.include(updatedPt!.providerSessionId ?? "", `:box:${migratedBox.boxId}`);
-        assert.deepEqual(ensured, [migratedBox.boxId]);
+        // Before the files are restored, and again when the provider session opens.
+        assert.deepEqual(ensured, [migratedBox.boxId, migratedBox.boxId]);
+      }),
+    ),
+);
+
+it.live(
+  "a Session Box holds the folder: its turn end and its rewind leave this machine alone",
+  () =>
+    withThread({ projectIsRepository: true }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, write, taskFolder, fileSystem } = thread;
+        yield* thread.turn(1, write(path.join(folders.shop, "a.txt"), "1"));
+        const ready: Array<string> = [];
+        const waking: Array<boolean | undefined> = [];
+        let holdsFolder = false;
+        // The box stopped before the turn's end was recorded, and answers nothing.
+        const boxes = {
+          getBoxForThread: () => Effect.succeed(null),
+          getBoxForPath: () =>
+            Effect.succeed(holdsFolder ? { boxId: "box-rewind", state: "running" } : null),
+          ensureBoxReady: (boxId: string) => Effect.sync(() => ready.push(boxId)),
+          runCommand: (_boxId: string, command: { readonly wakeIfStopped?: boolean }) =>
+            Effect.sync(() => {
+              waking.push(command.wakeIfStopped);
+              return null;
+            }),
+        } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+        const onBox = Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes);
+
+        yield* thread
+          .turn(
+            2,
+            Effect.sync(() => {
+              holdsFolder = true;
+            }),
+          )
+          .pipe(onBox);
+        assert.equal((yield* thread.recorded).checkpoints.shop?.[2], "error");
+        assert.isAbove(waking.length, 0);
+        assert.isTrue(waking.every((wakeIfStopped) => wakeIfStopped === false));
+
+        yield* fileSystem.remove(taskFolder.root, { recursive: true });
+        yield* thread.rewind(1).pipe(onBox, Effect.flip);
+        assert.include(ready, "box-rewind");
+        assert.isFalse(yield* fileSystem.exists(taskFolder.root));
       }),
     ),
 );

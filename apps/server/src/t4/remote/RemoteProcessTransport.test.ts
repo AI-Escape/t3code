@@ -437,6 +437,86 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
       }),
   );
 
+  it("a command that must clean up has ended when its caller goes on (AI-823)", async () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-stop-"));
+    const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "session-box-ed25519.pem"));
+    const agent = await startMockSessionAgent({
+      boxId: "box-stop",
+      client: "usa-rs",
+      publicKey: pair.publicKey,
+      fsRoot: tmp,
+      initialBootstrapped: true,
+    });
+    // Forwards to the agent, so a test can cut the connection while the process lives on.
+    const sockets = new Set<NodeNet.Socket>();
+    const link = NodeNet.createServer((socket) => {
+      const upstream = NodeNet.connect(agent.port, "127.0.0.1");
+      for (const end of [socket, upstream]) {
+        sockets.add(end);
+        end.on("error", () => {});
+        end.on("close", () => sockets.delete(end));
+      }
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+    await new Promise<void>((resolve) => link.listen(0, "127.0.0.1", resolve));
+    const target: SessionBoxTarget = {
+      boxId: "box-stop",
+      client: "usa-rs",
+      privateIp: "127.0.0.1",
+      directEndpoint: `http://127.0.0.1:${(link.address() as NodeNet.AddressInfo).port}`,
+      relayProxyUrl: null,
+      privateKey: pair.privateKey,
+    };
+    const run = (name: string, onTerm: string, timeoutMs: number, graceMs: number) => {
+      const cleaned = NodePath.join(tmp, name);
+      const aborter = new AbortController();
+      let started = () => {};
+      const running = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const result = runRemoteCommand(target, {
+        command: "sh",
+        args: ["-c", `trap '${onTerm}' TERM; echo up; while :; do sleep 0.05; done`, "sh", cleaned],
+        cwd: "/tmp",
+        cgroup: "work",
+        timeoutMs,
+        stop: { signal: aborter.signal, graceMs },
+        onStdoutChunk: () => started(),
+      });
+      return { cleaned, aborter, running, result };
+    };
+    const cleanUp = 'sleep 0.3; : > "$1"; exit 3';
+    try {
+      const aborted = run("aborted", cleanUp, 60_000, 20_000);
+      await aborted.running;
+      aborted.aborter.abort();
+      expect(await aborted.result).toMatchObject({ code: 3, timedOut: false });
+      expect(NodeFS.existsSync(aborted.cleaned)).toBe(true);
+
+      const late = await run("late", cleanUp, 300, 20_000).result;
+      expect(late).toMatchObject({ code: 3, timedOut: true });
+
+      const stuck = await run("stuck", ":", 300, 200).result;
+      expect(stuck).toMatchObject({ signal: "SIGKILL", timedOut: true });
+
+      const cut = run("cut", cleanUp, 60_000, 20_000);
+      await cut.running;
+      for (const socket of sockets) socket.destroy();
+      await expect(cut.result).rejects.toThrow();
+      expect(NodeFS.existsSync(cut.cleaned)).toBe(true);
+      const { procId } = agent.state.spawns.at(-1)!;
+      expect(
+        agent.state.signals.filter((sent) => sent.procId === procId && sent.signal === "SIGTERM"),
+      ).toHaveLength(1);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => link.close(() => resolve()));
+      await agent.close();
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("routes requestRaw through the HTTP CONNECT tunnel instead of dialing host:port directly", async () => {
     const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-connect-"));
     const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));

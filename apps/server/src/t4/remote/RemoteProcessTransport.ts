@@ -1121,25 +1121,28 @@ export class RemoteStdioConnection {
   }
 
   /**
-   * AI-823: after the connection broke. The box stops a process whose connection is gone, with five
-   * seconds to clean up, so this asks until it reports the end or `timeoutMs` is over.
+   * AI-823: after the connection broke. Stops the process and asks until the box reports its end
+   * or `timeoutMs` is over. One stop signal only, since another can restart a cleanup; SIGCONT
+   * does nothing to a running process, so it serves as the question.
    */
   async stopAndConfirm(timeoutMs: number): Promise<void> {
     const procId = this.procId;
     if (procId === null) return;
     const deadline = performance.now() + timeoutMs;
+    let signal = "SIGTERM";
     while (performance.now() < deadline) {
-      const gone = await requestJson<{ readonly delivered?: boolean }>(this.target, {
+      const delivered = await requestJson<{ readonly delivered?: boolean }>(this.target, {
         method: "POST",
         path: "/proc/signal",
-        body: { procId, signal: "SIGTERM" },
+        body: { procId, signal },
         timeoutMs: 2_000,
         allowErrorStatus: true,
       }).then(
-        ({ status, data }) => status === 404 || (status === 200 && data.delivered === false),
-        () => false,
+        ({ status, data }) => (status === 404 ? false : data.delivered),
+        () => undefined,
       );
-      if (gone) return;
+      if (delivered === false) return;
+      if (delivered === true) signal = "SIGCONT";
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }

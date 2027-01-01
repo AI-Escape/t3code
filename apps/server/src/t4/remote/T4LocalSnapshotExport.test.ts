@@ -879,4 +879,80 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
       NodeFS.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("carries the session's own checkpoints in a file of their own, and never fails for them (AI-823)", async () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-ckpt-"));
+    try {
+      const { baseRepo, worktreesDir } = setupMultiWorktreeRepo(root);
+      const homeDir = NodePath.join(root, "home");
+      NodeFS.mkdirSync(homeDir, { recursive: true });
+      const wt = NodePath.join(worktreesDir, "wt");
+      runGit(baseRepo, ["worktree", "add", "-b", "feat/ckpt", wt, "origin/main"]);
+
+      const scopes = "refs/t3/orchestration-v2/checkpoints";
+      const checkpoint = (ref: string, contents: string) => {
+        NodeFS.writeFileSync(NodePath.join(wt, "work.txt"), contents);
+        runGit(wt, ["add", "work.txt"]);
+        const tree = runGit(wt, ["write-tree"]).trim();
+        const commit = runGit(wt, ["commit-tree", tree, "-p", "HEAD", "-m", "t3"]).trim();
+        runGit(wt, ["update-ref", ref, commit]);
+        runGit(wt, ["rm", "-q", "--cached", "work.txt"]);
+        return `${commit} ${ref}`;
+      };
+      const own = [
+        checkpoint(`${scopes}/own/ordinal/0`, "zero\n"),
+        checkpoint(`${scopes}/own/ordinal/1`, "one\n"),
+        checkpoint(`${scopes}/child/ordinal/0`, "child\n"),
+      ];
+      // Another session's, in the clone both share.
+      checkpoint(`${scopes}/other/ordinal/0`, "other\n");
+
+      const move = async (name: string, maxBytes?: number) => {
+        const destPath = NodePath.join(root, "snapshots", `${name}.tar.zst`);
+        const exported = await exportLocalWorktreeSnapshot({
+          worktreePath: wt,
+          destPath,
+          threadId: "t-ckpt",
+          checkpointRefPrefixes: [`${scopes}/own`, `${scopes}/child`, `${scopes}/none`],
+          homeDir,
+          provider: null,
+          ...(maxBytes === undefined ? {} : { maxBytes }),
+        });
+        const extracted = NodePath.join(root, `extracted-${name}`);
+        extractArchive(destPath, extracted);
+        return { exported, bundle: NodePath.join(extracted, "git", "checkpoints.bundle") };
+      };
+
+      const moved = await move("moved");
+      expect(moved.exported.checkpointsLeftBehind).toBe(null);
+      expect(
+        runGit(baseRepo, ["bundle", "list-heads", moved.bundle]).trim().split("\n").toSorted(),
+      ).toEqual(own.toSorted());
+      // Without mainline's 2 MiB, and a fresh clone of the origin can read it.
+      expect(NodeFS.statSync(moved.bundle).size).toBeLessThan(64 * 1024);
+      const clone = NodePath.join(root, "clone");
+      runGit(root, ["clone", "-q", NodePath.join(root, "origin.git"), clone]);
+      runGit(clone, ["fetch", "-q", moved.bundle, "refs/t3/*:refs/t3/*"]);
+      expect(runGit(clone, ["show", `${scopes}/own/ordinal/1:work.txt`])).toBe("one\n");
+
+      // No room left for them: the work itself still moves.
+      const full = await move("full", moved.exported.totalUncompressedBytes - 1);
+      expect(full.exported.checkpointsLeftBehind).toContain("bytes");
+      expect(NodeFS.existsSync(full.bundle)).toBe(false);
+
+      // An unreadable checkpoint neither.
+      const broken = runGit(wt, ["rev-parse", `${scopes}/own/ordinal/0^{tree}`]).trim();
+      NodeFS.rmSync(
+        NodePath.join(baseRepo, ".git", "objects", broken.slice(0, 2), broken.slice(2)),
+        { force: true },
+      );
+      const unreadable = await move("unreadable");
+      expect(unreadable.exported.checkpointsLeftBehind).not.toBe(null);
+      expect(NodeFS.readdirSync(NodePath.dirname(unreadable.bundle)).join(" ")).not.toContain(
+        "checkpoints",
+      );
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
