@@ -2124,7 +2124,7 @@ export const makeClaudeQueryRunner = (
         });
         if (matchedBox !== null) {
           const ready = yield* sessionBoxesOpt.value
-            .ensureBoxReady(matchedBox.boxId)
+            .ensureBoxReady(matchedBox.boxId, { waitUntilFree: true })
             .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
           yield* sessionBoxesOpt.value.setSessionMetadata(input.threadId, {
             provider: "claude",

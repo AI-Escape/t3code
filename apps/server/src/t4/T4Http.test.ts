@@ -3063,6 +3063,7 @@ it.effect(
             isProjectOptedIn: () => true,
             targetForRunningBox: () => null,
             setThreadActivityChecker: () => {},
+            setIdleAgentCloser: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3331,6 +3332,7 @@ it.effect(
             isProjectOptedIn: () => true,
             targetForRunningBox: () => null,
             setThreadActivityChecker: () => {},
+            setIdleAgentCloser: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3400,6 +3402,7 @@ it.effect(
             isProjectOptedIn: () => true,
             targetForRunningBox: () => null,
             setThreadActivityChecker: () => {},
+            setIdleAgentCloser: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3510,6 +3513,7 @@ it.effect(
             isProjectOptedIn: () => true,
             targetForRunningBox: () => null,
             setThreadActivityChecker: () => {},
+            setIdleAgentCloser: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3620,6 +3624,7 @@ it.effect(
             isProjectOptedIn: () => true,
             targetForRunningBox: () => null,
             setThreadActivityChecker: () => {},
+            setIdleAgentCloser: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -4211,6 +4216,7 @@ it.effect(
             isProjectOptedIn: () => true,
             targetForRunningBox: () => null,
             setThreadActivityChecker: () => {},
+            setIdleAgentCloser: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],

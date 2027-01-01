@@ -328,7 +328,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
         (yield* boxesOpt.value.getBoxForThread(thread.id)) ??
         (yield* boxesOpt.value.getBoxForPath(worktreePath));
       if (remoteBox !== null && remoteBox.state !== "terminated") {
-        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
           Effect.mapError(
             (cause) =>
               new WorktreeRecreateError({

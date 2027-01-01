@@ -233,6 +233,7 @@ function buildManagerLayer(
     readonly maxBootstrapBodyBytes?: number;
     readonly homePullTimeoutMs?: number;
     readonly homePullBackoffMs?: number;
+    readonly stopConcurrency?: number;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -276,6 +277,9 @@ function buildManagerLayer(
       : {}),
     ...(overrides.homePullBackoffMs !== undefined
       ? { homePullBackoffMs: overrides.homePullBackoffMs }
+      : {}),
+    ...(overrides.stopConcurrency !== undefined
+      ? { stopConcurrency: overrides.stopConcurrency }
       : {}),
     slotPollIntervalMs: 25,
     slotWaitTimeoutMs: 2_000,
@@ -5377,7 +5381,8 @@ if (op === "launch") {
         const agentB = yield* makeAgent("box-sweep-b");
         const agentC = yield* makeAgent("box-sweep-c");
 
-        const layer = buildManagerLayer(f);
+        // One at a time, so the later boxes are still to come when their terminals are used.
+        const layer = buildManagerLayer(f, { stopConcurrency: 1 });
         yield* Effect.gen(function* () {
           const store = yield* T4SessionBoxStore.T4SessionBoxStore;
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;

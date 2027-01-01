@@ -3,12 +3,14 @@
  * after startup recovery; each job throttles itself). Replaces the old
  * thread tools' 1-minute `tick`.
  */
+import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -43,6 +45,34 @@ const throttled = Effect.fn("t4.T4Jobs.throttled")(function* <E, R>(
     yield* Ref.set(last, now);
     yield* job;
   });
+});
+
+/**
+ * Tells the boxes whether a thread still works, and how to close an idle agent. Both services are
+ * required: without one of them a box would stop under a save, or never stop early (AI-844).
+ */
+export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(function* (
+  boxes: T4SessionBoxManager.T4SessionBoxManager["Service"],
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const readThreadActive = (threadId: string) =>
+    threads
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.map((thread) => isSessionBoxThreadActive(thread)));
+  // A save at the end of a turn does not start a stopped box, so the box waits for it.
+  const isThreadActive = (threadId: string) =>
+    readThreadActive(threadId).pipe(
+      Effect.flatMap((active) =>
+        active
+          ? Effect.succeed(true)
+          : threads.hasUnsettledCheckpointCapture(ThreadId.make(threadId)),
+      ),
+      Effect.orElseSucceed(() => true),
+    );
+  boxes.setThreadActivityChecker(isThreadActive);
+  boxes.setIdleAgentCloser(providerSessions.releaseIdleOnBox);
+  return { readThreadActive, isThreadActive };
 });
 
 export const layer = Layer.effectDiscard(
@@ -100,13 +130,9 @@ export const layer = Layer.effectDiscard(
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const threadLaunchOpt = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
       const delivery = yield* T4Delivery.T4Delivery;
-      const readThreadActive = (threadId: string) =>
-        threads
-          .getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0])
-          .pipe(Effect.map((thread) => isSessionBoxThreadActive(thread)));
-      const isThreadActive = (threadId: string) =>
-        readThreadActive(threadId).pipe(Effect.orElseSucceed(() => true));
-      sessionBoxesOpt.value.setThreadActivityChecker(isThreadActive);
+      const { readThreadActive, isThreadActive } = yield* connectSessionBoxes(
+        sessionBoxesOpt.value,
+      );
       // AI-825: apart from the reaper, whose sweep waits minutes for each box it stops. A failed
       // read must not start a new idle window, so here it means not working.
       yield* scheduler.register(
