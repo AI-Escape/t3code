@@ -21,7 +21,6 @@ import * as StubAdapter from "../../../testkit/story/StubAdapter.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
-import * as TextGenerators from "../../textGeneration/TextGenerators.ts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -38,6 +37,8 @@ import {
   NOW,
   writeProgram,
 } from "./sessionBoxGit.testkit.ts";
+
+const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
 
 /** The server's own writer of messages, with the Codex in `directory`. */
 const makeCodexLayer = (directory: string) =>
@@ -79,7 +80,7 @@ const makeCodexLayer = (directory: string) =>
           turns: new Map(),
         }),
         textGeneration: yield* makeCodexTextGeneration(
-          Schema.decodeSync(CodexSettings)({ binaryPath: NodePath.join(directory, "codex") }),
+          yield* decodeCodexSettings({ binaryPath: NodePath.join(directory, "codex") }),
         ),
       };
       const layerRegistry = Layer.effect(
@@ -98,13 +99,9 @@ const makeCodexLayer = (directory: string) =>
             layerRegistry,
             makeForgeLayer(),
             ProviderInstallationGate.layer,
-            TextGenerators.layer.pipe(
-              Layer.provide(
-                Layer.succeed(
-                  HttpClient.HttpClient,
-                  HttpClient.make(() => Effect.die("unexpected http request")),
-                ),
-              ),
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die("unexpected http request")),
             ),
           ),
         ),
@@ -114,6 +111,7 @@ const makeCodexLayer = (directory: string) =>
   ).pipe(
     Layer.provide(ServerConfig.layerTest(directory, { prefix: "t4-commit-text-" })),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.orDie,
   );
 
 it.live("T3's commit on a box does what it does on the folder's own disk", () =>

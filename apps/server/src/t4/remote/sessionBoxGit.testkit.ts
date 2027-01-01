@@ -12,7 +12,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
-import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -221,8 +220,8 @@ interface PullRequest {
 }
 
 /** With `created`, the pull requests that T3 opened; without, one for whichever branch is asked about. */
-// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- GitHub is outside this server; T3 lists its pull requests and opens one.
 const makeForge = (created?: Array<PullRequest>) =>
+  // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- GitHub is outside this server; T3 lists its pull requests and opens one.
   SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("github"),
     createsDraftChangeRequests: true,
@@ -277,7 +276,7 @@ const layerNoTextGeneration = Layer.succeed(TextGeneration.TextGeneration, {
 export const makeStatusLayer = (
   tmp: string,
   options?: {
-    readonly layerTextGeneration: Layer.Layer<TextGeneration.TextGeneration>;
+    readonly layerTextGeneration: typeof layerNoTextGeneration;
     readonly created: Array<PullRequest>;
   },
 ) => {

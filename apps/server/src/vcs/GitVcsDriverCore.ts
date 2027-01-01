@@ -7129,7 +7129,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "-c",
         "splitIndex.sharedIndexExpire=never",
       ];
-      yield* copyIndexFile(indexPath, copyPath);
+      yield* SessionBoxFileSystem.withCopyIndex(fileSystem).copyIndex(indexPath, copyPath);
       yield* executeGit(
         "GitVcsDriver.review.expandIndexCopy",
         cwd,

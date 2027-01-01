@@ -3,6 +3,7 @@
  * that box, so the steps between them must use the box's disk too, or a commit finds no index.
  */
 import * as ByteSize from "effect/ByteSize";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -151,7 +152,7 @@ rm ${options?.recursive ? "-r" : ""} -f -- ${shellQuote(path)} 2>&1`,
                 : type[0] === "regular"
                   ? "File"
                   : "Unknown",
-            mtime: Option.some(new Date(Number(mtime) * 1_000)),
+            mtime: Option.some(DateTime.toDateUtc(DateTime.makeUnsafe(Number(mtime) * 1_000))),
             size: ByteSize.bytes(Number(size)),
           } as const;
         }),
@@ -171,7 +172,7 @@ exit 1`,
 };
 
 /** Adds the one step that Effect's file system has no name for. */
-const withCopyIndex = (local: FileSystem.FileSystem): FolderFileSystem => ({
+export const withCopyIndex = (local: FileSystem.FileSystem): FolderFileSystem => ({
   ...local,
   copyIndex: Effect.fnUntraced(function* (from, to) {
     const { mtime } = yield* local.stat(from);
