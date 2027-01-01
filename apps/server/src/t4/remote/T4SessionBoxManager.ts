@@ -6892,10 +6892,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }),
     );
     for (const folder of result.folders) {
-      if (folder.pulled > 0) {
+      if (folder.pulled > 0 || folder.failure !== null) {
         yield* Effect.logInfo(`t4 session box copied ~/${folder.folder} files to mserv`, {
           boxId: box.boxId,
           files: folder.pulled,
+          inArchives: folder.inArchives,
+          oneByOne: folder.oneByOne.names,
+          tookMs: folder.tookMs,
           complete: folder.failure === null,
           durationMs: Math.round(performance.now() - startedAt),
         });
@@ -8009,23 +8012,31 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
    */
   const snapshotAndHibernateStoppedBox = Effect.fn(
     "T4SessionBoxManager.snapshotAndHibernateStoppedBox",
-  )(function* (boxId: string) {
+  )(function* (boxId: string, opts?: { readonly pricingMode?: SessionBoxPricingMode }) {
     if ((yield* getBoxById(boxId))?.state !== "stopped") return;
     const held = yield* boxesInRunningSlots;
     // All the retries that can run at once must leave a slot for a thread; a later sweep tries again.
-    if (held === null || slotWaiters.length > 0) return;
-    if (held.size + STOPPED_HOME_PULL_CONCURRENCY >= runningPlaces()) return;
+    if (
+      held === null ||
+      slotWaiters.length > 0 ||
+      held.size + STOPPED_HOME_PULL_CONCURRENCY >= runningPlaces()
+    ) {
+      yield* Effect.logInfo("t4 session box retry waits for a free place", { boxId });
+      return;
+    }
     yield* ensureBoxReady(boxId, { touchActivity: false }).pipe(
       Effect.tapError(() => backOffStoppedBox(boxId)),
     );
-    homePullRetry.delete(boxId);
     const stopped = yield* stopBox(boxId);
     const after = yield* getBoxById(boxId);
     // A copy that failed just now would only start the machine again: leave it to a later sweep.
     const canHibernate =
       after?.state === "stopped" &&
       parseSessionMetadataJson(after.sessionMetadataJson).homeFoldersCopied === true;
-    const outcome = canHibernate ? yield* hibernateStoppedBox(boxId) : stopped;
+    // The sweep looks at a stopped spot machine every time, not only after its hours have passed.
+    if (after?.state === "stopped" && !canHibernate) yield* backOffStoppedBox(boxId);
+    else homePullRetry.delete(boxId);
+    const outcome = canHibernate ? yield* hibernateStoppedBox(boxId, opts) : stopped;
     yield* Effect.logInfo("t4 session box retried the snapshot of a stopped box", {
       boxId,
       state: (yield* getBoxById(boxId))?.state,
@@ -8079,7 +8090,25 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const terminated: Array<string> = [];
       const skipped: Array<{ readonly boxId: string; readonly reason: string }> = [];
       // Started after the pass, when it is known how many places the boxes still hold.
-      const snapshotRetries: Array<string> = [];
+      const fullStarts: Array<{
+        readonly boxId: string;
+        readonly pricingMode?: SessionBoxPricingMode;
+      }> = [];
+      /**
+       * Copies what mserv lacks of a stopped box. The first try only starts the machine: it then
+       * answers file requests but runs no commands, so tens of thousands of files take too long.
+       * After a copy that failed, the box is started fully (AI-835).
+       */
+      const copyStoppedBox = (
+        box: T4SessionBoxRow,
+        pullOpts?: { readonly pricingMode?: SessionBoxPricingMode },
+      ) =>
+        box.error === "private_pull_failed" ||
+        parseSessionMetadataJson(box.sessionMetadataJson).preserveLocalArtifactsOnNextWake === true
+          ? Effect.sync(() => {
+              fullStarts.push({ boxId: box.boxId, ...pullOpts });
+            })
+          : startStoppedPull(box.boxId, pullOpts);
       let prunedSnapshots = 0;
 
       const checkThreadActive = opts?.isThreadActive ?? defaultThreadActivityChecker;
@@ -8305,8 +8334,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               }),
             );
             if (ghostAction.kind === "pull") {
-              yield* startStoppedPull(
-                box.boxId,
+              yield* copyStoppedBox(
+                box,
                 ghostAction.pricingMode !== undefined
                   ? { pricingMode: ghostAction.pricingMode }
                   : undefined,
@@ -8340,7 +8369,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           if (!Number.isFinite(stoppedMs) || nowMs - stoppedMs < deleteStoppedMs) return;
           const snapshotSafety = verifySnapshotSafeForHibernation(box);
           if (needsHomePull && snapshotSafety.safe) {
-            if (!pullBackedOff) yield* startStoppedPull(box.boxId);
+            if (!pullBackedOff) yield* copyStoppedBox(box);
             skipped.push({
               boxId: box.boxId,
               reason: pullBackedOff ? "private_pull_backoff" : "private_pull_started",
@@ -8354,7 +8383,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             snapshotSafety.reason !== "snapshot_too_large"
           ) {
             if (!isHomePullBackedOff(box.boxId, nowMs)) {
-              snapshotRetries.push(box.boxId);
+              fullStarts.push({ boxId: box.boxId });
             }
             skipped.push({ boxId: box.boxId, reason: snapshotSafety.reason });
             return;
@@ -8381,8 +8410,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
       });
       yield* Effect.forEach(all, sweepBox, { concurrency: stopConcurrency, discard: true });
-      for (const boxId of snapshotRetries) {
-        yield* finishStoppedBoxInBackground(boxId, snapshotAndHibernateStoppedBox(boxId));
+      for (const { boxId, ...startOpts } of fullStarts) {
+        yield* finishStoppedBoxInBackground(
+          boxId,
+          snapshotAndHibernateStoppedBox(boxId, startOpts),
+        );
       }
 
       return { ok: true, stopped, hibernated, terminated, prunedSnapshots, skipped } as const;
