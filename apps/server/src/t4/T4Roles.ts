@@ -479,6 +479,33 @@ const syncCheckIns = Effect.fn("t4.T4Roles.syncCheckIns")(function* (
 // The minute sweep rewrites whole release-manager rows; it must not put back a config just saved.
 const roleRowsLock = Semaphore.makeUnsafe(1);
 
+const briefToTellKey = (roleId: string) => `role-brief-to-tell:${roleId}`;
+
+/** AI-837: an edited brief stays marked until its thread has it; each role tick tries again. */
+const tellBrief = Effect.fn("t4.T4Roles.tellBrief")(function* (
+  row: T4Store.T4RoleRow,
+  brief: string,
+) {
+  const store = yield* T4Store.T4Store;
+  const key = briefToTellKey(row.id);
+  const edit = yield* store.meta(key);
+  if (edit === undefined || row.threadId === null) return;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads.getThreadShell(ThreadId.make(row.threadId));
+  if (shell !== null && shell.deletedAt === null) {
+    yield* T4Delivery.deliverOnce(yield* T4Delivery.T4Delivery, {
+      target: shell,
+      text: briefUpdatedMessage(row, brief),
+      force: true,
+      patient: true,
+      createdBy: "system",
+      creationSource: "server",
+      idempotencyKey: `role-brief:${row.id}:${edit}`,
+    });
+  }
+  yield* store.deleteMeta(key);
+});
+
 export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleBody) {
   const store = yield* T4Store.T4Store;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -598,22 +625,8 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     before !== undefined &&
     before.brief.trim() !== input.config.brief.trim()
   ) {
-    const shell = yield* threads
-      .getThreadShell(ThreadId.make(threadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (shell !== null && shell.deletedAt === null) {
-      const delivery = yield* T4Delivery.T4Delivery;
-      yield* delivery
-        .deliver({
-          target: shell,
-          text: briefUpdatedMessage(row, input.config.brief),
-          force: true,
-          patient: true,
-          createdBy: "system",
-          creationSource: "server",
-        })
-        .pipe(Effect.ignore);
-    }
+    yield* store.setMeta(briefToTellKey(id), row.updatedAt);
+    yield* tellBrief(row, input.config.brief).pipe(Effect.ignoreCause({ log: true }));
   }
   // Trigger states of triggers that were removed.
   const kept = new Set(input.config.triggers.map((trigger) => trigger.id));
@@ -833,9 +846,8 @@ const tickRole = Effect.fn("t4.T4Roles.tickRole")(function* (
     yield* writeTriggerState(store, row.id, trigger.id, next);
   }
   if (row.threadId === null) return 0;
-  const shell = yield* threads
-    .getThreadShell(ThreadId.make(row.threadId))
-    .pipe(Effect.orElseSucceed(() => null));
+  yield* tellBrief(row, config.brief).pipe(Effect.ignoreCause({ log: true }));
+  const shell = yield* threads.getThreadShell(ThreadId.make(row.threadId));
   if (shell === null || shell.deletedAt !== null) return 0;
 
   // Failing triggers: one note after a few real failures in a row, at most every 6 h.
@@ -863,16 +875,14 @@ const tickRole = Effect.fn("t4.T4Roles.tickRole")(function* (
   }
 
   if (options.forceCheckIn === true) {
-    yield* delivery
-      .deliver({
-        target: shell,
-        text: forceCheckInMessage(row, config),
-        force: true,
-        patient: true,
-        createdBy: "user",
-        creationSource: "web",
-      })
-      .pipe(Effect.ignore);
+    yield* delivery.deliver({
+      target: shell,
+      text: forceCheckInMessage(row, config),
+      force: true,
+      patient: true,
+      createdBy: "user",
+      creationSource: "web",
+    });
   }
 
   const forced = options.forceTriggerId !== undefined;

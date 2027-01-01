@@ -15,6 +15,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -118,6 +119,22 @@ export const deliveryNotes = (input: {
 ];
 
 const MAX_IDEMPOTENT_SLOTS = 5;
+
+/**
+ * Every slot of an `idempotencyKey` was refused, also by failures that have passed since. So
+ * nothing was posted under it, and sending under another key can't post twice (AI-837).
+ */
+export const isKeyUsedUp = (error: { readonly cause?: unknown }) =>
+  Predicate.isTagged(error.cause, "OrchestratorCommandPreviouslyRejectedError");
+
+/** Delivers under the key, so a retry posts once; without it when the key is used up. */
+export const deliverOnce = (
+  delivery: T4DeliveryShape,
+  { idempotencyKey, ...message }: T4DeliverInput & { readonly idempotencyKey: string },
+) =>
+  delivery
+    .deliver({ ...message, idempotencyKey })
+    .pipe(Effect.catchIf(isKeyUsedUp, () => delivery.deliver(message)));
 
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;

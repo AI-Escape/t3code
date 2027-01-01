@@ -7,6 +7,7 @@ import { type OrchestrationV2DomainEvent, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -18,6 +19,9 @@ import { isRetired, shortId } from "./T4Threads.ts";
 
 /** Only sweep-notify targets closed within this window so old pre-upgrade rows settle silently. */
 const MAX_SWEEP_NOTIFY_AGE_MS = 14 * 24 * 3600_000;
+/** A sender that could not be told (its Session Box may be asleep) is tried again after this. */
+const RETRY_AFTER_MS = 5 * 60_000;
+const retryAt = new Map<string, number>();
 
 interface ClosedThreadHint {
   readonly id: string;
@@ -77,7 +81,11 @@ const reconcile = Effect.fn("t4.T4ArchivedHandoffs.reconcile")(function* (
           (entry) => entry.toThreadId === closedThread.id || entry.fromThreadId === closedThread.id,
         );
 
+  // One settle closes every entry between two threads, and the sender hears of it once.
+  const handled = new Set<string>();
   for (const entry of candidates) {
+    const pair = `${entry.fromThreadId}:${entry.toThreadId}`;
+    if (handled.has(pair)) continue;
     const to = world.byId.get(entry.toThreadId);
     const toHint = closedThread?.id === entry.toThreadId ? closedThread : undefined;
     const toArchived =
@@ -88,12 +96,8 @@ const reconcile = Effect.fn("t4.T4ArchivedHandoffs.reconcile")(function* (
       (toHint === undefined && (to === undefined || to.deletedAt !== null));
 
     if (toArchived || toDeleted) {
-      const settled = yield* store.settleHandoffs({
-        fromThreadId: entry.fromThreadId,
-        toThreadId: entry.toThreadId,
-      });
-      if (settled === 0) continue;
-
+      handled.add(pair);
+      if ((retryAt.get(entry.id) ?? 0) > now) continue;
       const state = toArchived ? "archived" : "deleted";
       const closedAtMs =
         toArchived && to?.archivedAt != null
@@ -107,34 +111,47 @@ const reconcile = Effect.fn("t4.T4ArchivedHandoffs.reconcile")(function* (
       if (shouldNotify && entry.fromThreadId !== entry.toThreadId) {
         const from = world.byId.get(entry.fromThreadId);
         if (from !== undefined && from.deletedAt === null && !isRetired(from)) {
-          const fresh = yield* threads
-            .getThreadShell(from.id)
-            .pipe(Effect.orElseSucceed(() => null));
-          if (fresh !== null && fresh.deletedAt === null && !isRetired(fresh)) {
-            const text = archivedHandoffNotice({
-              kind: entry.kind,
-              targetId: entry.toThreadId,
-              targetTitle: to?.title ?? toHint?.title,
-              state,
-              summary: entry.summary,
+          // AI-837: told first, then settled: a settled debt is never looked at again.
+          const told = yield* threads.getThreadShell(from.id).pipe(
+            Effect.flatMap((fresh) =>
+              fresh === null || fresh.deletedAt !== null || isRetired(fresh)
+                ? Effect.succeed(false)
+                : T4Delivery.deliverOnce(delivery, {
+                    target: fresh,
+                    text: archivedHandoffNotice({
+                      kind: entry.kind,
+                      targetId: entry.toThreadId,
+                      targetTitle: to?.title ?? toHint?.title,
+                      state,
+                      summary: entry.summary,
+                    }),
+                    force: true,
+                    patient: true,
+                    notice: true,
+                    createdBy: "system",
+                    creationSource: "server",
+                    idempotencyKey: `archived-handoff:${entry.id}`,
+                  }).pipe(Effect.as(true)),
+            ),
+            Effect.result,
+          );
+          if (Result.isFailure(told)) {
+            retryAt.set(entry.id, now + RETRY_AFTER_MS);
+            yield* Effect.logWarning("t4: could not tell a sender its handoff is void", {
+              fromThreadId: shortId(entry.fromThreadId),
+              toThreadId: shortId(entry.toThreadId),
+              cause: told.failure,
             });
-            notified = yield* delivery
-              .deliver({
-                target: fresh,
-                text,
-                force: true,
-                patient: true,
-                notice: true,
-                createdBy: "system",
-                creationSource: "server",
-              })
-              .pipe(
-                Effect.as(true),
-                Effect.orElseSucceed(() => false),
-              );
+            continue;
           }
+          notified = told.success;
         }
       }
+      retryAt.delete(entry.id);
+      const settled = yield* store.settleHandoffs({
+        fromThreadId: entry.fromThreadId,
+        toThreadId: entry.toThreadId,
+      });
 
       yield* Effect.logInfo("t4: voided open handoff to closed thread", {
         fromThreadId: shortId(entry.fromThreadId),

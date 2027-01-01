@@ -14,7 +14,7 @@ import { RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE } from "./answerReceipts.ts";
 import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
 import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
 import { isThreadProviderBlocked } from "./limitCapacity.ts";
-import type * as T4Delivery from "./T4Delivery.ts";
+import * as T4Delivery from "./T4Delivery.ts";
 import type * as T4Ledger from "./T4Ledger.ts";
 import { prOfHandoff } from "./T4Releases.ts";
 import type * as T4Store from "./T4Store.ts";
@@ -675,6 +675,30 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
     return { status: 200, body: { ok: true, replayed: true } };
   }
 
+  // AI-837: the card counts as answered only once its answer is in the thread.
+  const tell = (text: string) =>
+    T4Delivery.deliverOnce(delivery, {
+      target: thread,
+      text,
+      force: true,
+      createdBy: "user",
+      creationSource: "web",
+      idempotencyKey: `rm-blocked-answer:${requestId}:${submissionId ?? answerText}`,
+    }).pipe(
+      Effect.as(null),
+      Effect.catch((cause) =>
+        Effect.logWarning("t4.rm-blocked-answer-not-delivered", {
+          threadId: thread.id,
+          cause,
+        }).pipe(
+          Effect.as({
+            status: 503,
+            body: { error: "couldn't reach the thread; nothing was sent - try again" },
+          }),
+        ),
+      ),
+    );
+
   const modelChanged =
     state !== null &&
     (thread.providerInstanceId !== state.providerInstanceId ||
@@ -691,16 +715,7 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
         customNote.length > 0
           ? customNote
           : `You were switched to ${thread.modelSelection.model}. Check release_queue and t3_owed and resume releasing.`;
-      yield* delivery
-        .deliver({
-          target: thread,
-          text: note,
-          force: true,
-          createdBy: "user",
-          creationSource: "web",
-        })
-        .pipe(Effect.ignore);
-      return { status: 200, body: { ok: true, deliveredAsMessage: true } };
+      return (yield* tell(note)) ?? { status: 200, body: { ok: true, deliveredAsMessage: true } };
     }
     return { status: 409, body: { error: RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE } };
   }
@@ -711,16 +726,6 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
   const shouldResume = modelChanged || retryPicked || (!waitPicked && extraNote.length > 0);
 
   if (shouldResume) {
-    const nextState: BlockedReleaseManagerState = {
-      ...state,
-      requestId: null,
-      openedAt: null,
-      acknowledgedAt: now,
-      ackUntil: now,
-      lastSubmissionId: submissionId ?? null,
-    };
-    yield* store.setMeta(key, serializeBlockedState(nextState));
-
     const parts: string[] = [];
     if (modelChanged) {
       parts.push(
@@ -738,15 +743,17 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
       parts.push("(Releases were paused; check release_queue and t3_owed and carry on.)");
     }
 
-    yield* delivery
-      .deliver({
-        target: thread,
-        text: parts.join("\n\n"),
-        force: true,
-        createdBy: "user",
-        creationSource: "web",
-      })
-      .pipe(Effect.ignore);
+    const failed = yield* tell(parts.join("\n\n"));
+    if (failed !== null) return failed;
+    const nextState: BlockedReleaseManagerState = {
+      ...state,
+      requestId: null,
+      openedAt: null,
+      acknowledgedAt: now,
+      ackUntil: now,
+      lastSubmissionId: submissionId ?? null,
+    };
+    yield* store.setMeta(key, serializeBlockedState(nextState));
     return { status: 200, body: { ok: true } };
   }
 

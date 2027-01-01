@@ -203,8 +203,19 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
       ),
     scheduled,
     legacyWakes: (yield* store.wakes(threadId).pipe(Effect.orElseSucceed(() => []))).length,
-    runWatches: runWatch._tag === "Some" ? yield* runWatch.value.watches : [],
-    replyWatches: replyWatch._tag === "Some" ? yield* replyWatch.value.watches : [],
+    // An unreadable list may hold this thread's wait, so it counts as one.
+    runWatches:
+      runWatch._tag === "Some"
+        ? yield* runWatch.value.watches.pipe(
+            Effect.orElseSucceed(() => [{ threadId, name: "(unreadable)", runId: "" }]),
+          )
+        : [],
+    replyWatches:
+      replyWatch._tag === "Some"
+        ? yield* replyWatch.value.watches.pipe(
+            Effect.orElseSucceed(() => [{ threadId, who: "(unreadable)" }]),
+          )
+        : [],
     handoffs: yield* store.openHandoffs([threadId]).pipe(Effect.orElseSucceed(() => [])),
     releases: yield* store
       .releaseQueue({ wakeThreadId: threadId })

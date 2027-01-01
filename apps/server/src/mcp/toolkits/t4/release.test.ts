@@ -240,6 +240,7 @@ const scopeOf = (threadId: ThreadId): McpInvocationContext.McpInvocationScope =>
 });
 
 const delivered: Array<{ to: string; text: string; notice: boolean; patient: boolean }> = [];
+let deliveryFails = false;
 const dispatched: Array<{ type: string; threadId?: string; number?: number; watching?: boolean }> =
   [];
 const threadRecords = new Map<
@@ -299,14 +300,16 @@ const layerOn = <E, R>(sql: Layer.Layer<SqlClient.SqlClient, E, R>) =>
         }),
         Layer.mock(T4Delivery.T4Delivery)({
           deliver: (input) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
+              if (deliveryFails)
+                return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
               delivered.push({
                 to: input.target.id,
                 text: input.text,
                 notice: input.notice === true,
                 patient: input.patient === true,
               });
-              return { delivery: "started", how: "started a turn" } as never;
+              return Effect.succeed({ delivery: "started", how: "started a turn" } as never);
             }),
         }),
         Layer.mock(Project.ProjectService)({
@@ -953,6 +956,21 @@ it.effect(
       expect(rows.find((row) => row.pr === 6332)?.userPause).toBe(true);
       expect(rows.find((row) => row.pr === 6305)?.dependency?.outcome).toBe("shipped");
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("an answer that could not be delivered leaves the debt open (AI-837)", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    yield* call(OWNER, "t3_handoff", { message: "PR #6411 ready" });
+    const answer = { to: OWNER, done: true, fyi: true, message: "PR #6411 is live" };
+    deliveryFails = true;
+    yield* Effect.addFinalizer(() => Effect.sync(() => void (deliveryFails = false)));
+    expect((yield* call(RM, "t3_handoff", answer)).isError).toBe(true);
+    expect(yield* store.openHandoffs()).toHaveLength(1);
+    deliveryFails = false;
+    expect((yield* call(RM, "t3_handoff", answer)).body.settled).toBe(1);
+    expect(yield* store.openHandoffs()).toEqual([]);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect(

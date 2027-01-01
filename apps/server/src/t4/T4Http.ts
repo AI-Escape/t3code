@@ -1490,12 +1490,8 @@ export const layer = Layer.mergeAll(
         Effect.serviceOption(T4ReplyWatch.T4ReplyWatch),
       ]);
       const [runWatches, replyWatches] = yield* Effect.all([
-        Option.isSome(runWatchOpt)
-          ? runWatchOpt.value.watches.pipe(Effect.orElseSucceed(() => []))
-          : Effect.succeed([]),
-        Option.isSome(replyWatchOpt)
-          ? replyWatchOpt.value.watches.pipe(Effect.orElseSucceed(() => []))
-          : Effect.succeed([]),
+        Option.isSome(runWatchOpt) ? runWatchOpt.value.watches : Effect.succeed([]),
+        Option.isSome(replyWatchOpt) ? replyWatchOpt.value.watches : Effect.succeed([]),
       ]);
       const extraBlockedThreadIds = new Set<string>([
         ...runWatches.map((w) => w.threadId),
@@ -1624,12 +1620,14 @@ export const layer = Layer.mergeAll(
           Effect.flatMap((service) =>
             service._tag === "Some" ? service.value.watches : Effect.succeed([]),
           ),
+          Effect.orElseSucceed(() => []),
         ),
         // Who a thread waits on outside t4 (wait_for_reply, AI-143): "Waiting on Dolma".
         replyWatches: yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch).pipe(
           Effect.flatMap((service) =>
             service._tag === "Some" ? service.value.watches : Effect.succeed([]),
           ),
+          Effect.orElseSucceed(() => []),
           Effect.zipWith(Clock.currentTimeMillis, (list, nowMs) => ({ list, nowMs })),
           Effect.map(({ list, nowMs }) =>
             list.map((w) => ({
@@ -1654,7 +1652,7 @@ export const layer = Layer.mergeAll(
               deadline: DateTime.formatIso(DateTime.makeUnsafe(w.deadline)),
               lastCheck:
                 w.lastCheck > 0 ? DateTime.formatIso(DateTime.makeUnsafe(w.lastCheck)) : null,
-              failing: w.failures > 0 ? w.lastError : null,
+              failing: T4ReplyWatch.problemOf(w),
               // AI-166: following a conversation, not waiting for one answer.
               follow: w.follow === true,
               // AI-429: parsed email thread id / sender addresses for inbox attribution.

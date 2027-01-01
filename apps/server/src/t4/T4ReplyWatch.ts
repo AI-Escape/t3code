@@ -10,7 +10,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { ThreadId } from "@t3tools/contracts";
+import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -57,6 +57,11 @@ const MAX_WATCH_EVENTS = 50;
 const EVENT_CHECK_CONCURRENCY = 3;
 const EVENT_COALESCE_MS = 500;
 const FALLBACK_STAGGER_MS = 60_000;
+/** AI-837: an undelivered message is sent again after 30 s, 1 min, ... up to every 5 minutes. */
+const REDELIVER_STEP_MS = 30_000;
+const REDELIVER_MAX_MS = 5 * 60_000;
+/** Each delivery can wait minutes for its thread's Session Box to wake. */
+const DELIVERY_CONCURRENCY = 5;
 
 type CheckTrigger = "poll" | "event" | "deadline" | "reset" | "startup";
 
@@ -75,7 +80,9 @@ export const fallbackOffsetMs = (id: string): number => {
   return h % (FALLBACK_STAGGER_MS + 1);
 };
 
-export const isOverdue = (w: Watch, nowMs: number) => w.follow !== true && nowMs >= w.deadline;
+/** An answer that is found but not delivered yet is not waited for any more. */
+export const isOverdue = (w: Watch, nowMs: number) =>
+  w.follow !== true && w.pending?.reply !== true && nowMs >= w.deadline;
 
 export const isBundled = (w: Watch, nowMs: number) =>
   w.bundledAt !== undefined && nowMs < w.deadline;
@@ -119,6 +126,27 @@ const WatchEvent = Schema.Struct({
 });
 type WatchEvent = typeof WatchEvent.Type;
 
+/**
+ * AI-837: what the wait still owes its thread, saved before it is delivered and cleared once T3
+ * accepted it: a delivery wakes the Session Box first, which can fail or take minutes. No check
+ * runs meanwhile.
+ */
+const Pending = Schema.Struct({
+  /** Names this message in its delivery key, so sending it again never posts it twice. */
+  key: Schema.String,
+  text: Schema.String,
+  /** Carries somebody's words, not only a note from t4. */
+  reply: Schema.Boolean,
+  /** The wait is over once this is delivered. */
+  ends: Schema.Boolean,
+  /** A followed conversation's next `cursor`. */
+  cursor: Schema.optional(Schema.Number),
+  tries: Schema.Number,
+  triedAt: Schema.Number,
+  error: Schema.NullOr(Schema.String),
+});
+type Pending = typeof Pending.Type;
+
 const Watch = Schema.Struct({
   threadId: Schema.String,
   who: Schema.String,
@@ -161,12 +189,15 @@ const Watch = Schema.Struct({
   deadlineCheckedAt: Schema.optional(Schema.Number),
   /** Disambiguates same-millisecond watch replacements during concurrent in-flight checks. */
   rev: Schema.optional(Schema.Number),
+  pending: Schema.optional(Pending),
 });
 export type Watch = typeof Watch.Type;
 type WatchWithId = Watch & { readonly id: string };
-const Watches = Schema.fromJsonString(Schema.Array(Watch));
-const decodeWatches = Schema.decodeUnknownEffect(Watches);
-const encodeWatches = Schema.encodeEffect(Watches);
+const decodeStored = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+);
+const decodeWatch = Schema.decodeUnknownOption(Watch);
+const encodeWatches = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Watch)));
 
 export class T4ReplyWatchError extends Schema.TaggedError<T4ReplyWatchError>()(
   "T4ReplyWatchError",
@@ -348,13 +379,14 @@ const resolveMessage = (
   }
 };
 
-const followMessage = (w: Watch, output: string) =>
+const followMessage = (w: Watch, output: string, ended: string | null) =>
   [
     `NEW in ${label(w)} - the conversation you follow (wait_for_reply, follow):`,
     "",
     clip(output.trim(), OUTPUT_CAP),
     "",
-    `You keep following it until ${pacific(w.deadline)}; nothing to call. Act on this if it needs you, then end your turn. When the conversation no longer needs you, stop with wait_for_reply \`cancel: true\`.`,
+    ended ??
+      `You keep following it until ${pacific(w.deadline)}; nothing to call. Act on this if it needs you, then end your turn. When the conversation no longer needs you, stop with wait_for_reply \`cancel: true\`.`,
   ].join("\n");
 
 const followEndMessage = (w: Watch) =>
@@ -363,6 +395,17 @@ const followEndMessage = (w: Watch) =>
     `Check: \`${w.check}\``,
     "To keep following, call wait_for_reply with `follow: true` again.",
   ].join("\n");
+
+/** What is wrong with a wait, for the lists that show it: its check, or an undelivered answer. */
+export const problemOf = (w: Watch): string | null =>
+  w.pending !== undefined && w.pending.tries > 0
+    ? `${w.pending.reply ? "their message was found" : "a note about this wait is ready"} but could not be delivered yet (tried ${w.pending.tries} times, t4 keeps trying): ${w.pending.error ?? "no reason given"}`
+    : w.failures > 0
+      ? w.lastError
+      : null;
+
+const redeliverDue = (pending: Pending, nowMs: number) =>
+  nowMs - pending.triedAt >= Math.min(pending.tries * REDELIVER_STEP_MS, REDELIVER_MAX_MS);
 
 const failingMessage = (w: Watch) =>
   [
@@ -494,10 +537,17 @@ export interface T4ReplyWatchShape {
     readonly everyMs: number;
     readonly follow?: boolean;
   }) => Effect.Effect<{ readonly watch: Watch; readonly replaced: boolean }, T4ReplyWatchError>;
-  /** Ends a thread's watches - one by `who`, or all of them. */
-  readonly cancel: (threadId: string, who: string | null) => Effect.Effect<ReadonlyArray<Watch>>;
+  /**
+   * Ends a thread's watches - one by `who`, or all of them. A reply that was already found still
+   * reaches the thread: it cannot know about it.
+   */
+  readonly cancel: (
+    threadId: string,
+    who: string | null,
+  ) => Effect.Effect<ReadonlyArray<Watch>, T4ReplyWatchError>;
   readonly sweep: Effect.Effect<void>;
-  readonly watches: Effect.Effect<ReadonlyArray<WatchWithId>>;
+  /** Fails when the stored list can't be read: that is not "nobody waits". */
+  readonly watches: Effect.Effect<ReadonlyArray<WatchWithId>, T4ReplyWatchError>;
   /**
    * AI-177: the user's decision on a wait, delivered to its thread before the wait changes - a
    * failed delivery leaves the wait as it was, so the decision is never lost.
@@ -515,7 +565,7 @@ export interface T4ReplyWatchShape {
     },
     T4ReplyWatchError
   >;
-  /** Wait for all active background event/reset check fibers to finish committing. */
+  /** Wait for all active background checks and deliveries to finish committing. */
   readonly drain: Effect.Effect<void>;
 }
 
@@ -526,6 +576,31 @@ export class T4ReplyWatch extends Context.Service<T4ReplyWatch, T4ReplyWatchShap
 const sameWho = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 const sameWatchIdentity = (a: WatchWithId, b: WatchWithId) =>
   a.id === b.id && a.since === b.since && (a.rev ?? 0) === (b.rev ?? 0);
+
+/** What is left of a wait that ends: a found reply stays until it is delivered. */
+const retired = (w: WatchWithId): ReadonlyArray<WatchWithId> =>
+  w.pending?.reply === true ? [{ ...w, pending: { ...w.pending, ends: true } }] : [];
+/** Only its last message is still to be delivered; nothing is waited for any more. */
+export const isOver = (w: Watch) => w.pending?.ends === true;
+const openById = (list: ReadonlyArray<WatchWithId>, id: string) =>
+  list.find((w) => w.id === id && !isOver(w));
+
+const describeFailure = (error: { readonly message: string; readonly cause?: unknown }) =>
+  clip(
+    error.cause instanceof Error ? `${error.message}: ${error.cause.message}` : error.message,
+    300,
+  );
+
+const storeFailed = (what: "read" | "saved") => (cause: unknown) =>
+  Effect.logWarning("t4.reply-watch-store-failed", { what, cause }).pipe(
+    Effect.andThen(
+      Effect.fail(
+        new T4ReplyWatchError({
+          message: `the list of open waits could not be ${what} just now; nothing changed - try again`,
+        }),
+      ),
+    ),
+  );
 
 const make = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
@@ -538,8 +613,13 @@ const make = Effect.gen(function* () {
 
   const lock = yield* Semaphore.make(1);
   const eventConcurrency = yield* Semaphore.make(EVENT_CHECK_CONCURRENCY);
+  const deliveryConcurrency = yield* Semaphore.make(DELIVERY_CONCURRENCY);
 
   const inFlight = new Set<string>();
+  const delivering = new Set<string>();
+  const resolving = new Set<string>();
+  // A stream event whose wait could not be marked: the next sweep checks every event-driven wait.
+  let missedEvents = false;
   const retriggerWhileInFlight = new Set<string>();
   const pendingScheduled = new Map<string, { trigger: "event" | "reset" }>();
   const bgQueuedCounts = new Map<string, number>();
@@ -564,27 +644,46 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const load = Effect.suspend(() => store.meta(META_KEY)).pipe(
-    Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeWatches(text))),
-    Effect.map((list): ReadonlyArray<WatchWithId> =>
-      list.map((w) => (w.id === undefined ? { ...w, id: watchId(w) } : (w as WatchWithId))),
-    ),
-    Effect.orElseSucceed((): ReadonlyArray<WatchWithId> => []),
+  /** One unreadable entry must not cost the others their wait. */
+  const decodeList = Effect.fnUntraced(function* (text: string) {
+    const rows = Option.getOrElse(decodeStored(text), () => null);
+    const list = (rows ?? []).flatMap((row) => Option.toArray(decodeWatch(row)));
+    if (rows === null || list.length < rows.length) {
+      yield* Effect.logError("t4.reply-watch-unreadable", {
+        dropped: rows === null ? "the whole list" : rows.length - list.length,
+      });
+    }
+    return list.map((w): WatchWithId =>
+      w.id === undefined ? { ...w, id: watchId(w) } : (w as WatchWithId),
+    );
+  });
+  const load: Effect.Effect<ReadonlyArray<WatchWithId>, T4ReplyWatchError> = Effect.suspend(() =>
+    store.meta(META_KEY),
+  ).pipe(
+    Effect.catch(storeFailed("read")),
+    Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeList(text))),
   );
-  const withIds = load;
   const save = (list: ReadonlyArray<Watch>) =>
     encodeWatches(list).pipe(
       Effect.flatMap((text) => store.setMeta(META_KEY, text)),
-      Effect.ignore,
+      Effect.catch(storeFailed("saved")),
     );
+
+  const syncStreams = (list: ReadonlyArray<WatchWithId>) =>
+    streams.sync(list.filter((w) => !isOver(w)));
 
   const watch: T4ReplyWatchShape["watch"] = Effect.fn("t4.T4ReplyWatch.watch")(function* (input) {
     const now = yield* Clock.currentTimeMillis;
     return yield* lock.withPermits(1)(
       Effect.gen(function* () {
         const all = yield* load;
-        const mine = all.filter((w) => w.threadId === input.threadId);
+        const mine = all.filter((w) => w.threadId === input.threadId && !isOver(w));
         const existing = mine.find((w) => sameWho(w.who, input.who));
+        const revs = all.flatMap((w) =>
+          w.threadId === input.threadId && sameWho(w.who, input.who) && w.since === now
+            ? [w.rev ?? 0]
+            : [],
+        );
         const replaced = existing !== undefined;
         if (!replaced && mine.length >= MAX_PER_THREAD) {
           return yield* new T4ReplyWatchError({
@@ -606,13 +705,13 @@ const make = Effect.gen(function* () {
           failures: 0,
           lastError: null,
           ...(input.follow === true ? { follow: true, posted: 0 } : {}),
-          ...(existing !== undefined && existing.since === now
-            ? { rev: (existing.rev ?? 0) + 1 }
-            : {}),
+          ...(revs.length > 0 ? { rev: Math.max(...revs) + 1 } : {}),
         };
         next = { ...next, id: watchId(next) };
         yield* save([
-          ...all.filter((w) => !(w.threadId === input.threadId && sameWho(w.who, input.who))),
+          ...all.flatMap((w) =>
+            w.threadId === input.threadId && sameWho(w.who, input.who) ? retired(w) : [w],
+          ),
           next,
         ]);
         return { watch: next, replaced };
@@ -628,13 +727,13 @@ const make = Effect.gen(function* () {
           const gone = all.filter(
             (w) => w.threadId === threadId && (who === null || sameWho(w.who, who)),
           );
-          const remaining = gone.length > 0 ? all.filter((w) => !gone.includes(w)) : all;
+          const remaining = all.flatMap((w) => (gone.includes(w) ? retired(w) : [w]));
           if (gone.length > 0) yield* save(remaining);
           return { gone, remaining };
         }),
       );
       if (result.gone.length > 0) {
-        yield* streams.sync(result.remaining);
+        yield* syncStreams(result.remaining);
       }
       return result.gone;
     },
@@ -727,40 +826,134 @@ const make = Effect.gen(function* () {
       );
   });
 
-  /** Gone, archived or settled: nobody to wake, and a message would reopen a settled thread. */
+  /**
+   * Null: gone, archived or settled, so nobody to wake, and a message would reopen a settled
+   * thread. A failed read is an error, never "closed".
+   */
   const liveTarget = (threadId: string) =>
-    threads.getThreadShell(ThreadId.make(threadId)).pipe(
-      Effect.map((target) =>
-        target === null ||
-        target.deletedAt !== null ||
-        target.archivedAt !== null ||
-        target.settledOverride === "settled" ||
-        target.settledAt != null
-          ? null
-          : target,
-      ),
-      Effect.orElseSucceed(() => null),
+    threads
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(
+        Effect.map((target): OrchestrationV2ThreadShell | null =>
+          target === null ||
+          target.deletedAt !== null ||
+          target.archivedAt !== null ||
+          target.settledOverride === "settled" ||
+          target.settledAt != null
+            ? null
+            : target,
+        ),
+      );
+  const isClosed = (threadId: string) =>
+    liveTarget(threadId).pipe(
+      Effect.map((target) => target === null),
+      Effect.orElseSucceed(() => false),
     );
 
-  const post = (threadId: string, text: string) =>
-    liveTarget(threadId).pipe(
+  const messageTo = (target: OrchestrationV2ThreadShell, text: string) => ({
+    target,
+    text,
+    force: true,
+    // Waits for a running turn to end instead of cutting its command.
+    patient: true,
+    createdBy: "system" as const,
+    creationSource: "server" as const,
+  });
+
+  const deliverPending = Effect.fn("t4.T4ReplyWatch.deliverPending")(function* (
+    ref: WatchWithId,
+  ): Effect.fn.Return<void, T4ReplyWatchError> {
+    const w = (yield* load).find((c) => sameWatchIdentity(c, ref));
+    const pending = w?.pending;
+    if (w === undefined || pending === undefined) return;
+    const sent = yield* liveTarget(w.threadId).pipe(
       Effect.flatMap((target) =>
         target === null
-          ? Effect.void
+          ? Effect.succeed("closed" as const)
           : delivery
               .deliver({
-                target,
-                text,
-                force: true,
-                // Waits for a running turn to end instead of cutting its command.
-                patient: true,
-                createdBy: "system",
-                creationSource: "server",
+                ...messageTo(target, pending.text),
+                idempotencyKey: `reply-watch:${w.id}:${w.rev ?? 0}:${pending.key}`,
               })
-              .pipe(Effect.asVoid),
+              .pipe(Effect.as("delivered" as const)),
       ),
-      Effect.ignore,
+      Effect.result,
     );
+    const now = yield* Clock.currentTimeMillis;
+    const about = {
+      threadId: w.threadId,
+      who: w.who,
+      reply: pending.reply,
+      tries: pending.tries + 1,
+    };
+    const checkAgain = yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const latest = yield* load;
+        const current = latest.find((c) => sameWatchIdentity(c, w));
+        // Cancelled or replaced meanwhile; what it still owed was decided there.
+        if (current?.pending?.key !== pending.key) return false;
+        const replaceWith = (next: ReadonlyArray<WatchWithId>) =>
+          save(latest.flatMap((c) => (c === current ? next : [c])));
+        if (Result.isFailure(sent)) {
+          const error = describeFailure(sent.failure);
+          const tries = current.pending.tries + 1;
+          const key = T4Delivery.isKeyUsedUp(sent.failure)
+            ? `${pending.key}.${tries}`
+            : pending.key;
+          yield* replaceWith([
+            { ...current, pending: { ...current.pending, key, tries, triedAt: now, error } },
+          ]);
+          yield* Effect.logWarning("t4.reply-watch-not-delivered", {
+            ...about,
+            error,
+            cause: sent.failure,
+          });
+          return false;
+        }
+        if (sent.success === "closed" || current.pending.ends) {
+          yield* replaceWith([]);
+        } else {
+          const { pending: _delivered, ...rest } = current;
+          yield* replaceWith([
+            {
+              ...rest,
+              ...(pending.cursor === undefined ? {} : { cursor: pending.cursor }),
+              ...(pending.reply ? { posted: (current.posted ?? 0) + 1 } : {}),
+            },
+          ]);
+        }
+        yield* Effect.logInfo(
+          sent.success === "closed" ? "t4.reply-watch-thread-closed" : "t4.reply-watch-delivered",
+          { ...about, waitedMinutes: Math.round((now - w.since) / 60_000) },
+        );
+        return !current.pending.ends && current.pendingEventCheck === true;
+      }),
+    );
+    if (checkAgain) yield* scheduleImmediateFollowUp(w.id);
+  });
+
+  /** In the background: waking one thread's Session Box must not hold up the other waits. */
+  const startDelivery = (w: WatchWithId): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const key = `${w.id}:${w.rev ?? 0}`;
+      if (delivering.has(key)) return Effect.void;
+      delivering.add(key);
+      activeBgCount += 1;
+      return deliveryConcurrency
+        .withPermits(1)(deliverPending(w))
+        .pipe(
+          Effect.ignoreCause({ log: true }),
+          Effect.ensuring(
+            Effect.sync(() => {
+              delivering.delete(key);
+              activeBgCount -= 1;
+              notifyDrainedIfIdle();
+            }),
+          ),
+          Effect.forkIn(scope),
+          Effect.asVoid,
+        );
+    });
 
   const scheduleImmediateFollowUp = (id: string): Effect.Effect<void> =>
     Effect.sync(() => {
@@ -808,78 +1001,82 @@ const make = Effect.gen(function* () {
 
       const outcome = yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const latest = yield* withIds;
+          const latest = yield* load;
           const current = latest.find((c) => sameWatchIdentity(c, w));
           const retriggered = retriggerWhileInFlight.delete(w.id);
           inFlight.delete(w.id);
           committed = true;
-          if (current === undefined) {
+          if (current === undefined || current.pending !== undefined) {
             return { kind: "dropped" } as const;
           }
 
-          if (result.kind === "reply" && current.follow === true) {
-            const nextEvents = result.eventsSpec?.events;
-            const nextEventsPoll = nextEvents === undefined ? undefined : result.eventsSpec?.poll;
-            const endedAtDeadline = finishedAt >= current.deadline;
-            const missedMidCheck =
-              !endedAtDeadline &&
-              nextEvents !== undefined &&
-              (retriggered || streams.hasMatchingEventSince(startedSeq, nextEvents));
-            const next = stripOptionalEventFields(
-              {
-                ...current,
-                lastCheck: finishedAt,
-                failures: 0,
-                transientFailures: 0,
-                transientSince: null,
-                lastError: null,
-                failNotified: false,
-                cursor: startedAt,
-                posted: (current.posted ?? 0) + 1,
-              },
-              {
-                events: nextEvents,
-                eventsPoll: nextEventsPoll,
-                pendingEventCheck: missedMidCheck ? true : undefined,
-                deadlineCheckedAt: current.deadlineCheckedAt,
-              },
-            );
-            const nextList = endedAtDeadline
-              ? latest.filter((c) => !sameWatchIdentity(c, current))
-              : latest.map((c) => (sameWatchIdentity(c, current) ? next : c));
-            yield* save(nextList);
-            needsFollowUp = missedMidCheck;
-            needsStreamSync = endedAtDeadline || !sameEvents(current.events, nextEvents);
-            return {
-              kind: endedAtDeadline ? ("follow_ended_reply" as const) : ("follow_reply" as const),
-              watch: next,
-              output: result.output,
-              nextList,
-            };
-          }
+          const owe = (message: Pick<Pending, "text" | "reply" | "ends" | "cursor">): Pending => ({
+            key: String(finishedAt),
+            tries: 0,
+            triedAt: finishedAt,
+            error: null,
+            ...message,
+          });
+          const followEnds = current.follow === true && finishedAt >= current.deadline;
 
           if (result.kind === "reply") {
-            const nextList = latest.filter((c) => !sameWatchIdentity(c, current));
-            yield* save(nextList);
-            needsStreamSync = (current.events?.length ?? 0) > 0;
-            return {
-              kind: "replied" as const,
-              watch: current,
-              output: result.output,
-              finishedAt,
-              nextList,
+            const ends = current.follow !== true || followEnds;
+            const nextEvents = result.eventsSpec?.events;
+            const nextEventsPoll = nextEvents === undefined ? undefined : result.eventsSpec?.poll;
+            const missedMidCheck =
+              !ends &&
+              nextEvents !== undefined &&
+              (retriggered || streams.hasMatchingEventSince(startedSeq, nextEvents));
+            const next: WatchWithId = {
+              ...stripOptionalEventFields(
+                {
+                  ...current,
+                  lastCheck: finishedAt,
+                  failures: 0,
+                  transientFailures: 0,
+                  transientSince: null,
+                  lastError: null,
+                  failNotified: false,
+                },
+                {
+                  events: nextEvents,
+                  eventsPoll: nextEventsPoll,
+                  pendingEventCheck: missedMidCheck ? true : undefined,
+                  deadlineCheckedAt: current.deadlineCheckedAt,
+                },
+              ),
+              pending: owe({
+                text:
+                  current.follow === true
+                    ? followMessage(
+                        current,
+                        result.output,
+                        followEnds
+                          ? followEndMessage({ ...current, posted: (current.posted ?? 0) + 1 })
+                          : null,
+                      )
+                    : replyMessage(current, result.output),
+                reply: true,
+                ends,
+                ...(current.follow === true ? { cursor: startedAt } : {}),
+              }),
             };
+            const nextList = latest.map((c) => (c === current ? next : c));
+            yield* save(nextList);
+            needsStreamSync = ends || !sameEvents(current.events, nextEvents);
+            return { kind: "updated" as const, watch: next, nextList };
           }
 
-          if (current.follow === true && finishedAt >= current.deadline) {
-            const nextList = latest.filter((c) => !sameWatchIdentity(c, current));
+          if (followEnds) {
+            const next: WatchWithId = {
+              ...current,
+              lastCheck: finishedAt,
+              pending: owe({ text: followEndMessage(current), reply: false, ends: true }),
+            };
+            const nextList = latest.map((c) => (c === current ? next : c));
             yield* save(nextList);
             needsStreamSync = (current.events?.length ?? 0) > 0;
-            return {
-              kind: "follow_ended" as const,
-              watch: current,
-              nextList,
-            };
+            return { kind: "updated" as const, watch: next, nextList };
           }
 
           if (result.kind === "failed") {
@@ -896,7 +1093,7 @@ const make = Effect.gen(function* () {
             const shouldNotify = (failures >= MAX_FAILURES || prolongedTransient) && !failNotified;
             if (shouldNotify) failNotified = true;
             // Preserve prior events/eventsPoll on check failure; clear pendingEventCheck so backoff governs retries.
-            const next = stripOptionalEventFields(
+            const updated = stripOptionalEventFields(
               {
                 ...current,
                 lastCheck: finishedAt,
@@ -913,14 +1110,22 @@ const make = Effect.gen(function* () {
                 deadlineCheckedAt: current.deadlineCheckedAt,
               },
             );
+            const next: WatchWithId = shouldNotify
+              ? {
+                  ...updated,
+                  pending: owe({ text: failingMessage(updated), reply: false, ends: false }),
+                }
+              : updated;
             const nextList = latest.map((c) => (sameWatchIdentity(c, current) ? next : c));
             yield* save(nextList);
-            return {
-              kind: shouldNotify ? ("failing_notify" as const) : ("updated" as const),
-              watch: next,
-              error: result.error,
-              nextList,
-            };
+            if (shouldNotify) {
+              yield* Effect.logWarning("t4.reply-watch-failing", {
+                threadId: current.threadId,
+                who: current.who,
+                error: result.error,
+              });
+            }
+            return { kind: "updated" as const, watch: next, nextList };
           }
 
           const nextEvents = result.eventsSpec?.events;
@@ -957,62 +1162,10 @@ const make = Effect.gen(function* () {
         }),
       );
 
-      switch (outcome.kind) {
-        case "dropped":
-          break;
-        case "follow_reply":
-          yield* post(outcome.watch.threadId, followMessage(outcome.watch, outcome.output));
-          yield* Effect.logInfo("t4.reply-watch-followed", {
-            threadId: outcome.watch.threadId,
-            who: outcome.watch.who,
-            posted: outcome.watch.posted,
-          });
-          break;
-        case "follow_ended_reply":
-          yield* post(outcome.watch.threadId, followMessage(outcome.watch, outcome.output));
-          yield* Effect.logInfo("t4.reply-watch-followed", {
-            threadId: outcome.watch.threadId,
-            who: outcome.watch.who,
-            posted: outcome.watch.posted,
-          });
-          yield* post(outcome.watch.threadId, followEndMessage(outcome.watch));
-          break;
-        case "replied":
-          yield* post(outcome.watch.threadId, replyMessage(outcome.watch, outcome.output));
-          yield* Effect.logInfo("t4.reply-watch-replied", {
-            threadId: outcome.watch.threadId,
-            who: outcome.watch.who,
-            waitedMinutes: Math.round((outcome.finishedAt - outcome.watch.since) / 60_000),
-          });
-          break;
-        case "follow_ended":
-          yield* post(outcome.watch.threadId, followEndMessage(outcome.watch));
-          yield* Effect.logInfo("t4.reply-watch-follow-ended", {
-            threadId: outcome.watch.threadId,
-            who: outcome.watch.who,
-          });
-          break;
-        case "failing_notify":
-          yield* post(
-            outcome.watch.threadId,
-            failingMessage({ ...outcome.watch, lastError: outcome.error }),
-          );
-          yield* Effect.logWarning("t4.reply-watch-failing", {
-            threadId: outcome.watch.threadId,
-            who: outcome.watch.who,
-            error: outcome.error,
-          });
-          break;
-        case "updated":
-          break;
-      }
-
-      if (needsFollowUp) {
-        yield* scheduleImmediateFollowUp(w.id);
-      }
-      if (syncStreamsAfter && needsStreamSync && outcome.kind !== "dropped") {
-        yield* streams.sync(outcome.nextList);
-      }
+      if (outcome.kind === "dropped") return;
+      if (outcome.watch.pending !== undefined) yield* startDelivery(outcome.watch);
+      if (needsFollowUp) yield* scheduleImmediateFollowUp(w.id);
+      if (syncStreamsAfter && needsStreamSync) yield* syncStreams(outcome.nextList);
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -1022,6 +1175,8 @@ const make = Effect.gen(function* () {
           }
         }),
       ),
+      // Nothing was saved, so nothing was delivered: the next sweep checks again.
+      Effect.ignore,
     );
     return true;
   });
@@ -1031,12 +1186,12 @@ const make = Effect.gen(function* () {
     id: string,
     trigger: "event" | "reset",
     requirePending: boolean,
-  ): Effect.fn.Return<void> {
-    const list = yield* withIds;
-    const w = list.find((c) => c.id === id);
-    if (w === undefined) return;
+  ): Effect.fn.Return<void, T4ReplyWatchError> {
+    const w = openById(yield* load, id);
+    // The delivery of what it already found checks again when it is done.
+    if (w === undefined || w.pending !== undefined) return;
     if (requirePending && w.pendingEventCheck !== true) return;
-    if ((yield* liveTarget(w.threadId)) === null) return;
+    if (yield* isClosed(w.threadId)) return;
     yield* executeWatchCheck(w, trigger, true);
   });
 
@@ -1081,29 +1236,38 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const noteMissedEvents = Effect.catch((_: T4ReplyWatchError) =>
+    Effect.sync(() => {
+      missedEvents = true;
+      return [] as ReadonlyArray<string>;
+    }),
+  );
+
   const handleStreamEvent: T4ReplyStreams.ReplyStreamHandlers["onEvent"] = Effect.fnUntraced(
     function* (event) {
-      const toSchedule = yield* lock.withPermits(1)(
-        Effect.gen(function* () {
-          const all = yield* withIds;
-          const scheduleNow: Array<string> = [];
-          let changed = false;
-          const nextList = all.map((w) => {
-            const matches = w.events?.some((e) => e.kind === event.kind && e.key === event.key);
-            if (!matches) return w;
-            if (inFlight.has(w.id)) {
-              retriggerWhileInFlight.add(w.id);
-            } else {
-              scheduleNow.push(w.id);
-            }
-            if (w.pendingEventCheck === true) return w;
-            changed = true;
-            return { ...w, pendingEventCheck: true };
-          });
-          if (changed) yield* save(nextList);
-          return scheduleNow;
-        }),
-      );
+      const toSchedule = yield* lock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const all = yield* load;
+            const scheduleNow: Array<string> = [];
+            let changed = false;
+            const nextList = all.map((w) => {
+              const matches = w.events?.some((e) => e.kind === event.kind && e.key === event.key);
+              if (!matches) return w;
+              if (inFlight.has(w.id)) {
+                retriggerWhileInFlight.add(w.id);
+              } else {
+                scheduleNow.push(w.id);
+              }
+              if (w.pendingEventCheck === true) return w;
+              changed = true;
+              return { ...w, pendingEventCheck: true };
+            });
+            if (changed) yield* save(nextList);
+            return scheduleNow;
+          }),
+        )
+        .pipe(noteMissedEvents);
       for (const id of toSchedule) {
         yield* scheduleCoalescedCheck(id, "event");
       }
@@ -1112,26 +1276,28 @@ const make = Effect.gen(function* () {
 
   const handleStreamReset: T4ReplyStreams.ReplyStreamHandlers["onReset"] = Effect.fnUntraced(
     function* () {
-      const toCatchUp = yield* lock.withPermits(1)(
-        Effect.gen(function* () {
-          const all = yield* withIds;
-          const ids: Array<string> = [];
-          let changed = false;
-          const nextList = all.map((w) => {
-            if ((w.events?.length ?? 0) === 0) return w;
-            if (inFlight.has(w.id)) {
-              retriggerWhileInFlight.add(w.id);
-            } else {
-              ids.push(w.id);
-            }
-            if (w.pendingEventCheck === true) return w;
-            changed = true;
-            return { ...w, pendingEventCheck: true };
-          });
-          if (changed) yield* save(nextList);
-          return ids;
-        }),
-      );
+      const toCatchUp = yield* lock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const all = yield* load;
+            const ids: Array<string> = [];
+            let changed = false;
+            const nextList = all.map((w) => {
+              if ((w.events?.length ?? 0) === 0) return w;
+              if (inFlight.has(w.id)) {
+                retriggerWhileInFlight.add(w.id);
+              } else {
+                ids.push(w.id);
+              }
+              if (w.pendingEventCheck === true) return w;
+              changed = true;
+              return { ...w, pendingEventCheck: true };
+            });
+            if (changed) yield* save(nextList);
+            return ids;
+          }),
+        )
+        .pipe(noteMissedEvents);
       if (toCatchUp.length === 0) return;
       const queuedIds = new Set(toCatchUp);
       for (const id of queuedIds) trackBgQueued(id);
@@ -1168,11 +1334,11 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => streams.setHandlers(null).pipe(Effect.ignore));
 
   const sweep: T4ReplyWatchShape["sweep"] = Effect.gen(function* () {
-    const initial = yield* withIds;
+    const initial = yield* load;
     const dead: Array<WatchWithId> = [];
     const active: Array<WatchWithId> = [];
     for (const w of initial) {
-      if ((yield* liveTarget(w.threadId)) === null) {
+      if (yield* isClosed(w.threadId)) {
         dead.push(w);
       } else {
         active.push(w);
@@ -1181,22 +1347,32 @@ const make = Effect.gen(function* () {
     if (dead.length > 0) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const latest = yield* withIds;
+          const latest = yield* load;
           yield* save(latest.filter((c) => !dead.some((d) => sameWatchIdentity(c, d))));
         }),
       );
     }
 
     // Always reconcile stream supervisor (starts lazily, stops after 60s idle, checks triggers/heartbeat).
-    yield* streams.sync(active);
+    yield* syncStreams(active);
     if (active.length === 0) return;
 
+    const sweptAt = yield* Clock.currentTimeMillis;
+    for (const w of active) {
+      if (w.pending !== undefined && redeliverDue(w.pending, sweptAt)) yield* startDelivery(w);
+    }
+
+    const catchUp = missedEvents;
+    missedEvents = false;
     let ranAny = false;
     for (const ref of active) {
-      if (inFlight.has(ref.id) || hasBgQueued(ref.id)) continue;
+      if (inFlight.has(ref.id) || hasBgQueued(ref.id)) {
+        if (catchUp) missedEvents = true;
+        continue;
+      }
       // Re-read fresh watch state before each check so earlier checks or concurrent event/reset workers cannot leave stale cursors.
-      const w = (yield* withIds).find((c) => sameWatchIdentity(c, ref));
-      if (w === undefined) continue;
+      const w = (yield* load).find((c) => sameWatchIdentity(c, ref));
+      if (w === undefined || w.pending !== undefined) continue;
       if (inFlight.has(w.id) || hasBgQueued(w.id)) continue;
 
       const now = yield* Clock.currentTimeMillis;
@@ -1210,7 +1386,7 @@ const make = Effect.gen(function* () {
 
       let trigger: CheckTrigger | null = null;
       if (eventDriven) {
-        if (w.pendingEventCheck === true) {
+        if (w.pendingEventCheck === true || catchUp) {
           trigger = "startup";
         } else if (w.follow === true && now >= w.deadline) {
           trigger = "deadline";
@@ -1242,92 +1418,109 @@ const make = Effect.gen(function* () {
     }
 
     if (ranAny) {
-      yield* streams.sync(yield* withIds);
+      yield* syncStreams(yield* load);
     }
   }).pipe(Effect.ignoreCause({ log: true }));
 
   const resolve: T4ReplyWatchShape["resolve"] = Effect.fn("t4.T4ReplyWatch.resolve")(
     function* (input) {
-      return yield* lock
-        .withPermits(1)(
-          Effect.gen(function* () {
-            const all = yield* withIds;
-            const w = all.find((candidate) => candidate.id === input.id);
-            if (w === undefined)
-              return yield* new T4ReplyWatchError({
-                message: `no open wait ${input.id} (it was answered, cancelled or its thread closed)`,
-                notFound: true,
-              });
-            const target = yield* liveTarget(w.threadId);
-            const threadClosed = target === null;
-            let delivered = false;
-            if (target !== null && input.action !== "bundled") {
-              const sent = yield* delivery
-                .deliver({
-                  target,
-                  text: resolveMessage(w, input.action, input.note, input.source ?? "user"),
-                  force: true,
-                  patient: true,
-                  createdBy: "system",
-                  creationSource: "server",
-                })
-                .pipe(Effect.result);
-              if (Result.isFailure(sent))
-                return yield* new T4ReplyWatchError({
-                  message: `couldn't reach the thread waiting on ${w.who}; the wait is unchanged - try again`,
-                });
-              delivered = true;
-            }
-            const now = yield* Clock.currentTimeMillis;
-            const keep = (input.action === "bump" || input.action === "bundled") && target !== null;
-            let next: WatchWithId;
-            if (keep && input.action === "bundled") {
-              const { deadlineCheckedAt: _clearedOnBundled, ...withoutDeadlineChecked } = w;
-              const dueDelta = w.via === "email" ? 2 * BUMP_DUE_MS : BUMP_DUE_MS;
-              next = {
-                ...withoutDeadlineChecked,
-                bumps: (w.bumps ?? 0) + 1,
-                lastBumpAt: now,
-                bundledAt: now,
-                deadline: now + dueDelta,
-              };
-            } else if (keep && input.action === "bump") {
-              const {
-                deadlineCheckedAt: _clearedOnBump,
-                bundledAt: _clearedBundledOnBump,
-                ...withoutBumpFields
-              } = w;
-              next = {
-                ...withoutBumpFields,
-                bumps: (w.bumps ?? 0) + 1,
-                lastBumpAt: now,
-                deadline: now + BUMP_DUE_MS,
-              };
-            } else {
-              next = w;
-            }
-            const remaining = keep
-              ? all.map((c) => (c.id === w.id ? next : c))
-              : all.filter((c) => c.id !== w.id);
-            yield* save(remaining);
-            yield* Effect.logInfo("t4.reply-watch-resolved", {
-              threadId: w.threadId,
-              who: w.who,
-              action: input.action,
-              delivered,
-              threadClosed,
+      let claimed: string | null = null;
+      const claim = lock.withPermits(1)(
+        Effect.gen(function* () {
+          const found = openById(yield* load, input.id);
+          if (found === undefined)
+            return yield* new T4ReplyWatchError({
+              message: `no open wait ${input.id} (it was answered, cancelled or its thread closed)`,
+              notFound: true,
             });
-            return { watch: next, delivered, threadClosed, remaining, removed: !keep };
+          if (resolving.has(found.id))
+            return yield* new T4ReplyWatchError({
+              message: `a decision on the wait for ${found.who} is on its way to its thread; look again in a minute`,
+            });
+          resolving.add(found.id);
+          claimed = found.id;
+          return found;
+        }),
+      );
+      return yield* Effect.gen(function* () {
+        const w = yield* claim;
+        // Outside the lock: waking the thread's Session Box can take minutes.
+        const unchanged = (error: { readonly message: string }) =>
+          Effect.logWarning("t4.reply-watch-decision-not-delivered", {
+            threadId: w.threadId,
+            who: w.who,
+            cause: error,
+          }).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new T4ReplyWatchError({
+                  message: `couldn't reach the thread waiting on ${w.who}; the wait is unchanged - try again`,
+                }),
+              ),
+            ),
+          );
+        const target = yield* liveTarget(w.threadId).pipe(Effect.catch(unchanged));
+        const threadClosed = target === null;
+        let delivered = false;
+        if (target !== null && input.action !== "bundled") {
+          const source = input.source ?? "user";
+          yield* T4Delivery.deliverOnce(delivery, {
+            ...messageTo(target, resolveMessage(w, input.action, input.note, source)),
+            idempotencyKey: `reply-watch:${w.id}:${w.rev ?? 0}:decision:${w.bumps ?? 0}:${input.action}:${source}:${input.note ?? ""}`,
+          }).pipe(Effect.catch(unchanged));
+          delivered = true;
+        }
+        const now = yield* Clock.currentTimeMillis;
+        const decided = (current: WatchWithId): ReadonlyArray<WatchWithId> => {
+          if (isOver(current)) return [current];
+          if (threadClosed) return [];
+          const { deadlineCheckedAt: _checked, bundledAt: _bundled, ...open } = current;
+          const bumped = { ...open, bumps: (current.bumps ?? 0) + 1, lastBumpAt: now };
+          switch (input.action) {
+            case "bundled":
+              return [
+                {
+                  ...bumped,
+                  bundledAt: now,
+                  deadline: now + (current.via === "email" ? 2 * BUMP_DUE_MS : BUMP_DUE_MS),
+                },
+              ];
+            case "bump":
+              return [{ ...bumped, deadline: now + BUMP_DUE_MS }];
+            default:
+              return retired(current);
+          }
+        };
+        const { resolved, remaining } = yield* lock.withPermits(1)(
+          Effect.gen(function* () {
+            const all = yield* load;
+            let resolved = w;
+            const remaining = all.flatMap((c) => {
+              if (!sameWatchIdentity(c, w)) return [c];
+              const next = decided(c);
+              resolved = next[0] ?? c;
+              return next;
+            });
+            yield* save(remaining);
+            return { resolved, remaining };
           }),
-        )
-        .pipe(
-          Effect.tap(({ remaining, removed }) => (removed ? streams.sync(remaining) : Effect.void)),
-          Effect.map(({ watch: resolved, delivered, threadClosed }) => ({
-            watch: resolved,
-            delivered,
-            threadClosed,
-          })),
         );
+        yield* Effect.logInfo("t4.reply-watch-resolved", {
+          threadId: w.threadId,
+          who: w.who,
+          action: input.action,
+          delivered,
+          threadClosed,
+        });
+        yield* syncStreams(remaining);
+        return { watch: resolved, delivered, threadClosed };
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (claimed !== null) resolving.delete(claimed);
+          }),
+        ),
+      );
     },
   );
 
@@ -1338,7 +1531,7 @@ const make = Effect.gen(function* () {
     return Deferred.await(d);
   });
 
-  return T4ReplyWatch.of({ watch, cancel, sweep, watches: withIds, resolve, drain });
+  return T4ReplyWatch.of({ watch, cancel, sweep, watches: load, resolve, drain });
 });
 
 export const layer = Layer.effect(T4ReplyWatch, make);

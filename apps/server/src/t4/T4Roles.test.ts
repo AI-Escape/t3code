@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -26,7 +27,7 @@ import {
   T4ServerConfig,
   T4ServerConfigJson,
 } from "./T4Config.ts";
-import { T4Delivery, type T4DeliverInput } from "./T4Delivery.ts";
+import { T4Delivery, T4DeliveryError, type T4DeliverInput } from "./T4Delivery.ts";
 import { roleOf } from "./T4Facts.ts";
 import {
   briefUpdatedMessage,
@@ -35,6 +36,7 @@ import {
   forceCheckInMessage,
   inQuietHours,
   mergeItems,
+  runRole,
   saveRole,
   sweep,
   syncRoleState,
@@ -236,6 +238,7 @@ describe("t4 roles", () => {
       const storedRoles = new Map<string, T4RoleRow>();
       const meta = new Map<string, string>();
       const delivered: Array<T4DeliverInput> = [];
+      const broken = { deliver: false };
       const upsertedCheckIns: Array<{ prompt: string }> = [];
 
       const initialConfig = {
@@ -274,7 +277,7 @@ describe("t4 roles", () => {
             Effect.sync(() => {
               meta.set(key, value);
             }),
-          deleteMeta: () => Effect.void,
+          deleteMeta: (key) => Effect.sync(() => void meta.delete(key)),
           releaseManagers: () => Effect.succeed(new Map()),
           threadRoles: () => Effect.succeed(new Map()),
         }),
@@ -305,15 +308,18 @@ describe("t4 roles", () => {
             }),
           delete: () => Effect.void as never,
         }),
+        Layer.mock(ProcessRunner.ProcessRunner)({}),
         Layer.mock(T4Delivery)({
           deliver: (input) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
+              if (broken.deliver)
+                return Effect.fail(new T4DeliveryError({ message: "box asleep" }));
               delivered.push(input);
-              return {
+              return Effect.succeed({
                 messageId: MessageId.make("msg-1"),
-                delivery: "started",
+                delivery: "started" as const,
                 how: "started",
-              };
+              });
             }),
         }),
       );
@@ -347,6 +353,28 @@ describe("t4 roles", () => {
             config: { ...initialConfig, brief: "  New sweep brief.  " },
           });
           assert.equal(delivered.length, 1);
+
+          // A brief its thread could not be told waits for the next tick; a check-in says so (AI-837).
+          broken.deliver = true;
+          yield* saveRole({
+            id: "role-1",
+            kind: "linear-orchestrator",
+            title: "Linear orchestrator - usa-rs",
+            projectId,
+            enabled: true,
+            config: { ...initialConfig, brief: "Third brief." },
+          });
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(runRole("role-1"))));
+          broken.deliver = false;
+          yield* runRole("role-1");
+          assert.deepEqual(
+            delivered.slice(1).map((d) => d.text.split("\n")[0]),
+            [
+              "t4 role brief updated - **Linear orchestrator - usa-rs**:",
+              "Check-in requested (Linear orchestrator - usa-rs). Do your regular check-in now.",
+            ],
+          );
+          delivered.length = 1;
 
           // 3. Creating a brand-new role uses roleIntro only (no duplicate brief-updated notice).
           const created = yield* saveRole({

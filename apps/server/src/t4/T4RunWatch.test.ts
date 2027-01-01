@@ -60,12 +60,18 @@ const harness = () => {
     listFails: false,
     listError: "failed to determine base repo",
     deliveryFailures: 0,
+    storeFails: false,
   };
   const layer = T4RunWatch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(T4Store.T4Store)({
-          meta: (key: string) => Effect.sync(() => meta.get(key)),
+          meta: (key: string) =>
+            Effect.suspend(() =>
+              state.storeFails
+                ? Effect.fail(new Error("database is locked") as never)
+                : Effect.succeed(meta.get(key)),
+            ),
           setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
         }),
         Layer.mock(T4Delivery.T4Delivery)({
@@ -184,6 +190,20 @@ describe("t4 watch_workflow_run", () => {
       expect(h.delivered[0]!.text).toContain("Failed jobs: e2e.");
       expect(h.delivered[0]!.text).toContain("Your note: notify owners");
       expect(JSON.parse(h.meta.get("workflow-run-watches")!)).toEqual([]);
+    }),
+  );
+
+  it.effect("a list it can't read ends no watch (AI-837)", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set("2", { name: "Production", status: "in_progress", jobs: [] });
+      h.runs.set("3", { name: "Staging", status: "in_progress", jobs: [] });
+      yield* h.use((w) => w.watch({ ...input, runId: "2" }));
+      h.state.storeFails = true;
+      const exit = yield* Effect.exit(h.use((w) => w.watch({ ...input, runId: "3" })));
+      expect(Exit.isFailure(exit)).toBe(true);
+      h.state.storeFails = false;
+      expect((yield* h.use((w) => w.watches)).map((w) => w.runId)).toEqual(["2"]);
     }),
   );
 
