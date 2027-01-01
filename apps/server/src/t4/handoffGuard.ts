@@ -1,15 +1,14 @@
-// oxlint-disable effecttsgo/node-builtin-import -- short hook subprocess per release handoff, outside adapter layers.
 // oxlint-disable effecttsgo/global-timers -- the hook's own kill timer, inside a plain Promise.
 /**
  * t4 fork (AI-609): owner-to-release-manager `t3_handoff` calls run configured PreToolUse hook
  * script(s) from `T4_HANDOFF_GUARD` identically across Claude Code, Codex, and Antigravity.
  */
-import * as NodeChildProcess from "node:child_process";
 
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import { refusalOf } from "./codexAskGuard.ts";
+import * as LaunchProcess from "./launchProcess.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 const HANDOFF_GUARD_TIMEOUT_MS = 15_000;
@@ -64,7 +63,7 @@ const runHook = (command: string, input: HandoffGuardInput) =>
       }
     };
     try {
-      const child = NodeChildProcess.spawn(command, [], {
+      const child = LaunchProcess.spawn(command, [], {
         env: { ...process.env, T3CODE_THREAD_ID: input.threadId },
         stdio: ["pipe", "pipe", "ignore"],
       });

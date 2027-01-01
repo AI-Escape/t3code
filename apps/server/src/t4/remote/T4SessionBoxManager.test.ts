@@ -31,6 +31,7 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../../config.ts";
+import { useLauncher } from "../launchProcess.testkit.ts";
 import * as T4Sql from "../T4Sql.ts";
 import * as T4Store from "../T4Store.ts";
 import { isSessionBoxThreadActive } from "../T4Threads.ts";
@@ -276,6 +277,8 @@ const eventually = <E, R>(check: Effect.Effect<boolean, E, R>) =>
   );
 
 describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", () => {
+  const { startedHere } = useLauncher();
+
   it("loads devbox.json sessionBoxes config + env overrides and keeps opt-in off by default", () => {
     const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-cfg-"));
     try {
@@ -1758,6 +1761,7 @@ if (op === "launch") {
           driver.gc!({ knownInstanceIds: ["i-cli-1", "i-cli-2"], ttlHours: 6 }),
         );
         expect(gcRes).toEqual({ cleaned: 2 });
+        expect(startedHere(mockDevboxBin)).toEqual([]);
 
         const loggedArgvs = NodeFS.readFileSync(logPath, "utf8")
           .trim()
@@ -2156,6 +2160,9 @@ if (op === "launch") {
           expect(yield* Effect.promise(() => holder.exited)).toBe(0);
           expect(lease).toEqual({ ok: true, lo: 10402, hi: 10403, range: "10402-10403" });
           expect(NodeFS.existsSync(lockPath)).toBe(true);
+          expect(startedHere("for p in sys.argv[1:]")).toEqual([]);
+          // T3's own holder is gone, so the lock is free.
+          NodeChildProcess.execFileSync("flock", ["--nonblock", lockPath, "true"]);
 
           const saved = JSON.parse(NodeFS.readFileSync(reservationsFile, "utf8")) as {
             readonly version: number;
@@ -5384,6 +5391,7 @@ if (op === "launch") {
             "USA-6047/plan-draft.md",
             "USA-6047/token-fix/after.png",
           ]);
+          expect(startedHere("t4-bundle-list-")).toEqual([]);
 
           // Verify the archive extracts cleanly without explicit parent directory entries.
           const extractDir = NodePath.join(f.tmp, "extracted-artifacts");
@@ -14145,6 +14153,7 @@ if (id === "i-camel") {
               client: "usa-rs",
             },
           });
+          expect(startedHere(fakeDevbox)).toEqual([]);
         }).pipe(Effect.provide(cliLayer));
       }),
   );

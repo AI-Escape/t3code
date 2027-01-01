@@ -65,7 +65,12 @@ import {
   OrchestratorThreadMovedError,
 } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+import {
+  limitResetsAfterStop,
+  MAX_OVERDUE_ARM_MS,
+} from "../orchestration-v2/usageLimitRecovery.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -569,6 +574,7 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
     const processRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
     // Scratch, and a plain folder holding no repository, cannot hold a worktree; a plain
     // folder that holds repositories gets a task folder, as a hand-started thread does.
@@ -1346,9 +1352,25 @@ export const layer = Layer.effect(
             : task.schedule.type === "cron"
               ? cronRetryAt(task, priorAttempts, outcomeNowMs)
               : onceRetryAt(task, task.runCount, outcomeNowMs);
-        // t4 fork (AI-539): no retry while the limit is still on; the stopped thread resumes itself.
+        // t4 fork (AI-838): the recovery worker resumes this thread at the reset, often a minute
+        // away on another account, so a retry would do the same work twice. Resuming does not carry
+        // a prompt the run never read, so AI-539's rule below decides for that one.
+        const resumesItself =
+          plannedRetryAt !== null &&
+          !undelivered &&
+          failure?.class === "usage_limit" &&
+          failure.resetAt != null &&
+          run.completedAt !== null &&
+          limitResetsAfterStop(failure.resetAt, run.completedAt) &&
+          outcomeNowMs - Date.parse(failure.resetAt) <= MAX_OVERDUE_ARM_MS &&
+          (yield* serverSettings.getSettings.pipe(
+            Effect.map((settings) => settings.autoResumeLimitedThreads),
+            Effect.orElseSucceed(() => false),
+          ));
+        // t4 fork (AI-539): when nothing resumes it, no retry while the limit is still on.
         const retryAt =
-          failure?.class === "usage_limit" && limitOutlastsRetry(failure.resetAt, plannedRetryAt)
+          resumesItself ||
+          (failure?.class === "usage_limit" && limitOutlastsRetry(failure.resetAt, plannedRetryAt))
             ? null
             : plannedRetryAt;
         const expectedCronNext =

@@ -6,7 +6,6 @@
  * previews) to `/defaults/lib/claude-ui-gate` (`tool_name: "t4_plan_brief"`) before exposing the
  * card or replacing any open card.
  */
-import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 
 import {
@@ -29,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
 import { formatGuardQuestions, type GuardQuestion, refusalOf } from "./codexAskGuard.ts";
+import * as LaunchProcess from "./launchProcess.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 const DEFAULT_PLAN_BRIEF_GATE_COMMAND = "/defaults/lib/claude-ui-gate";
@@ -195,7 +195,7 @@ const runPlanBriefHook = (input: {
       }
     };
     try {
-      const child = NodeChildProcess.spawn(input.command, [], {
+      const child = LaunchProcess.spawn(input.command, [], {
         env: { ...input.env, T3CODE_THREAD_ID: input.threadId },
         stdio: ["pipe", "pipe", "ignore"],
       });
