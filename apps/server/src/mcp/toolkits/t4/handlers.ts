@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import type { Tool } from "effect/ai";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -392,6 +393,8 @@ const fnv1a = (text: string) => {
 
 const SAME_MESSAGE_WINDOW_MS = 60 * 60_000;
 
+const claimHandoffLock = Semaphore.makeUnsafe(1);
+
 /**
  * t4 fork: a handoff runs once per retry key (AI-93). A T3 restart cut handoffs mid-call and the
  * agent could not tell whether it had gone out; repeating it now returns the first result.
@@ -407,40 +410,54 @@ const handoffOnce = Effect.fn("t4.handoffOnce")(function* (input: HandoffInput) 
     explicit ??
     `m${fnv1a([input.to ?? "", input.done, input.ask, input.fyi, input.interrupt, body].join("\u0000"))}`
   }`;
-  const earlier = yield* store.toolCall(key).pipe(Effect.orElseSucceed(() => undefined));
-  const recent =
-    earlier !== undefined &&
-    (explicit !== undefined || now - Date.parse(earlier.startedAt) < SAME_MESSAGE_WINDOW_MS);
-  if (recent && earlier.finishedAt === null && earlier.current) {
-    return yield* invalid("this same handoff is being sent right now - don't send it again");
-  }
-  const first =
-    recent && earlier.result !== null
-      ? Option.getOrUndefined(decodeHandoffResult(earlier.result))
-      : undefined;
-  if (first !== undefined && earlier !== undefined) {
-    return {
-      ...first,
-      notes: [
-        `already handed over ${ago(Date.parse(earlier.startedAt), now)} ago with this same ${explicit === undefined ? "message" : "clientRequestId"} - not sent again`,
-        ...first.notes,
-      ],
-    };
-  }
-  yield* store
-    .startToolCall({
-      id: key,
-      threadId: me.id,
-      tool: "t3_handoff",
-      summary: ToolCallLog.callSummary("t3_handoff", input),
-    })
-    .pipe(Effect.ignoreCause({ log: true }));
-  return yield* handoff(input).pipe(
-    Effect.onExit((exit) =>
-      store
-        .finishToolCall(key, exit._tag === "Success" ? encodeHandoffResult(exit.value) : "failed")
-        .pipe(Effect.ignoreCause({ log: true })),
-    ),
+  // Looked up and claimed in one step, or two of the same at once would both go out.
+  const claim = Effect.gen(function* () {
+    const earlier = yield* store.toolCall(key).pipe(Effect.orElseSucceed(() => undefined));
+    const recent =
+      earlier !== undefined &&
+      (explicit !== undefined || now - Date.parse(earlier.startedAt) < SAME_MESSAGE_WINDOW_MS);
+    if (recent && earlier.finishedAt === null && earlier.current) {
+      return yield* invalid("this same handoff is being sent right now - don't send it again");
+    }
+    const first =
+      recent && earlier.result !== null
+        ? Option.getOrUndefined(decodeHandoffResult(earlier.result))
+        : undefined;
+    if (first !== undefined && earlier !== undefined) {
+      return {
+        ...first,
+        notes: [
+          `already handed over ${ago(Date.parse(earlier.startedAt), now)} ago with this same ${explicit === undefined ? "message" : "clientRequestId"} - not sent again`,
+          ...first.notes,
+        ],
+      };
+    }
+    yield* store
+      .startToolCall({
+        id: key,
+        threadId: me.id,
+        tool: "t3_handoff",
+        summary: ToolCallLog.callSummary("t3_handoff", input),
+      })
+      .pipe(Effect.ignoreCause({ log: true }));
+    return undefined;
+  }).pipe(claimHandoffLock.withPermit);
+  // A claim that was never closed would refuse every later try of this handoff.
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const sent = yield* claim;
+      if (sent !== undefined) return sent;
+      return yield* restore(handoff(input)).pipe(
+        Effect.onExit((exit) =>
+          store
+            .finishToolCall(
+              key,
+              exit._tag === "Success" ? encodeHandoffResult(exit.value) : "failed",
+            )
+            .pipe(Effect.ignoreCause({ log: true })),
+        ),
+      );
+    }),
   );
 });
 

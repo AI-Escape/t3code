@@ -1,8 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
@@ -153,6 +157,38 @@ describe("T4Store", () => {
         ),
       );
     },
+  );
+
+  it.effect("keeps T3 running while a t4.sqlite write waits (AI-827)", () =>
+    Effect.gen(function* () {
+      const { dbPath } = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const filename = path.join(path.dirname(dbPath), "t4.sqlite");
+      yield* Effect.gen(function* () {
+        const store = yield* T4Store.T4Store;
+        yield* store.setMeta("who", "nobody");
+        const other = yield* Layer.build(NodeSqliteClient.layer({ filename })).pipe(
+          Effect.map((context) => Context.get(context, SqlClient.SqlClient)),
+        );
+        yield* other`BEGIN IMMEDIATE`;
+        const write = yield* Effect.forkChild(store.setMeta("who", "t4"), {
+          startImmediately: true,
+        });
+        // A write on the event loop sleeps in SQLite here, and so does the commit it waits for.
+        // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- one turn of the event loop, not a wait for time
+        yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+        yield* other`COMMIT`;
+        yield* Fiber.join(write);
+        assert.equal(yield* store.meta("who"), "t4");
+      }).pipe(Effect.provide(T4Store.layer.pipe(Layer.provide(T4Sql.layer))));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest("/work", { prefix: "t4-writer-" }).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
   );
 
   it.effect(

@@ -17,13 +17,15 @@ const layerSetup = Layer.effectDiscard(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`PRAGMA journal_mode = WAL;`;
+    // As T3's own database: a T3 crash loses nothing, a power cut at most about the last 30 s.
+    yield* sql`PRAGMA synchronous = NORMAL;`;
     yield* sql`PRAGMA busy_timeout = 5000;`;
     yield* runT4Migrations();
   }),
 );
 
-const layerFromPath = (dbPath: string) =>
-  Layer.provideMerge(layerSetup, NodeSqliteClient.layer({ filename: dbPath }));
+const layerFrom = (client: NodeSqliteClient.SqliteClientConfig) =>
+  Layer.provideMerge(layerSetup, NodeSqliteClient.layer(client));
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -32,8 +34,13 @@ export const layer = Layer.unwrap(
     const fs = yield* FileSystem.FileSystem;
     const dir = path.dirname(dbPath);
     yield* fs.makeDirectory(dir, { recursive: true });
-    return layerFromPath(path.join(dir, "t4.sqlite"));
+    return layerFrom({
+      filename: path.join(dir, "t4.sqlite"),
+      // A slow disk then delays t4's writes instead of freezing every client (AI-827).
+      writerWorker: true,
+      spanAttributes: { "db.name": "t4.sqlite", "service.name": "t3code-server" },
+    });
   }),
 );
 
-export const layerMemory = layerFromPath(":memory:");
+export const layerMemory = layerFrom({ filename: ":memory:" });

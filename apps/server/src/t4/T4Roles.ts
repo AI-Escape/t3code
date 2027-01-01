@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -475,6 +476,9 @@ const syncCheckIns = Effect.fn("t4.T4Roles.syncCheckIns")(function* (
   );
 });
 
+// The minute sweep rewrites whole release-manager rows; it must not put back a config just saved.
+const roleRowsLock = Semaphore.makeUnsafe(1);
+
 export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleBody) {
   const store = yield* T4Store.T4Store;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -566,7 +570,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     launchedNewThread = true;
   }
   threadId = row.threadId;
-  yield* store.upsertRole(row);
+  yield* store.upsertRole(row).pipe(roleRowsLock.withPermit);
   if (threadId !== null) {
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
     yield* threads
@@ -1038,7 +1042,7 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
   }
   if (moveDeployCheck) yield* store.setMeta(RM_DEPLOY_EVERY_KEY, iso(now));
   if (moveCompact300k) yield* store.setMeta(RM_COMPACT_300K_KEY, iso(now));
-}).pipe(Effect.ignoreCause({ log: true }));
+}).pipe(roleRowsLock.withPermit, Effect.ignoreCause({ log: true }));
 
 /** Every minute: release managers' roles, the compaction table, then each enabled role's due triggers. */
 export const sweep = Effect.gen(function* () {

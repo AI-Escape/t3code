@@ -7,6 +7,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -17,6 +18,9 @@ const FYI_WINDOW_MS = 10 * 60_000;
 const INDEX_KEY = "fyi-digest-pairs";
 const lastKey = (from: string, to: string) => `fyi-last:${from}:${to}`;
 const queueKey = (from: string, to: string) => `fyi-queue:${from}:${to}`;
+
+// Every pair shares one stored list. Never held while a message is delivered: each fyi needs it.
+const pairsLock = Semaphore.makeUnsafe(1);
 
 const Pair = Schema.Struct({ from: Schema.String, to: Schema.String, fromTitle: Schema.String });
 const Item = Schema.Struct({ at: Schema.Number, body: Schema.String });
@@ -82,6 +86,7 @@ export const queueIfRecent = Effect.fn("t4.fyiDigest.queueIfRecent")(
     }
     return true;
   },
+  pairsLock.withPermit,
   Effect.orElseSucceed(() => false),
 );
 
@@ -90,8 +95,28 @@ export const noteDelivered = Effect.fn("t4.fyiDigest.noteDelivered")(
     const store = yield* T4Store.T4Store;
     yield* store.setMeta(lastKey(from, to), String(yield* Clock.currentTimeMillis));
   },
+  pairsLock.withPermit,
   (effect) => Effect.ignore(effect),
 );
+
+/** Takes a pair's queue off the list once its window has passed; undefined while it still runs. */
+const takeDue = Effect.fn("t4.fyiDigest.takeDue")(function* (
+  store: T4Store.T4StoreShape,
+  pair: typeof Pair.Type,
+  now: number,
+) {
+  const last = yield* lastSent(store, pair.from, pair.to);
+  if (last !== undefined && now - last < FYI_WINDOW_MS) return undefined;
+  const items = yield* readItems(store, queueKey(pair.from, pair.to));
+  yield* writeItems(store, queueKey(pair.from, pair.to), []);
+  // The queue is already empty: failing here would lose its messages, and a pair left on the list
+  // only costs the next sweep a look.
+  yield* writePairs(
+    store,
+    (yield* readPairs(store)).filter((p) => p.from !== pair.from || p.to !== pair.to),
+  ).pipe(Effect.ignore);
+  return items;
+}, pairsLock.withPermit);
 
 /** The bundled message: the same HANDOFF header, every queued update in order. */
 const digestText = (
@@ -107,19 +132,10 @@ export const sweep = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
   const delivery = yield* T4Delivery.T4Delivery;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const pairs = yield* readPairs(store);
-  if (pairs.length === 0) return;
   const now = yield* Clock.currentTimeMillis;
-  const kept: Array<typeof Pair.Type> = [];
-  for (const pair of pairs) {
-    const last = yield* lastSent(store, pair.from, pair.to);
-    if (last !== undefined && now - last < FYI_WINDOW_MS) {
-      kept.push(pair);
-      continue;
-    }
-    const items = yield* readItems(store, queueKey(pair.from, pair.to));
-    yield* writeItems(store, queueKey(pair.from, pair.to), []);
-    if (items.length === 0) continue;
+  for (const pair of yield* readPairs(store)) {
+    const items = yield* takeDue(store, pair, now);
+    if (items === undefined || items.length === 0) continue;
     const target = yield* threads
       .getThreadShell(ThreadId.make(pair.to))
       .pipe(Effect.orElseSucceed(() => null));
@@ -133,7 +149,6 @@ export const sweep = Effect.gen(function* () {
         patient: true,
       })
       .pipe(Effect.ignore);
-    yield* store.setMeta(lastKey(pair.from, pair.to), String(now));
+    yield* noteDelivered(pair.from, pair.to);
   }
-  yield* writePairs(store, kept);
 }).pipe(Effect.ignoreCause({ log: true }));

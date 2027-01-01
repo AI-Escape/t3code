@@ -7,6 +7,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -33,6 +34,9 @@ export type Digest = typeof Digest.Type;
 const Digests = Schema.fromJsonString(Schema.Record(Schema.String, Digest));
 const decode = Schema.decodeUnknownEffect(Digests);
 const encode = Schema.encodeEffect(Digests);
+
+// All comms threads share one stored record. Held from load to save, never while a message is sent.
+const digestsLock = Semaphore.makeUnsafe(1);
 
 const load = Effect.gen(function* () {
   const store = yield* T4Store.T4Store;
@@ -66,7 +70,7 @@ export const openDigest = Effect.fn("t4.T4Comms.openDigest")(function* (
   };
   yield* save({ ...all, [threadId]: digest });
   return digest;
-});
+}, digestsLock.withPermit);
 
 /** Closes this thread's open digest; the open one it was, if any. */
 export const closeDigest = Effect.fn("t4.T4Comms.closeDigest")(function* (threadId: string) {
@@ -76,7 +80,17 @@ export const closeDigest = Effect.fn("t4.T4Comms.closeDigest")(function* (thread
   if (open === undefined || open.closedAt !== null) return undefined;
   yield* save({ ...all, [threadId]: { ...open, closedAt: now } });
   return open;
-});
+}, digestsLock.withPermit);
+
+/** Notes a nudge on the digest as it is now: the thread may have closed it since the sweep read it. */
+const noteNudge = Effect.fn("t4.T4Comms.noteNudge")(function* (
+  threadId: string,
+  nudge: Pick<Digest, "nudgedAt"> | Pick<Digest, "missedNudgedAt">,
+) {
+  const all = yield* load;
+  const digest = all[threadId] ?? { id: "none", at: 0, waitIds: [], closedAt: 0, nudgedAt: null };
+  yield* save({ ...all, [threadId]: { ...digest, ...nudge } });
+}, digestsLock.withPermit);
 
 export const digestOf = (threadId: string) =>
   load.pipe(Effect.map((all) => all[threadId] as Digest | undefined));
@@ -122,7 +136,6 @@ export const sweep = Effect.gen(function* () {
   if (comms.length === 0) return;
   const now = yield* Clock.currentTimeMillis;
   const all = yield* load;
-  let changed = false;
   const overdue = watches.filter((w) => {
     const thread = world.byId.get(w.threadId);
     return thread !== undefined && !isRetired(thread) && T4ReplyWatch.isOverdue(w, now);
@@ -131,12 +144,13 @@ export const sweep = Effect.gen(function* () {
     if (isRunning(thread) || thread.pendingRuntimeRequest !== null) continue;
     if (now - lastActivityMs(thread) < QUIET_MS) continue;
     const digest = all[thread.id];
-    let text: string | undefined;
+    let text: string;
+    let nudge: Parameters<typeof noteNudge>[1];
     if (digest !== undefined && digest.closedAt === null) {
       if (now - digest.at < QUIET_MS) continue;
       if (digest.nudgedAt !== null && now - digest.nudgedAt < NUDGE_EVERY_MS) continue;
       text = answeredNote(digest);
-      all[thread.id] = { ...digest, nudgedAt: now };
+      nudge = { nudgedAt: now };
     } else if (
       overdue > 0 &&
       pacificWorkHours(now) &&
@@ -144,13 +158,10 @@ export const sweep = Effect.gen(function* () {
       (digest?.missedNudgedAt == null || now - digest.missedNudgedAt >= MISSED_NUDGE_EVERY_MS)
     ) {
       text = missedNote(overdue);
-      all[thread.id] = {
-        ...(digest ?? { id: "none", at: 0, waitIds: [], closedAt: 0, nudgedAt: null }),
-        missedNudgedAt: now,
-      };
-    }
-    if (text === undefined) continue;
-    changed = true;
+      nudge = { missedNudgedAt: now };
+    } else continue;
+    // Before it goes out: a digest opened meanwhile starts with no nudge.
+    yield* noteNudge(thread.id, nudge);
     yield* delivery
       .deliver({
         target: thread,
@@ -162,5 +173,4 @@ export const sweep = Effect.gen(function* () {
       .pipe(Effect.ignore);
     yield* Effect.logInfo("t4: comms role nudged", { threadId: shortId(thread.id) });
   }
-  if (changed) yield* save(all);
 }).pipe(Effect.ignoreCause({ log: true }));

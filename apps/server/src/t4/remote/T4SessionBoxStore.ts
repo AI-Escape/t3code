@@ -1,20 +1,20 @@
-// oxlint-disable effecttsgo/node-builtin-import -- atomic temp+rename mirror of session-boxes.active index file.
+// oxlint-disable effecttsgo/node-builtin-import -- path rules for box worktrees.
 /**
  * t4 fork (AI-770): Persistence for `t4_session_boxes` and `t4_preview_ports` in `t4.sqlite`
  * (Migration0013), plus atomic mirroring of active boxes into
  * `~/.cache/t4-devbox/session-boxes.active` (NEVER touching `active`).
  */
-import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import { loadSessionBoxConfig, type SessionBoxPricingMode } from "./sessionBoxConfig.ts";
+import { writeFileAtomically } from "./sessionBoxFileWrites.ts";
 
 export type SessionBoxState =
   | "provisioning"
@@ -207,18 +207,6 @@ function formatSessionBoxesActiveIndex(boxes: ReadonlyArray<T4SessionBoxRow>): s
   return `${active.map((box) => `${box.worktreePath}\t${box.boxId}\t${box.state}`).join("\n")}\n`;
 }
 
-function writeActiveIndexAtomically(indexPath: string, content: string): void {
-  try {
-    const dir = NodePath.dirname(indexPath);
-    NodeFS.mkdirSync(dir, { recursive: true });
-    const tmp = `${indexPath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
-    NodeFS.writeFileSync(tmp, content, { mode: 0o644 });
-    NodeFS.renameSync(tmp, indexPath);
-  } catch {
-    // Best-effort mirror; SQLite remains authoritative.
-  }
-}
-
 export class T4SessionBoxStore extends Context.Service<
   T4SessionBoxStore,
   {
@@ -297,13 +285,23 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     },
   );
 
+  // List and write in one turn, or an older list could land last and stay. Call it after the commit:
+  // from inside a transaction the two would wait for each other.
+  const indexLock = yield* Semaphore.make(1);
   const syncActiveIndex: T4SessionBoxStore["Service"]["syncActiveIndex"] = Effect.fn(
     "T4SessionBoxStore.syncActiveIndex",
-  )(function* (overridePath) {
-    const active = yield* listAll({ includeTerminated: false });
-    const content = formatSessionBoxesActiveIndex(active);
-    writeActiveIndexAtomically(overridePath ?? resolveIndexPath(), content);
-  });
+  )(
+    function* (overridePath) {
+      const active = yield* listAll({ includeTerminated: false });
+      const content = formatSessionBoxesActiveIndex(active);
+      // Best-effort mirror; SQLite remains authoritative.
+      yield* Effect.promise(() =>
+        writeFileAtomically(overridePath ?? resolveIndexPath(), content).catch(() => undefined),
+      );
+    },
+    indexLock.withPermits(1),
+    Effect.uninterruptible,
+  );
 
   const getByBoxId: T4SessionBoxStore["Service"]["getByBoxId"] = Effect.fn(
     "T4SessionBoxStore.getByBoxId",
@@ -390,9 +388,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     return rows.map(mapBoxRow);
   });
 
-  const upsertBox: T4SessionBoxStore["Service"]["upsertBox"] = Effect.fn(
-    "T4SessionBoxStore.upsertBox",
-  )(function* (row) {
+  const writeBoxRow = Effect.fnUntraced(function* (row: T4SessionBoxRow) {
     const normalizedWorktree = normalizePath(row.worktreePath);
     const sessionMetadataJson = row.sessionMetadataJson ?? null;
     const attachedThreadsJson = row.attachedThreadsJson ?? null;
@@ -439,12 +435,18 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
           error = excluded.error,
           updated_at = excluded.updated_at
       `;
-    yield* syncActiveIndex();
   });
 
-  const updateBox: T4SessionBoxStore["Service"]["updateBox"] = Effect.fn(
-    "T4SessionBoxStore.updateBox",
-  )(function* (boxId, patch) {
+  // Uninterruptible like the other two writers below: a saved row whose index write is skipped would
+  // leave the old state in the file until the next write.
+  const upsertBox: T4SessionBoxStore["Service"]["upsertBox"] = Effect.fn(
+    "T4SessionBoxStore.upsertBox",
+  )(function* (row) {
+    yield* writeBoxRow(row);
+    yield* syncActiveIndex();
+  }, Effect.uninterruptible);
+
+  const mergeBoxRow = Effect.fnUntraced(function* (boxId: string, patch: T4SessionBoxPatch) {
     const existing = yield* getByBoxId(boxId);
     if (existing === null) return null;
     const merged: T4SessionBoxRow = {
@@ -492,9 +494,17 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
       error: patch.error !== undefined ? patch.error : existing.error,
       updatedAt: patch.updatedAt,
     };
-    yield* upsertBox(merged);
+    yield* writeBoxRow(merged);
     return merged;
   });
+
+  const updateBox: T4SessionBoxStore["Service"]["updateBox"] = Effect.fn(
+    "T4SessionBoxStore.updateBox",
+  )(function* (boxId, patch) {
+    const updated = yield* sql.withTransaction(mergeBoxRow(boxId, patch));
+    if (updated !== null) yield* syncActiveIndex();
+    return updated;
+  }, Effect.uninterruptible);
 
   const deleteBox: T4SessionBoxStore["Service"]["deleteBox"] = Effect.fn(
     "T4SessionBoxStore.deleteBox",
@@ -511,7 +521,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
     if (!deleted) return false;
     yield* syncActiveIndex();
     return true;
-  });
+  }, Effect.uninterruptible);
 
   const listPreviewPorts: T4SessionBoxStore["Service"]["listPreviewPorts"] = Effect.fn(
     "T4SessionBoxStore.listPreviewPorts",
