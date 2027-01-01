@@ -23,6 +23,9 @@ import * as T4Store from "./T4Store.ts";
 import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
 import { limitedT3Tool } from "./t3ToolTime.ts";
 
+/** What a turn cut here shows as its stop; any other stop is somebody's decision. */
+export const STALL_RECOVERY_REASON = "t4 stall recovery";
+
 const TOOL_ITEM_TYPES = new Set([
   "command_execution",
   "file_change",
@@ -298,7 +301,7 @@ export const sweep = Effect.gen(function* () {
         projectId: thread.projectId,
         commandId: CommandId.make(`t4:stall:${uuid}`),
         threadId: thread.id,
-        reason: "t4 stall recovery",
+        reason: STALL_RECOVERY_REASON,
       })
       .pipe(
         Effect.as(true),

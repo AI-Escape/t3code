@@ -137,13 +137,7 @@ const handlers = {
         ...questionTargets.map((request) => request.id),
         ...secretTargets.map((item) => item.id),
       ];
-      if (requestIds.length === 0) {
-        return {
-          withdrawn: false,
-          requestIds: [],
-          message: "No open async question or secret card to withdraw on this thread.",
-        };
-      }
+      // Also with nothing open: a Plan card held until the turn ends is not among the records.
       yield* threads
         .dispatch({
           type: "runtime-request.withdraw",
@@ -153,6 +147,15 @@ const handlers = {
           ...(input.reason === undefined ? {} : { reason: input.reason }),
         })
         .pipe(Effect.mapError(dispatchFailure));
+      if (requestIds.length === 0) {
+        return {
+          withdrawn: false,
+          requestIds: [],
+          message:
+            "No open async question or secret card to withdraw on this thread. A Plan card still " +
+            "held until this turn ends, if there was one, is dropped and will not be posted.",
+        };
+      }
       return {
         withdrawn: true,
         requestIds,

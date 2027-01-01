@@ -4,6 +4,7 @@
 import * as Layer from "effect/Layer";
 
 import * as LaunchProcess from "./launchProcess.ts";
+import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -18,6 +19,9 @@ import * as T4SessionBoxStore from "./remote/T4SessionBoxStore.ts";
 
 // T4Store and T4SessionBoxStore share t4's own database; nothing else sees that SqlClient.
 export const layerStore = T4Store.layer.pipe(Layer.provide(T4Sql.layer));
+
+/** For the server alone: everything below it uses `T4PlanBriefGate.layer`, which is then this one. */
+export const layerPlanBriefHold = T4PlanBriefGate.layer.pipe(Layer.provide(layerStore));
 
 // t4 fork (AI-770): memoized Session Box persistence + manager sharing t4.sqlite.
 const layerSessionBoxStore = T4SessionBoxStore.layer.pipe(Layer.provide(T4Sql.layer));

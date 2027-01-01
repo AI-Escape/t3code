@@ -86,6 +86,7 @@ import {
   hasSameContent,
   isExcludedPrivateDirSegment,
   isUnsafePrivateSegment,
+  listTree,
   normalizeSafePrivateRelPath,
   PRIVATE_FOLDER,
   pullHomeFolders,
@@ -3486,36 +3487,14 @@ async function computeDefaultsFingerprint(rootDir: string): Promise<string | nul
     return null;
   }
   const hash = NodeCrypto.createHash("sha256");
-  const walk = async (dir: string, relPrefix: string) => {
-    let entries: NodeFS.Dirent[];
-    try {
-      entries = (await NodeFS.promises.readdir(dir, { withFileTypes: true })).toSorted((a, b) =>
-        a.name.localeCompare(b.name),
-      );
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (isExcludedDefaultsRelPath(rel)) continue;
-      const full = NodePath.join(dir, entry.name);
-      try {
-        const st = await NodeFS.promises.lstat(full);
-        if (st.isSymbolicLink()) {
-          const target = await NodeFS.promises.readlink(full);
-          hash.update(`L:${rel}:${target}\0`);
-        } else if (st.isDirectory()) {
-          hash.update(`D:${rel}\0`);
-          await walk(full, rel);
-        } else if (st.isFile()) {
-          hash.update(`F:${rel}:${st.size}:${Math.trunc(st.mtimeMs)}\0`);
-        }
-      } catch {
-        // Ignore unreadable entries.
-      }
-    }
-  };
-  await walk(rootDir, "");
+  const entries = await listTree(rootDir, {
+    skips: (_entry, rel) => isExcludedDefaultsRelPath(rel),
+  });
+  for (const entry of entries) {
+    if (entry.kind === "link") hash.update(`L:${entry.rel}:${entry.target}\0`);
+    else if (entry.kind === "folder") hash.update(`D:${entry.rel}\0`);
+    else hash.update(`F:${entry.rel}:${entry.size}:${Math.trunc(entry.mtimeMs)}\0`);
+  }
   return hash.digest("hex");
 }
 
@@ -8836,12 +8815,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       } catch {
         rootEntries = [];
       }
+      const issueIdSet = new Set(issueIds);
       const dirsByUpperIssueId = new Map<string, Array<string>>();
       for (const entry of rootEntries) {
         if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
-        if (!/^[A-Za-z]+-\d+$/.test(entry.name)) continue;
-        if (!(await isRealDir(NodePath.join(artifactsRoot, entry.name)))) continue;
+        // The name first: thousands of other issues' folders lie here, and each look at the disk waits
+        // for T3's busy thread (AI-893).
         const upperKey = entry.name.toUpperCase();
+        if (!issueIdSet.has(upperKey)) continue;
+        if (!(await isRealDir(NodePath.join(artifactsRoot, entry.name)))) continue;
         const bucket = dirsByUpperIssueId.get(upperKey);
         if (bucket === undefined) {
           dirsByUpperIssueId.set(upperKey, [entry.name]);
@@ -8914,53 +8896,28 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       "comms-proof",
       "proof",
     ] as const;
+    const issueGroups: Array<ReadonlyArray<HomeFileEntry>> = [];
     for (const folderName of orderedIssueFolders) {
+      const files = await collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, folderName);
+      issueGroups.push(files);
       for (const proofSubdir of proofSubdirs) {
-        const proofSubdirAbs = NodePath.join(artifactsRoot, folderName, proofSubdir);
-        if (!(await isRealDir(proofSubdirAbs))) continue;
-        let runEntries: Array<NodeFS.Dirent>;
-        try {
-          runEntries = (
-            await NodeFS.promises.readdir(proofSubdirAbs, { withFileTypes: true })
-          ).toSorted((a, b) => a.name.localeCompare(b.name));
-        } catch {
-          continue;
-        }
-        for (const runEntry of runEntries) {
+        for (const file of files) {
+          const [, subdir, , metaFile, ...deeper] = file.rel.split("/");
           if (
-            runEntry.isSymbolicLink() ||
-            isUnsafeArtifactSegment(runEntry.name) ||
-            isExcludedArtifactDir(runEntry.name, proofSubdir)
+            subdir === proofSubdir &&
+            (metaFile === "review.json" || metaFile === "summary.json") &&
+            deeper.length === 0
           ) {
-            continue;
-          }
-          const runDirAbs = NodePath.join(proofSubdirAbs, runEntry.name);
-          if (!(await isRealDir(runDirAbs))) continue;
-          for (const metaFile of ["review.json", "summary.json"] as const) {
-            const rel = `${folderName}/${proofSubdir}/${runEntry.name}/${metaFile}`;
-            if (normalizeSafeArtifactRelPath(rel) === null) continue;
-            const fileAbs = NodePath.join(runDirAbs, metaFile);
-            try {
-              const st = await NodeFS.promises.lstat(fileAbs);
-              if (!st.isSymbolicLink() && st.isFile()) {
-                pushPriority0({ rel, size: st.size });
-              }
-            } catch {
-              // Metadata file absent or unreadable.
-            }
+            pushPriority0(file);
           }
         }
       }
     }
 
-    const groups: Array<ReadonlyArray<HomeFileEntry>> = [priority0Files];
-    for (const folderName of orderedIssueFolders) {
-      groups.push(
-        (await collectSafeFiles(ARTIFACTS_FOLDER, artifactsRoot, folderName)).filter(
-          (file) => !priority0Set.has(file.rel),
-        ),
-      );
-    }
+    const groups = [
+      priority0Files,
+      ...issueGroups.map((files) => files.filter((file) => !priority0Set.has(file.rel))),
+    ];
     return groups.filter((group) => group.length > 0);
   };
 
@@ -9073,6 +9030,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const rootFilesByUpperIssueId = new Map<string, Array<HomeFileEntry>>();
     for (const entry of rootEntries) {
       if (entry.isSymbolicLink() || isUnsafePrivateSegment(entry.name)) continue;
+      // The name first, as for ~/artifacts above: `USA-1`, `USA-1-notes.md` or `USA-1.json`.
+      const upperKey = /^([A-Za-z]+-\d+)(?:[-.]|$)/.exec(entry.name)?.[1]?.toUpperCase();
+      if (upperKey === undefined || !issueIdSet.has(upperKey)) continue;
       const full = NodePath.join(privateRoot, entry.name);
       let st: NodeFS.Stats;
       try {
@@ -9083,17 +9043,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         if (isExcludedPrivateDirSegment(entry.name)) continue;
-        if (!/^[A-Za-z]+-\d+$/.test(entry.name)) continue;
-        const upperKey = entry.name.toUpperCase();
-        if (!issueIdSet.has(upperKey)) continue;
+        if (entry.name.toUpperCase() !== upperKey) continue;
         const bucket = dirsByUpperIssueId.get(upperKey);
         if (bucket === undefined) dirsByUpperIssueId.set(upperKey, [entry.name]);
         else bucket.push(entry.name);
       } else if (st.isFile()) {
-        const prefixMatch = /^([A-Za-z]+-\d+)[-.]/.exec(entry.name);
-        if (prefixMatch === null) continue;
-        const upperKey = prefixMatch[1]!.toUpperCase();
-        if (!issueIdSet.has(upperKey)) continue;
+        if (entry.name.toUpperCase() === upperKey) continue;
         if (normalizeSafePrivateRelPath(entry.name) === null) continue;
         const bucket = rootFilesByUpperIssueId.get(upperKey);
         const item: HomeFileEntry = { rel: entry.name, size: st.size };
