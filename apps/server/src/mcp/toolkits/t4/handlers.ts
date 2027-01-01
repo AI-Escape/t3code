@@ -767,13 +767,14 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     };
   }
 
-  const settled = done
-    ? yield* store
-        .settleHandoffs({ fromThreadId: target.id, toThreadId: me.id })
-        .pipe(Effect.mapError(ledgerUnavailable))
-    : 0;
+  const settleOwed = store.settleHandoffs({
+    fromThreadId: target.id,
+    toThreadId: me.id,
+    askedBy: DateTime.formatIso(yield* DateTime.now),
+  });
   // An answer to a thread whose work is closed has no one to read it: the debt is void.
   if (done && !ask && isRetired(target)) {
+    const settled = yield* settleOwed.pipe(Effect.mapError(ledgerUnavailable));
     return {
       to: summaryOf(target, now),
       isReleaseManager: ledger.isReleaseManager(world, target),
@@ -831,6 +832,8 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       notice: !ask,
     })
     .pipe(Effect.mapError((error) => invalid(error.message)));
+  // AI-837: cleared only once the answer is there. Null: it is, but the debt could not be cleared.
+  const settled = done ? yield* settleOwed.pipe(Effect.orElseSucceed(() => null)) : 0;
   if (pureFyi) yield* FyiDigest.noteDelivered(me.id, target.id);
   if (isReleaseHandoff) {
     const unwatched = yield* dropPrWatches(me, queuedPr);
@@ -861,9 +864,11 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   const isTargetReleaseManager = ledger.isReleaseManager(world, target);
   if (done) {
     notes.push(
-      settled > 0
-        ? `settled ${settled} open handoff(s) from "${target.title}"`
-        : `"${target.title}" had no open handoff to you - done settled nothing`,
+      settled === null
+        ? `"${target.title}" has your message, but what you owe it could not be cleared just now - see \`t3_owed\``
+        : settled > 0
+          ? `settled ${settled} open handoff(s) from "${target.title}"`
+          : `"${target.title}" had no open handoff to you - done settled nothing`,
     );
   }
   if (ask) notes.push(`"${target.title}" now owes you a reply (\`t3_owed\` with all)`);
@@ -880,7 +885,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     isReleaseManager: isTargetReleaseManager,
     createdReleaseManager: false,
     delivery: delivered.how,
-    settled,
+    settled: settled ?? 0,
     nowOwesYou: ask,
     youStillOweThem,
     notes,
@@ -1304,7 +1309,9 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const who = input.who.trim();
       if (who.length === 0) return yield* invalid("`who` is required: who you wait on");
       if (input.cancel === true) {
-        const gone = yield* replyWatch.cancel(me.id, who);
+        const gone = yield* replyWatch
+          .cancel(me.id, who)
+          .pipe(Effect.mapError((error) => invalid(error.message)));
         return {
           waiting: false,
           who,
@@ -1312,7 +1319,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           deadline: "",
           next:
             gone.length > 0
-              ? `Stopped waiting on ${who}.`
+              ? `Stopped waiting on ${who}.${gone.some((w) => w.pending?.reply === true) ? " Their message was already found and is on its way to you." : ""}`
               : `You weren't waiting on ${who}; nothing to cancel.`,
         };
       }
@@ -1420,7 +1427,9 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const ledger = yield* T4Ledger.T4Ledger;
       const replyWatch = yield* T4ReplyWatch.T4ReplyWatch;
       const now = yield* nowMs;
-      const allWatches = yield* replyWatch.watches;
+      const allWatches = yield* replyWatch.watches.pipe(
+        Effect.mapError((error) => invalid(error.message)),
+      );
       const threadIds = [
         ...new Set([me.id, ...allWatches.map((watch) => ThreadId.make(watch.threadId))]),
       ];
@@ -1454,7 +1463,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         lastBump: w.lastBumpAt === undefined ? null : T4ReplyWatch.pacific(w.lastBumpAt),
         bundled: T4ReplyWatch.isBundled(w, now),
         bundledAt: w.bundledAt === undefined ? null : T4ReplyWatch.pacific(w.bundledAt),
-        failing: w.failures > 0 ? w.lastError : null,
+        failing: T4ReplyWatch.problemOf(w),
       }));
       if (input.digest !== true) return { waits: rows, digest: null, next: "" };
       const overdue = rows.filter((row) => row.overdue).length;
@@ -1464,7 +1473,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           : Math.max(2, Math.floor(input.minGroupSize));
       const groupCounts = new Map<string, number>();
       for (const { w } of open) {
-        if (w.follow === true || T4ReplyWatch.isBundled(w, now)) continue;
+        if (w.follow === true || T4ReplyWatch.isOver(w) || T4ReplyWatch.isBundled(w, now)) continue;
         const key = T4ReplyWatch.personGroupKey(w.who);
         if (key === null) continue;
         groupCounts.set(key, (groupCounts.get(key) ?? 0) + 1);
@@ -1868,6 +1877,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                   Effect.map((sent) => {
                     if (Result.isSuccess(sent)) notified.push(label);
                     else notes.push(`couldn't reach "${target.title}": ${sent.failure.message}`);
+                    return Result.isSuccess(sent);
                   }),
                 );
             for (const [base, rows] of merges) {
@@ -1893,19 +1903,22 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                   continue;
                 }
                 told.add(target.id);
-                yield* store
-                  .settleHandoffs({
-                    fromThreadId: target.id,
-                    toThreadId: me.id,
-                    exceptReleases: { projectId: me.projectId, prs: ownerRows.map((r) => r.pr) },
-                  })
-                  .pipe(Effect.mapError(ledgerUnavailable));
-                yield* send(
+                const askedBy = DateTime.formatIso(yield* DateTime.now);
+                const heard = yield* send(
                   target,
                   handoffHeader(me, ["answers your handoff", "no reply needed"]) +
                     T4Releases.featureMergeNotice("owner", ownerRows, base, noteOf(ownerRows)),
                   `merged: "${target.title}" (${prs})`,
                 );
+                if (!heard) continue;
+                yield* store
+                  .settleHandoffs({
+                    fromThreadId: target.id,
+                    toThreadId: me.id,
+                    exceptReleases: { projectId: me.projectId, prs: ownerRows.map((r) => r.pr) },
+                    askedBy,
+                  })
+                  .pipe(Effect.mapError(ledgerUnavailable));
               }
               let onBranch: ReadonlyArray<Shell> = T4Releases.branchThreads(
                 branchWorld.threads,

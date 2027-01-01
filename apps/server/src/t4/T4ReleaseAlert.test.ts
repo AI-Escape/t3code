@@ -187,11 +187,18 @@ const makeEnvHarness = (
     facts: () => ({ isReleaseManager: true, owes: 1, owedBy: 0 }),
   });
 
+  const broken = { deliver: false };
   const deliveryMock = Layer.mock(T4Delivery.T4Delivery)({
     deliver: (input) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
+        if (broken.deliver)
+          return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
         delivered.push({ text: input.text, createdBy: input.createdBy });
-        return { messageId: "msg-1" as never, delivery: "started" as const, how: "delivered" };
+        return Effect.succeed({
+          messageId: "msg-1" as never,
+          delivery: "started" as const,
+          how: "delivered",
+        });
       }),
   });
 
@@ -239,6 +246,7 @@ const makeEnvHarness = (
     },
     meta,
     delivered,
+    broken,
     baseLayer,
   };
 };
@@ -495,11 +503,16 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
             lastSubmissionId: null,
           }),
         );
-        const retryRes = yield* call("POST", "/api/t4/threads/t4-rm/answer", {
+        const retry = call("POST", "/api/t4/threads/t4-rm/answer", {
           requestId: requestId3,
           answer: "Retry now",
           submissionId: "sub-retry-12345678",
         });
+        // An answer that could not be delivered leaves the card open (AI-837).
+        h.broken.deliver = true;
+        expect((yield* retry).status).toBe(503);
+        h.broken.deliver = false;
+        const retryRes = yield* retry;
         expect(retryRes).toEqual({ status: 200, body: { ok: true } });
         expect(h.delivered).toHaveLength(2);
         expect(h.delivered[1]?.text).toContain("retry now");

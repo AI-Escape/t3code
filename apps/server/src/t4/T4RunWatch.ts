@@ -239,6 +239,7 @@ const finishedMessage = (watch: Watch, run: WorkflowRun) =>
 
 export class T4RunWatchError extends Schema.TaggedError<T4RunWatchError>()("T4RunWatchError", {
   message: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
 }) {}
 
 const noRun = new T4RunWatchError({ message: "GitHub returned no run" });
@@ -275,8 +276,8 @@ export interface T4RunWatchShape {
   >;
   /** Posts finished runs into their threads; drops stale watches. */
   readonly sweep: Effect.Effect<void>;
-  /** The threads with at least one run watched. */
-  readonly watchingThreads: Effect.Effect<ReadonlySet<string>>;
+  /** The threads with at least one run watched; fails when the list can't be read. */
+  readonly watchingThreads: Effect.Effect<ReadonlySet<string>, T4RunWatchError>;
   /** Every watched run, for the dashboard: a thread waiting on one is working. */
   readonly watches: Effect.Effect<
     ReadonlyArray<{
@@ -285,7 +286,8 @@ export interface T4RunWatchShape {
       readonly name: string | null;
       readonly url: string | null;
       readonly since: string;
-    }>
+    }>,
+    T4RunWatchError
   >;
 }
 
@@ -309,15 +311,35 @@ const make = Effect.gen(function* () {
         )
       : Effect.void;
 
-  const load = store.meta(META_KEY).pipe(
-    Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeWatches(text))),
-    Effect.orElseSucceed((): ReadonlyArray<Watch> => []),
-  );
-  const save = (watches: ReadonlyArray<Watch>) =>
-    encodeWatches(watches).pipe(
-      Effect.flatMap((text) => store.setMeta(META_KEY, text)),
-      Effect.ignore,
+  // AI-837: a list that can't be read is not an empty one - saving over it would end every watch.
+  const readList = (key: string) =>
+    store.meta(key).pipe(
+      Effect.mapError(
+        (cause) =>
+          new T4RunWatchError({
+            message: "the watched runs can't be read now - try again",
+            cause,
+          }),
+      ),
     );
+  const saveList = <E>(key: string, encoded: Effect.Effect<string, E>) =>
+    encoded.pipe(
+      Effect.flatMap((text) => store.setMeta(key, text)),
+      Effect.mapError(
+        (cause) =>
+          new T4RunWatchError({ message: "the watch could not be saved now - try again", cause }),
+      ),
+    );
+  const unreadable = (cause: unknown) =>
+    Effect.logError("t4.run-watch-unreadable", { cause }).pipe(Effect.as([]));
+  const load = readList(META_KEY).pipe(
+    Effect.flatMap((text) =>
+      text === undefined
+        ? Effect.succeed<ReadonlyArray<Watch>>([])
+        : decodeWatches(text).pipe(Effect.catch(unreadable)),
+    ),
+  );
+  const save = (watches: ReadonlyArray<Watch>) => saveList(META_KEY, encodeWatches(watches));
 
   // t4 fork (AI-770): resolve Session Box worktree paths to mserv's project workspaceRoot.
   const resolveLocalGhCwd = Effect.fn("t4.T4RunWatch.resolveLocalGhCwd")(function* (
@@ -414,15 +436,15 @@ const make = Effect.gen(function* () {
     } satisfies WorkflowRun;
   });
 
-  const loadCommits = store.meta(COMMIT_META_KEY).pipe(
-    Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeCommitWatches(text))),
-    Effect.orElseSucceed((): ReadonlyArray<CommitWatch> => []),
+  const loadCommits = readList(COMMIT_META_KEY).pipe(
+    Effect.flatMap((text) =>
+      text === undefined
+        ? Effect.succeed<ReadonlyArray<CommitWatch>>([])
+        : decodeCommitWatches(text).pipe(Effect.catch(unreadable)),
+    ),
   );
   const saveCommits = (list: ReadonlyArray<CommitWatch>) =>
-    encodeCommitWatches(list).pipe(
-      Effect.flatMap((text) => store.setMeta(COMMIT_META_KEY, text)),
-      Effect.ignore,
-    );
+    saveList(COMMIT_META_KEY, encodeCommitWatches(list));
 
   const workflowNames = new Map<
     string,

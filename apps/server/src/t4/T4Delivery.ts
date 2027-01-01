@@ -15,6 +15,8 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -118,6 +120,22 @@ export const deliveryNotes = (input: {
 ];
 
 const MAX_IDEMPOTENT_SLOTS = 5;
+
+/**
+ * Every slot of an `idempotencyKey` was refused, also by failures that have passed since. So
+ * nothing was posted under it, and sending under another key can't post twice (AI-837).
+ */
+export const isKeyUsedUp = (error: { readonly cause?: unknown }) =>
+  Predicate.isTagged(error.cause, "OrchestratorCommandPreviouslyRejectedError");
+
+/** Delivers under the key, so a retry posts once; without it when the key is used up. */
+export const deliverOnce = (
+  delivery: T4DeliveryShape,
+  { idempotencyKey, ...message }: T4DeliverInput & { readonly idempotencyKey: string },
+) =>
+  delivery
+    .deliver({ ...message, idempotencyKey })
+    .pipe(Effect.catchIf(isKeyUsedUp, () => delivery.deliver(message)));
 
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -235,23 +253,31 @@ const make = Effect.gen(function* () {
     const current = yield* threadManagement
       .getThreadShell(input.target.id)
       .pipe(Effect.orElseSucceed(() => null));
-    if (
-      input.deliveryKey !== undefined &&
-      (!current ||
-        current.deletedAt !== null ||
-        isRetired(current) ||
-        hasBlockingRuntimeRequest(current) ||
-        stateOf(current, yield* Clock.currentTimeMillis) === "snoozed")
-    ) {
+    const unavailable = Effect.fnUntraced(function* (thread: OrchestrationV2ThreadShell | null) {
+      return (
+        input.deliveryKey !== undefined &&
+        (!thread ||
+          thread.deletedAt !== null ||
+          isRetired(thread) ||
+          hasBlockingRuntimeRequest(thread) ||
+          stateOf(thread, yield* Clock.currentTimeMillis) === "snoozed")
+      );
+    });
+    if (yield* unavailable(current)) {
       return yield* new T4DeliveryError({ message: "Recipient no longer available" });
     }
     const target = current ?? input.target;
     yield* refuseIfClosed(target);
-    const running = isRunning(target);
-    const restart = input.interrupt === true && running;
-    const queued = !restart && input.patient === true;
+    const modeFor = (to: OrchestrationV2ThreadShell) => {
+      const running = isRunning(to);
+      const restart = input.interrupt === true && running;
+      return { running, restart, queued: !restart && input.patient === true };
+    };
+    const atFirst = modeFor(target);
     const text =
-      input.force === true ? input.text : yield* withNotes(target, input.text, queued && running);
+      input.force === true
+        ? input.text
+        : yield* withNotes(target, input.text, atFirst.queued && atFirst.running);
     const describeHow = (
       delivery: ThreadManagementService.ThreadManagementSendResult["delivery"],
       queuedWhileRunning: boolean,
@@ -266,118 +292,82 @@ const make = Effect.gen(function* () {
               : "it was starting a turn; the message is queued right behind it"
             : "delivered";
 
-    if (input.deliveryKey === undefined && input.idempotencyKey !== undefined) {
-      const baseKey =
-        "t4:dashboard-message:" +
-        (yield* hashes
-          .digestHex(
-            Digest.sha256,
-            new TextEncoder().encode(target.id + ":" + input.idempotencyKey),
-          )
-          .pipe(Effect.mapError(fail("could not identify delivery"))));
+    const sendAs = Effect.fnUntraced(function* (
+      to: OrchestrationV2ThreadShell,
+      key: string | undefined,
+    ) {
       if (input.stillCurrent && !(yield* input.stillCurrent)) {
         return yield* new T4DeliveryError({ message: "Release changed before delivery" });
       }
-      let slotTarget = target;
-      let slotRunning = running;
-      let slotRestart = restart;
-      let slotQueued = queued;
-      for (let slot = 0; slot < MAX_IDEMPOTENT_SLOTS; slot += 1) {
-        const commandId = CommandId.make(slot === 0 ? baseKey : `${baseKey}:retry:${slot}`);
-        const messageId = input.messageId ?? MessageId.make(`message:${commandId}`);
-        if (input.notice === true) {
-          yield* store.addNotice(messageId).pipe(Effect.mapError(fail("t4 store unavailable")));
-        }
-        const attempt = yield* threadManagement
-          .sendToThread({
-            projectId: slotTarget.projectId,
-            commandId,
-            threadId: slotTarget.id,
-            messageId,
-            ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-            text,
-            attachments: [],
-            mode: slotRestart ? "restart" : slotQueued ? "queue" : "auto",
-            createdBy: input.createdBy ?? "agent",
-            creationSource: input.creationSource ?? "mcp",
-          })
-          .pipe(Effect.result);
-        if (attempt._tag === "Success") {
-          return {
-            messageId,
-            delivery: attempt.success.delivery,
-            how: describeHow(attempt.success.delivery, slotQueued && slotRunning),
-          };
-        }
-        const failure = attempt.failure;
-        // A rejected receipt proved slot N never committed; deterministic retry slots let a later
-        // client retry replay the accepted slot instead of double-posting under a random UUID.
-        if (
-          failure._tag === "OrchestratorCommandPreviouslyRejectedError" &&
-          slot + 1 < MAX_IDEMPOTENT_SLOTS
-        ) {
-          const latest = yield* threadManagement
-            .getThreadShell(slotTarget.id)
-            .pipe(Effect.mapError(fail(`could not deliver to "${slotTarget.title}"`)));
-          if (latest === null || latest.deletedAt !== null) {
-            return yield* fail(`could not deliver to "${slotTarget.title}"`)(
-              new ThreadManagementService.ThreadManagementThreadNotFoundError({
-                projectId: slotTarget.projectId,
-                threadId: slotTarget.id,
-              }),
-            );
-          }
-          if (latest.archivedAt !== null) {
-            yield* refuseIfClosed(latest);
-          }
-          if (input.stillCurrent && !(yield* input.stillCurrent)) {
-            return yield* new T4DeliveryError({ message: "Release changed before delivery" });
-          }
-          slotTarget = latest;
-          slotRunning = isRunning(slotTarget);
-          slotRestart = input.interrupt === true && slotRunning;
-          slotQueued = !slotRestart && input.patient === true;
-          continue;
-        }
-        return yield* fail(`could not deliver to "${slotTarget.title}"`)(failure);
+      const { running, restart, queued } = modeFor(to);
+      const messageId =
+        input.messageId ?? MessageId.make(key === undefined ? yield* uuid : `message:${key}`);
+      if (input.notice === true) {
+        yield* store.addNotice(messageId).pipe(Effect.mapError(fail("t4 store unavailable")));
       }
-      return yield* new T4DeliveryError({ message: `could not deliver to "${slotTarget.title}"` });
-    }
-
-    const key =
-      input.deliveryKey === undefined
-        ? undefined
-        : "t4:job:" +
-          (yield* hashes
-            .digestHex(Digest.sha256, new TextEncoder().encode(target.id + ":" + input.deliveryKey))
-            .pipe(Effect.mapError(fail("could not identify delivery"))));
-    const messageId =
-      input.messageId ?? MessageId.make(key === undefined ? yield* uuid : `message:${key}`);
-    if (input.stillCurrent && !(yield* input.stillCurrent)) {
-      return yield* new T4DeliveryError({ message: "Release changed before delivery" });
-    }
-    if (input.notice === true) {
-      yield* store.addNotice(messageId).pipe(Effect.mapError(fail("t4 store unavailable")));
-    }
-    const result = yield* threadManagement
-      .sendToThread({
-        projectId: target.projectId,
-        commandId: CommandId.make(key ?? `t4:deliver:${yield* uuid}`),
-        threadId: target.id,
+      const sent = yield* threadManagement
+        .sendToThread({
+          projectId: to.projectId,
+          commandId: CommandId.make(key ?? `t4:deliver:${yield* uuid}`),
+          threadId: to.id,
+          messageId,
+          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+          text,
+          attachments: [],
+          mode: restart ? "restart" : queued ? "queue" : "auto",
+          createdBy: input.createdBy ?? "agent",
+          creationSource: input.creationSource ?? "mcp",
+        })
+        .pipe(Effect.mapError(fail(`could not deliver to "${to.title}"`)));
+      return {
         messageId,
-        ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-        text,
-        attachments: [],
-        mode: restart ? "restart" : queued ? "queue" : "auto",
-        createdBy: input.createdBy ?? "agent",
-        creationSource: input.creationSource ?? "mcp",
-      })
-      .pipe(Effect.mapError(fail(`could not deliver to "${target.title}"`)));
-    return {
-      messageId,
-      delivery: result.delivery,
-      how: describeHow(result.delivery, queued && running),
-    };
+        delivery: sent.delivery,
+        how: describeHow(sent.delivery, queued && running),
+      };
+    });
+
+    const key = input.deliveryKey ?? input.idempotencyKey;
+    if (key === undefined) return yield* sendAs(target, undefined);
+
+    const baseKey =
+      (input.deliveryKey === undefined ? "t4:dashboard-message:" : "t4:job:") +
+      (yield* hashes
+        .digestHex(Digest.sha256, new TextEncoder().encode(target.id + ":" + key))
+        .pipe(Effect.mapError(fail("could not identify delivery"))));
+    // A rejected receipt proves that slot never committed, and any failure while T3 plans the
+    // message leaves one, also one that passes. The next slot is as deterministic, so a later retry
+    // replays the accepted one. A job repeats the same key for hours: once its slots are all
+    // refused it sends without one (AI-837).
+    let to = target;
+    for (let slot = 0; slot < MAX_IDEMPOTENT_SLOTS; slot += 1) {
+      const attempt = yield* sendAs(to, slot === 0 ? baseKey : `${baseKey}:retry:${slot}`).pipe(
+        Effect.result,
+      );
+      if (Result.isSuccess(attempt)) return attempt.success;
+      if (
+        !isKeyUsedUp(attempt.failure) ||
+        (input.deliveryKey === undefined && slot + 1 === MAX_IDEMPOTENT_SLOTS)
+      ) {
+        return yield* attempt.failure;
+      }
+      const latest = yield* threadManagement
+        .getThreadShell(to.id)
+        .pipe(Effect.mapError(fail(`could not deliver to "${to.title}"`)));
+      if (yield* unavailable(latest)) {
+        return yield* new T4DeliveryError({ message: "Recipient no longer available" });
+      }
+      if (latest === null || latest.deletedAt !== null) {
+        return yield* fail(`could not deliver to "${to.title}"`)(
+          new ThreadManagementService.ThreadManagementThreadNotFoundError({
+            projectId: to.projectId,
+            threadId: to.id,
+          }),
+        );
+      }
+      yield* refuseIfClosed(latest);
+      to = latest;
+    }
+    return yield* sendAs(to, undefined);
   });
 
   return T4Delivery.of({ deliver, decorate });

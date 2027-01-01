@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -26,7 +27,7 @@ import {
   T4ServerConfig,
   T4ServerConfigJson,
 } from "./T4Config.ts";
-import { T4Delivery, type T4DeliverInput } from "./T4Delivery.ts";
+import { T4Delivery, T4DeliveryError, type T4DeliverInput } from "./T4Delivery.ts";
 import { roleOf } from "./T4Facts.ts";
 import {
   briefUpdatedMessage,
@@ -35,6 +36,7 @@ import {
   forceCheckInMessage,
   inQuietHours,
   mergeItems,
+  runRole,
   saveRole,
   sweep,
   syncRoleState,
@@ -236,6 +238,8 @@ describe("t4 roles", () => {
       const storedRoles = new Map<string, T4RoleRow>();
       const meta = new Map<string, string>();
       const delivered: Array<T4DeliverInput> = [];
+      const broken = { deliver: false };
+      const duringTrigger = { run: Effect.void as Effect.Effect<void> };
       const upsertedCheckIns: Array<{ prompt: string }> = [];
 
       const initialConfig = {
@@ -274,7 +278,7 @@ describe("t4 roles", () => {
             Effect.sync(() => {
               meta.set(key, value);
             }),
-          deleteMeta: () => Effect.void,
+          deleteMeta: (key) => Effect.sync(() => void meta.delete(key)),
           releaseManagers: () => Effect.succeed(new Map()),
           threadRoles: () => Effect.succeed(new Map()),
         }),
@@ -305,15 +309,23 @@ describe("t4 roles", () => {
             }),
           delete: () => Effect.void as never,
         }),
+        Layer.mock(ProcessRunner.ProcessRunner)({
+          run: () =>
+            Effect.suspend(() => duringTrigger.run).pipe(
+              Effect.as({ stdout: '{"items":[]}', stderr: "", code: 0, timedOut: false } as never),
+            ),
+        }),
         Layer.mock(T4Delivery)({
           deliver: (input) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
+              if (broken.deliver)
+                return Effect.fail(new T4DeliveryError({ message: "box asleep" }));
               delivered.push(input);
-              return {
+              return Effect.succeed({
                 messageId: MessageId.make("msg-1"),
-                delivery: "started",
+                delivery: "started" as const,
                 how: "started",
-              };
+              });
             }),
         }),
       );
@@ -347,6 +359,53 @@ describe("t4 roles", () => {
             config: { ...initialConfig, brief: "  New sweep brief.  " },
           });
           assert.equal(delivered.length, 1);
+
+          // A brief its thread could not be told waits for the next tick, which sends what is saved
+          // by then, also when it was edited while the tick's triggers ran (AI-837).
+          const trigger = {
+            id: "mail",
+            label: "Mail",
+            command: "mail",
+            everyMinutes: 1,
+            batchMinutes: 0,
+            enabled: true,
+          };
+          const edit = (brief: string) =>
+            saveRole({
+              id: "role-1",
+              kind: "linear-orchestrator",
+              title: "Linear orchestrator - usa-rs",
+              projectId,
+              enabled: true,
+              config: { ...initialConfig, brief, triggers: [trigger] },
+            });
+          yield* edit("New sweep brief.");
+          yield* TestClock.adjust("1 hour");
+          broken.deliver = true;
+          yield* edit("Third brief.");
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(runRole("role-1"))));
+          const services = yield* Effect.context<Layer.Success<typeof layer>>();
+          yield* TestClock.adjust("1 hour");
+          duringTrigger.run = edit("Fourth brief.").pipe(
+            Effect.andThen(Effect.sync(() => void (broken.deliver = false))),
+            Effect.provide(services),
+            Effect.orDie,
+          );
+          yield* runRole("role-1");
+          duringTrigger.run = Effect.void;
+          yield* TestClock.adjust("1 hour");
+          yield* runRole("role-1");
+          assert.deepEqual(
+            delivered.slice(1).map((d) => d.text.split("\n")[0]!.split(" (")[0]),
+            [
+              "t4 role brief updated - **Linear orchestrator - usa-rs**:",
+              "Check-in requested",
+              "Check-in requested",
+            ],
+          );
+          assert.include(delivered[1]!.text, "Fourth brief.");
+          assert.include(delivered[2]!.text, "Fourth brief.");
+          delivered.length = 1;
 
           // 3. Creating a brand-new role uses roleIntro only (no duplicate brief-updated notice).
           const created = yield* saveRole({

@@ -53,6 +53,72 @@ describe("t4 fyi digests", () => {
     },
   );
 
+  it.effect(
+    "keeps the bundle when its delivery or a read fails, and delivers it once (AI-837)",
+    () => {
+      const meta = new Map<string, string>();
+      const delivered: Array<string> = [];
+      let broken: "deliver" | "thread" | "store" | "clear" | null = null;
+      const accepted = new Set<string | undefined>();
+      const services = Layer.mergeAll(
+        Layer.mock(T4Store.T4Store)({
+          meta: (key: string) =>
+            Effect.suspend(() =>
+              broken === "store" && key.startsWith("fyi-queue")
+                ? Effect.fail(new Error("disk") as never)
+                : Effect.succeed(meta.get(key)),
+            ),
+          setMeta: (key: string, value: string) =>
+            Effect.suspend(() =>
+              broken === "clear" && value === "[]"
+                ? Effect.fail(new Error("disk") as never)
+                : Effect.sync(() => void meta.set(key, value)),
+            ),
+        }),
+        Layer.mock(T4Delivery.T4Delivery)({
+          deliver: (input) =>
+            Effect.suspend(() => {
+              if (broken === "deliver")
+                return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
+              if (!accepted.has(input.idempotencyKey)) delivered.push(input.text);
+              accepted.add(input.idempotencyKey);
+              return Effect.succeed({ delivery: "started", how: "" } as never);
+            }),
+        }),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) =>
+            Effect.suspend(() =>
+              broken === "thread"
+                ? Effect.fail(new Error("database is locked") as never)
+                : Effect.succeed({ id, deletedAt: null, archivedAt: null } as never),
+            ),
+        }),
+      );
+      const fyi = (body: string) =>
+        FyiDigest.queueIfRecent({ from: "t4-rm", fromTitle: "Release manager", to: "t4-pm", body });
+      return Effect.gen(function* () {
+        yield* FyiDigest.noteDelivered("t4-rm", "t4-pm");
+        expect(yield* fyi("one")).toBe(true);
+        broken = "store";
+        // Can't be queued without reading the queue: the caller delivers it itself.
+        expect(yield* fyi("two")).toBe(false);
+        yield* TestClock.adjust("10 minutes");
+        for (const part of ["store", "thread", "deliver", "clear"] as const) {
+          broken = part;
+          yield* FyiDigest.sweep;
+        }
+        broken = null;
+        // Delivered but not cleared: a later update must not take the earlier one along again.
+        expect(yield* fyi("three")).toBe(true);
+        for (let i = 0; i < 3; i++) {
+          yield* TestClock.adjust("10 minutes");
+          yield* FyiDigest.sweep;
+        }
+        expect(delivered.map((text) => text.split("\n\n").slice(1))).toEqual([["one"], ["three"]]);
+      }).pipe(Effect.provide(services));
+    },
+  );
+
   it.effect("delivers every fyi when several senders write at once or during a sweep", () => {
     const meta = new Map<string, string>();
     const delivered: Array<string> = [];

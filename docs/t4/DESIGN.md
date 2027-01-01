@@ -275,6 +275,12 @@ entry that only a real event can close, and a guard that nudges whoever owes it.
 - **A wait never ends by itself** (`T4ReplyWatch.ts`). Its deadline only makes it overdue; the
   thread is not woken. It ends on the reply, a cancel, a closed thread, or the user's decision.
   A failing check tells the thread once and keeps retrying every 30 minutes.
+- **Deliver, then clear** (AI-837). A message that was found, queued or owed is stored until T3
+  has accepted it, and only then is its entry removed. A delivery can fail or take minutes (it
+  wakes the thread's Session Box first), and the server can stop in between: an answer whose wait
+  was removed first was lost. A stable `idempotencyKey` (`T4Delivery.deliverOnce`) makes sending
+  it again post it once. A list or thread that can't be read is an error, never "empty" or
+  "closed": the next save would wipe it.
 - **The comms role** (standing role kind `comms`, one per client) posts one daily card from
   `waits` (`digest: true` opens a debt) and delivers the user's answer with `resolve_wait`: bump
   (the thread asks again, the wait stays, due a day later), go_ahead, info, drop. Each decision

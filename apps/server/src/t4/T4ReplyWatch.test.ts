@@ -27,29 +27,57 @@ const harness = () => {
   const settled = new Set<string>();
   // What the next check prints: stdout, or a failing exit.
   const answer = { stdout: "", code: 0, stderr: "" };
+  // What is broken right now; `stop` is a server stop: whatever is running never finishes.
+  const broken: {
+    deliver?: "fails" | "stop" | "accepts, then stop";
+    threads?: boolean;
+    store?: "read" | "save";
+  } = {};
+  const accepted = new Set<string>();
+  const storeDown = Effect.fail(new Error("disk") as never);
   const layer = T4ReplyWatch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(T4Store.T4Store)({
-          meta: (key: string) => Effect.succeed(meta.get(key)),
-          setMeta: (key: string, value: string) => Effect.sync(() => void meta.set(key, value)),
+          meta: (key: string) =>
+            Effect.suspend(() =>
+              broken.store === "read" ? storeDown : Effect.succeed(meta.get(key)),
+            ),
+          setMeta: (key: string, value: string) =>
+            Effect.suspend(() =>
+              broken.store === "save" ? storeDown : Effect.sync(() => void meta.set(key, value)),
+            ),
         }),
         Layer.mock(T4Delivery.T4Delivery)({
+          // As T3 does it: a key it has accepted is not posted again.
           deliver: (input) =>
-            Effect.sync(() => {
-              delivered.push({ threadId: input.target.id, text: input.text });
-              return { delivery: "started", how: "" } as never;
+            Effect.suspend(() => {
+              if (broken.deliver === "fails")
+                return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
+              if (broken.deliver === "stop") return Effect.never;
+              const key = `${input.target.id}:${input.idempotencyKey}`;
+              if (input.idempotencyKey === undefined || !accepted.has(key)) {
+                accepted.add(key);
+                delivered.push({ threadId: input.target.id, text: input.text });
+              }
+              return broken.deliver === undefined
+                ? Effect.succeed({ delivery: "started", how: "" } as never)
+                : Effect.never;
             }),
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadShell: (id) =>
-            Effect.succeed({
-              id,
-              deletedAt: null,
-              archivedAt: null,
-              settledOverride: null,
-              settledAt: settled.has(id) ? "2026-11-23T00:00:00.000Z" : null,
-            } as never),
+            Effect.suspend(() =>
+              broken.threads === true
+                ? Effect.fail(new Error("database is locked") as never)
+                : Effect.succeed({
+                    id,
+                    deletedAt: null,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: settled.has(id) ? "2026-11-23T00:00:00.000Z" : null,
+                  } as never),
+            ),
         }),
         Layer.mock(ProcessRunner.ProcessRunner)({
           run: (input) =>
@@ -68,8 +96,13 @@ const harness = () => {
     ),
   );
   const use = <A, E>(f: (w: T4ReplyWatch.T4ReplyWatchShape) => Effect.Effect<A, E>) =>
-    T4ReplyWatch.T4ReplyWatch.pipe(Effect.flatMap(f), Effect.provide(layer));
-  return { meta, delivered, ran, settled, answer, use };
+    T4ReplyWatch.T4ReplyWatch.pipe(
+      Effect.flatMap((w) =>
+        f(w).pipe(Effect.tap(() => (broken.deliver?.includes("stop") ? Effect.yieldNow : w.drain))),
+      ),
+      Effect.provide(layer),
+    );
+  return { meta, delivered, ran, settled, answer, broken, use };
 };
 
 const dolma = {
@@ -387,6 +420,103 @@ describe("t4 wait_for_reply", () => {
       }),
   );
 
+  it.effect.each([
+    { name: "the delivery fails", broken: { deliver: "fails" } },
+    { name: "the server stops before T3 has the message", broken: { deliver: "stop" } },
+    { name: "the server stops right after T3 took it", broken: { deliver: "accepts, then stop" } },
+    { name: "the thread can't be read", broken: { threads: true } },
+  ] as const)("an answer arrives exactly once when $name (AI-837)", ({ broken }) =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* TestClock.setTime(Date.parse("2026-12-31T20:00:00Z"));
+      yield* h.use((w) => w.watch({ ...dolma, deadlineMs: 60_000 }));
+      h.answer.stdout = "Kinslee: yes, sent it this morning";
+      Object.assign(h.broken, broken);
+      yield* h.use((w) => w.sweep);
+
+      // Found, so nobody is asked again; not delivered, so it is still there.
+      const [kept] = yield* h.use((w) => w.watches);
+      expect(kept?.pending?.text).toContain("sent it this morning");
+      expect(T4ReplyWatch.isOverdue(kept!, Date.parse("2027-01-02T00:00:00Z"))).toBe(false);
+
+      h.answer.stdout = "";
+      delete h.broken.deliver;
+      delete h.broken.threads;
+      yield* TestClock.adjust("30 seconds");
+      yield* h.use((w) => w.sweep);
+      yield* TestClock.adjust("10 minutes");
+      yield* h.use((w) => w.sweep);
+      expect(h.ran).toHaveLength(1);
+      expect(h.delivered.map((d) => d.text)).toEqual([expect.stringContaining("REPLY from Dolma")]);
+      expect(yield* h.use((w) => w.watches)).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "an answer that can't be saved or a list that can't be read loses no wait (AI-837)",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* TestClock.setTime(Date.parse("2026-12-31T20:00:00Z"));
+        yield* h.use((w) => w.watch(dolma));
+        h.answer.stdout = "Kinslee: yes";
+        h.broken.store = "save";
+        yield* h.use((w) => w.sweep);
+        expect(h.delivered).toEqual([]);
+
+        h.broken.store = "read";
+        yield* h.use((w) => w.sweep);
+        const refused = yield* h.use((w) => w.watch({ ...dolma, who: "Korin" })).pipe(Effect.flip);
+        expect(refused.message).toContain("could not be read");
+
+        delete h.broken.store;
+        yield* h.use((w) => w.sweep);
+        expect(h.delivered).toHaveLength(1);
+        expect(yield* h.use((w) => w.watches)).toEqual([]);
+      }),
+  );
+
+  it.effect("keeps trying a thread it can't reach, slower each time, and says so (AI-837)", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* TestClock.setTime(Date.parse("2026-12-31T20:00:00Z"));
+      yield* h.use((w) => w.watch(dolma));
+      h.answer.stdout = "Kinslee: yes";
+      h.broken.deliver = "fails";
+      const tries: Array<number> = [];
+      for (let i = 0; i < 8; i++) {
+        yield* h.use((w) => w.sweep);
+        tries.push((yield* h.use((w) => w.watches))[0]!.pending!.tries);
+        yield* TestClock.adjust("30 seconds");
+      }
+      expect(tries).toEqual([1, 2, 2, 3, 3, 3, 4, 4]);
+      const [stuck] = yield* h.use((w) => w.watches);
+      expect(T4ReplyWatch.problemOf(stuck!)).toContain("could not be delivered yet (tried 4 times");
+      expect(T4ReplyWatch.problemOf(stuck!)).toContain("box asleep");
+    }),
+  );
+
+  it.effect("a found answer outlives cancelling or replacing its wait (AI-837)", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* TestClock.setTime(Date.parse("2026-12-31T20:00:00Z"));
+      yield* h.use((w) => w.watch({ ...dolma, follow: true }));
+      h.answer.stdout = "Dolma: the first answer";
+      h.broken.deliver = "fails";
+      yield* h.use((w) => w.sweep);
+      h.answer.stdout = "";
+      expect((yield* h.use((w) => w.watch(dolma))).replaced).toBe(true);
+      expect(yield* h.use((w) => w.cancel("t-triage", null))).toHaveLength(2);
+      expect(yield* h.use((w) => w.watches)).toHaveLength(1);
+
+      delete h.broken.deliver;
+      yield* TestClock.adjust("1 minute");
+      yield* h.use((w) => w.sweep);
+      expect(h.delivered.map((d) => d.text)).toEqual([expect.stringContaining("the first answer")]);
+      expect(yield* h.use((w) => w.watches)).toEqual([]);
+    }),
+  );
+
   it.effect("a check that keeps failing tells the thread once and keeps trying", () =>
     Effect.gen(function* () {
       const h = harness();
@@ -638,6 +768,8 @@ interface FakeStreamProc {
 }
 
 interface StreamHarnessOptions {
+  /** True while the list of waits can't be read. */
+  readonly listDown?: () => boolean;
   readonly meta?: Map<string, string>;
   readonly fallbackAfterSeconds?: number;
   readonly heartbeatTimeoutSeconds?: number;
@@ -725,7 +857,12 @@ const makeStreamHarness = Effect.fn("test.makeStreamHarness")(function* (
 
   const defaultAnswer = { stdout: "", code: 0, stderr: "" };
   const storeLayer = Layer.mock(T4Store.T4Store)({
-    meta: (key: string) => Effect.sync(() => meta.get(key)),
+    meta: (key: string) =>
+      Effect.suspend(() =>
+        key === "reply-watches" && options?.listDown?.() === true
+          ? Effect.fail(new Error("disk") as never)
+          : Effect.succeed(meta.get(key)),
+      ),
     setMeta: (key: string, value: string) =>
       Effect.sync(() => {
         meta.set(key, value);
@@ -878,7 +1015,9 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
     () =>
       Effect.gen(function* () {
         let replyOnMatch = "";
+        let listDown = false;
         const h = yield* makeStreamHarness({
+          listDown: () => listDown,
           // Long heartbeat window so multi-hour TestClock deadline jumps exercise deadline logic rather than heartbeat timeout.
           heartbeatTimeoutSeconds: 90_000,
           onRun: (call) =>
@@ -891,7 +1030,8 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
                   "utf8",
                 );
               }
-              return { stdout: call.check === "check-a" ? replyOnMatch : "", code: 0, stderr: "" };
+              const mine = call.check === "check-a" || replyOnMatch.startsWith("Bob");
+              return { stdout: mine ? replyOnMatch : "", code: 0, stderr: "" };
             }),
         });
         yield* Effect.addFinalizer(() => h.close);
@@ -924,6 +1064,16 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
         expect(h.delivered).toHaveLength(1);
         expect(h.delivered[0]!.text).toContain("confirmed net 30");
         expect((yield* h.watch.watches).map((w) => w.who)).toEqual(["Bob"]);
+
+        // An event that comes while the list can't be read is caught up by the next sweep (AI-837).
+        replyOnMatch = "Bob: shipped";
+        listDown = true;
+        h.spawned[0]!.emitStdout('{"id":14,"kind":"chat","key":"USA-2"}\n');
+        yield* h.streams.drain;
+        listDown = false;
+        yield* h.watch.sweep;
+        yield* h.watch.drain;
+        expect(h.delivered[1]!.text).toContain("Bob: shipped");
       }),
   );
 
@@ -1066,6 +1216,7 @@ describe("t4 wait_for_reply event-stream mode (AI-655)", () => {
         expect(h2.ran).toEqual([
           expect.objectContaining({ check: "check-restart", trigger: "startup" }),
         ]);
+        yield* h2.watch.drain;
         expect(h2.delivered).toHaveLength(1);
         expect(h2.delivered[0]!.text).toContain("reply that survived restart!");
       }),

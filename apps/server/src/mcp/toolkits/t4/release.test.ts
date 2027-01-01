@@ -240,6 +240,8 @@ const scopeOf = (threadId: ThreadId): McpInvocationContext.McpInvocationScope =>
 });
 
 const delivered: Array<{ to: string; text: string; notice: boolean; patient: boolean }> = [];
+let deliveryFails = false;
+let duringDelivery: Effect.Effect<void> = Effect.void;
 const dispatched: Array<{ type: string; threadId?: string; number?: number; watching?: boolean }> =
   [];
 const threadRecords = new Map<
@@ -299,14 +301,18 @@ const layerOn = <E, R>(sql: Layer.Layer<SqlClient.SqlClient, E, R>) =>
         }),
         Layer.mock(T4Delivery.T4Delivery)({
           deliver: (input) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
+              if (deliveryFails)
+                return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
               delivered.push({
                 to: input.target.id,
                 text: input.text,
                 notice: input.notice === true,
                 patient: input.patient === true,
               });
-              return { delivery: "started", how: "started a turn" } as never;
+              return duringDelivery.pipe(
+                Effect.as({ delivery: "started", how: "started a turn" } as never),
+              );
             }),
         }),
         Layer.mock(Project.ProjectService)({
@@ -953,6 +959,45 @@ it.effect(
       expect(rows.find((row) => row.pr === 6332)?.userPause).toBe(true);
       expect(rows.find((row) => row.pr === 6305)?.dependency?.outcome).toBe("shipped");
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("an answer that could not be delivered leaves the debt open (AI-837)", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    yield* call(OWNER, "t3_handoff", { message: "PR #6411 ready" });
+    const answer = { to: OWNER, done: true, fyi: true, message: "PR #6411 is live" };
+    deliveryFails = true;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        deliveryFails = false;
+        duringDelivery = Effect.void;
+      }),
+    );
+    expect((yield* call(RM, "t3_handoff", answer)).isError).toBe(true);
+    expect(yield* store.openHandoffs()).toHaveLength(1);
+    deliveryFails = false;
+    // Asked while the answer was on its way: that answer does not cover it.
+    duringDelivery = store
+      .recordHandoff({
+        kind: "handoff",
+        fromThreadId: OWNER,
+        fromTitle: "USA-9 Fix",
+        toThreadId: RM,
+        projectId: McpToolAccessTestkit.liveThreadShell(OWNER).projectId,
+        summary: "PR #6412 ready",
+        at: "2099-01-01T00:00:00.000Z",
+      })
+      .pipe(Effect.asVoid, Effect.orDie);
+    expect((yield* call(RM, "t3_handoff", answer)).body.settled).toBe(0);
+    expect((yield* store.openHandoffs()).map((h) => h.summary)).toEqual(["PR #6412 ready"]);
+    duringDelivery = Effect.void;
+    yield* store.settleHandoffs({ fromThreadId: OWNER, toThreadId: RM });
+    yield* call(OWNER, "t3_handoff", { message: "PR #6413 ready" });
+    expect(
+      (yield* call(RM, "t3_handoff", { ...answer, message: "PR #6413 is live" })).body.settled,
+    ).toBe(1);
+    expect(yield* store.openHandoffs()).toEqual([]);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect(

@@ -23,7 +23,12 @@ const queueKey = (from: string, to: string) => `fyi-queue:${from}:${to}`;
 const pairsLock = Semaphore.makeUnsafe(1);
 
 const Pair = Schema.Struct({ from: Schema.String, to: Schema.String, fromTitle: Schema.String });
-const Item = Schema.Struct({ at: Schema.Number, body: Schema.String });
+const Item = Schema.Struct({
+  at: Schema.Number,
+  body: Schema.String,
+  /** The bundle it goes out in, set before the first try: a retry must send the same messages. */
+  batch: Schema.optional(Schema.Number),
+});
 const Pairs = Schema.fromJsonString(Schema.Array(Pair));
 const Items = Schema.fromJsonString(Schema.Array(Item));
 const decodePairs = Schema.decodeEffect(Pairs);
@@ -31,16 +36,27 @@ const decodeItems = Schema.decodeEffect(Items);
 const encodePairs = Schema.encodeEffect(Pairs);
 const encodeItems = Schema.encodeEffect(Items);
 
+// Only for stored text nobody can read any more. A failed read stays an error: taken for an
+// empty queue, the next write would wipe what is in it.
+const unreadable = Effect.catch((cause: unknown) =>
+  Effect.logError("t4.fyi-digest-unreadable", { cause }).pipe(Effect.as([])),
+);
 const readPairs = (store: T4Store.T4StoreShape) =>
-  store.meta(INDEX_KEY).pipe(
-    Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodePairs(text))),
-    Effect.orElseSucceed((): ReadonlyArray<typeof Pair.Type> => []),
-  );
+  store
+    .meta(INDEX_KEY)
+    .pipe(
+      Effect.flatMap((text) =>
+        text === undefined ? Effect.succeed([]) : decodePairs(text).pipe(unreadable),
+      ),
+    );
 const readItems = (store: T4Store.T4StoreShape, key: string) =>
-  store.meta(key).pipe(
-    Effect.flatMap((text) => (text === undefined ? Effect.succeed([]) : decodeItems(text))),
-    Effect.orElseSucceed((): ReadonlyArray<typeof Item.Type> => []),
-  );
+  store
+    .meta(key)
+    .pipe(
+      Effect.flatMap((text) =>
+        text === undefined ? Effect.succeed([]) : decodeItems(text).pipe(unreadable),
+      ),
+    );
 const writePairs = (store: T4Store.T4StoreShape, pairs: ReadonlyArray<typeof Pair.Type>) =>
   encodePairs(pairs).pipe(Effect.flatMap((text) => store.setMeta(INDEX_KEY, text)));
 const writeItems = (
@@ -99,23 +115,37 @@ export const noteDelivered = Effect.fn("t4.fyiDigest.noteDelivered")(
   (effect) => Effect.ignore(effect),
 );
 
-/** Takes a pair's queue off the list once its window has passed; undefined while it still runs. */
-const takeDue = Effect.fn("t4.fyiDigest.takeDue")(function* (
+/** A pair's next bundle once its window has passed; undefined while it still runs. */
+const readDue = Effect.fn("t4.fyiDigest.readDue")(function* (
   store: T4Store.T4StoreShape,
   pair: typeof Pair.Type,
   now: number,
 ) {
   const last = yield* lastSent(store, pair.from, pair.to);
   if (last !== undefined && now - last < FYI_WINDOW_MS) return undefined;
-  const items = yield* readItems(store, queueKey(pair.from, pair.to));
-  yield* writeItems(store, queueKey(pair.from, pair.to), []);
-  // The queue is already empty: failing here would lose its messages, and a pair left on the list
-  // only costs the next sweep a look.
+  const key = queueKey(pair.from, pair.to);
+  const items = yield* readItems(store, key);
+  const batch = items[0]?.batch;
+  if (batch !== undefined) return items.filter((item) => item.batch === batch);
+  const bundle = items.map((item) => ({ ...item, batch: now }));
+  yield* writeItems(store, key, bundle);
+  return bundle;
+}, pairsLock.withPermit);
+
+/** Takes the first `count` messages off a pair's queue, and an emptied pair off the list. */
+const drop = Effect.fn("t4.fyiDigest.drop")(function* (
+  store: T4Store.T4StoreShape,
+  pair: typeof Pair.Type,
+  count: number,
+) {
+  const key = queueKey(pair.from, pair.to);
+  const left = (yield* readItems(store, key)).slice(count);
+  yield* writeItems(store, key, left);
+  if (left.length > 0) return;
   yield* writePairs(
     store,
     (yield* readPairs(store)).filter((p) => p.from !== pair.from || p.to !== pair.to),
-  ).pipe(Effect.ignore);
-  return items;
+  );
 }, pairsLock.withPermit);
 
 /** The bundled message: the same HANDOFF header, every queued update in order. */
@@ -134,21 +164,28 @@ export const sweep = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const now = yield* Clock.currentTimeMillis;
   for (const pair of yield* readPairs(store)) {
-    const items = yield* takeDue(store, pair, now);
-    if (items === undefined || items.length === 0) continue;
-    const target = yield* threads
-      .getThreadShell(ThreadId.make(pair.to))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (target === null || target.deletedAt !== null || target.archivedAt !== null) continue;
-    yield* delivery
-      .deliver({
-        target,
-        text: digestText(pair.fromTitle, pair.from, items),
-        senderThreadId: ThreadId.make(pair.from),
-        notice: true,
-        patient: true,
-      })
-      .pipe(Effect.ignore);
-    yield* noteDelivered(pair.from, pair.to);
+    // AI-837: a queue is emptied only once its messages are in the thread (or it is closed).
+    yield* Effect.gen(function* () {
+      const items = yield* readDue(store, pair, now);
+      if (items === undefined) return;
+      const target =
+        items.length === 0 ? null : yield* threads.getThreadShell(ThreadId.make(pair.to));
+      if (target !== null && target.deletedAt === null && target.archivedAt === null) {
+        yield* T4Delivery.deliverOnce(delivery, {
+          target,
+          text: digestText(pair.fromTitle, pair.from, items),
+          senderThreadId: ThreadId.make(pair.from),
+          notice: true,
+          patient: true,
+          idempotencyKey: `fyi-digest:${pair.from}:${items[0]!.batch}`,
+        });
+        yield* noteDelivered(pair.from, pair.to);
+      }
+      yield* drop(store, pair, items.length);
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("t4.fyi-digest-not-delivered", { to: pair.to, cause }),
+      ),
+    );
   }
 }).pipe(Effect.ignoreCause({ log: true }));

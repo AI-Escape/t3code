@@ -68,10 +68,11 @@ export const layer = Layer.effectDiscard(
     yield* scheduler.register("t4-auto-archive", yield* throttled(600_000, T4AutoArchive.sweep));
     const coldArchiveOpt = yield* Effect.serviceOption(T4ColdArchive.T4ColdArchive);
     if (Option.isSome(coldArchiveOpt)) {
+      // Who waits must be known: without that list no thread is archived this round.
       const coldArchiveSweep = Effect.gen(function* () {
         const [activeRunWatches, activeReplyWatches] = yield* Effect.all([
-          runWatch.watches.pipe(Effect.orElseSucceed(() => [])),
-          replyWatch.watches.pipe(Effect.orElseSucceed(() => [])),
+          runWatch.watches,
+          replyWatch.watches,
         ]);
         const extraBlockedThreadIds = new Set<string>([
           ...activeRunWatches.map((w) => w.threadId),

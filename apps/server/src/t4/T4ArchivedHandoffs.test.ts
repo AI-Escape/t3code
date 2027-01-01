@@ -42,6 +42,7 @@ const makeHarness = (initial: ReadonlyArray<OrchestrationV2ThreadShell>) => {
   }> = [];
 
   const snapshotCalls: Array<unknown> = [];
+  const broken = { deliver: false };
 
   const threadMgmt = Layer.mock(ThreadManagement.ThreadManagementService)({
     getShellSnapshot: (options) =>
@@ -57,14 +58,16 @@ const makeHarness = (initial: ReadonlyArray<OrchestrationV2ThreadShell>) => {
 
   const delivery = Layer.mock(T4Delivery.T4Delivery)({
     deliver: (input) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
+        if (broken.deliver)
+          return Effect.fail(new T4Delivery.T4DeliveryError({ message: "box asleep" }));
         delivered.push({
           to: input.target.id,
           text: input.text,
           patient: input.patient === true,
           notice: input.notice === true,
         });
-        return { delivery: "started", how: "delivered" } as never;
+        return Effect.succeed({ delivery: "started", how: "delivered" } as never);
       }),
   });
 
@@ -76,7 +79,7 @@ const makeHarness = (initial: ReadonlyArray<OrchestrationV2ThreadShell>) => {
   );
 
   const layer = Layer.mergeAll(base, T4Ledger.layer.pipe(Layer.provide(base)));
-  return { byId, delivered, snapshotCalls, layer };
+  return { byId, delivered, snapshotCalls, broken, layer };
 };
 
 const archivedEvent = (thread: OrchestrationV2ThreadShell): OrchestrationV2DomainEvent =>
@@ -167,6 +170,37 @@ describe("T4ArchivedHandoffs and T4Ledger targetClosed (AI-232)", () => {
       }).pipe(Effect.provide(h.layer));
     },
   );
+
+  it.effect("keeps the debt until the sender could be told, then tells it once (AI-837)", () => {
+    const sender = shell("t4-sender", "PM: Release");
+    const target = shell("t4-target", "AB-5 Target", { archivedAt: DateTime.makeUnsafe(NOW) });
+    const h = makeHarness([sender, target]);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const store = yield* T4Store.T4Store;
+      for (const kind of ["spawn", "handoff"] as const) {
+        yield* store.recordHandoff({
+          kind,
+          fromThreadId: sender.id,
+          fromTitle: sender.title,
+          toThreadId: target.id,
+          projectId: sender.projectId,
+          summary: `Own AB-5 (${kind})`,
+        });
+      }
+      const owed = (yield* store.openHandoffs()).length;
+      h.broken.deliver = true;
+      yield* T4ArchivedHandoffs.handleEvent(archivedEvent(target));
+      expect(yield* store.openHandoffs()).toHaveLength(owed);
+
+      h.broken.deliver = false;
+      yield* TestClock.adjust("5 minutes");
+      yield* T4ArchivedHandoffs.sweep;
+      yield* T4ArchivedHandoffs.sweep;
+      expect(h.delivered).toHaveLength(1);
+      expect(yield* store.openHandoffs()).toEqual([]);
+    }).pipe(Effect.provide(h.layer));
+  });
 
   it.effect(
     "settles incoming debts for settled/archived senders and outgoing debts silently without reopening",
