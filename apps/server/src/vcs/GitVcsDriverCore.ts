@@ -7697,15 +7697,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         env: { ...options?.env, ...untracked.env },
       });
     const compared = "compared" in untracked ? untracked.compared : undefined;
-    let result = yield* (
-      compared === undefined
-        ? readNumstat(mergeBase)
-        : Effect.succeed({
-            exitCode: compared.exitCode,
-            stdout: decodeGitText(compared.stdout),
-            stderr: decodeGitText(compared.stderr),
-          })
-    ).pipe(
+    const readFirstNumstat = Effect.fnUntraced(function* () {
+      if (compared === undefined) return yield* readNumstat(mergeBase);
+      return {
+        exitCode: compared.exitCode,
+        stdout: decodeGitText(compared.stdout),
+        stderr: decodeGitText(compared.stderr),
+      };
+    });
+    let result = yield* readFirstNumstat().pipe(
       Effect.tapError((error) =>
         Effect.gen(function* () {
           if (diffKey === null) return;

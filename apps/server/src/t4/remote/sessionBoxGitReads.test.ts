@@ -506,7 +506,7 @@ it.live("new files of a box count and show in its changes before they are added"
           driver.statusDetailsLocal(cwd, { includeBranchChanges: true }),
           (status) => status.branchChanges,
         );
-      const newFile = "new dir/it's \"new\" $HOME.txt";
+      const newFile = 'new dir/it\'s "new" $HOME.txt';
       const changes = (cwd: string, path?: string) =>
         Effect.map(
           driver.getReviewDiffPreview({
