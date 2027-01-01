@@ -302,7 +302,7 @@ export const makeStatusLayer = (
     Layer.provide(backgroundPolicyTestLayer()),
     Layer.provideMerge(
       GitWorkflowService.layer.pipe(
-        Layer.provide(layerGitManager),
+        Layer.provideMerge(layerGitManager),
         Layer.provideMerge(layerRegistry),
       ),
     ),

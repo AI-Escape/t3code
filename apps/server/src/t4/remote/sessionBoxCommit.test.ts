@@ -7,6 +7,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CodexSettings,
+  DEFAULT_SERVER_SETTINGS,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -23,13 +25,16 @@ import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegist
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../../config.ts";
+import * as GitManager from "../../git/GitManager.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as TextGeneration from "../../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import { fileSystemOfFolder } from "./sessionBoxFileSystem.ts";
 import {
   makeBoxes,
   makeForgeLayer,
@@ -215,7 +220,12 @@ it.live("the Commit button of a session on a box writes the message and the pull
     const box = world.boxes[0]!;
     // Starts only in a folder of this machine, as every program does.
     const asked = NodePath.join(world.tmp, "asked.txt");
-    const answer = JSON.stringify({ subject: "Written", title: "Written", body: "By the model" });
+    const answer = JSON.stringify({
+      subject: "Written",
+      title: "Written",
+      body: "By the model",
+      branch: "feat/written",
+    });
     writeProgram(
       world.tmp,
       "codex",
@@ -261,6 +271,50 @@ done`,
       write("more.txt", "two\n");
       yield* press("commit_push_pr", "More");
       assert.deepEqual(created, [{ title: "Written", body: "By the model" }]);
+
+      const writer = yield* TextGeneration.TextGeneration;
+      const { textGenerationModelSelection: modelSelection } = DEFAULT_SERVER_SETTINGS;
+      const named = yield* writer.generateBranchName({
+        cwd: box.cwd,
+        message: "Write it",
+        modelSelection,
+      });
+      assert.include(named.branch, "written");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        makeStatusLayer(world.tmp, {
+          layerTextGeneration: makeCodexLayer(world.tmp),
+          created,
+        }).pipe(Layer.provideMerge(makeCodexLayer(world.tmp)), Layer.provideMerge(world.layer)),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.live("a pull request of a branch on a box never comes from the server's clone", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    const created: Array<{ readonly title: string; readonly body: string }> = [];
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const manager = yield* GitManager.GitManager;
+      const open = (headBranch: string) =>
+        manager.createPullRequest({
+          cwd: box.cwd,
+          headBranch,
+          projectId: ProjectId.make("p-1"),
+          title: headBranch,
+          body: "Body",
+        });
+      world.git(box.onBox, "commit", "-q", "--allow-empty", "-m", "work");
+      // The box has `main` in its own clone, which has the same path as the server's clone.
+      const refused = yield* open("main").pipe(Effect.flip);
+      assert.include(String(refused.message), "not a worktree of this repository");
+      assert.deepEqual(created, []);
+      yield* open(box.branch);
+      assert.deepEqual(created, [{ title: box.branch, body: "Body" }]);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -270,5 +324,25 @@ done`,
         }).pipe(Layer.provideMerge(world.layer)),
       ),
     );
+  }).pipe(Effect.scoped),
+);
+
+it.live("a box that does not answer never looks like a folder without the file", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const files = yield* fileSystemOfFolder(box.cwd, yield* FileSystem.FileSystem);
+      const name = NodePath.join(box.cwd, "AGENTS.md");
+      const missing = yield* files.readFileString(name).pipe(Effect.flip);
+      assert.equal(missing.reason._tag, "NotFound");
+      assert.isFalse(yield* files.exists(name));
+      yield* Effect.promise(() => box.agent.close());
+      const silent = yield* files.readFileString(name).pipe(Effect.flip);
+      assert.notEqual(silent.reason._tag, "NotFound");
+      yield* files.exists(name).pipe(Effect.flip);
+      assert.deepEqual(world.starts, []);
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
   }).pipe(Effect.scoped),
 );
