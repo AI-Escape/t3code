@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -21,6 +21,7 @@ import {
   ARTIFACTS_FOLDER,
   type CopyLimits,
   collectSafeFiles,
+  listTree,
   pullHomeFolders,
   pullLinkedArtifacts,
   restoreArtifactFiles,
@@ -622,4 +623,51 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
       ),
     ).toHaveLength(20);
   });
+});
+
+it("lists a big folder in name order with 32 looks at the disk at a time (AI-893)", async () => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-list-tree-"));
+  const names = Array.from({ length: 40 }, (_, index) => `f${String(index).padStart(2, "0")}`);
+  for (const name of names) {
+    NodeFS.mkdirSync(NodePath.join(root, name));
+    NodeFS.writeFileSync(NodePath.join(root, name, "in.txt"), name);
+  }
+  NodeFS.symlinkSync("f00", NodePath.join(root, "link"));
+  const lstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+  const held: Array<() => void> = [];
+  let waiting = 0;
+  let most = 0;
+  let released = false;
+  // Nothing is answered before 32 wait together, and then the last one asked is answered first.
+  using _lstat = vi.spyOn(NodeFS.promises, "lstat").mockImplementation((async (path: string) => {
+    waiting += 1;
+    most = Math.max(most, waiting);
+    if (waiting === 32) {
+      released = true;
+      for (const answer of held.splice(0).toReversed()) answer();
+    }
+    if (!released) await new Promise<void>((answer) => held.push(answer));
+    const stat = await lstat(path);
+    waiting -= 1;
+    if (path.endsWith(NodePath.join("f39", "in.txt"))) throw new Error("deleted meanwhile");
+    return stat;
+  }) as typeof NodeFS.promises.lstat);
+  try {
+    const entries = await listTree(root, {
+      relPrefix: "top",
+      skips: (entry) => entry.name === "f01",
+      staysOutOf: (name, parent) => name === "f02" && parent === "top",
+    });
+    expect(entries.map(({ kind, rel }) => `${kind} ${rel}`)).toEqual([
+      ...names.flatMap((name) => {
+        if (name === "f01") return [];
+        const folder = `folder top/${name}`;
+        return name === "f02" || name === "f39" ? [folder] : [folder, `file top/${name}/in.txt`];
+      }),
+      "link top/link",
+    ]);
+    expect(most).toBe(32);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
 });

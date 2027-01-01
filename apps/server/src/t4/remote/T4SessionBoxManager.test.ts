@@ -6613,6 +6613,18 @@ if (op === "launch") {
           NodePath.join(artifactsRoot, "USA-9999", "unrelated.md"),
           "# unrelated\n",
         );
+        const privateRoot = NodePath.join(f.homeDir, "private");
+        for (const rel of [
+          "USA-6117/a.csv",
+          "usa-6117-b.csv",
+          "USA-9999/c.csv",
+          "USA-9999-d.csv",
+        ]) {
+          NodeFS.mkdirSync(NodePath.dirname(NodePath.join(privateRoot, rel)), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(privateRoot, rel), rel);
+        }
+        const lookedAt = vi.spyOn(NodeFS.promises, "lstat");
+        yield* Effect.addFinalizer(() => Effect.sync(() => lookedAt.mockRestore()));
 
         const layer = buildManagerLayer(f, {
           config: { previewProxyUrl: null },
@@ -6646,6 +6658,14 @@ if (op === "launch") {
             "USA-6117/ai-proof/verdict.json",
             "Usa-6117/notes.md",
           ]);
+          expect(listArchiveEntriesInOrder(boot!.privateBundleB64!)).toEqual([
+            "USA-6117/a.csv",
+            "usa-6117-b.csv",
+          ]);
+          // Each look waits for T3's busy thread, and usa-rs has 2,600 folders of other issues (AI-893).
+          const homePaths = lookedAt.mock.calls.map(([path]) => String(path));
+          expect(homePaths.some((path) => path.includes("6117"))).toBe(true);
+          expect(homePaths.filter((path) => path.includes("9999"))).toEqual([]);
         }).pipe(Effect.provide(layer));
       }),
   );

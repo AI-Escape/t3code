@@ -214,10 +214,88 @@ export interface HomeFileEntry {
   readonly size: number;
 }
 
+export type TreeEntry =
+  | { readonly kind: "folder"; readonly rel: string }
+  | { readonly kind: "file"; readonly rel: string; readonly size: number; readonly mtimeMs: number }
+  | { readonly kind: "link"; readonly rel: string; readonly target: string };
+
+/** Keeps an entry's place in the order until the disk has answered. */
+interface TreeSlot {
+  entry: TreeEntry | null;
+  inside: Array<TreeSlot> | null;
+}
+
 /**
- * Every file under `folderName` on mserv that may be copied; links are never followed. One file-system
- * call at a time: `~/artifacts` can hold over a million files.
+ * Everything under `root`, a folder before what is in it and each folder in name order; links are
+ * never followed, and what cannot be read is left out. Each look at the disk waits about 28 ms for
+ * T3's busy thread, so the whole tree shares `COMPARE_AT_ONCE` looks (AI-893). Not more: an issue's
+ * folder in `~/artifacts` can hold a million files.
  */
+export async function listTree(
+  root: string,
+  options: {
+    /** Starts every `rel`. */
+    readonly relPrefix?: string;
+    readonly skips: (entry: NodeFS.Dirent, rel: string) => boolean;
+    /** A folder that is named but not looked into. */
+    readonly staysOutOf?: (name: string, parent: string | undefined) => boolean;
+  },
+): Promise<Array<TreeEntry>> {
+  const top: Array<TreeSlot> = [];
+  const queue: Array<() => Promise<void>> = [];
+
+  const list = async (dir: string, relPrefix: string, into: Array<TreeSlot>) => {
+    let entries: Array<NodeFS.Dirent>;
+    try {
+      entries = (await NodeFS.promises.readdir(dir, { withFileTypes: true })).toSorted((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      return;
+    }
+    const parent = relPrefix.split("/").at(-1);
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (options.skips(entry, rel)) continue;
+      const slot: TreeSlot = { entry: null, inside: null };
+      into.push(slot);
+      queue.push(() => look(NodePath.join(dir, entry.name), rel, parent, slot));
+    }
+  };
+  const look = async (full: string, rel: string, parent: string | undefined, slot: TreeSlot) => {
+    try {
+      const st = await NodeFS.promises.lstat(full);
+      if (st.isSymbolicLink()) {
+        slot.entry = { kind: "link", rel, target: await NodeFS.promises.readlink(full) };
+      } else if (st.isDirectory()) {
+        slot.entry = { kind: "folder", rel };
+        if (!options.staysOutOf?.(NodePath.basename(full), parent)) {
+          slot.inside = [];
+          await list(full, rel, slot.inside);
+        }
+      } else if (st.isFile()) {
+        slot.entry = { kind: "file", rel, size: st.size, mtimeMs: st.mtimeMs };
+      }
+    } catch {
+      // Gone or unreadable.
+    }
+  };
+  queue.push(() => list(root, options.relPrefix ?? "", top));
+  await drainQueue(queue, COMPARE_AT_ONCE, (next) => next());
+
+  const found: Array<TreeEntry> = [];
+  const collect = (slots: ReadonlyArray<TreeSlot>) => {
+    for (const { entry, inside } of slots) {
+      if (entry === null) continue;
+      found.push(entry);
+      if (inside !== null) collect(inside);
+    }
+  };
+  collect(top);
+  return found;
+}
+
+/** Every file under `folderName` on mserv that may be copied. */
 export async function collectSafeFiles(
   folder: HomeFolder,
   root: string,
@@ -229,39 +307,16 @@ export async function collectSafeFiles(
   } catch {
     return [];
   }
-
-  const files: Array<HomeFileEntry> = [];
-  const walk = async (dir: string, relPrefix: string) => {
-    let entries: Array<NodeFS.Dirent>;
-    try {
-      entries = (await NodeFS.promises.readdir(dir, { withFileTypes: true })).toSorted((a, b) =>
-        a.name.localeCompare(b.name),
-      );
-    } catch {
-      return;
-    }
-    const parent = relPrefix.split("/").at(-1);
-    for (const entry of entries) {
-      const name = entry.name;
-      if (entry.isSymbolicLink() || folder.isUnsafeSegment(name)) continue;
-      const rel = `${relPrefix}/${name}`;
-      const full = NodePath.join(dir, name);
-      let st: NodeFS.Stats;
-      try {
-        st = await NodeFS.promises.lstat(full);
-      } catch {
-        continue;
-      }
-      if (st.isDirectory()) {
-        if (!folder.isExcludedDir(name, parent)) await walk(full, rel);
-      } else if (st.isFile() && folder.safeRelPath(rel) !== null) {
-        files.push({ rel, size: st.size });
-      }
-    }
-  };
-
-  await walk(folderRoot, folderName);
-  return files;
+  const entries = await listTree(folderRoot, {
+    relPrefix: folderName,
+    skips: (entry) => entry.isSymbolicLink() || folder.isUnsafeSegment(entry.name),
+    staysOutOf: folder.isExcludedDir,
+  });
+  return entries.flatMap((entry) =>
+    entry.kind === "file" && folder.safeRelPath(entry.rel) !== null
+      ? [{ rel: entry.rel, size: entry.size }]
+      : [],
+  );
 }
 
 interface InvalidPlace {
