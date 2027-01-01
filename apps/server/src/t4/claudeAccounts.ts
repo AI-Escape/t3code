@@ -190,18 +190,22 @@ export const isClaudeAccountExhausted = (
 /**
  * The first account not used up for `model` (the main login included); with none, the main login
  * if it exists, else the account freeing first - so Claude answers with its real limit, never the
- * "Not logged in" of a token-less main, which nothing resumes (AI-99).
+ * "Not logged in" of a token-less main, which nothing resumes (AI-99). `preferred` is tried first.
  */
 export const pickClaudeAccount = (
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
   model?: string | null,
+  preferred?: string | null,
 ): ClaudeAccount => {
   const files = accountFiles(env);
   if (files.length === 0) return { key: MAIN_CLAUDE_ACCOUNT };
   const state = loadState(env, files);
   let soonest: { account: ClaudeAccount; until: number } | null = null;
-  for (const { key, file } of accountList(env)) {
+  const inOrder = accountList(env).toSorted(
+    (a, b) => Number(b.key === preferred) - Number(a.key === preferred),
+  );
+  for (const { key, file } of inOrder) {
     const until = blockedUntil(state, key, model);
     if (file === undefined) {
       if (until <= nowMs && mainLoginAvailable(env)) return { key: MAIN_CLAUDE_ACCOUNT };
@@ -316,6 +320,33 @@ export const claudeAccountsBlockedUntil = (
     earliest = Math.min(earliest, blockedUntil(state, key, model));
   }
   return earliest;
+};
+
+/** The logins a new process can open on, in the order it tries them, and until when each is used up. */
+export const claudeLogins = (
+  env: NodeJS.ProcessEnv,
+  model: string | null | undefined,
+): ReadonlyArray<{ readonly key: string; readonly until: number }> => {
+  const state = loadState(env, accountFiles(env));
+  return accountList(env)
+    .filter(({ file }) =>
+      file === undefined ? mainLoginAvailable(env) : readToken(file) !== undefined,
+    )
+    .map(({ key }) => ({ key, until: blockedUntil(state, key, model) }));
+};
+
+const processAccounts = new Map<string, () => string | null>();
+
+/** The login of the thread's open Claude process, or null without one. */
+export const claudeProcessAccount = (threadId: string): string | null =>
+  processAccounts.get(threadId)?.() ?? null;
+
+/** Returns how to stop tracking: a session opened later for the thread keeps its own entry. */
+export const trackClaudeProcess = (threadId: string, account: () => string | null) => {
+  processAccounts.set(threadId, account);
+  return () => {
+    if (processAccounts.get(threadId) === account) processAccounts.delete(threadId);
+  };
 };
 
 /**

@@ -10,10 +10,30 @@ import { limitRecoveryCommands } from "../orchestration-v2/UsageLimitRecoveryWor
 import type { ProjectionLimitRecoveryCandidate } from "../orchestration-v2/ProjectionStore.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { accountStateWritten } from "./accountStateFile.ts";
-import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
-import { markCodexAccountExhausted, resetCodexAccountState } from "./codexAccounts.ts";
+import {
+  markClaudeAccountExhausted,
+  pickClaudeAccount,
+  resetClaudeAccountState,
+  trackClaudeProcess,
+} from "./claudeAccounts.ts";
+import {
+  codexAccountFromSessionId,
+  codexAccountSessionId,
+  markCodexAccountExhausted,
+  resetCodexAccountState,
+  resolveCodexReusableSessionId,
+} from "./codexAccounts.ts";
 import { limitResumeOrder } from "./limitResumeOrder.ts";
-import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
+import {
+  bookedLogin,
+  cancelStart,
+  findStart,
+  loginStarted,
+  resetResumePace,
+  setWeeklyUse,
+  startsPerGap,
+  takeStart,
+} from "./limitResumePace.ts";
 import type { T4World } from "./T4Ledger.ts";
 
 const MIN = 60_000;
@@ -43,6 +63,12 @@ const stopped = (name: string, stoppedAt: number, resetAt = RESET) => {
   } as ProjectionLimitRecoveryCandidate;
 };
 
+const asked = (threadId: string, instanceId = "claudeAgent") => ({
+  threadId,
+  instanceId,
+  model: "test-model",
+});
+
 const resumed = ({ commands }: ReturnType<typeof limitRecoveryCommands>) =>
   commands
     .filter(({ command }) => command.type === "message.dispatch")
@@ -67,6 +93,7 @@ describe("t4 limit resume pace", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "resume-pace-"));
     try {
       vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
+      NodeFS.writeFileSync(NodePath.join(dir, "seat.token"), "token");
       vi.stubEnv("T4_CLAUDE_ACCOUNTS", NodePath.join(dir, "seat.token"));
       vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
       resetClaudeAccountState();
@@ -84,7 +111,9 @@ describe("t4 limit resume pace", () => {
       const held = limitRecoveryCommands([...waiting, fable], true, retry);
       expect(resumed(held)).toEqual([]);
       expect(held.blockedUntil).toBe(free);
-      expect(nextResumeSlotAt(retry)).toBe(retry);
+      // None took a slot: every one the login has is free at its reset.
+      for (const id of ["1", "2", "3"])
+        expect(takeStart(asked(id), free - 1)).toEqual({ retryAt: free, blocked: true });
       const ready = limitRecoveryCommands([...waiting, fable], true, free);
       expect(resumed(ready)).toEqual(["thread:d", "thread:e"]);
       expect(ready.blockedUntil).toBe(free + MIN);
@@ -157,7 +186,7 @@ describe("t4 limit resume pace", () => {
   });
 
   it("hands a thread to another free account at once, outside the pace", () => {
-    for (const _ of [1, 2, 3]) takeResumeSlot(RESET);
+    for (const id of ["1", "2", "3"]) takeStart(asked(id), RESET);
     const handOff = stopped("hand-off", RESET - 30_000, RESET + 30_000);
     expect(resumed(limitRecoveryCommands([handOff], true, RESET + 30_000))).toEqual([
       "thread:hand-off",
@@ -166,12 +195,246 @@ describe("t4 limit resume pace", () => {
 
   it("frees a slot when the oldest of the last batch is a gap old", () => {
     const pace = { batch: 3, gapMs: 5 * MIN };
-    expect(nextResumeSlotAt(0, pace)).toBe(0);
-    for (const at of [0, MIN, 2 * MIN]) expect(takeResumeSlot(at, pace)).toBe(true);
-    expect(takeResumeSlot(3 * MIN, pace)).toBe(false);
-    expect(nextResumeSlotAt(3 * MIN, pace)).toBe(5 * MIN);
-    expect(takeResumeSlot(5 * MIN, pace)).toBe(true);
-    expect(nextResumeSlotAt(5 * MIN, pace)).toBe(6 * MIN);
+    const next = (at: number) => findStart(asked("next"), at, { pace });
+    expect(next(0)).toEqual({ login: "main" });
+    for (const at of [0, MIN, 2 * MIN])
+      expect(takeStart(asked(`${at}`), at, { pace })).toEqual({ login: "main" });
+    expect(next(3 * MIN)).toEqual({ retryAt: 5 * MIN, blocked: false });
+    expect(takeStart(asked("fourth"), 5 * MIN, { pace })).toEqual({ login: "main" });
+    expect(next(5 * MIN)).toEqual({ retryAt: 6 * MIN, blocked: false });
+  });
+});
+
+// t4 fork (AI-877)
+describe("t4 limit resumes over several logins", () => {
+  const CODEX = ProviderInstanceId.make("codex");
+  let dir = "";
+
+  const useClaudeLogins = (keys: ReadonlyArray<string>) => {
+    for (const key of keys) NodeFS.writeFileSync(NodePath.join(dir, `${key}.token`), key);
+    vi.stubEnv(
+      "T4_CLAUDE_ACCOUNTS",
+      keys.map((key) => NodePath.join(dir, `${key}.token`)).join(","),
+    );
+    vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "claude.json"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    resetClaudeAccountState();
+  };
+  const useCodexLogins = (keys: ReadonlyArray<string>) => {
+    const accounts = keys.map((key) => {
+      const home = NodePath.join(dir, key);
+      NodeFS.mkdirSync(home, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(home, "auth.json"),
+        JSON.stringify({ OPENAI_API_KEY: key }),
+      );
+      return { key, home };
+    });
+    NodeFS.writeFileSync(NodePath.join(dir, "codex-list.json"), JSON.stringify({ accounts }));
+    vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", NodePath.join(dir, "codex-list.json"));
+    vi.stubEnv("T4_CODEX_ACCOUNTS_STATE", NodePath.join(dir, "codex.json"));
+    resetCodexAccountState();
+  };
+  const weekly = (key: string, usedPercent: number, at: number, resetsAt: string | null = null) =>
+    setWeeklyUse("claudeAgent", [{ key, window: "seven_day", usedPercent, resetsAt }], at);
+
+  beforeEach(() => {
+    dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "resume-logins-"));
+  });
+  afterEach(async () => {
+    await accountStateWritten(NodePath.join(dir, "claude.json"));
+    await accountStateWritten(NodePath.join(dir, "codex.json"));
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Sweeps every minute from the reset and opens each resume's process, as ClaudeAdapter does. */
+  const resumeAll = (
+    threads: ReadonlyArray<ProjectionLimitRecoveryCandidate>,
+    atMinute: (minute: number, now: number) => void = () => {},
+  ) => {
+    const started: Array<{ id: string; login: string; minute: number }> = [];
+    let waiting = threads;
+    for (let minute = 0; waiting.length > 0 && minute < 24 * 60; minute++) {
+      const now = RESET + minute * MIN;
+      atMinute(minute, now);
+      for (const id of resumed(limitRecoveryCommands(waiting, true, now))) {
+        const login = pickClaudeAccount(
+          now,
+          process.env,
+          "claude-opus-5-5",
+          bookedLogin(id, "claudeAgent", now),
+        ).key;
+        loginStarted(id, "claudeAgent", login);
+        started.push({ id, login, minute });
+        waiting = waiting.filter((thread) => thread.id !== id);
+      }
+    }
+    return started;
+  };
+  const sessions = (count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      stopped(`${index}`.padStart(3, "0"), RESET - 24 * 60 * MIN + index * MIN),
+    );
+  /** The most starts of `login` in any five minutes. */
+  const most = (started: ReturnType<typeof resumeAll>, login: string) =>
+    Math.max(
+      ...started.map(
+        ({ minute }) =>
+          started.filter(
+            (other) => other.login === login && other.minute > minute - 5 && other.minute <= minute,
+          ).length,
+      ),
+    );
+
+  it.each([
+    { logins: ["one"], low: null, last: 305, each: { one: 3 } },
+    { logins: ["a", "b", "c", "d"], low: null, last: 75, each: { a: 3, b: 3, c: 3, d: 3 } },
+    { logins: ["a", "b", "c", "d"], low: "b", last: 90, each: { a: 3, b: 1, c: 3, d: 3 } },
+  ])("184 sessions over $logins, $low nearly used up", ({ logins, low, last, each }) => {
+    useClaudeLogins(logins);
+    const threads = sessions(184);
+    const started = resumeAll(threads.toReversed(), (minute, now) => {
+      if (low !== null && minute % 5 === 0) weekly(low, 92, now);
+    });
+    expect(started.map(({ id }) => id)).toEqual(threads.map(({ id }) => id));
+    expect(started.at(-1)?.minute).toBe(last);
+    expect(Object.fromEntries(logins.map((login) => [login, most(started, login)]))).toEqual(each);
+  });
+
+  it("goes by the logins that are left as they run out, and by the next reset after the last", () => {
+    useClaudeLogins(["a", "b"]);
+    const back = 200;
+    const started = resumeAll(sessions(30), (minute, now) => {
+      if (minute === 7) markClaudeAccountExhausted("a", RESET + back * MIN, now);
+      if (minute === 12) markClaudeAccountExhausted("b", RESET + (back + 2) * MIN, now);
+    });
+    const perMinute = Map.groupBy(started, ({ minute, login }) => `${minute} ${login}`);
+    expect([...perMinute].map(([at, { length }]) => `${at}: ${length}`)).toEqual([
+      "0 a: 3",
+      "0 b: 3",
+      "5 a: 3",
+      "5 b: 3",
+      "10 b: 3",
+      `${back} a: 3`,
+      `${back + 2} b: 3`,
+      `${back + 5} a: 3`,
+      `${back + 7} b: 3`,
+      `${back + 10} a: 3`,
+    ]);
+  });
+
+  it("slows a login down only while its weekly reading holds, and Fable by its own week too", () => {
+    useClaudeLogins(["a"]);
+    const fable = { threadId: "f", instanceId: "claudeAgent", model: "claude-fable-5-2" };
+    const room = (at: number, request = asked("x")) => startsPerGap([request], at);
+    weekly("unknown", 99, RESET);
+    weekly("a", 89.9, RESET);
+    expect(room(RESET)).toBe(3);
+    weekly("a", 90, RESET);
+    expect([room(RESET), room(RESET + 15 * MIN - 1), room(RESET + 15 * MIN)]).toEqual([1, 1, 3]);
+    takeStart(asked("1"), RESET);
+    // The second slot comes back with the week's reset, before the first start is a gap old.
+    weekly("a", 95, RESET, DateTime.formatIso(DateTime.makeUnsafe(RESET + 2 * MIN)));
+    expect(takeStart(asked("2"), RESET)).toEqual({ retryAt: RESET + 2 * MIN, blocked: false });
+    expect(takeStart(asked("2"), RESET + 2 * MIN)).toEqual({ login: "a" });
+
+    resetResumePace();
+    setWeeklyUse(
+      "claudeAgent",
+      [{ key: "a", window: "fable", usedPercent: 97, resetsAt: null }],
+      RESET,
+    );
+    expect([room(RESET), room(RESET, fable)]).toEqual([3, 1]);
+    expect(startsPerGap([asked("x"), fable], RESET)).toBe(3);
+    expect(takeStart(fable, RESET)).toEqual({ login: "a" });
+    expect(takeStart({ ...fable, threadId: "g" }, RESET).login).toBeUndefined();
+    expect(takeStart(asked("1"), RESET)).toEqual({ login: "a" });
+  });
+
+  it("starts Codex threads on their own login while it has a slot, and keeps the providers apart", () => {
+    useClaudeLogins(["a"]);
+    useCodexLogins(["x", "y"]);
+    const codex = ["1", "2", "3", "4", "5"].map((name, index) => ({
+      ...stopped(`codex-${name}`, RESET - 20 * MIN + index),
+      modelSelection: { instanceId: CODEX, model: "gpt-6.3-astra" },
+      providerSessionId: codexAccountSessionId("y"),
+    }));
+    // Five older Claude threads wait for two slots: they hold up neither Codex nor each other.
+    const claude = ["1", "2", "3", "4", "5"].map((name, index) =>
+      stopped(`claude-${name}`, RESET - 60 * MIN + index),
+    );
+    const ids = resumed(limitRecoveryCommands([...codex, ...claude], true, RESET));
+    expect(ids).toEqual([
+      ...claude.slice(0, 3).map(({ id }) => id),
+      ...codex.map(({ id }) => id),
+    ]);
+    const openedOn = codex.map(({ id, providerSessionId }) =>
+      codexAccountFromSessionId(
+        resolveCodexReusableSessionId(
+          providerSessionId,
+          RESET,
+          process.env,
+          null,
+          bookedLogin(id, CODEX, RESET),
+        ),
+      ),
+    );
+    expect(openedOn).toEqual(["y", "y", "y", "x", "x"]);
+  });
+
+  it("leaves an open process on its login, and counts a start on the login it really got", () => {
+    useClaudeLogins(["a", "b"]);
+    const untrack = trackClaudeProcess("open", () => "b");
+    try {
+      for (const id of ["1", "2", "3", "4"]) takeStart(asked(id), RESET);
+      expect(takeStart(asked("open"), RESET)).toEqual({ login: "b" });
+      // Booked on `a`, then `a` ran out before the process opened.
+      markClaudeAccountExhausted("a", RESET + 60 * MIN, RESET);
+      const login = pickClaudeAccount(
+        RESET,
+        process.env,
+        null,
+        bookedLogin("1", "claudeAgent", RESET),
+      ).key;
+      expect(login).toBe("b");
+      loginStarted("1", "claudeAgent", login);
+      expect(bookedLogin("1", "claudeAgent", RESET)).toBeNull();
+      expect(takeStart(asked("next"), RESET)).toEqual({ retryAt: RESET + 5 * MIN, blocked: false });
+      cancelStart("4");
+      expect(takeStart(asked("next"), RESET)).toEqual({ login: "b" });
+      // With work still running on `b`, its thread waits for `b` although `a` is free again.
+      resetResumePace();
+      resetClaudeAccountState();
+      markClaudeAccountExhausted("a", RESET + 1, RESET);
+      for (const id of ["1", "2", "3"]) takeStart(asked(id), RESET);
+      expect(takeStart(asked("open"), RESET + 1)).toEqual({
+        retryAt: RESET + 5 * MIN,
+        blocked: false,
+      });
+      expect(takeStart(asked("other"), RESET + 1)).toEqual({ login: "a" });
+    } finally {
+      untrack();
+    }
+  });
+
+  it("books a thread once when the sweep, resume-limited and the dashboard overlap", () => {
+    useClaudeLogins(["a"]);
+    const due = stopped("due", RESET - 60 * MIN);
+    const dashboard = { by: "dashboard" } as const;
+    expect(takeStart(asked(due.id), RESET, dashboard)).toEqual({ login: "a" });
+    expect(takeStart(asked(due.id), RESET + MIN, dashboard)).toEqual({ login: "a" });
+    const held = limitRecoveryCommands([due], true, RESET + MIN);
+    expect(resumed(held)).toEqual([]);
+    expect(held.retryAt).toBe(RESET + 2 * MIN);
+    // One slot for both grants; the dashboard never sent its message, so the sweep does.
+    expect(startsPerGap([asked("x")], RESET)).toBe(3);
+    expect(takeStart(asked("2"), RESET + MIN)).toEqual({ login: "a" });
+    expect(resumed(limitRecoveryCommands([due], true, RESET + 2 * MIN))).toEqual([due.id]);
+    expect(takeStart(asked(due.id), RESET + 2 * MIN)).toEqual({ login: "a" });
+    expect(takeStart(asked(due.id), RESET + 2 * MIN, dashboard)).toEqual({
+      retryAt: RESET + 4 * MIN,
+      blocked: false,
+    });
   });
 });
 

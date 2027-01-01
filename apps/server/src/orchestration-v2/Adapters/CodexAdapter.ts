@@ -168,6 +168,7 @@ import {
   pickCodexAccount,
   type CodexAccount,
 } from "../../t4/codexAccounts.ts";
+import { loginStarted } from "../../t4/limitResumePace.ts";
 import { sessionBoxForThread } from "../../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
@@ -10316,6 +10317,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           startTurn: (turnInput) => {
             const continuation =
               turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
+            // t4 fork (AI-877): a paced resume counts on the login it really runs on.
+            if (t4Account !== null) {
+              loginStarted(turnInput.threadId, adapterOptions.instanceId, t4Account.key);
+            }
             const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
             if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
