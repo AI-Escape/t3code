@@ -216,12 +216,16 @@ describe("TanStackSourceSourceControlProvider private pull requests", () => {
       request: (input) => {
         requests.push({ method: input.method ?? "GET", path: input.path, body: input.body });
         return Effect.succeed(
-          JSON.stringify({
-            owner: "acme",
-            name: "web.private",
-            defaultBranch: null,
-            cloneUrl: "https://source.tanstack.com/@acme/web.private.git",
-          }),
+          JSON.stringify(
+            input.path.endsWith("/pulls")
+              ? { ...PULL, head: "acme:sec/fix", headRepo: "acme/web.private" }
+              : {
+                  owner: "acme",
+                  name: "web.private",
+                  defaultBranch: null,
+                  cloneUrl: "https://source.tanstack.com/@acme/web.private.git",
+                },
+          ),
         );
       },
       response: () => Effect.die("unexpected response read"),
@@ -235,7 +239,7 @@ describe("TanStackSourceSourceControlProvider private pull requests", () => {
         url: "https://source.tanstack.com/@acme/web.private.git",
         repository: "acme/web.private",
       });
-      yield* provider.createChangeRequest({
+      const created = yield* provider.createChangeRequest({
         cwd: "/repo",
         baseRefName: "main",
         headSelector: "sec/fix",
@@ -243,6 +247,7 @@ describe("TanStackSourceSourceControlProvider private pull requests", () => {
         bodyFile: "/tmp/body.md",
         private: true,
       });
+      assert.deepInclude(created, { number: 42, headRefName: "sec/fix" });
       assert.deepStrictEqual(requests, [
         { method: "POST", path: "/repos/acme/web/private-remote", body: undefined },
         {

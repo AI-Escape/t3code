@@ -476,6 +476,7 @@ function repositoryCloneUrls(
 const decodeViewerLogin = decodeJsonResult(Schema.Struct({ login: TrimmedNonEmptyString }));
 
 const decodeRestPullRequests = decodeJsonResult(Schema.Array(Schema.Unknown));
+const decodeCreatedPullRequest = decodeJsonResult(Schema.Unknown);
 const decodeRestPullRequest = Schema.decodeUnknownOption(
   Schema.Struct({
     number: Schema.Number,
@@ -575,6 +576,11 @@ function toPullRequestRecord(node: PullRequestNode): NormalizedGitHubPullRequest
     headRefName,
     updatedAt: Option.some(DateTime.toUtc(updatedAt.value)),
   });
+}
+
+function restPullRequestRecord(entry: unknown): NormalizedGitHubPullRequestRecord | null {
+  const node = Option.getOrNull(decodePullRequestNode(restPullRequestNode(entry)));
+  return node === null ? null : toPullRequestRecord(node);
 }
 
 export function pullRequestCheckoutBranchName(input: {
@@ -749,8 +755,7 @@ export const make = Effect.gen(function* () {
       }
       return decoded.success
         .flatMap((entry) => {
-          const node = Option.getOrNull(decodePullRequestNode(restPullRequestNode(entry)));
-          const record = node === null ? null : toPullRequestRecord(node);
+          const record = restPullRequestRecord(entry);
           return record === null ? [] : [record];
         })
         .filter((row) => input.state === "all" || row.state === input.state)
@@ -1257,7 +1262,7 @@ export const make = Effect.gen(function* () {
               failure("The pull request description could not be read.", cause),
             ),
           );
-        yield* asAccountOf(
+        const created = yield* asAccountOf(
           locator,
           rest(
             {
@@ -1279,6 +1284,11 @@ export const make = Effect.gen(function* () {
             repositoryUnreadable(locator),
           ),
         );
+        // The pull request is open by now, so an answer without its details is no failure.
+        const record = restPullRequestRecord(
+          Result.getOrUndefined(decodeCreatedPullRequest(created.body)),
+        );
+        return record === null ? undefined : toChangeRequest(record);
       },
       (effect, input) =>
         effect.pipe(

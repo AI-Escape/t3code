@@ -574,7 +574,24 @@ describe("GitHubSourceControlProvider writes", () => {
         rest: (input) =>
           Effect.sync(() => {
             requests.push(input);
-            return restResponse({ number: 1 }, 201);
+            return restResponse(
+              {
+                number: 9,
+                title: "Title",
+                html_url: "https://github.com/acme/web/pull/9",
+                state: "open",
+                merged_at: null,
+                closed_at: null,
+                updated_at: "2026-01-02T00:00:00Z",
+                base: { ref: "main", repo: { full_name: "acme/web" } },
+                head: {
+                  ref: "feature",
+                  sha: "f".repeat(40),
+                  repo: { name: "web", full_name: "me/web", owner: { login: "me", type: "User" } },
+                },
+              },
+              201,
+            );
           }),
       },
     });
@@ -583,13 +600,14 @@ describe("GitHubSourceControlProvider writes", () => {
       const bodyFile = yield* fs.makeTempFileScoped({ suffix: ".md" });
       yield* fs.writeFileString(bodyFile, "Body");
       const gh = yield* GitHubSourceControlProvider.make;
-      yield* gh.createChangeRequest({
+      const created = yield* gh.createChangeRequest({
         cwd: "/repo",
         baseRefName: "main",
         headSelector: "me:feature",
         title: "Title",
         bodyFile,
       });
+      assert.deepInclude(created, { number: 9, url: "https://github.com/acme/web/pull/9" });
       assert.strictEqual(requests[0]!.method, "POST");
       assert.strictEqual(requests[0]!.path, "repos/acme/web/pulls");
       assert.strictEqual(requests[0]!.allowReserve, true);

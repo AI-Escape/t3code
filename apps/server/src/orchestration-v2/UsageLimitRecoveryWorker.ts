@@ -2,14 +2,20 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import type { CommandId, OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type {
+  CommandId,
+  OrchestrationV2Command,
+  OrchestrationV2DomainEvent,
+} from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_INSTANCE_ID, claudeAccountsBlockedUntil } from "../t4/claudeAccounts.ts";
 import { CODEX_INSTANCE_ID, codexAccountsBlockedUntil } from "../t4/codexAccounts.ts";
+import { limitResumeOrder, oldestStopFirst, stoppedAtMs } from "../t4/limitResumeOrder.ts";
 import { isAccountHandOff, nextResumeSlotAt, takeResumeSlot } from "../t4/limitResumePace.ts";
+import * as T4Ledger from "../t4/T4Ledger.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -45,10 +51,23 @@ const recordFailedCommand = (failed: FailedCommands, id: CommandId, nowMs: numbe
   failed.set(id, { failures, retryAt: nowMs + waitMs });
 };
 
+/** A resume that can go out now, except one that goes to another free account: that is not paced. */
+const wantsResumeSlot = (
+  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+  command: OrchestrationV2Command | null,
+  nowMs: number,
+  failed: FailedCommands,
+): boolean =>
+  command?.type === "message.dispatch" &&
+  (failed.get(command.commandId)?.retryAt ?? 0) <= nowMs &&
+  blockedUntilMs(thread) <= nowMs &&
+  !isAccountHandOff(stoppedAtMs(thread), Date.parse(thread.usageLimitResetAt!));
+
 /**
- * t4 fork: one sweep's commands, oldest stop first. A resume takes a slot of the shared pace
- * (limitResumePace.ts) unless the thread goes to another free account; `paced` counts those held
- * for a later sweep. A command in `failed` waits for its retry time and takes no slot.
+ * t4 fork: one sweep's commands, in the given order (limitResumeOrder.ts). A resume takes a slot of
+ * the shared pace (limitResumePace.ts) unless the thread goes to another free account; `paced`
+ * counts those held for a later sweep. A command in `failed` waits for its retry time and takes no
+ * slot.
  */
 export function limitRecoveryCommands(
   candidates: ReadonlyArray<ProjectionStore.ProjectionLimitRecoveryCandidate>,
@@ -56,41 +75,34 @@ export function limitRecoveryCommands(
   nowMs: number,
   snooze = false,
   failed: FailedCommands = new Map(),
+  order = oldestStopFirst,
 ) {
-  const stoppedAtMs = (thread: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
-    DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt);
   let paced = 0;
   let blockedUntil = Infinity;
   let retryAt = Infinity;
   const produced = new Set<CommandId>();
-  const commands = candidates
-    .toSorted((left, right) => stoppedAtMs(left) - stoppedAtMs(right))
-    .flatMap((thread) => {
-      const command = limitRecoveryCommand(thread, autoResume, nowMs, snooze);
-      if (command === null) return [];
-      produced.add(command.commandId);
-      const waitUntil = failed.get(command.commandId)?.retryAt ?? 0;
-      if (waitUntil > nowMs) {
-        retryAt = Math.min(retryAt, waitUntil);
+  const commands = candidates.toSorted(order).flatMap((thread) => {
+    const command = limitRecoveryCommand(thread, autoResume, nowMs, snooze);
+    if (command === null) return [];
+    produced.add(command.commandId);
+    const waitUntil = failed.get(command.commandId)?.retryAt ?? 0;
+    if (waitUntil > nowMs) {
+      retryAt = Math.min(retryAt, waitUntil);
+      return [];
+    }
+    if (command.type === "message.dispatch") {
+      const availableAt = blockedUntilMs(thread);
+      if (availableAt > nowMs) {
+        blockedUntil = Math.min(blockedUntil, availableAt);
         return [];
       }
-      if (command.type === "message.dispatch") {
-        const availableAt = blockedUntilMs(thread);
-        if (availableAt > nowMs) {
-          blockedUntil = Math.min(blockedUntil, availableAt);
-          return [];
-        }
-      }
-      if (
-        command.type === "message.dispatch" &&
-        !isAccountHandOff(stoppedAtMs(thread), Date.parse(thread.usageLimitResetAt!)) &&
-        !takeResumeSlot(nowMs)
-      ) {
-        paced++;
-        return [];
-      }
-      return [{ thread, command }];
-    });
+    }
+    if (wantsResumeSlot(thread, command, nowMs, failed) && !takeResumeSlot(nowMs)) {
+      paced++;
+      return [];
+    }
+    return [{ thread, command }];
+  });
   for (const id of failed.keys()) if (!produced.has(id)) failed.delete(id);
   return { commands, paced, blockedUntil, retryAt };
 }
@@ -100,6 +112,7 @@ const makeSweep = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const ledger = yield* T4Ledger.T4Ledger;
   const due = DueHint.make();
   const failed: FailedCommands = new Map();
   yield* forkParked(
@@ -119,12 +132,37 @@ const makeSweep = Effect.gen(function* () {
       autoResume: preferences.autoResumeLimitedThreads,
       snooze: preferences.snoozeLimitedThreads,
     });
+    const { autoResumeLimitedThreads: autoResume, snoozeLimitedThreads: snooze } = preferences;
+    // t4 fork (AI-868): the order needs every open thread. Hundreds can be due for hours, so read
+    // them only when a slot is free and there is a choice.
+    const choosesNow =
+      nextResumeSlotAt(nowMs) <= nowMs &&
+      candidates.filter((thread) =>
+        wantsResumeSlot(
+          thread,
+          limitRecoveryCommand(thread, autoResume, nowMs, snooze),
+          nowMs,
+          failed,
+        ),
+      ).length > 1;
+    const order = choosesNow
+      ? yield* ledger.world({ location: "active", unsettledOnly: true }).pipe(
+          Effect.map((world) => limitResumeOrder(world, ledger.isReleaseManager)),
+          Effect.catchCause((cause) =>
+            Effect.as(
+              Effect.logWarning("orchestration-v2.limit-recovery.order-unavailable", { cause }),
+              oldestStopFirst,
+            ),
+          ),
+        )
+      : oldestStopFirst;
     const { commands, paced, blockedUntil, retryAt } = limitRecoveryCommands(
       candidates,
-      preferences.autoResumeLimitedThreads,
+      autoResume,
       nowMs,
-      preferences.snoozeLimitedThreads,
+      snooze,
       failed,
+      order,
     );
     for (const { thread, command } of commands) {
       yield* Effect.gen(function* () {

@@ -25,13 +25,17 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, type Tool } from "effect/ai";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
@@ -1453,6 +1457,162 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
       }),
     );
 
+    describe("when git or the host hangs (AI-865)", () => {
+      const args = { title: "Add tools", body: "Adds tools.", labels: ["tools"] };
+      const pullRequest = {
+        status: "created" as const,
+        url: "https://github.com/t3tools/t3code/pull/43",
+        number: 43,
+        baseBranch: "main",
+        headBranch: "tools",
+        title: args.title,
+      };
+      type Create = GitManager.GitManager["Service"]["createPullRequest"];
+      type Progress = Parameters<NonNullable<Parameters<Create>[0]["onProgress"]>>[0];
+      /** Comes as far as `steps`, then hangs as a stuck box does: interrupting it ends nothing. */
+      const hangsAfter =
+        (hung: Deferred.Deferred<void>, steps: ReadonlyArray<Progress>): Create =>
+        ({ onProgress }) =>
+          Effect.forEach(steps, (step) => onProgress?.(step) ?? Effect.void).pipe(
+            Effect.andThen(Deferred.succeed(hung, undefined)),
+            Effect.andThen(Effect.never),
+            Effect.uninterruptible,
+          );
+
+      it.effect("finds the PR of an unanswered create through the project's own checkout", () =>
+        Effect.gen(function* () {
+          const hung = yield* Deferred.make<void>();
+          const lookups: Array<string> = [];
+          const harness = yield* makeHarness({
+            thread: { ...makeThread([]), worktreePath: "/workspace/worktree" },
+            pullRequests: { linkStack: () => Effect.succeed(null) },
+            git: {
+              createPullRequest: hangsAfter(hung, [
+                {
+                  _tag: "asking",
+                  findOpen: (cwd) =>
+                    Effect.sync(() => {
+                      lookups.push(cwd);
+                      return lookups.length < 3
+                        ? null
+                        : { ...pullRequest, status: "opened_existing" };
+                    }),
+                },
+              ]),
+            },
+          });
+          const call = yield* Effect.forkChild(harness.call("pull_request_create", args));
+          yield* Deferred.await(hung);
+          yield* TestClock.adjust("2 minutes");
+          const result = yield* Fiber.join(call);
+          expect(result).toMatchObject({ number: 43, url: pullRequest.url });
+          expect(result.note).toContain("Not confirmed yet: its labels.");
+          expect(lookups).toEqual(Array(3).fill("/workspace/project"));
+          expect(yield* Ref.get(harness.commands)).toMatchObject([
+            { type: "thread.pull-request.link", number: 43 },
+          ]);
+        }),
+      );
+
+      it.effect.each([
+        [[{ _tag: "pushing" }], "No PR was opened. Pushing the branch took longer"],
+        [
+          [{ _tag: "pushed" }, { _tag: "asking", findOpen: () => Effect.succeed(null) }],
+          "Nobody knows yet whether it opened.",
+        ],
+      ] as const)("says within two minutes what is known after %j", ([steps, known]) =>
+        Effect.gen(function* () {
+          const hung = yield* Deferred.make<void>();
+          const harness = yield* makeHarness({
+            git: { createPullRequest: hangsAfter(hung, steps) },
+          });
+          const call = yield* Effect.forkChild(
+            Effect.flip(harness.call("pull_request_create", args)),
+          );
+          yield* Deferred.await(hung);
+          yield* TestClock.adjust("2 minutes");
+          expect((yield* Fiber.join(call)).message).toContain(known);
+        }),
+      );
+
+      it.effect("never sends the agent to push a private PR's branch itself", () =>
+        Effect.gen(function* () {
+          const hung = yield* Deferred.make<void>();
+          const harness = yield* makeHarness({
+            git: { createPullRequest: hangsAfter(hung, [{ _tag: "pushing" }]) },
+          });
+          const call = yield* Effect.forkChild(
+            Effect.flip(harness.call("pull_request_create", { ...args, private: true })),
+          );
+          yield* Deferred.await(hung);
+          yield* TestClock.adjust("2 minutes");
+          const { message } = yield* Fiber.join(call);
+          expect(message).toContain("Pushing the branch took longer");
+          expect(message).not.toContain("git push");
+        }),
+      );
+
+      it.effect("answers with the PR although what follows it hangs or fails", () =>
+        Effect.gen(function* () {
+          const hung = yield* Deferred.make<void>();
+          const harness = yield* makeHarness({
+            reject: () => "The thread is gone.",
+            pullRequests: { linkStack: () => Effect.uninterruptible(Effect.never) },
+            git: {
+              createPullRequest: hangsAfter(hung, [{ _tag: "opened", result: pullRequest }]),
+            },
+          });
+          const call = yield* Effect.forkChild(harness.call("pull_request_create", args));
+          yield* Deferred.await(hung);
+          yield* TestClock.adjust("10 seconds");
+          const result = yield* Fiber.join(call);
+          expect(result).toMatchObject({ number: 43, created: true });
+          expect(result.note).toContain("Not confirmed yet: its native stack, its labels.");
+          expect(result.note).toContain("could not be linked to this thread");
+        }),
+      );
+
+      it.effect("never calls a change failed that the host may have made", () =>
+        Effect.gen(function* () {
+          const hung = yield* Deferred.make<void>();
+          const comments: Array<string> = [];
+          const harness = yield* makeHarness({
+            thread: makeThread([makeLink(42, { source: "created" })]),
+            pullRequests: {
+              comment: ({ body }) =>
+                Effect.suspend(() => {
+                  comments.push(body);
+                  return body === "lost"
+                    ? Effect.fail(
+                        new PullRequestOperationError({
+                          operation: "comment",
+                          detail: "Could not reach GitHub.",
+                          cause: new Cause.TimeoutError(),
+                        }),
+                      )
+                    : Deferred.succeed(hung, undefined).pipe(
+                        Effect.andThen(Effect.never),
+                        Effect.uninterruptible,
+                      );
+                }),
+            },
+          });
+          const respond = (body: string) =>
+            Effect.flip(harness.call("pull_request_respond", { number: 42, body }));
+          expect((yield* respond("lost")).message).toContain(
+            "The host never answered: the comment",
+          );
+          const late = yield* Effect.forkChild(respond("late"));
+          yield* Deferred.await(hung);
+          yield* TestClock.adjust("90 seconds");
+          expect((yield* Fiber.join(late)).message).toContain(
+            "Sent, but never answered: the comment.",
+          );
+          expect(comments).toEqual(["lost", "late"]);
+        }),
+      );
+    });
+
     describe("pull_request_create and the repository's push hooks", () => {
       const opened = (title: string) => ({
         status: "created" as const,
@@ -1823,6 +1983,34 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
             "Push tools and run this repository's hook file .husky/pre-push (contents digest-1)?",
           ]);
           expect(git.attempts).toEqual([{ approvedDigest: null }, { approvedDigest: "digest-1" }]);
+        }),
+      );
+
+      it.effect("gives the push its full time however long the person took to approve it", () =>
+        Effect.gen(function* () {
+          const asked = yield* Deferred.make<void>();
+          const git = hooked(() => "digest-1");
+          const harness = yield* makeHarness({
+            thread: lowerThread(),
+            git: {
+              createPullRequest: (input) =>
+                git.createPullRequest(input).pipe(Effect.tap(() => Effect.sleep("80 seconds"))),
+            },
+          });
+          const call = yield* Effect.forkChild(
+            harness
+              .call("pull_request_create", args)
+              .pipe(
+                sessionClient(() =>
+                  Deferred.succeed(asked, undefined).pipe(
+                    Effect.andThen(Effect.sleep("20 minutes")),
+                  ),
+                ).provide,
+              ),
+          );
+          yield* Deferred.await(asked);
+          yield* TestClock.adjust("22 minutes");
+          expect(yield* Fiber.join(call)).toMatchObject({ number: 43, created: true });
         }),
       );
     });

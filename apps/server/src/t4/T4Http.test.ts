@@ -1192,6 +1192,7 @@ it.effect(
             world: () =>
               Effect.succeed({
                 threads: [claudeThread, codexThread],
+                byId: new Map(),
                 projects: [],
                 handoffs: [],
                 releaseManagers: new Map(),
@@ -1341,11 +1342,12 @@ const operatorServices = (
         world: () =>
           Effect.succeed({
             threads: world,
+            byId: new Map(world.map((thread) => [thread.id, thread])),
             projects: [],
             handoffs: [],
             releaseManagers: new Map(),
           } as never),
-        isReleaseManager: () => false,
+        isReleaseManager: (_world, thread) => thread.title.startsWith("Release manager"),
         facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
       }),
       Layer.mock(ThreadManagementService)(threads),
@@ -1390,6 +1392,68 @@ it.effect(
         threads: ReadonlyArray<{ threadId: string }>;
       };
       expect(body.threads.map((t) => t.threadId)).toEqual(["thread:quota-back"]);
+    }),
+);
+
+it.effect(
+  "POST /api/t4/resume-limited lists who the user waits on first, and in `order` every stopped thread (AI-868)",
+  () =>
+    Effect.gen(function* () {
+      const at = (hour: number) => DateTime.makeUnsafe(Date.UTC(2027, 0, 1, hour));
+      const limited = (
+        name: string,
+        stop: number,
+        word: number | null,
+        overrides: Partial<OrchestrationV2ThreadShell> = {},
+      ): OrchestrationV2ThreadShell => ({
+        ...antigravityLimited(`thread:${name}`, "2000-01-01T00:00:00.000Z"),
+        latestRunCompletedAt: at(stop),
+        latestUserAuthoredMessageAt: word === null ? null : at(word),
+        ...overrides,
+      });
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* operatorServices(
+        [
+          limited("no-word", 1, null),
+          limited("older-word", 2, 1),
+          limited("used-up", 3, 2, { usageLimitResetAt: "2099-01-01T00:00:00.000Z" }),
+          limited("other-failure", 4, 3, { lastErrorClass: "provider_error" }),
+          limited("newest-word", 6, 5),
+          limited("release-manager", 7, null, { title: "Release manager — shop" }),
+          limited("settled", 1, 6, { settledOverride: "settled" }),
+          limited("running", 1, 6, { status: "running" }),
+        ],
+        {},
+      );
+      const res = yield* Effect.promise(() =>
+        handler(
+          new Request("http://t4.local/api/t4/resume-limited", {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+            body: JSON.stringify({ dryRun: true }),
+          }),
+          Context.makeUnsafe(services.mapUnsafe),
+        ),
+      );
+      const body = (yield* Effect.promise(() => res.json())) as {
+        threads: ReadonlyArray<{ threadId: string }>;
+        order: ReadonlyArray<string>;
+      };
+      expect(body.threads.map((t) => t.threadId)).toEqual([
+        "thread:release-manager",
+        "thread:newest-word",
+        "thread:older-word",
+        "thread:no-word",
+      ]);
+      expect(body.order).toEqual([
+        "thread:release-manager",
+        "thread:newest-word",
+        "thread:other-failure",
+        "thread:used-up",
+        "thread:older-word",
+        "thread:no-word",
+      ]);
     }),
 );
 

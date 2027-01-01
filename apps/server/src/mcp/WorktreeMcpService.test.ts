@@ -22,7 +22,9 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -577,6 +579,111 @@ describe("t3_worktree_handoff", () => {
 
       expect(harness.dispatch).toHaveBeenCalledTimes(1);
       expect(harness.runForThread).toHaveBeenCalledTimes(1);
+    }),
+  );
+
+  it.effect("stops a handoff whose git hangs before anything was made (AI-865)", () =>
+    Effect.gen(function* () {
+      const hung = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        projectNewWorktreesStartFromOrigin: true,
+        git: {
+          fetchWorktreeBaseCommit: () =>
+            Deferred.succeed(hung, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.uninterruptible,
+            ),
+        },
+      });
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(runHandoff(harness, { branch: "feature/hung" })),
+      );
+      yield* Deferred.await(hung);
+      yield* TestClock.adjust("90 seconds");
+      expectTypedFailure(yield* Fiber.join(fiber), {
+        code: "operation_failed",
+        message: expect.stringContaining("Nothing was changed"),
+      });
+      expect(harness.createWorktree).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("answers while a slow worktree is made, and still hands the thread over", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const bound = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        dispatchGate: Deferred.succeed(bound, undefined),
+        git: {
+          createWorktree: () =>
+            Deferred.succeed(reached, undefined).pipe(
+              Effect.andThen(Deferred.await(gate)),
+              Effect.as({
+                worktree: { path: "/worktrees/project/feature/slow", refName: "feature/slow" },
+              }),
+            ),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* WorktreeMcpService.WorktreeMcpService;
+        const handoff = service.handoff(harness.scope, { branch: "feature/slow" }, null);
+        const fiber = yield* Effect.forkChild(Effect.exit(handoff));
+        yield* Deferred.await(reached);
+        yield* TestClock.adjust("90 seconds");
+        const goesOn = { code: "handoff_in_progress" };
+        expectTypedFailure(yield* Fiber.join(fiber), goesOn);
+        expectTypedFailure(yield* Effect.exit(handoff), goesOn);
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(bound);
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("reports a slow worktree that failed behind its answer, and tries again", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const failed = yield* Deferred.make<void>();
+      let attempts = 0;
+      const harness = makeHarness({
+        git: {
+          createWorktree: () =>
+            Effect.suspend(() => {
+              attempts += 1;
+              return attempts > 1
+                ? Effect.succeed({
+                    worktree: { path: "/worktrees/project/feature/slow", refName: "feature/slow" },
+                  })
+                : Deferred.succeed(reached, undefined).pipe(
+                    Effect.andThen(Deferred.await(gate)),
+                    Effect.andThen(Effect.die("The disk is full.")),
+                  );
+            }),
+        },
+      });
+      const failures = Logger.make(({ message }) => {
+        if (String(message).includes("failed after its call was answered")) {
+          Deferred.doneUnsafe(failed, Exit.void);
+        }
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* WorktreeMcpService.WorktreeMcpService;
+        const handoff = service.handoff(harness.scope, { branch: "feature/slow" }, null);
+        const fiber = yield* Effect.forkChild(Effect.exit(handoff));
+        yield* Deferred.await(reached);
+        yield* TestClock.adjust("90 seconds");
+        expectTypedFailure(yield* Fiber.join(fiber), { code: "handoff_in_progress" });
+        const progress = service.status(harness.scope).pipe(Effect.map((status) => status.handoff));
+        yield* TestClock.adjust("3 minutes");
+        expect(yield* progress).toContain("still being made, 3 minutes after");
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(failed);
+        expect(yield* progress).toContain("The disk is full.");
+        expect(yield* handoff).toMatchObject({ worktreePath: "/worktrees/project/feature/slow" });
+        expect(yield* progress).toBeUndefined();
+      }).pipe(Effect.provide([harness.layer, Logger.layer([failures])]));
     }),
   );
 

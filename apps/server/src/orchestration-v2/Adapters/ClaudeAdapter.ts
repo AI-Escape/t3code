@@ -233,6 +233,7 @@ import {
 import * as T4PlanBriefGate from "../../t4/planBriefGate.ts";
 import { awaitsOnItsOwn, isNonDaemonBackgroundTask } from "../../t4/autoAwait.ts";
 import * as T4ProviderActivity from "../../t4/providerActivity.ts";
+import { limitedT3Tool } from "../../t4/t3ToolTime.ts";
 import {
   claudeAutoCompactWindowFor,
   compactAtTokensFor,
@@ -2444,9 +2445,12 @@ export const makeClaudeQueryRunner = (
                   ? Effect.sync(descendants.work)
                   : Effect.void,
           ),
-          // t4 fork (AI-165): when the CLI last sent anything, for the stall guard.
+          // t4 fork (AI-165): when the CLI last sent anything, for the stall guard. Its 30 s
+          // heartbeat for a T3 tool says only that the tool has not answered (AI-865).
           Stream.tap((message) =>
-            T4ProviderActivity.touch(input.threadId, "received", message.type),
+            message.type === "tool_progress" && limitedT3Tool(message.tool_name) !== null
+              ? Effect.void
+              : T4ProviderActivity.touch(input.threadId, "received", message.type),
           ),
           Stream.tap((message) =>
             logProtocolEvent({

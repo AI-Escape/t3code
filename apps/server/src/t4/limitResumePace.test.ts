@@ -8,10 +8,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { limitRecoveryCommands } from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import type { ProjectionLimitRecoveryCandidate } from "../orchestration-v2/ProjectionStore.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { accountStateWritten } from "./accountStateFile.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
 import { markCodexAccountExhausted, resetCodexAccountState } from "./codexAccounts.ts";
+import { limitResumeOrder } from "./limitResumeOrder.ts";
 import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
+import type { T4World } from "./T4Ledger.ts";
 
 const MIN = 60_000;
 const RESET = Date.parse("2026-11-09T12:00:00.000Z");
@@ -169,5 +172,108 @@ describe("t4 limit resume pace", () => {
     expect(nextResumeSlotAt(3 * MIN, pace)).toBe(5 * MIN);
     expect(takeResumeSlot(5 * MIN, pace)).toBe(true);
     expect(nextResumeSlotAt(5 * MIN, pace)).toBe(6 * MIN);
+  });
+});
+
+// t4 fork (AI-868)
+describe("t4 limit resume order", () => {
+  const HOUR = 60 * MIN;
+  const ago = (hours: number) => DateTime.makeUnsafe(RESET - hours * HOUR);
+
+  /** Hours before the reset at which each thread stopped, and the user last wrote to it. */
+  const sessions: ReadonlyArray<{
+    readonly name: string;
+    readonly stop: number;
+    readonly word?: number;
+    readonly parent?: string;
+    readonly relation?: "fork" | "subagent";
+  }> = [
+    { name: "release-manager", stop: 1 },
+    { name: "release-manager-helper", stop: 2, parent: "release-manager" },
+    { name: "word-after-stop", stop: 3, word: 0.25 },
+    { name: "new-word", stop: 1, word: 1.5 },
+    { name: "new-word-helper", stop: 1.25, parent: "new-word" },
+    { name: "helper-of-helper", stop: 0.5, parent: "new-word-helper" },
+    { name: "old-word", stop: 4, word: 20 },
+    { name: "word-a-day-before-stop", stop: 5, word: 29.5 },
+    { name: "no-word", stop: 6 },
+    { name: "fork-of-new-word", stop: 7, parent: "new-word", relation: "fork" },
+    { name: "helper-of-settled", stop: 4.5, parent: "settled" },
+  ];
+  const shells = sessions.map(({ name, stop, word, parent, relation = "subagent" }) => {
+    const id = ThreadId.make(`thread:${name}`);
+    return {
+      ...liveThreadShell(id),
+      latestRunCompletedAt: ago(stop),
+      latestUserAuthoredMessageAt: word === undefined ? null : ago(word),
+      ...(parent === undefined
+        ? {}
+        : {
+            lineage: {
+              parentThreadId: ThreadId.make(`thread:${parent}`),
+              relationshipToParent: relation,
+              rootThreadId: ThreadId.make(`thread:${parent}`),
+            },
+          }),
+    };
+  });
+  const world: T4World = {
+    threads: shells,
+    byId: new Map(shells.map((shell) => [shell.id, shell])),
+    releaseManagers: new Set(["thread:release-manager"]),
+    open: [],
+    live: [],
+  };
+  const order = limitResumeOrder(world, ({ releaseManagers }, { id }) => releaseManagers.has(id));
+  const notInWorld = stopped("not-in-world", RESET - 3.5 * HOUR);
+  const expected = [
+    // A release manager and its helpers, oldest stop first.
+    "thread:release-manager-helper",
+    "thread:release-manager",
+    // The user's newest word first. A helper shares its session's place: oldest stop first there.
+    "thread:word-after-stop",
+    "thread:new-word-helper",
+    "thread:new-word",
+    "thread:helper-of-helper",
+    "thread:old-word",
+    // Oldest stop first. The world leaves settled threads out, so their helpers come here too.
+    "thread:fork-of-new-word",
+    "thread:no-word",
+    "thread:word-a-day-before-stop",
+    "thread:helper-of-settled",
+    "thread:not-in-world",
+  ];
+
+  it("puts release managers first, then the user's newest word, then the oldest stop", () => {
+    const threads = [notInWorld, ...shells];
+    expect(threads.toSorted(order).map(({ id }) => id)).toEqual(expected);
+    expect(
+      threads
+        .toReversed()
+        .toSorted(order)
+        .map(({ id }) => id),
+    ).toEqual(expected);
+  });
+
+  it("starts each thread once over the following slots, in that order", () => {
+    let waiting = [
+      notInWorld,
+      ...sessions.map(({ name, stop }) => stopped(name, RESET - stop * HOUR)),
+    ];
+    const batches = [0, 1, 2, 3, 4].map((slot) => {
+      const sweep = (at: number) =>
+        resumed(limitRecoveryCommands(waiting, true, at, false, new Map(), order));
+      const started = sweep(RESET + slot * 5 * MIN);
+      waiting = waiting.filter(({ id }) => !started.includes(id));
+      expect(sweep(RESET + slot * 5 * MIN + 5_000)).toEqual([]);
+      return started;
+    });
+    expect(batches).toEqual([
+      expected.slice(0, 3),
+      expected.slice(3, 6),
+      expected.slice(6, 9),
+      expected.slice(9),
+      [],
+    ]);
   });
 });
