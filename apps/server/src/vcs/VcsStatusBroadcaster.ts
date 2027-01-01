@@ -41,6 +41,7 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 // t4 fork (AI-770): keep background status polls non-waking for stopped/hibernated Session Boxes.
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
@@ -443,21 +444,35 @@ export const make = Effect.gen(function* () {
       },
     };
   };
-  const isSessionBoxPath = Effect.fn("VcsStatusBroadcaster.isSessionBoxPath")(function* (
+  const sessionBoxOfPath = Effect.fn("VcsStatusBroadcaster.sessionBoxOfPath")(function* (
     cwd: string,
   ) {
     const boxesOpt = yield* resolveSessionBoxes();
-    if (Option.isNone(boxesOpt)) return false;
+    if (Option.isNone(boxesOpt)) return null;
     const box = yield* boxesOpt.value.getBoxForPath(cwd);
-    return box !== null && box.state !== "terminated";
+    return box !== null && box.state !== "terminated" ? box : null;
   });
+  const withSessionBoxRefresh = SessionBoxGitReads.makeSessionBoxGitRefreshes();
+  /** t4 fork (AI-854): a `refresh` names work that ends, whose git reads share trips to the box. */
   const withSessionBoxBackgroundGit = <A, E, R>(
     cwd: string,
+    refresh: "local" | "opened" | "branch" | "remote" | "pullRequest" | "checkout" | null,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E, R> =>
-    Effect.flatMap(isSessionBoxPath(cwd), (isSessionBox) =>
-      isSessionBox ? Effect.provideService(effect, GitVcsDriver.BackgroundGitWork, true) : effect,
-    );
+    Effect.flatMap(sessionBoxOfPath(cwd), (box) => {
+      if (box === null) return effect;
+      const background = Effect.provideService(effect, GitVcsDriver.BackgroundGitWork, true);
+      if (refresh === null) return background;
+      return withSessionBoxRefresh(
+        {
+          cwd,
+          kind: refresh,
+          projectId: box.projectId,
+          branch: () => branches.get(cwd)?.refName ?? box.branch,
+        },
+        background,
+      );
+    });
   const changesPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<VcsStatusChange>(),
     (pubsub) => PubSub.shutdown(pubsub),
@@ -791,6 +806,8 @@ export const make = Effect.gen(function* () {
             return shared.local;
           }
           const startedAt = localRefreshRequests.get(cwd) ?? requestedAt;
+          // t4 fork (AI-854): callers up to here share this read, so nothing older may answer it.
+          (yield* SessionBoxGitReads.CurrentSessionBoxGitRefresh)?.forget();
           yield* workflow.invalidateLocalStatus(cwd);
           const observation = ++branchObservation;
           const read = yield* readLocalStatus(cwd);
@@ -808,6 +825,7 @@ export const make = Effect.gen(function* () {
     upstreamReads.delete(cwd);
     return yield* withSessionBoxBackgroundGit(
       cwd,
+      "local",
       Effect.gen(function* () {
         const local = yield* refreshLocalStatusCore(cwd);
         const cached = yield* getCachedStatus(cwd);
@@ -871,6 +889,8 @@ export const make = Effect.gen(function* () {
         ...(details?.branch === branch ? { statusDetails: details } : {}),
       },
     );
+    // t4 fork (AI-854): what was read before the lookup may be out of date by now.
+    (yield* SessionBoxGitReads.CurrentSessionBoxGitRefresh)?.forget();
     const latest = yield* getCachedStatus(cwd);
     // An overlapping turn refresh and fetch can both move divergence during the forge lookup.
     const refreshed =
@@ -966,6 +986,7 @@ export const make = Effect.gen(function* () {
   ) {
     return yield* withSessionBoxBackgroundGit(
       cwd,
+      "remote",
       withRemoteWriteLock(
         cwd,
         Effect.gen(function* () {
@@ -1070,7 +1091,11 @@ export const make = Effect.gen(function* () {
     yield* refreshLocalStatusCore(cwd).pipe(
       Effect.ensuring(Deferred.succeed(localDone, undefined)),
       Effect.andThen(
-        withSessionBoxBackgroundGit(cwd, refreshRemoteAndLocalTotals(cwd, rawCwd, null)),
+        withSessionBoxBackgroundGit(
+          cwd,
+          "checkout",
+          refreshRemoteAndLocalTotals(cwd, rawCwd, null),
+        ),
       ),
       Effect.ignoreCause({ log: true }),
       Effect.forkIn(broadcasterScope),
@@ -1083,6 +1108,7 @@ export const make = Effect.gen(function* () {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
       return yield* withSessionBoxBackgroundGit(
         cwd,
+        "pullRequest",
         withRemoteWriteLock(
           cwd,
           Effect.gen(function* () {
@@ -1625,7 +1651,11 @@ export const make = Effect.gen(function* () {
       return Effect.gen(function* () {
         const ready = yield* Deferred.make<void>();
         const watching = yield* Deferred.make<void>();
-        const fiber = yield* withSessionBoxBackgroundGit(cwd, watchHead(cwd, ready, watching)).pipe(
+        const fiber = yield* withSessionBoxBackgroundGit(
+          cwd,
+          null,
+          watchHead(cwd, ready, watching),
+        ).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("VCS HEAD watch failed", {
               cwdLength: cwd.length,
@@ -1695,6 +1725,7 @@ export const make = Effect.gen(function* () {
         // cached here or in GitManager may predate them.
         const loadedLocal = yield* withSessionBoxBackgroundGit(
           cwd,
+          "opened",
           getOrLoadLocalStatus(cwd, { reload: firstSubscriber }),
         );
         // Read the snapshot and the last published revision together: every earlier change is
@@ -1780,7 +1811,11 @@ export const make = Effect.gen(function* () {
         const cwd = yield* withFileSystem(normalizeCwd(input.cwd));
         const subscription = yield* PubSub.subscribe(branchChangesPubSub);
         yield* Effect.acquireRelease(retainHeadWatcher(cwd), () => releaseHeadWatcher(cwd));
-        const branch = yield* withSessionBoxBackgroundGit(cwd, refreshBranchStatusCore(cwd));
+        const branch = yield* withSessionBoxBackgroundGit(
+          cwd,
+          "branch",
+          refreshBranchStatusCore(cwd),
+        );
         const initial = { refName: branch.refName, isRepo: branch.isRepo };
         return withBoundedBacklog(
           Stream.fromSubscription(subscription).pipe(
