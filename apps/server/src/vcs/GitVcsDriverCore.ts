@@ -5835,6 +5835,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     });
 
+  const copyIndexFile = SessionBoxFileSystem.withCopyIndex(fileSystem).copyIndex;
+
   // A failed git commit rolls back its index lock. Staging into the real index beforehand needs
   // the same rollback, or a rejected commit replaces what the user had staged.
   const snapshotCommitIndex = Effect.fn("GitVcsDriver.commit.snapshotIndex")(
@@ -7129,7 +7131,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "-c",
         "splitIndex.sharedIndexExpire=never",
       ];
-      yield* SessionBoxFileSystem.withCopyIndex(fileSystem).copyIndex(indexPath, copyPath);
+      yield* copyIndexFile(indexPath, copyPath);
       yield* executeGit(
         "GitVcsDriver.review.expandIndexCopy",
         cwd,
