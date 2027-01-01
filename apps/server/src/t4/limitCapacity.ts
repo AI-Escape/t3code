@@ -1,16 +1,17 @@
 /**
  * t4 fork (AI-556): unified provider-capacity check for limit-stopped threads.
- * Shared across `POST /api/t4/resume-limited` (initial selection and mid-batch recheck)
- * and `T4ReleaseGuard` (suppressing follow-ups while a release manager is limit-stopped).
+ * Shared across `POST /api/t4/resume-limited` (initial selection and mid-batch recheck),
+ * `T4ReleaseGuard` (suppressing follow-ups while a release manager is limit-stopped) and
+ * `DelegateLaunches` (one used-up account does not hold delegated starts, AI-832).
  */
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadShell, ProviderInstanceId } from "@t3tools/contracts";
 
 import {
   CLAUDE_INSTANCE_ID,
-  everyClaudeAccountUsedUp,
+  claudeAccountsBlockedUntil,
   hasClaudeAccounts,
 } from "./claudeAccounts.ts";
-import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp, hasCodexAccounts } from "./codexAccounts.ts";
+import { CODEX_INSTANCE_ID, codexAccountsBlockedUntil, hasCodexAccounts } from "./codexAccounts.ts";
 
 export type LimitCapacityThread = Pick<
   OrchestrationV2ThreadShell,
@@ -27,6 +28,22 @@ export const limitStillOn = (
 };
 
 /**
+ * When the account pool behind `instanceId` can next run `model` (zero or a past time: now; any
+ * model when null), or undefined for an instance without a pool.
+ */
+export const accountPoolBlockedUntil = (
+  instanceId: ProviderInstanceId,
+  model: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): number | undefined => {
+  if (instanceId === CLAUDE_INSTANCE_ID && hasClaudeAccounts(env))
+    return claudeAccountsBlockedUntil(env, model);
+  if (instanceId === CODEX_INSTANCE_ID && hasCodexAccounts(env))
+    return codexAccountsBlockedUntil(env);
+  return undefined;
+};
+
+/**
  * Whether `thread`'s provider/model currently has no usable quota at `nowMs`.
  * Checks multi-account pools when configured, otherwise falls back to `usageLimitResetAt`.
  */
@@ -35,15 +52,10 @@ export const isThreadProviderBlocked = (
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean => {
-  if (thread.providerInstanceId === CLAUDE_INSTANCE_ID) {
-    return hasClaudeAccounts(env)
-      ? everyClaudeAccountUsedUp(nowMs, env, thread.modelSelection.model)
-      : limitStillOn(thread, nowMs);
-  }
-  if (thread.providerInstanceId === CODEX_INSTANCE_ID) {
-    return hasCodexAccounts(env)
-      ? everyCodexAccountUsedUp(nowMs, env)
-      : limitStillOn(thread, nowMs);
-  }
-  return limitStillOn(thread, nowMs);
+  const poolBlockedUntil = accountPoolBlockedUntil(
+    thread.providerInstanceId,
+    thread.modelSelection.model,
+    env,
+  );
+  return poolBlockedUntil === undefined ? limitStillOn(thread, nowMs) : poolBlockedUntil > nowMs;
 };

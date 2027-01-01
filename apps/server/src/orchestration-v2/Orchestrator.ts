@@ -283,7 +283,7 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { blocksLimitRecovery, limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -5863,19 +5863,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "The thread is settled. Un-settle it to resume at the reset.",
         });
       }
-      if (
-        !Number.isFinite(resetMs) ||
-        thread.archivedAt !== null ||
-        run?.id !== command.limitRecovery.runId ||
-        failure?.class !== "usage_limit" ||
-        failure.resetAt !== command.limitRecovery.resetAt ||
-        resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt) ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
-      ) {
+      // t4 fork (AI-832): an open message-mode question card does not refuse the set-up, and a
+      // refusal says which check failed.
+      const blocking = projection.runtimeRequests.find(blocksLimitRecovery);
+      const refusal = !Number.isFinite(resetMs)
+        ? "The reset time is not a valid time."
+        : thread.archivedAt !== null
+          ? "The thread is archived."
+          : run?.id !== command.limitRecovery.runId
+            ? "The thread's last run is no longer the one the limit stopped."
+            : failure?.class !== "usage_limit"
+              ? "The run did not stop at a usage limit."
+              : failure.resetAt !== command.limitRecovery.resetAt
+                ? "The limit now has another reset time."
+                : resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt)
+                  ? "The limit had already reset when the run stopped."
+                  : blocking !== undefined
+                    ? `The thread is waiting for an answer to an open ${blocking.kind === "user_input" ? "question" : "request"}.`
+                    : null;
+      if (refusal !== null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: "The provider limit changed before recovery could be configured.",
+          cause: `The provider limit changed before recovery could be configured. ${refusal}`,
         });
       }
     }
@@ -8610,11 +8620,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         // t4 fork (AI-561): message-mode question cards do not block resuming an interrupted/limited run.
-        projection.runtimeRequests.some(
-          (request) =>
-            request.status === "pending" &&
-            !(request.kind === "user_input" && request.responseCapability.type === "message"),
-        )
+        projection.runtimeRequests.some(blocksLimitRecovery)
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -8641,11 +8647,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
-        projection.runtimeRequests.some(
-          (request) =>
-            request.status === "pending" &&
-            !(request.kind === "user_input" && request.responseCapability.type === "message"),
-        ) ||
+        projection.runtimeRequests.some(blocksLimitRecovery) ||
         (projection.thread.snoozedUntil != null &&
           DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
       ) {
@@ -8662,7 +8664,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             recovery.requestId === command.usageLimitRecoveryRequestId &&
             recovery.runId === command.usageLimitContinuationOfRunId &&
             (projection.thread.providerInstanceId !== run?.providerInstanceId ||
-              projection.runtimeRequests.some((request) => request.status === "pending") ||
+              projection.runtimeRequests.some(blocksLimitRecovery) ||
               (projection.thread.snoozedUntil != null &&
                 DateTime.toEpochMillis(projection.thread.snoozedUntil) >
                   DateTime.toEpochMillis(now)))

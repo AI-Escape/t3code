@@ -26,6 +26,7 @@ import * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
 import type { EffectOutboxError } from "./EffectOutbox.ts";
 
 // A provider accepts a turn before it sends the first retry. Count recent launches
@@ -884,6 +885,18 @@ const make = Effect.gen(function* () {
         : timing.reset;
       const now = yield* Clock.currentTimeMillis;
       const restoring = "resetAt" in item;
+      const model = restoring ? item.model : context?.model;
+      // t4 fork (AI-832): t4 puts a pool of accounts behind one instance, so one used-up account
+      // does not hold it. Only a final limit with a reset marked an account used up; a 429 retry,
+      // which Claude also reports as a usage limit, stays pressure.
+      const poolBlockedUntil =
+        restoring ||
+        (item.status === "failed" &&
+          item.failure.class === "usage_limit" &&
+          item.failure.resetAt != null)
+          ? accountPoolBlockedUntil(instanceId, model)
+          : undefined;
+      if (poolBlockedUntil !== undefined && poolBlockedUntil <= now) return;
       const instance = restoring ? yield* instances.getInstance(instanceId) : undefined;
       // Claude can report a known account limit alongside an undated model limit.
       if (restoring && !item.resetAt && instance?.driverKind !== "claudeAgent") return;
@@ -895,7 +908,7 @@ const make = Effect.gen(function* () {
       const snapshots = providers ? yield* providers.getProviders : [];
       const { latest, sources } = yield* accountSnapshots(snapshots);
       const source = sources.get(instanceId) ?? (yield* accountKey(instanceId));
-      const key = launchKey(source.key, restoring ? item.model : context?.model);
+      const key = launchKey(source.key, model);
       const current = latest.get(key);
       const account = accountFor(key);
       for (const report of current ?? []) updateLogin(account, report);
@@ -912,6 +925,17 @@ const make = Effect.gen(function* () {
         loginChanged(source.provider.auth, auth)
       )
         return yield* signal;
+      // t4 fork (AI-832): no account has this model left (Fable's own weekly limit), but the pool
+      // still runs the others.
+      if (model && poolBlockedUntil && (accountPoolBlockedUntil(instanceId, null) ?? 0) <= now) {
+        account.modelResets.set(model, {
+          model,
+          reset: poolBlockedUntil,
+          at,
+          auth: restoring ? undefined : auth,
+        });
+        return yield* signal;
+      }
       if (!checkQuota && !modelCooldown) {
         limit(account, now, until);
         return yield* signal;
