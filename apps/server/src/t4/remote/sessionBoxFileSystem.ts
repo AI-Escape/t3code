@@ -141,7 +141,7 @@ rm ${options?.recursive ? "-r" : ""} -f -- ${shellQuote(path)} 2>&1`,
       run(
         "stat",
         path,
-        `${requireFile(path)}\nstat -L --printf '%Y %s %F' -- ${shellQuote(path)} 2>&1`,
+        `${requireFile(path)}\nLC_ALL=C stat -L --printf '%Y %s %F' -- ${shellQuote(path)} 2>&1`,
       ).pipe(
         Effect.map((stats) => {
           const [mtime = "0", size = "0", ...type] = stats.toString("utf8").split(" ");

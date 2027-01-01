@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- mock boxes with disks of their own, made with real git.
 /** t4 fork (AI-862): T3's own commits and pull requests for a session on a Session Box. */
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -25,6 +26,7 @@ import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegist
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
@@ -329,7 +331,7 @@ it.live("a pull request of a branch on a box never comes from the server's clone
   }).pipe(Effect.scoped),
 );
 
-it.live("a box that does not answer never looks like a folder without the file", () =>
+it.live("a box that does not answer fails a commit and never looks like an empty folder", () =>
   Effect.gen(function* () {
     const world = yield* makeBoxes(["healthy"]);
     const box = world.boxes[0]!;
@@ -345,6 +347,51 @@ it.live("a box that does not answer never looks like a folder without the file",
       assert.notEqual(silent.reason._tag, "NotFound");
       yield* files.exists(name).pipe(Effect.flip);
       assert.deepEqual(world.starts, []);
+
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      NodeFS.writeFileSync(NodePath.join(box.onBox, "new.txt"), "one\n");
+      const stage = { unverified: true, filePaths: ["new.txt"] };
+      const refused = yield* driver.commit(box.cwd, "Lost", "", { stage }).pipe(Effect.flip);
+      assert.notInclude(refused.detail, "no changes");
+      assert.equal(world.git(box.onBox, "log", "-1", "--format=%s"), "initial");
+    }).pipe(Effect.scoped, Effect.provide(world.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live("a commit on a box that is stopped halfway leaves no lock behind", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy"]);
+    const box = world.boxes[0]!;
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitDir = world.git(box.onBox, "rev-parse", "--absolute-git-dir");
+      const lock = NodePath.join(gitDir, "index.lock");
+      // Without `bin` in front it is the real git. It hangs where T3 itself holds git's lock.
+      const held = NodePath.join(world.tmp, "held");
+      NodeChildProcess.execFileSync("mkfifo", [held]);
+      writeProgram(
+        box.bin,
+        "git",
+        `PATH=\${PATH#*:}
+case "$GIT_INDEX_FILE" in *t3code-commit-index*)
+  if [ -e '${lock}' ]; then echo held >'${held}'; exec sleep 600; fi ;;
+esac
+exec git "$@"`,
+      );
+      // A hook that adds a file of its own makes T3 update the index under the lock.
+      const hooks = NodePath.join(world.git(box.onBox, "rev-parse", "--git-common-dir"), "hooks");
+      writeProgram(hooks, "pre-commit", "echo made > made.txt && git add made.txt");
+      NodeFS.writeFileSync(NodePath.join(box.onBox, "new.txt"), "one\n");
+      const stage = { unverified: true, filePaths: ["new.txt"] };
+      const commit = yield* driver
+        .commit(box.cwd, "Stopped", "", { stage })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.promise(() => NodeFS.promises.readFile(held));
+      assert.isTrue(NodeFS.existsSync(lock));
+      yield* Fiber.interrupt(commit);
+      const left = NodeFS.readdirSync(gitDir).filter((name) => /lock|t3code/.test(name));
+      assert.deepEqual(left, []);
     }).pipe(Effect.scoped, Effect.provide(world.layer));
   }).pipe(Effect.scoped),
 );

@@ -4,7 +4,6 @@
  * own, so a step that looks on the server's disk fails as in production.
  */
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, expect, it } from "@effect/vitest";
@@ -321,7 +320,7 @@ it.live("new files of a box count and show in its changes before they are added"
       // Folders of earlier runs go, and one that may be in use stays.
       const temp = (name: string, ageMinutes: number) => {
         const folder = NodeFS.mkdtempSync(
-          NodePath.join(NodeOS.tmpdir(), `t3code-review-index-${name}-`),
+          NodePath.join(box.onBox, "..", "..", "tmp", `t3code-review-index-${name}-`),
         );
         const at = Date.parse(NOW) / 1_000;
         if (ageMinutes > 0) NodeFS.utimesSync(folder, at, at);

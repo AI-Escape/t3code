@@ -479,6 +479,11 @@ export async function startMockSessionAgent(
         const boxEnv = Object.fromEntries(
           Object.entries(body.env ?? {}).map(([name, value]) => [name, onBox(value)]),
         );
+        // A box has a `/tmp` of its own: a file made in the server's is not there.
+        if (input.pathView !== undefined) {
+          boxEnv["TMPDIR"] = NodePath.join(state.fsRoot, "tmp");
+          NodeFS.mkdirSync(boxEnv["TMPDIR"], { recursive: true });
+        }
         if (input.binDir !== undefined) {
           boxEnv["PATH"] = `${input.binDir}:${process.env["PATH"] ?? ""}`;
         }
