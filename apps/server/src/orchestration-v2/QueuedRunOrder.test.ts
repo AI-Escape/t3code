@@ -1,7 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { cardAnswerQueuePosition, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 
 const at = (time: string) => DateTime.makeUnsafe(`2026-01-01T${time}Z`);
 const delegatedCompletion = {
@@ -109,6 +109,43 @@ describe("queued run delivery order", () => {
       "run:moved",
       "run:first",
     ]);
+  });
+
+  it("delivers card answers before every other kind, but not before a goal command", () => {
+    const queued = [
+      { id: "goal", text: "/goal clear", queuePosition: 1, time: "10:00:00" },
+      { id: "async-answer:card", text: "Carry on", queuePosition: 2, time: "10:05:00" },
+      { id: "older", text: "Older", queuePosition: 3, time: "09:00:00" },
+      { id: "completion", text: "Done", queuePosition: 4, time: "09:01:00", delegatedCompletion },
+      { id: "message:secret-request:token", text: "Saved", queuePosition: 1, time: "10:04:00" },
+      { id: "wake", text: "Updated", queuePosition: 2, time: "09:02:00" },
+    ];
+    const isNotification = (id: string) => id === "wake" || id.startsWith("message:secret-request");
+    const projection = {
+      messages: queued.map((message) => ({
+        ...message,
+        ...(isNotification(message.id) ? { notification } : {}),
+      })),
+      runs: queued.map(({ id, queuePosition, time }, index) => ({
+        id: `run:${id}`,
+        ordinal: index + 1,
+        queuePosition,
+        requestedAt: at(time),
+        status: "queued",
+        userMessageId: id,
+      })),
+    } as never;
+
+    expect(queuedRunsInDeliveryOrder(projection).map((run) => run.userMessageId)).toEqual([
+      "goal",
+      "message:secret-request:token",
+      "async-answer:card",
+      "older",
+      "completion",
+      "wake",
+    ]);
+    expect(cardAnswerQueuePosition(projection, {})).toBe(3);
+    expect(cardAnswerQueuePosition(projection, { notification } as never)).toBe(2);
   });
 
   it("keeps request order for a wake saved behind a later completion", () => {

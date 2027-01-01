@@ -2,7 +2,7 @@ import {
   type ChatAttachment,
   type CommandId,
   IsoDateTime,
-  type MessageId,
+  MessageId,
   type ModelSelection,
   type OrchestrationV2Command,
   type OrchestrationV2LinkedSender,
@@ -113,6 +113,8 @@ interface SendOptions {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly notification?: OrchestrationV2Notification;
   readonly explicitQueue?: true;
+  /** For a message that the server sends under an id of its own, such as a card's answer. */
+  readonly messageId?: string;
 }
 
 const dispatchMessage = (
@@ -129,7 +131,8 @@ const dispatchMessage = (
   type: "message.dispatch",
   commandId: ctx.nextCommandId(prefix),
   threadId,
-  messageId: ctx.nextMessageId(prefix),
+  messageId:
+    options.messageId === undefined ? ctx.nextMessageId(prefix) : MessageId.make(options.messageId),
   text,
   attachments: [...(options.attachments ?? [])],
   ...(options.modelSelection === undefined ? {} : { modelSelection: options.modelSelection }),

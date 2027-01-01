@@ -353,6 +353,25 @@ server, so every capture failed with "not a git repository".
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
 
+## A helper that a usage limit stops (AI-856)
+
+T3 resumes most limit stops within minutes, on another account. The parent was told `failed` one second
+after the stop and started the same work again, so both were paid for.
+
+- **The parent waits at most 5 minutes.** When T3 resumes the helper within that time, the task stays
+  open and the resumed run continues it: the parent gets one result. The wait has to end, because a
+  helper's task is the only word its parent gets.
+- **One rule says whether T3 resumes a thread** (`automaticLimitResume`), for the parent's wait, for
+  auto-settle and for the settlement sweep. A second answer to that question would leave a parent
+  waiting for a resume that another part of T3 does not plan.
+- **The timer is in memory; the wait is not.** It counts from the saved end of the run, so a restart
+  only sets the timer again. A resume that is called off (stopped, settled, automatic resume switched
+  off) writes no run update, so the orchestrator listens for those events while a helper is held.
+- **A longer stop is told at once, with T3's own resume time.** The provider's line ("resets Jan 2,
+  12pm") is the reset of one account, and a parent that read it planned around the wrong time.
+- **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
+  helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
+
 ## How T3 stops (AI-834)
 
 A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:
@@ -401,6 +420,21 @@ then held the release manager for 16 minutes, and no other owner heard that thei
   knows a failed box by that text.
 - **One owner does not hold up the others.** `deliverReleases` waits 20 seconds for each owner, then the
   send goes on in the background. It is the same send: the next pass leaves it alone until it ends.
+
+## The answer to a card is read next (AI-866)
+
+A card answer that could not be steered stood behind every older message. A release manager with 12 of
+them told the user three times that it waited for an answer it already had.
+
+- **`answerReceipts.ts` is the one place that knows which messages bring an answer**, by their ids: a
+  question's, one for a card closed meanwhile, a secret's, a link's, and each of them sent again after
+  Stop. A new kind of card needs its id there, or its answer is read last.
+- **It takes both the place and the order of delivery.** `queuePosition` says nothing between messages
+  and notifications, and the answer to a secret or link card is a notification.
+- **Answers keep their order, and a `/goal` that is first stays first.** It can have stopped a turn so
+  that nothing else runs under the old goal.
+- **A typed message keeps its place.** The session does not wait for it, and the composer shows the line
+  with "Send now" beside it.
 
 ## Connections of a Session Box (AI-831)
 

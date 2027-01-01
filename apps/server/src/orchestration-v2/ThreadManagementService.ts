@@ -632,6 +632,7 @@ export interface ThreadManagementServiceShape {
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
+  readonly helperLimitStop: Orchestrator.OrchestratorV2["Service"]["helperLimitStop"];
   readonly streamStoredEvents: Orchestrator.OrchestratorV2["Service"]["streamStoredEvents"];
   readonly streamStoredEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"];
   readonly streamDomainEvents: Orchestrator.OrchestratorV2["Service"]["streamDomainEvents"];
@@ -1448,8 +1449,14 @@ const make = Effect.gen(function* () {
         }
       }
       for (const run of laterRuns) {
-        if (run.restartContinuationOfRunId !== undefined) {
-          if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
+        // t4 fork (AI-856): a helper's automatic resume continues the run its usage limit stopped.
+        const continues =
+          run.restartContinuationOfRunId ??
+          (all.thread.lineage.relationshipToParent === "subagent"
+            ? run.usageLimitContinuationOfRunId
+            : undefined);
+        if (continues !== undefined) {
+          if (dropped.has(continues)) dropped.add(run.id);
           continue;
         }
         const own = messagesByRun.get(run.id) ?? [];
@@ -1496,7 +1503,9 @@ const make = Effect.gen(function* () {
           : (yield* Effect.forEach(
               records.runs.filter((run) => run.id === resultRun.id || runRanAfter(run, resultRun)),
               orchestrator.restartContinuationPending,
-            )).includes(true);
+            )).includes(true) ||
+            (yield* orchestrator.helperLimitStop(resultRun).pipe(Effect.mapError(loadError)))
+              ?.held === true;
       return { resultRun: pending ? undefined : resultRun, runs: records.runs };
     });
     const blockingQuestions = Effect.fnUntraced(function* (
@@ -1564,29 +1573,53 @@ const make = Effect.gen(function* () {
     const initial = yield* evaluate(runs);
     if (initial.settled) return settledResult(initial);
 
+    const parentThreadId = untilDelegatedWorkSettled
+      ? (yield* getProjectThreadRecords(input, [])).thread.lineage.parentThreadId
+      : null;
     // A declined continuation records no event, so its effect settling wakes
     // the wait too.
     const wait = Stream.merge(
       Stream.mergeAll(
-        (
-          [
-            "run.updated",
-            "thread.deleted",
-            ...(input.questionCursor === undefined ? [] : (["runtime-request.updated"] as const)),
-            ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
-            // What delegated work reads besides runs: tasks and their
-            // deliveries, and a provider thread's background tasks.
-            ...(untilDelegatedWorkSettled
-              ? (["subagent.updated", "provider-thread.updated"] as const)
-              : []),
-          ] as const
-        ).map((eventType) =>
-          orchestrator.streamStoredEventsFrom({
-            threadId: input.threadId,
-            afterSequence,
-            eventType,
-          }),
-        ),
+        [
+          ...(
+            [
+              "run.updated",
+              "thread.deleted",
+              ...(input.questionCursor === undefined ? [] : (["runtime-request.updated"] as const)),
+              ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
+              // What delegated work reads besides runs: tasks and their
+              // deliveries, and a provider thread's background tasks.
+              ...(untilDelegatedWorkSettled
+                ? (["subagent.updated", "provider-thread.updated"] as const)
+                : []),
+            ] as const
+          ).map((eventType) =>
+            orchestrator.streamStoredEventsFrom({
+              threadId: input.threadId,
+              afterSequence,
+              eventType,
+            }),
+          ),
+          // t4 fork (AI-856): a resume that never comes writes nothing to the helper, only to its
+          // parent's task.
+          ...(parentThreadId === null
+            ? []
+            : [
+                orchestrator
+                  .streamStoredEventsFrom({
+                    threadId: parentThreadId,
+                    afterSequence,
+                    eventType: "subagent.updated",
+                  })
+                  .pipe(
+                    Stream.filter(
+                      ({ event }) =>
+                        event.type === "subagent.updated" &&
+                        event.payload.childThreadId === input.threadId,
+                    ),
+                  ),
+              ]),
+        ],
         { concurrency: "unbounded" },
       ).pipe(
         Stream.mapError(loadError),
@@ -2493,6 +2526,7 @@ const make = Effect.gen(function* () {
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
     cancelDelegatedTask: orchestrator.cancelDelegatedTask,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
+    helperLimitStop: orchestrator.helperLimitStop,
     streamStoredEvents: orchestrator.streamStoredEvents,
     streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,
     streamDomainEvents: orchestrator.streamDomainEvents,
