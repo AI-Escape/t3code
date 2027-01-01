@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import { identity } from "effect/Function";
+import { constVoid, identity } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -102,7 +102,7 @@ const annotateAcquired = (
 const TransactionAcquire = Context.Reference<
   | {
       acquired?: Acquired;
-      beginError?: SqlError.SqlError;
+      beginError?: SqlError;
       ownerAtWaitStart: ConnectionOwner | undefined;
       restore: typeof Effect.interruptible | undefined;
     }
@@ -451,11 +451,11 @@ const workerClients = new WeakSet<Client.SqlClient>();
 // Worker connections send BEGIN with the transaction's first statement. This is separate from
 // executeUnprepared because a BEGIN that a caller wrote has to run when it is called.
 const deferredBegins = new WeakMap<
-  SqlConnection.Connection,
+  Connection,
   (
     sql: string,
-    onFailure: (error: SqlError.SqlError) => void,
-  ) => Effect.Effect<void, SqlError.SqlError>
+    onFailure: (error: SqlError) => void,
+  ) => Effect.Effect<void, SqlError>
 >();
 const AtomicWrite = Context.Reference<boolean>("@t3tools/shared/nodeSqliteClient/AtomicWrite", {
   defaultValue: () => false,
@@ -619,7 +619,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     // Send BEGIN and nested savepoints with the next statement; empty jobs need no worker round trip.
     let pendingBegin: string | undefined;
     const pendingSavepoints: string[] = [];
-    let onBeginFailure: (error: SqlError.SqlError) => void = Function.constVoid;
+    let onBeginFailure: (error: SqlError) => void = constVoid;
     // False outside a transaction and after one of its statements failed.
     let transactionIntact = false;
     let announce: (startup: WorkerStartup) => void = () => {};
@@ -1506,7 +1506,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         // SqlClient masks setup; acquisition must preserve the caller's interruptibility.
         const pending: {
           acquired?: Acquired;
-          beginError?: SqlError.SqlError;
+          beginError?: SqlError;
           ownerAtWaitStart: ConnectionOwner | undefined;
           restore: typeof Effect.interruptible | undefined;
         } = {
