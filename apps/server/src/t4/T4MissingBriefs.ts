@@ -61,13 +61,13 @@ export const sweep = Effect.gen(function* () {
     const key = cardKey(thread);
     if (!restsWithCard(thread, now) || judged.get(thread.id) === key) continue;
     const card = yield* readOpenCard(threads, thread);
-    // Without its turns an ask already answered can't be seen, and it would be asked every time.
-    if (card === undefined || card.runs.length === 0 || card.briefStatus === "pending") continue;
+    if (card === undefined || card.briefStatus === "pending") continue;
     const prefix = briefResumeMessagePrefix(card.requestId);
     const answeredAnAsk = card.runs.some(
       (run) => run.status === "completed" && run.userMessageId.startsWith(prefix),
     );
-    if (card.briefStatus === "ready" || answeredAnAsk) {
+    // Without its turns an ask already answered can't be seen, and it would be asked every time.
+    if (card.briefStatus === "ready" || answeredAnAsk || card.runs.length === 0) {
       judged.set(thread.id, key);
       continue;
     }

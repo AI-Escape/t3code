@@ -29,6 +29,9 @@ interface Turn {
   readonly endedMinutesAgo: number;
   readonly reply: string;
   readonly userMessageId?: string;
+  /** The reply was finished this long before the turn ended. */
+  readonly silentMinutes?: number;
+  readonly workAfterReply?: boolean;
 }
 
 /** A session whose first turn asked the question, with the turns given. */
@@ -70,7 +73,7 @@ const session = (
       role: "assistant",
       text: turn.reply,
       streaming: false,
-      createdAt: minutesAgo(turn.endedMinutesAgo),
+      createdAt: minutesAgo(turn.endedMinutesAgo + (turn.silentMinutes ?? 0)),
     })),
     runtimeRequests: [
       {
@@ -94,6 +97,15 @@ const session = (
         questions: [{ id: "q1", header: "Question", question: "Go live?", options: [] }],
         updatedAt: minutesAgo(180),
       },
+      ...turns.flatMap((turn, index) => {
+        const at = minutesAgo(turn.endedMinutesAgo + (turn.silentMinutes ?? 0));
+        const item = { runId: runId(index), status: "completed", completedAt: at, updatedAt: at };
+        const messageId = MessageId.make(`reply-${index}`);
+        return [
+          { ...item, type: "assistant_message", ordinal: 2, messageId, text: turn.reply },
+          ...(turn.workAfterReply ? [{ ...item, type: "command_execution", ordinal: 3 }] : []),
+        ];
+      }),
     ],
   };
   return { thread, records };
@@ -105,7 +117,10 @@ const answeredSibling: Turn = { status: "completed", endedMinutesAgo: 5, reply: 
 
 const sweep = Effect.fnUntraced(function* (
   { thread, records }: ReturnType<typeof session>,
-  failReads: boolean = false,
+  {
+    failReads = false,
+    beforeSending = thread,
+  }: { failReads?: boolean; beforeSending?: OrchestrationV2ThreadShell } = {},
 ) {
   const sent: Array<Parameters<T4Delivery.T4DeliveryShape["deliver"]>[0]> = [];
   yield* T4MissingBriefs.sweep.pipe(
@@ -127,11 +142,20 @@ const sweep = Effect.fnUntraced(function* (
         } as T4Delivery.T4DeliveryShape),
         Layer.succeed(ThreadManagementService.ThreadManagementService, {
           getShellSnapshot: () => Effect.succeed({ threads: [thread] }),
-          getThreadShell: () => Effect.succeed(thread),
-          getProjectThreadRecords: (_target: unknown, fields: ReadonlyArray<string>) =>
+          getThreadShell: () => Effect.succeed(beforeSending),
+          getProjectThreadRecords: (
+            _target: unknown,
+            fields: ReadonlyArray<string>,
+            filter?: { readonly turnItemTypes?: ReadonlyArray<string> },
+          ) =>
             failReads && fields.includes("messages")
               ? Effect.fail("busy")
-              : Effect.succeed(records),
+              : Effect.succeed({
+                  ...records,
+                  turnItems: records.turnItems.filter(
+                    ({ type }) => filter?.turnItemTypes?.includes(type) ?? true,
+                  ),
+                }),
         } as unknown as ThreadManagementService.ThreadManagementServiceShape),
       ),
     ),
@@ -178,13 +202,28 @@ it.effect("leaves every other session alone", () =>
         usageLimitResetAt: DateTime.formatIso(minutesAgo(-60)),
       }),
     };
+    const stalled: Turn = {
+      ...wrote,
+      status: "interrupted",
+      endedMinutesAgo: 60,
+      silentMinutes: 16,
+    };
+    expect(yield* sweep(session("missed-end", [stalled, answeredSibling]))).toEqual([]);
+    const noted = { ...stalled, workAfterReply: true };
+    expect(yield* sweep(session("noted", [noted, answeredSibling]))).toHaveLength(1);
+
+    const moved = session("moved", turns);
+    const beforeSending = { ...moved.thread, latestRunId: RunId.make("run:moved:3") };
+    expect(yield* sweep(moved, { beforeSending }), "woke up meanwhile").toEqual([]);
+
     for (const [why, quietSession] of Object.entries(quiet)) {
       expect(yield* sweep(quietSession), why).toEqual([]);
     }
     const unfiled = session("unfiled", turns);
     Object.assign(unfiled.records.turnItems[0]!, { runId: null });
     expect(yield* sweep(unfiled), "card without a turn").toEqual([]);
-    expect(yield* sweep(session("unread", turns), true), "could not be read").toEqual([]);
+    const unread = { failReads: true };
+    expect(yield* sweep(session("unread", turns), unread), "could not be read").toEqual([]);
     expect(yield* sweep(session("unread", turns)), "read a minute later").toHaveLength(1);
   }),
 );
