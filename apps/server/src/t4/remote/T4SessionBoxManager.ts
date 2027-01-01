@@ -719,6 +719,8 @@ const DEFAULT_HOME_PULL_BACKOFF_MS = 10 * 60_000;
 const MAX_HOME_PULL_BACKOFF_MS = 60 * 60_000;
 const STOPPED_HOME_PULL_CONCURRENCY = 4;
 const STOPPED_BOX_LOOKUP_INTERVAL_MS = 15 * 60_000;
+// AWS can still say "running" for some seconds after a stop, so a box is no ghost this soon.
+const JUST_STOPPED_MS = 2 * 60_000;
 // AI-844: each stop copies the box's files to this machine. The sweep and the queue share these.
 const STOP_CONCURRENCY = 8;
 // While sessions wait for a place, a box may stop after this long without work.
@@ -8295,6 +8297,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 }
                 if (ec2State !== "running" && ec2State !== "pending") {
                   if (ec2State === "stopped") awsSaidStoppedAtMs.set(fresh.boxId, nowMs);
+                  return { kind: "none" as const };
+                }
+                if (nowMs - Date.parse(fresh.stoppedAt ?? fresh.updatedAt) < JUST_STOPPED_MS) {
                   return { kind: "none" as const };
                 }
                 yield* Effect.logWarning(
