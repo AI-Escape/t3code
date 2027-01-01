@@ -27,6 +27,7 @@ import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observabil
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 // t4 fork (AI-770): route git commands on Session Box worktrees over `/proc/spawn` (`cgroup: "work"`).
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export interface VcsProcessInput {
@@ -584,13 +585,16 @@ export const make = Effect.gen(function* () {
   /**
    * t4 fork (AI-844): starts the Session Box that holds the folder before the command takes one of
    * the places below. A box can take minutes, and the saves of every other session share them.
+   * Returns the box, or null for a folder on this machine.
    */
   const wakeSessionBox = Effect.fnUntraced(function* (input: VcsProcessInput) {
     const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-    if (Option.isNone(boxesOpt)) return;
-    if ((yield* Background) || (yield* BackgroundGitWork) || (yield* RunningSessionBoxOnly)) return;
+    if (Option.isNone(boxesOpt)) return null;
     const box = yield* boxesOpt.value.getBoxForPath(input.cwd);
-    if (box === null || box.state === "terminated") return;
+    if (box === null || box.state === "terminated") return null;
+    if ((yield* Background) || (yield* BackgroundGitWork) || (yield* RunningSessionBoxOnly)) {
+      return box;
+    }
     yield* boxesOpt.value.ensureBoxReady(box.boxId, { touchActivity: false }).pipe(
       Effect.mapError(
         (cause) =>
@@ -603,15 +607,27 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
+    return box;
   });
 
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
-    yield* wakeSessionBox(input);
+    const sessionBox = yield* wakeSessionBox(input);
     // Even a background slot can block submit through a queued PR sweep's shared repository probe.
     if (input.command === "git" && (yield* CheckpointPreparation)) {
       return yield* runUnbounded(input);
     }
-    const bounded = vcsProcesses.withPermits(1)(runUnbounded(input));
+    const backgroundGit = input.command === "git" && (yield* BackgroundGitWork);
+    // t4 fork (AI-854): these places protect this machine, where the command of a box does not run.
+    const bounded =
+      sessionBox === null
+        ? vcsProcesses.withPermits(1)(runUnbounded(input))
+        : input.command === "git"
+          ? SessionBoxGitReads.inSessionBoxPlace(
+              sessionBox.boxId,
+              backgroundGit,
+              runUnbounded(input),
+            )
+          : runUnbounded(input);
     if (
       input.command === "git" &&
       input.operation === CHECKPOINT_CAPTURE_OPERATION &&
@@ -639,7 +655,7 @@ export const make = Effect.gen(function* () {
           ? runUnbounded(input)
           : nonGitProcesses.withPermits(1)(bounded);
     const keyed = input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
-    if (input.command === "git" && (yield* BackgroundGitWork))
+    if (backgroundGit && sessionBox === null)
       return yield* backgroundGitProcesses.withPermit(keyed);
     // Taken first, so a background call still waiting holds no keyed permit another call needs.
     return yield* background ? backgroundProcesses.withPermits(1)(keyed) : keyed;

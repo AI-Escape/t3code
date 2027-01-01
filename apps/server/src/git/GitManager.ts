@@ -100,6 +100,7 @@ import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { type GitManagerFailureReason, GitManagerServiceError } from "@t3tools/contracts";
 import { graphemePrefix } from "../utils/graphemePrefix.ts";
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isAliasOfUpstreamHead, isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
@@ -2671,6 +2672,11 @@ export const make = Effect.gen(function* () {
     Effect.flatMap(GitVcsDriver.BackgroundGitWork, (background) =>
       background ? branchPrLookups.withPermit(read) : read,
     );
+  /** t4 fork (AI-854): git reads of a Session Box load that box, so they take no permit here. */
+  const withLocalReadPermit = <A, E, R>(read: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(SessionBoxGitReads.CurrentSessionBoxGitRefresh, (refresh) =>
+      refresh === null ? withBackgroundPermit(read) : read,
+    );
   const findLatestPrForHeadContext = Effect.fn("findLatestPrForHeadContext")(function* (
     cwd: string,
     headContext: BranchHeadContext,
@@ -3829,7 +3835,7 @@ export const make = Effect.gen(function* () {
     }
     prLookupGitStateByKey.set(entryKey, { readAtMs, value });
     return value;
-  }, withBackgroundPermit);
+  }, withLocalReadPermit);
   const settledPrLookupByBranchKey = new Map<
     string,
     { readonly url: string; readonly fingerprint: string; readonly confirmedAtMs: number }

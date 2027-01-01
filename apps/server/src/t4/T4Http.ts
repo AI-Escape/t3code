@@ -19,6 +19,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ByteSize from "effect/ByteSize";
@@ -86,6 +87,7 @@ import {
   SUBMISSION_ID,
 } from "./answerReceipts.ts";
 import {
+  ACTIVE_RUN_STATUSES,
   answerRequiresReadyBrief,
   assembleQuestionBrief,
   briefContinuationRuns,
@@ -93,6 +95,7 @@ import {
   type BriefStatus,
   hasUiMedia,
   isUiCard,
+  postedQuestionCall,
   type QuestionMessage,
 } from "./questionBrief.ts";
 import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
@@ -569,6 +572,30 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
             Effect.orElseSucceed(() => []),
           );
   const asked = runs.find((run) => run.id === item.runId);
+  // AI-850: the question call itself, in whichever turn recorded it.
+  const callRef = open.nativeRequestRef;
+  const callId = callRef?.nativeId ?? null;
+  const callItems =
+    callRef === null || callId === null
+      ? []
+      : yield* threads
+          .getProjectThreadRecords(
+            { projectId: thread.projectId, threadId: thread.id },
+            ["turnItems"],
+            {
+              turnItemTypes: ["dynamic_tool"],
+              turnItemNodeIds: [
+                IdAllocator.derive.nodeFromProviderItem({
+                  driver: callRef.driver,
+                  nativeItemId: callId,
+                }),
+              ],
+            },
+          )
+          .pipe(
+            Effect.map((r) => r.turnItems),
+            Effect.orElseSucceed(() => []),
+          );
   const continuationRuns = briefContinuationRuns({
     runs,
     askedRunId: item.runId,
@@ -576,6 +603,7 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
     askedAt,
     requestItems,
     runtimeRequests,
+    dynamicTools: callItems,
   });
   const recentRunIds =
     asked === undefined
@@ -587,10 +615,15 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
           .sort((a, b) => a.ordinal - b.ordinal)
           .slice(0, 6)
           .map((run) => run.id);
-  const runIds = [...new Set([...continuationRuns.map((run) => run.id), ...recentRunIds])].slice(
-    0,
-    8,
-  );
+  const briefRunIds = [
+    ...new Set([...continuationRuns.map((run) => run.id), ...recentRunIds]),
+  ].slice(0, 8);
+  // Until the call's result is recorded, a waiting wake can still bring it, however far back it queues.
+  const waitingRunIds =
+    callId === null || postedQuestionCall(callItems, callId) !== undefined
+      ? []
+      : runs.filter((run) => ACTIVE_RUN_STATUSES.has(run.status)).map((run) => run.id);
+  const runIds = [...new Set([...briefRunIds, ...waitingRunIds])];
   const messages =
     runIds.length === 0
       ? []
@@ -607,6 +640,7 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
             Effect.orElseSucceed(() => []),
           );
   // AI-154 / AI-561: read send_to_user tool calls and provider error items for the asking + continuation runs.
+  // AI-850: and the reply items, for their order.
   const runItems =
     runIds.length === 0
       ? []
@@ -615,7 +649,7 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
             { projectId: thread.projectId, threadId: thread.id },
             ["turnItems"],
             {
-              turnItemTypes: ["dynamic_tool", "error"],
+              turnItemTypes: ["dynamic_tool", "error", "assistant_message"],
               turnItemRunIds: runIds,
             },
           )

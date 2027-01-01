@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
 import { VcsUnsupportedOperationError } from "@t3tools/contracts";
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
@@ -166,6 +167,9 @@ const make = Effect.gen(function* () {
       const key = detectionCacheKey(input.cwd, kind);
       const cached = yield* Cache.get(detectionCache, key);
       if (cached === null) return null;
+      // t4 fork (AI-854): looking for a box folder on this disk threw every answer away, so each
+      // question went to the box again, five a second on usa-rs.
+      if (yield* SessionBoxGitReads.isOnSessionBox(input.cwd)) return cached.handle;
       const disk = yield* readDiskState(input.cwd, cached.handle.repository);
       if (
         disk?.repositoryOnDisk &&
