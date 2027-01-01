@@ -2451,7 +2451,9 @@ exit 0
           expect(boot?.sharedHome?.[".aws/credentials"]).toBeUndefined();
 
           // Live Bitwarden refresh propagates via /secrets/sync when gen bumps.
-          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(activeAgent!.state.secretSyncs).toHaveLength(1);
+          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["gen"]).toBe("1\n");
           const rev2 = NodePath.join(secretsDir, ".rev-2", "files");
           NodeFS.mkdirSync(NodePath.join(rev2, "usa-rs"), { recursive: true });
           NodeFS.writeFileSync(NodePath.join(rev2, "usa-rs", ".env"), "APP_SECRET=rev2\n");
@@ -2461,12 +2463,12 @@ exit 0
           NodeFS.writeFileSync(NodePath.join(secretsDir, "env.sh"), "export REV=2\n");
           NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), "2\n");
           expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
-          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["gen"]).toBe("2\n");
-          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["env.sh"]).toBe("export REV=2\n");
-          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["files/usa-rs/.env"]).toBe(
+          expect(activeAgent!.state.secretSyncs[1]?.envFiles?.["gen"]).toBe("2\n");
+          expect(activeAgent!.state.secretSyncs[1]?.envFiles?.["env.sh"]).toBe("export REV=2\n");
+          expect(activeAgent!.state.secretSyncs[1]?.envFiles?.["files/usa-rs/.env"]).toBe(
             "APP_SECRET=rev2\n",
           );
-          expect(activeAgent!.state.secretSyncs[0]?.envFiles?.["client.token"]).toBeUndefined();
+          expect(activeAgent!.state.secretSyncs[1]?.envFiles?.["client.token"]).toBeUndefined();
 
           // Stop unregisters ports; wake re-registers preferred 12000-12001 with new IP before /bootstrap.
           expect(yield* mgr.stopBox(ready.box.boxId, { force: true })).toEqual({ ok: true });

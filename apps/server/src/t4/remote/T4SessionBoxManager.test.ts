@@ -492,8 +492,14 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
             });
           }
 
-          // Initialize credential watcher baseline.
-          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          // The first pass after a start sends the current login to both running boxes.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(2);
+          for (const agent of [agentA, agentB]) {
+            expect(agent.state.secretSyncs).toHaveLength(1);
+            expect(agent.state.secretSyncs[0]?.codexAccounts?.["fleet-1"]?.authJson).toBe(
+              initialAuth,
+            );
+          }
 
           // Box A sends strictly newer auth.json -> accepted and broadcast ONLY to Box B.
           const newerAuth = JSON.stringify({
@@ -510,9 +516,9 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           expect(NodeFS.readFileSync(NodePath.join(fleetHome, "auth.json"), "utf8")).toBe(
             newerAuth,
           );
-          expect(agentA.state.secretSyncs).toHaveLength(0);
-          expect(agentB.state.secretSyncs).toHaveLength(1);
-          expect(agentB.state.secretSyncs[0]?.codexAccounts?.["fleet-1"]?.authJson).toBe(newerAuth);
+          expect(agentA.state.secretSyncs).toHaveLength(1);
+          expect(agentB.state.secretSyncs).toHaveLength(2);
+          expect(agentB.state.secretSyncs[1]?.codexAccounts?.["fleet-1"]?.authJson).toBe(newerAuth);
 
           // Box B sends older auth.json -> rejected monotonically, zero broadcasts.
           const olderAuth = JSON.stringify({
@@ -2700,8 +2706,12 @@ if (op === "launch") {
             "ai-proxy-tok-v1",
           );
 
-          // Credential watcher broadcasts rotations and removals as envFiles["ai-proxy.token"].
-          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          // Credential watcher broadcasts the current token on its first pass, then rotations
+          // and removals, as envFiles["ai-proxy.token"].
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(agent.state.secretSyncs.at(-1)?.envFiles?.["ai-proxy.token"]).toBe(
+            "ai-proxy-tok-v1",
+          );
           NodeFS.writeFileSync(aiProxyTokenFile, "ai-proxy-tok-v2\n", { mode: 0o600 });
           expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
           expect(agent.state.secretSyncs.at(-1)?.envFiles?.["ai-proxy.token"]).toBe(
@@ -3562,10 +3572,11 @@ if (op === "launch") {
           // Generation key is written last so remote readers see consistent files first.
           expect(Object.keys(bootSecrets ?? {}).at(-1)).toBe("gen");
 
-          // Baseline poll initializes without broadcasting; unchanged gen does not broadcast.
+          // The first pass sends the current files; unchanged gen does not broadcast again.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
           expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
-          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
-          expect(agent.state.secretSyncs).toHaveLength(0);
+          expect(agent.state.secretSyncs).toHaveLength(1);
+          expect(agent.state.secretSyncs[0]?.envFiles).toEqual(bootSecrets);
 
           // Simulate Bitwarden refresh to rev 43: update files, remove certs/ca.pem, add new file, bump gen.
           const rev2Files = NodePath.join(secretsDir, ".rev-43", "files");
@@ -3589,8 +3600,8 @@ if (op === "launch") {
           NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), "43\n");
 
           expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
-          expect(agent.state.secretSyncs).toHaveLength(1);
-          const envFiles = agent.state.secretSyncs[0]?.envFiles;
+          expect(agent.state.secretSyncs).toHaveLength(2);
+          const envFiles = agent.state.secretSyncs[1]?.envFiles;
           expect(envFiles?.["gen"]).toBe("43\n");
           expect(envFiles?.["env.sh"]).toBe("export API_KEY='v2'\n");
           expect(envFiles?.["env.json"]).toBe('{"API_KEY":"v2"}');
@@ -3604,6 +3615,188 @@ if (op === "launch") {
           expect(Object.keys(envFiles ?? {}).at(-1)).toBe("gen");
 
           // Subsequent poll with unchanged gen is a no-op.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(agent.state.secretSyncs).toHaveLength(2);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "sends logins and secrets that changed while T3 was down to a box that stayed up (AI-826)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-stayed-up",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-stayed-up"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set("box-stayed-up", agent);
+
+        const secretsDir = NodePath.join(f.tmp, "run-t4-secrets");
+        const appEnv = NodePath.join(secretsDir, "files", "usa-rs", ".env");
+        const aiProxyTokenFile = NodePath.join(f.tmp, "ai-proxy.token");
+        const codexHome = NodePath.join(f.homeDir, ".codex");
+        NodeFS.mkdirSync(NodePath.dirname(appEnv), { recursive: true });
+        NodeFS.mkdirSync(codexHome, { recursive: true });
+        const codexLogin = (version: number) =>
+          JSON.stringify({
+            tokens: { access_token: `codex-v${version}` },
+            last_refresh: `2026-12-29T1${version}:00:00.000Z`,
+          });
+        const writeVersion = (version: number) => {
+          NodeFS.writeFileSync(aiProxyTokenFile, `key-v${version}\n`);
+          NodeFS.writeFileSync(NodePath.join(codexHome, "auth.json"), codexLogin(version));
+          NodeFS.writeFileSync(appEnv, `APP_SECRET=v${version}\n`);
+          NodeFS.writeFileSync(NodePath.join(secretsDir, "gen"), `${version}\n`);
+        };
+
+        const storeLayer = T4SessionBoxStore.layerWithOptions({
+          activeIndexPath: f.baseConfig.activeIndexPath,
+        }).pipe(Layer.provide(T4Sql.layerMemory));
+        const makeMgrLayer = () =>
+          T4SessionBoxManager.layerWithOptions({
+            config: () => f.baseConfig,
+            env: {
+              T4_SECRETS_DIR: secretsDir,
+              T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile,
+              T4_CODEX_SHARED_HOME: codexHome,
+              T4_CLIENT_DIR: NodePath.join(f.tmp, "missing-client"),
+              T4_DEFAULTS_DIR: NodePath.join(f.tmp, "missing-defaults"),
+            },
+            awsDriver: f.awsDriver,
+            previewProxyDriver: f.previewProxyDriver,
+            homeDir: f.homeDir,
+            healthPollIntervalMs: 25,
+            healthTimeoutMs: 5_000,
+          });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-stayed-up",
+              threadId: "t-stayed-up",
+              worktreePath: "/t3/worktrees/stayed-up",
+              state: "provisioning",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          writeVersion(1);
+          yield* Effect.gen(function* () {
+            const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+            yield* mgr.ensureBoxReady("box-stayed-up");
+            yield* mgr.pollCredentialChangesAndBroadcast();
+          }).pipe(Effect.provide(makeMgrLayer()));
+          expect(agent.state.bootstraps[0]?.secrets?.["ai-proxy.token"]).toBe("key-v1");
+          const syncsBeforeRestart = agent.state.secretSyncs.length;
+
+          writeVersion(2);
+
+          yield* Effect.gen(function* () {
+            const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+            expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+            expect(agent.state.secretSyncs).toHaveLength(syncsBeforeRestart + 1);
+            const sent = agent.state.secretSyncs.at(-1);
+            expect(sent?.envFiles?.["ai-proxy.token"]).toBe("key-v2");
+            expect(sent?.codexAccounts?.["main"]).toEqual({
+              authJson: codexLogin(2),
+              lastRefresh: "2026-12-29T12:00:00.000Z",
+            });
+            expect(sent?.envFiles?.["files/usa-rs/.env"]).toBe("APP_SECRET=v2\n");
+            expect(sent?.envFiles?.["gen"]).toBe("2\n");
+            expect(Object.keys(sent?.envFiles ?? {}).at(-1)).toBe("gen");
+
+            expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+            expect(agent.state.secretSyncs).toHaveLength(syncsBeforeRestart + 1);
+          }).pipe(Effect.provide(makeMgrLayer()));
+        }).pipe(Effect.provide(storeLayer));
+      }),
+  );
+
+  it.effect(
+    "keeps trying a running box that cannot be reached when T3 starts until it has the current key (AI-826)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-late-relay",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-late-relay"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const agentPort = Number.parseInt(new URL(agent.url).port, 10);
+        let reachable = false;
+        const relay = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockRelayConnectProxy({
+              onConnect: () =>
+                reachable
+                  ? { targetHost: "127.0.0.1", targetPort: agentPort }
+                  : { rejectStatusLine: "HTTP/1.1 502 Bad Gateway" },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const aiProxyTokenFile = NodePath.join(f.tmp, "ai-proxy.token");
+        NodeFS.writeFileSync(aiProxyTokenFile, "key-v2\n");
+
+        const layer = buildManagerLayer(f, {
+          config: { relayProxyUrl: relay.url },
+          env: { T4_AI_PROXY_TOKEN_FILE: aiProxyTokenFile },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-late-relay",
+              threadId: "t-late-relay",
+              worktreePath: "/t3/worktrees/late-relay",
+              instanceId: "i-late-relay",
+              privateIp: "172.31.10.20",
+              state: "running",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // Two misses also run the check that asks AWS about the box; it must stay queued.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+          expect(agent.state.secretSyncs).toHaveLength(0);
+
+          reachable = true;
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(1);
+          expect(agent.state.secretSyncs).toHaveLength(1);
+          expect(agent.state.secretSyncs[0]?.envFiles?.["ai-proxy.token"]).toBe("key-v2");
+
           expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
           expect(agent.state.secretSyncs).toHaveLength(1);
         }).pipe(Effect.provide(layer));
@@ -10219,6 +10412,9 @@ if (id === "i-camel") {
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
           const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
 
+          // First pass while no box is running: tok-v1 goes to nobody, so the counts below are tok-v2's.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+
           const snapPath = NodePath.join(f.tmp, "term-snap.tar.zst");
           const snapBytes = Buffer.from("verified-snap", "utf8");
           NodeFS.writeFileSync(snapPath, snapBytes);
@@ -10314,9 +10510,6 @@ if (id === "i-camel") {
               updatedAt: nowIso,
             }),
           );
-
-          // Baseline initializes digests without broadcasting.
-          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
 
           // Rotate ai-proxy.token -> Tick 1 delivers to 2 healthy boxes, records 1st failure on 4 unreachable boxes.
           NodeFS.writeFileSync(aiProxyTokenFile, "tok-v2\n", { mode: 0o600 });
@@ -10759,6 +10952,9 @@ if (id === "i-camel") {
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
           const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
 
+          // First pass while no box is running: tok-r1 goes to nobody, so part 4 counts only tok-r2's failures.
+          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
+
           const snapFile = NodePath.join(f.tmp, "flaky-snap.tar.zst");
           const snapData = Buffer.from("flaky-snap-payload", "utf8");
           NodeFS.writeFileSync(snapFile, snapData);
@@ -10989,7 +11185,6 @@ if (id === "i-camel") {
               updatedAt: nowIso,
             }),
           );
-          expect(yield* mgr.pollCredentialChangesAndBroadcast()).toBe(0);
           NodeFS.writeFileSync(aiProxyTokenFile, "tok-r2\n", { mode: 0o600 });
           yield* mgr.pollCredentialChangesAndBroadcast();
           yield* TestClock.adjust("15 seconds");
