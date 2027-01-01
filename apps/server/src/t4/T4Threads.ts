@@ -4,6 +4,7 @@
  * the behaviour contract.
  */
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
 export type T4ThreadState = "archived" | "running" | "waiting-you" | "settled" | "snoozed" | "idle";
@@ -68,10 +69,9 @@ export const hasBlockingRuntimeRequest = (t: {
   t.pendingRuntimeRequest.userOnly !== true;
 
 /**
- * Whether a thread has active work that must prevent a Session Box from idle-stopping
- * or marking a pre-stop snapshot clean (AI-770). Non-blocking message-mode cards
- * (`blocking === false`) and user-only cards (`userOnly === true`) wait on the user
- * after the turn ends and must not pin the box running.
+ * Whether a thread has work that must keep its Session Box up or mark a pre-stop snapshot stale
+ * (AI-770). Cards answered after the turn and pull request watches (AI-830) do not: nothing runs
+ * on the box meanwhile, and the answer or the watch's news starts it again.
  */
 export const isSessionBoxThreadActive = (
   t: Pick<
@@ -88,7 +88,7 @@ export const isSessionBoxThreadActive = (
   t.deletedAt === null &&
   (isRunning(t) ||
     hasBlockingRuntimeRequest(t) ||
-    (t.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (t.pendingBackgroundTasks ?? []).some((task) => !isPullRequestWatchTask(task)) ||
     (t.runningSubagentCount ?? 0) > 0);
 
 export const isSnoozed = (t: Pick<Shell, "snoozedUntil">, nowMs: number): boolean => {
