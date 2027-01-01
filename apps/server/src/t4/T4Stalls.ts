@@ -18,6 +18,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4ProviderActivity from "./providerActivity.ts";
+import { restartQuestionNote } from "./questionsAsMessages.ts";
 import * as T4Store from "./T4Store.ts";
 import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
 import { limitedT3Tool } from "./t3ToolTime.ts";
@@ -126,10 +127,13 @@ export function silentTurn(input: {
     : undefined;
 }
 
-export const stallNote = ({ minutes, hungT3Tools }: SilentTurn) =>
+export const stallNote = (
+  { minutes, hungT3Tools }: SilentTurn,
+  restarted: Parameters<typeof restartQuestionNote>[0],
+) =>
   `(Thread tools: your turn stalled - no output for ${minutes} minutes - and was restarted. Any ` +
-  "messages that arrived meanwhile are above in the conversation. Pick up where you were. If you " +
-  "had asked the user a question, it is still open: don't ask again, the answer comes as a message." +
+  "messages that arrived meanwhile are above in the conversation. Pick up where you were." +
+  restartQuestionNote(restarted) +
   (hungT3Tools.length === 0
     ? ""
     : ` These T3 tools never answered: ${hungT3Tools.join(", ")}. Each may still have done its ` +
@@ -302,12 +306,11 @@ export const sweep = Effect.gen(function* () {
       continue;
     }
     yield* Effect.sleep(Duration.seconds(2));
-    const fresh =
-      (yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null))) ?? thread;
+    const fresh = yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null));
     yield* delivery
       .deliver({
-        target: fresh,
-        text: stallNote(silent),
+        target: fresh ?? thread,
+        text: stallNote(silent, fresh),
         force: true,
         createdBy: "system",
         creationSource: "server",
