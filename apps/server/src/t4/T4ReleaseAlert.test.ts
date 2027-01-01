@@ -6,7 +6,9 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type OrchestrationV2Command,
   type OrchestrationV2ThreadShell,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -21,6 +23,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -31,6 +34,8 @@ import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import { readRmModelAnswer } from "./rmModelAnswer.ts";
+import { loadRmModels } from "./rmModels.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -112,10 +117,97 @@ const makeQueueRow = (
     updatedAt: "2026-12-19T11:00:00.000Z",
   }) as unknown as T4Store.T4ReleaseRow;
 
+const provider = (
+  driver: string,
+  now: number,
+  models: ReadonlyArray<readonly [slug: string, name: string]>,
+  windows: ReadonlyArray<{ usedPercent: number; resetsAt?: string; modelIds?: string[] }>,
+) =>
+  ({
+    instanceId: driver,
+    driver,
+    enabled: true,
+    installed: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+    models: models.map(([slug, name]) => ({
+      slug,
+      name,
+      capabilities: {
+        optionDescriptors: [
+          {
+            type: "select",
+            id: driver === "codex" ? "reasoningEffort" : "effort",
+            options: ["medium", "high"].map((id) => ({ id, label: id })),
+          },
+        ],
+      },
+    })),
+    usageLimits: {
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+      windows: windows.map((window, index) => ({
+        id: `w${index}`,
+        kind: "weekly",
+        label: "Weekly",
+        ...window,
+      })),
+    },
+  }) as unknown as ServerProvider;
+
+/** Opus is used up, Fable on top of it has its own limit, and Gemini does not report its quota. */
+const fixtureProviders = (now: number, resetIso: string, codexUsed = 20) => [
+  provider(
+    "claudeAgent",
+    now,
+    [
+      ["claude-opus-5-6", "Claude Opus 5.6"],
+      ["claude-fable-5-2", "Claude Fable 5.2"],
+    ],
+    [
+      { usedPercent: 100, resetsAt: resetIso, modelIds: ["claude-opus-5-6"] },
+      { usedPercent: 40, modelIds: ["claude-fable-5-2"] },
+    ],
+  ),
+  provider(
+    "codex",
+    now,
+    [
+      ["gpt-6.3-astra", "GPT-6.3-Astra"],
+      ["gpt-6.2-sol", "GPT-6.2-Sol"],
+      ["gpt-5.6-sol", "GPT-5.6-Sol"],
+    ],
+    [{ usedPercent: codexUsed, resetsAt: resetIso }],
+  ),
+  provider("antigravity", now, [["gemini-4-neon", "Gemini Neon"]], []),
+];
+
+const LAUNCH_PRESETS = {
+  ...T4Config.defaultT4ServerConfig,
+  launchPresets: {
+    claude: {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus-5-6",
+      options: [{ id: "effort", value: "high" }],
+    },
+    fable: {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-fable-5-2",
+      options: [{ id: "effort", value: "high" }],
+    },
+    codex: {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.3-astra",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    },
+    neon: { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
+  },
+};
+
 const makeEnvHarness = (
   opts: {
     initialRm?: Partial<OrchestrationV2ThreadShell>;
     queue?: ReadonlyArray<T4Store.T4ReleaseRow>;
+    providers?: () => ReadonlyArray<ServerProvider>;
   } = {},
 ) => {
   let rm = makeShell(opts.initialRm);
@@ -126,6 +218,8 @@ const makeEnvHarness = (
   ];
   const meta = new Map<string, string>();
   const delivered: Array<{ text: string; createdBy?: string | undefined }> = [];
+  const switches: Array<Extract<OrchestrationV2Command, { type: "thread.model-selection.set" }>> =
+    [];
 
   const world = () => ({
     threads: [rm, owner],
@@ -203,6 +297,17 @@ const makeEnvHarness = (
   });
 
   const threadsMock = Layer.mock(ThreadManagementService)({
+    dispatch: (command) =>
+      Effect.sync(() => {
+        if (command.type !== "thread.model-selection.set") throw new Error(command.type);
+        switches.push(command);
+        rm = {
+          ...rm,
+          providerInstanceId: command.modelSelection.instanceId,
+          modelSelection: command.modelSelection,
+        };
+        return { sequence: switches.length } as never;
+      }),
     getThreadShell: (id) => Effect.succeed(id === rm.id ? rm : id === owner.id ? owner : null),
     getShellSnapshot: () =>
       Effect.succeed({ threads: [rm, owner], archivedThreads: [], projects: [] } as never),
@@ -230,6 +335,10 @@ const makeEnvHarness = (
     deliveryMock,
     threadsMock,
     projectMock,
+    Layer.succeed(T4Config.T4ServerConfig, LAUNCH_PRESETS),
+    Layer.mock(ProviderRegistry)({
+      getProviders: Effect.sync(() => opts.providers?.() ?? []),
+    }),
     Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
     Layer.mock(ScheduledTasks.ScheduledTaskService)({
       list: () => Effect.succeed({ tasks: [] } as never),
@@ -246,10 +355,34 @@ const makeEnvHarness = (
     },
     meta,
     delivered,
+    switches,
     broken,
     baseLayer,
   };
 };
+
+const callerOf = Effect.fnUntraced(function* (
+  layer: ReturnType<typeof makeEnvHarness>["baseLayer"],
+) {
+  const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+  yield* Effect.addFinalizer(() => Effect.promise(dispose));
+  const services = Context.add(yield* Layer.build(layer), Clock.Clock, yield* Clock.Clock);
+  return (method: string, path: string, body?: unknown) =>
+    Effect.promise(async () => {
+      const res = await handler(
+        new Request(`http://t4.local${path}`, {
+          method,
+          headers: {
+            authorization: "Bearer fixture",
+            ...(body === undefined ? {} : { "content-type": "application/json" }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }),
+        Context.makeUnsafe(services.mapUnsafe),
+      );
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    });
+});
 
 describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
   it.effect(
@@ -296,7 +429,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
           const s15 = T4ReleaseAlert.parseBlockedState(
             h.meta.get(T4ReleaseAlert.rmAlertKey("t4-rm")),
           );
-          expect(s15?.requestId).toBe(`t4:rm-blocked:t4-rm:${BASE_MS}`);
+          expect(s15?.requestId).toBe(`t4:rm-blocked:v2:t4-rm:${BASE_MS}`);
           expect(s15?.openedAt).toBe(BASE_MS + 15 * MIN);
 
           // Advance 3 hours: T4ReleaseGuard must NEVER send "No progress for 2 hours" into the dead RM!
@@ -307,7 +440,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
             h.meta.get(T4ReleaseAlert.rmAlertKey("t4-rm")),
           );
           // Same single requestId (no duplicate cards).
-          expect(s3h?.requestId).toBe(`t4:rm-blocked:t4-rm:${BASE_MS}`);
+          expect(s3h?.requestId).toBe(`t4:rm-blocked:v2:t4-rm:${BASE_MS}`);
 
           // RM recovers (runs >30s cleanly) -> alert auto-clears!
           h.setRm({
@@ -390,24 +523,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
           }),
         );
 
-        const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
-        yield* Effect.addFinalizer(() => Effect.promise(dispose));
-        const services = yield* Layer.build(h.baseLayer);
-        const call = (method: string, path: string, body?: unknown) =>
-          Effect.promise(async () => {
-            const res = await handler(
-              new Request(`http://t4.local${path}`, {
-                method,
-                headers: {
-                  authorization: "Bearer fixture",
-                  ...(body === undefined ? {} : { "content-type": "application/json" }),
-                },
-                ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-              }),
-              Context.makeUnsafe(services.mapUnsafe),
-            );
-            return { status: res.status, body: (await res.json()) as Record<string, unknown> };
-          });
+        const call = yield* callerOf(h.baseLayer);
 
         // 1. GET /api/t4/pending surfaces the card.
         const pendingRes = yield* call("GET", "/api/t4/pending");
@@ -427,7 +543,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         expect(qRes.status).toBe(200);
         expect(qRes.body.responseMode).toBe("message");
         expect((qRes.body.brief as { text: string }).text).toContain("#7146");
-        expect((qRes.body.brief as { text: string }).text).toContain("Model");
+        expect((qRes.body.brief as { text: string }).text).toContain("type another model's name");
 
         // 3. Answering "Wait until ..." acknowledges quietly without dispatching a failing turn.
         const firstOptions = pending[0]?.options;
@@ -734,5 +850,243 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
           }
         }).pipe(Effect.provide(fullLayer));
       }),
+  );
+
+  const OPUS = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-opus-5-6",
+    options: [{ id: "effort", value: "high" }],
+  };
+  const stoppedOnOpus = (resetIso: string): Partial<OrchestrationV2ThreadShell> => ({
+    providerInstanceId: OPUS.instanceId,
+    modelSelection: OPUS,
+    status: "failed",
+    activeRunId: null,
+    lastErrorClass: "usage_limit",
+    usageLimitResetAt: resetIso,
+  });
+
+  it.effect("an answer moves the stopped release manager, or asks again and keeps the note", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_MS);
+      let codexUsed = 20;
+      const h = makeEnvHarness({
+        initialRm: stoppedOnOpus(RESET_ISO),
+        providers: () => fixtureProviders(BASE_MS, RESET_ISO, codexUsed),
+      });
+      const sweep = T4ReleaseGuard.sweep.pipe(Effect.provide(h.baseLayer));
+      const call = yield* callerOf(h.baseLayer);
+      const card = call("GET", "/api/t4/pending").pipe(
+        Effect.map(({ body }) => (body.pending as ReadonlyArray<Record<string, unknown>>)[0]),
+      );
+      const answer = (body: Record<string, unknown>) =>
+        call("POST", "/api/t4/threads/t4-rm/answer", body);
+      let submission = 0;
+      const nextSubmission = () => `submission-${++submission}`;
+      const wait = "Wait until 1:46 PM PT (Recommended)";
+      const ok = { status: 200, body: { ok: true } };
+
+      yield* sweep;
+      yield* TestClock.adjust(15 * MIN);
+      yield* sweep;
+      const first = yield* card;
+      // Only the usual models with known quota left: not Opus (used up), Neon (unknown) or Sol.
+      expect(first?.options).toEqual([
+        wait,
+        "Switch to Fable 5.2, high",
+        "Switch to GPT-6.3 Astra, high",
+        "Retry now",
+      ]);
+
+      // None of these asks for one model it could move to now.
+      codexUsed = 100;
+      let requestId = String(first?.requestId);
+      const keepsOpen = Effect.fnUntraced(function* (
+        body: Record<string, unknown>,
+        reason: string,
+      ) {
+        const sent = { requestId, ...body, submissionId: nextSubmission() };
+        expect(yield* answer(sent)).toEqual(ok);
+        const again = yield* card;
+        expect(again?.title).toContain(reason);
+        expect(again?.requestId).toMatch(/^t4:rm-blocked:v2:/);
+        expect(again?.requestId).not.toBe(requestId);
+        expect(yield* answer(sent)).toEqual({ status: 200, body: { ok: true, replayed: true } });
+        expect((yield* card)?.requestId).toBe(again?.requestId);
+        requestId = String(again?.requestId);
+      });
+      yield* keepsOpen({ answer: "Retry now" }, "Opus 5.6 is used up until 1:46 PM PT.");
+      yield* keepsOpen(
+        { answer: "Switch to sol" },
+        "GPT-6.2 Sol is used up until 1:46 PM PT. Nothing was switched.",
+      );
+      yield* keepsOpen({ answers: { "question-1": `${wait}\n\nShip #7147 first.` } }, "saved");
+      yield* keepsOpen(
+        { answer: "Should we switch to Fable?" },
+        "not clearly a switch to one model",
+      );
+      codexUsed = 20;
+      const staleId = String(first?.requestId);
+      expect(yield* answer({ requestId: staleId, answer: "Switch to Fable 5.2, high" })).toEqual(
+        ok,
+      );
+      expect((yield* card)?.title).toContain("Your answer came after this question had changed");
+      requestId = String((yield* card)?.requestId);
+      expect(h.switches).toEqual([]);
+      expect(h.delivered).toEqual([]);
+
+      // The preselected Wait does not beat a command typed below it.
+      h.broken.deliver = true;
+      const switchToSol = {
+        requestId,
+        answers: { "question-1": `${wait}\n\nSwitch to sol. Then ship #7146.` },
+        submissionId: nextSubmission(),
+      };
+      expect((yield* answer(switchToSol)).status).toBe(503);
+      h.broken.deliver = false;
+      expect(yield* answer(switchToSol)).toEqual(ok);
+      expect(h.switches.at(-1)).toMatchObject({
+        moveQueued: true,
+        modelSelection: {
+          instanceId: "codex",
+          model: "gpt-6.2-sol",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      // One message: an instruction saved earlier is not read after the releases went on.
+      expect(h.delivered.map(({ text }) => text)).toEqual([
+        expect.stringMatching(
+          /^You were switched to GPT-6\.2 Sol, high [^]*Then ship #7146\.[^]*Ship #7147 first\.[^]*Should we switch to Fable\?$/,
+        ),
+      ]);
+      expect(yield* card).toBeUndefined();
+
+      // The dashboard's own model list, on the next stop.
+      h.delivered.length = 0;
+      h.setRm(stoppedOnOpus(RESET_ISO));
+      yield* sweep;
+      yield* TestClock.adjust(15 * MIN);
+      yield* sweep;
+      requestId = String((yield* card)?.requestId);
+      const note = { requestId, answer: "Hold #7146.", submissionId: nextSubmission() };
+      expect(yield* answer(note)).toEqual(ok);
+      expect(
+        yield* answer({
+          requestId: String((yield* card)?.requestId),
+          answer: wait,
+          submissionId: nextSubmission(),
+        }),
+      ).toEqual(ok);
+      yield* sweep;
+      expect(h.delivered).toEqual([]);
+      // Its quota came back: the saved note arrives once.
+      h.setRm({ status: "completed", lastErrorClass: null, usageLimitResetAt: null });
+      yield* sweep;
+      yield* sweep;
+      expect(h.delivered.filter(({ text }) => text.includes("Hold #7146."))).toHaveLength(1);
+
+      h.setRm(stoppedOnOpus(RESET_ISO));
+      yield* sweep;
+      yield* TestClock.adjust(15 * MIN);
+      yield* sweep;
+      const picked = {
+        requestId: String((yield* card)?.requestId),
+        answer: "Switch to Fable 5.2, high",
+        rmModel: { model: "claude-fable-5-2", effort: "medium" },
+        submissionId: nextSubmission(),
+      };
+      expect(yield* answer(picked)).toEqual(ok);
+      expect(h.switches.at(-1)?.modelSelection).toEqual({
+        instanceId: "claudeAgent",
+        model: "claude-fable-5-2",
+        options: [{ id: "effort", value: "medium" }],
+      });
+      expect(h.delivered.at(-1)?.text).toContain("Fable 5.2, medium");
+
+      // After an error the old model could run, but nobody asked for it.
+      h.delivered.length = 0;
+      h.setRm({
+        ...stoppedOnOpus(RESET_ISO),
+        lastErrorClass: "provider_error",
+        usageLimitResetAt: null,
+      });
+      yield* sweep;
+      yield* TestClock.adjust(15 * MIN);
+      yield* sweep;
+      requestId = String((yield* card)?.requestId);
+      yield* keepsOpen(
+        { answers: { "question-1": "Retry now (Recommended)\n\nCan you switch to Fable?" } },
+        "not clearly a switch to one model",
+      );
+      yield* sweep;
+      expect(h.delivered).toEqual([]);
+      const pickedWithNote = {
+        requestId,
+        answer: "Switch to Fable 5.2, high\n\nShip #7146 first. If it fails, tell me.",
+        submissionId: nextSubmission(),
+      };
+      expect(yield* answer(pickedWithNote)).toEqual(ok);
+      expect(h.delivered.map(({ text }) => text)).toEqual([
+        expect.stringMatching(/switched to Fable 5\.2, high[^]*If it fails, tell me\.[^]*Can you/),
+      ]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("reads a switch only from one clear command", () =>
+    Effect.gen(function* () {
+      const models = yield* loadRmModels({
+        projectId: ProjectId.make("proj-1"),
+        current: "claude-opus-5-6",
+        env: {},
+      }).pipe(
+        Effect.provide(
+          Layer.mock(ProviderRegistry)({
+            getProviders: Effect.succeed(fixtureProviders(0, RESET_ISO)),
+          }),
+        ),
+      );
+      const read = (text: string) => {
+        const answer = readRmModelAnswer({ text, models });
+        return [answer.kind === "pick" ? answer.pick.label : answer.kind, answer.note];
+      };
+      const sol = "GPT-6.2 Sol, high";
+      const askFirst =
+        "Before I answer your question, I need more context:\n\nWhy did it stop?\nSwitch to sol\n\nReply to this in plain words; your question stays open, so don't ask it again.";
+      for (const [text, kind, note] of [
+        ["Switch to sol", sol, ""],
+        ["switch to gpt-6.2 sol, high", sol, ""],
+        ["Please switch it to Sol now.", sol, ""],
+        ["No, use Codex Sol on medium", "GPT-6.2 Sol, medium", ""],
+        ["Switch to GPT-5.6 Sol", "GPT-5.6 Sol, high", ""],
+        ["Switch to Fable 5.2, high", "Fable 5.2, high", ""],
+        ["Neon 4", "Neon 4, high", ""],
+        ["Switch to sol.\n\nDon't ship #12 yet.", sol, "Don't ship #12 yet."],
+        ["Switch to sonnet", "refused", ""],
+        ["Switch to Opus 4.1", "refused", ""],
+        ["Switch to sol, max", "refused", ""],
+        ["Switch to sol. Switch to astra.", "refused", ""],
+        ["Switch to sol\nOnly ship #12.", sol, "Only ship #12."],
+        ...["If #12 fails, tell me.", "Ship the Opus pricing switch last."].map(
+          (below) => [`Switch to Fable 5.2, high\n\n${below}`, "Fable 5.2, high", below] as const,
+        ),
+        ["Switch to Fable 5.2, high\n\nSwitch to sol", "refused", ""],
+        ["If #12 fails, tell me.", "none", "If #12 fails, tell me."],
+        [askFirst, "none", askFirst],
+        ...[
+          "Don't switch to sol",
+          "no switch to sol",
+          "Should I switch to sol?",
+          "Switch to sol or astra",
+          "Switch to sol if it has quota",
+          "Switch to sol. Actually, wait.",
+          "Max said: switch to sol",
+          'The log says "Switch to sol"\nSwitch to Fable? Not yet',
+          "> Switch to sol\nWhy was this refused for Sol?",
+          "The Sol PR #12 goes first",
+        ].map((unclear) => [unclear, "unclear", unclear] as const),
+      ] as const) {
+        expect([text, ...read(text)]).toEqual([text, kind, note]);
+      }
+    }),
   );
 });

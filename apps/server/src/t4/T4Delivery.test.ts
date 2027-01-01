@@ -9,6 +9,7 @@ import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
+import { restartsReleaseManager } from "./answerReceipts.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
@@ -230,12 +231,13 @@ describe("question notes", () => {
     requestId,
     questions: [{ question, header: "" }],
   });
+  const stopped = { ...running, id: ThreadId.make("t4-stopped"), status: "failed" } as const;
   const texts: Array<string> = [];
   const layer = T4Delivery.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: () => Effect.succeed(waiting),
+          getThreadShell: (id) => Effect.succeed(id === stopped.id ? stopped : waiting),
           getProjectThreadRecords: () =>
             Effect.succeed({
               runtimeRequests: [request("req-card", "message"), request("req-live", "live")],
@@ -250,7 +252,13 @@ describe("question notes", () => {
               return { delivery: "started" } as never;
             }),
         }),
-        Layer.mock(T4Store.T4Store)({ addNotice: () => Effect.void }),
+        Layer.mock(T4Store.T4Store)({
+          addNotice: () => Effect.void,
+          metaValues: () =>
+            Effect.succeed(
+              new Map([["rm-alert:t4-stopped", '{"notes":["Hold #42 until Monday."]}']]),
+            ),
+        }),
         NodeCrypto.layer,
       ),
     ),
@@ -265,6 +273,24 @@ describe("question notes", () => {
       assert.include(texts[0]!, UNANSWERED_QUESTION_NOTE(["Ship it?"]));
       assert.notInclude(texts[0]!, "Anything to tune");
       assert.notInclude(texts[0]!, "still open");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a message that starts a stopped release manager brings the saved note (AI-871)", () =>
+    Effect.gen(function* () {
+      texts.length = 0;
+      const delivery = yield* T4Delivery.T4Delivery;
+      yield* delivery.deliver({ target: stopped, text: "PR #43 is ready", force: true });
+      yield* delivery.deliver({
+        target: stopped,
+        text: "Ship #42.",
+        restartsReleaseManager: true,
+        force: true,
+      });
+      assert.deepEqual(texts, [
+        "PR #43 is ready\n\nThe user wrote this while you were stopped:\n\nHold #42 until Monday.",
+        "Ship #42.",
+      ]);
     }).pipe(Effect.provide(layer)),
   );
 });
@@ -369,6 +395,16 @@ describe("idempotencyKey", () => {
         assert.notEqual(captured[0]!.messageId, onSnoozed.messageId);
         assert.notEqual(captured[0]!.messageId, onLiveQuestion.messageId);
         assert.notEqual(onSnoozed.messageId, onLiveQuestion.messageId);
+
+        // The orchestrator starts this one before all that waits, and knows it only by its message id.
+        const restart = yield* delivery.deliver({
+          target: settled,
+          text: "Switch to Astra",
+          idempotencyKey: key,
+          restartsReleaseManager: true,
+        });
+        assert.isTrue(restartsReleaseManager(restart.messageId));
+        assert.isFalse(restartsReleaseManager(firstSettled.messageId));
       }),
   );
 

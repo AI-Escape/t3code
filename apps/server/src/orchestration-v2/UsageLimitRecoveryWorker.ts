@@ -27,7 +27,10 @@ import {
   type StartRequest,
   takeStart,
 } from "../t4/limitResumePace.ts";
+import * as T4Delivery from "../t4/T4Delivery.ts";
 import * as T4Ledger from "../t4/T4Ledger.ts";
+import * as T4ReleaseAlert from "../t4/T4ReleaseAlert.ts";
+import * as T4Store from "../t4/T4Store.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -146,6 +149,8 @@ const makeSweep = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
   const ledger = yield* T4Ledger.T4Ledger;
+  const store = yield* T4Store.T4Store;
+  const delivery = yield* T4Delivery.T4Delivery;
   const due = DueHint.make();
   const failed: FailedCommands = new Map();
   yield* forkParked(
@@ -208,7 +213,14 @@ const makeSweep = Effect.gen(function* () {
           });
         } else if (blockedUntilMs(thread) <= nowMs) {
           // The previous dispatch can have exhausted the last account in this same sweep.
-          yield* threads.dispatch(command);
+          const resumed = yield* T4ReleaseAlert.resumeWithHeldNotes({
+            store,
+            delivery,
+            threads,
+            threadId: thread.id,
+            now: nowMs,
+          });
+          if (!resumed) yield* threads.dispatch(command);
         } else {
           cancelStart(thread.id);
         }

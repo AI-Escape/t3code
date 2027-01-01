@@ -819,6 +819,7 @@ it.effect(
           Effect.provide(
             Layer.mergeAll(
               Layer.mock(T4Delivery.T4Delivery)({}),
+              Layer.mock(T4Store.T4Store)({ metaValues: () => Effect.succeed(new Map()) }),
               Layer.mock(ThreadManagementService)({
                 getThreadShell: () => Effect.sync(() => current),
                 dispatch: (command) =>
@@ -997,6 +998,7 @@ it.effect(
               Effect.provide(
                 Layer.mergeAll(
                   NodeCrypto.layer,
+                  Layer.mock(T4Store.T4Store)({ metaValues: () => Effect.succeed(new Map()) }),
                   Layer.mock(T4Delivery.T4Delivery)({
                     deliver: (input) =>
                       Effect.sync(() => {
@@ -1516,6 +1518,7 @@ it.effect("resume-limited goes on with the other logins when one login's probe i
     const run = yield* T4Http.resumeOnPace(queue).pipe(
       Effect.provide(
         Layer.mergeAll(
+          Layer.mock(T4Store.T4Store)({ metaValues: () => Effect.succeed(new Map()) }),
           Layer.mock(T4Delivery.T4Delivery)({
             deliver: ({ target }) =>
               Effect.gen(function* () {
