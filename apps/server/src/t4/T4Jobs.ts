@@ -147,6 +147,16 @@ export const layer = Layer.effectDiscard(
             .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
         ),
       );
+      // AI-845: a relay restart drops every preview route, and a box may start while no ports are free.
+      yield* scheduler.register(
+        "t4-session-box-preview-ports",
+        yield* throttled(
+          30_000,
+          sessionBoxesOpt.value
+            .syncPreviewPorts()
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
       yield* scheduler.register(
         "t4-session-box-spot-resume",
         yield* throttled(
