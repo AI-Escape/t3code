@@ -54,6 +54,7 @@ import {
   stageSecretFilesForTexts,
 } from "./sessionBoxInboundStaging.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import { detachFromBox } from "../t4/remote/sessionBoxConnection.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -260,6 +261,10 @@ export const findBaselineSourceOrdinal = Effect.fn("findBaselineSourceOrdinal")(
 
 const CUT_TURN_SETTLED = "cut-turn-settled";
 const RETRY_ADMISSION = "retry-admission";
+// t4 fork (AI-831): the thread moved to the connection of its Session Box.
+const CONNECTION_MOVED = "connection-moved";
+const CONNECTION_MOVED_DETACH_REASON =
+  "This thread's Session Box changed; moving this conversation to where it runs now.";
 
 /**
  * The latest cancelled or interrupted turn when no adapter said whether it kept the request. Later
@@ -1503,6 +1508,30 @@ export const layer: Layer.Layer<
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
       );
+      // t4 fork (AI-831): a Session Box can appear or go after the connection was named, and every
+      // turn passes here. Detach first: it finds this thread's running turns by the old name.
+      const connectionId = yield* providerSessions.connectionFor({
+        threadId: projection.thread.id,
+        providerSessionId,
+        instanceId: run.modelSelection.instanceId,
+        cwd: resolvedRuntimePolicy.cwd,
+      });
+      const leavesConnection = connectionId !== providerSessionId;
+      const leftSession =
+        leavesConnection &&
+        existingSessionProjection?.status !== "stopped" &&
+        existingSessionProjection?.status !== "error"
+          ? existingSessionProjection
+          : undefined;
+      if (leftSession !== undefined) {
+        yield* detachFromBox(
+          providerSessions.detach({
+            threadId: projection.thread.id,
+            providerSessionId,
+            detail: CONNECTION_MOVED_DETACH_REASON,
+          }),
+        );
+      }
       // A run that ended without completing can leave its provider turn projected as
       // running when the agent ignored Stop or an interrupt timed out. Every attempt
       // of such a run owns a possible abandoned turn, including attempts a steering
@@ -1512,7 +1541,7 @@ export const layer: Layer.Layer<
       let providerTurns = projection.providerTurns;
       if (abandonedTurn !== undefined) {
         const liveSession = yield* providerSessions.get(providerSessionId);
-        if (Option.isSome(liveSession)) {
+        if (Option.isSome(liveSession) && !leavesConnection) {
           // The run already ended without stopping its provider — a failed start, an
           // ignored Stop, or an interrupt that never confirmed. Recover that exact
           // turn before reusing its native conversation.
@@ -1560,6 +1589,53 @@ export const layer: Layer.Layer<
           repairEvents.map((event) => [event.payload.id, event.payload]),
         );
         providerTurns = providerTurns.map((turn) => repairedTurns.get(turn.id) ?? turn);
+      }
+      if (leavesConnection) {
+        const movedAt = yield* DateTime.now;
+        const movedEvent = Effect.map(
+          idAllocator.allocate.event({ threadId: projection.thread.id }),
+          (id) => ({
+            id,
+            threadId: projection.thread.id,
+            driver: providerThread.driver,
+            providerInstanceId: providerThread.providerInstanceId,
+            occurredAt: movedAt,
+          }),
+        );
+        const moved = yield* eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          events: [
+            ...(leftSession === undefined
+              ? []
+              : [
+                  {
+                    ...(yield* movedEvent),
+                    type: "provider-session.detached" as const,
+                    payload: {
+                      providerSessionId,
+                      detachedAt: movedAt,
+                      reason: CONNECTION_MOVED_DETACH_REASON,
+                    },
+                  },
+                ]),
+            {
+              ...(yield* movedEvent),
+              type: "provider-thread.updated",
+              payload: {
+                ...providerThread,
+                providerSessionId: connectionId,
+                status: providerThread.status === "error" ? "error" : "not_loaded",
+                updatedAt: movedAt,
+              },
+            },
+          ],
+        });
+        if (!moved.committed) return;
+        // Everything above was read for the old connection.
+        return CONNECTION_MOVED;
       }
       if (admissionValid && !(yield* admissionValid)) return RETRY_ADMISSION;
       const sourceOrdinalWithinScope = yield* findBaselineSourceOrdinal(
@@ -3851,7 +3927,23 @@ export const layer: Layer.Layer<
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
           // Settling a turn a restart cut off, or moving to a compacted session, changes what a
           // start reads, so it starts again; each can happen once.
-          const startAttempt = start(input, captureStartingRun, admission?.valid);
+          const startOnConnection = start(input, captureStartingRun, admission?.valid);
+          // t4 fork (AI-831): start again on the corrected connection. A box that changes twice
+          // in one attempt fails it, and the effect worker tries again.
+          const startAttempt = startOnConnection.pipe(
+            Effect.filterOrElse(
+              (started) => started !== CONNECTION_MOVED,
+              () => startOnConnection,
+            ),
+            Effect.filterOrFail(
+              (started) => started !== CONNECTION_MOVED,
+              () =>
+                new ProviderTurnStartError({
+                  runId: input.runId,
+                  cause: "This thread's Session Box changed while its turn was starting.",
+                }),
+            ),
+          );
           const startSettled = startAttempt.pipe(
             Effect.filterOrElse(
               (started) => started !== CUT_TURN_SETTLED,

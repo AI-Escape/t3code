@@ -167,6 +167,11 @@ import {
   resolveCodexReusableSessionId,
 } from "../t4/codexAccounts.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import {
+  connectionBoxId,
+  connectionOnBox,
+  sessionBoxForThread,
+} from "../t4/remote/sessionBoxConnection.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -2087,19 +2092,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const CODEX_ACCOUNT_SWITCH_DETACH_REASON =
     "Codex account changed; moving this conversation to another account.";
 
-  // t4 fork (AI-770): look up owning Session Box id for per-box Codex session routing.
+  // t4 fork (AI-770, AI-831): look up owning Session Box id for per-box session routing.
   const sessionBoxIdForThread = (threadId: ThreadId, worktreePath?: string | null) =>
     Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager).pipe(
       Effect.flatMap((boxesOpt) =>
         Option.isNone(boxesOpt)
           ? Effect.succeed<string | null>(null)
-          : Effect.gen(function* () {
-              const direct = yield* boxesOpt.value.getBoxForThread(threadId);
-              if (direct !== null && direct.state !== "terminated") return direct.boxId;
-              if (!worktreePath) return null;
-              const byPath = yield* boxesOpt.value.getBoxForPath(worktreePath);
-              return byPath !== null && byPath.state !== "terminated" ? byPath.boxId : null;
-            }),
+          : sessionBoxForThread(boxesOpt.value, { threadId, folder: worktreePath }).pipe(
+              Effect.map((box) => box?.boxId ?? null),
+            ),
       ),
     );
 
@@ -2116,8 +2117,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: input.threadId,
       });
     }
+    const boxId = yield* sessionBoxIdForThread(input.threadId, input.worktreePath);
     if (input.providerInstanceId === CODEX_INSTANCE_ID) {
-      const boxId = yield* sessionBoxIdForThread(input.threadId, input.worktreePath);
       if (boxId !== null) {
         const accountKey = hasCodexAccounts(process.env)
           ? pickCodexAccount(DateTime.toEpochMillis(yield* DateTime.now)).key
@@ -2130,10 +2131,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
     }
-    return idAllocator.derive.providerSession({
-      providerInstanceId: input.providerInstanceId,
-    });
+    return connectionOnBox(
+      idAllocator.derive.providerSession({ providerInstanceId: input.providerInstanceId }),
+      boxId,
+    );
   });
+
+  // t4 fork (AI-831): a login switch waits for the old connection to let go of the conversation.
+  // One on another machine shares no files with the new one, and a deleted box never answers.
+  const onSameMachine = (from: ProviderSessionId, to: ProviderSessionId) =>
+    connectionBoxId(from) === connectionBoxId(to);
 
   const makeEvent =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -3953,11 +3960,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 session.id === codexQueuedSwitchedSessionId
                   ? CODEX_ACCOUNT_SWITCH_DETACH_REASON
                   : detachReason,
-              ...(canResumeAcrossInstances && activeProviderThread.providerSessionId === session.id
-                ? { handoffProviderThread: activeProviderThread, handoffRunId: queuedRun.id }
-                : session.id === codexQueuedSwitchedSessionId
-                  ? { handoffProviderThread: queuedProviderThread, handoffRunId: queuedRun.id }
-                  : {}),
+              ...(!onSameMachine(session.id, providerSessionId)
+                ? {}
+                : canResumeAcrossInstances && activeProviderThread.providerSessionId === session.id
+                  ? { handoffProviderThread: activeProviderThread, handoffRunId: queuedRun.id }
+                  : session.id === codexQueuedSwitchedSessionId
+                    ? { handoffProviderThread: queuedProviderThread, handoffRunId: queuedRun.id }
+                    : {}),
             },
           })),
           {
@@ -10393,7 +10402,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               type: "provider-session.detach",
               providerSessionId: session.id,
               detail: reason,
-              ...(isCodexAccountSwitch && reusableProviderThread !== undefined
+              ...(isCodexAccountSwitch &&
+              reusableProviderThread !== undefined &&
+              onSameMachine(session.id, providerSessionId)
                 ? { handoffProviderThread: reusableProviderThread, handoffRunId: runId }
                 : {}),
             },
@@ -11543,11 +11554,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             type: "provider-session.detach",
             providerSessionId: session.id,
             detail: reason,
-            ...(canResumeAcrossInstances && activeProviderThread.providerSessionId === session.id
-              ? { handoffProviderThread: activeProviderThread, handoffRunId: runId }
-              : isCodexTargetSwitch && targetProviderThread !== undefined
-                ? { handoffProviderThread: targetProviderThread, handoffRunId: runId }
-                : {}),
+            ...(!onSameMachine(session.id, providerSessionId)
+              ? {}
+              : canResumeAcrossInstances && activeProviderThread.providerSessionId === session.id
+                ? { handoffProviderThread: activeProviderThread, handoffRunId: runId }
+                : isCodexTargetSwitch && targetProviderThread !== undefined
+                  ? { handoffProviderThread: targetProviderThread, handoffRunId: runId }
+                  : {}),
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);

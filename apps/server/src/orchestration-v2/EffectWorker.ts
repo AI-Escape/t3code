@@ -35,6 +35,7 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { connectionBoxId, detachFromBox } from "../t4/remote/sessionBoxConnection.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
@@ -195,9 +196,9 @@ export const layerExecutor: Layer.Layer<
             );
           }
           case "provider-session.detach": {
-            const { handoffRunId } = effect.request;
+            const { handoffRunId, providerSessionId } = effect.request;
             const detach = providerSessions.detach({
-              providerSessionId: effect.request.providerSessionId,
+              providerSessionId,
               threadId: effect.threadId,
               ...(effect.request.detail === undefined ? {} : { detail: effect.request.detail }),
               ...(effect.request.revokeMcpCredential === undefined
@@ -208,7 +209,12 @@ export const layerExecutor: Layer.Layer<
                 : { handoffProviderThread: effect.request.handoffProviderThread }),
             });
             return Effect.gen(function* () {
-              if (handoffRunId === undefined) return yield* detach;
+              if (handoffRunId === undefined) {
+                // t4 fork (AI-831): the thread's next turn waits for this.
+                return yield* connectionBoxId(providerSessionId) === null
+                  ? detach
+                  : detachFromBox(detach);
+              }
               const run = yield* projectionStore.getRun(effect.threadId, handoffRunId);
               const attemptId = run?.activeAttemptId;
               const rootNodeId = run?.rootNodeId;

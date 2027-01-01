@@ -356,6 +356,7 @@ it.effect("controls and replies read only their exact durable targets", () =>
       ProviderSessionManager.ProviderSessionManagerV2.of({
         shutdown: Effect.void,
         checkCompatible: () => Effect.void,
+        connectionFor: (input) => Effect.succeed(input.providerSessionId),
         open: () => Effect.die("Unexpected open in ProjectionControlReads"),
         get: () => Effect.succeedSome(controlSession),
         isLive: () => Effect.succeed(true),

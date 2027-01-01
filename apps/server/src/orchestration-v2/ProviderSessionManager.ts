@@ -69,7 +69,13 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpGateway from "../mcp/McpGateway.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 // t4 fork (AI-770): bypass local cwd stat and ensure Session Box ready when opening remote sessions.
+import { CODEX_INSTANCE_ID, resolveCodexReusableSessionId } from "../t4/codexAccounts.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import {
+  connectionBoxId,
+  connectionOnBox,
+  sessionBoxForThread,
+} from "../t4/remote/sessionBoxConnection.ts";
 import {
   environmentReferenceNames,
   expandEnvironmentReferences,
@@ -285,6 +291,16 @@ export interface ProviderSessionManagerV2Shape {
     readonly initialNativeThreadId?: string;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterSessionRuntime, ProviderSessionManagerV2Error>;
+  /**
+   * t4 fork (AI-831): the connection the thread has to use now: `providerSessionId`, unless it is a
+   * shared one on another machine than the thread runs on. `open` refuses that one.
+   */
+  readonly connectionFor: (input: {
+    readonly threadId: ThreadId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly instanceId: ProviderInstanceId;
+    readonly cwd: string | null;
+  }) => Effect.Effect<ProviderSessionId>;
   /** Refuses, before any workspace change, a session `open` would refuse for its driver. */
   readonly checkCompatible: (input: {
     readonly providerSessionId: ProviderSessionId;
@@ -3727,8 +3743,53 @@ export const layerWithOptions = (
           ),
         );
 
+      // t4 fork (AI-831): callers check the name against the thread's box first, so a provider with
+      // a connection per thread is asked only when the two differ.
+      const findSessionBox = Effect.fn("ProviderSessionManager.findSessionBox")(function* (input: {
+        readonly threadId: ThreadId;
+        readonly cwd: string | null;
+      }) {
+        const boxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+        return Option.isNone(boxes)
+          ? null
+          : yield* sessionBoxForThread(boxes.value, {
+              threadId: input.threadId,
+              folder: input.cwd,
+            });
+      });
+      const sharesConnection = Effect.fn("ProviderSessionManager.sharesConnection")(
+        function* (input: {
+          readonly providerSessionId: ProviderSessionId;
+          readonly instanceId: ProviderInstanceId;
+        }) {
+          const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
+          if (live !== undefined) return live.supportsMultipleProviderThreads;
+          const capabilities = yield* (yield* registry.get(input.instanceId)).getCapabilities();
+          return capabilities.sessions.supportsMultipleProviderThreadsPerSession;
+        },
+        // `open` reports a provider that is missing or broken.
+        Effect.orElseSucceed(() => false),
+      );
+
       return ProviderSessionManagerV2.of({
         shutdown,
+        connectionFor: Effect.fn("ProviderSessionManagerV2.connectionFor")(function* (input) {
+          const boxId = (yield* findSessionBox(input))?.boxId ?? null;
+          if (
+            connectionBoxId(input.providerSessionId) === boxId ||
+            !(yield* sharesConnection(input))
+          ) {
+            return input.providerSessionId;
+          }
+          if (input.instanceId !== CODEX_INSTANCE_ID) {
+            return connectionOnBox(input.providerSessionId, boxId);
+          }
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          return (
+            resolveCodexReusableSessionId(input.providerSessionId, nowMs, process.env, boxId) ??
+            input.providerSessionId
+          );
+        }),
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
           yield* checkDriver(input, live?.runtime.driver ?? (yield* lookupAdapter(input)).driver);
@@ -3739,27 +3800,40 @@ export const layerWithOptions = (
             Effect.gen(function* () {
               const cwd = input.runtimePolicy.cwd;
               // t4 fork (AI-770): wake/ensure Session Box ready and skip local stat(cwd) for remote threads.
-              let targetRemoteBoxId: string | null = null;
+              const targetRemoteBoxId =
+                (yield* findSessionBox({ threadId: input.threadId, cwd }))?.boxId ?? null;
+              // t4 fork (AI-831): other threads find a shared connection by this name. Opened on
+              // another machine than it says, it would be refused to all of them.
+              const namedBoxId = connectionBoxId(input.providerSessionId);
+              if (
+                namedBoxId !== targetRemoteBoxId &&
+                (yield* sharesConnection({
+                  providerSessionId: input.providerSessionId,
+                  instanceId: input.modelSelection.instanceId,
+                }))
+              ) {
+                const machine = (boxId: string | null) =>
+                  boxId === null ? "this machine" : `Session Box ${boxId}`;
+                return yield* new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                  cause: `This thread runs on ${machine(targetRemoteBoxId)}, but its connection is for ${machine(namedBoxId)}.`,
+                });
+              }
               const sessionBoxesOpt = yield* Effect.serviceOption(
                 T4SessionBoxManager.T4SessionBoxManager,
               );
-              if (Option.isSome(sessionBoxesOpt)) {
-                const remoteBox =
-                  (yield* sessionBoxesOpt.value.getBoxForThread(input.threadId)) ??
-                  (cwd !== null ? yield* sessionBoxesOpt.value.getBoxForPath(cwd) : null);
-                if (remoteBox !== null && remoteBox.state !== "terminated") {
-                  targetRemoteBoxId = remoteBox.boxId;
-                  yield* sessionBoxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new ProviderSessionOpenError({
-                          instanceId: input.modelSelection.instanceId,
-                          providerSessionId: input.providerSessionId,
-                          cause,
-                        }),
-                    ),
-                  );
-                }
+              if (Option.isSome(sessionBoxesOpt) && targetRemoteBoxId !== null) {
+                yield* sessionBoxesOpt.value.ensureBoxReady(targetRemoteBoxId).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderSessionOpenError({
+                        instanceId: input.modelSelection.instanceId,
+                        providerSessionId: input.providerSessionId,
+                        cause,
+                      }),
+                  ),
+                );
               }
               if (cwd !== null && targetRemoteBoxId === null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
@@ -3789,9 +3863,9 @@ export const layerWithOptions = (
                 const hasOtherAttached = [...existing.attachedThreadIds].some(
                   (tid) => tid !== input.threadId,
                 );
-                // Never recycle a multi-thread shared session (e.g. Codex/OpenCode) or one with
-                // other attached threads; fail closed so unrelated threads stay undisturbed.
-                if (existing.supportsMultipleProviderThreads || hasOtherAttached) {
+                // Never recycle a session with other attached threads; fail closed so unrelated
+                // threads stay undisturbed.
+                if (hasOtherAttached) {
                   return yield* new ProviderSessionOpenError({
                     instanceId: input.modelSelection.instanceId,
                     providerSessionId: input.providerSessionId,

@@ -320,3 +320,24 @@ server, so every capture failed with "not a git repository".
 - **Moving a session to a box** brings the checkpoints of the threads in that worktree in
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
+
+## Connections of a Session Box (AI-831)
+
+Codex and OpenCode threads share live connections, and find them by name alone. A connection runs
+on one machine, so the name of one on a box ends in `:box:<boxId>`. One Codex thread whose
+connection ran on a box under the plain name made every Codex thread without a box fail to start.
+
+- **A name can be out of date when a turn starts.** A launch names the connection before its box
+  exists, and a box can be deleted between two messages. The orchestrator names it from the box of
+  the moment, and `ProviderTurnStartService` corrects it, because every turn passes there.
+- **`ProviderSessionManager.open` refuses a shared name that is not for the thread's box**, before
+  anything starts. It never corrects the name itself: the thread would be saved under another one.
+  The effect worker tries the start again, which corrects it.
+- **`sessionBoxForThread` is the one answer to "which box".** A second version of that rule brings
+  the bug back wherever the two differ, for example for a deleted box whose folder has a new one.
+- **No turn waits long for a box that may be gone.** Changing the Codex login on one machine waits until
+  the old connection lets go of the conversation. Between two machines there is no shared file to
+  protect and a deleted box never answers, so that detach is a plain one, and `detachFromBox` limits
+  the whole wait. Each step of a detach has a limit of its own, but there is one per subagent.
+- **The conversation of a deleted box does not come back with it.** Codex keeps it in a file on the
+  box, so the thread goes on in a new Codex conversation with its visible history.
