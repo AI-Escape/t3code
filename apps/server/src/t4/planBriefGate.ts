@@ -51,7 +51,11 @@ export interface HeldPlanCard {
   readonly runtimeRequest: OrchestrationV2RuntimeRequest;
   readonly turnItem: HeldPlanTurnItem;
   readonly prevHeldAskAt?: number;
+  /** AI-850: its turn has ended, but the background wake that asked it still has its own to come. */
+  readonly waitsForWake?: true;
 }
+
+type NewHeldPlanCard = Omit<HeldPlanCard, "prevHeldAskAt" | "waitsForWake">;
 
 type PlanBriefGateDecision =
   | { readonly decision: "allow" }
@@ -343,6 +347,9 @@ export const parsePlanBriefRepairAttempt = (messageId: string | null | undefined
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 };
 
+export const PLAN_BRIEF_TURN_LOST_REASON =
+  "The turn that held this Plan card ended before its brief was written.";
+
 export const formatPlanBriefRepairNotice = (reason: string): string =>
   "(From t4, not the user) Your Plan card was not posted to the user, and this message is not " +
   "the user's answer. Any previously open card was left unchanged.\n\n" +
@@ -358,7 +365,10 @@ const holdKey = (threadId: ThreadId, runId: RunId): string => `${threadId}\0${ru
 export class T4PlanBriefHold extends Context.Service<
   T4PlanBriefHold,
   {
-    readonly hold: (card: Omit<HeldPlanCard, "prevHeldAskAt">) => Effect.Effect<void>;
+    readonly hold: (card: NewHeldPlanCard) => Effect.Effect<void>;
+    /** The thread's held card, if the end of this turn decides it. It stays held. */
+    readonly peek: (threadId: ThreadId, runId: RunId) => Effect.Effect<HeldPlanCard | undefined>;
+    readonly waitForWake: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
     readonly take: (threadId: ThreadId, runId: RunId) => Effect.Effect<HeldPlanCard | undefined>;
     readonly discard: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
     readonly discardOlder: (threadId: ThreadId, upToMs: number) => Effect.Effect<void>;
@@ -375,9 +385,7 @@ export const layer = Layer.effect(
     const heldByRun = yield* Ref.make(new Map<string, HeldPlanCard>());
     const refusalsByThread = yield* Ref.make(new Map<ThreadId, number>());
 
-    const hold = Effect.fn("T4PlanBriefHold.hold")(function* (
-      card: Omit<HeldPlanCard, "prevHeldAskAt">,
-    ) {
+    const hold = Effect.fn("T4PlanBriefHold.hold")(function* (card: NewHeldPlanCard) {
       yield* Ref.update(heldByRun, (current) => {
         const next = new Map(current);
         const key = holdKey(card.threadId, card.runId);
@@ -397,6 +405,30 @@ export const layer = Layer.effect(
               );
         next.set(key, prevHeldAskAt === undefined ? card : { ...card, prevHeldAskAt });
         return next;
+      });
+    });
+
+    const peek = Effect.fn("T4PlanBriefHold.peek")(function* (threadId: ThreadId, runId: RunId) {
+      const current = yield* Ref.get(heldByRun);
+      // `hold` leaves one card per thread, so a waiting one is the only one.
+      return (
+        current.get(holdKey(threadId, runId)) ??
+        [...current.values()].find(
+          (card) => card.threadId === threadId && card.waitsForWake === true,
+        )
+      );
+    });
+
+    const waitForWake = Effect.fn("T4PlanBriefHold.waitForWake")(function* (
+      threadId: ThreadId,
+      runId: RunId,
+    ) {
+      yield* Ref.update(heldByRun, (current) => {
+        const key = holdKey(threadId, runId);
+        const card = current.get(key);
+        return card === undefined || card.waitsForWake === true
+          ? current
+          : new Map(current).set(key, { ...card, waitsForWake: true });
       });
     });
 
@@ -487,6 +519,8 @@ export const layer = Layer.effect(
 
     return T4PlanBriefHold.of({
       hold,
+      peek,
+      waitForWake,
       take,
       discard,
       discardOlder,

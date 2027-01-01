@@ -20,6 +20,7 @@ import {
   briefResumeMessagePrefix,
   hasUiMedia,
   PRE_ASK_SEND_GAP_MS,
+  postedQuestionCall,
   previousAskAt,
   questionBrief,
   type QuestionMessage,
@@ -1199,5 +1200,232 @@ describe("briefStatus and interrupted-brief handling (AI-561)", () => {
     });
     expect(stillInterruptedFromCompletedNoMedia.brief?.runId).toBe(cont1NoMedia2.id);
     expect(stillInterruptedFromCompletedNoMedia.briefStatus).toBe("interrupted");
+  });
+
+  describe("the turn that holds the card's own question call (AI-850)", () => {
+    const callId = "toolu_ask_labels";
+    const briefText =
+      "The labels are ready.\n\n:::media\n![Shelf](/home/max/artifacts/demo/shelf.png)\n:::";
+    const filed = makeRun("run-43", 43, "completed");
+    const wake = makeRun("run-44", 44, "completed");
+    const request = {
+      ...makeRequest(80),
+      nativeRequestRef: { driver: "claudeAgent", nativeId: callId, strength: "strong" },
+    } as OrchestrationV2RuntimeRequest;
+    const call = (
+      runId: string,
+      ordinal: number,
+      atSec: number,
+      extra: object = {},
+    ): OrchestrationV2TurnItem =>
+      ({
+        type: "dynamic_tool",
+        id: TurnItemId.make("item-ask"),
+        threadId,
+        runId: RunId.make(runId),
+        nativeItemRef: { driver: "claudeAgent", nativeId: callId, strength: "strong" },
+        ordinal,
+        status: "failed",
+        toolName: "AskUserQuestion",
+        input: null,
+        output: `Error: ${QUESTION_POSTED_NOTE}`,
+        startedAt: ts(atSec),
+        completedAt: ts(atSec),
+        updatedAt: ts(atSec),
+        ...extra,
+      }) as unknown as OrchestrationV2TurnItem;
+    const sendToUser = (ordinal: number, atSec: number, text: string) =>
+      call("run-44", ordinal, atSec, {
+        id: TurnItemId.make(`item-send-${ordinal}`),
+        nativeItemRef: null,
+        status: "completed",
+        toolName: "mcp__t3-code__send_to_user",
+        output: { sentMessage: text },
+      });
+    const replyItem = (messageId: string, runId: string, ordinal: number) =>
+      ({
+        type: "assistant_message",
+        id: TurnItemId.make(`item-${messageId}`),
+        threadId,
+        runId: RunId.make(runId),
+        ordinal,
+        messageId: MessageId.make(messageId),
+      }) as unknown as OrchestrationV2TurnItem;
+    const card = (header: string) => [
+      { id: "q1", header, options: [{ label: "Approve" }, { label: "Changes needed" }] },
+    ];
+    const assemble = (
+      input: Partial<Parameters<typeof assembleQuestionBrief>[0]>,
+      header = "Question",
+    ) =>
+      assembleQuestionBrief({
+        messages: [],
+        dynamicTools: [],
+        requestItems: [],
+        runtimeRequests: [request],
+        askedAt: DateTime.toEpochMillis(ts(80)),
+        askedRunId: filed.id,
+        openRequestId: reqId,
+        responseMode: "message",
+        questions: card(header),
+        ...input,
+      });
+
+    // The wake's turn replays at one moment; the other turn wrote a sentence of its own meanwhile.
+    const late = makeMessage("m-late", "run-43", 100, "That review is already handled.");
+    const replayed = [
+      makeMessage("m-before", "run-44", 200, "Now the card."),
+      makeMessage("m-brief", "run-44", 200, briefText),
+    ];
+    const wakeItems = [
+      replyItem("m-before", "run-44", 44_000_021),
+      call("run-44", 44_000_022, 200),
+      replyItem("m-brief", "run-44", 44_000_024),
+    ];
+
+    it("shows that turn's brief on every kind of card, whichever order equal times are read in", () => {
+      for (const header of ["UI", "Question", "Production", "Plan"]) {
+        for (const messages of [
+          [late, ...replayed],
+          [late, ...replayed.toReversed()],
+        ]) {
+          for (const runs of [[filed, wake], undefined]) {
+            const { brief, briefStatus } = assemble(
+              { messages, dynamicTools: wakeItems, ...(runs === undefined ? {} : { runs }) },
+              header,
+            );
+            expect([brief?.runId, brief?.text, briefStatus], header).toEqual([
+              wake.id,
+              briefText,
+              "ready",
+            ]);
+          }
+        }
+      }
+    });
+
+    it("joins send_to_user parts by their place around the call", () => {
+      const { brief } = assemble({
+        messages: [replayed[1]!, replayed[0]!],
+        dynamicTools: [
+          sendToUser(44_000_020, 200, "An earlier, unrelated note."),
+          ...wakeItems,
+          sendToUser(44_000_023, 200, "Part one."),
+          sendToUser(44_000_025, 200, "A later note."),
+        ],
+        runs: [filed, wake],
+      });
+      expect(brief?.parts?.map((part) => part.text)).toEqual(["Part one.", briefText]);
+    });
+
+    it("follows continuations of that turn, not of the turn the card was filed under", () => {
+      const resumed = makeRun("run-46", 46, "completed", {
+        usageLimitContinuationOfRunId: wake.id,
+      });
+      const ofFiled = makeRun("run-45", 45, "completed", {
+        usageLimitContinuationOfRunId: filed.id,
+      });
+      const followUps = [
+        makeMessage("m-45", "run-45", 300, "Carried on with the review."),
+        makeMessage("m-46", "run-46", 400, "## Plan\n\nRecovered after the limit."),
+      ];
+      const wakeFailed = makeRun("run-44", 44, "failed");
+      const cut = assemble({
+        messages: [late, replayed[0]!, ...followUps],
+        dynamicTools: wakeItems.slice(0, 2),
+        runs: [filed, wakeFailed, ofFiled],
+      });
+      expect([cut.brief, cut.briefStatus]).toEqual([undefined, "interrupted"]);
+      const recovered = assemble({
+        messages: [late, replayed[0]!, ...followUps],
+        dynamicTools: wakeItems.slice(0, 2),
+        runs: [filed, wakeFailed, ofFiled, resumed],
+      });
+      expect([recovered.brief?.runId, recovered.briefStatus]).toEqual([resumed.id, "ready"]);
+
+      // A brief-resume turn joins as before, and a later card's turn still ends the chain.
+      const briefResume = makeRun("run-47", 47, "completed", {
+        userMessageId: MessageId.make(`${briefResumeMessagePrefix(reqId)}x`),
+      });
+      const again = makeMessage("m-47", "run-47", 500, "The labels, once more.");
+      const laterCard = {
+        type: "user_input_request",
+        id: TurnItemId.make("item-later-card"),
+        requestId: RuntimeRequestId.make("req-later"),
+        runId: ofFiled.id,
+        startedAt: ts(300),
+      } as unknown as OrchestrationV2TurnItem;
+      for (const [requestItems, expected] of [
+        [[], briefResume.id],
+        [[laterCard], wake.id],
+      ] as const) {
+        expect(
+          assemble({
+            messages: [late, ...replayed, again],
+            dynamicTools: wakeItems,
+            requestItems,
+            runs: [filed, wake, ofFiled, briefResume],
+          }).brief?.runId,
+        ).toBe(expected);
+      }
+    });
+
+    it("shows no other turn's text while the call has no result, and waits only for a wake", () => {
+      const unrecorded = call("run-43", 43_000_004, 80, { output: undefined });
+      const trigger = makeMessage(String(wake.userMessageId), "run-44", 60, "Task completed.", {
+        role: "user",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "Task finished",
+        },
+      });
+      const at = (status: OrchestrationV2Run["status"], triggerMessage = trigger) => {
+        const { brief, briefStatus } = assemble({
+          messages: [late, triggerMessage],
+          dynamicTools: [unrecorded],
+          runs: [filed, makeRun("run-44", 44, status)],
+        });
+        return [brief?.text, briefStatus];
+      };
+      expect(at("queued")).toEqual([undefined, "pending"]);
+      expect(at("running")).toEqual([undefined, "pending"]);
+      expect(at("cancelled")).toEqual([undefined, "interrupted"]);
+      // Another agent's queued message brings no question call.
+      expect(at("queued", { ...trigger, creationSource: "server" })).toEqual([
+        undefined,
+        "interrupted",
+      ]);
+      // A call that was never recorded says nothing about the text.
+      expect(assemble({ messages: [late], runs: [filed] })).toMatchObject({
+        brief: { text: late.text },
+        briefStatus: "ready",
+      });
+    });
+
+    it("keeps the text before the call when its own turn ended right after it", () => {
+      const before = makeMessage("m-only", "run-43", 79, "The plan: swap the shelf labels.");
+      const input = {
+        messages: [before],
+        dynamicTools: [replyItem("m-only", "run-43", 43_000_002), call("run-43", 43_000_003, 80)],
+      };
+      expect(assemble({ ...input, runs: [filed] })).toMatchObject({
+        brief: { text: before.text },
+        briefStatus: "ready",
+      });
+      expect(assemble({ ...input, runs: [makeRun("run-43", 43, "cancelled")] })).toMatchObject({
+        brief: undefined,
+        briefStatus: "interrupted",
+      });
+    });
+
+    it("recognises the call by the posted and the held note", () => {
+      for (const note of [QUESTION_POSTED_NOTE, QUESTION_HELD_NOTE]) {
+        expect(
+          postedQuestionCall([call("run-44", 5, 200, { output: { message: note } })], callId),
+          note,
+        ).toMatchObject({ runId: wake.id, ordinal: 5 });
+      }
+    });
   });
 });

@@ -104,10 +104,14 @@ Claude adapter switches (environment, set in t4's compose):
 - `T4_CLAUDE_QUESTIONS_AS_MESSAGES=1` — AskUserQuestion posts a
   message-mode question (as Codex asks) and tells Claude to end its turn
   with the brief as its final, verbatim message (`t4/questionsAsMessages.ts`).
-  A usa-rs `Plan` card is held until that turn ends (`t4/planBriefGate.ts`), in
-  memory only. Its note says so, and that a turn cut off first has to ask again:
-  five cards were lost that way in 12 days while their sessions thought them
-  open, one for 14 hours (AI-829).
+  A card's brief is in the turn that holds its own question call, by the call id.
+  That need not be the turn the card is filed under: a live background wake that
+  asks while another turn is queued gets its card filed under that other turn, and
+  its call and brief land in the wake's own turn, later (AI-850).
+  A usa-rs `Plan` card is held until the turn with the call ends
+  (`t4/planBriefGate.ts`), in memory only. Its note says so, and that a turn cut
+  off first has to ask again: five cards were lost that way in 12 days while their
+  sessions thought them open, one for 14 hours (AI-829).
 - `T4_CLAUDE_DECLINE_SAFETY_CHECKS=1` — a full-access thread never shows an
   approval card. Under `bypassPermissions` Claude Code still forwards its own
   safety checks (e.g. the dangerous-rm guard on a relative glob after a
