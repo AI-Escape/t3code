@@ -252,6 +252,8 @@ describe("limitRecoveryCommand arming", () => {
       savedLate: 0,
     },
     { cancel: "never", cancelStatus: null, resumed: true, resetIn: 1, savedLate: 0 },
+    // t4 fork (AI-856)
+    { cancel: "never", cancelStatus: null, resumed: true, resetIn: 30, savedLate: 0 },
     // t4 fork (AI-852)
     { cancel: "never", cancelStatus: null, resumed: true, resetIn: 1, savedLate: 6 },
   ] as const)(
@@ -499,7 +501,7 @@ describe("limitRecoveryCommand arming", () => {
             assert.lengthOf(turns, 2);
           }
           assert.equal(cancelled, cancelStatus);
-          if (cancel !== "never") yield* TestClock.adjust(`${resetIn + 5} minutes`);
+          yield* TestClock.adjust(`${cancel === "never" ? resetIn - 1 : resetIn + 5} minutes`);
           const resumedTurn = resumed ? yield* turnRunning() : undefined;
           yield* sweep;
           const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
@@ -520,6 +522,16 @@ describe("limitRecoveryCommand arming", () => {
             return;
           }
           yield* Fiber.join(resumedTurn);
+          const open = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.findLast(
+            (item) => item.childThreadId === childThreadId,
+          )!;
+          const working = yield* service.taskStatus(scope, open.id);
+          assert.deepEqual(
+            [working.status, working.latestTerminalSummary],
+            ["running", resetIn > 5 ? "It stopped at a usage limit and has gone on since." : null],
+          );
+          // The story tests follow the answer of a helper whose stop was told.
+          if (resetIn > 5) return;
           const { turn, events } = turns.at(-1)!;
           const providerTurn = (yield* orchestrator.getThreadProjection(
             childThreadId,

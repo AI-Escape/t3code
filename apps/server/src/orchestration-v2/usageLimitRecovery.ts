@@ -10,6 +10,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { formatPacificTime } from "../t4/pacificTime.ts";
+import { BRIEF_RESUME_MESSAGE_PREFIX } from "../t4/questionBrief.ts";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
@@ -26,7 +27,8 @@ export const LIMIT_RESUME_MESSAGE_PREFIX = "t4:limit-resume:";
 
 /** t4 fork (AI-856): a message that resumes a limit-stopped thread from the dashboard, so its parent is owed the answer. */
 export const isDashboardResume = (messageId: MessageId): boolean =>
-  messageId.startsWith(LIMIT_RESUME_MESSAGE_PREFIX) || messageId.startsWith("t4:brief-resume:");
+  messageId.startsWith(LIMIT_RESUME_MESSAGE_PREFIX) ||
+  messageId.startsWith(BRIEF_RESUME_MESSAGE_PREFIX);
 
 /**
  * t4 fork (AI-838): whether a usage limit resets after the run it stopped ended, so the thread can
@@ -82,14 +84,18 @@ export const automaticLimitResume = Effect.fnUntraced(function* <E, R>(
     : null;
 });
 
-/** t4 fork (AI-856): what a parent reads about a helper that a usage limit stopped. */
-export const limitStopNote = (resumesAtMs: number | null, nowMs: number): string => {
-  if (resumesAtMs === null) return "It stopped at a usage limit and will not go on by itself.";
-  const time = formatPacificTime(resumesAtMs, nowMs);
+/**
+ * t4 fork (AI-856): what a parent reads about a helper that a usage limit stopped. `resumes` is when
+ * T3 resumes it by itself, null when it does not, or "already" once a later run of it started.
+ */
+export const limitStopNote = (resumes: number | "already" | null, nowMs: number): string => {
+  if (resumes === "already") return "It stopped at a usage limit and has gone on since.";
+  if (resumes === null) return "It stopped at a usage limit and will not go on by itself.";
+  const time = formatPacificTime(resumes, nowMs);
   const when =
     time === null
       ? "once an account is free"
-      : resumesAtMs > nowMs
+      : resumes > nowMs
         ? `at about ${time}`
         : `as soon as it can (it was due at about ${time})`;
   return `It stopped at a usage limit. T3 resumes it by itself ${when}, and its answer then comes as a new message. To use another model now, first stop this one with \`task_cancel\`.`;

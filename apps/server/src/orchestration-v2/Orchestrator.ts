@@ -17813,9 +17813,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // t4 fork (AI-856): a usage limit stopped this helper run, and T3 may be about to resume it.
   const limitStop = Effect.fn("Orchestrator.limitStop")(function* (run: OrchestrationV2Run) {
     if (run.status !== "failed") return null;
-    const { thread, turnItems } = yield* projectionStore.getThreadRecords(
+    const { thread, runs, turnItems } = yield* projectionStore.getThreadRecords(
       run.threadId,
-      ["turnItems"],
+      ["runs", "turnItems"],
       { turnItemTypes: ["error"], turnItemRunIds: [run.id] },
     );
     if (
@@ -17823,9 +17823,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       latestRootProviderFailure(run, turnItems)?.class !== "usage_limit"
     )
       return null;
-    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
+    const heldUntilMs = DateTime.toEpochMillis(run.completedAt ?? now) + LIMIT_RESUME_HOLD_MS;
+    if (latestExecutedRun(runs)?.id !== run.id)
+      return { held: false, heldUntilMs, note: limitStopNote("already", nowMs) };
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
     const [recovery] = yield* projectionStore.getLimitRecoveryCandidates({
       threadId: run.threadId,
       now,
@@ -17848,7 +17851,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           accountPoolBlockedUntil(recovery.providerInstanceId, recovery.modelSelection.model) ?? 0,
         )
       : null;
-    const heldUntilMs = DateTime.toEpochMillis(run.completedAt ?? now) + LIMIT_RESUME_HOLD_MS;
     return {
       held: resumesAtMs !== null && resumesAtMs <= heldUntilMs && nowMs < heldUntilMs,
       heldUntilMs,
