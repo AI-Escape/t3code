@@ -13491,6 +13491,7 @@ if (id === "i-camel") {
       readonly config?: Partial<SessionBoxConfig>;
       /** Called for each start of the machine, which then fails. */
       readonly startFails?: () => void;
+      readonly isSpot?: boolean;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -13571,7 +13572,11 @@ if (id === "i-camel") {
             ...(options.config !== undefined ? { config: options.config } : {}),
             awsDriver: {
               ...f.awsDriver,
-              describe: async () => ({ state: "stopped", privateIp: "172.31.10.20" }),
+              describe: async () => ({
+                state: "stopped",
+                privateIp: "172.31.10.20",
+                ...(options.isSpot === true ? { lifecycle: "spot" } : {}),
+              }),
               start: async (input) => {
                 if (options.startFails === undefined) return f.awsDriver.start(input);
                 options.startFails();
@@ -13713,6 +13718,36 @@ if (id === "i-camel") {
             error: null,
           });
         }),
+      ),
+  );
+
+  it.effect(
+    "waits longer after each failed copy from a stopped spot machine instead of starting it on every sweep (AI-835)",
+    () =>
+      withPrivateHeavyBox(
+        ({ agent, row, calls, missingOnMserv }) =>
+          Effect.gen(function* () {
+            const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+            agent.state.failFsReadPaths.add("/home/max/private/AI-835/usa-rs/src/7.ts");
+            yield* store.upsertBox(row(stoppedAfterFailedCopy));
+            yield* TestClock.adjust("5 hours");
+            for (let sweep = 0; sweep < 4; sweep += 1) yield* sweepAndWait;
+            expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([1, 1, 0]);
+
+            yield* TestClock.adjust("11 minutes");
+            for (let sweep = 0; sweep < 4; sweep += 1) yield* sweepAndWait;
+            expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([2, 2, 0]);
+
+            agent.state.failFsReadPaths.clear();
+            yield* TestClock.adjust("11 minutes");
+            yield* sweepAndWait;
+            expect(calls("start")).toBe(2);
+            yield* TestClock.adjust("11 minutes");
+            yield* sweepAndWait;
+            expect([calls("start"), calls("terminate")]).toEqual([3, 1]);
+            expect(missingOnMserv()).toEqual([]);
+          }),
+        { isSpot: true },
       ),
   );
 

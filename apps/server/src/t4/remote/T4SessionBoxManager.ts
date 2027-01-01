@@ -8014,13 +8014,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     yield* ensureBoxReady(boxId, { touchActivity: false }).pipe(
       Effect.tapError(() => backOffStoppedBox(boxId)),
     );
-    homePullRetry.delete(boxId);
     const stopped = yield* stopBox(boxId);
     const after = yield* getBoxById(boxId);
     // A copy that failed just now would only start the machine again: leave it to a later sweep.
     const canHibernate =
       after?.state === "stopped" &&
       parseSessionMetadataJson(after.sessionMetadataJson).homeFoldersCopied === true;
+    // The sweep looks at a stopped spot machine every time, not only after its hours have passed.
+    if (after?.state === "stopped" && !canHibernate) yield* backOffStoppedBox(boxId);
+    else homePullRetry.delete(boxId);
     const outcome = canHibernate ? yield* hibernateStoppedBox(boxId, opts) : stopped;
     yield* Effect.logInfo("t4 session box retried the snapshot of a stopped box", {
       boxId,

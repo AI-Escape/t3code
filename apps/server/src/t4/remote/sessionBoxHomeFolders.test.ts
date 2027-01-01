@@ -106,10 +106,11 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     agent.writePrivateFile("USA-6628/before/node_modules/left-pad/index.js", "no");
     agent.writePrivateFile("USA-6628/before/.cache/x.json", "no");
 
-    const first = await pullBoth();
+    // As long as T3 itself gives a copy: a busy computer needs over a minute for it.
+    const first = await pullBoth({ maxMs: 5 * 60_000 });
     expect(first.ok).toBe(true);
     expect(first.folders[0]).toMatchObject({ pulled: 25_000, inArchives: 25_000 });
-    expect([commands("find"), commands("tar"), requests()]).toEqual([1, 13, 0]);
+    expect([commands("bash"), commands("tar"), requests()]).toEqual([1, 13, 0]);
     expect(
       files.filter(({ rel, text }) => NodeFS.readFileSync(onMserv(rel), "utf8") !== text),
     ).toEqual([]);
@@ -122,7 +123,7 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     expect(NodeFS.readdirSync(onMserv("USA-6628/before"))).toEqual(["src"]);
 
     expect(await pull()).toEqual({ ok: true, pulled: 0 });
-    expect([commands("find"), commands("tar"), requests()]).toEqual([2, 13, 0]);
+    expect([commands("bash"), commands("tar"), requests()]).toEqual([2, 13, 0]);
   });
 
   const writeMany = (count = 200) => {
@@ -216,7 +217,7 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
       ok: true,
       folders: [{ pulled: 200, inArchives: 0 }, {}],
     });
-    expect(commands("find") + commands("tar")).toBe(0);
+    expect(commands("bash") + commands("tar")).toBe(0);
 
     NodeFS.rmSync(onMserv("USA-1"), { recursive: true });
     agent.state.bootstrapped = true;
@@ -224,7 +225,39 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     expect(await pull()).toEqual({ ok: true, pulled: 200 });
   });
 
-  it.each(["find", "tar"])(
+  it("gets a whole list when T3 starts to read late, and more than fits in the box's memory (AI-835)", async () => {
+    writeMany();
+    // 200 entries are 11,000 bytes, and under 2,000 compressed.
+    agent.state.maxWaitingOutputBytes = 4_000;
+    agent.state.attachDelayMs = 300;
+    const result = await pullBoth();
+    expect(result).toMatchObject({ ok: true, folders: [{ inArchives: 200 }, {}] });
+    expect(result.folders[0]!.oneByOne.names).toEqual([]);
+  });
+
+  it.each([
+    ["its end", "head -c 500; cat >/dev/null"],
+    ["a part in the middle", "head -c 500; head -c 50 >/dev/null; cat"],
+    ["everything", "cat >/dev/null"],
+  ])(
+    "asks folder by folder when the list lost %s and the command still ended well (AI-835)",
+    async (_, lose) => {
+      writeMany();
+      agent.writePrivateFile("USA-1/many/.cache/x.json", "no");
+      agent.state.beforeCommand = (command, args) =>
+        command === "bash"
+          ? ["bash", "-c", `"$@" | { ${lose}; }`, "-", command, ...args]
+          : undefined;
+      const result = await pullBoth();
+      expect(result).toMatchObject({ ok: true, folders: [{ pulled: 200 }, {}] });
+      expect(result.folders[0]!.oneByOne.names).toEqual([expect.stringMatching(/^list: /)]);
+      expect(result.folders[0]!.leftOut.names).toEqual(["USA-1/many/.cache/"]);
+      expect(agent.state.fsListCalls).toContain("/home/max/private/USA-1/many");
+    },
+  );
+
+  // The list runs in bash, the archives in tar.
+  it.each(["bash", "tar"])(
     "stops a %s that is under way for a waiting thread or a time limit, and leaves none behind (AI-835)",
     async (stuck) => {
       writeMany();
@@ -460,7 +493,7 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     let isDone = false;
     const count = () => {
       if (isDone) return;
-      if (ended.includes("find /home/max/artifacts")) turnsWhileComparing += 1;
+      if (ended.includes("bash /home/max/artifacts")) turnsWhileComparing += 1;
       setImmediate(count);
     };
     count();

@@ -10,6 +10,7 @@ import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import type * as NodeStream from "node:stream";
 
 import * as DateTime from "effect/DateTime";
@@ -82,7 +83,17 @@ export interface MockAgentState {
   failFsReadPaths: Set<string>;
   fsReadDelayMs: number;
   /** Runs before each command; what it returns runs in its place. */
-  beforeCommand: (command: string) => readonly [command: string, ...args: Array<string>] | void;
+  beforeCommand: (
+    command: string,
+    args: ReadonlyArray<string>,
+  ) => readonly [command: string, ...args: Array<string>] | void;
+  /**
+   * As on the real agent: output T3 does not read yet waits up to this size, the rest of the chunk
+   * that crosses it is lost, and the command still ends well.
+   */
+  maxWaitingOutputBytes: number;
+  /** How long T3 takes to start reading a command's output. */
+  attachDelayMs: number;
   /** Every command that is over, as `<command> <cwd>`. */
   readonly commandsEnded: Array<string>;
   fsWriteErrorStatus: number | null;
@@ -146,6 +157,16 @@ interface TrackedProc {
   readonly stderrBacklog: Array<Buffer>;
   exited: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null;
   socket: NodeNet.Socket | null;
+}
+
+/** As the real agent does: a command and all it started. */
+function signalGroup(child: NodeChildProcess.ChildProcess, signal: string): boolean {
+  if (child.pid === undefined) return false;
+  try {
+    return process.kill(-child.pid, signal as NodeJS.Signals);
+  } catch {
+    return false;
+  }
 }
 
 function readRequestBody(req: NodeHttp.IncomingMessage): Promise<Buffer> {
@@ -284,6 +305,8 @@ export async function startMockSessionAgent(
     failFsReadPaths: new Set(),
     fsReadDelayMs: 0,
     beforeCommand: () => {},
+    maxWaitingOutputBytes: 4 * 1024 * 1024,
+    attachDelayMs: 0,
     commandsEnded: [],
     fsWriteErrorStatus: null,
     secretSyncErrorStatus: null,
@@ -483,7 +506,7 @@ export async function startMockSessionAgent(
           .filter((path) => NodeFS.existsSync(path))
           .map((path) => ({ path, mode: NodeFS.statSync(path).mode & 0o777 }));
         for (const { path } of unreadable) NodeFS.chmodSync(path, 0);
-        const [command, ...commandArgs] = state.beforeCommand(body.command) ?? [
+        const [command, ...commandArgs] = state.beforeCommand(body.command, args) ?? [
           body.command,
           ...args,
         ];
@@ -491,6 +514,7 @@ export async function startMockSessionAgent(
           cwd: mappedCwd,
           env: { ...process.env, ...boxEnv },
           stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
         });
         const tracked: TrackedProc = {
           procId,
@@ -506,6 +530,7 @@ export async function startMockSessionAgent(
 
         // Held until the process ends, so no chunk border can cut a path in two.
         const heldStdout: Array<Buffer> = [];
+        let waitingBytes = 0;
         child.stdout.on("data", (chunk: Buffer) => {
           if (toBox.length > 0) {
             heldStdout.push(chunk);
@@ -513,9 +538,12 @@ export async function startMockSessionAgent(
           }
           if (tracked.socket && !tracked.socket.destroyed) {
             tracked.socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDOUT, chunk));
-          } else {
-            tracked.stdoutBacklog.push(chunk);
+            return;
           }
+          const room = state.maxWaitingOutputBytes - waitingBytes;
+          if (room > 0) tracked.stdoutBacklog.push(chunk.subarray(0, room));
+          waitingBytes += chunk.byteLength;
+          if (waitingBytes >= state.maxWaitingOutputBytes) child.stdout.pause();
         });
         child.stderr.on("data", (chunk: Buffer) => {
           if (tracked.socket && !tracked.socket.destroyed) {
@@ -568,7 +596,7 @@ export async function startMockSessionAgent(
         const tracked = procs.get(body.procId);
         let delivered = false;
         if (tracked && tracked.exited === null) {
-          delivered = tracked.child.kill(body.signal as NodeJS.Signals);
+          delivered = signalGroup(tracked.child, body.signal);
         }
         sendJson(200, { ok: true, delivered });
         return;
@@ -806,9 +834,11 @@ export async function startMockSessionAgent(
     }
   });
 
-  server.on("upgrade", (req, socket: NodeNet.Socket, head) => {
+  const attach = (req: NodeHttp.IncomingMessage, socket: NodeNet.Socket, head: Buffer) => {
     openSockets.add(socket);
     socket.on("close", () => openSockets.delete(socket));
+    // T3 may hang up before the command has ended, and its end is still written.
+    socket.on("error", () => {});
 
     if (!checkAuth(req.headers.authorization)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
@@ -843,6 +873,7 @@ export async function startMockSessionAgent(
     for (const chunk of tracked.stderrBacklog.splice(0, tracked.stderrBacklog.length)) {
       socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.STDERR, chunk));
     }
+    tracked.child.stdout.resume();
     if (tracked.exited !== null) {
       socket.write(encodeStdioFrame(STDIO_FRAME_TYPE.EXIT, JSON.stringify(tracked.exited)));
       socket.end();
@@ -864,7 +895,7 @@ export async function startMockSessionAgent(
           case STDIO_FRAME_TYPE.SIGNAL: {
             const sig = frame.payload.toString("utf8").trim() || "SIGTERM";
             state.signals.push({ procId, signal: sig });
-            if (tracked.exited === null) tracked.child.kill(sig as NodeJS.Signals);
+            if (tracked.exited === null) signalGroup(tracked.child, sig);
             break;
           }
           case STDIO_FRAME_TYPE.RESIZE: {
@@ -890,6 +921,11 @@ export async function startMockSessionAgent(
 
     socket.on("data", handleBytes);
     if (head.byteLength > 0) handleBytes(head);
+  };
+  server.on("upgrade", (req, socket: NodeNet.Socket, head) => {
+    if (state.attachDelayMs === 0) attach(req, socket, head);
+    else
+      void NodeTimersPromises.setTimeout(state.attachDelayMs).then(() => attach(req, socket, head));
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -946,11 +982,7 @@ export async function startMockSessionAgent(
     close: async () => {
       for (const tracked of procs.values()) {
         if (tracked.exited === null) {
-          try {
-            tracked.child.kill("SIGKILL");
-          } catch {
-            // Ignore.
-          }
+          signalGroup(tracked.child, "SIGKILL");
         }
       }
       for (const sock of openSockets) sock.destroy();

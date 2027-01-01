@@ -10,6 +10,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+import * as NodeZlib from "node:zlib";
 
 import * as DateTime from "effect/DateTime";
 
@@ -32,6 +34,7 @@ import {
 import { inFileTurn, replaceFile, withCopySlot } from "./sessionBoxFileWrites.ts";
 
 const REMOTE_HOME = "/home/max";
+const gunzip = NodeUtil.promisify(NodeZlib.gunzip);
 const PULL_YIELDED = "box_needed";
 const PULL_INTERRUPTED = "interrupted";
 // Kept from when a pull covered ~/private alone (AI-818); it now means either folder ran out of time.
@@ -696,7 +699,15 @@ async function runInBoxFolder(
 
 // Prints a folder's own line before what is in it. The two names are left out of both folders by
 // T3's rules, and `node_modules` can hold more files than all the rest.
+//
+// Compressed for its checksum: the box's agent drops output when T3 reads it late (4 MiB waits), and
+// still reports success. A list with a hole would leave files behind that nobody knows of.
 const LIST_ARGS = [
+  "-o",
+  "pipefail",
+  "-c",
+  'find "$@" | gzip -1',
+  "bash",
   ".",
   "-mindepth",
   "1",
@@ -713,6 +724,14 @@ const LIST_ARGS = [
   ")",
   "-prune",
 ];
+
+/** The fields of a whole list, four per entry. Throws when any part of it is missing. */
+async function unpackList(packed: Buffer): Promise<Array<string>> {
+  const list = await gunzip(packed, { maxOutputLength: LIST_MAX_BYTES });
+  const fields = list.toString("utf8").split("\0");
+  if (fields.pop() !== "" || fields.length % 4 !== 0) throw new Error("not a whole list");
+  return fields;
+}
 
 /**
  * Every copyable file of one folder on the box, or only those below the top folders in `inside`.
@@ -763,26 +782,27 @@ async function listRemoteFiles(
   };
 
   const listed = await runInBoxFolder(folder, target, session, {
-    command: "find",
+    command: "bash",
     args: LIST_ARGS,
     maxBytes: LIST_MAX_BYTES,
-  }).catch((cause: unknown) => {
-    if (session.stopReason() !== null) throw cause;
-    return reasonOf(cause);
-  });
+  })
+    .then(async (packed) => (typeof packed === "string" ? packed : unpackList(packed)))
+    .catch((cause: unknown) => {
+      if (session.stopReason() !== null) throw cause;
+      return reasonOf(cause);
+    });
   if (typeof listed !== "string") {
-    const fields = listed.toString("utf8").split("\0");
     const lookedInto = new Set([""]);
-    for (let at = 0; at + 4 < fields.length; at += 4) {
-      const path = fields[at + 3]!;
+    for (let at = 0; at < listed.length; at += 4) {
+      const path = listed[at + 3]!;
       const slash = path.lastIndexOf("/");
       const relDir = slash < 0 ? "" : path.slice(0, slash);
       if (!lookedInto.has(relDir)) continue;
       const dir = take(relDir, {
         name: path.slice(slash + 1),
-        type: fields[at] === "f" ? "file" : fields[at] === "d" ? "dir" : "other",
-        size: Number(fields[at + 1]),
-        mtimeMs: Number(fields[at + 2]) * 1000,
+        type: listed[at] === "f" ? "file" : listed[at] === "d" ? "dir" : "other",
+        size: Number(listed[at + 1]),
+        mtimeMs: Number(listed[at + 2]) * 1000,
       });
       if (dir !== null) lookedInto.add(dir);
     }
