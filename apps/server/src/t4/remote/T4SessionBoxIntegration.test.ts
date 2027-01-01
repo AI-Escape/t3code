@@ -5469,9 +5469,15 @@ exit 0
           {} as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"],
         );
 
+        const stubProjections = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          listFailedThreadIds: (ids: ReadonlyArray<ThreadId>) =>
+            Effect.succeed(ids.filter((id) => id === threadId)),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+
         const deps = Layer.mergeAll(
           schedulerLayer,
           stubProviderSessions,
+          stubProjections,
           managerLayer,
           t4StoreLayer,
           threadsLayer,
@@ -6421,9 +6427,15 @@ exit 0
           {} as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"],
         );
 
+        const stubProjections = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          listFailedThreadIds: (ids: ReadonlyArray<ThreadId>) =>
+            Effect.succeed(ids.filter((id) => id === threadId)),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+
         const deps = Layer.mergeAll(
           schedulerLayer,
           stubProviderSessions,
+          stubProjections,
           managerLayer,
           t4StoreLayer,
           threadsLayer,

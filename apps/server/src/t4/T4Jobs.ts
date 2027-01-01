@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -130,6 +131,7 @@ export const layer = Layer.effectDiscard(
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const threadLaunchOpt = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
       const delivery = yield* T4Delivery.T4Delivery;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
       const { readThreadActive, isThreadActive } = yield* connectSessionBoxes(
         sessionBoxesOpt.value,
       );
@@ -226,6 +228,17 @@ export const layer = Layer.effectDiscard(
           30_000,
           sessionBoxesOpt.value
             .sweepSessionBoxInfraFailures({
+              findFailedThreads: (threadIds) =>
+                projections.listFailedThreadIds(threadIds.map((id) => ThreadId.make(id))).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new T4SessionBoxManager.T4SessionBoxError({
+                        operation: "infra-recovery-failed-threads",
+                        reason: "failed to read which threads failed",
+                        cause,
+                      }),
+                  ),
+                ),
               getThreadShell: (threadId) =>
                 threads
                   .getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0])

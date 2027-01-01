@@ -13,6 +13,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { pullRequestWatchTaskId } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -215,6 +216,12 @@ function makeBoxRow(
   };
 }
 
+/** Answers for these shells as `ProjectionStore.listFailedThreadIds` does. */
+const failedAmong =
+  (shells: ReadonlyMap<string, { readonly status: string }>) =>
+  (threadIds: ReadonlyArray<string>) =>
+    Effect.succeed(threadIds.filter((threadId) => shells.get(threadId)?.status === "failed"));
+
 function buildManagerLayer(
   fixture: ReturnType<typeof makeFixture>,
   overrides: {
@@ -234,12 +241,13 @@ function buildManagerLayer(
     readonly homePullTimeoutMs?: number;
     readonly homePullBackoffMs?: number;
     readonly stopConcurrency?: number;
+    readonly sql?: typeof T4Sql.layerMemory;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
   const storeLayer = T4SessionBoxStore.layerWithOptions({
     activeIndexPath: cfg.activeIndexPath,
-  }).pipe(Layer.provide(T4Sql.layerMemory));
+  }).pipe(Layer.provide(overrides.sql ?? T4Sql.layerMemory));
   return T4SessionBoxManager.layerWithOptions({
     config: () => cfg,
     env: {
@@ -481,7 +489,9 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           ),
           (spy) => Effect.sync(() => spy.mockRestore()),
         );
-        const older = yield* Effect.forkChild(store.syncActiveIndex());
+        const older = yield* Effect.forkChild(
+          store.updateBox("box-1", { state: "hibernated", updatedAt: now }),
+        );
         yield* Effect.promise(() => started.promise);
         const newer = yield* Effect.forkChild(store.deleteBox("box-0"));
         // Room for the newer write to land first if nothing orders the two.
@@ -10706,6 +10716,7 @@ if (id === "i-camel") {
           const runSweep = (nowMsOverride?: number) =>
             mgr.sweepSessionBoxInfraFailures({
               ...(nowMsOverride !== undefined ? { nowMs: nowMsOverride } : {}),
+              findFailedThreads: failedAmong(shells),
               getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
               getLatestFailureMessage: (thread) =>
                 Effect.succeed(errorItemMessageByThread.get(thread.id) ?? thread.lastError ?? null),
@@ -11645,6 +11656,7 @@ if (id === "i-camel") {
           const runSweep = (nowMs: number) =>
             mgr.sweepSessionBoxInfraFailures({
               nowMs,
+              findFailedThreads: failedAmong(shells),
               getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
               deliver: (input) =>
                 Effect.gen(function* () {
@@ -11818,6 +11830,7 @@ if (id === "i-camel") {
           const rbShell = makeShell("t-rb-art");
           const rbSweep1 = yield* mgr.sweepSessionBoxInfraFailures({
             nowMs: BASE_TIME_MS,
+            findFailedThreads: failedAmong(new Map([["t-rb-art", rbShell]])),
             getThreadShell: (tid) => Effect.succeed(tid === "t-rb-art" ? rbShell : null),
             deliver: () => Effect.void,
           });
@@ -11832,6 +11845,7 @@ if (id === "i-camel") {
           // Automatic retry after 45s backoff succeeds and STILL omits artifactsBundleB64!
           const rbSweep2 = yield* mgr.sweepSessionBoxInfraFailures({
             nowMs: BASE_TIME_MS + 45_000,
+            findFailedThreads: failedAmong(new Map([["t-rb-art", rbShell]])),
             getThreadShell: (tid) => Effect.succeed(tid === "t-rb-art" ? rbShell : null),
             deliver: () => Effect.void,
           });
@@ -14676,6 +14690,7 @@ if (id === "i-camel") {
           const runSweep = (nowMs: number) =>
             mgr.sweepSessionBoxInfraFailures({
               nowMs,
+              findFailedThreads: failedAmong(shells),
               getThreadShell: (tid) => Effect.succeed(shells.get(tid) ?? null),
               getLatestFailureInfo: (thread) =>
                 Effect.succeed(
@@ -14861,6 +14876,7 @@ if (id === "i-camel") {
           const runRaceSweep = (nowMs: number) =>
             mgr.sweepSessionBoxInfraFailures({
               nowMs,
+              findFailedThreads: failedAmong(shells),
               getThreadShell: (tid) => {
                 if (tid === "t-setup-lookup-glitch") {
                   lookupGlitchReads += 1;
@@ -14930,5 +14946,175 @@ if (id === "i-camel") {
           expect(deliveredThreads).toEqual(["t-post-setup"]);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  /** A box with a good snapshot that is as new as its last use, so its disk may be deleted. */
+  const boxWithSnapshot = (f: ReturnType<typeof makeFixture>, boxId: string) => {
+    const snapshotPath = NodePath.join(f.tmp, `${boxId}.tar.zst`);
+    const bytes = Buffer.from(`snapshot of ${boxId}`);
+    NodeFS.writeFileSync(snapshotPath, bytes);
+    const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+    return makeBoxRow({
+      boxId,
+      threadId: `t-${boxId}`,
+      worktreePath: `/t3/worktrees/${boxId}`,
+      instanceId: `i-${boxId}`,
+      state: "running",
+      snapshotPath,
+      snapshotSha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+      snapshotCreatedAt: now,
+      sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+      lastActiveAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+  };
+  const makeFixtureScoped = Effect.acquireRelease(Effect.sync(makeFixture), (f) =>
+    Effect.sync(() => f.cleanup()),
+  );
+
+  it.effect("keeps the disk of a box used after its snapshot when T3 crashes right after", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* makeFixtureScoped;
+      // Each start has its own memory over the same database file. None is shut down.
+      const start = Effect.gen(function* () {
+        const context = yield* Layer.build(
+          buildManagerLayer(f, {
+            sql: Layer.fresh(T4Sql.layer).pipe(
+              Layer.provide(ServerConfig.layerTest("/work", NodePath.join(f.tmp, "t3"))),
+              Layer.provide(PlatformNodeServices.layer),
+              Layer.orDie,
+            ),
+          }),
+        );
+        return {
+          store: Context.get(context, T4SessionBoxStore.T4SessionBoxStore),
+          mgr: Context.get(context, T4SessionBoxManager.T4SessionBoxManager),
+        };
+      });
+
+      const crashed = yield* start;
+      yield* crashed.store.upsertBox(boxWithSnapshot(f, "box-used"));
+      yield* crashed.store.upsertBox(boxWithSnapshot(f, "box-unused"));
+      yield* TestClock.adjust("1 second");
+      yield* crashed.mgr.touchActivity("box-used");
+
+      const { store, mgr } = yield* start;
+      for (const boxId of ["box-used", "box-unused"]) {
+        yield* store.updateBox(boxId, {
+          state: "stopped",
+          updatedAt: DateTime.formatIso(yield* DateTime.now),
+        });
+      }
+      expect(yield* mgr.hibernateBox("box-used")).toEqual({ ok: false, reason: "stale_snapshot" });
+      expect(yield* mgr.hibernateBox("box-unused")).toEqual({ ok: true });
+      expect(f.awsCalls).toEqual([
+        { op: "terminate", boxId: "box-unused", instanceId: "i-box-unused" },
+      ]);
+    }),
+  );
+
+  it.effect("keeps the disk of a box that is used while its snapshot is read", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* makeFixtureScoped;
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        const row = boxWithSnapshot(f, "box-read");
+        yield* store.upsertBox({ ...row, state: "stopped" });
+
+        const reading = Promise.withResolvers<void>();
+        const used = Promise.withResolvers<void>();
+        const readFile = NodeFS.promises.readFile;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(NodeFS.promises, "readFile").mockImplementation((async (
+              ...args: Parameters<typeof readFile>
+            ) => {
+              const content = await readFile(...args);
+              if (args[0] === row.snapshotPath) {
+                reading.resolve();
+                await used.promise;
+              }
+              return content;
+            }) as typeof readFile),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+
+        const hibernating = yield* Effect.forkChild(mgr.hibernateBox("box-read"));
+        yield* Effect.promise(() => reading.promise);
+        yield* store.touchBox(
+          "box-read",
+          DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 1_000)),
+        );
+        used.resolve();
+        expect(yield* Fiber.join(hibernating)).toEqual({ ok: false, reason: "stale_snapshot" });
+        expect((yield* store.getByBoxId("box-read"))?.state).toBe("stopped");
+        expect(f.awsCalls).toEqual([]);
+      }).pipe(Effect.provide(buildManagerLayer(f)));
+    }),
+  );
+
+  it.effect("the failure sweep reads only the threads that failed", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* makeFixtureScoped;
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        for (const boxId of ["box-1", "box-2", "box-3"]) {
+          yield* store.upsertBox({
+            ...boxWithSnapshot(f, boxId),
+            attachedThreadsJson: JSON.stringify([`t-${boxId}-attached`]),
+          });
+        }
+        const asked: Array<ReadonlyArray<string>> = [];
+        const read: Array<string> = [];
+        const sweep = (
+          findFailedThreads: T4SessionBoxManager.SweepSessionBoxInfraFailuresOptions["findFailedThreads"],
+        ) =>
+          mgr.sweepSessionBoxInfraFailures({
+            findFailedThreads: (threadIds) => {
+              asked.push(threadIds.toSorted());
+              return findFailedThreads(threadIds);
+            },
+            getThreadShell: (threadId) =>
+              Effect.sync(() => {
+                read.push(threadId);
+                return null;
+              }),
+            getLatestFailureInfo: () => Effect.succeed(null),
+            retryPreparation: () => Effect.void,
+            deliver: () => Effect.void,
+          });
+        const everyThread = ["box-1", "box-2", "box-3"].flatMap((boxId) => [
+          `t-${boxId}`,
+          `t-${boxId}-attached`,
+        ]);
+
+        const nothing = { ok: true, recovered: [], skipped: [], failed: [] };
+        expect(yield* sweep(() => Effect.succeed([]))).toEqual(nothing);
+        expect(read).toEqual([]);
+        expect(yield* sweep(() => Effect.succeed(["t-box-1", "t-box-3-attached"]))).toEqual(
+          nothing,
+        );
+        expect(read.toSorted()).toEqual(["t-box-1", "t-box-3-attached"]);
+        expect(asked).toEqual([everyThread, everyThread]);
+
+        const broken = yield* sweep(() =>
+          Effect.fail(
+            new T4SessionBoxManager.T4SessionBoxError({ operation: "lookup", reason: "busy" }),
+          ),
+        );
+        expect(broken.skipped.map(({ threadId }) => threadId).toSorted()).toEqual(everyThread);
+        expect(new Set(broken.skipped.map(({ reason }) => reason))).toEqual(
+          new Set(["lookup_failed"]),
+        );
+        expect(read).toHaveLength(2);
+      }).pipe(Effect.provide(buildManagerLayer(f)));
+    }),
   );
 });

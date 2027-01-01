@@ -6,7 +6,6 @@
  * card and wakes no one. Watches live in t4_meta.
  */
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -425,10 +424,10 @@ type ParsedEventsSpec =
       readonly poll: boolean;
     };
 
-const parseWatchEventsFile = (filePath: string): ParsedEventsSpec => {
+const readWatchEventsFile = async (filePath: string): Promise<ParsedEventsSpec> => {
   let raw: string;
   try {
-    raw = NodeFS.readFileSync(filePath, "utf8");
+    raw = await NodeFSP.readFile(filePath, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { status: "absent" };
     return { status: "invalid", reason: String(err) };
@@ -800,7 +799,7 @@ const make = Effect.gen(function* () {
                 ),
               } as const;
             }
-            const parsedEvents = parseWatchEventsFile(eventsFile);
+            const parsedEvents = yield* Effect.promise(() => readWatchEventsFile(eventsFile));
             if (parsedEvents.status === "invalid") {
               yield* Effect.logWarning("t4.reply-watch-events-invalid", {
                 threadId: w.threadId,

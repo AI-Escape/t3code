@@ -2010,6 +2010,78 @@ it.effect("shows the running run past removed queue entries without walking olde
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("lists the failed threads that their shells call failed", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const histories = {
+      failed: ["failed"],
+      unknown: ["a-status-of-a-newer-t3"],
+      "completed-failed": ["completed", "failed"],
+      "failed-completed": ["failed", "completed"],
+      "failed-held": ["failed", "held"],
+      "failed-queued": ["failed", "queued"],
+      "failed-removed": ["failed", "removed"],
+      running: ["failed", "running"],
+      cancelled: ["cancelled"],
+      deleted: ["failed"],
+    };
+    const threadIds: Array<ThreadId> = [];
+    for (const [name, runs] of Object.entries(histories)) {
+      const threadId = yield* addRolledBackRecoveryCandidate(`failed-list-${name}`);
+      threadIds.push(threadId);
+      const first = (yield* store.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      const at = (minutes: number) => DateTime.add(first.requestedAt, { minutes });
+      for (const [index, status] of runs.entries()) {
+        const id = index === 0 ? first.id : RunId.make(`${first.id}:${index}`);
+        const waits = status === "held" || status === "queued";
+        const known = { held: "queued", removed: "cancelled" }[status] ?? status;
+        yield* store.apply({
+          id: EventId.make(`event:${id}:${status}`),
+          type: index === 0 ? "run.updated" : "run.created",
+          threadId,
+          runId: id,
+          occurredAt: at(index),
+          payload: {
+            ...first,
+            id,
+            ordinal: index + 1,
+            status: status === "a-status-of-a-newer-t3" ? "completed" : (known as "failed"),
+            startedAt: waits || status === "removed" ? null : at(index),
+            // Removed from the queue while the run before it was still going.
+            completedAt:
+              waits || status === "running" ? null : at(status === "removed" ? 0 : index),
+            ...(status === "held" ? { queueHeld: true } : {}),
+          },
+        });
+      }
+    }
+    const thread = (name: keyof typeof histories) =>
+      ThreadId.make(`thread:failed-list-${name}:rolled-back`);
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'a-status-of-a-newer-t3'
+      WHERE thread_id = ${thread("unknown")}`;
+    yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = '2027-01-01T00:00:00.000Z'
+      WHERE thread_id = ${thread("deleted")}`;
+
+    const shells = yield* Effect.forEach(
+      threadIds.filter((id) => id !== thread("deleted")),
+      (id) => store.getThreadShell(id),
+    );
+    const failed = shells.flatMap((shell) => (shell?.status === "failed" ? [shell.id] : []));
+    assert.sameMembers(failed, [
+      thread("failed"),
+      thread("unknown"),
+      thread("completed-failed"),
+      thread("failed-held"),
+      thread("failed-removed"),
+    ]);
+    assert.sameMembers(
+      [...(yield* store.listFailedThreadIds([...threadIds, ThreadId.make("thread:unknown")]))],
+      failed,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL queue readiness skips held runs without bypassing active work", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
