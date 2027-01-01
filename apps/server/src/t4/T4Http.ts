@@ -57,7 +57,7 @@ import {
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
-import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
+import { CODEX_INSTANCE_ID, codexAccountFromSessionId, hasCodexAccounts } from "./codexAccounts.ts";
 import { isThreadProviderBlocked } from "./limitCapacity.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
@@ -76,11 +76,18 @@ import * as T4Store from "./T4Store.ts";
 import { threadOfCodexTurn, wakeSourcesFor } from "./T4WakeSources.ts";
 import { limitResumeOrder } from "./limitResumeOrder.ts";
 import {
+  cancelStart,
   claimResumeRun,
-  nextResumeSlotAt,
+  findStart,
+  loginReader,
+  loginRefused,
   releaseResumeRun,
   resumePace,
-  takeResumeSlot,
+  setWeeklyUse,
+  singleLoginStarts,
+  type StartRequest,
+  startsPerGap,
+  takeStart,
 } from "./limitResumePace.ts";
 import {
   closedCardAnswerText,
@@ -236,6 +243,32 @@ const KeepOpenBody = Schema.Struct({ keepOpen: Schema.Boolean });
 const ResumeBody = Schema.Struct({
   dryRun: Schema.optional(Schema.Boolean),
 });
+const decodeResumePaceBody = Schema.decodeUnknownOption(
+  Schema.Union([
+    Schema.Struct({
+      provider: Schema.Literals([CLAUDE_INSTANCE_ID, CODEX_INSTANCE_ID]),
+      weekly: Schema.Array(
+        Schema.Struct({
+          key: Schema.String,
+          window: Schema.Literals(["seven_day", "fable"]),
+          usedPercent: Schema.Number,
+          resetsAt: Schema.NullOr(Schema.String),
+        }),
+      ),
+    }),
+    Schema.Struct({
+      items: Schema.Array(
+        Schema.Struct({
+          threadId: ThreadId,
+          provider: TrimmedNonEmptyString,
+          model: Schema.String,
+          resetAt: Schema.NullOr(Schema.String),
+        }),
+      ),
+      probe: Schema.Boolean,
+    }),
+  ]),
+);
 
 const ACTIVE_STATE_RECENT_CLOSED_MS = 48 * 3600_000;
 
@@ -553,6 +586,14 @@ const stillWaiting = (queued: Shell, fresh: Shell | null, nowMs: number): fresh 
   !(fresh.limitRecovery?.runId === fresh.latestRunId && !fresh.limitRecovery.autoResume) &&
   !isThreadProviderBlocked(fresh, nowMs, process.env);
 
+const stoppedByLimit = (thread: Shell): boolean =>
+  thread.status === "failed" && thread.lastErrorClass === "usage_limit";
+
+const readShell = Effect.fnUntraced(function* (threadId: Shell["id"]) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  return yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
+});
+
 const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(function* (input: {
   readonly threads: ThreadManagementService.ThreadManagementServiceShape;
   readonly thread: Shell;
@@ -673,115 +714,223 @@ const readOpenQuestionBrief = Effect.fn("t4.T4Http.readOpenQuestionBrief")(funct
   });
 });
 
+/** Sends a stopped thread on. `fresh` is the thread as just read, `queued` as it was listed. */
+const sendResume = Effect.fn("t4.T4Http.sendResume")(function* (queued: Shell, fresh: Shell) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const delivery = yield* T4Delivery.T4Delivery;
+  const nowMs = yield* Clock.currentTimeMillis;
+  const withNotes = yield* T4ReleaseAlert.resumeWithHeldNotes({
+    store: yield* T4Store.T4Store,
+    delivery,
+    threads,
+    threadId: fresh.id,
+    now: nowMs,
+  }).pipe(Effect.orElseSucceed(() => null));
+  if (withNotes !== false) return withNotes === true;
+  // A due Claude or Codex retry can race the scheduled worker. Use its guarded command and identity.
+  if (
+    fresh.providerInstanceId === CLAUDE_INSTANCE_ID ||
+    fresh.providerInstanceId === CODEX_INSTANCE_ID
+  ) {
+    const due = limitRecoveryCommand(fresh, true, nowMs);
+    if (due?.type === "message.dispatch")
+      return yield* threads.dispatch(due).pipe(Effect.isSuccess);
+  }
+  const pendingQuestion = fresh.pendingRuntimeRequest;
+  let interruptedQuestionId: OrchestrationV2RuntimeRequest["id"] | undefined;
+  if (pendingQuestion !== null && isNonBlockingMessageQuestion(pendingQuestion)) {
+    const records = yield* threads
+      .getProjectThreadRecords(
+        { projectId: fresh.projectId, threadId: fresh.id },
+        ["turnItems", "runtimeRequests"],
+        { turnItemTypes: ["user_input_request"] },
+      )
+      .pipe(Effect.orElseSucceed(() => null));
+    const open = records?.runtimeRequests.find(
+      (candidate) => candidate.status === "pending" && candidate.id === pendingQuestion.id,
+    );
+    const item =
+      open === undefined
+        ? undefined
+        : records?.turnItems.find(
+            (candidate) =>
+              candidate.type === "user_input_request" && candidate.requestId === open.id,
+          );
+    if (
+      records !== null &&
+      open !== undefined &&
+      open.responseCapability.type === "message" &&
+      item?.type === "user_input_request"
+    ) {
+      const { briefStatus } = yield* readOpenQuestionBrief({
+        threads,
+        thread: fresh,
+        open,
+        item,
+        requestItems: records.turnItems,
+        runtimeRequests: records.runtimeRequests,
+      });
+      if (briefStatus === "interrupted") interruptedQuestionId = open.id;
+    }
+  }
+  const briefResumeQuestionId = interruptedQuestionId;
+  // t4 fork (AI-856): either prefix tells the orchestrator that a helper goes on with its task.
+  const resumeMessagePrefix =
+    briefResumeQuestionId !== undefined
+      ? briefResumeMessagePrefix(briefResumeQuestionId)
+      : fresh.lineage.relationshipToParent === "subagent"
+        ? LIMIT_RESUME_MESSAGE_PREFIX
+        : undefined;
+  const resumeMessageId =
+    resumeMessagePrefix === undefined
+      ? undefined
+      : yield* Effect.serviceOption(SecureRandom.SecureRandom).pipe(
+          Effect.flatMap((cryptoOpt) =>
+            Option.isSome(cryptoOpt)
+              ? cryptoOpt.value.uuidV4().pipe(Effect.orDie)
+              : Effect.succeed(String(nowMs)),
+          ),
+          Effect.map((suffix) => MessageId.make(`${resumeMessagePrefix}${suffix}`)),
+        );
+  return yield* delivery
+    .deliver({
+      target: fresh,
+      text:
+        briefResumeQuestionId === undefined
+          ? RESUME_NOTE
+          : `${RESUME_NOTE}\n\n${RESUME_OPEN_CARD_NOTE}`,
+      ...(resumeMessageId === undefined ? {} : { messageId: resumeMessageId }),
+      force: true,
+      createdBy: "system",
+      creationSource: "server",
+      stillCurrent: Effect.gen(function* () {
+        return stillWaiting(queued, yield* readShell(fresh.id), yield* Clock.currentTimeMillis);
+      }).pipe(Effect.provideService(ThreadManagementService.ThreadManagementService, threads)),
+    })
+    .pipe(Effect.isSuccess);
+});
+
+const startRequest = (thread: Shell): StartRequest => ({
+  threadId: thread.id,
+  instanceId: thread.providerInstanceId,
+  model: thread.modelSelection.model,
+  resetAt: thread.usageLimitResetAt,
+});
+
+/** With the Codex login the thread last ran on, which its next start keeps while that has a slot. */
+const withLastLogin = Effect.fn("t4.T4Http.withLastLogin")(function* (
+  request: StartRequest,
+  thread: Shell | null,
+) {
+  if (
+    request.instanceId !== CODEX_INSTANCE_ID ||
+    thread?.providerInstanceId !== CODEX_INSTANCE_ID ||
+    !hasCodexAccounts()
+  )
+    return request;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const records = yield* threads
+    .getProjectThreadRecords({ projectId: thread.projectId, threadId: thread.id }, [
+      "providerThreads",
+    ])
+    .pipe(Effect.orElseSucceed(() => null));
+  const active = records?.providerThreads.find(({ id }) => id === thread.activeProviderThreadId);
+  return { ...request, lastLogin: codexAccountFromSessionId(active?.providerSessionId) };
+});
+
+const PROBE_MS = 20_000;
+// A login added or signed in, or a new weekly reading, can end a wait early.
+const LOGIN_CHECK_MS = 60_000;
+
+/**
+ * Resumes `queue` in its order, each thread as soon as a login it can use has a slot, and returns
+ * those it sent on. The first start on each login probes it: the next one there waits 20 s, and goes
+ * out only if the limit has reset. A thread whose logins are all used up leaves the queue.
+ */
 export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
-  thread: Shell,
-  pace: ReturnType<typeof resumePace>,
+  queue: ReadonlyArray<Shell>,
+  pace: ReturnType<typeof resumePace> = resumePace(),
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const read = threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null));
-  while (true) {
+  const resumed: Array<Shell["id"]> = [];
+  const probes = new Map<string, { readonly thread: Shell; readonly until: number }>();
+  const probed = new Set<string>();
+  let waiting = queue;
+  while (waiting.length > 0) {
     const now = yield* Clock.currentTimeMillis;
-    const at = nextResumeSlotAt(now, pace);
-    if (at > now) {
-      yield* Effect.sleep(Duration.millis(at - now));
-      continue;
-    }
-    const fresh = yield* read;
-    const nowMs = yield* Clock.currentTimeMillis;
-    if (!stillWaiting(thread, fresh, nowMs)) return false;
-    if (!takeResumeSlot(nowMs, pace)) continue;
-    const delivery = yield* T4Delivery.T4Delivery;
-    const withNotes = yield* T4ReleaseAlert.resumeWithHeldNotes({
-      store: yield* T4Store.T4Store,
-      delivery,
-      threads,
-      threadId: fresh.id,
-      now: nowMs,
-    }).pipe(Effect.orElseSucceed(() => null));
-    if (withNotes !== false) return withNotes === true;
-    // A due Claude or Codex retry can race the scheduled worker. Use its guarded command and identity.
-    if (
-      fresh.providerInstanceId === CLAUDE_INSTANCE_ID ||
-      fresh.providerInstanceId === CODEX_INSTANCE_ID
-    ) {
-      const due = limitRecoveryCommand(fresh, true, nowMs);
-      if (due?.type === "message.dispatch")
-        return yield* threads.dispatch(due).pipe(Effect.isSuccess);
-    }
-    const pendingQuestion = fresh.pendingRuntimeRequest;
-    let interruptedQuestionId: OrchestrationV2RuntimeRequest["id"] | undefined;
-    if (pendingQuestion !== null && isNonBlockingMessageQuestion(pendingQuestion)) {
-      const records = yield* threads
-        .getProjectThreadRecords(
-          { projectId: fresh.projectId, threadId: fresh.id },
-          ["turnItems", "runtimeRequests"],
-          { turnItemTypes: ["user_input_request"] },
-        )
-        .pipe(Effect.orElseSucceed(() => null));
-      const open = records?.runtimeRequests.find(
-        (candidate) => candidate.status === "pending" && candidate.id === pendingQuestion.id,
+    for (const [login, { thread, until }] of probes) {
+      if (until > now) continue;
+      probes.delete(login);
+      const refused = yield* threads.getThreadShell(thread.id).pipe(
+        Effect.map((fresh) => fresh !== null && stoppedByLimit(fresh)),
+        // Unread counts as refused: a limit that is still on would stop all those behind it too.
+        Effect.orElseSucceed(() => true),
       );
-      const item =
-        open === undefined
-          ? undefined
-          : records?.turnItems.find(
-              (candidate) =>
-                candidate.type === "user_input_request" && candidate.requestId === open.id,
-            );
-      if (
-        records !== null &&
-        open !== undefined &&
-        open.responseCapability.type === "message" &&
-        item?.type === "user_input_request"
-      ) {
-        const { briefStatus } = yield* readOpenQuestionBrief({
-          threads,
-          thread: fresh,
-          open,
-          item,
-          requestItems: records.turnItems,
-          runtimeRequests: records.runtimeRequests,
-        });
-        if (briefStatus === "interrupted") interruptedQuestionId = open.id;
-      }
+      if (!refused) continue;
+      loginRefused(thread.providerInstanceId, now, pace);
+      yield* Effect.logInfo("t4 resume: the limit has not reset yet", { probe: thread.id, login });
     }
-    const briefResumeQuestionId = interruptedQuestionId;
-    // t4 fork (AI-856): either prefix tells the orchestrator that a helper goes on with its task.
-    const resumeMessagePrefix =
-      briefResumeQuestionId !== undefined
-        ? briefResumeMessagePrefix(briefResumeQuestionId)
-        : fresh.lineage.relationshipToParent === "subagent"
-          ? LIMIT_RESUME_MESSAGE_PREFIX
-          : undefined;
-    const resumeMessageId =
-      resumeMessagePrefix === undefined
-        ? undefined
-        : yield* Effect.serviceOption(SecureRandom.SecureRandom).pipe(
-            Effect.flatMap((cryptoOpt) =>
-              Option.isSome(cryptoOpt)
-                ? cryptoOpt.value.uuidV4().pipe(Effect.orDie)
-                : Effect.succeed(String(nowMs)),
-            ),
-            Effect.map((suffix) => MessageId.make(`${resumeMessagePrefix}${suffix}`)),
-          );
-    return yield* delivery
-      .deliver({
-        target: fresh,
-        text:
-          briefResumeQuestionId === undefined
-            ? RESUME_NOTE
-            : `${RESUME_NOTE}\n\n${RESUME_OPEN_CARD_NOTE}`,
-        ...(resumeMessageId === undefined ? {} : { messageId: resumeMessageId }),
-        force: true,
-        createdBy: "system",
-        creationSource: "server",
-        stillCurrent: Effect.gen(function* () {
-          return stillWaiting(thread, yield* read, yield* Clock.currentTimeMillis);
-        }),
-      })
-      .pipe(Effect.isSuccess);
+    const holds = new Map([...probes].map(([login, { until }]) => [login, until] as const));
+    const logins = loginReader();
+    const next: Array<Shell> = [];
+    let wakeAt = now + LOGIN_CHECK_MS;
+    const wait = (thread: Shell, retryAt: number) => {
+      next.push(thread);
+      wakeAt = Math.min(wakeAt, retryAt);
+    };
+    for (const thread of waiting) {
+      const found = findStart(startRequest(thread), now, { pace, logins, holds });
+      if (found.login === undefined) {
+        if (!found.blocked) wait(thread, found.retryAt);
+        continue;
+      }
+      const fresh = yield* readShell(thread.id);
+      if (!stillWaiting(thread, fresh, yield* Clock.currentTimeMillis)) continue;
+      const request = yield* withLastLogin(startRequest(fresh), fresh);
+      const nowMs = yield* Clock.currentTimeMillis;
+      const start = takeStart(request, nowMs, { pace, holds });
+      if (start.login === undefined) {
+        if (!start.blocked) wait(thread, start.retryAt);
+        continue;
+      }
+      if (!(yield* sendResume(thread, fresh))) {
+        cancelStart(thread.id);
+        continue;
+      }
+      resumed.push(thread.id);
+      const login = `${request.instanceId}/${start.login}`;
+      if (probed.has(login)) continue;
+      probed.add(login);
+      probes.set(login, { thread, until: nowMs + PROBE_MS });
+      holds.set(login, nowMs + PROBE_MS);
+    }
+    waiting = next;
+    if (waiting.length === 0) break;
+    yield* Effect.sleep(Duration.millis(Math.max(0, wakeAt - (yield* Clock.currentTimeMillis))));
   }
+  return resumed;
 });
+
+/** When the last of `queue` should go out, if the logins stay as they are. */
+const resumesDoneAt = (queue: ReadonlyArray<Shell>, nowMs: number) => {
+  const pace = resumePace();
+  const logins = loginReader();
+  const providers = Map.groupBy(queue.map(startRequest), ({ instanceId }) => instanceId);
+  const waits = [...providers.values()].map((requests) => {
+    const first = Math.min(
+      ...requests.map((request) => {
+        const found = findStart(request, nowMs, { pace, logins });
+        return found.login === undefined ? found.retryAt : nowMs;
+      }),
+    );
+    const gaps = Math.ceil(
+      requests.length / Math.max(1, startsPerGap(requests, nowMs, pace, logins)),
+    );
+    // Infinity: no login is signed in.
+    return (Number.isFinite(first) ? first - nowMs : 0) + (gaps - 1) * pace.gapMs;
+  });
+  return nowMs + Math.max(...waits) + PROBE_MS;
+};
 
 const handleUsageIngest = Effect.fn("t4.T4Http.handleUsageIngest")(function* (
   mode: "replace" | "append",
@@ -2792,7 +2941,6 @@ export const layer = Layer.mergeAll(
         Effect.orElseSucceed(() => ({}) as typeof ResumeBody.Type),
       );
       const ledger = yield* T4Ledger.T4Ledger;
-      const threads = yield* ThreadManagementService.ThreadManagementService;
       const world = yield* ledger.world({ location: "active", unsettledOnly: true });
       const stopped = stoppedThreads(world, ledger);
       // Also those that cannot resume yet: the dashboard sorts its own paced queue by it.
@@ -2803,46 +2951,90 @@ export const layer = Layer.mergeAll(
         shortId: shortId(thread.id),
         title: thread.title,
       }));
-      if (todo.length === 0 || input.dryRun === true)
-        return json({ started: false, threads: listed, order });
-      if (!claimResumeRun()) return json({ started: false, running: true, threads: listed, order });
-      const pace = resumePace();
-      const stillLimited = (threadId: Shell["id"]) =>
-        threads.getThreadShell(threadId).pipe(
-          Effect.map(
-            (t) => t !== null && t.status === "failed" && t.lastErrorClass === "usage_limit",
-          ),
-          Effect.orElseSucceed(() => true),
-        );
-      // `cmd_resume`: probe one per provider; if a provider's probe is refused again within 20 s
-      // its limit has not reset - skip the rest for that provider while still resuming others.
-      const run = Effect.gen(function* () {
-        const probedProviders = new Set<string>();
-        const blockedProviders = new Set<string>();
-        for (const thread of todo) {
-          const provider = thread.providerInstanceId;
-          if (blockedProviders.has(provider)) continue;
-          if (!(yield* resumeOnPace(thread, pace)) || probedProviders.has(provider)) continue;
-          probedProviders.add(provider);
-          yield* Effect.sleep(Duration.seconds(20));
-          if (yield* stillLimited(thread.id)) {
-            blockedProviders.add(provider);
-            yield* Effect.logInfo("t4 resume: the limit has not reset yet", {
-              probe: thread.id,
-              provider,
-            });
-          }
-        }
-      }).pipe(Effect.ignoreCause({ log: true }), Effect.ensuring(Effect.sync(releaseResumeRun)));
-      yield* Effect.forkDetach(run);
+      // AI-877: an upgraded dashboard books its own starts on `resume-pace` when it sees sharedPace.
+      if (input.dryRun === true)
+        return json({ started: false, threads: listed, order, sharedPace: true });
+      if (todo.length === 0) return json({ started: false, threads: listed, order });
       // When the last resume should go out, for the dashboard's "resuming".
-      const startedMs = yield* Clock.currentTimeMillis;
       const finishesAt = DateTime.formatIso(
-        DateTime.makeUnsafe(
-          startedMs + Math.max(0, Math.ceil(todo.length / pace.batch) - 1) * pace.gapMs + 20_000,
+        DateTime.makeUnsafe(resumesDoneAt(todo, yield* Clock.currentTimeMillis)),
+      );
+      if (!claimResumeRun()) return json({ started: false, running: true, threads: listed, order });
+      yield* Effect.forkDetach(
+        resumeOnPace(todo).pipe(
+          Effect.ignoreCause({ log: true }),
+          Effect.ensuring(Effect.sync(releaseResumeRun)),
         ),
       );
       return json({ started: true, threads: listed, order, finishesAt });
+    }),
+  ),
+
+  // AI-877: the dashboard books its own starts here, and tells how much of each login's week is used.
+  route("POST", "/api/t4/resume-pace", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const http = yield* HttpServerRequest.HttpServerRequest;
+      const decoded = Option.flatMap(yield* Effect.option(http.json), decodeResumePaceBody);
+      if (Option.isNone(decoded)) return json({ error: "invalid resume-pace request" }, 400);
+      const input = decoded.value;
+      if ("weekly" in input) {
+        setWeeklyUse(input.provider, input.weekly, yield* Clock.currentTimeMillis);
+        return json({ ok: true });
+      }
+      const pace = resumePace();
+      const startedMs = yield* Clock.currentTimeMillis;
+      for (const provider of new Set(input.items.map((item) => item.provider))) {
+        for (const start of singleLoginStarts(provider, startedMs, pace)) {
+          const thread = yield* readShell(ThreadId.make(start.threadId));
+          if (thread?.providerInstanceId !== provider || !stoppedByLimit(thread)) continue;
+          const stoppedMs =
+            thread.latestRunCompletedAt == null
+              ? 0
+              : DateTime.toEpochMillis(thread.latestRunCompletedAt);
+          if (stoppedMs >= start.at) loginRefused(provider, stoppedMs, pace);
+        }
+      }
+      const logins = loginReader();
+      const requests = input.items.map(({ threadId, provider, model, resetAt }): StartRequest => ({
+        threadId,
+        instanceId: provider,
+        model,
+        resetAt,
+      }));
+      const granted: string[] = [];
+      let retryAt = Infinity;
+      for (const asked of requests) {
+        const now = yield* Clock.currentTimeMillis;
+        const found = findStart(asked, now, { by: "dashboard", pace, logins });
+        if (found.login === undefined || (input.probe && granted.length > 0)) {
+          retryAt = Math.min(retryAt, found.login === undefined ? found.retryAt : now);
+          continue;
+        }
+        const shell =
+          asked.instanceId === CODEX_INSTANCE_ID
+            ? yield* readShell(ThreadId.make(asked.threadId))
+            : null;
+        const start = takeStart(yield* withLastLogin(asked, shell), now, {
+          by: "dashboard",
+          pace,
+          logins,
+        });
+        if (start.login === undefined) retryAt = Math.min(retryAt, start.retryAt);
+        else granted.push(asked.threadId);
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      return json({
+        granted,
+        retryAfterMs:
+          granted.length === requests.length
+            ? null
+            : // No login is signed in, so there is no slot or reset to wait for.
+              Number.isFinite(retryAt)
+              ? Math.max(1, retryAt - nowMs)
+              : pace.gapMs,
+        batch: startsPerGap(requests, nowMs, pace, logins),
+        gapMs: pace.gapMs,
+      });
     }),
   ),
 );

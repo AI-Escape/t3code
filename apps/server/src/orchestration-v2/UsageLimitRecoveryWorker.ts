@@ -12,9 +12,21 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_INSTANCE_ID, claudeAccountsBlockedUntil } from "../t4/claudeAccounts.ts";
-import { CODEX_INSTANCE_ID, codexAccountsBlockedUntil } from "../t4/codexAccounts.ts";
+import {
+  CODEX_INSTANCE_ID,
+  codexAccountFromSessionId,
+  codexAccountsBlockedUntil,
+} from "../t4/codexAccounts.ts";
 import { limitResumeOrder, oldestStopFirst, stoppedAtMs } from "../t4/limitResumeOrder.ts";
-import { isAccountHandOff, nextResumeSlotAt, takeResumeSlot } from "../t4/limitResumePace.ts";
+import {
+  cancelStart,
+  dashboardStartsUntil,
+  findStart,
+  isAccountHandOff,
+  loginReader,
+  type StartRequest,
+  takeStart,
+} from "../t4/limitResumePace.ts";
 import * as T4Delivery from "../t4/T4Delivery.ts";
 import * as T4Ledger from "../t4/T4Ledger.ts";
 import * as T4ReleaseAlert from "../t4/T4ReleaseAlert.ts";
@@ -41,6 +53,16 @@ const blockedUntilMs = ({ modelSelection }: ProjectionStore.ProjectionLimitRecov
       ? codexAccountsBlockedUntil()
       : 0;
 
+const startRequest = (thread: ProjectionStore.ProjectionLimitRecoveryCandidate): StartRequest => ({
+  threadId: thread.id,
+  instanceId: thread.modelSelection.instanceId,
+  model: thread.modelSelection.model,
+  resetAt: thread.usageLimitResetAt,
+  lastLogin: codexAccountFromSessionId(thread.providerSessionId),
+});
+
+// A login added or signed in, or a new weekly reading, sends no event the sweep could wake on.
+const LOGIN_CHECK_MS = 60_000;
 const RETRY_MIN_MS = 60_000;
 // A longer wait would itself make the thread late once the cause is gone.
 const RETRY_MAX_MS = 5 * 60_000;
@@ -69,8 +91,8 @@ const wantsResumeSlot = (
 /**
  * t4 fork: one sweep's commands, in the given order (limitResumeOrder.ts). A resume takes a slot of
  * the shared pace (limitResumePace.ts) unless the thread goes to another free account; `paced`
- * counts those held for a later sweep. A command in `failed` waits for its retry time and takes no
- * slot.
+ * counts those held for a later sweep, and the first of them can go at `pacedUntil`. A held one does
+ * not hold up those behind it. A command in `failed` waits for its retry time and takes no slot.
  */
 export function limitRecoveryCommands(
   candidates: ReadonlyArray<ProjectionStore.ProjectionLimitRecoveryCandidate>,
@@ -81,9 +103,11 @@ export function limitRecoveryCommands(
   order = oldestStopFirst,
 ) {
   let paced = 0;
+  let pacedUntil = Infinity;
   let blockedUntil = Infinity;
   let retryAt = Infinity;
   const produced = new Set<CommandId>();
+  const logins = loginReader();
   const commands = candidates.toSorted(order).flatMap((thread) => {
     const command = limitRecoveryCommand(thread, autoResume, nowMs, snooze);
     if (command === null) return [];
@@ -99,15 +123,24 @@ export function limitRecoveryCommands(
         blockedUntil = Math.min(blockedUntil, availableAt);
         return [];
       }
+      const heldUntil = dashboardStartsUntil(thread.id, nowMs);
+      if (heldUntil !== null) {
+        retryAt = Math.min(retryAt, heldUntil);
+        return [];
+      }
     }
-    if (wantsResumeSlot(thread, command, nowMs, failed) && !takeResumeSlot(nowMs)) {
-      paced++;
-      return [];
+    if (wantsResumeSlot(thread, command, nowMs, failed)) {
+      const start = takeStart(startRequest(thread), nowMs, { logins });
+      if (start.login === undefined) {
+        paced++;
+        pacedUntil = Math.min(pacedUntil, start.retryAt);
+        return [];
+      }
     }
     return [{ thread, command }];
   });
   for (const id of failed.keys()) if (!produced.has(id)) failed.delete(id);
-  return { commands, paced, blockedUntil, retryAt };
+  return { commands, paced, pacedUntil, blockedUntil, retryAt };
 }
 
 const makeSweep = Effect.gen(function* () {
@@ -140,15 +173,16 @@ const makeSweep = Effect.gen(function* () {
     const { autoResumeLimitedThreads: autoResume, snoozeLimitedThreads: snooze } = preferences;
     // t4 fork (AI-868): the order needs every open thread. Hundreds can be due for hours, so read
     // them only when a slot is free and there is a choice.
+    const logins = loginReader();
     const choosesNow =
-      nextResumeSlotAt(nowMs) <= nowMs &&
-      candidates.filter((thread) =>
-        wantsResumeSlot(
-          thread,
-          limitRecoveryCommand(thread, autoResume, nowMs, snooze),
-          nowMs,
-          failed,
-        ),
+      candidates.filter(
+        (thread) =>
+          wantsResumeSlot(
+            thread,
+            limitRecoveryCommand(thread, autoResume, nowMs, snooze),
+            nowMs,
+            failed,
+          ) && findStart(startRequest(thread), nowMs, { logins }).login !== undefined,
       ).length > 1;
     const order = choosesNow
       ? yield* ledger.world({ location: "active", unsettledOnly: true }).pipe(
@@ -161,7 +195,7 @@ const makeSweep = Effect.gen(function* () {
           ),
         )
       : oldestStopFirst;
-    const { commands, paced, blockedUntil, retryAt } = limitRecoveryCommands(
+    const { commands, paced, pacedUntil, blockedUntil, retryAt } = limitRecoveryCommands(
       candidates,
       autoResume,
       nowMs,
@@ -187,11 +221,14 @@ const makeSweep = Effect.gen(function* () {
             now: nowMs,
           });
           if (!resumed) yield* threads.dispatch(command);
+        } else {
+          cancelStart(thread.id);
         }
         failed.delete(command.commandId);
       }).pipe(
         Effect.catchCause((cause) => {
           recordFailedCommand(failed, command.commandId, nowMs);
+          cancelStart(thread.id);
           return Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
             threadId: thread.id,
             cause,
@@ -202,11 +239,11 @@ const makeSweep = Effect.gen(function* () {
     // A sweep that acted, or failed to, re-checks on the next tick.
     if (commands.length > 0) return;
     const wakeAt = yield* projections.getLimitRecoveryWakeAt(now);
-    // t4 fork: threads the pace held back are due when its next slot frees.
-    const pacedAt = paced > 0 ? nextResumeSlotAt(nowMs) : Infinity;
+    // t4 fork: threads the pace held back are due when a login they can use has a slot.
+    const checkAt = paced > 0 || blockedUntil < Infinity ? nowMs + LOGIN_CHECK_MS : Infinity;
     yield* due.record(
       readVersion,
-      Math.min(wakeAt ?? Infinity, pacedAt, blockedUntil, retryAt),
+      Math.min(wakeAt ?? Infinity, pacedUntil, blockedUntil, retryAt, checkAt),
       nowMs,
     );
   });

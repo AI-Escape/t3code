@@ -101,6 +101,7 @@ import {
   NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
 } from "@t3tools/contracts";
 import {
   createOrchestrationV2TurnItemVisibility,
@@ -258,7 +259,10 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "updatedAt"
   | "limitRecovery"
   | "snoozedUntil"
->;
+> & {
+  /** t4 fork (AI-877): the session its last turn ran on, which names the Codex login. */
+  readonly providerSessionId?: ProviderSessionId | null;
+};
 
 type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
 
@@ -6765,8 +6769,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly last_error: string | null;
           readonly pending_message_request_id: string | null;
           readonly pending_message_created_at: string | null;
+          readonly provider_session_id: string | null;
         }>`
           SELECT t.payload_json, r.run_id, r.completed_at,
+            (
+              SELECT active.provider_session_id
+              FROM orchestration_v2_projection_provider_threads active
+              WHERE active.provider_thread_id = json_extract(t.payload_json, '$.activeProviderThreadId')
+                AND active.provider_instance_id = t.provider_instance_id
+            ) AS provider_session_id,
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
             item.payload_json AS failure_payload_json,
             (
@@ -6933,6 +6944,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   },
             limitRecovery: thread.limitRecovery ?? null,
             snoozedUntil: thread.snoozedUntil ?? null,
+            providerSessionId:
+              row.provider_session_id === null
+                ? null
+                : ProviderSessionId.make(row.provider_session_id),
           });
         }
         return candidates;

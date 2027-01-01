@@ -195,7 +195,10 @@ export const make = (input: {
           : {}),
         ...(input.config.hasPendingBackgroundWork === undefined
           ? {}
-          : { hasPendingBackgroundWork: input.config.hasPendingBackgroundWork }),
+          : {
+              hasPendingBackgroundWork: input.config.hasPendingBackgroundWork,
+              hasPendingBackgroundWorkForThread: () => input.config.hasPendingBackgroundWork!,
+            }),
         ...(input.config.prepareCompaction === true
           ? { prepareCompaction: () => Effect.die("unexpected prepareCompaction") }
           : {}),

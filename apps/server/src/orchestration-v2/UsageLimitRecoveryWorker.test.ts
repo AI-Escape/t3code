@@ -46,7 +46,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "../t4/limitResumePace.ts";
+import { resetResumePace, takeStart } from "../t4/limitResumePace.ts";
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
 import * as T4Ledger from "../t4/T4Ledger.ts";
 import * as T4LedgerTestkit from "../t4/T4Ledger.testkit.ts";
@@ -702,8 +702,16 @@ it.effect("a resume that keeps failing is tried at 0, 1, 3, 7 and 12 minutes", (
       yield* Layer.build(layerWorker);
       yield* TestClock.adjust("2 minutes");
       assert.deepEqual(attempts, [0, 1]);
-      // Two of the pace's three slots are taken: the waiting command took none.
-      assert.equal(nextResumeSlotAt(startMs + 2 * 60_000), startMs + 2 * 60_000);
+      // A refused resume gives its slot back, and the waiting command took none.
+      const freeSlots = ["1", "2", "3", "4"].filter(
+        (other) =>
+          takeStart(
+            { threadId: other, instanceId: TEST_PROVIDER_INSTANCE_ID, model: "test-model" },
+            startMs + 2 * 60_000,
+          ).login !== undefined,
+      );
+      assert.lengthOf(freeSlots, 3);
+      resetResumePace();
       yield* TestClock.adjust("11 minutes");
       assert.deepEqual(attempts, [0, 1, 3, 7, 12]);
     }).pipe(
@@ -1049,7 +1057,7 @@ describe("a limit stop that T3 saves late", () => {
             dispatch: () =>
               Clock.currentTimeMillis.pipe(
                 Effect.tap((at) => Effect.sync(() => resumes.push(minutesAfterEnd(at)))),
-                Effect.andThen(Effect.die("no provider runs in this test")),
+                Effect.as({ sequence: 1, storedEvents: [] }),
               ),
           }),
         ),
@@ -1154,7 +1162,13 @@ describe("a limit stop that T3 saves late", () => {
         yield* TestClock.setTime(endedMs + (resumesAt ?? late + 10) * MINUTE);
         assert.deepEqual(resumes, resumesAt === null ? [] : [resumesAt]);
         const now = yield* Clock.currentTimeMillis;
-        const free = [1, 2, 3].filter(() => takeResumeSlot(now));
+        const free = ["1", "2", "3"].filter(
+          (other) =>
+            takeStart(
+              { threadId: other, instanceId: TEST_PROVIDER_INSTANCE_ID, model: "test-model" },
+              now,
+            ).login !== undefined,
+        );
         assert.lengthOf(free, 3 - slots);
       }).pipe(
         Effect.provide(

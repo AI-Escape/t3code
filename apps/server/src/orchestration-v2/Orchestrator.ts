@@ -169,11 +169,14 @@ import {
 } from "../t4/questionBrief.ts";
 import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
 // t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
+import { bookedLogin } from "../t4/limitResumePace.ts";
 import {
   CODEX_INSTANCE_ID,
+  codexAccountFromSessionId,
   codexAccountSessionBoxId,
   codexAccountSessionId,
   hasCodexAccounts,
+  isCodexAccountExhausted,
   pickCodexAccount,
   resolveCodexReusableSessionId,
 } from "../t4/codexAccounts.ts";
@@ -2155,16 +2158,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const boxId = yield* sessionBoxIdForThread(input.threadId, input.worktreePath);
     if (input.providerInstanceId === CODEX_INSTANCE_ID) {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const booked = bookedLogin(input.threadId, CODEX_INSTANCE_ID, nowMs);
       if (boxId !== null) {
         const accountKey = hasCodexAccounts(process.env)
-          ? pickCodexAccount(DateTime.toEpochMillis(yield* DateTime.now)).key
+          ? pickCodexAccount(nowMs, process.env, booked).key
           : "main";
         return codexAccountSessionBoxId(accountKey, boxId);
       }
       if (hasCodexAccounts(process.env)) {
-        return codexAccountSessionId(
-          pickCodexAccount(DateTime.toEpochMillis(yield* DateTime.now)).key,
-        );
+        return codexAccountSessionId(pickCodexAccount(nowMs, process.env, booked).key);
       }
     }
     return connectionOnBox(
@@ -2232,6 +2235,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (yield* probe.pipe(Effect.catchCause(() => Effect.succeed(true)))) return true;
     }
     return false;
+  });
+
+  // t4 fork (AI-877): a paced resume moves to the login it was booked on, but not away from a login
+  // that has room while this thread's work still runs there: the move would end that work.
+  const codexSessionForStart = Effect.fn("Orchestrator.codexSessionForStart")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly current: ProviderSessionId;
+    readonly projection: Pick<
+      OrchestrationV2ThreadProjection,
+      "providerSessions" | "providerThreads"
+    >;
+    readonly nowMs: number;
+    readonly boxId: string | null;
+  }) {
+    const currentKey = codexAccountFromSessionId(input.current);
+    const live = input.projection.providerSessions.find((session) => session.id === input.current);
+    const booked = bookedLogin(input.threadId, CODEX_INSTANCE_ID, input.nowMs);
+    const stays =
+      booked !== null &&
+      booked !== currentKey &&
+      currentKey !== null &&
+      !isCodexAccountExhausted(currentKey, input.nowMs) &&
+      live !== undefined &&
+      (yield* sessionHasBackgroundWork(live, input.projection.providerThreads));
+    return resolveCodexReusableSessionId(
+      input.current,
+      input.nowMs,
+      process.env,
+      input.boxId,
+      stays ? null : booked,
+    );
   });
 
   // Runs in every command transaction; avoid reading thousands of finished leaf nodes.
@@ -3602,12 +3636,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuedProviderThread.providerSessionId !== null &&
         !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
           ? queuedRun.providerInstanceId === CODEX_INSTANCE_ID
-            ? resolveCodexReusableSessionId(
-                queuedProviderThread.providerSessionId,
-                DateTime.toEpochMillis(now),
-                process.env,
-                queuedBoxId,
-              )
+            ? yield* codexSessionForStart({
+                threadId,
+                current: queuedProviderThread.providerSessionId,
+                projection,
+                nowMs: DateTime.toEpochMillis(now),
+                boxId: queuedBoxId,
+              })
             : queuedProviderThread.providerSessionId
           : null;
       const providerSessionId =
@@ -10099,12 +10134,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         reusableProviderThread?.providerSessionId == null
           ? null
           : modelSelection.instanceId === CODEX_INSTANCE_ID
-            ? resolveCodexReusableSessionId(
-                reusableProviderThread.providerSessionId,
-                DateTime.toEpochMillis(now),
-                process.env,
-                sameProviderBoxId,
-              )
+            ? yield* codexSessionForStart({
+                threadId: command.threadId,
+                current: reusableProviderThread.providerSessionId,
+                projection,
+                nowMs: DateTime.toEpochMillis(now),
+                boxId: sameProviderBoxId,
+              })
             : reusableProviderThread.providerSessionId;
       const providerSessionId =
         reusableSameProviderSessionId ??
@@ -10591,12 +10627,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       canResumeAcrossInstances || targetProviderThread?.providerSessionId == null
         ? null
         : modelSelection.instanceId === CODEX_INSTANCE_ID
-          ? resolveCodexReusableSessionId(
-              targetProviderThread.providerSessionId,
-              DateTime.toEpochMillis(now),
-              process.env,
-              targetReusableBoxId,
-            )
+          ? yield* codexSessionForStart({
+              threadId: command.threadId,
+              current: targetProviderThread.providerSessionId,
+              projection,
+              nowMs: DateTime.toEpochMillis(now),
+              boxId: targetReusableBoxId,
+            })
           : targetProviderThread.providerSessionId;
     const providerSessionId =
       reusableTargetSessionId ??

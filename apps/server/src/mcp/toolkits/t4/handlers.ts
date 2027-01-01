@@ -40,7 +40,6 @@ import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
 import * as T4Spawn from "../../../t4/T4Spawn.ts";
 import * as T4Store from "../../../t4/T4Store.ts";
 import { handoffGuard } from "../../../t4/handoffGuard.ts";
-import { pacific } from "../../../t4/pacificTime.ts";
 // t4 fork (AI-770): resolve Session Box watch cwd to main checkout on mserv.
 import * as T4SessionBoxManager from "../../../t4/remote/T4SessionBoxManager.ts";
 import {
@@ -1409,15 +1408,15 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           waiting: true,
           who,
           check,
-          deadline: pacific(watch.deadline),
-          next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. Every new message in it reaches you as a message (checked every ${Math.round(everyMs / 60_000)} min) until ${pacific(watch.deadline)}; the dashboard shows you as following ${who}. Stop with \`cancel: true\` when it no longer needs you.`,
+          deadline: T4ReplyWatch.pacific(watch.deadline),
+          next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. Every new message in it reaches you as a message (checked every ${Math.round(everyMs / 60_000)} min) until ${T4ReplyWatch.pacific(watch.deadline)}; the dashboard shows you as following ${who}. Stop with \`cancel: true\` when it no longer needs you.`,
         };
       return {
         waiting: true,
         who,
         check,
-        deadline: pacific(watch.deadline),
-        next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. You get one message when ${who} replies (checked every ${Math.round(everyMs / 60_000)} min). If nobody has by ${pacific(watch.deadline)}, the wait goes on the user's daily waiting-on-people card - you are not woken, and you never card the user about it; their decision (ask again, go ahead, new information) reaches you as a message. Carry on with other work meanwhile if there is any.`,
+        deadline: T4ReplyWatch.pacific(watch.deadline),
+        next: `${replaced ? "Replaced your earlier watch on " + who + ". " : ""}End your turn now. You get one message when ${who} replies (checked every ${Math.round(everyMs / 60_000)} min). If nobody has by ${T4ReplyWatch.pacific(watch.deadline)}, the wait goes on the user's daily waiting-on-people card - you are not woken, and you never card the user about it; their decision (ask again, go ahead, new information) reaches you as a message. Carry on with other work meanwhile if there is any.`,
       };
     }),
   ),
@@ -1457,13 +1456,13 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         about: w.about,
         via: w.via,
         thread: summaryOf(thread, now),
-        asked: `${pacific(w.since)} (${ago(w.since, now)} ago)`,
-        due: pacific(w.deadline),
+        asked: `${T4ReplyWatch.pacific(w.since)} (${ago(w.since, now)} ago)`,
+        due: T4ReplyWatch.pacific(w.deadline),
         overdue: T4ReplyWatch.isOverdue(w, now),
         bumps: w.bumps ?? 0,
-        lastBump: w.lastBumpAt === undefined ? null : pacific(w.lastBumpAt),
+        lastBump: w.lastBumpAt === undefined ? null : T4ReplyWatch.pacific(w.lastBumpAt),
         bundled: T4ReplyWatch.isBundled(w, now),
-        bundledAt: w.bundledAt === undefined ? null : pacific(w.bundledAt),
+        bundledAt: w.bundledAt === undefined ? null : T4ReplyWatch.pacific(w.bundledAt),
         failing: T4ReplyWatch.problemOf(w),
       }));
       if (input.digest !== true) return { waits: rows, digest: null, next: "" };

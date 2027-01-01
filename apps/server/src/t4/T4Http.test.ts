@@ -17,6 +17,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   ProviderSessionId,
   RunId,
   RuntimeRequestId,
@@ -79,8 +80,8 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
 import { accountStateWritten } from "./accountStateFile.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
-import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "./limitResumePace.ts";
-import { resetCodexAccountState } from "./codexAccounts.ts";
+import { bookedLogin, findStart, resetResumePace, takeStart } from "./limitResumePace.ts";
+import { codexAccountSessionId, resetCodexAccountState } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -790,6 +791,7 @@ it.effect(
       try {
         vi.stubEnv("T4_CLAUDE_ACCOUNTS_FILE", undefined);
         vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
+        NodeFS.writeFileSync(NodePath.join(dir, "seat.token"), "token");
         vi.stubEnv("T4_CLAUDE_ACCOUNTS", NodePath.join(dir, "seat.token"));
         vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
         resetClaudeAccountState();
@@ -813,7 +815,7 @@ it.effect(
         };
         let current = queued;
         const sent: Array<Parameters<ThreadManagementServiceShape["dispatch"]>[0]> = [];
-        const retry = T4Http.resumeOnPace(queued, pace).pipe(
+        const retry = T4Http.resumeOnPace([queued], pace).pipe(
           Effect.provide(
             Layer.mergeAll(
               Layer.mock(T4Delivery.T4Delivery)({}),
@@ -829,19 +831,24 @@ it.effect(
             ),
           ),
         );
-        takeResumeSlot(start, pace);
+        const other = { threadId: "other", instanceId, model: "claude-opus-5-5" };
+        takeStart(other, start, { pace });
         const pending = yield* retry.pipe(Effect.forkChild);
         yield* TestClock.adjust("1 minute");
         const free = start + 30 * 60_000;
         markClaudeAccountExhausted("seat", free, start + 60_000);
         yield* TestClock.adjust("4 minutes");
-        expect(yield* Fiber.join(pending)).toBe(false);
-        expect(nextResumeSlotAt(start + pace.gapMs, pace)).toBe(start + pace.gapMs);
+        expect(yield* Fiber.join(pending)).toEqual([]);
+        // It took no slot: the login's one slot is free at its reset.
+        expect(findStart({ ...other, threadId: "next" }, start + pace.gapMs, { pace })).toEqual({
+          retryAt: free,
+          blocked: true,
+        });
         yield* TestClock.adjust("25 minutes");
         current = { ...queued, latestRunId: RunId.make("another-failure") };
-        expect(yield* retry).toBe(false);
+        expect(yield* retry).toEqual([]);
         current = queued;
-        expect(yield* retry).toBe(true);
+        expect(yield* retry).toEqual([queued.id]);
         expect(sent).toEqual([limitRecoveryCommand(queued, true, free)]);
       } finally {
         vi.unstubAllEnvs();
@@ -987,7 +994,7 @@ it.effect(
                     },
                   ];
 
-            const resumed = yield* T4Http.resumeOnPace(queued, pace).pipe(
+            const resumed = yield* T4Http.resumeOnPace([queued], pace).pipe(
               Effect.provide(
                 Layer.mergeAll(
                   NodeCrypto.layer,
@@ -1073,7 +1080,7 @@ it.effect(
 
         // (a) Ready open card: plain RESUME_NOTE, NO t4:brief-resume: messageId, bounded read.
         const readyCase = yield* runCase("ready");
-        expect(readyCase.resumed).toBe(true);
+        expect(readyCase.resumed).toEqual([threadId]);
         expect(readyCase.delivered).toHaveLength(1);
         expect(readyCase.delivered[0]!.messageId).toBeUndefined();
         expect(readyCase.delivered[0]!.text).toContain("stopped on the provider's usage limit");
@@ -1085,7 +1092,7 @@ it.effect(
 
         // (b) Interrupted open card: t4:brief-resume:<requestId>: messageId + RESUME_OPEN_CARD_NOTE.
         const interruptedCase = yield* runCase("interrupted");
-        expect(interruptedCase.resumed).toBe(true);
+        expect(interruptedCase.resumed).toEqual([threadId]);
         expect(interruptedCase.delivered).toHaveLength(1);
         expect(interruptedCase.delivered[0]!.messageId).toMatch(
           new RegExp(`^t4:brief-resume:${requestId}:`),
@@ -1096,7 +1103,7 @@ it.effect(
 
         // (c) Unverifiable open question record: fail safe to plain RESUME_NOTE with no brief-resume id.
         const missingCase = yield* runCase("missing");
-        expect(missingCase.resumed).toBe(true);
+        expect(missingCase.resumed).toEqual([threadId]);
         expect(missingCase.delivered).toHaveLength(1);
         expect(missingCase.delivered[0]!.messageId).toBeUndefined();
         expect(missingCase.delivered[0]!.text).not.toContain(
@@ -1441,7 +1448,9 @@ it.effect(
       const body = (yield* Effect.promise(() => res.json())) as {
         threads: ReadonlyArray<{ threadId: string }>;
         order: ReadonlyArray<string>;
+        sharedPace?: boolean;
       };
+      expect(body.sharedPace).toBe(true);
       expect(body.threads.map((t) => t.threadId)).toEqual([
         "thread:release-manager",
         "thread:newest-word",
@@ -1456,6 +1465,218 @@ it.effect(
         "thread:older-word",
         "thread:no-word",
       ]);
+    }),
+);
+
+// t4 fork (AI-877)
+const claudeLogins = (keys: ReadonlyArray<string>) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-resume-logins-"));
+      for (const key of keys) NodeFS.writeFileSync(NodePath.join(dir, `${key}.token`), key);
+      vi.stubEnv("T4_CLAUDE_ACCOUNTS_FILE", undefined);
+      vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", undefined);
+      vi.stubEnv("T4_CLAUDE_ACCOUNTS_STATE", NodePath.join(dir, "state.json"));
+      vi.stubEnv(
+        "T4_CLAUDE_ACCOUNTS",
+        keys.map((key) => NodePath.join(dir, `${key}.token`)).join(","),
+      );
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      resetClaudeAccountState();
+      resetResumePace();
+      return dir;
+    }),
+    (dir) =>
+      Effect.promise(async () => {
+        vi.unstubAllEnvs();
+        await accountStateWritten(NodePath.join(dir, "state.json"));
+        resetClaudeAccountState();
+        resetCodexAccountState();
+        resetResumePace();
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }),
+  );
+
+it.effect("resume-limited goes on with the other logins when one login's probe is refused", () =>
+  Effect.gen(function* () {
+    yield* claudeLogins(["a", "b"]);
+    const start = Date.UTC(2027, 0, 1, 23);
+    yield* TestClock.setTime(start);
+    const limited = (provider: string, name: string): OrchestrationV2ThreadShell => ({
+      ...antigravityLimited(`${provider}-${name}`, "2027-01-01T22:59:00.000Z"),
+      providerInstanceId: ProviderInstanceId.make(provider),
+      modelSelection: { instanceId: ProviderInstanceId.make(provider), model: "test-model" },
+      latestRunCompletedAt: DateTime.makeUnsafe(start - 3_600_000),
+    });
+    const numbers = ["1", "2", "3", "4", "5", "6"];
+    const queue = [
+      ...numbers.map((name) => limited("claudeAgent", name)),
+      ...numbers.map((name) => limited("antigravity", name)),
+    ];
+    const running = new Set<string>();
+    const sent: Array<readonly [second: number, threadId: string]> = [];
+    const run = yield* T4Http.resumeOnPace(queue).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(T4Store.T4Store)({ metaValues: () => Effect.succeed(new Map()) }),
+          Layer.mock(T4Delivery.T4Delivery)({
+            deliver: ({ target }) =>
+              Effect.gen(function* () {
+                const now = yield* Clock.currentTimeMillis;
+                sent.push([(now - start) / 1_000, target.id]);
+                // `a` and Antigravity refuse: their limits have not reset.
+                if (target.id === "claudeAgent-1")
+                  markClaudeAccountExhausted("a", start + 7_200_000, now);
+                else if (target.id !== "antigravity-1") running.add(target.id);
+                return {
+                  messageId: MessageId.make(target.id),
+                  delivery: "started" as const,
+                  how: "delivered",
+                };
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed({
+                ...queue.find((thread) => thread.id === id)!,
+                ...(running.has(id) ? { status: "running" as const } : {}),
+              }),
+          }),
+        ),
+      ),
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("10 minutes");
+    yield* Fiber.join(run);
+    expect(sent).toEqual([
+      [0, "claudeAgent-1"],
+      [0, "claudeAgent-2"],
+      [0, "antigravity-1"],
+      [20, "claudeAgent-3"],
+      [20, "claudeAgent-4"],
+      [300, "claudeAgent-5"],
+      [320, "claudeAgent-6"],
+    ]);
+  }),
+);
+
+it.effect(
+  "POST /api/t4/resume-pace books the dashboard's starts on the logins that have room",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* claudeLogins(["a", "b", "c", "d"]);
+      const shells = new Map<string, OrchestrationV2ThreadShell>();
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* operatorServices([], {
+        getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+        getProjectThreadRecords: () =>
+          Effect.succeed({
+            providerThreads: [{ id: "on-y", providerSessionId: codexAccountSessionId("y") }],
+          } as never),
+      });
+      const post = (body: unknown) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request("http://t4.local/api/t4/resume-pace", {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+        });
+      const items = (provider: string, from: number, to: number) =>
+        Array.from({ length: to - from + 1 }, (_, index) => ({
+          threadId: `${provider}-${from + index}`,
+          provider,
+          model: "test-model",
+          resetAt: null,
+        }));
+      const ids = (provider: string, from: number, to: number) =>
+        items(provider, from, to).map(({ threadId }) => threadId);
+
+      expect((yield* post({ probe: true })).status).toBe(400);
+      const reading = { window: "seven_day", resetsAt: null };
+      expect(
+        yield* post({
+          provider: "claudeAgent",
+          weekly: [
+            { ...reading, key: "b", usedPercent: 92 },
+            { ...reading, key: "not-ours", usedPercent: 99 },
+          ],
+        }),
+      ).toEqual({ status: 200, body: { ok: true } });
+
+      const probe = yield* post({ items: items("claudeAgent", 1, 14), probe: true });
+      expect(probe.body).toEqual({
+        granted: ids("claudeAgent", 1, 1),
+        retryAfterMs: 1,
+        batch: 10,
+        gapMs: 300_000,
+      });
+      const rest = yield* post({ items: items("claudeAgent", 2, 14), probe: false });
+      expect(rest.body).toMatchObject({ granted: ids("claudeAgent", 2, 10), batch: 10 });
+      expect(rest.body.retryAfterMs).toBeGreaterThan(200_000);
+      expect(rest.body.retryAfterMs).toBeLessThanOrEqual(300_000);
+      expect((yield* post({ items: items("claudeAgent", 2, 3), probe: false })).body).toMatchObject(
+        {
+          granted: ids("claudeAgent", 2, 3),
+          retryAfterMs: null,
+        },
+      );
+
+      // A refused probe marks its login, so the next probe goes to another one, until none is left.
+      resetResumePace();
+      const now = yield* Effect.sync(Date.now);
+      markClaudeAccountExhausted("a", now + 7_200_000, now);
+      const next = yield* post({ items: items("claudeAgent", 1, 2), probe: true });
+      expect(next.body).toMatchObject({ granted: ids("claudeAgent", 1, 1), batch: 9 });
+      for (const key of ["b", "c", "d"]) markClaudeAccountExhausted(key, now + 3_600_000, now);
+      const none = yield* post({ items: items("claudeAgent", 2, 2), probe: true });
+      expect(none.body).toMatchObject({ granted: [], batch: 0 });
+      expect(none.body.retryAfterMs).toBeGreaterThan(3_500_000);
+
+      // A provider with one login: T3 sees from the thread that its probe was refused.
+      const single = items("antigravity", 1, 3);
+      expect((yield* post({ items: single, probe: true })).body).toMatchObject({
+        granted: ids("antigravity", 1, 1),
+        batch: 3,
+      });
+      shells.set("antigravity-1", {
+        ...antigravityLimited("antigravity-1", "2099-01-01T00:00:00.000Z"),
+        latestRunCompletedAt: DateTime.makeUnsafe(yield* Effect.sync(Date.now)),
+      });
+      expect((yield* post({ items: single.slice(1), probe: true })).body).toMatchObject({
+        granted: [],
+        batch: 0,
+      });
+
+      // A Codex thread is booked on the login it last ran on, a new one on the first.
+      const accounts = ["x", "y"].map((key) => ({ key, home: NodePath.join(dir, key) }));
+      for (const { key, home } of accounts) {
+        NodeFS.mkdirSync(home);
+        NodeFS.writeFileSync(
+          NodePath.join(home, "auth.json"),
+          JSON.stringify({ OPENAI_API_KEY: key }),
+        );
+      }
+      NodeFS.writeFileSync(NodePath.join(dir, "codex.json"), JSON.stringify({ accounts }));
+      vi.stubEnv("T4_CODEX_ACCOUNTS_FILE", NodePath.join(dir, "codex.json"));
+      vi.stubEnv("T4_CODEX_ACCOUNTS_STATE", NodePath.join(dir, "codex-state.json"));
+      resetCodexAccountState();
+      shells.set("codex-1", {
+        ...antigravityLimited("codex-1", "2000-01-01T00:00:00.000Z"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        activeProviderThreadId: ProviderThreadId.make("on-y"),
+      });
+      expect((yield* post({ items: items("codex", 1, 2), probe: false })).body).toMatchObject({
+        granted: ids("codex", 1, 2),
+        batch: 6,
+      });
+      const booked = yield* Effect.sync(Date.now);
+      expect(ids("codex", 1, 2).map((id) => bookedLogin(id, "codex", booked))).toEqual(["y", "x"]);
     }),
 );
 

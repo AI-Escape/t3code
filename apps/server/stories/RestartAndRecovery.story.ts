@@ -7,6 +7,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as T4ProviderActivity from "../src/t4/providerActivity.ts";
 import * as T4Config from "../src/t4/T4Config.ts";
+import * as T4PlanBriefGate from "../src/t4/planBriefGate.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
 import * as T4Sql from "../src/t4/T4Sql.ts";
 import * as T4Stalls from "../src/t4/T4Stalls.ts";
@@ -367,6 +368,7 @@ describe("Spec: Hung T3 tools (AI-865)", () => {
               stallRecovery: { enabled: true, silenceMinutes: 15, repeatHours: 6 },
             }),
           ),
+          Layer.provideMerge(T4PlanBriefGate.layer),
           Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
           Layer.orDie,
         ),

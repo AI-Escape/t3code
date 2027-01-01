@@ -24,13 +24,3 @@ export const formatPacificTime = (
   }).format(ms);
   return `${formatted} PT`;
 };
-
-const PACIFIC = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/Los_Angeles",
-  weekday: "short",
-  hour: "numeric",
-  minute: "2-digit",
-});
-
-/** "Mon 2:40 PM PT" - the user reads these notes, and the user reads Pacific (AI-142). */
-export const pacific = (ms: number) => `${PACIFIC.format(ms)} PT`;

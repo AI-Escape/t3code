@@ -475,6 +475,8 @@ export const layerProduction = Layer.mergeAll(
         layerScheduledTaskProvided,
         // Box stops close idle agents (AI-844).
         layerProviderSessionManagerProvided,
+        // The stall guard asks for the card that goes with the turn it cuts (AI-875).
+        T4PlanBriefGate.layer,
       ),
     ),
   ),

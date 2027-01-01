@@ -6,11 +6,12 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
-import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import { RunId, ThreadId } from "@t3tools/contracts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
+import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Stalls from "./T4Stalls.ts";
 import * as T4Store from "./T4Store.ts";
@@ -266,7 +267,9 @@ describe("silentTurn with a hung T3 tool (AI-865)", () => {
     ];
     const silent = hung(batch);
     expect(silent?.hungT3Tools).toEqual(["pull_request_create", "schedule_task"]);
-    expect(stallNote(silent!, null)).toContain("pull_request_create, schedule_task");
+    expect(stallNote(silent!, { question: false, secret: false })).toContain(
+      "pull_request_create, schedule_task",
+    );
     // Codex runs them side by side and does not say that its command still runs.
     expect(hung(batch, false)).toBeUndefined();
   });
@@ -323,7 +326,7 @@ describe("T4Stalls.sweep scoping (AI-770)", () => {
         }),
     });
     return T4Stalls.sweep.pipe(
-      Effect.provide(layer),
+      Effect.provide(Layer.merge(layer, T4PlanBriefGate.layer)),
       Effect.map(() => {
         expect(calls).toEqual([{ location: "active", activityCandidatesOnly: true }]);
       }),
@@ -331,71 +334,57 @@ describe("T4Stalls.sweep scoping (AI-770)", () => {
   });
 });
 
-describe("T4Stalls.sweep's note about questions (AI-875)", () => {
-  const noteAfter = (pendingAfterCut: OrchestrationV2ThreadShell["pendingRuntimeRequest"]) => {
-    const stalled = McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-stalled"));
-    const notes: Array<string> = [];
-    const layer = sweepLayer(
-      {
-        getShellSnapshot: () =>
-          Effect.succeed({ threads: [stalled], archivedThreads: [] } as never),
-        getProjectThreadRecords: () =>
-          Effect.succeed({
-            runs: [{ id: stalled.activeRunId, startedAt: utcAt(40) }],
-            turnItems: [
-              { ...item(1, "assistant_message", "completed", 20), runId: stalled.activeRunId },
-            ],
-          } as never),
-        interruptThread: () => Effect.succeed({} as never),
-        getThreadShell: () =>
-          Effect.succeed({
-            ...stalled,
-            activeRunId: null,
-            status: "interrupted",
-            pendingRuntimeRequest: pendingAfterCut,
-          }),
-      },
-      {
-        deliver: (input) =>
-          Effect.sync(() => {
-            notes.push(input.text);
-            return {} as never;
-          }),
-      },
-    );
-    return Effect.gen(function* () {
+describe("T4Stalls.sweep's note about a question (AI-875)", () => {
+  const runId = RunId.make("run:stalled");
+  const stalled = McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-stalled"), {
+    activeRunId: runId,
+  });
+
+  it.effect.each([
+    ["a card still held until the turn ends is lost: ask it again", "held"],
+    ["a secret card of the turn is cancelled: ask for it again", "secret"],
+    // The thread shows no open question here: T3 can save a posted card minutes after the restart.
+    ["any other card is open, also when T3 has not saved it yet", "other"],
+  ] as const)("%s", ([, card]) =>
+    Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
-      const sweep = yield* Effect.forkChild(T4Stalls.sweep);
+      const held = yield* T4PlanBriefGate.T4PlanBriefHold;
+      if (card === "held") yield* held.hold({ threadId: stalled.id, runId } as never);
+      const notes: Array<string> = [];
+      const layer = sweepLayer(
+        {
+          getShellSnapshot: () =>
+            Effect.succeed({ threads: [stalled], archivedThreads: [] } as never),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              runs: [{ id: runId, startedAt: utcAt(40) }],
+              turnItems: [
+                { ...item(1, "assistant_message", "completed", 20), runId },
+                ...(card === "secret"
+                  ? [{ ...item(2, "secret_request", "waiting", 20), runId }]
+                  : []),
+              ],
+            } as never),
+          // As when the real run ends: its held card goes with it.
+          interruptThread: () => held.discard(stalled.id, runId).pipe(Effect.as({} as never)),
+          getThreadShell: () =>
+            Effect.succeed({ ...stalled, activeRunId: null, status: "interrupted" }),
+        },
+        {
+          deliver: (input) =>
+            Effect.sync(() => {
+              notes.push(input.text);
+              return {} as never;
+            }),
+        },
+      );
+      const sweep = yield* Effect.forkChild(T4Stalls.sweep.pipe(Effect.provide(layer)));
       yield* TestClock.adjust("2 seconds");
       yield* Fiber.join(sweep);
       expect(notes).toHaveLength(1);
-      return notes[0]!;
-    }).pipe(Effect.provide(layer));
-  };
-
-  it.effect("tells it to ask a question again that was lost with the turn", () =>
-    Effect.gen(function* () {
-      const note = yield* noteAfter(null);
-      expect(note).toContain("No question of yours to the user is open");
-      expect(note).toContain("ask it again");
-      expect(note).not.toContain("still open");
-    }),
-  );
-
-  it.effect("tells it not to ask an open question again, and dates it", () =>
-    Effect.gen(function* () {
-      const note = yield* noteAfter({
-        id: "msg-card" as never,
-        kind: "user_input",
-        createdAt: DateTime.makeUnsafe("2027-01-01T19:20:00Z"),
-        blocking: false,
-      });
-      expect(note).toContain(
-        "What you asked the user at Fri 11:20 AM PT is still open: don't ask it again",
-      );
-      expect(note).toContain(
-        "If you asked anything after that and see no answer to it, it was lost",
-      );
-    }),
+      expect(notes[0]!.includes("was lost with that turn")).toBe(card === "held");
+      expect(notes[0]!.includes("it is still open: don't ask again")).toBe(card !== "held");
+      expect(notes[0]!.includes("request for a secret was cancelled")).toBe(card === "secret");
+    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
   );
 });

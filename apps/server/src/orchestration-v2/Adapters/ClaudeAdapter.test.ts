@@ -105,6 +105,7 @@ import {
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import { resetClaudeAccountState } from "../../t4/claudeAccounts.ts";
+import { bookedLogin, resetResumePace, takeStart } from "../../t4/limitResumePace.ts";
 import { assembleQuestionBrief } from "../../t4/questionBrief.ts";
 import { QUESTION_POSTED_NOTE } from "../../t4/questionsAsMessages.ts";
 import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
@@ -7479,6 +7480,45 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       assert.equal(h.claude.processCount(), 2);
       assert.equal(token(), "token-2");
       assert.equal(h.claude.latestOptions()?.resume, NATIVE_SESSION);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  // t4 fork (AI-877)
+  it.effect("opens a paced resume on the login it was booked on, and keeps an open process", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t4-claude-booked-" });
+      const reset = () => {
+        vi.unstubAllEnvs();
+        resetClaudeAccountState();
+        resetResumePace();
+      };
+      yield* fileSystem.writeFileString(`${dir}/c1.token`, "token-1");
+      yield* fileSystem.writeFileString(`${dir}/c2.token`, "token-2");
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          reset();
+          vi.stubEnv("T4_CLAUDE_ACCOUNTS", `${dir}/c1.token,${dir}/c2.token`);
+          vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+        }),
+        () => Effect.sync(reset),
+      );
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const book = (threadId: string, at = now) =>
+        takeStart({ threadId, instanceId: "claudeAgent", model: "test-model" }, at);
+      for (const other of ["1", "2", "3"]) assert.deepEqual(book(other), { login: "c1" });
+      const h = yield* makeClaudeHarness();
+      const threadId = "thread-claude-test";
+      assert.deepEqual(book(threadId), { login: "c2" });
+      yield* h.startTurn("Continue where you left off.");
+      assert.equal(h.claude.latestOptions()?.env?.CLAUDE_CODE_OAUTH_TOKEN, "token-2");
+      yield* h.finishTurn("Done.");
+
+      // `c1` has room again, but the open process stays where it is.
+      assert.deepEqual(book(threadId, now + 300_000), { login: "c2" });
+      yield* h.startTurn("Go on.", { providerTurnOrdinal: 2 });
+      assert.equal(h.claude.processCount(), 1);
+      assert.isNull(bookedLogin(threadId, "claudeAgent", now + 300_000));
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 

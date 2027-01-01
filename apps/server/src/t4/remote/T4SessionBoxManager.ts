@@ -37,7 +37,7 @@ import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ServerConfig from "../../config.ts";
 import * as LaunchProcess from "../launchProcess.ts";
 import { OutsideEffectLane } from "../outsideEffectLane.ts";
-import { restartQuestionNote } from "../questionsAsMessages.ts";
+import { RESTART_QUESTION_NOTE } from "../questionsAsMessages.ts";
 import { hasBlockingRuntimeRequest, isRunning, isSettled, isSnoozed } from "../T4Threads.ts";
 
 import {
@@ -483,7 +483,6 @@ export type SpotReclaimResumeThreadShell = Pick<
   | "latestRunStartedAt"
   | "latestRunCompletedAt"
   | "latestRunStopRequested"
-  | "pendingRuntimeRequest"
   | "updatedAt"
 >;
 
@@ -699,11 +698,11 @@ const DEVBOX_JOB_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const DEVBOX_JOB_FETCH_CHUNK_BYTES = 64 * 1024;
 const DEVBOX_JOB_MAX_LOG_BYTES = 4_194_304;
 const DEVBOX_JOB_MAX_CMD_ARGS = 64;
-const spotReclaimResumeNote = (thread: SpotReclaimResumeThreadShell) =>
+const SPOT_RECLAIM_RESUME_NOTE =
   "(Thread tools: AWS Spot reclaimed the previous Session Box mid-turn, so your session is resuming " +
   "on an on-demand EC2 Session Box. Check `git status` and `git diff`, rebuild `.venv` or " +
   "`node_modules` if needed, re-run any command that was cut off, and carry on from where you left " +
-  `off.${restartQuestionNote(thread)})`;
+  `off. ${RESTART_QUESTION_NOTE})`;
 const DEVBOX_EXEC_TIMEOUT_MS = 360_000;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
 // Cap on one /private-sync request body, not on what is kept: larger files come with the pull.
@@ -12888,7 +12887,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 const delivered = yield* sweepOptions
                   .deliver({
                     target: shell,
-                    text: spotReclaimResumeNote(shell),
+                    text: SPOT_RECLAIM_RESUME_NOTE,
                     force: true,
                     createdBy: "system",
                     creationSource: "server",
