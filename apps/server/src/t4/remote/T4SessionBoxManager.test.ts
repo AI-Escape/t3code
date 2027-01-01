@@ -212,9 +212,10 @@ function buildManagerLayer(
     readonly runningHealthRecheckMs?: number;
     readonly maxArtifactsBundleBytes?: number;
     readonly maxPrivateBundleBytes?: number;
+    readonly maxArtifactsRestoreBytes?: number;
     readonly maxBootstrapBodyBytes?: number;
-    readonly privatePullTimeoutMs?: number;
-    readonly privatePullBackoffMs?: number;
+    readonly homePullTimeoutMs?: number;
+    readonly homePullBackoffMs?: number;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -247,19 +248,30 @@ function buildManagerLayer(
     ...(overrides.maxPrivateBundleBytes !== undefined
       ? { maxPrivateBundleBytes: overrides.maxPrivateBundleBytes }
       : {}),
+    ...(overrides.maxArtifactsRestoreBytes !== undefined
+      ? { maxArtifactsRestoreBytes: overrides.maxArtifactsRestoreBytes }
+      : {}),
     ...(overrides.maxBootstrapBodyBytes !== undefined
       ? { maxBootstrapBodyBytes: overrides.maxBootstrapBodyBytes }
       : {}),
-    ...(overrides.privatePullTimeoutMs !== undefined
-      ? { privatePullTimeoutMs: overrides.privatePullTimeoutMs }
+    ...(overrides.homePullTimeoutMs !== undefined
+      ? { homePullTimeoutMs: overrides.homePullTimeoutMs }
       : {}),
-    ...(overrides.privatePullBackoffMs !== undefined
-      ? { privatePullBackoffMs: overrides.privatePullBackoffMs }
+    ...(overrides.homePullBackoffMs !== undefined
+      ? { homePullBackoffMs: overrides.homePullBackoffMs }
       : {}),
     slotPollIntervalMs: 25,
     slotWaitTimeoutMs: 2_000,
   }).pipe(Layer.provideMerge(storeLayer));
 }
+
+/** Repeats `check` until it is true, for work the manager does in the background with real I/O. */
+const eventually = <E, R>(check: Effect.Effect<boolean, E, R>) =>
+  check.pipe(
+    // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- gives real file and HTTP I/O a turn; nothing is timed.
+    Effect.tap(() => Effect.promise(() => new Promise((resolve) => setImmediate(resolve)))),
+    Effect.repeat({ until: (done) => done }),
+  );
 
 describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", () => {
   it("loads devbox.json sessionBoxes config + env overrides and keeps opt-in off by default", () => {
@@ -6207,6 +6219,9 @@ if (op === "launch") {
             "USA-7001/prod-proof/run-1/summary.json",
             "USA-7001/comms-proof/run-1/review.json",
             "USA-7001/comms-proof/run-1/summary.json",
+            // A new disk also gets the small files of the folder that did not fit whole (AI-819).
+            "USA-7001/code-proof/run-1/nested/summary.json",
+            "USA-7001/target.json",
           ]);
 
           yield* store.upsertBox(
@@ -7483,7 +7498,7 @@ if (op === "launch") {
               snapshotPath: safeSnapPath,
               snapshotSha256: safeSnapSha,
               snapshotCreatedAt: nowT,
-              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
+              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
               lastActiveAt: nowT,
               createdAt: nowT,
               updatedAt: nowT,
@@ -8340,7 +8355,7 @@ if (id === "i-camel") {
               snapshotPath: safeWakeSnap.snapshotPath,
               snapshotSha256: safeWakeSnap.snapshotSha256,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
+              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -8436,7 +8451,7 @@ if (id === "i-camel") {
               snapshotPath: safeReapSnap.snapshotPath,
               snapshotSha256: safeReapSnap.snapshotSha256,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
+              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -10330,7 +10345,7 @@ if (id === "i-camel") {
               snapshotPath: snapFile,
               snapshotSha256: snapSha,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
+              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -10430,7 +10445,7 @@ if (id === "i-camel") {
               snapshotPath: snapFile,
               snapshotSha256: snapSha,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ privateCopyVerified: true }),
+              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -11595,8 +11610,8 @@ if (id === "i-camel") {
           awsDriver: customAwsDriver,
           healthPollIntervalMs: 10,
           healthTimeoutMs: 5_000,
-          privatePullTimeoutMs: 10_000,
-          privatePullBackoffMs: 0,
+          homePullTimeoutMs: 10_000,
+          homePullBackoffMs: 0,
         });
 
         yield* Effect.gen(function* () {
@@ -11606,7 +11621,7 @@ if (id === "i-camel") {
           const privRoot = NodePath.join(f.homeDir, "private");
 
           // 1. Running pre-bake AMI stop-migrate-terminate is BLOCKED when ~/private pull fails,
-          //    leaving EBS in stopped state with privateCopyVerified unset; succeeds once pull works.
+          //    leaving EBS in stopped state with homeFoldersCopied unset; succeeds once pull works.
           agentPrebakeStop.writePrivateFile("AI-807/prebake.json", '{"v":1}\n', {
             mode: 0o644,
             mtimeMs: BASE_TIME_MS,
@@ -11639,7 +11654,7 @@ if (id === "i-camel") {
           const prebakeFailMeta = JSON.parse(
             afterPrebakeFail?.sessionMetadataJson ?? "{}",
           ) as T4SessionBoxManager.SessionBoxProviderMetadata;
-          expect(prebakeFailMeta.privateCopyVerified).toBeUndefined();
+          expect(prebakeFailMeta.homeFoldersCopied).toBeUndefined();
           expect(prebakeFailMeta.preserveLocalArtifactsOnNextWake).toBe(true);
 
           // Hibernate from running pre-bake box when pull fails refuses with private_sync_unverified.
@@ -11656,7 +11671,7 @@ if (id === "i-camel") {
             f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-prebake-stop"),
           ).toBe(false);
 
-          // Clear failure -> stopBox pulls file, sets privateCopyVerified, and completes stop-migrate-terminate!
+          // Clear failure -> stopBox pulls file, sets homeFoldersCopied, and completes stop-migrate-terminate!
           agentPrebakeStop.state.failFsReadPaths.clear();
           yield* store.updateBox("box-prebake-stop", {
             state: "running",
@@ -11732,7 +11747,7 @@ if (id === "i-camel") {
               updatedAt: nowIso,
             }),
           );
-          // idle_poweroff transitions running -> stopped without setting privateCopyVerified.
+          // idle_poweroff transitions running -> stopped without setting homeFoldersCopied.
           yield* mgr.recordBoxEvent({ boxId: "box-stopped-pull", event: "idle_poweroff" });
           expect((yield* store.getByBoxId("box-stopped-pull"))?.state).toBe("stopped");
 
@@ -11749,7 +11764,7 @@ if (id === "i-camel") {
           );
           expect(agentStoppedPull.state.bootstraps).toHaveLength(0);
 
-          // Now allow pull and verify concurrent reap() ghost-running check skips privatePullingBoxes!
+          // Now allow pull and verify concurrent reap() ghost-running check skips homePullingBoxes!
           agentStoppedPull.state.failFsListPaths.clear();
           describeByBox.set("box-stopped-pull", { state: "running", privateIp: "172.31.10.51" });
           let notifyEntered!: () => void;
@@ -11795,7 +11810,7 @@ if (id === "i-camel") {
             32 * 1024 * 1024 + 1024,
           );
 
-          // 3. Baked AMI stop sets privateCopyVerified=true; subsequent wake clears privateCopyVerified!
+          // 3. Baked AMI stop sets homeFoldersCopied=true; subsequent wake clears homeFoldersCopied!
           yield* store.upsertBox(
             makeBoxRow({
               boxId: "box-baked-wake",
@@ -11819,7 +11834,7 @@ if (id === "i-camel") {
               JSON.parse(
                 bakedStopped?.sessionMetadataJson ?? "{}",
               ) as T4SessionBoxManager.SessionBoxProviderMetadata
-            ).privateCopyVerified,
+            ).homeFoldersCopied,
           ).toBe(true);
 
           const wokenBaked = yield* mgr.ensureBoxReady("box-baked-wake");
@@ -11829,7 +11844,7 @@ if (id === "i-camel") {
               JSON.parse(
                 wokenBaked.box.sessionMetadataJson ?? "{}",
               ) as T4SessionBoxManager.SessionBoxProviderMetadata
-            ).privateCopyVerified,
+            ).homeFoldersCopied,
           ).toBeUndefined();
 
           // 4. spot_reclaim on pre-bake AMI: pull failure preserves EBS; pull success hibernates!
@@ -11869,7 +11884,7 @@ if (id === "i-camel") {
           ) as T4SessionBoxManager.SessionBoxProviderMetadata;
           expect(reclaimFailMeta.needsOnDemandMigration).toBe(true);
           expect(reclaimFailMeta.preserveLocalArtifactsOnNextWake).toBe(true);
-          expect(reclaimFailMeta.privateCopyVerified).toBeUndefined();
+          expect(reclaimFailMeta.homeFoldersCopied).toBeUndefined();
 
           agentReclaimOk.writePrivateFile("AI-807/reclaim-ok.json", '{"saved":true}\n', {
             mtimeMs: BASE_TIME_MS,
@@ -12323,7 +12338,7 @@ if (id === "i-camel") {
                       JSON.parse(
                         row?.sessionMetadataJson ?? "{}",
                       ) as T4SessionBoxManager.SessionBoxProviderMetadata
-                    ).privateCopyVerified === true,
+                    ).homeFoldersCopied === true,
                 ),
               );
 
@@ -12351,7 +12366,7 @@ if (id === "i-camel") {
             NodeFS.readFileSync(NodePath.join(privRoot, "AI-818/pdf/garland.pdf")).equals(pdf),
           ).toBe(true);
 
-          // A mark left by the size-capped rule does not count: the disk is checked again.
+          // The mark that stood for ~/private alone does not count: the disk is checked again.
           const old = yield* startAgent("box-818-old-mark");
           old.writePrivateFile("AI-818/old.bin", Buffer.alloc(33 * 1024 * 1024, 7), {
             mtimeMs: BASE_TIME_MS,
@@ -12361,7 +12376,7 @@ if (id === "i-camel") {
               "box-818-old-mark",
               old,
               "stopped",
-              JSON.stringify({ privateSyncVerified: true }),
+              JSON.stringify({ privateCopyVerified: true }),
             ),
           );
           expect(yield* mgr.hibernateBox("box-818-old-mark")).toEqual({ ok: true });
@@ -12431,6 +12446,359 @@ if (id === "i-camel") {
           expect(calls("stop", "box-818-wanted")).toBe(0);
           expect(calls("terminate", "box-818-wanted")).toBe(0);
         }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+      }),
+  );
+
+  it.effect.each([
+    "idle stop of a spot box",
+    "hibernate",
+    "terminate",
+    "sweep of stopped boxes",
+    "wake of a retired spot box",
+    "spot reclaim",
+  ] as const)(
+    "keeps the disk while mserv lacks a large ~/artifacts file, and lets it go once it is copied: %s (AI-819)",
+    (path) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-819";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const video = NodeCrypto.randomBytes(17 * 1024 * 1024);
+        agent.writeArtifactFile("AI-819/walkthrough.mp4", video, { mtimeMs: BASE_TIME_MS });
+        agent.writeArtifactFile("AI-819/api-token.json", "{}", { mtimeMs: BASE_TIME_MS });
+        agent.syncArtifacts(f.homeDir);
+        const mservArtifacts = NodePath.join(f.homeDir, "artifacts");
+        NodeFS.rmSync(NodePath.join(mservArtifacts, "AI-819/api-token.json"), { force: true });
+        agent.state.failFsReadPaths.add("/home/max/artifacts/AI-819/walkthrough.mp4");
+        agent.state.failFsReadPaths.add("/home/max/artifacts/AI-819/api-token.json");
+
+        let described: T4SessionBoxManager.AwsDescribeResult = {
+          state: "running",
+          privateIp: "172.31.10.20",
+        };
+        const stoppedSpot = {
+          state: "stopped",
+          privateIp: "172.31.10.20",
+          lifecycle: "spot",
+          spotRequestId: "sir-819",
+        };
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const snapPath = NodePath.join(f.snapshotDir, "ai-819.tar.zst");
+        NodeFS.mkdirSync(f.snapshotDir, { recursive: true });
+        NodeFS.writeFileSync(snapPath, "snap");
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const startsStopped = [
+            "hibernate",
+            "sweep of stopped boxes",
+            "wake of a retired spot box",
+          ];
+          const deleteDisk: Effect.Effect<unknown, T4SessionBoxManager.T4SessionBoxError> = {
+            "idle stop of a spot box": mgr.reap({ nowMs: BASE_TIME_MS + 11 * 60_000 }),
+            hibernate: mgr.hibernateBox(boxId),
+            terminate: mgr.terminateBox(boxId),
+            "sweep of stopped boxes": mgr.reap({ nowMs: BASE_TIME_MS + 5 * 3_600_000 }),
+            "wake of a retired spot box": mgr.ensureBoxReady(boxId),
+            "spot reclaim": mgr.recordBoxEvent({ boxId, event: "spot_reclaim" }),
+          }[path];
+          const deletedDisks = () =>
+            f.awsCalls.flatMap((call) => (call.op === "terminate" ? [call.instanceId] : []));
+          // The sweep copies in the background and deletes the disk afterwards.
+          const deleteDiskAndWaitFor = (op: RecordedAwsCall["op"]) =>
+            path === "sweep of stopped boxes"
+              ? eventually(
+                  deleteDisk.pipe(
+                    Effect.map(() =>
+                      f.awsCalls.some((call) => call.op === op || call.op === "terminate"),
+                    ),
+                  ),
+                )
+              : deleteDisk;
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-819",
+              worktreePath: "/t3/worktrees/ai-819",
+              branch: "main",
+              instanceId: "i-819",
+              privateIp: "172.31.10.20",
+              directEndpoint: agent.url,
+              pricingMode: path === "wake of a retired spot box" ? "on-demand" : "spot-first",
+              state: startsStopped.includes(path) ? "stopped" : "running",
+              stoppedAt: startsStopped.includes(path) ? nowIso : null,
+              snapshotPath: snapPath,
+              snapshotSha256: NodeCrypto.createHash("sha256").update("snap").digest("hex"),
+              snapshotCreatedAt: nowIso,
+              // The mark from before ~/artifacts was checked says nothing about this file.
+              sessionMetadataJson: JSON.stringify({
+                privateCopyVerified: true,
+                needsOnDemandMigration: path === "idle stop of a spot box",
+              }),
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          if (path === "wake of a retired spot box") described = stoppedSpot;
+          yield* deleteDiskAndWaitFor("stop");
+          expect(deletedDisks()).toEqual([]);
+          expect((yield* store.getByBoxId(boxId))?.instanceId).toBe("i-819");
+
+          agent.state.failFsReadPaths.delete("/home/max/artifacts/AI-819/walkthrough.mp4");
+          if (!startsStopped.includes(path)) {
+            yield* store.updateBox(boxId, {
+              state: "running",
+              directEndpoint: agent.url,
+              error: null,
+              updatedAt: nowIso,
+            });
+          }
+          if (path === "wake of a retired spot box") {
+            described = { state: "running", privateIp: "172.31.10.20" };
+            yield* store.updateBox(boxId, { sessionMetadataJson: null, updatedAt: nowIso });
+            expect(yield* mgr.stopBox(boxId)).toEqual({ ok: true });
+            expect(deletedDisks()).toEqual([]);
+            described = stoppedSpot;
+          }
+          yield* deleteDiskAndWaitFor("terminate");
+          expect(deletedDisks()).toEqual(["i-819"]);
+          const copied = NodePath.join(mservArtifacts, "AI-819/walkthrough.mp4");
+          expect(NodeFS.readFileSync(copied).equals(video)).toBe(true);
+          expect(NodeFS.readdirSync(NodePath.dirname(copied))).toEqual(["walkthrough.mp4"]);
+        }).pipe(
+          Effect.provide(
+            buildManagerLayer(f, {
+              awsDriver: { ...f.awsDriver, describe: async () => described },
+              healthPollIntervalMs: 10,
+              homePullBackoffMs: 0,
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "keeps the box's own large ~/artifacts files when it wakes after powering itself off (AI-819)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-819-poweroff";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const mib = 1024 * 1024;
+        const onMserv = (name: string) => NodePath.join(f.homeDir, "artifacts/AI-819", name);
+        const onBox = (name: string) =>
+          NodePath.join(f.tmp, "agent/home/max/artifacts/AI-819", name);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-819-poweroff",
+              worktreePath: "/t3/worktrees/ai-819",
+              branch: "fix/ai-819",
+              instanceId: "i-819-poweroff",
+              privateIp: "172.31.10.20",
+              directEndpoint: agent.url,
+              pricingMode: "on-demand",
+              state: "stopped",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* mgr.ensureBoxReady(boxId);
+          agent.writeArtifactFile("AI-819/plan.json", Buffer.alloc(17 * mib, 1), {
+            mtimeMs: BASE_TIME_MS,
+          });
+          expect(yield* mgr.stopBox(boxId)).toEqual({ ok: true });
+          expect(NodeFS.statSync(onMserv("plan.json")).size).toBe(17 * mib);
+
+          // A new version of it, and a recording of which mserv has the first half second.
+          yield* mgr.ensureBoxReady(boxId);
+          agent.writeArtifactFile("AI-819/plan.json", Buffer.alloc(18 * mib, 2));
+          agent.writeArtifactFile("AI-819/screen.webm", "start");
+          agent.syncArtifacts(f.homeDir);
+          agent.writeArtifactFile("AI-819/screen.webm", Buffer.alloc(20 * mib, 3));
+          yield* mgr.recordBoxEvent({ boxId, event: "idle_poweroff" });
+          agent.simulateReboot();
+          NodeFS.writeFileSync(onMserv("review.json"), "{}");
+          NodeFS.writeFileSync(onMserv("reference.bin"), Buffer.alloc(19 * mib, 4));
+
+          yield* mgr.ensureBoxReady(boxId);
+          expect(NodeFS.readFileSync(onBox("plan.json")).equals(Buffer.alloc(18 * mib, 2))).toBe(
+            true,
+          );
+          expect(NodeFS.statSync(onBox("screen.webm")).size).toBe(20 * mib);
+          expect(NodeFS.readFileSync(onBox("review.json"), "utf8")).toBe("{}");
+          expect(NodeFS.statSync(onBox("reference.bin")).size).toBe(19 * mib);
+
+          expect(yield* mgr.stopBox(boxId)).toEqual({ ok: true });
+          expect(NodeFS.statSync(onMserv("plan.json")).size).toBe(18 * mib);
+          expect(NodeFS.statSync(onMserv("screen.webm")).size).toBe(20 * mib);
+
+          // Without the box's file list nothing of mserv's is unpacked over it.
+          yield* mgr.ensureBoxReady(boxId);
+          agent.writeArtifactFile("AI-819/plan.json", Buffer.alloc(21 * mib, 5));
+          yield* mgr.recordBoxEvent({ boxId, event: "idle_poweroff" });
+          agent.simulateReboot();
+          agent.state.failFsListPaths.add("/home/max/artifacts/AI-819");
+          yield* mgr.ensureBoxReady(boxId);
+          expect(NodeFS.statSync(onBox("plan.json")).size).toBe(21 * mib);
+        }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+      }),
+  );
+
+  it.effect(
+    "gives a new disk an issue folder over the bundle budget, carries on after a stop, and copies linked files while the box runs (AI-819)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-819-new-disk";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const mservFolder = NodePath.join(f.homeDir, "artifacts", "AI-819");
+        const boxFolder = NodePath.join(f.tmp, "agent", "home/max/artifacts/AI-819");
+        const madeAtMs = BASE_TIME_MS - 86_400_000;
+        NodeFS.mkdirSync(mservFolder, { recursive: true });
+        for (const [name, size] of [
+          ["notes.md", 100],
+          ["first.png", 40_000],
+          ["second.png", 50_000],
+          ["over-the-cap.mp4", 300_000],
+        ] as const) {
+          NodeFS.writeFileSync(NodePath.join(mservFolder, name), NodeCrypto.randomBytes(size));
+          NodeFS.utimesSync(NodePath.join(mservFolder, name), madeAtMs / 1000, madeAtMs / 1000);
+        }
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const waitForRestore = eventually(
+            store.getByBoxId(boxId).pipe(
+              Effect.map((row) => {
+                const meta = JSON.parse(
+                  row?.sessionMetadataJson ?? "{}",
+                ) as T4SessionBoxManager.SessionBoxProviderMetadata;
+                return (
+                  meta.artifactsRestorePending === undefined &&
+                  NodeFS.existsSync(NodePath.join(boxFolder, "second.png"))
+                );
+              }),
+            ),
+          );
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-819-new-disk",
+              worktreePath: "/t3/worktrees/ai-819",
+              branch: "fix/ai-819",
+              state: "hibernated",
+              pricingMode: "on-demand",
+              hibernatedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* mgr.ensureBoxReady(boxId);
+          yield* waitForRestore;
+          expect(agent.state.fsWriteCalls.map((call) => NodePath.basename(call.path))).toEqual([
+            "second.png",
+          ]);
+          const restored = NodeFS.readdirSync(boxFolder).toSorted();
+          expect(restored).toEqual(["first.png", "notes.md", "second.png"]);
+          for (const name of restored) {
+            expect(Math.round(NodeFS.statSync(NodePath.join(boxFolder, name)).mtimeMs)).toBe(
+              madeAtMs,
+            );
+          }
+
+          // Nothing travels back: the box sends no file again and the next stop fetches none.
+          expect(agent.syncArtifacts(f.homeDir)).toEqual([]);
+          agent.state.fsReadCalls.length = 0;
+          expect(yield* mgr.stopBox(boxId)).toEqual({ ok: true });
+          expect(agent.state.fsReadCalls).toEqual([]);
+          expect(NodeFS.readdirSync(mservFolder)).toHaveLength(4);
+
+          // A box that stopped before the last file arrived gets it at its next start.
+          NodeFS.rmSync(NodePath.join(boxFolder, "second.png"));
+          yield* store.updateBox(boxId, {
+            sessionMetadataJson: JSON.stringify({ artifactsRestorePending: true }),
+            updatedAt: nowIso,
+          });
+          yield* mgr.ensureBoxReady(boxId);
+          yield* waitForRestore;
+
+          const video = NodeCrypto.randomBytes(17 * 1024 * 1024);
+          agent.writeArtifactFile("AI-819/walkthrough.mp4", video, { mtimeMs: BASE_TIME_MS });
+          yield* mgr.copyLinkedArtifacts("t-819-new-disk", [
+            "Done: [walkthrough](https://files.example/dl/usa-rs/AI-819/walkthrough.mp4)",
+          ]);
+          const copied = NodePath.join(mservFolder, "walkthrough.mp4");
+          yield* eventually(Effect.sync(() => NodeFS.existsSync(copied)));
+          expect(NodeFS.readFileSync(copied).equals(video)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            buildManagerLayer(f, {
+              healthPollIntervalMs: 10,
+              maxArtifactsBundleBytes: 64 * 1024,
+              maxArtifactsRestoreBytes: 200_000,
+            }),
+          ),
+        );
       }),
   );
 

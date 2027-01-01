@@ -6,6 +6,8 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import { ProjectService } from "../../../project/ProjectService.ts";
 import { codexAskGuard } from "../../../t4/codexAskGuard.ts";
 import { QUESTION_POSTED_NOTE } from "../../../t4/questionsAsMessages.ts";
+import { questionTexts } from "../../../t4/remote/sessionBoxArtifactLinks.ts";
+import * as T4SessionBoxManager from "../../../t4/remote/T4SessionBoxManager.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { dispatchFailure, newCommandId } from "../../threadAccess.ts";
@@ -73,6 +75,15 @@ const handlers = {
           questions: [questions[0], ...questions.slice(1)],
         })
         .pipe(Effect.mapError(dispatchFailure));
+      // t4 fork (AI-819): a link to a large Session Box file opens only once mserv has that file.
+      const boxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isSome(boxes)) {
+        yield* boxes.value.copyLinkedArtifacts(
+          thread.threadId,
+          questionTexts(questions),
+          shell?.worktreePath,
+        );
+      }
       return { message: QUESTION_POSTED_NOTE };
     }),
   ),

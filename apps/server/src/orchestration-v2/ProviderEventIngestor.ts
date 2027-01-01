@@ -49,6 +49,7 @@ import { boundFileChangeForStorage } from "./WireProjection.ts";
 // t4 fork: persistAssistantImages (durableImages.ts), planBriefGate, Session Box media fallback.
 import { persistAssistantImages } from "../t4/durableImages.ts";
 import * as T4PlanBriefGate from "../t4/planBriefGate.ts";
+import { textsShownToUser } from "../t4/remote/sessionBoxArtifactLinks.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -324,6 +325,25 @@ export const layer: Layer.Layer<
             capturedSessionBoxes.value,
           )
         : effect;
+    });
+
+    // t4 fork (AI-819): a link to a large Session Box file opens only once mserv has that file.
+    const copyLinkedArtifacts = Effect.fnUntraced(function* (item: OrchestrationV2TurnItem) {
+      const texts = textsShownToUser(item).filter(
+        (text) => text.includes("/dl/") || text.includes("/artifacts/"),
+      );
+      if (texts.length === 0) return;
+      const boxes = Option.getOrUndefined(
+        Option.orElse(
+          yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager),
+          () => capturedSessionBoxes,
+        ),
+      );
+      if (boxes === undefined) return;
+      const thread = yield* projections
+        .findThread(item.threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      yield* boxes.copyLinkedArtifacts(item.threadId, texts, thread?.worktreePath);
     });
 
     const makeDomainEvent =
@@ -866,6 +886,7 @@ export const layer: Layer.Layer<
                 }),
               ];
             case "turn_item.updated":
+              yield* copyLinkedArtifacts(input.event.turnItem);
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",

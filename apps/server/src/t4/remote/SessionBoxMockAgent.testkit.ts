@@ -92,6 +92,16 @@ export interface StartedMockSessionAgent {
     content: Buffer | string,
     opts?: { readonly mode?: number; readonly mtimeMs?: number },
   ) => string;
+  readonly writeArtifactFile: (
+    relPath: string,
+    content: Buffer | string,
+    opts?: { readonly mtimeMs?: number },
+  ) => string;
+  /**
+   * One 10-second round of the real agent: files up to 16 MiB whose content is new since the last
+   * round, the bundle or a `PUT /fs/write` land on mserv with their arrival time. Returns their paths.
+   */
+  readonly syncArtifacts: (mservHomeDir: string) => ReadonlyArray<string>;
   readonly simulateReboot: (opts?: {
     readonly uptimeMs?: number;
     readonly rotateBootId?: boolean;
@@ -142,6 +152,20 @@ function mapPath(fsRoot: string, requestedPath: string): string {
   const stripped = normReq.replace(/^\/+/, "");
   return NodePath.join(normRoot, stripped);
 }
+
+const MAX_SYNCED_ARTIFACT_BYTES = 16 * 1024 * 1024;
+
+function listFiles(dir: string, prefix = ""): Array<string> {
+  if (!NodeFS.existsSync(dir)) return [];
+  return NodeFS.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name.startsWith(".")) return [];
+    const rel = `${prefix}${entry.name}`;
+    if (entry.isDirectory()) return listFiles(NodePath.join(dir, entry.name), `${rel}/`);
+    return entry.isFile() ? [rel] : [];
+  });
+}
+
+const sha256 = (data: Buffer): string => NodeCrypto.createHash("sha256").update(data).digest("hex");
 
 function unpackPrivateBundleToDir(bundleB64: string, destDir: string): void {
   const archive = Buffer.from(bundleB64, "base64");
@@ -247,6 +271,14 @@ export async function startMockSessionAgent(
     secretSyncErrorStatus: null,
   };
 
+  const artifactsDir = mapPath(input.fsRoot, "/home/max/artifacts");
+  const sentArtifacts = new Map<string, string>();
+  const recordSentArtifact = (rel: string) => {
+    const full = NodePath.join(artifactsDir, rel);
+    if (NodeFS.statSync(full).size > MAX_SYNCED_ARTIFACT_BYTES) return;
+    sentArtifacts.set(rel, sha256(NodeFS.readFileSync(full)));
+  };
+
   const procs = new Map<string, TrackedProc>();
   const openSockets = new Set<NodeNet.Socket>();
   const toBox = input.pathView ?? [];
@@ -320,6 +352,17 @@ export async function startMockSessionAgent(
             body.privateBundleB64,
             mapPath(state.fsRoot, "/home/max/private"),
           );
+        }
+        if (body.artifactsBundleB64) {
+          const archive = Buffer.from(body.artifactsBundleB64, "base64");
+          NodeFS.mkdirSync(artifactsDir, { recursive: true });
+          const untar = (flag: string) =>
+            NodeChildProcess.spawnSync("tar", [flag, "-xf", "-", "-C", artifactsDir], {
+              input: archive,
+              stdio: ["pipe", "ignore", "ignore"],
+            }).status;
+          if (untar("--zstd") !== 0) untar("-z");
+          for (const rel of listFiles(artifactsDir)) recordSentArtifact(rel);
         }
         if (input.onBootstrap) {
           await input.onBootstrap(body, state.fsRoot);
@@ -594,6 +637,9 @@ export async function startMockSessionAgent(
           }
           NodeFS.mkdirSync(NodePath.dirname(localPath), { recursive: true });
           NodeFS.writeFileSync(localPath, body);
+          if (localPath.startsWith(`${artifactsDir}${NodePath.sep}`)) {
+            recordSentArtifact(NodePath.relative(artifactsDir, localPath));
+          }
           state.fsWriteCalls.push({
             path: target,
             size: body.byteLength,
@@ -662,10 +708,9 @@ export async function startMockSessionAgent(
           return;
         }
         const archive = Buffer.from(state.snapshotPayloadText, "utf8");
-        const sha256 = NodeCrypto.createHash("sha256").update(archive).digest("hex");
         sendJson(200, {
           ok: true,
-          sha256,
+          sha256: sha256(archive),
           sizeBytes: archive.byteLength,
           createdAt: DateTime.formatIso(DateTime.nowUnsafe()),
           archiveB64: archive.toString("base64"),
@@ -806,6 +851,27 @@ export async function startMockSessionAgent(
       }
       return fullPath;
     },
+    writeArtifactFile: (relPath, content, opts) => {
+      const fullPath = NodePath.join(artifactsDir, relPath);
+      NodeFS.mkdirSync(NodePath.dirname(fullPath), { recursive: true });
+      NodeFS.writeFileSync(fullPath, content);
+      if (opts?.mtimeMs !== undefined) {
+        NodeFS.utimesSync(fullPath, opts.mtimeMs / 1000, opts.mtimeMs / 1000);
+      }
+      return fullPath;
+    },
+    syncArtifacts: (mservHomeDir) =>
+      listFiles(artifactsDir).filter((rel) => {
+        const full = NodePath.join(artifactsDir, rel);
+        if (NodeFS.statSync(full).size > MAX_SYNCED_ARTIFACT_BYTES) return false;
+        const digest = sha256(NodeFS.readFileSync(full));
+        if (sentArtifacts.get(rel) === digest) return false;
+        sentArtifacts.set(rel, digest);
+        const dest = NodePath.join(mservHomeDir, "artifacts", rel);
+        NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true });
+        NodeFS.writeFileSync(dest, NodeFS.readFileSync(full));
+        return true;
+      }),
     simulateReboot: (opts) => {
       state.bootstrapped = false;
       state.codexLoginEqualAt = null;

@@ -1,0 +1,1244 @@
+// oxlint-disable effecttsgo/node-builtin-import -- streamed file I/O and tar for the two home folders.
+// oxlint-disable effecttsgo/global-timers -- short pause between retries of one box request.
+/**
+ * t4 fork (AI-807, AI-818, AI-819): the two folders in a Session Box's home that mserv keeps,
+ * `~/private` and `~/artifacts`, and the copies T3 makes itself: box -> mserv before a box's disk
+ * may be deleted, and mserv -> box for files too big for the bootstrap bundle. All of them compare
+ * file lists, so none depends on what a box says about itself.
+ */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as DateTime from "effect/DateTime";
+
+import {
+  agentFsList,
+  agentFsRead,
+  agentFsStat,
+  agentFsWriteFile,
+  agentHealth,
+  runRemoteCommand,
+  type SessionBoxTarget,
+} from "./RemoteProcessTransport.ts";
+import {
+  isExcludedArtifactDir,
+  isUnsafeArtifactSegment,
+  normalizeSafeArtifactRelPath,
+} from "./sessionBoxArtifactRules.ts";
+
+const REMOTE_HOME = "/home/max";
+const PULL_YIELDED = "box_needed";
+const PULL_INTERRUPTED = "interrupted";
+// Kept from when a pull covered ~/private alone (AI-818); it now means either folder ran out of time.
+const PULL_TIMEOUT = "private_pull_timeout";
+const PULL_STOP_REASONS: ReadonlySet<string> = new Set([
+  PULL_YIELDED,
+  PULL_INTERRUPTED,
+  PULL_TIMEOUT,
+]);
+// 16 in parallel copied 240 small files/s from a real box against 11/s one at a time (AI-818).
+const PULL_CONCURRENCY = 16;
+const PULL_RANGE_BYTES = 4 * 1024 * 1024;
+const PULL_REQUEST_TIMEOUT_MS = 20_000;
+const PULL_REQUEST_ATTEMPTS = 3;
+const PULL_MAX_FAILED_FILES = 20;
+const LOCAL_FREE_SPACE_FLOOR_BYTES = 2 * 1024 * 1024 * 1024;
+const BOX_FREE_SPACE_FLOOR_BYTES = 5 * 1024 * 1024 * 1024;
+const MTIME_TOLERANCE_MS = 1_000;
+// Comparing is synchronous file-system work, and a box can hold 100,000 files mserv already has.
+const COMPARE_CHUNK_FILES = 500;
+const MAX_NOTED_NAMES = 20;
+// The box's own 10-second copy of ~/artifacts leaves larger files out (t4 `remote/session-agent`).
+const BOX_ARTIFACT_COPY_MAX_BYTES = 16 * 1024 * 1024;
+const RESTORE_LIST_LIMIT_MS = 60_000;
+const UNPACK_LIST_LIMIT_MS = 15_000;
+const RESTORE_UNPACK_TIMEOUT_MS = 10 * 60_000;
+
+const sha256Hex = (data: Buffer | string): string =>
+  NodeCrypto.createHash("sha256").update(data).digest("hex");
+
+const reasonOf = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
+
+// Parity with remote/session-agent/ ~/private/ path filter (AI-807).
+const PRIVATE_EXCLUDED_DIR_SEGMENTS: ReadonlySet<string> = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  "t4-secrets",
+  "secrets",
+  "credentials",
+  "node_modules",
+  ".git",
+  ".venv",
+  "__pycache__",
+  "plaud",
+]);
+
+const PRIVATE_FORBIDDEN_BASENAME_RE =
+  /(^|\.)env($|\.)|\.(pem|key|p12|pfx|jks|keystore|gpg|asc|ovpn|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)|private[._-]?key/i;
+
+export function isUnsafePrivateSegment(seg: string): boolean {
+  const trimmed = seg.trim();
+  return (
+    !trimmed ||
+    seg === "." ||
+    seg === ".." ||
+    seg.startsWith(".") ||
+    trimmed.startsWith(".") ||
+    /[\0\r\n\\]/.test(seg)
+  );
+}
+
+export function isExcludedPrivateDirSegment(seg: string): boolean {
+  return PRIVATE_EXCLUDED_DIR_SEGMENTS.has(seg.trim().toLowerCase());
+}
+
+function isForbiddenPrivateBasename(base: string): boolean {
+  const trimmed = base.trim();
+  return (
+    !trimmed ||
+    PRIVATE_FORBIDDEN_BASENAME_RE.test(base) ||
+    PRIVATE_FORBIDDEN_BASENAME_RE.test(trimmed)
+  );
+}
+
+export function normalizeSafePrivateRelPath(rawRelPath: string): string | null {
+  if (
+    !rawRelPath ||
+    /[\0\r\n\\]/.test(rawRelPath) ||
+    rawRelPath.startsWith("/") ||
+    rawRelPath.endsWith("/")
+  ) {
+    return null;
+  }
+  const segments = rawRelPath.split("/");
+  if (segments.length === 0) return null;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (isUnsafePrivateSegment(seg)) return null;
+    if (i < segments.length - 1 && isExcludedPrivateDirSegment(seg)) return null;
+  }
+  const base = segments[segments.length - 1]!;
+  if (isForbiddenPrivateBasename(base)) return null;
+  return segments.join("/");
+}
+
+interface RemoteFile {
+  readonly rel: string;
+  readonly size: number;
+  readonly mtimeMs: number | null;
+}
+
+/** `mserv_stays`: both sides changed and mserv's is the one to keep. `copy_beside`: keep both. */
+type CopyDecision = "copied" | "mserv_stays" | "copy" | "copy_beside";
+
+/** What differs between the two folders; everything that lists, compares or copies takes one. */
+export interface HomeFolder {
+  readonly name: "private" | "artifacts";
+  readonly isUnsafeSegment: (name: string) => boolean;
+  readonly isExcludedDir: (name: string, parent: string | undefined) => boolean;
+  readonly safeRelPath: (relPath: string) => string | null;
+  readonly fileMode: (mode: number | null | undefined) => number;
+  readonly dirMode: number;
+  /** Tightens folders and files that others can read, and refuses every link on the way. */
+  readonly ownerOnly: boolean;
+  readonly decideCopy: (local: NodeFS.Stats, remote: RemoteFile) => CopyDecision;
+}
+
+const isNewerOnMserv = (local: NodeFS.Stats, remoteMtimeMs: number): boolean =>
+  local.mtimeMs > remoteMtimeMs + MTIME_TOLERANCE_MS;
+
+const isSameTime = (local: NodeFS.Stats, remoteMtimeMs: number): boolean =>
+  Math.abs(local.mtimeMs - remoteMtimeMs) <= MTIME_TOLERANCE_MS;
+
+export const PRIVATE_FOLDER: HomeFolder = {
+  name: "private",
+  isUnsafeSegment: isUnsafePrivateSegment,
+  isExcludedDir: isExcludedPrivateDirSegment,
+  safeRelPath: normalizeSafePrivateRelPath,
+  fileMode: (mode) => (mode != null && (mode & 0o100) !== 0 ? 0o700 : 0o600),
+  dirMode: 0o700,
+  ownerOnly: true,
+  decideCopy: (local, { size, mtimeMs }) =>
+    mtimeMs !== null &&
+    (isNewerOnMserv(local, mtimeMs) || (local.size === size && isSameTime(local, mtimeMs)))
+      ? "copied"
+      : "copy",
+};
+
+export const ARTIFACTS_FOLDER: HomeFolder = {
+  name: "artifacts",
+  isUnsafeSegment: isUnsafeArtifactSegment,
+  isExcludedDir: isExcludedArtifactDir,
+  safeRelPath: normalizeSafeArtifactRelPath,
+  // t4-ui serves these on /dl/ as another user.
+  fileMode: () => 0o644,
+  dirMode: 0o755,
+  ownerOnly: false,
+  // The box's 10-second copy gives a file its arrival time on mserv, so "newer on mserv" alone does
+  // not mean it is the same file: an empty early copy looks newer than an 83 MB file with an old date.
+  decideCopy: (local, { size, mtimeMs }) => {
+    if (mtimeMs === null) return "copy";
+    const newer = isNewerOnMserv(local, mtimeMs);
+    if (local.size === size) return newer || isSameTime(local, mtimeMs) ? "copied" : "copy";
+    if (!newer) return "copy";
+    // The box sent its own version of a small file, so mserv's was written after it. Only this check
+    // and threads on mserv write larger ones, so their time is the file's own.
+    if (size <= BOX_ARTIFACT_COPY_MAX_BYTES || local.size > BOX_ARTIFACT_COPY_MAX_BYTES) {
+      return "mserv_stays";
+    }
+    return local.size > 0 ? "copy_beside" : "copy";
+  },
+};
+
+export interface HomeFileEntry {
+  readonly rel: string;
+  readonly size: number;
+}
+
+/** Every file under `folderName` on mserv that may be copied; links are never followed. */
+export function collectSafeFiles(
+  folder: HomeFolder,
+  root: string,
+  folderName: string,
+): Array<HomeFileEntry> {
+  const folderRoot = NodePath.join(root, folderName);
+  try {
+    if (!NodeFS.lstatSync(folderRoot).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const files: Array<HomeFileEntry> = [];
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: Array<NodeFS.Dirent>;
+    try {
+      entries = NodeFS.readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      return;
+    }
+    const parent = relPrefix.split("/").at(-1);
+    for (const entry of entries) {
+      const name = entry.name;
+      if (entry.isSymbolicLink() || folder.isUnsafeSegment(name)) continue;
+      const rel = `${relPrefix}/${name}`;
+      const full = NodePath.join(dir, name);
+      let st: NodeFS.Stats;
+      try {
+        st = NodeFS.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (!folder.isExcludedDir(name, parent)) walk(full, rel);
+      } else if (st.isFile() && folder.safeRelPath(rel) !== null) {
+        files.push({ rel, size: st.size });
+      }
+    }
+  };
+
+  walk(folderRoot, folderName);
+  return files;
+}
+
+interface InvalidPlace {
+  readonly kind: "invalid";
+  readonly failure: "validation" | "write";
+  readonly reason: string;
+  readonly cause?: unknown;
+}
+
+type LocalDir =
+  | { readonly kind: "dir"; readonly path: string }
+  | { readonly kind: "missing" }
+  | InvalidPlace;
+
+type LocalFile =
+  | { readonly kind: "missing"; readonly path: string | null }
+  | { readonly kind: "file"; readonly path: string; readonly stat: NodeFS.Stats }
+  | InvalidPlace;
+
+interface LocateOptions {
+  /** Makes missing parent folders. */
+  readonly create: boolean;
+  /** Answers already given for a folder; only while nothing is written. */
+  readonly seen?: Map<string, LocalDir>;
+}
+
+const errorCode = (cause: unknown): unknown => (cause as { readonly code?: unknown })?.code;
+
+const placeLabel = (folder: HomeFolder, rel: string): string =>
+  rel === "" ? `~/${folder.name}` : `~/${folder.name}/${rel}`;
+
+/** Where a link in `~/artifacts` leads, as long as it stays inside that folder. */
+function followInsideLink(
+  folder: HomeFolder,
+  homeDir: string,
+  path: string,
+  label: string,
+): LocalDir {
+  try {
+    const real = NodeFS.realpathSync(path);
+    const root = NodeFS.realpathSync(NodePath.resolve(homeDir, folder.name));
+    if (real !== root && !real.startsWith(`${root}${NodePath.sep}`)) {
+      return {
+        kind: "invalid",
+        failure: "validation",
+        reason: `${label} links outside ~/${folder.name}`,
+      };
+    }
+    return NodeFS.statSync(real).isDirectory()
+      ? { kind: "dir", path: real }
+      : { kind: "invalid", failure: "write", reason: `non-directory blocking ${label}` };
+  } catch (cause) {
+    return { kind: "invalid", failure: "write", reason: `broken link at ${label}`, cause };
+  }
+}
+
+function inspectDir(
+  folder: HomeFolder,
+  homeDir: string,
+  relDir: string,
+  options: LocateOptions,
+): LocalDir {
+  const label = placeLabel(folder, relDir);
+  let path: string;
+  if (relDir === "") {
+    path = NodePath.resolve(homeDir, folder.name);
+  } else {
+    const slash = relDir.lastIndexOf("/");
+    const parent = locateDir(folder, homeDir, slash < 0 ? "" : relDir.slice(0, slash), options);
+    if (parent.kind !== "dir") return parent;
+    path = NodePath.join(parent.path, relDir.slice(slash + 1));
+  }
+  let st: NodeFS.Stats;
+  try {
+    st = NodeFS.lstatSync(path);
+  } catch (cause) {
+    if (errorCode(cause) !== "ENOENT") {
+      return { kind: "invalid", failure: "write", reason: `failed inspecting ${label}`, cause };
+    }
+    if (!options.create) return { kind: "missing" };
+    try {
+      if (relDir === "") NodeFS.mkdirSync(homeDir, { recursive: true });
+      NodeFS.mkdirSync(path, { mode: folder.dirMode });
+      NodeFS.chmodSync(path, folder.dirMode);
+      return { kind: "dir", path };
+    } catch (mkdirCause) {
+      return {
+        kind: "invalid",
+        failure: "write",
+        reason: `failed creating ${label}`,
+        cause: mkdirCause,
+      };
+    }
+  }
+  if (st.isSymbolicLink()) {
+    return folder.ownerOnly
+      ? { kind: "invalid", failure: "validation", reason: `symlink rejected at ${label}` }
+      : followInsideLink(folder, homeDir, path, label);
+  }
+  if (!st.isDirectory()) {
+    return { kind: "invalid", failure: "write", reason: `non-directory blocking ${label}` };
+  }
+  if (options.create && folder.ownerOnly && (st.mode & 0o077) !== 0) {
+    try {
+      NodeFS.chmodSync(path, 0o700);
+    } catch (cause) {
+      return {
+        kind: "invalid",
+        failure: "write",
+        reason: `failed tightening ${label} mode`,
+        cause,
+      };
+    }
+  }
+  return { kind: "dir", path };
+}
+
+function locateDir(
+  folder: HomeFolder,
+  homeDir: string,
+  relDir: string,
+  options: LocateOptions,
+): LocalDir {
+  const known = options.seen?.get(relDir);
+  if (known !== undefined) return known;
+  const found = inspectDir(folder, homeDir, relDir, options);
+  options.seen?.set(relDir, found);
+  return found;
+}
+
+/** Finds a file's place on mserv. A link or folder where the file belongs is never replaced. */
+function locateFile(
+  folder: HomeFolder,
+  homeDir: string,
+  rel: string,
+  options: LocateOptions,
+): LocalFile {
+  if (folder.safeRelPath(rel) === null) {
+    return { kind: "invalid", failure: "validation", reason: `unsafe ~/${folder.name} path` };
+  }
+  const slash = rel.lastIndexOf("/");
+  const dir = locateDir(folder, homeDir, slash < 0 ? "" : rel.slice(0, slash), options);
+  if (dir.kind === "missing") return { kind: "missing", path: null };
+  if (dir.kind === "invalid") return dir;
+  const path = NodePath.join(dir.path, rel.slice(slash + 1));
+  const label = placeLabel(folder, rel);
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.lstatSync(path);
+  } catch (cause) {
+    return errorCode(cause) === "ENOENT"
+      ? { kind: "missing", path }
+      : { kind: "invalid", failure: "write", reason: `failed inspecting ${label}`, cause };
+  }
+  if (stat.isSymbolicLink()) {
+    return { kind: "invalid", failure: "validation", reason: `symlink rejected at ${label}` };
+  }
+  if (!stat.isFile()) {
+    return { kind: "invalid", failure: "write", reason: `non-regular file at ${label}` };
+  }
+  return { kind: "file", path, stat };
+}
+
+/** The path a file is written to, with its parent folders made. Throws when it cannot go there. */
+function destinationPath(folder: HomeFolder, homeDir: string, rel: string): string {
+  const place = locateFile(folder, homeDir, rel, { create: true });
+  if (place.kind === "invalid") throw new Error(place.reason, { cause: place.cause });
+  if (place.path === null) throw new Error(`no folder for ${placeLabel(folder, rel)}`);
+  return place.path;
+}
+
+type WriteHomeFileOutcome =
+  | { readonly ok: true; readonly path: string; readonly size: number; readonly written: boolean }
+  | {
+      readonly ok: false;
+      readonly kind: "validation" | "write";
+      readonly reason: string;
+      readonly cause?: unknown;
+    };
+
+export function writeHomeFileSync(
+  folder: HomeFolder,
+  homeDir: string,
+  rel: string,
+  bytes: Buffer,
+  expectedSha256: string,
+  opts?: {
+    readonly mode?: number | null | undefined;
+    readonly mtimeMs?: number | null | undefined;
+  },
+): WriteHomeFileOutcome {
+  const place = locateFile(folder, homeDir, rel, { create: true });
+  const label = placeLabel(folder, rel);
+  if (place.kind === "invalid") {
+    return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
+  }
+  if (place.path === null) return { ok: false, kind: "write", reason: `no folder for ${label}` };
+  const destPath = place.path;
+  const finalMode = folder.fileMode(opts?.mode);
+
+  if (place.kind === "file" && place.stat.size === bytes.byteLength) {
+    let matches = false;
+    try {
+      matches = sha256Hex(NodeFS.readFileSync(destPath)) === expectedSha256;
+    } catch {
+      matches = false;
+    }
+    if (matches) {
+      const currentMode = place.stat.mode & 0o777;
+      if (
+        folder.ownerOnly &&
+        ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
+      ) {
+        try {
+          NodeFS.chmodSync(destPath, finalMode);
+        } catch (cause) {
+          return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
+        }
+      }
+      return { ok: true, path: destPath, size: bytes.byteLength, written: false };
+    }
+  }
+
+  const tmp = `${destPath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+  try {
+    NodeFS.writeFileSync(tmp, bytes, { mode: finalMode });
+    try {
+      NodeFS.chmodSync(tmp, finalMode);
+    } catch {
+      // Best effort on filesystems without POSIX chmod.
+    }
+    NodeFS.renameSync(tmp, destPath);
+    if (opts?.mtimeMs != null && Number.isFinite(opts.mtimeMs) && opts.mtimeMs > 0) {
+      const sec = opts.mtimeMs / 1000;
+      try {
+        NodeFS.utimesSync(destPath, sec, sec);
+      } catch {
+        // Best-effort mtime preservation.
+      }
+    }
+    return { ok: true, path: destPath, size: bytes.byteLength, written: true };
+  } catch (cause) {
+    try {
+      NodeFS.unlinkSync(tmp);
+    } catch {
+      // Temp file never created or already removed.
+    }
+    return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
+  }
+}
+
+export interface CopyLimits {
+  /** Stop when no request has succeeded for this long. */
+  readonly noProgressMs: number;
+  /** Stop after this long whatever the progress; files copied so far stay. */
+  readonly maxMs: number;
+  /** Stop as soon as this turns true (a thread is waiting for the box). */
+  readonly shouldYield?: (() => boolean) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+interface CopySession {
+  readonly stopReason: () => string | null;
+  readonly request: <T>(label: string, run: (timeoutMs: number) => Promise<T>) => Promise<T>;
+  /** Lets other work run between two chunks of synchronous comparing. Throws when time is up. */
+  readonly breathe: () => Promise<void>;
+}
+
+function makeCopySession(limits: CopyLimits): CopySession {
+  const startedAt = performance.now();
+  let lastProgressAt = startedAt;
+  const stopReason = (): string | null => {
+    if (limits.signal?.aborted) return PULL_INTERRUPTED;
+    if (limits.shouldYield?.()) return PULL_YIELDED;
+    const now = performance.now();
+    return now - startedAt >= limits.maxMs || now - lastProgressAt >= limits.noProgressMs
+      ? PULL_TIMEOUT
+      : null;
+  };
+  return {
+    stopReason,
+    request: async (label, run) => {
+      for (let attempt = 1; ; attempt += 1) {
+        const stop = stopReason();
+        if (stop !== null) throw new Error(stop);
+        const leftMs = Math.ceil(limits.maxMs - (performance.now() - startedAt));
+        try {
+          const result = await run(Math.max(1, Math.min(PULL_REQUEST_TIMEOUT_MS, leftMs)));
+          lastProgressAt = performance.now();
+          return result;
+        } catch (cause) {
+          if (attempt >= PULL_REQUEST_ATTEMPTS)
+            throw new Error(`${label}: ${reasonOf(cause)}`, { cause });
+          await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+        }
+      }
+    },
+    breathe: async () => {
+      const stop = stopReason();
+      if (stop !== null) throw new Error(stop);
+      await new Promise((resolve) => setImmediate(resolve));
+      lastProgressAt = performance.now();
+    },
+  };
+}
+
+/** Runs `work` over a queue that may grow while it drains, with at most `limit` items in flight. */
+function drainQueue<T>(
+  queue: Array<T>,
+  limit: number,
+  work: (item: T) => Promise<void>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let active = 0;
+    let failed = false;
+    const pump = () => {
+      if (failed) return;
+      if (queue.length === 0 && active === 0) {
+        resolve();
+        return;
+      }
+      while (active < limit && queue.length > 0) {
+        active += 1;
+        work(queue.pop()!).then(
+          () => {
+            active -= 1;
+            pump();
+          },
+          (cause: unknown) => {
+            failed = true;
+            reject(cause instanceof Error ? cause : new Error(String(cause)));
+          },
+        );
+      }
+    };
+    pump();
+  });
+}
+
+/** A count with the first few names, for the log. */
+export interface NotedNames {
+  count: number;
+  readonly names: Array<string>;
+}
+
+const noNames = (): NotedNames => ({ count: 0, names: [] });
+
+function noteName(noted: NotedNames, name: string): void {
+  noted.count += 1;
+  if (noted.names.length < MAX_NOTED_NAMES) noted.names.push(name);
+}
+
+/**
+ * Every copyable file of one folder on the box, or only those below the top folders in `inside`.
+ * Throws when any folder in it cannot be listed.
+ */
+async function listRemoteFiles(
+  folder: HomeFolder,
+  target: SessionBoxTarget,
+  session: CopySession,
+  options: { readonly leftOut?: NotedNames; readonly inside?: ReadonlySet<string> } = {},
+): Promise<Array<RemoteFile>> {
+  const { leftOut, inside } = options;
+  const remoteRoot = `${REMOTE_HOME}/${folder.name}`;
+  const root = await session.request("stat_root_failed", (timeoutMs) =>
+    agentFsStat(target, remoteRoot, timeoutMs),
+  );
+  if (!root.exists || root.type !== "dir") return [];
+  if (root.realPath && NodePath.posix.resolve(root.realPath) !== remoteRoot) {
+    throw new Error(`remote ~/${folder.name} root resolved outside ${remoteRoot}`);
+  }
+  const files: Array<RemoteFile> = [];
+  const dirs: Array<string> = [""];
+  await drainQueue(dirs, PULL_CONCURRENCY, async (relDir) => {
+    const remoteDir = relDir ? `${remoteRoot}/${relDir}` : remoteRoot;
+    const parent = relDir.split("/").at(-1) || undefined;
+    const entries = await session.request(`list_failed (${remoteDir})`, (timeoutMs) =>
+      agentFsList(target, remoteDir, timeoutMs),
+    );
+    for (const entry of entries) {
+      if (relDir === "" && inside?.has(entry.name) === false) continue;
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.type === "dir") {
+        if (!folder.isUnsafeSegment(entry.name) && !folder.isExcludedDir(entry.name, parent)) {
+          dirs.push(rel);
+        } else if (leftOut !== undefined) noteName(leftOut, `${rel}/`);
+      } else if (entry.type === "file" && folder.safeRelPath(rel) !== null) {
+        files.push({ rel, size: entry.size ?? 0, mtimeMs: entry.mtimeMs ?? null });
+      } else if (leftOut !== undefined) noteName(leftOut, rel);
+    }
+  });
+  return files;
+}
+
+interface PullNotes {
+  /** mserv's own version stayed although the box's differs. */
+  readonly mservKept: NotedNames;
+  /** The box's file took the place of a smaller one. */
+  readonly replaced: NotedNames;
+  /** mserv's version was moved aside for the box's larger file. */
+  readonly movedAside: NotedNames;
+}
+
+/** Gives mserv's copy a second name beside it, so the box's file can take its place. */
+async function keepBeside(path: string, stat: NodeFS.Stats): Promise<string> {
+  const { dir, name, ext } = NodePath.parse(path);
+  const stem = Buffer.byteLength(name) > 200 ? name.slice(0, 60) : name;
+  const stamp = DateTime.formatIso(DateTime.makeUnsafe(Math.trunc(stat.mtimeMs)))
+    .slice(0, 19)
+    .replaceAll(/[-:]/g, "");
+  for (let attempt = 0; ; attempt += 1) {
+    const beside = `${stem}.mserv-${stamp}${attempt === 0 ? "" : `-${attempt}`}${ext}`;
+    try {
+      await NodeFS.promises.link(path, NodePath.join(dir, beside));
+      return beside;
+    } catch (cause) {
+      if (errorCode(cause) !== "EEXIST" || attempt >= 100) throw cause;
+    }
+  }
+}
+
+// A linked file can be on its way for a reply while the check before a stop wants it too.
+const partsInUse = new Set<string>();
+
+/**
+ * Copies a file of any size in ranges into a hidden part file beside its destination, then renames
+ * it in. The part is named after the file's size and time, so a later try carries on from it.
+ * Returns whether mserv's copy was replaced.
+ */
+async function pullLargeFile(input: {
+  readonly folder: HomeFolder;
+  readonly target: SessionBoxTarget;
+  readonly homeDir: string;
+  readonly session: CopySession;
+  readonly rel: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly mode: number | undefined;
+  readonly notes: PullNotes;
+}): Promise<boolean> {
+  const { folder, homeDir, rel, size, mtimeMs, session, notes } = input;
+  const dir = NodePath.dirname(destinationPath(folder, homeDir, rel));
+  const partPrefix = `.${sha256Hex(NodePath.basename(rel)).slice(0, 16)}.t4-part-`;
+  const partName = `${partPrefix}${size}-${Math.trunc(mtimeMs)}`;
+  const isShared = partsInUse.has(NodePath.join(dir, partName));
+  const partPath = NodePath.join(
+    dir,
+    isShared ? `${partName}-${NodeCrypto.randomBytes(4).toString("hex")}` : partName,
+  );
+  partsInUse.add(partPath);
+  try {
+    for (const name of await NodeFS.promises.readdir(dir)) {
+      const other = NodePath.join(dir, name);
+      if (name.startsWith(partPrefix) && !partsInUse.has(other)) {
+        await NodeFS.promises.rm(other, { force: true });
+      }
+    }
+    const { O_RDWR, O_CREAT, O_NOFOLLOW } = NodeFS.constants;
+    const handle = await NodeFS.promises.open(partPath, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600);
+    try {
+      let offset = (await handle.stat()).size;
+      if (offset > size) {
+        await handle.truncate(0);
+        offset = 0;
+      }
+      const disk = await NodeFS.promises.statfs(dir);
+      if (disk.bavail * disk.bsize < size - offset + LOCAL_FREE_SPACE_FLOOR_BYTES) {
+        throw new Error(`mserv has no room for ${rel} (${size} bytes)`);
+      }
+      while (offset < size) {
+        const start = offset;
+        const chunk = await session.request(`read_failed (${rel})`, (timeoutMs) =>
+          agentFsRead(
+            input.target,
+            {
+              path: `${REMOTE_HOME}/${folder.name}/${rel}`,
+              offset: start,
+              maxBytes: Math.min(PULL_RANGE_BYTES, size - start),
+            },
+            timeoutMs,
+          ),
+        );
+        if (
+          chunk.size !== size ||
+          Math.trunc(chunk.mtimeMs) !== Math.trunc(mtimeMs) ||
+          chunk.bytes.byteLength === 0
+        ) {
+          throw new Error(`changed while copying (${rel})`);
+        }
+        const { bytesWritten } = await handle.write(chunk.bytes, 0, chunk.bytes.byteLength, offset);
+        // A nearly full disk can take part of a range: ask for the rest again.
+        offset += bytesWritten;
+      }
+      await handle.chmod(folder.fileMode(input.mode));
+      await handle.utimes(mtimeMs / 1000, mtimeMs / 1000);
+    } finally {
+      await handle.close();
+    }
+    const dest = destinationPath(folder, homeDir, rel);
+    if (!folder.ownerOnly) {
+      // Threads on mserv write here too, also while this file was on its way.
+      const local = locateFile(folder, homeDir, rel, { create: false });
+      const decision =
+        local.kind === "file" ? folder.decideCopy(local.stat, { rel, size, mtimeMs }) : "copy";
+      if (decision === "copied" || decision === "mserv_stays") {
+        await NodeFS.promises.rm(partPath, { force: true });
+        if (decision === "mserv_stays") noteName(notes.mservKept, rel);
+        return false;
+      }
+      if (decision === "copy_beside" && local.kind === "file") {
+        noteName(notes.movedAside, `${rel} -> ${await keepBeside(local.path, local.stat)}`);
+      } else if (local.kind === "file" && local.stat.size < size) noteName(notes.replaced, rel);
+    }
+    await NodeFS.promises.rename(partPath, dest);
+    return true;
+  } finally {
+    partsInUse.delete(partPath);
+  }
+}
+
+/** Copies one listed file to mserv unless it is already there. Returns whether it wrote anything. */
+async function pullFile(
+  folder: HomeFolder,
+  target: SessionBoxTarget,
+  homeDir: string,
+  session: CopySession,
+  file: RemoteFile,
+  notes: PullNotes,
+): Promise<boolean> {
+  const local = locateFile(folder, homeDir, file.rel, { create: false });
+  if (local.kind === "invalid") throw new Error(local.reason, { cause: local.cause });
+  if (local.kind === "file") {
+    const decision = folder.decideCopy(local.stat, file);
+    if (decision === "mserv_stays") noteName(notes.mservKept, file.rel);
+    if (decision === "copied" || decision === "mserv_stays") return false;
+  }
+
+  const remotePath = `${REMOTE_HOME}/${folder.name}/${file.rel}`;
+  const statRequest = session.request(`stat_failed (${file.rel})`, (timeoutMs) =>
+    agentFsStat(target, remotePath, timeoutMs),
+  );
+  const readRequest =
+    file.size <= PULL_RANGE_BYTES
+      ? session.request(`read_failed (${file.rel})`, (timeoutMs) =>
+          agentFsRead(target, { path: remotePath, maxBytes: PULL_RANGE_BYTES }, timeoutMs),
+        )
+      : null;
+  // A file deleted after the listing fails its read too; the stat below decides what that means.
+  readRequest?.catch(() => undefined);
+  const stat = await statRequest;
+  if (!stat.exists || stat.type !== "file") return false;
+  if (stat.realPath && NodePath.posix.resolve(stat.realPath) !== remotePath) return false;
+
+  const first = readRequest === null ? null : await readRequest;
+  if (first !== null && !first.truncated) {
+    const written = writeHomeFileSync(
+      folder,
+      homeDir,
+      file.rel,
+      first.bytes,
+      sha256Hex(first.bytes),
+      {
+        mode: stat.mode,
+        mtimeMs: first.mtimeMs > 0 ? first.mtimeMs : (stat.mtimeMs ?? file.mtimeMs),
+      },
+    );
+    if (!written.ok) throw new Error(written.reason, { cause: written.cause });
+    if (written.written && local.kind === "file" && local.stat.size < written.size) {
+      noteName(notes.replaced, file.rel);
+    }
+    return written.written;
+  }
+  const size = stat.size ?? file.size;
+  const mtimeMs = stat.mtimeMs ?? file.mtimeMs;
+  if (mtimeMs === null) throw new Error(`no modification time for ${file.rel}`);
+  return pullLargeFile({
+    folder,
+    target,
+    homeDir,
+    session,
+    rel: file.rel,
+    size,
+    mtimeMs,
+    mode: stat.mode,
+    notes,
+  });
+}
+
+export interface PulledFolder extends PullNotes {
+  readonly folder: HomeFolder["name"];
+  readonly pulled: number;
+  /** Null when the whole list was read and every file on it is on mserv. */
+  readonly failure: string | null;
+  readonly failed: NotedNames;
+  /** Names the folder's rules leave on the box. */
+  readonly leftOut: NotedNames;
+}
+
+async function pullFolder(
+  folder: HomeFolder,
+  input: { readonly target: SessionBoxTarget; readonly homeDir: string },
+  session: CopySession,
+): Promise<PulledFolder> {
+  const noted = {
+    mservKept: noNames(),
+    replaced: noNames(),
+    movedAside: noNames(),
+    failed: noNames(),
+    leftOut: noNames(),
+  };
+  const noteFailure = (rel: string, cause: unknown) => {
+    const reason = reasonOf(cause);
+    noteName(noted.failed, reason.includes(rel) ? reason : `${rel}: ${reason}`);
+    if (noted.failed.count >= PULL_MAX_FAILED_FILES) throw cause;
+  };
+  let pulled = 0;
+  try {
+    const listed = await listRemoteFiles(folder, input.target, session, {
+      leftOut: noted.leftOut,
+    });
+    const needed: Array<RemoteFile> = [];
+    const seen = new Map<string, LocalDir>();
+    for (const [index, file] of listed.entries()) {
+      if (index > 0 && index % COMPARE_CHUNK_FILES === 0) await session.breathe();
+      const local = locateFile(folder, input.homeDir, file.rel, { create: false, seen });
+      if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") continue;
+      needed.push(file);
+    }
+    // The queue drains from its end: small files first, so many arrive even if a try is cut short.
+    needed.sort((a, b) => b.size - a.size);
+    await drainQueue(needed, PULL_CONCURRENCY, async (file) => {
+      try {
+        if (await pullFile(folder, input.target, input.homeDir, session, file, noted)) pulled += 1;
+      } catch (cause) {
+        const stop = session.stopReason();
+        if (stop !== null) throw new Error(stop, { cause });
+        noteFailure(file.rel, cause);
+      }
+    });
+  } catch (cause) {
+    return { ...noted, folder: folder.name, pulled, failure: reasonOf(cause) };
+  }
+  const { count, names } = noted.failed;
+  return {
+    ...noted,
+    folder: folder.name,
+    pulled,
+    failure: count === 0 ? null : `${count} file(s) failed: ${names[0]}`,
+  };
+}
+
+export type PullHomeFoldersResult = { readonly folders: ReadonlyArray<PulledFolder> } & (
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      /** Names the folder each failure came from. */
+      readonly reason: string;
+      /** A thread needs the box, so the copy stopped early. */
+      readonly yielded: boolean;
+    }
+);
+
+/**
+ * Brings every `~/private` and `~/artifacts` file on the box that mserv lacks to mserv, within one
+ * time limit. `ok: true` means both of the box's own file lists were read in full and each file on
+ * them is on mserv, which is what allows its disk to be deleted. One file that fails does not stop
+ * the others. Never throws.
+ */
+export async function pullHomeFolders(
+  input: { readonly target: SessionBoxTarget; readonly homeDir: string } & CopyLimits,
+): Promise<PullHomeFoldersResult> {
+  const session = makeCopySession(input);
+  const folders: Array<PulledFolder> = [];
+  for (const folder of [PRIVATE_FOLDER, ARTIFACTS_FOLDER]) {
+    const pulled = await pullFolder(folder, input, session);
+    folders.push(pulled);
+    if (pulled.failure !== null && PULL_STOP_REASONS.has(pulled.failure)) break;
+  }
+  const failures = folders.filter((folder) => folder.failure !== null);
+  return failures.length === 0
+    ? { ok: true, folders }
+    : {
+        ok: false,
+        folders,
+        reason: failures.map((folder) => `~/${folder.folder}: ${folder.failure}`).join("; "),
+        yielded: failures.some((folder) => folder.failure === PULL_YIELDED),
+      };
+}
+
+/**
+ * Copies the `~/artifacts` files a message links to, so the link opens while the box still runs.
+ * Each link comes as the paths it may stand for; the first one the box has is the file. Never throws.
+ */
+export async function pullLinkedArtifacts(
+  input: {
+    readonly target: SessionBoxTarget;
+    readonly homeDir: string;
+    readonly links: ReadonlyArray<ReadonlyArray<string>>;
+  } & CopyLimits,
+): Promise<{ readonly pulled: NotedNames; readonly failed: NotedNames } & PullNotes> {
+  const session = makeCopySession(input);
+  const noted = {
+    pulled: noNames(),
+    failed: noNames(),
+    mservKept: noNames(),
+    replaced: noNames(),
+    movedAside: noNames(),
+  };
+  for (const paths of input.links) {
+    if (session.stopReason() !== null) break;
+    try {
+      for (const rel of paths) {
+        const stat = await session.request(`stat_failed (${rel})`, (timeoutMs) =>
+          agentFsStat(input.target, `${REMOTE_HOME}/artifacts/${rel}`, timeoutMs),
+        );
+        if (!stat.exists || stat.type !== "file") continue;
+        const file = { rel, size: stat.size ?? 0, mtimeMs: stat.mtimeMs ?? null };
+        if (await pullFile(ARTIFACTS_FOLDER, input.target, input.homeDir, session, file, noted)) {
+          noteName(noted.pulled, rel);
+        }
+        break;
+      }
+    } catch (cause) {
+      noteName(noted.failed, reasonOf(cause));
+    }
+  }
+  return noted;
+}
+
+/** Room a box can give to restored files and still have its floor of free space. */
+async function boxRoomBytes(target: SessionBoxTarget): Promise<number> {
+  const health = await agentHealth(target);
+  return health.diskAvailGb === undefined
+    ? Number.POSITIVE_INFINITY
+    : health.diskAvailGb * 1024 ** 3 - BOX_FREE_SPACE_FLOOR_BYTES;
+}
+
+function runTar(args: ReadonlyArray<string>, signal?: AbortSignal): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = NodeChildProcess.spawn("tar", [...args], {
+      stdio: "ignore",
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    child.on("error", () => resolve(null));
+    child.on("close", (code) => resolve(code));
+  });
+}
+
+// Runs in the box's home. rsync renames each finished file in with its time kept, so a thread never
+// sees half a file, and a file it changed meanwhile stays.
+const RESTORE_SCRIPT = `umask 077
+dir="private/$1"
+mkdir -p "$dir" && tar -xf "$dir.tar" -C "$dir" && rsync -a --update "$dir/" private/
+code=$?
+rm -rf "$dir" "$dir.tar"
+exit $code`;
+
+/**
+ * Sends files that did not fit the bootstrap bundle to the box as one streamed archive. Only files
+ * the box lacks, or has an older version of, are sent.
+ */
+export async function restorePrivateFiles(input: {
+  readonly target: SessionBoxTarget;
+  readonly homeDir: string;
+  readonly relPaths: ReadonlyArray<string>;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{ readonly sent: number; readonly noRoom: number }> {
+  const session = makeCopySession({
+    noProgressMs: RESTORE_LIST_LIMIT_MS,
+    maxMs: RESTORE_LIST_LIMIT_MS,
+    signal: input.signal,
+  });
+  const onBox = new Map(
+    (await listRemoteFiles(PRIVATE_FOLDER, input.target, session)).map((file) => [file.rel, file]),
+  );
+  const needed: Array<HomeFileEntry> = [];
+  for (const rel of input.relPaths) {
+    const local = locateFile(PRIVATE_FOLDER, input.homeDir, rel, { create: false });
+    if (local.kind !== "file") continue;
+    const remote = onBox.get(rel);
+    if (
+      remote === undefined ||
+      (remote.mtimeMs !== null && isNewerOnMserv(local.stat, remote.mtimeMs))
+    ) {
+      needed.push({ rel, size: local.stat.size });
+    }
+  }
+  if (needed.length === 0) return { sent: 0, noRoom: 0 };
+
+  // The archive and the unpacked files sit on the box's disk together for a moment.
+  let roomBytes = (await boxRoomBytes(input.target)) / 2;
+  const sending: Array<string> = [];
+  for (const file of needed.toSorted((a, b) => a.size - b.size)) {
+    roomBytes -= file.size;
+    if (roomBytes < 0) break;
+    sending.push(file.rel);
+  }
+  const noRoom = needed.length - sending.length;
+  if (sending.length === 0) return { sent: 0, noRoom };
+
+  const name = `.t4-restore-${NodeCrypto.randomBytes(6).toString("hex")}`;
+  const workDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-private-restore-"));
+  try {
+    const listPath = NodePath.join(workDir, "files");
+    const archivePath = NodePath.join(workDir, "archive");
+    NodeFS.writeFileSync(listPath, `${sending.join("\0")}\0`, { mode: 0o600 });
+    const tarArgs = [
+      "-cf",
+      archivePath,
+      "-C",
+      NodePath.join(input.homeDir, "private"),
+      "--mode=go=",
+      "--no-recursion",
+      "--null",
+      "-T",
+      listPath,
+    ];
+    // Exit 1 only says a file changed while it was read; the archive is still whole.
+    let code = await runTar(["--zstd", ...tarArgs], input.signal);
+    if (code !== 0 && code !== 1) code = await runTar(["-z", ...tarArgs], input.signal);
+    if (code !== 0 && code !== 1) throw new Error(`tar exited ${code ?? "without a code"}`);
+    await agentFsWriteFile(
+      input.target,
+      { path: `${REMOTE_HOME}/private/${name}.tar`, localPath: archivePath, mode: 0o600 },
+      input.signal !== undefined ? { signal: input.signal } : undefined,
+    );
+    const unpacked = await runRemoteCommand(input.target, {
+      command: "sh",
+      args: ["-c", RESTORE_SCRIPT, "sh", name],
+      cwd: REMOTE_HOME,
+      cgroup: "work",
+      timeoutMs: RESTORE_UNPACK_TIMEOUT_MS,
+    });
+    if (unpacked.code !== 0) {
+      throw new Error(`unpack exited ${unpacked.code}: ${unpacked.stderr.slice(0, 300)}`);
+    }
+    return { sent: sending.length, noRoom };
+  } finally {
+    NodeFS.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The `files` that may be unpacked over a disk nobody compared with mserv since it last ran. A file
+ * the box has too stays out when either copy is over what the box sends by itself: mserv then may
+ * have an older or a half-written one. Throws when the box cannot list its files.
+ */
+export async function artifactsSafeToUnpack(input: {
+  readonly target: SessionBoxTarget;
+  readonly files: ReadonlyArray<HomeFileEntry>;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<ReadonlySet<string>> {
+  const session = makeCopySession({
+    noProgressMs: UNPACK_LIST_LIMIT_MS,
+    maxMs: UNPACK_LIST_LIMIT_MS,
+    signal: input.signal,
+  });
+  const inside = new Set(input.files.map(({ rel }) => rel.split("/")[0]!));
+  const onBox = new Map(
+    (await listRemoteFiles(ARTIFACTS_FOLDER, input.target, session, { inside })).map((file) => [
+      file.rel,
+      file.size,
+    ]),
+  );
+  return new Set(
+    input.files.flatMap(({ rel, size }) => {
+      const boxSize = onBox.get(rel);
+      return boxSize !== undefined && Math.max(size, boxSize) > BOX_ARTIFACT_COPY_MAX_BYTES
+        ? []
+        : [rel];
+    }),
+  );
+}
+
+// Each file is two requests and makes the box save its list of sent files again, so a few at a time.
+const ARTIFACT_RESTORE_CONCURRENCY = 4;
+const ARTIFACT_RESTORE_BATCH_FILES = 200;
+const ARTIFACT_RESTORE_ATTEMPTS = 2;
+const ARTIFACT_DATES_TIMEOUT_MS = 2 * 60_000;
+
+// Reads three lines per file: what it was when sent, its own time, its path. A file a thread changed
+// since then keeps the thread's time, so the next check copies it.
+const SET_DATES_SCRIPT = `while IFS= read -r sent && IFS= read -r at && IFS= read -r file; do
+  if [ "$(stat -c '%s %.3Y' -- "$file" 2>/dev/null)" = "$sent" ]; then touch -d "@$at" -- "$file"; fi
+done`;
+
+const epochSeconds = (ms: number): string => (Math.floor(ms) / 1000).toFixed(3);
+
+export interface ArtifactRestoreResult {
+  readonly sent: number;
+  readonly sentBytes: number;
+  /** Files over the size, number or disk limit. They stay on mserv and `/dl/`. */
+  readonly leftBehind: number;
+  readonly leftBehindBytes: number;
+  readonly failed: NotedNames;
+}
+
+/**
+ * Sends the files in `files` that the box lacks, smallest first. They go through the box's own
+ * write route, which records each as already copied, and then get their own times back. So the box
+ * does not send them to mserv again, and the check before its disk goes finds them equal.
+ */
+export async function restoreArtifactFiles(input: {
+  readonly target: SessionBoxTarget;
+  readonly homeDir: string;
+  readonly files: ReadonlyArray<HomeFileEntry>;
+  readonly maxBytes: number;
+  readonly maxFiles: number;
+  /** The box is about to stop. */
+  readonly shouldStop: () => boolean;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<ArtifactRestoreResult> {
+  const { target, homeDir } = input;
+  const session = makeCopySession({
+    noProgressMs: RESTORE_LIST_LIMIT_MS,
+    maxMs: RESTORE_LIST_LIMIT_MS,
+    signal: input.signal,
+  });
+  const onBox = new Set(
+    (await listRemoteFiles(ARTIFACTS_FOLDER, target, session)).map((file) => file.rel),
+  );
+  const missing = input.files
+    .filter((file) => !onBox.has(file.rel))
+    .toSorted((a, b) => a.size - b.size || a.rel.localeCompare(b.rel));
+  const failed = noNames();
+  let sent = 0;
+  let sentBytes = 0;
+  let planned = 0;
+  if (missing.length > 0) {
+    let bytesLeft = Math.min(input.maxBytes, await boxRoomBytes(target));
+    for (const file of missing.slice(0, input.maxFiles)) {
+      bytesLeft -= file.size;
+      if (bytesLeft < 0) break;
+      planned += 1;
+    }
+  }
+
+  const send = async (rel: string): Promise<string | null> => {
+    const local = locateFile(ARTIFACTS_FOLDER, homeDir, rel, { create: false });
+    if (local.kind !== "file") return null;
+    const remotePath = `${REMOTE_HOME}/artifacts/${rel}`;
+    if ((await agentFsStat(target, remotePath)).exists) return null;
+    await agentFsWriteFile(
+      target,
+      { path: remotePath, localPath: local.path, mode: local.stat.mode & 0o777 },
+      input.signal !== undefined ? { signal: input.signal } : undefined,
+    );
+    sent += 1;
+    sentBytes += local.stat.size;
+    const written = await agentFsStat(target, remotePath);
+    return written.size === local.stat.size && written.mtimeMs !== undefined
+      ? `${written.size} ${epochSeconds(written.mtimeMs)}\n${epochSeconds(local.stat.mtimeMs)}\n${rel}\n`
+      : null;
+  };
+
+  for (let from = 0; from < planned; from += ARTIFACT_RESTORE_BATCH_FILES) {
+    const batch = missing.slice(from, Math.min(planned, from + ARTIFACT_RESTORE_BATCH_FILES));
+    const dates: Array<string> = [];
+    try {
+      await drainQueue(batch.toReversed(), ARTIFACT_RESTORE_CONCURRENCY, async ({ rel }) => {
+        for (let attempt = 1; ; attempt += 1) {
+          if (input.signal?.aborted || input.shouldStop()) throw new Error(PULL_INTERRUPTED);
+          try {
+            const line = await send(rel);
+            if (line !== null) dates.push(line);
+            return;
+          } catch (cause) {
+            if (attempt < ARTIFACT_RESTORE_ATTEMPTS) continue;
+            noteName(failed, `${rel}: ${reasonOf(cause)}`);
+            if (failed.count >= PULL_MAX_FAILED_FILES) throw cause;
+            return;
+          }
+        }
+      });
+    } finally {
+      if (dates.length > 0) {
+        // A file that keeps its arrival time is only read once more by the check before a disk goes.
+        await runRemoteCommand(target, {
+          command: "sh",
+          args: ["-c", SET_DATES_SCRIPT],
+          cwd: `${REMOTE_HOME}/artifacts`,
+          cgroup: "work",
+          stdin: dates.join(""),
+          timeoutMs: ARTIFACT_DATES_TIMEOUT_MS,
+        }).catch(() => undefined);
+      }
+    }
+  }
+  const left = missing.slice(planned);
+  return {
+    sent,
+    sentBytes,
+    leftBehind: left.length,
+    leftBehindBytes: left.reduce((total, file) => total + file.size, 0),
+    failed,
+  };
+}
