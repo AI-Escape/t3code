@@ -6652,6 +6652,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const isHomePullBackedOff = (boxId: string, nowMs: number): boolean =>
     nowMs < (homePullRetry.get(boxId)?.notBeforeMs ?? 0);
 
+  /** Each failed try started and stopped a machine, so wait longer before the next one. */
+  const backOffStoppedBox = Effect.fnUntraced(function* (boxId: string) {
+    const failures = (homePullRetry.get(boxId)?.failures ?? 0) + 1;
+    const waitMs = Math.min(homePullBackoffMs * 2 ** (failures - 1), MAX_HOME_PULL_BACKOFF_MS);
+    homePullRetry.set(boxId, {
+      failures,
+      notBeforeMs: (yield* Clock.currentTimeMillis) + waitMs,
+    });
+  });
+
   const wakeStoppedBoxAndPullHomeFolders = Effect.fn(
     "T4SessionBoxManager.wakeStoppedBoxAndPullHomeFolders",
   )(function* (box: T4SessionBoxRow) {
@@ -6662,14 +6672,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (isHomePullBackedOff(box.boxId, yield* Clock.currentTimeMillis)) {
       return { ok: false as const, started: false, reason: "private_pull_failed" as const };
     }
-    // Each failed try started and stopped a machine, so wait longer before the next one.
     const recordFailure = Effect.gen(function* () {
-      const failures = (homePullRetry.get(box.boxId)?.failures ?? 0) + 1;
-      const waitMs = Math.min(homePullBackoffMs * 2 ** (failures - 1), MAX_HOME_PULL_BACKOFF_MS);
-      homePullRetry.set(box.boxId, {
-        failures,
-        notBeforeMs: (yield* Clock.currentTimeMillis) + waitMs,
-      });
+      yield* backOffStoppedBox(box.boxId);
       if (box.error === null) {
         yield* store
           .updateBox(box.boxId, { error: "private_pull_failed", updatedAt: yield* nowIso })
@@ -7377,13 +7381,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     returnReason: exported.tooLarge
                       ? "snapshot_too_large"
                       : (exported.reason ?? "snapshot_export_failed"),
-                    preserveHome: false,
                   }
                 : !safety.safe
                   ? {
                       errorText: safety.reason,
                       returnReason: safety.reason,
-                      preserveHome: false,
                     }
                   : null;
 
@@ -7421,7 +7423,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   failure = {
                     errorText: "private_pull_failed",
                     returnReason: "private_pull_failed",
-                    preserveHome: true,
                   };
                 }
               }
@@ -7461,18 +7462,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   box.boxId,
                   Effect.gen(function* () {
                     const fresh = (yield* getBoxById(box.boxId)) ?? latest;
-                    let nextMetaJson = mergeHomeFoldersCopied(
-                      fresh.sessionMetadataJson,
+                    // Nobody compared this disk with mserv, so its own ~/artifacts edits must survive a wake.
+                    const nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
+                      mergeHomeFoldersCopied(fresh.sessionMetadataJson, fresh.threadId, false),
                       fresh.threadId,
-                      false,
+                      true,
                     );
-                    if (failure.preserveHome) {
-                      nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
-                        nextMetaJson,
-                        fresh.threadId,
-                        true,
-                      );
-                    }
                     yield* store
                       .updateBox(box.boxId, {
                         state: "stopped",
@@ -7654,16 +7649,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
 
   /**
-   * Copies a stopped box's home folders and hibernates it in the background, a few boxes at a time:
-   * each one starts its machine, which would hold up the sweep and any thread waiting for a slot.
+   * Finishes a stopped box in the background, a few boxes at a time: each one starts its machine,
+   * which would hold up the sweep and any thread waiting for a slot.
    */
-  const startStoppedPull = Effect.fnUntraced(function* (
+  const finishStoppedBoxInBackground = Effect.fnUntraced(function* (
     boxId: string,
-    opts?: { readonly pricingMode?: SessionBoxPricingMode },
+    finish: Effect.Effect<unknown, T4SessionBoxError>,
   ) {
     if (queuedStoppedPulls.has(boxId)) return;
     queuedStoppedPulls.add(boxId);
-    yield* stoppedPullSlots.withPermit(hibernateStoppedBox(boxId, opts)).pipe(
+    yield* stoppedPullSlots.withPermit(finish).pipe(
       Effect.tapError((cause) =>
         Effect.logWarning("t4 session box background hibernation failed", { boxId, cause }),
       ),
@@ -7671,6 +7666,45 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       Effect.ensuring(Effect.sync(() => queuedStoppedPulls.delete(boxId))),
       Effect.forkIn(managerScope, { startImmediately: true }),
     );
+  });
+
+  /** Copies a stopped box's home folders and hibernates it. */
+  const startStoppedPull = (
+    boxId: string,
+    opts?: { readonly pricingMode?: SessionBoxPricingMode },
+  ) => finishStoppedBoxInBackground(boxId, hibernateStoppedBox(boxId, opts));
+
+  /**
+   * t4 fork (AI-835): a stopped box without a good snapshot keeps its disk, and only a running box
+   * can make one. So wake it, stop it the normal way, which makes the snapshot and copies its home
+   * folders, and hibernate it. A thread that writes meanwhile keeps the running box: that stop is
+   * not forced.
+   */
+  const snapshotAndHibernateStoppedBox = Effect.fn(
+    "T4SessionBoxManager.snapshotAndHibernateStoppedBox",
+  )(function* (boxId: string) {
+    if ((yield* getBoxById(boxId))?.state !== "stopped") return;
+    const occupied = yield* store
+      .listByState(["running", "provisioning"])
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<T4SessionBoxRow>));
+    // All the retries that can run at once must leave a slot for a thread; a later sweep tries again.
+    if (occupied.length + STOPPED_HOME_PULL_CONCURRENCY >= getConfig().maxRunning) return;
+    yield* ensureBoxReady(boxId, { touchActivity: false }).pipe(
+      Effect.tapError(() => backOffStoppedBox(boxId)),
+    );
+    homePullRetry.delete(boxId);
+    const stopped = yield* stopBox(boxId);
+    const after = yield* getBoxById(boxId);
+    // A copy that failed just now would only start the machine again: leave it to a later sweep.
+    const canHibernate =
+      after?.state === "stopped" &&
+      parseSessionMetadataJson(after.sessionMetadataJson).homeFoldersCopied === true;
+    const outcome = canHibernate ? yield* hibernateStoppedBox(boxId) : stopped;
+    yield* Effect.logInfo("t4 session box retried the snapshot of a stopped box", {
+      boxId,
+      state: (yield* getBoxById(boxId))?.state,
+      reason: outcome.reason ?? null,
+    });
   });
 
   const reap: T4SessionBoxManager["Service"]["reap"] = Effect.fn("T4SessionBoxManager.reap")(
@@ -7942,6 +7976,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               boxId: box.boxId,
               reason: pullBackedOff ? "private_pull_backoff" : "private_pull_started",
             });
+            continue;
+          }
+          // Another try cannot make an oversized worktree smaller, so that one waits for its thread.
+          if (
+            !snapshotSafety.safe &&
+            box.instanceId !== null &&
+            snapshotSafety.reason !== "snapshot_too_large"
+          ) {
+            if (!isHomePullBackedOff(box.boxId, nowMs)) {
+              yield* finishStoppedBoxInBackground(
+                box.boxId,
+                snapshotAndHibernateStoppedBox(box.boxId),
+              );
+            }
+            skipped.push({ boxId: box.boxId, reason: snapshotSafety.reason });
             continue;
           }
           const outcome = yield* hibernateStoppedBox(box.boxId).pipe(
@@ -9566,6 +9615,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             const preserveLocalArtifactsOnWake =
               previousFailClosedError === "spot_reclaim_artifacts_unsynced" ||
               previousFailClosedError === "spot_reclaim_snapshot_failed" ||
+              previousFailClosedError === "snapshot_export_failed" ||
               box.error === "spot_reclaim_private_unsynced" ||
               parseSessionMetadataJson(box.sessionMetadataJson).preserveLocalArtifactsOnNextWake ===
                 true;

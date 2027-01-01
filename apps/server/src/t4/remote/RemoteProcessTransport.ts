@@ -2460,18 +2460,81 @@ export async function agentAntigravityProbe(
   return data.results ?? [];
 }
 
-export async function agentSnapshotExport(
+const PRIVATE_FLUSH_REFUSAL = "private sync flush incomplete before snapshot export";
+/** The box refuses an archive over 400 MB encoded, so a whole answer always fits. */
+const MAX_SNAPSHOT_ANSWER_BYTES = 420 * 1024 * 1024;
+/** Runs on the box: its agent's own export, with the answer the route would have given. */
+const SNAPSHOT_EXPORT_SCRIPT = `
+import { readFileSync } from "node:fs";
+const agent = "/srv/data/t4/remote/session-agent";
+const { exportSnapshot } = await import(agent + "/snapshot.ts");
+const roots = await import(agent + "/fs-ops.ts");
+let answer;
+try {
+  const config = {
+    homeDir: process.env.HOME,
+    fsOps: {
+      allowedRoots: roots.DEFAULT_ALLOWED_ROOTS,
+      secretsDir: roots.DEFAULT_SECRETS_DIR,
+      antigravityRoot: roots.DEFAULT_ANTIGRAVITY_ROOT,
+    },
+  };
+  answer = { status: 200, data: exportSnapshot(config, JSON.parse(readFileSync(0, "utf8"))) };
+} catch (error) {
+  if (typeof error?.status !== "number") throw error;
+  answer = { status: error.status, data: error.body ?? { error: error.message } };
+}
+process.stdout.write(JSON.stringify(answer));
+`;
+
+/**
+ * t4 fork (AI-835): a box first sends its unsent ~/private files one by one and refuses the export
+ * when that takes over 10 seconds. The archive holds none of them and T3 compares and copies them
+ * itself before a disk may go (AI-818), so the export then runs without that step.
+ */
+async function requestSnapshotExport(
   target: SessionBoxTarget,
   payload: RemoteSnapshotExportRequest,
-  timeoutMs = 180_000,
-): Promise<RemoteSnapshotExportResult> {
-  const { status, data } = await requestJson<Record<string, unknown>>(target, {
+  timeoutMs: number,
+): Promise<{ readonly status: number; readonly data: Record<string, unknown> }> {
+  const startedAt = performance.now();
+  const answer = await requestJson<Record<string, unknown>>(target, {
     method: "POST",
     path: "/snapshot/export",
     body: payload,
     timeoutMs,
     allowErrorStatus: true,
   });
+  if (answer.status !== 503 || answer.data?.error !== PRIVATE_FLUSH_REFUSAL) return answer;
+  const run = await runRemoteCommand(target, {
+    command: "node",
+    args: ["--no-warnings", "--input-type=module", "-e", SNAPSHOT_EXPORT_SCRIPT],
+    cwd: "/",
+    cgroup: "work",
+    stdin: JSON.stringify(payload),
+    timeoutMs: Math.max(1, timeoutMs - (performance.now() - startedAt)),
+    maxOutputBytes: MAX_SNAPSHOT_ANSWER_BYTES,
+  });
+  if (run.code !== 0 || run.stdoutTruncated) {
+    throw new RemoteSessionTransportError({
+      operation: "snapshot export command",
+      boxId: target.boxId,
+      reason: run.timedOut
+        ? "timed out"
+        : run.stdoutTruncated
+          ? "the answer was cut off"
+          : run.stderr.trim().slice(-500) || `exit ${run.code ?? run.signal}`,
+    });
+  }
+  return JSON.parse(run.stdout) as { status: number; data: Record<string, unknown> };
+}
+
+export async function agentSnapshotExport(
+  target: SessionBoxTarget,
+  payload: RemoteSnapshotExportRequest,
+  timeoutMs = 180_000,
+): Promise<RemoteSnapshotExportResult> {
+  const { status, data } = await requestSnapshotExport(target, payload, timeoutMs);
   if (status === 413 && data?.error === "snapshot_too_large") {
     return {
       ok: false,
