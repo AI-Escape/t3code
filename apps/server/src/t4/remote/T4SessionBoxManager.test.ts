@@ -327,6 +327,7 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         T4_SESSION_BOX_DEVBOX_CONFIG: NodePath.join(tmp, "missing.json"),
       });
       expect(offCfg.enabled).toBe(false);
+      expect(offCfg.maxSnapshotBytes).toBe(2_147_483_648);
       expect(
         isProjectOptedIn(offCfg, { id: "p1", title: "usa-rs", workspaceRoot: "/srv/Code/usa-rs" }),
       ).toBe(false);
@@ -5119,11 +5120,25 @@ if (op === "launch") {
           kind: "monitor" as const,
           awaited: true as const,
         };
-        for (const [pendingBackgroundTasks, active] of [
-          [[pullRequestWatch], false],
-          [[pullRequestWatch, ...bgTaskShell.pendingBackgroundTasks!], true],
+        const review = {
+          taskId: "node:delegated-task:review",
+          kind: "subagent" as const,
+          childThreadId: ThreadId.make("t-review"),
+        };
+        for (const [pendingBackgroundTasks, runningSubagentCount, active] of [
+          [[pullRequestWatch], 0, false],
+          [[pullRequestWatch, ...bgTaskShell.pendingBackgroundTasks!], 0, true],
+          // AI-835: a review stays pending until this thread reads it, also after it ended.
+          [[review], 1, true],
+          [[review], 0, false],
         ] as const) {
-          expect(isSessionBoxThreadActive({ ...bgTaskShell, pendingBackgroundTasks })).toBe(active);
+          expect(
+            isSessionBoxThreadActive({
+              ...bgTaskShell,
+              pendingBackgroundTasks,
+              runningSubagentCount,
+            }),
+          ).toBe(active);
         }
         expect(isSessionBoxThreadActive(shells.get("t-subagent")!)).toBe(true);
         expect(isSessionBoxThreadActive(shells.get("t-running")!)).toBe(true);
@@ -8199,6 +8214,7 @@ if (op === "launch") {
           // 3. Reap catches ghost-running persistent Spot auto-restart while DB says stopped:
           //    (a) Unsafe snapshot (spot_reclaim_snapshot_failed) -> calls awsDriver.stop, keeps EBS & instanceId.
           describeStateByInstance.set("i-sir-mig", "running");
+          yield* TestClock.adjust("2 minutes");
           const reapGhostUnsafe = yield* mgr.reap();
           expect(reapGhostUnsafe.stopped).toContain("box-spot-mig");
           expect(reapGhostUnsafe.hibernated).not.toContain("box-spot-mig");
@@ -8292,6 +8308,7 @@ if (op === "launch") {
               updatedAt: nowT,
             }),
           );
+          yield* TestClock.adjust("2 minutes");
           const reapGhostSafe = yield* mgr.reap();
           expect(reapGhostSafe.hibernated).toContain("box-ghost-safe");
           const afterGhostSafe = yield* store.getByBoxId("box-ghost-safe");
@@ -10065,6 +10082,7 @@ if (id === "i-camel") {
             lifecycle: "spot",
             spotRequestId: "sir-unsynced",
           });
+          yield* TestClock.adjust("2 minutes");
           const reapGhost = yield* mgr.reap();
           expect(reapGhost.stopped).toContain("box-spot-unsynced");
           expect(reapGhost.hibernated).not.toContain("box-spot-unsynced");
@@ -13537,7 +13555,7 @@ if (id === "i-camel") {
         `import { createHash } from "node:crypto";
          export const exportSnapshot = (config, request) => {
            if (!config.homeDir || config.fsOps.allowedRoots[0] !== "/t3/worktrees") throw new Error("config");
-           if (request.threadId === "t-835-large") {
+           if (request.threadId === "t-835-large" && 600_000_000 > request.maxBytes) {
              const body = { error: "snapshot_too_large", totalBytes: 600_000_000, maxBytes: request.maxBytes, offenders: [] };
              throw Object.assign(new Error("snapshot_too_large"), { status: 413, body });
            }
@@ -13702,6 +13720,36 @@ if (id === "i-camel") {
             error: null,
           });
         }),
+      ),
+  );
+
+  it.effect.each([
+    { refused: "600000000 > 524288000", limit: 2_147_483_648, retried: true },
+    { refused: "600000000 > 524288000", limit: 524_288_000, retried: false },
+    // Refused for its packed size: the worktree itself was within the limit.
+    { refused: "600000000 > 2147483648", limit: 2_147_483_648, retried: false },
+  ])(
+    "a stopped box refused with $refused is tried again under a limit of $limit: $retried (AI-835)",
+    ({ refused, limit, retried }) =>
+      withPrivateHeavyBox(
+        ({ row, calls, missingOnMserv }) =>
+          Effect.gen(function* () {
+            const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+            const error = `snapshot_too_large: ${refused} (.timing/dist/index.js.map (21MB))`;
+            yield* store.upsertBox(
+              row({ ...stoppedAfterFailedCopy, threadId: "t-835-large", error }),
+            );
+            yield* TestClock.adjust("5 hours");
+            yield* sweepAndWait;
+            expect([calls("start"), calls("terminate")]).toEqual(retried ? [1, 1] : [0, 0]);
+            if (retried) expect(missingOnMserv()).toEqual([]);
+            expect(yield* store.getByBoxId("box-835")).toMatchObject(
+              retried
+                ? { state: "hibernated", instanceId: null, error: null }
+                : { state: "stopped", instanceId: "i-835", error },
+            );
+          }),
+        { config: { maxSnapshotBytes: limit } },
       ),
   );
 

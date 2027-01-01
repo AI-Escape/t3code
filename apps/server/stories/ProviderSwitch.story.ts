@@ -1,7 +1,16 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderDriverKind, ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
-import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import {
+  EventId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ScheduledTaskId,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as EventSink from "../src/orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
+import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Provider Switch & Context Handoff", () => {
   const codexModel = {
@@ -676,6 +685,162 @@ describe("Regressions: Provider Switch & Fork Recovery", () => {
           { provider: claude },
         ),
         Story.emit(Provider.turnCompleted(side)),
+      );
+    },
+  );
+
+  // More answers than a handoff carries, and more left out than the 20 it lists by ID.
+  const longAnswers = (threadId: ThreadId) =>
+    Array.from({ length: 30 }, (_, index) =>
+      Story.emit(
+        Provider.assistantMessage(
+          threadId,
+          `LONG_ANSWER_${String(index + 1).padStart(2, "0")} ${"x".repeat(8_000)}`,
+        ),
+      ),
+    );
+
+  it.effect.each(["current", "older"] as const)(
+    "a run that failed after its handoff carries only what it gained since (AI-872, %s record)",
+    (record) => {
+      const t1 = Thread.ref(`handoff-left-out-${record}`);
+      return story(
+        Story.runningTurn(t1, "read everything"),
+        longAnswers(t1),
+        Story.when(Thread.restart(t1, "go on with claude", { modelSelection: claudeModel })),
+        Story.turnInterrupts(t1, { provider: codex }),
+        Story.call(codex.unloadThread, { threadId: t1 }),
+        Story.succeed(codex.unloadThread),
+        Story.turnStarts(t1, /LONG_ANSWER_30[\s\S]*go on with claude/, { provider: claude }),
+        Story.projection(t1, ({ contextHandoffs, runs, turnItems }) => {
+          const handoff = contextHandoffs[0];
+          assert.equal(handoff?.delivery?.status, "inline");
+          assert.isAbove(handoff?.history?.omittedItems ?? 0, 20);
+          assert.lengthOf(handoff?.history?.omittedItemIds ?? [], 20);
+          const gone = turnItems.find(
+            (item) => item.id === handoff?.history?.omittedItemIds?.at(-1),
+          );
+          assert.deepEqual(handoff?.history?.omittedThrough, [[runs[0]!.ordinal, gone!.ordinal]]);
+        }),
+        record === "current"
+          ? []
+          : // What T3 stored before AI-872: every left-out ID, in both places.
+            Story.server(
+              "the handoff is an older record",
+              Effect.gen(function* () {
+                const store = yield* ProjectionStore.ProjectionStoreV2;
+                const sink = yield* EventSink.EventSinkV2;
+                const { contextHandoffs, turnItems } = yield* store.getThreadProjection(t1);
+                const { history, delivery, ...handoff } = contextHandoffs[0]!;
+                const { omittedThrough: _omittedThrough, ...olderHistory } = history!;
+                const kept = new Set(history!.messages.map((message) => message.itemId));
+                const omittedItemIds = turnItems.flatMap((item) =>
+                  item.type === "assistant_message" && !kept.has(item.id) ? [item.id] : [],
+                );
+                yield* sink.write({
+                  events: [
+                    {
+                      id: EventId.make("event:older-handoff-record"),
+                      type: "context-handoff.updated",
+                      threadId: t1,
+                      occurredAt: yield* DateTime.now,
+                      payload: {
+                        ...handoff,
+                        history: { ...olderHistory, omittedItemIds },
+                        delivery: {
+                          ...delivery!,
+                          omittedItemIds: [...omittedItemIds, ...(delivery!.omittedItemIds ?? [])],
+                        },
+                      },
+                    },
+                  ],
+                });
+              }),
+            ),
+
+        // The run restarts once more, and this message never reaches Claude.
+        Story.when(Thread.restart(t1, "GAINED_AFTER_HANDOFF")),
+        Story.turnInterrupts(t1, { provider: claude }),
+        Story.call(claude.startTurn, { threadId: t1, text: /GAINED_AFTER_HANDOFF/ }),
+        Story.fail(
+          claude.startTurn,
+          Provider.startError("rate limit exceeded", { refusedBeforePrompt: true }),
+        ),
+        Story.runs(t1, ["failed"]),
+
+        Story.when(Thread.send(t1, "try again")),
+        Story.turnStarts(
+          t1,
+          /^(?![\s\S]*LONG_ANSWER_)[\s\S]*GAINED_AFTER_HANDOFF[\s\S]*User message:\ntry again$/,
+          { provider: claude },
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "a failed message placed among an earlier run's left-out answers is still carried (AI-872)",
+    () => {
+      const t1 = Thread.ref("handoff-left-out-queued");
+      return story(
+        Story.runningTurn(t1, "read everything"),
+        // Codex declines the steer, so it waits as its own run and keeps its place in this one.
+        Story.when(Thread.steer(t1, "WAITED_IN_LINE")),
+        Story.call(codex.steerTurn, { threadId: t1 }),
+        Story.fail(codex.steerTurn, Provider.steerDeclined()),
+        longAnswers(t1),
+        Story.when(Thread.restart(t1, "start over")),
+        Story.turnInterrupts(t1),
+        Story.call(codex.startTurn, { threadId: t1, text: /start over/ }),
+        Story.fail(
+          codex.startTurn,
+          Provider.startError("rate limit exceeded", { refusedBeforePrompt: true }),
+        ),
+        Story.runs(t1, ["failed", "queued:held"]),
+
+        // The retry hands over the failed run, without most of its answers.
+        Story.when(Thread.send(t1, "try again")),
+        Story.turnStarts(t1, /start over[\s\S]*User message:\ntry again$/),
+        Story.server(
+          "the waiting message's run fails where it stands",
+          Effect.gen(function* () {
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            const sink = yield* EventSink.EventSinkV2;
+            const { contextHandoffs, runs, turnItems } = yield* store.getThreadProjection(t1);
+            const waiting = runs.find((run) => run.status === "queued")!;
+            const message = turnItems.find((item) => item.runId === waiting.id)!;
+            const [[runOrdinal, through]] = contextHandoffs[0]!.history!.omittedThrough as [
+              readonly [number, number],
+            ];
+            assert.isBelow(runOrdinal, waiting.ordinal);
+            assert.isBelow(message.ordinal, through);
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make("event:waiting-run-failed"),
+                  type: "run.updated",
+                  threadId: t1,
+                  runId: waiting.id,
+                  occurredAt: yield* DateTime.now,
+                  payload: { ...waiting, status: "failed", queuePosition: null },
+                },
+              ],
+            });
+          }),
+        ),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "failed", "completed"]),
+
+        Story.when(Thread.send(t1, "and now")),
+        Story.turnStarts(
+          t1,
+          /^(?![\s\S]*(?:LONG_ANSWER_|start over))[\s\S]*WAITED_IN_LINE[\s\S]*User message:\nand now$/,
+        ),
+        Story.emit(Provider.turnCompleted(t1)),
+
+        // Everything is accounted for now, so the next turn starts with the user's words alone.
+        Story.when(Thread.send(t1, "last one")),
+        Story.turnStarts(t1, "last one"),
       );
     },
   );

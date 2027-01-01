@@ -70,8 +70,8 @@ export const hasBlockingRuntimeRequest = (t: {
 
 /**
  * Whether a thread has work that must keep its Session Box up or mark a pre-stop snapshot stale
- * (AI-770). Cards answered after the turn and pull request watches (AI-830) do not: nothing runs
- * on the box meanwhile, and the answer or the watch's news starts it again.
+ * (AI-770). Cards, pull request watches (AI-830) and a finished child's unread result (AI-835) do
+ * not: nothing runs on the box for them, and what ends the wait starts it again.
  */
 export const isSessionBoxThreadActive = (
   t: Pick<
@@ -88,7 +88,9 @@ export const isSessionBoxThreadActive = (
   t.deletedAt === null &&
   (isRunning(t) ||
     hasBlockingRuntimeRequest(t) ||
-    (t.pendingBackgroundTasks ?? []).some((task) => !isPullRequestWatchTask(task)) ||
+    (t.pendingBackgroundTasks ?? []).some(
+      (task) => task.kind !== "subagent" && !isPullRequestWatchTask(task),
+    ) ||
     (t.runningSubagentCount ?? 0) > 0);
 
 export const isSnoozed = (t: Pick<Shell, "snoozedUntil">, nowMs: number): boolean => {
