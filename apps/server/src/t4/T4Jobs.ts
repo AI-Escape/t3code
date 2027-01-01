@@ -99,12 +99,26 @@ export const layer = Layer.effectDiscard(
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const threadLaunchOpt = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
       const delivery = yield* T4Delivery.T4Delivery;
+      const readThreadActive = (threadId: string) =>
+        threads
+          .getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0])
+          .pipe(Effect.map((thread) => isSessionBoxThreadActive(thread)));
       const isThreadActive = (threadId: string) =>
-        threads.getThreadShell(threadId as Parameters<typeof threads.getThreadShell>[0]).pipe(
-          Effect.map((thread) => isSessionBoxThreadActive(thread)),
-          Effect.orElseSucceed(() => true),
-        );
+        readThreadActive(threadId).pipe(Effect.orElseSucceed(() => true));
       sessionBoxesOpt.value.setThreadActivityChecker(isThreadActive);
+      // AI-825: apart from the reaper, whose sweep waits minutes for each box it stops. A failed
+      // read must not start a new idle window, so here it means not working.
+      yield* scheduler.register(
+        "t4-session-box-working",
+        yield* throttled(
+          60_000,
+          sessionBoxesOpt.value
+            .markWorkingBoxes((threadId) =>
+              readThreadActive(threadId).pipe(Effect.orElseSucceed(() => false)),
+            )
+            .pipe(Effect.ignoreCause({ log: true })),
+        ),
+      );
       yield* scheduler.register(
         "t4-session-box-reap",
         yield* throttled(
