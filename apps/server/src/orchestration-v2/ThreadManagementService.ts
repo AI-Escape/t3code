@@ -88,6 +88,8 @@ import {
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -984,6 +986,19 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const isOnSessionBox = Effect.fn("ThreadManagementService.isOnSessionBox")(function* (thread: {
+    readonly id: ThreadId;
+    readonly worktreePath: string | null;
+  }) {
+    const boxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isNone(boxes)) return false;
+    const box = yield* sessionBoxForThread(boxes.value, {
+      threadId: thread.id,
+      folder: thread.worktreePath,
+    });
+    return box !== null;
+  });
+
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
     "ThreadManagementService.sendToThread",
   )(function* (input) {
@@ -1086,6 +1101,8 @@ const make = Effect.gen(function* () {
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer, a receipt replay without a target turn and a compaction need no workspace.
+    // A Session Box wakes at turn start and no sender waits for one. Asked before `restore`, which
+    // takes the folder's lock that a turn waiting for its box holds (AI-863).
     if (
       !missingSteeringTarget &&
       dispatchMode.type !== "steer_active" &&
@@ -1093,7 +1110,8 @@ const make = Effect.gen(function* () {
         role: "user",
         text: input.text,
         attachments: input.attachments,
-      })
+      }) &&
+      !(yield* isOnSessionBox(target.thread))
     ) {
       yield* worktreeRestore
         .restore(target.thread)

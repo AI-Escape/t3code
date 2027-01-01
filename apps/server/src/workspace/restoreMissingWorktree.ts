@@ -28,6 +28,7 @@ import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 // t4 fork (AI-770): remote Session Box worktrees live on EC2, not on mserv local disk.
+import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
@@ -324,10 +325,11 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     // t4 fork (AI-770): wake/hydrate Session Box instead of recreating a local worktree on mserv.
     const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
     if (Option.isSome(boxesOpt)) {
-      const remoteBox =
-        (yield* boxesOpt.value.getBoxForThread(thread.id)) ??
-        (yield* boxesOpt.value.getBoxForPath(worktreePath));
-      if (remoteBox !== null && remoteBox.state !== "terminated") {
+      const remoteBox = yield* sessionBoxForThread(boxesOpt.value, {
+        threadId: thread.id,
+        folder: worktreePath,
+      });
+      if (remoteBox !== null) {
         // Nothing on this disk depends on the wait, and the box wakes without us (AI-834).
         yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
           Effect.mapError(
@@ -487,9 +489,10 @@ export const layerThreadWorktreeRestore = Layer.effect(
     const path = yield* Path.Path;
     const projects = yield* ProjectService.ProjectService;
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    // Sends and terminals restore before dispatch, so turn start finds the checkout present and
-    // runs setup from this marker. It lives on disk, is keyed by checkout and is cleared only
-    // once setup succeeds, so a failed, stopped or restarted setup runs again on the next turn.
+    // Sends (except to a Session Box) and terminals restore before dispatch, so turn start finds
+    // the checkout present and runs setup from this marker. It lives on disk, is keyed by checkout
+    // and is cleared only once setup succeeds, so a failed, stopped or restarted setup runs again on
+    // the next turn.
     const pendingSetupDir = path.join(stateDir, "pending-worktree-setup");
     const digest = yield* Digest.Digest;
     const pendingSetupMarker = Effect.fn("ThreadWorktreeRestore.pendingSetupMarker")(

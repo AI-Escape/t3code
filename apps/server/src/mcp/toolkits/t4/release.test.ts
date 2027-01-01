@@ -8,8 +8,11 @@ import {
   ThreadId,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -999,6 +1002,49 @@ it.effect("an answer that could not be delivered leaves the debt open (AI-837)",
     expect(yield* store.openHandoffs()).toEqual([]);
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect("release_queue goes on to the next owner when one send hangs (AI-863)", () => {
+  const background = Quiescence.makeController();
+  return Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    yield* call(OWNER, "t3_handoff", { message: "PR #8745 ready" });
+    yield* call(OTHER, "t3_handoff", { message: "PR #8746 ready" });
+    const hanging = yield* Deferred.make<void>();
+    const arrives = yield* Deferred.make<void>();
+    delivered.length = 0;
+    duringDelivery = Effect.suspend(() =>
+      delivered.at(-1)?.to === OWNER
+        ? Deferred.succeed(hanging, undefined).pipe(Effect.andThen(Deferred.await(arrives)))
+        : Effect.void,
+    );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        duringDelivery = Effect.void;
+      }),
+    );
+
+    const report = yield* call(RM, "release_queue", {
+      prs: [
+        { pr: 8745, state: "shipped" },
+        { pr: 8746, state: "shipped" },
+      ],
+    }).pipe(Effect.forkChild);
+    yield* Deferred.await(hanging);
+    yield* TestClock.adjust("20 seconds");
+    const { body } = yield* Fiber.join(report);
+    expect(body.notified).toEqual(['shipped: "USA-10 Other" (#8746)']);
+    expect(body.notes).toContain('"USA-9 Fix" has not heard about #8745 yet; t4 keeps trying');
+    expect((yield* store.openHandoffs()).map((open) => open.fromThreadId)).toEqual([OWNER]);
+
+    // The release watch passes by while that send still hangs, and again after it arrived.
+    yield* T4Releases.deliverReleases();
+    yield* Deferred.succeed(arrives, undefined);
+    yield* background.awaitIdle;
+    expect(yield* store.openHandoffs()).toEqual([]);
+    yield* T4Releases.deliverReleases();
+    expect(delivered.map((message) => message.to)).toEqual([OWNER, OTHER]);
+  }).pipe(Effect.provide(layer), Effect.provideService(Quiescence.Quiescence, background.tracker));
+});
 
 it.effect(
   "follows an assigned slot after done + ask replaces the owner's request and stops when answered",
