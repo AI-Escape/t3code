@@ -196,7 +196,9 @@ it.live("T3's commit on a box does what it does on the folder's own disk", () =>
       NodeFS.rmSync(NodePath.join(hook, "pre-commit"));
 
       for (const folder of folders) NodeFS.writeFileSync(`${gitDir(folder)}/index.lock`, "");
-      assert.include(String((yield* commit("locked by another git")).outcome), "index");
+      const locked = yield* commit("locked by another git");
+      assert.include(String(locked.outcome), "non-zero");
+      assert.notInclude(locked.message, "locked");
       for (const folder of folders) NodeFS.rmSync(`${gitDir(folder)}/index.lock`);
 
       yield* commit("the rest");
