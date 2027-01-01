@@ -2092,16 +2092,18 @@ it.effect("t4's own notes do not count as the user's word, in SQL and in memory"
     const note = "Note from t4, not the user: your detached job finished.";
     const failed = 'Your last turn failed ("overloaded") and stopped; this note is from t4.';
     const reopened = "(Thread tools: Your thread was settled; this message reopened it.)\n\n";
+    const question = "(Thread tools: You still have an unanswered question to the user.)\n\n";
     const resume = "Continue where you left off.";
     const cases: ReadonlyArray<{ id?: string; text: string; counts: boolean }> = [
       { text: note, counts: false },
       { text: failed, counts: false },
       { text: reopened + note, counts: false },
-      { text: reopened + failed, counts: false },
+      { text: reopened + question + failed, counts: false },
       { id: "t4:bulk-resume-msg:operation:thread", text: resume, counts: false },
       { id: "t4:brief-resume:request:operation", text: resume, counts: false },
       { text: resume, counts: true },
-      { text: `${reopened}Also the phone view`, counts: true },
+      { text: `${reopened}${question}Also the phone view`, counts: true },
+      { text: `${reopened}Why did I get this?\n\n${note}`, counts: true },
       { text: `Why did I get this?\n\n${note}`, counts: true },
       { id: "async-answer:request", text: "Approve", counts: true },
       { id: "t4:launch:message", text: "Fix the import", counts: true },

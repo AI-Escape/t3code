@@ -11,15 +11,15 @@ import { BRIEF_RESUME_MESSAGE_PREFIX } from "./questionBrief.ts";
 
 const OPENINGS = ["Note from t4, not the user:", "Your last turn failed ("] as const;
 const MESSAGE_ID_PREFIXES = ["t4:bulk-resume-msg:", BRIEF_RESUME_MESSAGE_PREFIX] as const;
-// T4Delivery puts these in front of any message, the user's own included.
+// T4Delivery puts one or more of these in front of any message, the user's own included.
 const DELIVERY_NOTE_OPENING = "(Thread tools: ";
-const afterDeliveryNote = (opening: string) => `)\n\n${opening}`;
+const afterLastDeliveryNote = (opening: string) => `)\n\n${opening}`;
 
 export const isT4Note = (message: { readonly id: string; readonly text: string }): boolean =>
   MESSAGE_ID_PREFIXES.some((prefix) => message.id.startsWith(prefix)) ||
   OPENINGS.some((opening) => message.text.startsWith(opening)) ||
   (message.text.startsWith(DELIVERY_NOTE_OPENING) &&
-    OPENINGS.some((opening) => message.text.includes(afterDeliveryNote(opening))));
+    OPENINGS.some((opening) => message.text.includes(afterLastDeliveryNote(opening))));
 
 /** `isT4Note` for a row of `orchestration_v2_projection_messages`. */
 export const isT4NoteSql = (sql: SqlClient.SqlClient, alias: string) => {
@@ -32,7 +32,7 @@ export const isT4NoteSql = (sql: SqlClient.SqlClient, alias: string) => {
     ...OPENINGS.map((opening) => startsWith(text, opening)),
     sql.and([
       startsWith(text, DELIVERY_NOTE_OPENING),
-      sql.or(OPENINGS.map((opening) => sql`instr(${text}, ${afterDeliveryNote(opening)}) > 0`)),
+      sql.or(OPENINGS.map((opening) => sql`instr(${text}, ${afterLastDeliveryNote(opening)}) > 0`)),
     ]),
   ]);
 };
