@@ -564,7 +564,7 @@ export const make = Effect.gen(function* () {
         (yield* boxesOpt.value.getBoxForThread(input.threadId)) ??
         (yield* boxesOpt.value.getBoxForPath(cwd));
       if (remoteBox !== null && remoteBox.state !== "terminated") {
-        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
           Effect.mapError(
             (cause) =>
               new ProjectSetupScriptOperationError({

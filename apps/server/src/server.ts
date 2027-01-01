@@ -129,6 +129,7 @@ import * as T4 from "./t4/layer.ts";
 import * as T4ColdArchive from "./t4/T4ColdArchive.ts";
 import * as T4Http from "./t4/T4Http.ts";
 import * as T4Spawn from "./t4/T4Spawn.ts";
+import * as T4StopTimes from "./t4/T4StopTimes.ts";
 import * as T4Usage from "./t4/T4Usage.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -1492,6 +1493,7 @@ const layerMakeServer = Layer.unwrap(
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerCloudDesiredLinkReconcile,
       HeapSnapshot.layer,
+      T4StopTimes.layerBegin,
     );
 
     return layerServerApplication.pipe(
@@ -1520,6 +1522,8 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(VcsProcess.layer),
       Layer.provideMerge(AgentScopeLive.layer),
+      // Below everything with work to end, so its line closes last.
+      Layer.provideMerge(T4StopTimes.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),

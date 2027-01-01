@@ -836,13 +836,16 @@ export interface ProjectionStoreV2Shape {
   readonly apply: (
     event: OrchestrationV2DomainEvent,
   ) => Effect.Effect<void, ProjectionStoreV2Error>;
-  readonly prepareProgress?: (
+  /** `payloadJson` must be the payload of the event inserted right before these statements. */
+  readonly prepareProgress: (
     event: OrchestrationV2DomainEvent,
     payloadJson: string,
     ordinal?: Statement.Fragment,
   ) => Effect.Effect<ReadonlyArray<Statement.Statement<unknown>>, ProjectionStoreV2Error>;
+  /** `trailingWrites` run last, in the same round trip. */
   readonly applyStoredEvents: (
     events: ReadonlyArray<OrchestrationV2StoredEvent>,
+    trailingWrites?: ReadonlyArray<Statement.Statement<unknown>>,
   ) => Effect.Effect<void, ProjectionStoreV2Error>;
   readonly getPullRequestSnapshot: (options: {
     readonly threadId?: ThreadId;
@@ -1313,6 +1316,14 @@ function upsertById<T extends { readonly id: string }>(items: ReadonlyArray<T>, 
   updated[index] = next;
   return updated;
 }
+
+/** Projecting these events first reads a stored row, so their statements depend on earlier writes. */
+export const projectionReadsStoredRow = (event: OrchestrationV2DomainEvent) =>
+  event.type === "thread.pull-request-link-updated" ||
+  event.type === "thread.visit-recorded" ||
+  (event.type === "provider-thread.updated" &&
+    pendingBackgroundTasksNeedStamps(event.payload.pendingBackgroundTasks ?? [])) ||
+  (event.type === "provider-turn.updated" && event.payload.tokenUsage === undefined);
 
 /** The projection stamps what adapters leave out of the tasks it stores. */
 const pendingBackgroundTasksNeedStamps = (
@@ -3618,30 +3629,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 event.payload.appThreadId !== null &&
                 !isQueuedProviderThreadPlaceholder(event.payload)
               ) {
-                const threadRows = yield* readProjectionRow(
-                  writes,
-                  sql<PayloadRow>`
-                SELECT payload_json
-                FROM orchestration_v2_projection_threads
-                WHERE thread_id = ${event.payload.appThreadId}
-                LIMIT 1
-              `,
-                );
-                const threadRow = threadRows[0];
-                if (threadRow !== undefined) {
-                  const thread = yield* decodeThreadPayload(threadRow.payload_json);
-                  const updatedThread = {
-                    ...thread,
-                    activeProviderThreadId: event.payload.id,
-                    updatedAt: event.cleanup === true ? thread.updatedAt : event.payload.updatedAt,
-                  };
-                  const updatedThreadPayloadJson = yield* encodeThreadPayload(updatedThread);
+                // A cleanup keeps the thread's own updatedAt.
+                if (event.cleanup === true) {
                   writes.push(sql`
                   UPDATE orchestration_v2_projection_threads
                   SET
                     active_provider_thread_id = ${event.payload.id},
-                    updated_at = ${stringField(parseEncodedPayload(updatedThreadPayloadJson), "updatedAt")},
-                    payload_json = ${updatedThreadPayloadJson}
+                    payload_json = json_set(
+                      payload_json,
+                      '$.activeProviderThreadId', ${event.payload.id}
+                    )
+                  WHERE thread_id = ${event.payload.appThreadId}
+                `);
+                } else {
+                  const updatedAt = yield* encodeThreadUpdatedAt(event.payload.updatedAt);
+                  writes.push(sql`
+                  UPDATE orchestration_v2_projection_threads
+                  SET
+                    active_provider_thread_id = ${event.payload.id},
+                    updated_at = ${updatedAt},
+                    payload_json = json_set(
+                      payload_json,
+                      '$.activeProviderThreadId', ${event.payload.id},
+                      '$.updatedAt', ${updatedAt}
+                    )
                   WHERE thread_id = ${event.payload.appThreadId}
                 `);
                 }
@@ -3858,7 +3869,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             case "turn-item.updated": {
               const payloadJson = encoded ?? (yield* encodeTurnItemPayload(event.payload));
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
-              const payload = encoded === undefined ? payloadJson : insertedPayload;
+              // Repeated subagent event rows deduplicate their prompt via promptSequence; projections
+              // must keep the full prompt text with the allocated ordinal applied.
+              const payload =
+                encoded === undefined
+                  ? payloadJson
+                  : event.payload.type === "subagent"
+                    ? ordinal === undefined
+                      ? payloadJson
+                      : sql`json_set(${payloadJson}, '$.ordinal', ${ordinal})`
+                    : insertedPayload;
               const insert = sql`
               INSERT INTO orchestration_v2_projection_turn_items (
                 turn_item_id,
@@ -3914,7 +3934,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 payload_json = excluded.payload_json,
                 inline_work_output = excluded.inline_work_output
             `;
-              if (isOrchestrationV2WorkActive(event.payload.status) && canRepeatPayload(payload)) {
+              if (
+                isOrchestrationV2WorkActive(event.payload.status) &&
+                canRepeatPayload(event.payload.type === "subagent" ? payloadJson : payload)
+              ) {
                 // As for messages, changes() must see the guarded upsert immediately before it.
                 writes.push(
                   sql`${insert} VALUES (${row})
@@ -4162,19 +4185,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     // The enclosing write traces the projection and its sequence update in the same transaction.
     const applyStoredEvents: ProjectionStoreV2Shape["applyStoredEvents"] = Effect.fnUntraced(
-      function* (events) {
+      function* (events, trailingWrites = []) {
         const last = events.at(-1);
-        if (!last) return;
         const writes: Array<Statement.Statement<unknown>> = [];
-        for (const stored of events) yield* apply(stored.event, writes);
-        const batch = yield* ProviderBatchProjectionState;
-        if (batch !== undefined) batch.projectedSequence = last.sequence;
-        else writes.push(yield* recordProjectedSequence(sql, last.sequence));
+        if (last) {
+          for (const stored of events) yield* apply(stored.event, writes);
+          const batch = yield* ProviderBatchProjectionState;
+          if (batch !== undefined) batch.projectedSequence = last.sequence;
+          else writes.push(yield* recordProjectedSequence(sql, last.sequence));
+        }
+        writes.push(...trailingWrites);
+        if (writes.length === 0) return;
         yield* sql.batch(writes).pipe(
           Effect.mapError(
             (cause) =>
               new ProjectionStoreApplyEventError({
-                eventType: events.map(({ event }) => event.type).join(", "),
+                eventType: [
+                  ...events.map(({ event }) => event.type),
+                  ...(trailingWrites.length > 0 ? ["trailing outbox/receipt writes"] : []),
+                ].join(", "),
                 cause,
               }),
           ),

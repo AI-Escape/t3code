@@ -25,9 +25,11 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import { workspaceFoldersTestLayer } from "../../../testkit/CheckpointFixtures.ts";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../../config.ts";
 import * as CheckpointService from "../../orchestration-v2/CheckpointService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import { CHECKPOINT_REFS_PREFIX } from "../../vcs/VcsDriver.ts";
@@ -217,6 +219,10 @@ const makeBox = Effect.fn("makeBox")(function* () {
 
 const layerHost = VcsProcess.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+const layerGitDriver = GitVcsDriver.layer.pipe(
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-box-git-test-" })),
+  Layer.provideMerge(layerHost),
 );
 const layerCheckpoints = CheckpointService.layer.pipe(
   Layer.provide(
@@ -572,4 +578,59 @@ it.live("an interrupted going back puts the folder back after the restore on the
       assert.notInclude(git(onBox, "for-each-ref", "refs/t3"), "pre-rewind");
     }),
   ),
+);
+
+it.live.each(["VcsProcess", "GitVcsDriver"] as const)(
+  "%s: git on a running box goes on while 10 git calls wait for other boxes (AI-844)",
+  (runner) =>
+    withBox(({ cwd }) =>
+      Effect.gen(function* () {
+        const real = yield* T4SessionBoxManager.T4SessionBoxManager;
+        const running = (yield* real.getBoxForPath(cwd))!;
+        const waiting: Array<string> = [];
+        const isOff = (boxId: string) => boxId.startsWith("box-off");
+        const wait = (boxId: string) =>
+          Effect.suspend(() => {
+            waiting.push(boxId);
+            return Effect.never;
+          });
+        // Every place among the running boxes is taken, so the others never get ready.
+        const boxes: T4SessionBoxManager.T4SessionBoxManager["Service"] = {
+          ...real,
+          getBoxForPath: (path) =>
+            path.startsWith("/off/")
+              ? Effect.succeed({ ...running, boxId: `box-off-${path.slice(5)}`, state: "stopped" })
+              : real.getBoxForPath(path),
+          ensureBoxReady: (boxId, options) =>
+            isOff(boxId) ? wait(boxId) : real.ensureBoxReady(boxId, options),
+          runCommand: (boxId, input) =>
+            isOff(boxId) ? wait(boxId) : real.runCommand(boxId, input),
+        };
+        const commands = yield* VcsProcess.VcsProcess;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const head = (folder: string) => {
+          const input = { operation: "test.head", cwd: folder, args: ["rev-parse", "HEAD"] };
+          const output =
+            runner === "VcsProcess"
+              ? commands.run({ ...input, command: "git" }).pipe(
+                  Effect.map(({ stdout }) => stdout.trim()),
+                  Effect.orDie,
+                )
+              : driver.execute(input).pipe(
+                  Effect.map(({ stdout }) => stdout.trim()),
+                  Effect.orDie,
+                );
+          return output.pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes));
+        };
+        yield* Effect.forEach(Array.from({ length: 10 }), (_, index) =>
+          head(`/off/${index}`).pipe(Effect.ignore, Effect.forkChild({ startImmediately: true })),
+        );
+        const commit = yield* head(cwd).pipe(Effect.timeoutOption("10 seconds"));
+        assert.match(
+          Option.getOrElse(commit, () => "git waited"),
+          /^[0-9a-f]{40}$/,
+        );
+        assert.lengthOf(waiting, 10);
+      }).pipe(Effect.provide(layerGitDriver)),
+    ),
 );

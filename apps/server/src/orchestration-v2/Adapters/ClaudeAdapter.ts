@@ -1767,6 +1767,8 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
               cause,
             }),
         ),
+        // A background compaction makes its copy uninterruptibly; as in `open`, no copy exists yet.
+        Effect.interruptible,
       );
       const remoteEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(input.environment)) {
@@ -2124,8 +2126,13 @@ export const makeClaudeQueryRunner = (
         });
         if (matchedBox !== null) {
           const ready = yield* sessionBoxesOpt.value
-            .ensureBoxReady(matchedBox.boxId)
-            .pipe(Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")));
+            .ensureBoxReady(matchedBox.boxId, { waitUntilFree: true })
+            .pipe(
+              Effect.mapError((cause) => queryRunnerError(cause, "ensureBoxReady")),
+              // A background compaction opens its copy uninterruptibly, and nothing is open yet: a
+              // stop must not wait for the box (AI-834).
+              Effect.interruptible,
+            );
           yield* sessionBoxesOpt.value.setSessionMetadata(input.threadId, {
             provider: "claude",
             nativeSessionId: sdkOptions.resume ?? sdkOptions.sessionId ?? null,

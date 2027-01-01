@@ -328,7 +328,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
         (yield* boxesOpt.value.getBoxForThread(thread.id)) ??
         (yield* boxesOpt.value.getBoxForPath(worktreePath));
       if (remoteBox !== null && remoteBox.state !== "terminated") {
-        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+        // Nothing on this disk depends on the wait, and the box wakes without us (AI-834).
+        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
           Effect.mapError(
             (cause) =>
               new WorktreeRecreateError({
@@ -337,6 +338,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
                 cause,
               }),
           ),
+          Effect.interruptible,
         );
         return;
       }
@@ -528,7 +530,8 @@ export const layerThreadWorktreeRestore = Layer.effect(
         const result = yield* restore(thread);
         if (result !== undefined) yield* markSetupPending(result.worktreePath);
       },
-      // A cancelled request must not leave a recreated checkout without its pending setup.
+      // A cancelled request must not leave a recreated checkout without its pending setup. The wait
+      // for a Session Box stays interruptible, or one hanging box keeps the server from stopping.
       Effect.uninterruptible,
     );
     return {

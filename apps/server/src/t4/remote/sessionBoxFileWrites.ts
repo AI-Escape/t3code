@@ -6,6 +6,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as Effect from "effect/Effect";
 
 // Node has four threads for every file call in T3, and a slow disk holds each one for a second.
 const COPY_WRITES_AT_ONCE = 2;
@@ -29,11 +30,20 @@ const lastCopyTo = new Map<string, Promise<void>>();
 
 /**
  * Runs work on one copied file after all work asked for that file before it, so an older copy never
- * lands last. `work` must not ask for a turn itself.
+ * lands last. `work` must not ask for a turn itself. An aborted `signal` rejects instead of starting.
  */
-export function inFileTurn<T>(filePath: string, work: () => Promise<T>): Promise<T> {
+export function inFileTurn<T>(
+  filePath: string,
+  work: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const before = lastCopyTo.get(filePath) ?? Promise.resolve();
-  const result = before.then(() => withCopySlot(work));
+  const result = before.then(() =>
+    withCopySlot(async () => {
+      signal?.throwIfAborted();
+      return await work();
+    }),
+  );
   const ended: Promise<void> = result
     .then(
       () => undefined,
@@ -45,6 +55,27 @@ export function inFileTurn<T>(filePath: string, work: () => Promise<T>): Promise
   lastCopyTo.set(filePath, ended);
   return result;
 }
+
+/**
+ * A copy for a request: once begun it ends, also when the request is cut off. One still waiting for
+ * its turn never begins, or a server that stops waits for all of them on a slow disk (AI-834). The
+ * box got no answer, so it sends the file again.
+ */
+export const copyForRequest = <T, E>(input: {
+  readonly try: (signal: AbortSignal) => Promise<T>;
+  readonly catch: (cause: unknown) => E;
+}): Effect.Effect<T, E> =>
+  Effect.callback<T, E>((resume) => {
+    const gaveUp = new AbortController();
+    const ended = input.try(gaveUp.signal).then(
+      (value) => resume(Effect.succeed(value)),
+      (cause: unknown) => resume(Effect.fail(input.catch(cause))),
+    );
+    return Effect.promise(() => {
+      gaveUp.abort();
+      return ended;
+    });
+  });
 
 /** Puts `data` in place of `filePath` in one step, so nobody reads half a file. */
 export async function replaceFile(

@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -49,6 +50,7 @@ import { createLegacyTextEncodingDetector } from "@t3tools/shared/filePreview";
 import { dedupeRemoteBranchesWithLocalMatches, refSearchMatches } from "@t3tools/shared/git";
 import { RAISE_OOM_SCORE_LINE } from "@t3tools/shared/AgentScope";
 // t4 fork (AI-770): route Session Box git commands remotely and keep background polls non-waking.
+import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -1743,64 +1745,108 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
-  const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
-    function* (input) {
-      const commandInput = {
-        ...input,
-        args: [...input.args],
-      } as const;
-      const timeoutMs = input.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : input.timeoutMs;
-      const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-      const appendTruncationMarker = input.appendTruncationMarker ?? false;
+  const withGitTimeout = <A, R>(
+    input: GitVcsDriver.ExecuteGitInput,
+    effect: Effect.Effect<A, GitCommandError, R>,
+  ) => {
+    const timeoutMs = input.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : input.timeoutMs;
+    if (timeoutMs === null) return effect;
+    return effect.pipe(
+      Effect.timeoutOption(timeoutMs),
+      Effect.flatMap((result) =>
+        Effect.fromOption(
+          result,
+          () =>
+            new GitCommandError({
+              ...gitCommandContext(input),
+              detail: "Git command timed out.",
+            }),
+        ),
+      ),
+    );
+  };
 
-      const runGitCommand = Effect.fn("runGitCommand")(function* () {
-        // t4 fork (AI-770): route Session Box git commands over `/proc/spawn` (`cgroup: "work"`).
-        // Background git polls on stopped/hibernated boxes NEVER wake the EC2 instance.
-        const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-        if (Option.isSome(boxesOpt)) {
-          const remoteBox = yield* boxesOpt.value.getBoxForPath(commandInput.cwd);
-          if (remoteBox !== null && remoteBox.state !== "terminated") {
-            const isBackground =
-              (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
-            if (remoteBox.state !== "running" && isBackground) {
-              return yield* new GitCommandError({
-                ...gitCommandContext(commandInput),
-                detail:
-                  "Session box is not running; skipped background git command without waking.",
-              });
-            }
-            const ready = yield* (
-              isBackground
-                ? boxesOpt.value.ensureBoxReady(remoteBox.boxId, { touchActivity: false })
-                : boxesOpt.value.ensureBoxReady(remoteBox.boxId)
-            ).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new GitCommandError({
-                    ...gitCommandContext(commandInput),
-                    detail: "Failed to wake Session Box for Git command.",
-                    cause,
-                  }),
-              ),
-            );
-            const remoteEnv: Record<string, string> = {
-              GIT_OPTIONAL_LOCKS: "0",
-            };
-            const merged = {
-              ...input.env,
-              ...serverGitConfigEnv({ ...input.env }, hostPlatform),
-            };
-            for (const [k, v] of Object.entries(merged)) {
-              if (typeof v === "string") remoteEnv[k] = v;
-            }
-            const remoteChild = yield* boxesOpt.value
-              .spawnEffectHandle(ready, {
+  /**
+   * t4 fork (AI-770): the Session Box that holds the folder, started when it has to be, or null for
+   * a folder on this machine. Background git polls NEVER wake a stopped/hibernated box. Apart from
+   * the command, because a box can take minutes and nothing may hold a Git place meanwhile (AI-844).
+   */
+  const readySessionBox = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (Option.isNone(boxesOpt)) return null;
+    const boxes = boxesOpt.value;
+    const remoteBox = yield* boxes.getBoxForPath(input.cwd);
+    if (remoteBox === null || remoteBox.state === "terminated") return null;
+    const isBackground = (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
+    if (remoteBox.state !== "running" && isBackground) {
+      return yield* new GitCommandError({
+        ...gitCommandContext(input),
+        detail: "Session box is not running; skipped background git command without waking.",
+      });
+    }
+    const ready = yield* withGitTimeout(
+      input,
+      (isBackground
+        ? boxes.ensureBoxReady(remoteBox.boxId, { touchActivity: false })
+        : boxes.ensureBoxReady(remoteBox.boxId)
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitCommandError({
+              ...gitCommandContext(input),
+              detail: "Failed to wake Session Box for Git command.",
+              cause,
+            }),
+        ),
+      ),
+    );
+    return { boxes, ready, isBackground };
+  });
+
+  const sessionBoxGitEnv = (input: GitVcsDriver.ExecuteGitInput) => {
+    const env: Record<string, string> = { GIT_OPTIONAL_LOCKS: "0" };
+    const merged = { ...input.env, ...serverGitConfigEnv({ ...input.env }, hostPlatform) };
+    for (const [name, value] of Object.entries(merged)) {
+      if (typeof value === "string") env[name] = value;
+    }
+    return env;
+  };
+
+  const executeOn = Effect.fnUntraced(function* (
+    input: GitVcsDriver.ExecuteGitInput,
+    sessionBox:
+      | Effect.Success<ReturnType<typeof readySessionBox>>
+      | { readonly answer: SessionBoxGitReads.SessionBoxGitAnswer },
+  ) {
+    const commandInput = {
+      ...input,
+      args: [...input.args],
+    } as const;
+    const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const appendTruncationMarker = input.appendTruncationMarker ?? false;
+
+    const runGitCommand = Effect.fn("runGitCommand")(function* () {
+      // t4 fork (AI-770): route Session Box git commands over `/proc/spawn` (`cgroup: "work"`).
+      if (sessionBox !== null) {
+        const remoteChild: Pick<
+          ChildProcessSpawner.ChildProcessHandle,
+          "stdin" | "stdout" | "stderr" | "exitCode" | "kill"
+        > = yield* "answer" in sessionBox
+          ? Effect.succeed({
+              stdout: Stream.make(sessionBox.answer.stdout),
+              stderr: Stream.make(sessionBox.answer.stderr),
+              stdin: Sink.drain,
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(sessionBox.answer.exitCode)),
+              kill: () => Effect.void,
+            })
+          : sessionBox.boxes
+              .spawnEffectHandle(sessionBox.ready, {
                 command: "git",
                 args: commandInput.args,
                 cwd: commandInput.cwd,
-                env: remoteEnv,
+                env: sessionBoxGitEnv(input),
                 cgroup: "work",
-                ...(isBackground ? { touchActivity: false } : {}),
+                ...(sessionBox.isBackground ? { touchActivity: false } : {}),
               })
               .pipe(
                 Effect.mapError(
@@ -1812,234 +1858,54 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                     }),
                 ),
               );
-            const endRemoteGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
-              effect.pipe(
-                Effect.onError(() =>
-                  Effect.forkScoped(
-                    Effect.ignore(remoteChild.kill({ forceKillAfter: "1 second" })),
-                  ),
-                ),
-              );
-            let remoteStoppedAtLimit = false;
-            const remoteStopAtLimit =
-              appendTruncationMarker && input.stopAtOutputLimit === true
-                ? Effect.suspend(() => {
-                    remoteStoppedAtLimit = true;
-                    return Effect.ignore(remoteChild.kill({ forceKillAfter: "1 second" }));
-                  })
-                : undefined;
-            const [stdout, stderr, exitCode] = yield* Effect.all(
-              [
-                endRemoteGitOnError(
-                  collectOutput(
-                    commandInput,
-                    remoteChild.stdout,
-                    maxOutputBytes,
-                    appendTruncationMarker,
-                    input.progress?.onStdoutLine,
-                    input.keepLineCallbacksAfterTruncation,
-                    remoteStopAtLimit,
-                  ),
-                ),
-                endRemoteGitOnError(
-                  collectOutput(
-                    commandInput,
-                    remoteChild.stderr,
-                    maxOutputBytes,
-                    appendTruncationMarker,
-                    input.progress?.onStderrLine,
-                    input.keepLineCallbacksAfterTruncation,
-                  ),
-                ),
-                remoteChild.exitCode.pipe(
-                  Effect.matchEffect({
-                    onSuccess: (code) =>
-                      Effect.succeed(remoteStoppedAtLimit ? ChildProcessSpawner.ExitCode(0) : code),
-                    onFailure: (cause) =>
-                      remoteStoppedAtLimit
-                        ? Effect.succeed(ChildProcessSpawner.ExitCode(0))
-                        : Effect.fail(
-                            new GitCommandError({
-                              ...gitCommandContext(commandInput),
-                              detail: "Failed to read remote Git process exit code.",
-                              cause,
-                            }),
-                          ),
-                  }),
-                ),
-                input.stdin === undefined
-                  ? Effect.void
-                  : endRemoteGitOnError(
-                      Stream.run(
-                        typeof input.stdin === "string"
-                          ? Stream.encodeText(Stream.make(input.stdin))
-                          : Stream.make(input.stdin),
-                        remoteChild.stdin,
-                      ).pipe(
-                        Effect.mapError(
-                          (cause) =>
-                            new GitCommandError({
-                              ...gitCommandContext(commandInput),
-                              detail: "Failed to write remote Git process input.",
-                              cause,
-                            }),
-                        ),
-                      ),
-                    ),
-              ],
-              { concurrency: "unbounded" },
-            ).pipe(Effect.map(([out, err, code]) => [out, err, code] as const));
-
-            if (!input.allowNonZeroExit && exitCode !== 0) {
-              const reason = classifyGitFailure(stderr.text);
-              return yield* new GitCommandError({
-                ...gitCommandContext(commandInput),
-                ...(reason === null ? {} : { reason }),
-                detail: gitFailureDetail(reason),
-                exitCode,
-                stdoutLength: stdout.text.length,
-                stderrLength: stderr.text.length,
-              });
-            }
-            return {
-              exitCode,
-              stdout: stdout.text,
-              stderr: stderr.text,
-              stdoutTruncated: stdout.truncated,
-              stderrTruncated: stderr.truncated,
-            } satisfies GitVcsDriver.ExecuteGitResult;
-          }
-        }
-
-        // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
-        const prePush =
-          input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
-        const trace2Monitor = yield* createTrace2Monitor(
-          commandInput,
-          prePush?.progress ?? input.progress,
-        ).pipe(
-          Effect.provideService(Path.Path, path),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.mapError(
-            (cause) =>
-              new GitCommandError({
-                ...gitCommandContext(commandInput),
-                detail: "Failed to create Git trace monitor.",
-                cause,
-              }),
-          ),
-        );
-        const hostEnv = yield* HostProcess.Environment;
-        const baseEnv = {
-          ...hostEnv,
-          ...unsetInheritedRepositoryEnv(hostEnv, hostPlatform),
-          // Concurrent status polls must not take index.lock to save refreshed indexes.
-          GIT_OPTIONAL_LOCKS: "0",
-          ...input.env,
-          ...trace2Monitor.env,
-        };
-        const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
-        const limits = yield* hookLimits(input);
-        // Git reads these from the environment since 2.31, well before it had configured hooks.
-        const env = { ...serverEnv };
-        for (const name of limits?.off ?? []) {
-          Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
-        }
-        // On the command line, which every Git reads and which wins over all other configuration.
-        const spawnArgs =
-          limits === undefined
-            ? commandInput.args
-            : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
-        const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
-        const resolved = yield* resolveSpawnCommand("git", [], { env: spawnEnv });
-        const spawnError = (cause: unknown) =>
-          new GitCommandError({
-            ...gitCommandContext(commandInput),
-            detail: "Failed to spawn Git process.",
-            cause,
-          });
-        // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
-        const executable = resolved.shell ? "git" : resolved.command;
-        // Git would otherwise inherit the server's own score, which `t3 service protect` lowers.
-        const [spawnCommand, spawnCommandArgs] =
-          input.raisesOomScore && hostPlatform === "linux"
-            ? [
-                "/bin/sh",
-                ["-c", `${RAISE_OOM_SCORE_LINE}\nexec "$@"`, "git", executable, ...spawnArgs],
-              ]
-            : [executable, spawnArgs];
-        const child = yield* commandSpawner
-          .spawn(
-            ChildProcess.make(spawnCommand, spawnCommandArgs, {
-              cwd: commandInput.cwd,
-              env: spawnEnv,
-              // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
-              forceKillAfter: "1 second",
-              ...(runsGitWithoutConsole(hostPlatform, executable, commandInput.args)
-                ? { detached: true, windowsHide: true }
-                : {}),
-            }),
-          )
-          .pipe(
-            Effect.mapError(spawnError),
-            // Synchronous spawn throws (such as E2BIG) arrive as defects.
-            Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
-          );
-
-        // A reader that stops early leaves Git blocked on a full pipe, and an uninterruptible
-        // caller cannot interrupt the exit wait. Forked so the reader's own error is reported.
-        const endGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
+        const endRemoteGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
           effect.pipe(
             Effect.onError(() =>
-              Effect.forkScoped(Effect.ignore(child.kill({ forceKillAfter: "1 second" }))),
+              Effect.forkScoped(Effect.ignore(remoteChild.kill({ forceKillAfter: "1 second" }))),
             ),
           );
-        // Otherwise Git writes, and this reads, all output past the cap only for it to be dropped:
-        // a capped review patch of a large working tree read 1.5 GB to keep 120 KB.
-        let stoppedAtLimit = false;
-        const stopAtLimit =
+        let remoteStoppedAtLimit = false;
+        const remoteStopAtLimit =
           appendTruncationMarker && input.stopAtOutputLimit === true
             ? Effect.suspend(() => {
-                stoppedAtLimit = true;
-                return Effect.ignore(child.kill({ forceKillAfter: "1 second" }));
+                remoteStoppedAtLimit = true;
+                return Effect.ignore(remoteChild.kill({ forceKillAfter: "1 second" }));
               })
             : undefined;
-
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
-            endGitOnError(
+            endRemoteGitOnError(
               collectOutput(
                 commandInput,
-                child.stdout,
+                remoteChild.stdout,
                 maxOutputBytes,
                 appendTruncationMarker,
                 input.progress?.onStdoutLine,
                 input.keepLineCallbacksAfterTruncation,
-                stopAtLimit,
+                remoteStopAtLimit,
               ),
             ),
-            endGitOnError(
+            endRemoteGitOnError(
               collectOutput(
                 commandInput,
-                child.stderr,
+                remoteChild.stderr,
                 maxOutputBytes,
                 appendTruncationMarker,
                 input.progress?.onStderrLine,
                 input.keepLineCallbacksAfterTruncation,
               ),
             ),
-            child.exitCode.pipe(
-              // Stopping fails with a signal on POSIX and exits 1 through taskkill on Windows.
+            remoteChild.exitCode.pipe(
               Effect.matchEffect({
                 onSuccess: (code) =>
-                  Effect.succeed(stoppedAtLimit ? ChildProcessSpawner.ExitCode(0) : code),
+                  Effect.succeed(remoteStoppedAtLimit ? ChildProcessSpawner.ExitCode(0) : code),
                 onFailure: (cause) =>
-                  stoppedAtLimit
+                  remoteStoppedAtLimit
                     ? Effect.succeed(ChildProcessSpawner.ExitCode(0))
                     : Effect.fail(
                         new GitCommandError({
                           ...gitCommandContext(commandInput),
-                          detail: "Failed to read Git process exit code.",
+                          detail: "Failed to read remote Git process exit code.",
                           cause,
                         }),
                       ),
@@ -2047,18 +1913,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ),
             input.stdin === undefined
               ? Effect.void
-              : endGitOnError(
+              : endRemoteGitOnError(
                   Stream.run(
                     typeof input.stdin === "string"
                       ? Stream.encodeText(Stream.make(input.stdin))
                       : Stream.make(input.stdin),
-                    child.stdin,
+                    remoteChild.stdin,
                   ).pipe(
                     Effect.mapError(
                       (cause) =>
                         new GitCommandError({
                           ...gitCommandContext(commandInput),
-                          detail: "Failed to write Git process input.",
+                          detail: "Failed to write remote Git process input.",
                           cause,
                         }),
                     ),
@@ -2066,22 +1932,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 ),
           ],
           { concurrency: "unbounded" },
-        ).pipe(Effect.map(([stdout, stderr, exitCode]) => [stdout, stderr, exitCode] as const));
-        yield* trace2Monitor.flush;
+        ).pipe(Effect.map(([out, err, code]) => [out, err, code] as const));
 
         if (!input.allowNonZeroExit && exitCode !== 0) {
-          const detail = prePush?.failedDetail() ?? null;
-          const reason = detail === null ? classifyGitFailure(stderr.text) : "push_hook_failed";
+          const reason = classifyGitFailure(stderr.text);
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...(reason === null ? {} : { reason }),
-            detail: detail ?? gitFailureDetail(reason),
+            detail: gitFailureDetail(reason),
             exitCode,
             stdoutLength: stdout.text.length,
             stderrLength: stderr.text.length,
           });
         }
-
         return {
           exitCode,
           stdout: stdout.text,
@@ -2089,28 +1952,193 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
         } satisfies GitVcsDriver.ExecuteGitResult;
-      });
-
-      const execution = runGitCommand().pipe(Effect.scoped);
-      if (timeoutMs === null) {
-        return yield* execution;
       }
 
-      return yield* execution.pipe(
-        Effect.timeoutOption(timeoutMs),
-        Effect.flatMap((result) =>
-          Effect.fromOption(
-            result,
-            () =>
-              new GitCommandError({
-                ...gitCommandContext(commandInput),
-                detail: "Git command timed out.",
-              }),
-          ),
+      // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
+      const prePush =
+        input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
+      const trace2Monitor = yield* createTrace2Monitor(
+        commandInput,
+        prePush?.progress ?? input.progress,
+      ).pipe(
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.mapError(
+          (cause) =>
+            new GitCommandError({
+              ...gitCommandContext(commandInput),
+              detail: "Failed to create Git trace monitor.",
+              cause,
+            }),
         ),
       );
-    },
-  );
+      const hostEnv = yield* HostProcess.Environment;
+      const baseEnv = {
+        ...hostEnv,
+        ...unsetInheritedRepositoryEnv(hostEnv, hostPlatform),
+        // Concurrent status polls must not take index.lock to save refreshed indexes.
+        GIT_OPTIONAL_LOCKS: "0",
+        ...input.env,
+        ...trace2Monitor.env,
+      };
+      const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
+      const limits = yield* hookLimits(input);
+      // Git reads these from the environment since 2.31, well before it had configured hooks.
+      const env = { ...serverEnv };
+      for (const name of limits?.off ?? []) {
+        Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
+      }
+      // On the command line, which every Git reads and which wins over all other configuration.
+      const spawnArgs =
+        limits === undefined
+          ? commandInput.args
+          : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
+      const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
+      const resolved = yield* resolveSpawnCommand("git", [], { env: spawnEnv });
+      const spawnError = (cause: unknown) =>
+        new GitCommandError({
+          ...gitCommandContext(commandInput),
+          detail: "Failed to spawn Git process.",
+          cause,
+        });
+      // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
+      const executable = resolved.shell ? "git" : resolved.command;
+      // Git would otherwise inherit the server's own score, which `t3 service protect` lowers.
+      const [spawnCommand, spawnCommandArgs] =
+        input.raisesOomScore && hostPlatform === "linux"
+          ? [
+              "/bin/sh",
+              ["-c", `${RAISE_OOM_SCORE_LINE}\nexec "$@"`, "git", executable, ...spawnArgs],
+            ]
+          : [executable, spawnArgs];
+      const child = yield* commandSpawner
+        .spawn(
+          ChildProcess.make(spawnCommand, spawnCommandArgs, {
+            cwd: commandInput.cwd,
+            env: spawnEnv,
+            // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
+            forceKillAfter: "1 second",
+            ...(runsGitWithoutConsole(hostPlatform, executable, commandInput.args)
+              ? { detached: true, windowsHide: true }
+              : {}),
+          }),
+        )
+        .pipe(
+          Effect.mapError(spawnError),
+          // Synchronous spawn throws (such as E2BIG) arrive as defects.
+          Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
+        );
+
+      // A reader that stops early leaves Git blocked on a full pipe, and an uninterruptible
+      // caller cannot interrupt the exit wait. Forked so the reader's own error is reported.
+      const endGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
+        effect.pipe(
+          Effect.onError(() =>
+            Effect.forkScoped(Effect.ignore(child.kill({ forceKillAfter: "1 second" }))),
+          ),
+        );
+      // Otherwise Git writes, and this reads, all output past the cap only for it to be dropped:
+      // a capped review patch of a large working tree read 1.5 GB to keep 120 KB.
+      let stoppedAtLimit = false;
+      const stopAtLimit =
+        appendTruncationMarker && input.stopAtOutputLimit === true
+          ? Effect.suspend(() => {
+              stoppedAtLimit = true;
+              return Effect.ignore(child.kill({ forceKillAfter: "1 second" }));
+            })
+          : undefined;
+
+      const [stdout, stderr, exitCode] = yield* Effect.all(
+        [
+          endGitOnError(
+            collectOutput(
+              commandInput,
+              child.stdout,
+              maxOutputBytes,
+              appendTruncationMarker,
+              input.progress?.onStdoutLine,
+              input.keepLineCallbacksAfterTruncation,
+              stopAtLimit,
+            ),
+          ),
+          endGitOnError(
+            collectOutput(
+              commandInput,
+              child.stderr,
+              maxOutputBytes,
+              appendTruncationMarker,
+              input.progress?.onStderrLine,
+              input.keepLineCallbacksAfterTruncation,
+            ),
+          ),
+          child.exitCode.pipe(
+            // Stopping fails with a signal on POSIX and exits 1 through taskkill on Windows.
+            Effect.matchEffect({
+              onSuccess: (code) =>
+                Effect.succeed(stoppedAtLimit ? ChildProcessSpawner.ExitCode(0) : code),
+              onFailure: (cause) =>
+                stoppedAtLimit
+                  ? Effect.succeed(ChildProcessSpawner.ExitCode(0))
+                  : Effect.fail(
+                      new GitCommandError({
+                        ...gitCommandContext(commandInput),
+                        detail: "Failed to read Git process exit code.",
+                        cause,
+                      }),
+                    ),
+            }),
+          ),
+          input.stdin === undefined
+            ? Effect.void
+            : endGitOnError(
+                Stream.run(
+                  typeof input.stdin === "string"
+                    ? Stream.encodeText(Stream.make(input.stdin))
+                    : Stream.make(input.stdin),
+                  child.stdin,
+                ).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new GitCommandError({
+                        ...gitCommandContext(commandInput),
+                        detail: "Failed to write Git process input.",
+                        cause,
+                      }),
+                  ),
+                ),
+              ),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.map(([stdout, stderr, exitCode]) => [stdout, stderr, exitCode] as const));
+      yield* trace2Monitor.flush;
+
+      if (!input.allowNonZeroExit && exitCode !== 0) {
+        const detail = prePush?.failedDetail() ?? null;
+        const reason = detail === null ? classifyGitFailure(stderr.text) : "push_hook_failed";
+        return yield* new GitCommandError({
+          ...gitCommandContext(commandInput),
+          ...(reason === null ? {} : { reason }),
+          detail: detail ?? gitFailureDetail(reason),
+          exitCode,
+          stdoutLength: stdout.text.length,
+          stderrLength: stderr.text.length,
+        });
+      }
+
+      return {
+        exitCode,
+        stdout: stdout.text,
+        stderr: stderr.text,
+        stdoutTruncated: stdout.truncated,
+        stderrTruncated: stderr.truncated,
+      } satisfies GitVcsDriver.ExecuteGitResult;
+    });
+
+    return yield* withGitTimeout(input, runGitCommand().pipe(Effect.scoped));
+  });
+
+  const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
+    readySessionBox(input).pipe(Effect.flatMap((sessionBox) => executeOn(input, sessionBox)));
 
   const makeRepositoryLock = () => {
     const locks = new Map<string, Semaphore.Semaphore>();
@@ -2133,8 +2161,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // subfolders of one repository) fail with "Cannot fast-forward to multiple branches".
   const withPullLock = makeRepositoryLock();
 
-  const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
-    executeRaw(input).pipe(
+  const executeInPlace = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
+    const sessionBox = yield* readySessionBox(input);
+    const execution = executeOn(input, sessionBox).pipe(
       withMetrics({
         counter: gitCommandsTotal,
         timer: gitCommandDuration,
@@ -2142,15 +2171,58 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           operation: input.operation,
         },
       }),
-      (execution) =>
-        input.timeoutMs === null || (input.timeoutMs ?? DEFAULT_TIMEOUT_MS) > DEFAULT_TIMEOUT_MS
-          ? execution
-          : Effect.gen(function* () {
-              const lane = (yield* GitVcsDriver.BackgroundGitWork)
-                ? backgroundGitProcesses
-                : gitProcesses;
-              return yield* lane.withPermits(1)(execution);
-            }),
+    );
+    if (input.timeoutMs === null || (input.timeoutMs ?? DEFAULT_TIMEOUT_MS) > DEFAULT_TIMEOUT_MS) {
+      return yield* execution;
+    }
+    // t4 fork (AI-854): the places below protect this machine, where git of a box does not run.
+    if (sessionBox !== null) {
+      return yield* SessionBoxGitReads.inSessionBoxPlace(
+        sessionBox.ready.box.boxId,
+        sessionBox.isBackground,
+        execution,
+      );
+    }
+    const lane = (yield* GitVcsDriver.BackgroundGitWork) ? backgroundGitProcesses : gitProcesses;
+    return yield* lane.withPermits(1)(execution);
+  });
+
+  /**
+   * t4 fork (AI-854): a read takes its answer from a trip to the Session Box that the refresh it
+   * belongs to made already, or makes now together with the reads that follow.
+   */
+  const executeInRefresh = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
+    const refresh = yield* SessionBoxGitReads.CurrentSessionBoxGitRefresh;
+    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    if (
+      refresh === null ||
+      refresh.cwd !== input.cwd ||
+      Option.isNone(boxesOpt) ||
+      !(yield* GitVcsDriver.BackgroundGitWork)
+    ) {
+      return yield* executeInPlace(input);
+    }
+    const read = { args: input.args, env: sessionBoxGitEnv(input) };
+    if (input.stdin !== undefined || !SessionBoxGitReads.isSharedSessionBoxRead(read)) {
+      return yield* executeInPlace(input).pipe(Effect.ensuring(Effect.sync(refresh.forget)));
+    }
+    const boxes = boxesOpt.value;
+    const answer = yield* refresh.answer(read, (reads) =>
+      Effect.flatMap(boxes.getBoxForPath(input.cwd), (box) =>
+        box?.state === "running"
+          ? SessionBoxGitReads.readFromSessionBox(boxes, {
+              boxId: box.boxId,
+              cwd: input.cwd,
+              reads,
+            })
+          : Effect.succeed(null),
+      ),
+    );
+    return yield* answer === null ? executeInPlace(input) : executeOn(input, { answer });
+  });
+
+  const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
+    executeInRefresh(input).pipe(
       Effect.withSpan(input.operation, {
         kind: "client",
         attributes: {
@@ -4047,6 +4119,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         { allowNonZeroExit: true },
       );
       if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
+      if (yield* SessionBoxGitReads.isOnSessionBox(cwd)) {
+        // A box's refs cannot be seen from here, so only the status may use an answer again.
+        return (yield* GitVcsDriver.BackgroundGitWork)
+          ? yield* sha256Hex(effectiveConfig.stdout)
+          : null;
+      }
       const statToken = (target: string) =>
         fileSystem.stat(target).pipe(
           Effect.map(
@@ -4874,8 +4952,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : [];
     const indexResult = index === undefined ? yield* readPaths("--git-path", "index") : undefined;
     if (indexResult === null) return NON_REPOSITORY_STATUS_DETAILS;
-    const indexPath =
-      index ?? (indexResult?.exitCode === 0 ? indexResult.stdout.replace(/\n$/, "") : undefined);
+    const onSessionBox = yield* SessionBoxGitReads.isOnSessionBox(cwd);
+    const indexPath = onSessionBox
+      ? undefined
+      : (index ??
+        (indexResult?.exitCode === 0 ? indexResult.stdout.replace(/\n$/, "") : undefined));
     if (indexPath) {
       const lockPath = `${path.resolve(cwd, indexPath)}.lock`;
       const lockError = new GitCommandError({
@@ -4966,14 +5047,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // that copy when killed. Give the scan storage that is removed with it; tmp_objdir- lets gc
     // collect it if the server dies first.
     const hostEnv = yield* HostProcess.Environment;
-    const privateLfs = repositoryPaths
-      ? fileSystem
-          .makeTempDirectory({
-            directory: path.join(repositoryPaths.gitCommonDir, "objects"),
-            prefix: "tmp_objdir-t3-status-",
-          })
-          .pipe(Effect.orElseSucceed(() => undefined))
-      : Effect.undefined;
+    const privateLfs =
+      repositoryPaths && !onSessionBox
+        ? fileSystem
+            .makeTempDirectory({
+              directory: path.join(repositoryPaths.gitCommonDir, "objects"),
+              prefix: "tmp_objdir-t3-status-",
+            })
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : Effect.undefined;
     const withPrivateLfs = <A, E, R>(
       use: (env: NodeJS.ProcessEnv | undefined) => Effect.Effect<A, E, R>,
     ) =>

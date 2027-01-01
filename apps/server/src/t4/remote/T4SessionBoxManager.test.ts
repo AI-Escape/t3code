@@ -233,6 +233,7 @@ function buildManagerLayer(
     readonly maxBootstrapBodyBytes?: number;
     readonly homePullTimeoutMs?: number;
     readonly homePullBackoffMs?: number;
+    readonly stopConcurrency?: number;
   } = {},
 ) {
   const cfg: SessionBoxConfig = { ...fixture.baseConfig, ...overrides.config };
@@ -276,6 +277,9 @@ function buildManagerLayer(
       : {}),
     ...(overrides.homePullBackoffMs !== undefined
       ? { homePullBackoffMs: overrides.homePullBackoffMs }
+      : {}),
+    ...(overrides.stopConcurrency !== undefined
+      ? { stopConcurrency: overrides.stopConcurrency }
       : {}),
     slotPollIntervalMs: 25,
     slotWaitTimeoutMs: 2_000,
@@ -467,7 +471,7 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         const started = Promise.withResolvers<void>();
         const slowDisk = Promise.withResolvers<void>();
         const rename = NodeFS.promises.rename;
-        yield* Effect.acquireRelease(
+        const renames = yield* Effect.acquireRelease(
           Effect.sync(() =>
             vi.spyOn(NodeFS.promises, "rename").mockImplementationOnce(async (from, to) => {
               started.resolve();
@@ -479,7 +483,12 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         );
         const older = yield* Effect.forkChild(store.syncActiveIndex());
         yield* Effect.promise(() => started.promise);
+        // A box that is only used waits for no file, or a server that stops waits for them all (AI-834).
+        yield* store.updateBox("box-1", { lastActiveAt: now, updatedAt: now });
         const newer = yield* Effect.forkChild(store.deleteBox("box-0"));
+        const queued = yield* Effect.forEach(Array.from({ length: 20 }), () =>
+          Effect.forkChild(store.syncActiveIndex()),
+        );
         // Room for the newer write to land first if nothing orders the two.
         yield* Effect.promise(
           // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- turns of the event loop for real file I/O; nothing is timed
@@ -488,7 +497,10 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         slowDisk.resolve();
         yield* Fiber.join(older);
         yield* Fiber.join(newer);
+        yield* Effect.forEach(queued, Fiber.join);
         expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).not.toContain("box-0");
+        // Everyone who queued behind the slow write shares the next one.
+        expect(renames).toHaveBeenCalledTimes(2);
       }).pipe(
         Effect.provide(
           T4SessionBoxStore.layerWithOptions({ activeIndexPath: f.activeIndexPath }).pipe(
@@ -5377,7 +5389,8 @@ if (op === "launch") {
         const agentB = yield* makeAgent("box-sweep-b");
         const agentC = yield* makeAgent("box-sweep-c");
 
-        const layer = buildManagerLayer(f);
+        // One at a time, so the later boxes are still to come when their terminals are used.
+        const layer = buildManagerLayer(f, { stopConcurrency: 1 });
         yield* Effect.gen(function* () {
           const store = yield* T4SessionBoxStore.T4SessionBoxStore;
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
@@ -12812,7 +12825,9 @@ if (id === "i-camel") {
           expect(
             f.awsCalls.some((c) => c.op === "terminate" && c.boxId === "box-force-term-pull"),
           ).toBe(true);
-          expect(agentForceTerm.state.fsListCalls).toContain("/home/max/private");
+          expect(NodeFS.existsSync(NodePath.join(privRoot, "AI-807", "force-pulled.json"))).toBe(
+            true,
+          );
 
           // 6. Unverified stopped persistent Spot box woken via ensureBoxReady keeps EBS (starts
           //    existing instance instead of terminating it) and unforced terminateBox on stopped
@@ -13280,8 +13295,13 @@ if (id === "i-camel") {
 
           // A message to a box that is being copied gets the running machine, not a stop and start.
           const wanted = yield* startAgent("box-818-wanted");
+          NodeFS.mkdirSync(NodePath.join(privRoot, "AI-818/many"), { recursive: true });
           for (let i = 0; i < 200; i += 1) {
             wanted.writePrivateFile(`AI-818/many/${i}.json`, String(i), { mtimeMs: BASE_TIME_MS });
+            // An older copy on mserv: these come one by one, not in an archive.
+            const older = NodePath.join(privRoot, `AI-818/many/${i}.json`);
+            NodeFS.writeFileSync(older, "older");
+            NodeFS.utimesSync(older, 1, 1);
           }
           wanted.state.fsReadDelayMs = 50;
           yield* store.upsertBox(boxRow("box-818-wanted", wanted, "stopped"));
@@ -13479,6 +13499,7 @@ if (id === "i-camel") {
       readonly config?: Partial<SessionBoxConfig>;
       /** Called for each start of the machine, which then fails. */
       readonly startFails?: () => void;
+      readonly isSpot?: boolean;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -13521,7 +13542,11 @@ if (id === "i-camel") {
             fsRoot: NodePath.join(f.tmp, "agent"),
             initialBootstrapped: true,
             trackLiveProcs: true,
-            pathView: [["/srv/data/t4/remote/session-agent", boxAgent]],
+            pathView: [
+              ["/srv/data/t4/remote/session-agent", boxAgent],
+              // Or a command would run in this computer's own home, which can have these folders too.
+              ["/home/max", NodePath.join(f.tmp, "agent", "home", "max")],
+            ],
           }),
         ),
         (started) => Effect.promise(() => started.close()),
@@ -13559,7 +13584,11 @@ if (id === "i-camel") {
             ...(options.config !== undefined ? { config: options.config } : {}),
             awsDriver: {
               ...f.awsDriver,
-              describe: async () => ({ state: "stopped", privateIp: "172.31.10.20" }),
+              describe: async () => ({
+                state: "stopped",
+                privateIp: "172.31.10.20",
+                ...(options.isSpot === true ? { lifecycle: "spot" } : {}),
+              }),
               start: async (input) => {
                 if (options.startFails === undefined) return f.awsDriver.start(input);
                 options.startFails();
@@ -13663,18 +13692,94 @@ if (id === "i-camel") {
   );
 
   it.effect(
+    "starts a stopped box only for its files at first, and fully once such a copy has failed (AI-835)",
+    () =>
+      withPrivateHeavyBox(({ f, agent, row, calls, missingOnMserv }) =>
+        Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const snapshotPath = NodePath.join(f.tmp, "good-snapshot.tar.zst");
+          NodeFS.writeFileSync(snapshotPath, "good snapshot");
+          const withGoodSnapshot = {
+            ...stoppedAfterFailedCopy,
+            error: null,
+            snapshotPath,
+            snapshotSha256: NodeCrypto.createHash("sha256").update("good snapshot").digest("hex"),
+            snapshotCreatedAt: stoppedAfterFailedCopy.stoppedAt,
+          };
+          const unreadable = "/home/max/private/AI-835/usa-rs/src/7.ts";
+          agent.state.failFsReadPaths.add(unreadable);
+          agent.state.bootstrapped = false;
+          yield* store.upsertBox(row(withGoodSnapshot));
+
+          yield* TestClock.adjust("5 hours");
+          yield* sweepAndWait;
+          expect([calls("start"), calls("terminate")]).toEqual([1, 0]);
+          expect(agent.state.bootstraps).toHaveLength(0);
+          expect(agent.state.spawns).toHaveLength(0);
+          expect((yield* store.getByBoxId("box-835"))?.error).toBe("private_pull_failed");
+
+          agent.state.failFsReadPaths.clear();
+          yield* TestClock.adjust("1 hour");
+          yield* sweepAndWait;
+          expect(agent.state.bootstraps).toHaveLength(1);
+          expect(missingOnMserv()).toEqual([]);
+          expect([calls("start"), calls("terminate")]).toEqual([2, 1]);
+          expect(yield* store.getByBoxId("box-835")).toMatchObject({
+            state: "hibernated",
+            instanceId: null,
+            error: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
+    "waits longer after each failed copy from a stopped spot machine instead of starting it on every sweep (AI-835)",
+    () =>
+      withPrivateHeavyBox(
+        ({ agent, row, calls, missingOnMserv }) =>
+          Effect.gen(function* () {
+            const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+            agent.state.failFsReadPaths.add("/home/max/private/AI-835/usa-rs/src/7.ts");
+            yield* store.upsertBox(row(stoppedAfterFailedCopy));
+            yield* TestClock.adjust("5 hours");
+            for (let sweep = 0; sweep < 4; sweep += 1) yield* sweepAndWait;
+            expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([1, 1, 0]);
+
+            yield* TestClock.adjust("11 minutes");
+            for (let sweep = 0; sweep < 4; sweep += 1) yield* sweepAndWait;
+            expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([2, 2, 0]);
+
+            agent.state.failFsReadPaths.clear();
+            yield* TestClock.adjust("11 minutes");
+            yield* sweepAndWait;
+            expect(calls("start")).toBe(2);
+            yield* TestClock.adjust("11 minutes");
+            yield* sweepAndWait;
+            expect([calls("start"), calls("terminate")]).toEqual([3, 1]);
+            expect(missingOnMserv()).toEqual([]);
+          }),
+        { isSpot: true },
+      ),
+  );
+
+  it.effect(
     "leaves a stopped box running for a thread that writes while its snapshot is retried (AI-835)",
     () =>
       withPrivateHeavyBox(({ agent, row, calls }) =>
         Effect.gen(function* () {
           const store = yield* T4SessionBoxStore.T4SessionBoxStore;
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
-          agent.state.fsReadDelayMs = 50;
+          agent.state.beforeCommand = (command) =>
+            command === "tar" ? ["sleep", "60"] : undefined;
           yield* store.upsertBox(row(stoppedAfterFailedCopy));
           yield* TestClock.adjust("5 hours");
           yield* mgr.reap();
           yield* Effect.promise(() =>
-            vi.waitFor(() => expect(agent.state.fsReadCalls.length).toBeGreaterThan(0), 10_000),
+            vi.waitFor(
+              () => expect(agent.state.spawns.map(({ command }) => command)).toContain("tar"),
+              10_000,
+            ),
           );
           expect((yield* mgr.ensureBoxReady("box-835")).box.state).toBe("running");
           yield* sweepAndWait;

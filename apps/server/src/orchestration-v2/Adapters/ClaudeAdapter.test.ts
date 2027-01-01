@@ -37,8 +37,10 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   ProviderDriverKind,
   ProviderSessionId,
   ProviderTurnId,
@@ -80,6 +82,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { EnvironmentToolkit } from "../../mcp/toolkits/environment/tools.ts";
@@ -102,6 +105,7 @@ import {
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import { resetClaudeAccountState } from "../../t4/claudeAccounts.ts";
+import { assembleQuestionBrief } from "../../t4/questionBrief.ts";
 import { QUESTION_POSTED_NOTE } from "../../t4/questionsAsMessages.ts";
 import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
@@ -9268,6 +9272,191 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("keeps a card asked in a wake behind another turn with the wake's brief (AI-850)", () =>
+    Effect.gen(function* () {
+      vi.stubEnv("T4_CLAUDE_QUESTIONS_AS_MESSAGES", "1");
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const h = yield* makeClaudeHarness();
+      const askToolUseId = "toolu_ask_behind_turn";
+      const askInput = {
+        questions: [
+          {
+            header: "Question",
+            question: "Ship the new shelf labels?",
+            options: [
+              { label: "Approve", description: "Ship them." },
+              { label: "Changes needed", description: "Revise first." },
+            ],
+            multiSelect: false,
+          },
+        ],
+      };
+      const latest = <T extends { readonly id: string }>(values: ReadonlyArray<T>) => [
+        ...new Map(values.map((value) => [value.id, value])).values(),
+      ];
+      // What the server would store now: an item recorded again in a later turn moves there.
+      const cardBrief = (
+        statuses: ReadonlyArray<
+          readonly [ProviderAdapter.ProviderAdapterTurnInput, OrchestrationV2Run["status"]]
+        >,
+        notification: OrchestrationV2ConversationMessage["notification"],
+      ) => {
+        const turnItems = latest(h.harness.eventsOf("turn_item.updated").map((e) => e.turnItem));
+        const request = h.harness.eventsOf("runtime_request.updated").at(-1)!.runtimeRequest;
+        const card = turnItems.find((item) => item.type === "user_input_request")!;
+        return {
+          call: turnItems.find(
+            (item) => item.type === "dynamic_tool" && item.nativeItemRef?.nativeId === askToolUseId,
+          ),
+          filedRunId: card.runId,
+          ...assembleQuestionBrief({
+            messages: [
+              ...latest(h.harness.eventsOf("message.updated").map((e) => e.message)),
+              ...statuses.map(
+                ([turn]) =>
+                  ({
+                    ...turn.message,
+                    id: turn.message.messageId,
+                    threadId: turn.threadId,
+                    runId: turn.runId,
+                    nodeId: null,
+                    role: "user",
+                    streaming: false,
+                    createdAt: request.createdAt,
+                    updatedAt: request.createdAt,
+                    ...(turn.message.creationSource === "provider" ? { notification } : {}),
+                  }) as OrchestrationV2ConversationMessage,
+              ),
+            ],
+            dynamicTools: turnItems,
+            requestItems: turnItems,
+            runtimeRequests: [request],
+            askedAt: DateTime.toEpochMillis(request.createdAt),
+            askedRunId: card.runId,
+            openRequestId: request.id,
+            responseMode: "message",
+            questions: askInput.questions,
+            runs: statuses.map(
+              ([turn, status]) =>
+                ({
+                  id: turn.runId,
+                  threadId: turn.threadId,
+                  ordinal: turn.runOrdinal,
+                  userMessageId: turn.message.messageId,
+                  status,
+                }) as OrchestrationV2Run,
+            ),
+          }),
+        };
+      };
+
+      yield* h.startTurn("Record the shelf in the background.");
+      yield* h.claude.emitAll([
+        wakeTaskStarted,
+        F.raw({ ...F.assistantText("Recording."), user_message_uuid: h.claude.promptUuid(0) }),
+        F.result({ result: "Recording.", userMessageUuid: h.claude.promptUuid(0) }),
+      ]);
+      yield* h.awaitTerminal(1);
+
+      // The wake has called the question when another agent's result starts a turn of its own.
+      yield* h.claude.emitAndWait(wakeNotification);
+      yield* h.claude.emitAndWait(wakeTurnInit);
+      yield* h.claude.emitAndWait(F.assistantText("Now the card."));
+      yield* h.claude.emitAndWait(
+        F.assistantToolUse({ id: askToolUseId, name: "AskUserQuestion", input: askInput }),
+      );
+      const { notification } = yield* h.awaitContinuation(1);
+      const wakeInput = yield* h.buildTurnInput("Background task completed.", {
+        providerTurnOrdinal: 3,
+        createdBy: "agent",
+        creationSource: "provider",
+      });
+      const other = yield* h.startTurn("Reviewer: no findings.", {
+        providerTurnOrdinal: 2,
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const decision = yield* h.claude.requestToolPermission({
+        toolName: "AskUserQuestion",
+        toolInput: askInput,
+        toolUseID: askToolUseId,
+      });
+      assert.equal(decision?.behavior, "deny");
+      yield* h.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) => e.turnItem.type === "user_input_request",
+      );
+      const asked = cardBrief(
+        [
+          [other, "running"],
+          [wakeInput, "queued"],
+        ],
+        notification,
+      );
+      assert.equal(asked.filedRunId, other.runId);
+      assert.deepEqual([asked.briefStatus, asked.brief], ["pending", undefined]);
+
+      yield* h.claude.emitAndWait(
+        F.toolResult({ toolUseId: askToolUseId, content: QUESTION_POSTED_NOTE, isError: true }),
+      );
+      yield* h.claude.emitAndWait(F.assistantText("The labels are ready: 12 shelves, 3 sizes."));
+      yield* h.claude.emitAndWait(
+        F.result({
+          result: "The labels are ready: 12 shelves, 3 sizes.",
+          numTurns: 3,
+          origin: { kind: "task-notification" },
+        }),
+      );
+      yield* h.claude.emitAll([
+        F.raw({
+          ...F.assistantText("That review is already handled."),
+          user_message_uuid: h.claude.promptUuid(1),
+        }),
+        F.result({
+          result: "That review is already handled.",
+          userMessageUuid: h.claude.promptUuid(1),
+        }),
+      ]);
+      yield* h.awaitTerminal(2);
+
+      // The turn it was filed under has ended and the wake's own has not started.
+      const between = cardBrief(
+        [
+          [other, "completed"],
+          [wakeInput, "queued"],
+        ],
+        notification,
+      );
+      assert.equal(between.call?.runId, other.runId);
+      assert.equal(between.call?.status, "failed");
+      assert.isUndefined(between.call?.type === "dynamic_tool" ? between.call.output : null);
+      assert.deepEqual([between.briefStatus, between.brief], ["pending", undefined]);
+
+      yield* h.runtime.startTurn(wakeInput);
+      yield* h.awaitTerminal(3);
+      const settled = cardBrief(
+        [
+          [other, "completed"],
+          [wakeInput, "completed"],
+        ],
+        notification,
+      );
+      assert.equal(settled.call?.runId, wakeInput.runId);
+      // The id the card's reader looks the call up by.
+      assert.equal(
+        settled.call?.nodeId,
+        IdAllocator.derive.nodeFromProviderItem({
+          driver: settled.call!.nativeItemRef!.driver,
+          nativeItemId: askToolUseId,
+        }),
+      );
+      assert.deepEqual(
+        [settled.briefStatus, settled.brief?.runId, settled.brief?.text],
+        ["ready", wakeInput.runId, "The labels are ready: 12 shelves, 3 sizes."],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect(
     "splits 3+ buffered wakes preserving per-run notifications, Monitor tags, and usage-limit propagation (AI-800)",
     () =>
@@ -12001,11 +12190,12 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             createdAt: "2026-12-29T12:00:00.000Z",
             updatedAt: "2026-12-29T12:00:00.000Z",
           } as const;
+          let boxWait: Effect.Effect<void> = Effect.void;
           const mockSessionBoxes = {
             getBoxForThread: () => Effect.succeed(mockBox),
             getBoxForPath: () => Effect.succeed(mockBox),
             ensureBoxReady: () =>
-              Effect.succeed({
+              Effect.as(boxWait, {
                 box: mockBox,
                 target: {} as T4SessionBoxManager.ReadySessionBox["target"],
               }),
@@ -12076,6 +12266,28 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             },
           });
           yield* opened.close;
+
+          // A background compaction opens its copy uninterruptibly; a stop ends its wait for the box
+          // all the same (AI-834).
+          const waiting = yield* Deferred.make<void>();
+          boxWait = Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never));
+          const opening = yield* runner
+            .open({
+              threadId: mockBox.threadId,
+              providerSessionId: ProviderSessionId.make("provider-session:claude:copy"),
+              untracked: true,
+              options: {
+                cwd: "/workspace",
+                model: "claude-sonnet-4-6",
+                tools: { type: "preset", preset: "claude_code" },
+                permissionMode: "bypassPermissions",
+                resume: turn1SessionId,
+              },
+            })
+            .pipe(Effect.uninterruptible, Effect.forkChild());
+          yield* Deferred.await(waiting);
+          yield* Fiber.interrupt(opening);
+          boxWait = Effect.void;
 
           assert.deepEqual(metadataCalls, [
             {

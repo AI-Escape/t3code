@@ -58,6 +58,7 @@ import { getServerOwners } from "./telemetry/Identify.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { headlessServeOutput, resolveLocalOrigin } from "./startupAccess.ts";
+import * as T4StopTimes from "./t4/T4StopTimes.ts";
 
 export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
   "ServerRuntimeStartupError",
@@ -505,6 +506,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+  const stopTimes = yield* T4StopTimes.T4StopTimes;
 
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
@@ -512,6 +514,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
+      yield* stopTimes.ended("requests");
       yield* commandGate.failCommandReady(
         new ServerRuntimeStartupError({
           mode: serverConfig.mode,
@@ -524,9 +527,11 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
       }
+      yield* stopTimes.ended("turn-work");
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );
+      yield* stopTimes.ended("sessions");
       // Provider sessions no longer need the device helpers. Keep the database alive for reconciliation.
       const [reconciliation] = yield* Effect.all(
         [
@@ -538,6 +543,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         ],
         { concurrency: 2 },
       );
+      yield* stopTimes.ended("save-turns");
       yield* Effect.logInfo("V2 orchestration shutdown reconciliation completed", reconciliation);
     }).pipe(
       Effect.withSpan("server.shutdown"),

@@ -489,6 +489,71 @@ it.effect.each(["none", "writer", "snapshots", "command"] as const)(
     }),
 );
 
+// t4 fork (AI-853): each commit first queues for the writer, and another write always waits for it.
+it.effect.each([
+  // Each job takes 20 ms. An on-time batch holds the writer 100 ms, one whose oldest job waited
+  // 200 ms holds it that long, and a later one holds it 400 ms.
+  { writerWait: 0, command: false, batches: [5, 5, 10] },
+  { writerWait: 500, command: false, batches: [20, 20, 20] },
+  // A waiting command still gets the writer after the current job, however late the line is.
+  { writerWait: 500, command: true, batches: [1, 1, 1] },
+])(
+  "stores more per turn at the writer the later it is ($writerWait ms, command $command)",
+  ({ writerWait, command, batches }) =>
+    Effect.gen(function* () {
+      const writer = yield* blockFirstCommit;
+      let commits = 0;
+      const recorder = yield* recordBatches(
+        Effect.suspend(() =>
+          commits++ === 0 ? writer.block : TestClock.adjust(`${writerWait} millis`),
+        ),
+      );
+      const leading = yield* recorder
+        .consume(Stream.make(event(-1)), recorder.process, Effect.succeed(false))
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(writer.started);
+      const streams = yield* Effect.forEach(
+        Array.from({ length: 16 }, (_, stream) => stream),
+        (stream) =>
+          recorder
+            .consume(
+              Stream.fromArray(
+                Array.from({ length: 8 }, (_, index) =>
+                  snapshot(`${stream}:${index}`, `${stream}:${index}`, `thread:${stream}`),
+                ),
+              ),
+              (raw) => recorder.process(raw).pipe(Effect.andThen(TestClock.adjust("20 millis"))),
+              Effect.succeed(false),
+            )
+            .pipe(Effect.forkScoped({ startImmediately: true })),
+      );
+      yield* TestClock.adjust(0);
+      const writerFree = yield* Deferred.make<void>();
+      const write = yield* recorder
+        .barrier(Deferred.await(writerFree), ["other"], command ? "command" : "background")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(writer.release, undefined);
+      yield* Effect.forEach([leading, ...streams], Fiber.join, { discard: true });
+      yield* Deferred.succeed(writerFree, undefined);
+      yield* Fiber.join(write);
+      const stored = (yield* Queue.takeAll(recorder.output)).slice(1);
+      assert.deepEqual(
+        stored.slice(0, 3).map((batch) => batch.length),
+        batches,
+      );
+      // Nothing is lost, and each stream stays in order.
+      const texts = stored
+        .flat()
+        .map((raw) => (raw.type === "message.updated" ? raw.message.text : ""));
+      assert.lengthOf(texts, 128);
+      for (let stream = 0; stream < 16; stream++)
+        assert.deepEqual(
+          texts.filter((text) => text.startsWith(`${stream}:`)),
+          Array.from({ length: 8 }, (_, index) => `${stream}:${index}`),
+        );
+    }),
+);
+
 const blockFirstCommit = Effect.gen(function* () {
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();

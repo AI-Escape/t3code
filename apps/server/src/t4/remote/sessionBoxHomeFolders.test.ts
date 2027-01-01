@@ -5,6 +5,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 
 import { useLauncher } from "../launchProcess.testkit.ts";
 import type { SessionBoxTarget } from "./RemoteProcessTransport.ts";
@@ -13,7 +16,7 @@ import {
   type StartedMockSessionAgent,
 } from "./SessionBoxMockAgent.testkit.ts";
 import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
-import { inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
+import { copyForRequest, inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
   type CopyLimits,
@@ -89,6 +92,191 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     expect(await pull()).toEqual({ ok: true, pulled: 0 });
     expect(agent.state.fsReadCalls.length).toBe(reads);
   });
+
+  const commands = (command: string) =>
+    agent.state.spawns.filter((spawn) => spawn.command === command).length;
+  const requests = () => agent.state.fsListCalls.length + agent.state.fsReadCalls.length;
+
+  it("brings 25,000 files in 3,000 nested folders with a few commands, then finds them all there (AI-835)", async () => {
+    const files = Array.from({ length: 25_000 }, (_, i) => {
+      const at = i % 3_000;
+      const rel = `USA-6628/before/src/${at % 12}/${at % 60}/${at % 300}/${at}/${i}.ts`;
+      return { rel, text: `export const n = ${i};\n` };
+    });
+    for (const [i, { rel, text }] of files.entries()) {
+      agent.writePrivateFile(rel, text, { mode: i % 50 === 0 ? 0o755 : 0o644, mtimeMs: MTIME_MS });
+    }
+    agent.writePrivateFile("USA-6628/before/node_modules/left-pad/index.js", "no");
+    agent.writePrivateFile("USA-6628/before/.cache/x.json", "no");
+
+    // As long as T3 itself gives a copy: a busy computer needs over a minute for it.
+    const first = await pullBoth({ maxMs: 5 * 60_000 });
+    expect(first.ok).toBe(true);
+    expect(first.folders[0]).toMatchObject({ pulled: 25_000, inArchives: 25_000 });
+    expect([commands("bash"), commands("tar"), requests()]).toEqual([1, 13, 0]);
+    expect(
+      files.filter(({ rel, text }) => NodeFS.readFileSync(onMserv(rel), "utf8") !== text),
+    ).toEqual([]);
+    const modes = files.slice(0, 2).map(({ rel }) => NodeFS.statSync(onMserv(rel)));
+    expect(modes.map((stat) => stat.mode & 0o777)).toEqual([0o700, 0o600]);
+    expect(modes.map((stat) => Math.trunc(stat.mtimeMs))).toEqual([MTIME_MS, MTIME_MS]);
+    for (const dir of ["USA-6628", "USA-6628/before/src/0/0/0/0"]) {
+      expect(NodeFS.statSync(onMserv(dir)).mode & 0o777).toBe(0o700);
+    }
+    expect(NodeFS.readdirSync(onMserv("USA-6628/before"))).toEqual(["src"]);
+
+    expect(await pull()).toEqual({ ok: true, pulled: 0 });
+    expect([commands("bash"), commands("tar"), requests()]).toEqual([2, 13, 0]);
+  });
+
+  const writeMany = (count = 200) => {
+    for (let i = 0; i < count; i += 1) {
+      agent.writePrivateFile(`USA-1/many/${i}.json`, `box ${i}`, { mtimeMs: MTIME_MS });
+    }
+  };
+  const many = (i: number) => onMserv(`USA-1/many/${i}.json`);
+  const writeOnMserv = (path: string, content: string, mtimeMs: number) => {
+    NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
+    NodeFS.writeFileSync(path, content);
+    NodeFS.utimesSync(path, mtimeMs / 1000, mtimeMs / 1000);
+  };
+
+  it("never lets an archive replace a file on mserv, follow a link out, or misread a name (AI-835)", async () => {
+    writeMany();
+    writeOnMserv(many(1), "newer on mserv", MTIME_MS + 60_000);
+    writeOnMserv(many(2), "older on mserv", MTIME_MS - 60_000);
+    agent.writePrivateFile("-rf", "a name like an option", { mtimeMs: MTIME_MS });
+    agent.writePrivateFile('USA-1/many/é "q" *.json', "odd name", { mtimeMs: MTIME_MS });
+    NodeFS.symlinkSync("/etc/hostname", NodePath.join(tmp, "box/home/max/private/USA-1/many/link"));
+    expect(await pullBoth()).toMatchObject({ ok: true, folders: [{ inArchives: 200 }, {}] });
+    expect(NodeFS.readFileSync(many(1), "utf8")).toBe("newer on mserv");
+    expect(NodeFS.readFileSync(many(2), "utf8")).toBe("box 2");
+    expect(NodeFS.readFileSync(onMserv("-rf"), "utf8")).toBe("a name like an option");
+    expect(NodeFS.readFileSync(onMserv('USA-1/many/é "q" *.json'), "utf8")).toBe("odd name");
+    expect(NodeFS.existsSync(onMserv("USA-1/many/link"))).toBe(false);
+
+    for (let i = 0; i < 60; i += 1) {
+      agent.writeArtifactFile(`USA-2/shots/${i}.txt`, `shot ${i}`, { mtimeMs: MTIME_MS });
+    }
+    NodeFS.mkdirSync(artifact("USA-1/shots"), { recursive: true });
+    NodeFS.mkdirSync(artifact("USA-2"));
+    NodeFS.symlinkSync("../USA-1/shots", artifact("USA-2/shots"));
+    expect(await pullBoth()).toMatchObject({ ok: true, folders: [{}, { inArchives: 60 }] });
+    expect(NodeFS.lstatSync(artifact("USA-2/shots")).isSymbolicLink()).toBe(true);
+    expect(NodeFS.readFileSync(artifact("USA-1/shots/59.txt"), "utf8")).toBe("shot 59");
+    expect(NodeFS.statSync(artifact("USA-1/shots/59.txt")).mode & 0o777).toBe(0o644);
+  });
+
+  it("does not follow a link in an archive to other files on mserv (AI-835)", async () => {
+    writeMany();
+    writeOnMserv(NodePath.join(tmp, "mserv-only/0.json"), "not for the box", MTIME_MS + 60_000);
+    agent.state.beforeCommand = (command) =>
+      command === "tar"
+        ? [
+            "sh",
+            "-c",
+            `cd "$(mktemp -d)" && mkdir USA-1 && ln -s "$0" USA-1/many && tar --zstd -cf - USA-1`,
+            NodePath.join(tmp, "mserv-only"),
+          ]
+        : undefined;
+    expect(await pullBoth()).toMatchObject({
+      ok: true,
+      folders: [{ pulled: 200, inArchives: 0 }, {}],
+    });
+    expect(NodeFS.readFileSync(many(0), "utf8")).toBe("box 0");
+  });
+
+  it("drops an archive with an unreadable file and still copies the others, but is not done (AI-835)", async () => {
+    writeMany();
+    agent.state.failFsReadPaths.add("/home/max/private/USA-1/many/7.json");
+    const result = await pullBoth();
+    expect(result.ok).toBe(false);
+    expect(result.folders[0]).toMatchObject({ pulled: 199, inArchives: 0 });
+    expect(NodeFS.existsSync(many(7))).toBe(false);
+  });
+
+  it("copies what changed on the box after the list was made, and is done without what is gone (AI-835)", async () => {
+    writeMany();
+    agent.state.beforeCommand = (command) => {
+      if (command !== "tar") return;
+      agent.writePrivateFile("USA-1/many/3.json", "changed since", { mtimeMs: MTIME_MS + 60_000 });
+    };
+    expect(await pullBoth()).toMatchObject({ ok: true, folders: [{ inArchives: 200 }, {}] });
+    expect(NodeFS.readFileSync(many(3), "utf8")).toBe("changed since");
+
+    NodeFS.rmSync(onMserv("USA-1"), { recursive: true });
+    agent.state.beforeCommand = (command) => {
+      if (command === "tar")
+        NodeFS.rmSync(NodePath.join(tmp, "box/home/max/private/USA-1/many/4.json"));
+    };
+    expect(await pull()).toEqual({ ok: true, pulled: 199 });
+    expect(NodeFS.readdirSync(onMserv("USA-1/many"))).toHaveLength(199);
+  });
+
+  it("copies file by file from a box that refuses commands or cannot run them (AI-835)", async () => {
+    writeMany();
+    agent.state.bootstrapped = false;
+    expect(await pullBoth()).toMatchObject({
+      ok: true,
+      folders: [{ pulled: 200, inArchives: 0 }, {}],
+    });
+    expect(commands("bash") + commands("tar")).toBe(0);
+
+    NodeFS.rmSync(onMserv("USA-1"), { recursive: true });
+    agent.state.bootstrapped = true;
+    agent.state.beforeCommand = () => ["false"];
+    expect(await pull()).toEqual({ ok: true, pulled: 200 });
+  });
+
+  it("gets a whole list when T3 starts to read late, and more than fits in the box's memory (AI-835)", async () => {
+    writeMany();
+    // 200 entries are 11,000 bytes, and under 2,000 compressed.
+    agent.state.maxWaitingOutputBytes = 4_000;
+    agent.state.attachDelayMs = 300;
+    const result = await pullBoth();
+    expect(result).toMatchObject({ ok: true, folders: [{ inArchives: 200 }, {}] });
+    expect(result.folders[0]!.oneByOne.names).toEqual([]);
+  });
+
+  it.each([
+    ["its end", "head -c 500; cat >/dev/null"],
+    ["a part in the middle", "head -c 500; head -c 50 >/dev/null; cat"],
+    ["everything", "cat >/dev/null"],
+  ])(
+    "asks folder by folder when the list lost %s and the command still ended well (AI-835)",
+    async (_, lose) => {
+      writeMany();
+      agent.writePrivateFile("USA-1/many/.cache/x.json", "no");
+      agent.state.beforeCommand = (command, args) =>
+        command === "bash"
+          ? ["bash", "-c", `"$@" | { ${lose}; }`, "-", command, ...args]
+          : undefined;
+      const result = await pullBoth();
+      expect(result).toMatchObject({ ok: true, folders: [{ pulled: 200 }, {}] });
+      expect(result.folders[0]!.oneByOne.names).toEqual([expect.stringMatching(/^list: /)]);
+      expect(result.folders[0]!.leftOut.names).toEqual(["USA-1/many/.cache/"]);
+      expect(agent.state.fsListCalls).toContain("/home/max/private/USA-1/many");
+    },
+  );
+
+  // The list runs in bash, the archives in tar.
+  it.each(["bash", "tar"])(
+    "stops a %s that is under way for a waiting thread or a time limit, and leaves none behind (AI-835)",
+    async (stuck) => {
+      writeMany();
+      agent.state.beforeCommand = (command) => (command === stuck ? ["sleep", "60"] : undefined);
+      const ended = () => agent.state.commandsEnded.filter((line) => line.startsWith(stuck)).length;
+      const yielded = await pullBoth({ shouldYield: () => commands(stuck) > 0 });
+      expect(yielded).toMatchObject({ ok: false, yielded: true });
+      expect(ended()).toBe(1);
+      expect(await pullBoth({ maxMs: 1_500 })).toMatchObject({ ok: false, yielded: false });
+      expect(ended()).toBe(2);
+      expect(NodeFS.existsSync(many(0))).toBe(false);
+
+      agent.state.beforeCommand = () => {};
+      expect(await pull()).toEqual({ ok: true, pulled: 200 });
+    },
+  );
 
   it("carries on with a large file where the last try stopped", async () => {
     const trace = NodeCrypto.randomBytes(30 * MIB);
@@ -298,17 +486,44 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     ]);
   });
 
+  it.effect("a cut-off upload ends the copy it began and gives up one still in line (AI-834)", () =>
+    Effect.gen(function* () {
+      const report = artifact("USA-1/report.pdf");
+      const begun = yield* Deferred.make<void>();
+      const slowDisk = Promise.withResolvers<void>();
+      const upload = (work: () => Promise<void>) =>
+        copyForRequest({
+          try: (signal) => inFileTurn(report, work, signal),
+          catch: () => "not copied",
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+      writeArtifact("USA-1/report.pdf", "first", MTIME_MS);
+      const first = yield* upload(async () => {
+        Deferred.doneUnsafe(begun, Effect.void);
+        await slowDisk.promise;
+        await replaceFile(report, "begun", 0o644);
+      });
+      const inLine = yield* upload(() => replaceFile(report, "never begun", 0o644));
+      yield* Deferred.await(begun);
+      const stopping = yield* Fiber.interruptAll([first, inLine]).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      slowDisk.resolve();
+      yield* Fiber.join(stopping);
+      expect(NodeFS.readFileSync(report, "utf8")).toBe("begun");
+    }),
+  );
+
   it("lets other work run while it compares a folder mserv already has", async () => {
     for (let i = 0; i < 3_000; i += 1) {
       agent.writeArtifactFile(`USA-5727/${i}.json`, "{}", { mtimeMs: MTIME_MS });
     }
     agent.syncArtifacts(homeDir);
     let turnsWhileComparing = 0;
-    const listed = agent.state.fsListCalls;
+    const ended = agent.state.commandsEnded;
     let isDone = false;
     const count = () => {
       if (isDone) return;
-      if (listed.includes("/home/max/artifacts/USA-5727")) turnsWhileComparing += 1;
+      if (ended.includes("bash /home/max/artifacts")) turnsWhileComparing += 1;
       setImmediate(count);
     };
     count();

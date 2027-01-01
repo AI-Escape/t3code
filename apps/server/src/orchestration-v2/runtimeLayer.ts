@@ -471,6 +471,8 @@ export const layerProduction = Layer.mergeAll(
         layerThreadManagementProvided,
         layerThreadLaunchProvided,
         layerScheduledTaskProvided,
+        // Box stops close idle agents (AI-844).
+        layerProviderSessionManagerProvided,
       ),
     ),
   ),

@@ -10,6 +10,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+import * as NodeZlib from "node:zlib";
 
 import * as DateTime from "effect/DateTime";
 
@@ -20,6 +22,7 @@ import {
   agentFsStat,
   agentFsWriteFile,
   agentHealth,
+  isBoxNotBootstrappedError,
   runRemoteCommand,
   type SessionBoxTarget,
 } from "./RemoteProcessTransport.ts";
@@ -31,6 +34,7 @@ import {
 import { inFileTurn, replaceFile, withCopySlot } from "./sessionBoxFileWrites.ts";
 
 const REMOTE_HOME = "/home/max";
+const gunzip = NodeUtil.promisify(NodeZlib.gunzip);
 const PULL_YIELDED = "box_needed";
 const PULL_INTERRUPTED = "interrupted";
 // Kept from when a pull covered ~/private alone (AI-818); it now means either folder ran out of time.
@@ -49,8 +53,17 @@ const PULL_MAX_FAILED_FILES = 20;
 const LOCAL_FREE_SPACE_FLOOR_BYTES = 2 * 1024 * 1024 * 1024;
 const BOX_FREE_SPACE_FLOOR_BYTES = 5 * 1024 * 1024 * 1024;
 const MTIME_TOLERANCE_MS = 1_000;
-// A box can hold 100,000 files mserv already has.
-const COMPARE_CHUNK_FILES = 500;
+// A box can hold 100,000 files mserv already has; one at a time each waits for T3's busy thread.
+const COMPARE_AT_ONCE = 32;
+// AI-835: a folder's list is one request and a file is two, all through that thread. With 200 boxes
+// running, 25,000 files did not fit in five minutes, so one command on the box brings many at once.
+const COMMAND_LIMIT_MS = 5 * 60_000;
+const COMMAND_STOP_GRACE_MS = 2_000;
+const LIST_MAX_BYTES = 128 * 1024 * 1024;
+const ARCHIVE_MIN_FILES = 50;
+const ARCHIVE_MAX_FILES = 2_000;
+const ARCHIVE_MAX_BYTES = 16 * 1024 * 1024;
+const ARCHIVE_FILE_MAX_BYTES = 1024 * 1024;
 const MAX_NOTED_NAMES = 20;
 // The box's own 10-second copy of ~/artifacts leaves larger files out (t4 `remote/session-agent`).
 const BOX_ARTIFACT_COPY_MAX_BYTES = 16 * 1024 * 1024;
@@ -442,7 +455,8 @@ const inHomeFileTurn = <T>(
   homeDir: string,
   rel: string,
   work: () => Promise<T>,
-): Promise<T> => inFileTurn(NodePath.resolve(homeDir, folder.name, rel), work);
+  signal?: AbortSignal,
+): Promise<T> => inFileTurn(NodePath.resolve(homeDir, folder.name, rel), work, signal);
 
 /** Whether `filePath`, a file of `size` bytes, already holds this content. */
 export async function hasSameContent(
@@ -468,40 +482,51 @@ export const writeHomeFile = (
   opts?: {
     readonly mode?: number | null | undefined;
     readonly mtimeMs?: number | null | undefined;
+    readonly signal?: AbortSignal;
   },
 ): Promise<WriteHomeFileOutcome> =>
-  inHomeFileTurn(folder, homeDir, rel, async () => {
-    const place = await locateFile(folder, homeDir, rel, { create: true });
-    const label = placeLabel(folder, rel);
-    if (place.kind === "invalid") {
-      return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
-    }
-    if (place.path === null) return { ok: false, kind: "write", reason: `no folder for ${label}` };
-    const destPath = place.path;
-    const finalMode = folder.fileMode(opts?.mode);
-
-    if (place.kind === "file" && (await hasSameContent(destPath, place.stat.size, bytes, sha256))) {
-      const currentMode = place.stat.mode & 0o777;
-      if (
-        folder.ownerOnly &&
-        ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
-      ) {
-        try {
-          await NodeFS.promises.chmod(destPath, finalMode);
-        } catch (cause) {
-          return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
-        }
+  inHomeFileTurn(
+    folder,
+    homeDir,
+    rel,
+    async () => {
+      const place = await locateFile(folder, homeDir, rel, { create: true });
+      const label = placeLabel(folder, rel);
+      if (place.kind === "invalid") {
+        return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
       }
-      return { ok: true, path: destPath, size: bytes.byteLength, written: false };
-    }
+      if (place.path === null)
+        return { ok: false, kind: "write", reason: `no folder for ${label}` };
+      const destPath = place.path;
+      const finalMode = folder.fileMode(opts?.mode);
 
-    try {
-      await replaceFile(destPath, bytes, finalMode, opts?.mtimeMs);
-      return { ok: true, path: destPath, size: bytes.byteLength, written: true };
-    } catch (cause) {
-      return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
-    }
-  });
+      if (
+        place.kind === "file" &&
+        (await hasSameContent(destPath, place.stat.size, bytes, sha256))
+      ) {
+        const currentMode = place.stat.mode & 0o777;
+        if (
+          folder.ownerOnly &&
+          ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
+        ) {
+          try {
+            await NodeFS.promises.chmod(destPath, finalMode);
+          } catch (cause) {
+            return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
+          }
+        }
+        return { ok: true, path: destPath, size: bytes.byteLength, written: false };
+      }
+
+      try {
+        await replaceFile(destPath, bytes, finalMode, opts?.mtimeMs);
+        return { ok: true, path: destPath, size: bytes.byteLength, written: true };
+      } catch (cause) {
+        return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
+      }
+    },
+    opts?.signal,
+  );
 
 export interface CopyLimits {
   /** Stop when no request has succeeded for this long. */
@@ -516,8 +541,15 @@ export interface CopyLimits {
 interface CopySession {
   readonly stopReason: () => string | null;
   readonly request: <T>(label: string, run: (timeoutMs: number) => Promise<T>) => Promise<T>;
-  /** Counts a chunk of comparing as progress. Throws when time is up. */
+  /** Counts a compared file as progress. Throws when time is up. */
   readonly compared: () => void;
+  /**
+   * Runs one longer step, once. `signal` fires as soon as the copy must stop, and the step then
+   * fails with that reason; `arrived` counts as progress.
+   */
+  readonly step: <T>(
+    run: (step: { readonly signal: AbortSignal; readonly arrived: () => void }) => Promise<T>,
+  ) => Promise<T>;
 }
 
 function makeCopySession(limits: CopyLimits): CopySession {
@@ -553,6 +585,30 @@ function makeCopySession(limits: CopyLimits): CopySession {
       const stop = stopReason();
       if (stop !== null) throw new Error(stop);
       lastProgressAt = performance.now();
+    },
+    step: async (run) => {
+      const stopping = new AbortController();
+      let stop = stopReason();
+      if (stop !== null) throw new Error(stop);
+      const watch = setInterval(() => {
+        stop ??= stopReason();
+        if (stop !== null) stopping.abort();
+      }, 200);
+      try {
+        const result = await run({
+          signal: stopping.signal,
+          arrived: () => {
+            lastProgressAt = performance.now();
+          },
+        });
+        if (stop !== null) throw new Error(stop);
+        lastProgressAt = performance.now();
+        return result;
+      } catch (cause) {
+        throw stop === null ? cause : new Error(stop, { cause });
+      } finally {
+        clearInterval(watch);
+      }
     },
   };
 }
@@ -604,6 +660,92 @@ function noteName(noted: NotedNames, name: string): void {
 }
 
 /**
+ * Runs one command in a folder of the box and returns what it wrote, or why there is no whole
+ * answer. A box that was only started, not bootstrapped, refuses every command.
+ */
+async function runInBoxFolder(
+  folder: HomeFolder,
+  target: SessionBoxTarget,
+  session: CopySession,
+  input: {
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly stdin?: string;
+    readonly maxBytes: number;
+  },
+): Promise<Buffer | string> {
+  return session.step(async ({ signal, arrived }) => {
+    const tooLong = new AbortController();
+    const chunks: Array<Uint8Array> = [];
+    let bytes = 0;
+    try {
+      const { code } = await runRemoteCommand(target, {
+        command: input.command,
+        args: input.args,
+        cwd: `${REMOTE_HOME}/${folder.name}`,
+        cgroup: "work",
+        ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
+        timeoutMs: COMMAND_LIMIT_MS,
+        // Taken as bytes below; the text this returns would spoil an archive.
+        maxOutputBytes: 0,
+        onStdoutChunk: (chunk) => {
+          arrived();
+          bytes += chunk.byteLength;
+          if (bytes > input.maxBytes) tooLong.abort();
+          else chunks.push(chunk);
+        },
+        // Waits until the process is gone: one still running would keep the box from stopping.
+        stop: {
+          signal: AbortSignal.any([signal, tooLong.signal]),
+          graceMs: COMMAND_STOP_GRACE_MS,
+        },
+      });
+      if (bytes > input.maxBytes) return `${input.command} wrote over ${input.maxBytes} bytes`;
+      return code === 0 ? Buffer.concat(chunks) : `${input.command} exited ${code}`;
+    } catch (cause) {
+      if (isBoxNotBootstrappedError(cause)) return "the box takes no commands yet";
+      throw cause;
+    }
+  });
+}
+
+// Prints a folder's own line before what is in it. The two names are left out of both folders by
+// T3's rules, and `node_modules` can hold more files than all the rest.
+//
+// Compressed for its checksum: the box's agent drops output when T3 reads it late (4 MiB waits), and
+// still reports success. A list with a hole would leave files behind that nobody knows of.
+const LIST_ARGS = [
+  "-o",
+  "pipefail",
+  "-c",
+  'find "$@" | gzip -1',
+  "bash",
+  ".",
+  "-mindepth",
+  "1",
+  "-printf",
+  String.raw`%y\0%s\0%T@\0%P\0`,
+  "-type",
+  "d",
+  "(",
+  "-name",
+  ".?*",
+  "-o",
+  "-name",
+  "node_modules",
+  ")",
+  "-prune",
+];
+
+/** The fields of a whole list, four per entry. Throws when any part of it is missing. */
+async function unpackList(packed: Buffer): Promise<Array<string>> {
+  const list = await gunzip(packed, { maxOutputLength: LIST_MAX_BYTES });
+  const fields = list.toString("utf8").split("\0");
+  if (fields.pop() !== "" || fields.length % 4 !== 0) throw new Error("not a whole list");
+  return fields;
+}
+
+/**
  * Every copyable file of one folder on the box, or only those below the top folders in `inside`.
  * Throws when any folder in it cannot be listed.
  */
@@ -611,9 +753,13 @@ async function listRemoteFiles(
   folder: HomeFolder,
   target: SessionBoxTarget,
   session: CopySession,
-  options: { readonly leftOut?: NotedNames; readonly inside?: ReadonlySet<string> } = {},
+  options: {
+    readonly leftOut?: NotedNames;
+    readonly oneByOne?: NotedNames;
+    readonly inside?: ReadonlySet<string>;
+  } = {},
 ): Promise<Array<RemoteFile>> {
-  const { leftOut, inside } = options;
+  const { leftOut, oneByOne, inside } = options;
   const remoteRoot = `${REMOTE_HOME}/${folder.name}`;
   const root = await session.request("stat_root_failed", (timeoutMs) =>
     agentFsStat(target, remoteRoot, timeoutMs),
@@ -623,23 +769,68 @@ async function listRemoteFiles(
     throw new Error(`remote ~/${folder.name} root resolved outside ${remoteRoot}`);
   }
   const files: Array<RemoteFile> = [];
+  /** Applies the folder's rules to one entry. Returns its path when it is a folder to look into. */
+  const take = (
+    relDir: string,
+    entry: {
+      readonly name: string;
+      readonly type: string;
+      readonly size?: number | undefined;
+      readonly mtimeMs?: number | undefined;
+    },
+  ): string | null => {
+    if (relDir === "" && inside?.has(entry.name) === false) return null;
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    if (entry.type === "dir") {
+      const parent = relDir.split("/").at(-1) || undefined;
+      if (!folder.isUnsafeSegment(entry.name) && !folder.isExcludedDir(entry.name, parent)) {
+        return rel;
+      }
+      if (leftOut !== undefined) noteName(leftOut, `${rel}/`);
+    } else if (entry.type === "file" && folder.safeRelPath(rel) !== null) {
+      files.push({ rel, size: entry.size ?? 0, mtimeMs: entry.mtimeMs ?? null });
+    } else if (leftOut !== undefined) noteName(leftOut, rel);
+    return null;
+  };
+
+  const listed = await runInBoxFolder(folder, target, session, {
+    command: "bash",
+    args: LIST_ARGS,
+    maxBytes: LIST_MAX_BYTES,
+  })
+    .then(async (packed) => (typeof packed === "string" ? packed : unpackList(packed)))
+    .catch((cause: unknown) => {
+      if (session.stopReason() !== null) throw cause;
+      return reasonOf(cause);
+    });
+  if (typeof listed !== "string") {
+    const lookedInto = new Set([""]);
+    for (let at = 0; at < listed.length; at += 4) {
+      const path = listed[at + 3]!;
+      const slash = path.lastIndexOf("/");
+      const relDir = slash < 0 ? "" : path.slice(0, slash);
+      if (!lookedInto.has(relDir)) continue;
+      const dir = take(relDir, {
+        name: path.slice(slash + 1),
+        type: listed[at] === "f" ? "file" : listed[at] === "d" ? "dir" : "other",
+        size: Number(listed[at + 1]),
+        mtimeMs: Number(listed[at + 2]) * 1000,
+      });
+      if (dir !== null) lookedInto.add(dir);
+    }
+    return files;
+  }
+  if (oneByOne !== undefined) noteName(oneByOne, `list: ${listed}`);
+
   const dirs: Array<string> = [""];
   await drainQueue(dirs, PULL_CONCURRENCY, async (relDir) => {
     const remoteDir = relDir ? `${remoteRoot}/${relDir}` : remoteRoot;
-    const parent = relDir.split("/").at(-1) || undefined;
     const entries = await session.request(`list_failed (${remoteDir})`, (timeoutMs) =>
       agentFsList(target, remoteDir, timeoutMs),
     );
     for (const entry of entries) {
-      if (relDir === "" && inside?.has(entry.name) === false) continue;
-      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (entry.type === "dir") {
-        if (!folder.isUnsafeSegment(entry.name) && !folder.isExcludedDir(entry.name, parent)) {
-          dirs.push(rel);
-        } else if (leftOut !== undefined) noteName(leftOut, `${rel}/`);
-      } else if (entry.type === "file" && folder.safeRelPath(rel) !== null) {
-        files.push({ rel, size: entry.size ?? 0, mtimeMs: entry.mtimeMs ?? null });
-      } else if (leftOut !== undefined) noteName(leftOut, rel);
+      const dir = take(relDir, entry);
+      if (dir !== null) dirs.push(dir);
     }
   });
   return files;
@@ -843,9 +1034,110 @@ async function pullFile(
   });
 }
 
+/**
+ * Brings files mserv lacks in archives, smallest first, and adds each that is there afterwards to
+ * `copied`. It never replaces a file, and leaves out whatever goes wrong: the caller copies every
+ * file that is not in `copied` by itself.
+ */
+async function pullInArchives(
+  folder: HomeFolder,
+  input: { readonly target: SessionBoxTarget; readonly homeDir: string },
+  session: CopySession,
+  missing: ReadonlyArray<RemoteFile>,
+  copied: Set<RemoteFile>,
+  oneByOne: NotedNames,
+): Promise<void> {
+  if (missing.length < ARCHIVE_MIN_FILES) return;
+  const { target, homeDir } = input;
+  const waiting = missing.toSorted((a, b) => b.size - a.size);
+  while (waiting.length > 0) {
+    const batch: Array<RemoteFile> = [];
+    let bytes = 0;
+    while (waiting.length > 0 && batch.length < ARCHIVE_MAX_FILES) {
+      bytes += waiting.at(-1)!.size;
+      if (bytes > ARCHIVE_MAX_BYTES) break;
+      batch.push(waiting.pop()!);
+    }
+    const asked: Array<RemoteFile> = [];
+    const made = new Map<string, LocalDir>();
+    await drainQueue(batch, COMPARE_AT_ONCE, async (file) => {
+      const place = await locateFile(folder, homeDir, file.rel, { create: true, seen: made });
+      if (place.kind === "missing") asked.push(file);
+    });
+    if (asked.length === 0) continue;
+    const disk = await NodeFS.promises.statfs(NodePath.join(homeDir, folder.name));
+    if (disk.bavail * disk.bsize < LOCAL_FREE_SPACE_FLOOR_BYTES + 2 * ARCHIVE_MAX_BYTES) {
+      throw new Error("mserv has no room for an archive");
+    }
+    const names = `${asked.map(({ rel }) => rel).join("\0")}\0`;
+    const archive = await runInBoxFolder(folder, target, session, {
+      command: "tar",
+      args: ["--zstd", "--format=posix", "-cf", "-", "--no-recursion", "--null", "-T", "-"],
+      stdin: names,
+      maxBytes: 2 * ARCHIVE_MAX_BYTES,
+    });
+    // A file changed or could not be read, so the archive may hold half a file.
+    if (typeof archive === "string") {
+      noteName(oneByOne, `archive: ${archive}`);
+      continue;
+    }
+
+    const workDir = await NodeFS.promises.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t4-home-pull-"));
+    try {
+      const archivePath = NodePath.join(workDir, "archive");
+      const listPath = NodePath.join(workDir, "list");
+      const filesDir = NodePath.join(workDir, "files");
+      await NodeFS.promises.mkdir(filesDir);
+      await NodeFS.promises.writeFile(archivePath, archive);
+      await NodeFS.promises.writeFile(listPath, names);
+      await session.step(({ signal }) =>
+        withCopySlot(async () => {
+          const unpack = ["--zstd", "-xf", archivePath, "-C", filesDir, "--no-same-owner"];
+          if ((await runTool("tar", unpack, signal)) !== 0) return;
+          // A link in the archive could lead rsync to any file T3 can read.
+          const others = [filesDir, "!", "-type", "d", "!", "-type", "f", "-delete"];
+          if ((await runTool("find", others, signal)) !== 0) return;
+          // Renames each finished file in with its time kept. Takes regular files from the list only,
+          // and leaves the folders on mserv, and links between them, as they are.
+          await runTool(
+            "rsync",
+            [
+              "-pt",
+              `--chmod=${folder.ownerOnly ? "u=rwX,go=" : "F644"}`,
+              "--ignore-existing",
+              "--no-implied-dirs",
+              "--keep-dirlinks",
+              "--from0",
+              `--files-from=${listPath}`,
+              `${filesDir}/`,
+              `${NodePath.join(homeDir, folder.name)}/`,
+            ],
+            signal,
+          );
+        }),
+      );
+    } finally {
+      await NodeFS.promises.rm(workDir, { recursive: true, force: true });
+    }
+    await drainQueue(asked, COMPARE_AT_ONCE, async (file) => {
+      session.compared();
+      const local = await locateFile(folder, homeDir, file.rel, { create: false });
+      if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") {
+        copied.add(file);
+      }
+    });
+  }
+}
+
 export interface PulledFolder extends PullNotes {
   readonly folder: HomeFolder["name"];
   readonly pulled: number;
+  /** How many of `pulled` came in archives. */
+  readonly inArchives: number;
+  /** Why folders were listed, or an archive's files copied, one by one. */
+  readonly oneByOne: NotedNames;
+  /** What each finished step took. */
+  readonly tookMs: Readonly<Record<"list" | "compare" | "archives" | "singles", number>>;
   /** Null when the whole list was read and every file on it is on mserv. */
   readonly failure: string | null;
   readonly failed: NotedNames;
@@ -864,6 +1156,7 @@ async function pullFolder(
     movedAside: noNames(),
     failed: noNames(),
     leftOut: noNames(),
+    oneByOne: noNames(),
   };
   const noteFailure = (rel: string, cause: unknown) => {
     const reason = reasonOf(cause);
@@ -871,21 +1164,51 @@ async function pullFolder(
     if (noted.failed.count >= PULL_MAX_FAILED_FILES) throw cause;
   };
   let pulled = 0;
+  const inArchives = new Set<RemoteFile>();
+  const tookMs = { list: 0, compare: 0, archives: 0, singles: 0 };
+  let stepStartedAt = performance.now();
+  const finished = (step: keyof typeof tookMs) => {
+    const now = performance.now();
+    tookMs[step] = Math.round(now - stepStartedAt);
+    stepStartedAt = now;
+  };
+  const result = (failure: string | null): PulledFolder => ({
+    ...noted,
+    folder: folder.name,
+    pulled: pulled + inArchives.size,
+    inArchives: inArchives.size,
+    tookMs,
+    failure,
+  });
   try {
     const listed = await listRemoteFiles(folder, input.target, session, {
       leftOut: noted.leftOut,
+      oneByOne: noted.oneByOne,
     });
+    finished("list");
     const needed: Array<RemoteFile> = [];
+    const missing: Array<RemoteFile> = [];
     const seen = new Map<string, LocalDir>();
-    for (const [index, file] of listed.entries()) {
-      if (index > 0 && index % COMPARE_CHUNK_FILES === 0) session.compared();
+    await drainQueue(listed, COMPARE_AT_ONCE, async (file) => {
+      session.compared();
       const local = await locateFile(folder, input.homeDir, file.rel, { create: false, seen });
-      if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") continue;
+      if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") return;
       needed.push(file);
-    }
+      if (local.kind === "missing" && file.size <= ARCHIVE_FILE_MAX_BYTES) missing.push(file);
+    });
+    finished("compare");
+    await pullInArchives(folder, input, session, missing, inArchives, noted.oneByOne).catch(
+      (cause: unknown) => {
+        if (session.stopReason() !== null) throw cause;
+        noteName(noted.oneByOne, `archive: ${reasonOf(cause)}`);
+      },
+    );
+    finished("archives");
     // The queue drains from its end: small files first, so many arrive even if a try is cut short.
-    needed.sort((a, b) => b.size - a.size);
-    await drainQueue(needed, PULL_CONCURRENCY, async (file) => {
+    const singles = needed
+      .filter((file) => !inArchives.has(file))
+      .toSorted((a, b) => b.size - a.size);
+    await drainQueue(singles, PULL_CONCURRENCY, async (file) => {
       try {
         if (await pullFile(folder, input.target, input.homeDir, session, file, noted)) pulled += 1;
       } catch (cause) {
@@ -894,16 +1217,12 @@ async function pullFolder(
         noteFailure(file.rel, cause);
       }
     });
+    finished("singles");
   } catch (cause) {
-    return { ...noted, folder: folder.name, pulled, failure: reasonOf(cause) };
+    return result(reasonOf(cause));
   }
   const { count, names } = noted.failed;
-  return {
-    ...noted,
-    folder: folder.name,
-    pulled,
-    failure: count === 0 ? null : `${count} file(s) failed: ${names[0]}`,
-  };
+  return result(count === 0 ? null : `${count} file(s) failed: ${names[0]}`);
 }
 
 export type PullHomeFoldersResult = { readonly folders: ReadonlyArray<PulledFolder> } & (
@@ -992,9 +1311,14 @@ async function boxRoomBytes(target: SessionBoxTarget): Promise<number> {
     : health.diskAvailGb * 1024 ** 3 - BOX_FREE_SPACE_FLOOR_BYTES;
 }
 
-function runTar(args: ReadonlyArray<string>, signal?: AbortSignal): Promise<number | null> {
+/** Runs a program on mserv and returns its exit code, or null when it did not start or was stopped. */
+function runTool(
+  command: "tar" | "find" | "rsync",
+  args: ReadonlyArray<string>,
+  signal?: AbortSignal,
+): Promise<number | null> {
   return new Promise((resolve) => {
-    const child = LaunchProcess.spawn("tar", [...args], {
+    const child = LaunchProcess.spawn(command, [...args], {
       stdio: ["ignore", "ignore", "ignore"],
       signal,
     });
@@ -1073,8 +1397,8 @@ export async function restorePrivateFiles(input: {
       listPath,
     ];
     // Exit 1 only says a file changed while it was read; the archive is still whole.
-    let code = await runTar(["--zstd", ...tarArgs], input.signal);
-    if (code !== 0 && code !== 1) code = await runTar(["-z", ...tarArgs], input.signal);
+    let code = await runTool("tar", ["--zstd", ...tarArgs], input.signal);
+    if (code !== 0 && code !== 1) code = await runTool("tar", ["-z", ...tarArgs], input.signal);
     if (code !== 0 && code !== 1) throw new Error(`tar exited ${code ?? "without a code"}`);
     await agentFsWriteFile(
       input.target,

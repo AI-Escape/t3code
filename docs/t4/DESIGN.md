@@ -104,10 +104,14 @@ Claude adapter switches (environment, set in t4's compose):
 - `T4_CLAUDE_QUESTIONS_AS_MESSAGES=1` — AskUserQuestion posts a
   message-mode question (as Codex asks) and tells Claude to end its turn
   with the brief as its final, verbatim message (`t4/questionsAsMessages.ts`).
-  A usa-rs `Plan` card is held until that turn ends (`t4/planBriefGate.ts`), in
-  memory only. Its note says so, and that a turn cut off first has to ask again:
-  five cards were lost that way in 12 days while their sessions thought them
-  open, one for 14 hours (AI-829).
+  A card's brief is in the turn that holds its own question call, by the call id.
+  That need not be the turn the card is filed under: a live background wake that
+  asks while another turn is queued gets its card filed under that other turn, and
+  its call and brief land in the wake's own turn, later (AI-850).
+  A usa-rs `Plan` card is held until the turn with the call ends
+  (`t4/planBriefGate.ts`), in memory only. Its note says so, and that a turn cut
+  off first has to ask again: five cards were lost that way in 12 days while their
+  sessions thought them open, one for 14 hours (AI-829).
 - `T4_CLAUDE_DECLINE_SAFETY_CHECKS=1` — a full-access thread never shows an
   approval card. Under `bypassPermissions` Claude Code still forwards its own
   safety checks (e.g. the dangerous-rm guard on a relative glob after a
@@ -351,12 +355,38 @@ after the stop and started the same work again, so both were paid for.
 - **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
   helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
 
+## How T3 stops (AI-834)
+
+A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:
+keep only the write that must finish in there, never the wait for a box, a lock or a turn before it.
+Each stop adds one line with the time per step to `<userdata>/logs/stop-times.log`.
+
 ## Idle stop of a Session Box (AI-839)
 
 T3 stops a box 10 minutes after its thread goes quiet, and sees only the processes it started. So it
 first asks the machine, with the same rule as `working()` in t4's `devbox`: a job container or a
 5-minute load of 0.6 or more keeps the box, and so does a healthy box that cannot answer. The question
 never counts as activity, so the box stops at the first sweep after its job. A forced stop does not ask.
+
+## Waiting for a place (AI-844)
+
+`maxRunning` limits how many boxes run. Waiting for a place once was a loop in each waiting session,
+and every loop swept all boxes, held a git place and took the place of whoever looked last.
+
+- **The line belongs to the manager, not to those who wait.** One keeper loop hands places out in
+  order. `handOutRunningSlots` and `tryClaimRunningSlot` are the only two ways to a place, and the
+  second never goes ahead of the line.
+- **What holds a place is counted from machines**, not from rows: a box with a machine, or one this T3
+  is starting. Rows that cannot be read mean that nobody gets a place.
+- **Whoever waits holds nothing that others need.** `wakeSessionBox` runs before git takes its place,
+  and `OutsideEffectLane` gives the worker's lane place back. A new limited resource around a call
+  that can wake a box needs the same.
+- **Only a caller with `waitUntilFree` waits without an end**: turns, saves and setup, which would
+  otherwise be lost. Each other caller of a shared wake has its own 60 seconds.
+- **An early stop is a normal stop with a shorter idle time.** It never closes a terminal. An agent that
+  could not go on later (`canResumeLater`) keeps its box.
+- **A sweep asks AWS once.** A box missing from that answer, or changed since, waits for the next sweep,
+  because "not in the answer" must never read as "gone".
 
 ## Connections of a Session Box (AI-831)
 
@@ -378,3 +408,28 @@ connection ran on a box under the plain name made every Codex thread without a b
   the whole wait. Each step of a detach has a limit of its own, but there is one per subagent.
 - **The conversation of a deleted box does not come back with it.** Codex keeps it in a file on the
   box, so the thread goes on in a new Codex conversation with its visible history.
+
+## Git of a Session Box (AI-854)
+
+A refresh after a turn took 7 minutes on usa-rs with 180 boxes, while git itself needed 0.2 seconds.
+All boxes shared the two places for background git on this machine, and a refresh made about 20 calls,
+one after another. It makes 3 now.
+
+- **Git of a box takes a place of that box** (`inSessionBoxPlace`), never one of this machine's. The
+  places here protect this machine's processor and disk, where that git does not run. One box that
+  hangs must hold up only its own session. Calls to GitHub keep their limits, because those protect
+  the GitHub account.
+- **A refresh makes one trip for the reads it will need.** More trips at once would only move the wait
+  to T3's main thread, where every call costs work. What to ask for is what the last refresh of that
+  folder used. For a new folder, or one whose situation changed (its branch has no upstream yet), it
+  is what the project's other folders used, with the branch name replaced. The git code knows nothing
+  about this, and a wrong guess costs one more trip, never a wrong answer.
+- **An answer belongs to the refresh that fetched it and serves one read.** It is dropped when the
+  refresh ends, after a command that may change something (everything `isSharedSessionBoxRead` does not
+  name), and after 5 seconds. A second read of the branch in one refresh asks whether the branch moved,
+  so it goes to the box. Foreground git never takes one.
+- **This machine's disk says nothing about a folder on a box.** Code that looks there for a repository,
+  an index or a lock finds nothing and asks the box again, or hashes the server's own 21 MB of refs for
+  each box. Ask `isOnSessionBox` first. The status may therefore use a box's base branch for up to 5
+  minutes after only its refs changed. Foreground git always looks it up.
+- **Trips never start a box and never count as activity**, like every background read.
