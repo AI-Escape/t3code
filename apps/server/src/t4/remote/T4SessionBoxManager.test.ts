@@ -12996,6 +12996,280 @@ if (id === "i-camel") {
       }),
   );
 
+  const withPrivateHeavyBox = <A, E>(
+    test: (box: {
+      readonly f: ReturnType<typeof makeFixture>;
+      readonly agent: StartedMockSessionAgent;
+      readonly row: (
+        overrides?: Partial<T4SessionBoxStore.T4SessionBoxRow>,
+      ) => T4SessionBoxStore.T4SessionBoxRow;
+      readonly calls: (op: RecordedAwsCall["op"]) => number;
+      readonly missingOnMserv: () => ReadonlyArray<string>;
+    }) => Effect.Effect<
+      A,
+      E,
+      T4SessionBoxManager.T4SessionBoxManager | T4SessionBoxStore.T4SessionBoxStore
+    >,
+    options: {
+      readonly config?: Partial<SessionBoxConfig>;
+      /** Called for each start of the machine, which then fails. */
+      readonly startFails?: () => void;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* Effect.acquireRelease(
+        Effect.sync(() => makeFixture()),
+        (fixture) => Effect.sync(() => fixture.cleanup()),
+      );
+      // Stands in for the agent code on the box's image: an archive over the 4 MiB a command's
+      // output is normally cut at, and a refusal like the real one for a worktree that is too large.
+      const boxAgent = NodePath.join(f.tmp, "box-agent");
+      NodeFS.mkdirSync(boxAgent);
+      NodeFS.writeFileSync(
+        NodePath.join(boxAgent, "fs-ops.ts"),
+        `export const DEFAULT_ALLOWED_ROOTS = ["/t3/worktrees"];
+         export const DEFAULT_SECRETS_DIR = "/run/t4-secrets";
+         export const DEFAULT_ANTIGRAVITY_ROOT = "/t3/userdata/providers/antigravity";`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(boxAgent, "snapshot.ts"),
+        `import { createHash } from "node:crypto";
+         export const exportSnapshot = (config, request) => {
+           if (!config.homeDir || config.fsOps.allowedRoots[0] !== "/t3/worktrees") throw new Error("config");
+           if (request.threadId === "t-835-large") {
+             const body = { error: "snapshot_too_large", totalBytes: 600_000_000, maxBytes: request.maxBytes, offenders: [] };
+             throw Object.assign(new Error("snapshot_too_large"), { status: 413, body });
+           }
+           const archive = Buffer.alloc(5 * 1024 * 1024, request.threadId);
+           const sha256 = createHash("sha256").update(archive).digest("hex");
+           return { ok: true, sha256, sizeBytes: archive.length, createdAt: "", archiveB64: archive.toString("base64") };
+         };`,
+      );
+      const boxId = "box-835";
+      const agent = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startMockSessionAgent({
+            boxId,
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, "agent"),
+            initialBootstrapped: true,
+            trackLiveProcs: true,
+            pathView: [["/srv/data/t4/remote/session-agent", boxAgent]],
+          }),
+        ),
+        (started) => Effect.promise(() => started.close()),
+      );
+      f.agentByBoxId.set(boxId, agent);
+      agent.state.refuseSnapshotForPrivate = true;
+      const names = Array.from({ length: 200 }, (_, i) => `AI-835/usa-rs/src/${i}.ts`);
+      for (const name of names) agent.writePrivateFile(name, name, { mtimeMs: BASE_TIME_MS });
+      const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+      const row = (rowOverrides: Partial<T4SessionBoxStore.T4SessionBoxRow> = {}) =>
+        makeBoxRow({
+          boxId,
+          threadId: "t-835",
+          worktreePath: "/t3/worktrees/ai-835",
+          instanceId: "i-835",
+          privateIp: "172.31.10.20",
+          directEndpoint: agent.url,
+          state: "running",
+          lastActiveAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          ...rowOverrides,
+        });
+      return yield* test({
+        f,
+        agent,
+        row,
+        calls: (op) => f.awsCalls.filter((call) => call.op === op && call.boxId === boxId).length,
+        missingOnMserv: () =>
+          names.filter((name) => !NodeFS.existsSync(NodePath.join(f.homeDir, "private", name))),
+      }).pipe(
+        Effect.provide(
+          buildManagerLayer(f, {
+            healthPollIntervalMs: 10,
+            ...(options.config !== undefined ? { config: options.config } : {}),
+            awsDriver: {
+              ...f.awsDriver,
+              describe: async () => ({ state: "stopped", privateIp: "172.31.10.20" }),
+              start: async (input) => {
+                if (options.startFails === undefined) return f.awsDriver.start(input);
+                options.startFails();
+                throw new Error("InsufficientInstanceCapacity");
+              },
+            },
+          }),
+        ),
+      );
+    });
+  const stoppedAfterFailedCopy = {
+    state: "stopped",
+    stoppedAt: DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS)),
+    pricingMode: "on-demand",
+    error: "snapshot_export_failed",
+  } as const;
+  /** Sweeps until no box is being worked on in the background. */
+  const sweepAndWait = Effect.gen(function* () {
+    const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+    yield* mgr.reap();
+    yield* eventually(
+      mgr
+        .reap()
+        .pipe(
+          Effect.map(
+            ({ skipped }) =>
+              !skipped.some(({ reason }) =>
+                ["waking", "private_pull_in_progress"].includes(reason),
+              ),
+          ),
+        ),
+    );
+  });
+
+  it.effect(
+    "deletes the disk of a settled box in one go when the box cannot send its ~/private files in time (AI-835)",
+    () =>
+      withPrivateHeavyBox(({ row, calls, missingOnMserv }) =>
+        Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          yield* store.upsertBox(row());
+          expect(yield* mgr.terminateBox("box-835")).toEqual({ ok: true });
+          expect(missingOnMserv()).toEqual([]);
+          expect(calls("terminate")).toBe(1);
+          expect(calls("stop")).toBe(0);
+          const settled = yield* store.getByBoxId("box-835");
+          const archive = NodeFS.readFileSync(settled?.snapshotPath ?? "");
+          expect(archive.equals(Buffer.alloc(5 * 1024 * 1024, "t-835"))).toBe(true);
+
+          // A worktree that is too large is still refused, and its disk kept.
+          yield* store.upsertBox(row({ threadId: "t-835-large" }));
+          expect(yield* mgr.terminateBox("box-835")).toEqual({
+            ok: false,
+            reason: "snapshot_too_large",
+          });
+          expect(calls("terminate")).toBe(1);
+        }),
+      ),
+  );
+
+  it.effect(
+    "sweeps a stopped box whose snapshot failed again until its disk can go, and never before every file is on mserv (AI-835)",
+    () =>
+      withPrivateHeavyBox(({ agent, row, calls, missingOnMserv }) =>
+        Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const unreadable = "AI-835/usa-rs/src/7.ts";
+          agent.state.failFsReadPaths.add(`/home/max/private/${unreadable}`);
+          yield* store.upsertBox(row(stoppedAfterFailedCopy));
+
+          yield* TestClock.adjust("3 hours");
+          yield* sweepAndWait;
+          expect(calls("start")).toBe(0);
+
+          yield* TestClock.adjust("2 hours");
+          yield* sweepAndWait;
+          expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([1, 1, 0]);
+          expect(missingOnMserv()).toEqual([unreadable]);
+          expect((yield* store.getByBoxId("box-835"))?.state).toBe("stopped");
+          // The box's own ~/artifacts were never compared, so mserv's are not put over them.
+          expect(agent.state.bootstraps.map((request) => request.artifactsBundleB64)).toEqual([
+            undefined,
+          ]);
+
+          yield* sweepAndWait;
+          expect(calls("start")).toBe(1);
+
+          agent.state.failFsReadPaths.clear();
+          yield* TestClock.adjust("5 hours");
+          yield* sweepAndWait;
+          expect(missingOnMserv()).toEqual([]);
+          expect(calls("terminate")).toBe(1);
+          expect(yield* store.getByBoxId("box-835")).toMatchObject({
+            state: "hibernated",
+            instanceId: null,
+            error: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
+    "leaves a stopped box running for a thread that writes while its snapshot is retried (AI-835)",
+    () =>
+      withPrivateHeavyBox(({ agent, row, calls }) =>
+        Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          agent.state.fsReadDelayMs = 50;
+          yield* store.upsertBox(row(stoppedAfterFailedCopy));
+          yield* TestClock.adjust("5 hours");
+          yield* mgr.reap();
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(agent.state.fsReadCalls.length).toBeGreaterThan(0), 10_000),
+          );
+          expect((yield* mgr.ensureBoxReady("box-835")).box.state).toBe("running");
+          yield* sweepAndWait;
+          expect((yield* store.getByBoxId("box-835"))?.state).toBe("running");
+          expect([calls("start"), calls("stop"), calls("terminate")]).toEqual([1, 0, 0]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "waits longer after each failed start of a stopped box, and leaves the last free slot to threads (AI-835)",
+    () => {
+      let starts = 0;
+      return withPrivateHeavyBox(
+        ({ row }) =>
+          Effect.gen(function* () {
+            const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+            yield* store.upsertBox(row(stoppedAfterFailedCopy));
+            yield* TestClock.adjust("5 hours");
+            const active = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + 5 * 3_600_000));
+            yield* store.upsertBox(
+              row({
+                boxId: "box-other",
+                threadId: "t-other",
+                instanceId: "i-other",
+                lastActiveAt: active,
+              }),
+            );
+            yield* sweepAndWait;
+            expect(starts).toBe(0);
+
+            yield* store.updateBox("box-other", { state: "terminated", updatedAt: active });
+            yield* sweepAndWait;
+            expect(starts).toBe(1);
+            for (const [failures, waitMinutes] of [10, 20, 40, 60].entries()) {
+              yield* TestClock.adjust(`${waitMinutes - 1} minutes`);
+              yield* sweepAndWait;
+              expect(starts).toBe(failures + 1);
+              yield* TestClock.adjust("1 minute");
+              yield* sweepAndWait;
+              expect(starts).toBe(failures + 2);
+            }
+            expect(yield* store.getByBoxId("box-835")).toMatchObject({
+              state: "stopped",
+              instanceId: "i-835",
+              error: expect.stringMatching(
+                /^snapshot_export_failed: .*InsufficientInstanceCapacity/,
+              ),
+            });
+          }),
+        {
+          config: { maxRunning: 1 },
+          startFails: () => {
+            starts += 1;
+          },
+        },
+      );
+    },
+  );
+
   it.effect(
     "keeps the box's own large ~/artifacts files when it wakes after powering itself off (AI-819)",
     () =>
