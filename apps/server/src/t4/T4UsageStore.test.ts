@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import type * as NodeWorkerThreads from "node:worker_threads";
 
 import { describe, expect, it } from "@effect/vitest";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
@@ -18,6 +19,7 @@ import {
   USAGE_LEDGER_CACHE_VERSION,
   USAGE_LEDGER_SCHEMA_VERSION,
 } from "./T4UsageStore.ts";
+import { T4UsageStoreThread } from "./T4UsageStoreThread.ts";
 
 const makeTempDir = () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-store-"));
 
@@ -559,16 +561,67 @@ describe("T4UsageStore", () => {
       expect(NodeFS.existsSync(NodePath.join(dir, "usage-scan-cache-v20.json"))).toBe(true);
 
       const store = new T4UsageStore(NodePath.join(dir, USAGE_DB_FILE_NAME));
+      const thread = new T4UsageStoreThread(NodePath.join(dir, USAGE_DB_FILE_NAME));
       try {
         // Use batchSize=1 to force multiple keyset iterations and yields.
         const syncRows = store.readFilesWithRecordsSince(Date.parse("2026-12-21T00:00:00Z"), 1);
-        const asyncRows = await store.readFilesWithRecordsSinceAsync(
+        const asyncRows = await thread.readFilesWithRecordsSince(
           Date.parse("2026-12-21T00:00:00Z"),
           1,
         );
         expect(asyncRows).toEqual(syncRows);
         expect(asyncRows).toHaveLength(1);
         expect(asyncRows[0]!.records.map((r) => r.dedupeKey)).toEqual(["w2", "w3"]);
+        expect(await thread.listFiles()).toEqual(store.listFiles());
+      } finally {
+        await thread.close();
+        store.close();
+      }
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("starts a new thread after one stops, and closing keeps every call already made", async () => {
+    const dir = makeTempDir();
+    const write = (thread: T4UsageStoreThread, path: string) =>
+      thread.call("replaceFileRecords", {
+        path,
+        provider: "claude",
+        size: 1,
+        mtimeMs: 1,
+        position: { resumeOffset: 1, guardLength: 0, guardHash: 0, state: null },
+        records: [sampleRecord()],
+        tailRecords: [],
+        malformedRecords: [],
+        nowIso: "2026-12-28T20:00:00.000Z",
+      });
+    try {
+      const dbPath = NodePath.join(dir, USAGE_DB_FILE_NAME);
+      const thread = new T4UsageStoreThread(dbPath);
+      let worker: NodeWorkerThreads.Worker | undefined;
+      process.once("worker", (started) => {
+        worker = started;
+      });
+      await write(thread, "/before.jsonl");
+      void worker!.terminate();
+      await expect(write(thread, "/lost.jsonl")).rejects.toThrow(
+        "The usage database thread stopped",
+      );
+
+      const writes = ["/a.jsonl", "/b.jsonl", "/c.jsonl"].map((path) => write(thread, path));
+      await thread.close();
+      await Promise.all(writes);
+      await expect(write(thread, "/late.jsonl")).rejects.toThrow("The usage database is closed");
+
+      const store = new T4UsageStore(dbPath);
+      try {
+        expect(store.readFilesWithRecordsSince(0).map((file) => file.path)).toEqual([
+          "/before.jsonl",
+          "/a.jsonl",
+          "/b.jsonl",
+          "/c.jsonl",
+        ]);
       } finally {
         store.close();
       }

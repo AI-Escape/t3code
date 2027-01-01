@@ -4,6 +4,7 @@
  * `t4-usage-scan-cache-v1.json`. Schema is shared with `t4`'s `scripts/t4-archive-transcripts`.
  */
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeWorkerThreads from "node:worker_threads";
@@ -60,7 +61,7 @@ export interface StoredUsageFileWithRecords {
   readonly codexCwd: string | null;
   readonly origin: UsageFileOrigin;
   readonly mtimeMs: number;
-  readonly records: readonly UsageRecord[];
+  readonly records: UsageRecord[];
 }
 
 export interface UsageMigrationSummary {
@@ -259,29 +260,6 @@ function initSchema(db: NodeSqlite.DatabaseSync, options?: { readonly walMode?: 
   );
   insertMetaIfMissing.run("schema_version", USAGE_LEDGER_SCHEMA_VERSION);
   insertMetaIfMissing.run("cache_version", USAGE_LEDGER_CACHE_VERSION);
-}
-
-function shouldMigrateLegacyJson(dbPath: string, legacyJsonPath: string): boolean {
-  if (!NodeFS.existsSync(legacyJsonPath)) return false;
-  if (!NodeFS.existsSync(dbPath)) return true;
-  // Retry migration if an empty DB was left behind without migrated_from_json_at.
-  try {
-    const db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const meta = db
-        .prepare("SELECT value FROM usage_meta WHERE key = 'migrated_from_json_at'")
-        .get() as { readonly value: string } | undefined;
-      if (meta !== undefined) return false;
-      const files = db.prepare("SELECT COUNT(*) AS count FROM usage_files").get() as
-        | { readonly count: number }
-        | undefined;
-      return (files?.count ?? 0) === 0;
-    } finally {
-      db.close();
-    }
-  } catch {
-    return false;
-  }
 }
 
 function normalizeForStore(record: UsageRecord): UsageRecord {
@@ -710,6 +688,30 @@ function decodeEntries(parsed) {
 }
 
 const { stateDir, dbPath, legacyJsonPath, nowIso, schemaVersion, cacheVersion } = workerData;
+
+// Retry migration if an empty DB was left behind without migrated_from_json_at.
+function shouldMigrate() {
+  if (!fs.existsSync(dbPath)) return true;
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const meta = db.prepare("SELECT value FROM usage_meta WHERE key = 'migrated_from_json_at'").get();
+      if (meta !== undefined) return false;
+      const files = db.prepare("SELECT COUNT(*) AS count FROM usage_files").get();
+      return files.count === 0;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+if (!shouldMigrate()) {
+  parentPort.postMessage(null);
+  process.exit(0);
+}
+
 const raw = fs.readFileSync(legacyJsonPath, "utf8");
 const parsed = JSON.parse(raw);
 if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -918,13 +920,15 @@ export async function migrateJsonUsageCacheInWorker(input: {
 }): Promise<UsageMigrationSummary | null> {
   const dbPath = NodePath.join(input.stateDir, USAGE_DB_FILE_NAME);
   const legacyJsonPath = NodePath.join(input.stateDir, LEGACY_SCOPED_CACHE_FILE_NAME);
-  if (!shouldMigrateLegacyJson(dbPath, legacyJsonPath)) {
-    return null;
-  }
+  const hasLegacyJson = await NodeFSP.access(legacyJsonPath).then(
+    () => true,
+    () => false,
+  );
+  if (!hasLegacyJson) return null;
   if (input.signal?.aborted) {
     throw new Error("Usage migration aborted before starting");
   }
-  return await new Promise<UsageMigrationSummary>((resolve, reject) => {
+  return await new Promise<UsageMigrationSummary | null>((resolve, reject) => {
     let settled = false;
     const worker = new NodeWorkerThreads.Worker(MIGRATION_WORKER_SOURCE, {
       eval: true,
@@ -950,15 +954,21 @@ export async function migrateJsonUsageCacheInWorker(input: {
     };
     worker.once(
       "message",
-      (msg: {
-        readonly migrated: boolean;
-        readonly fileCount: number;
-        readonly recordCount: number;
-        readonly totalTokens: string;
-      }) => {
+      (
+        msg: {
+          readonly migrated: boolean;
+          readonly fileCount: number;
+          readonly recordCount: number;
+          readonly totalTokens: string;
+        } | null,
+      ) => {
         if (settled) return;
         settled = true;
         cleanupListener();
+        if (msg === null) {
+          resolve(null);
+          return;
+        }
         resolve({
           migrated: msg.migrated,
           fileCount: msg.fileCount,
@@ -980,6 +990,53 @@ export async function migrateJsonUsageCacheInWorker(input: {
       reject(new Error(`Usage migration worker exited with code ${code}`));
     });
   });
+}
+
+function groupWindowRows(
+  rows: readonly RawRecordRow[],
+  fileMetaByPath: ReadonlyMap<string, RawFileLightRow>,
+): StoredUsageFileWithRecords[] {
+  const grouped = new Map<string, StoredUsageFileWithRecords>();
+  for (const row of rows) {
+    let bucket = grouped.get(row.source_path);
+    if (bucket === undefined) {
+      const meta = fileMetaByPath.get(row.source_path);
+      const origin: UsageFileOrigin =
+        meta !== undefined
+          ? meta.origin === "remote-ingest"
+            ? "remote-ingest"
+            : "local-scan"
+          : row.origin === "remote-ingest"
+            ? "remote-ingest"
+            : "local-scan";
+      bucket = {
+        path: row.source_path,
+        provider: (meta?.provider ?? row.provider) as UsageProviderKind,
+        codexCwd: meta?.codex_cwd ?? null,
+        origin,
+        mtimeMs: meta?.mtime_ms ?? row.timestamp_ms,
+        records: [],
+      };
+      grouped.set(row.source_path, bucket);
+    }
+    bucket.records.push(decodeRecordRow(row));
+  }
+  return [...grouped.values()];
+}
+
+/** Adds one page of `readWindowBatches` to the files read so far. */
+export function mergeUsageFiles(
+  files: Map<string, StoredUsageFileWithRecords>,
+  batch: readonly StoredUsageFileWithRecords[],
+): void {
+  for (const file of batch) {
+    const held = files.get(file.path);
+    if (held === undefined) {
+      files.set(file.path, file);
+      continue;
+    }
+    for (const record of file.records) held.records.push(record);
+  }
 }
 
 export class T4UsageStore {
@@ -1135,6 +1192,17 @@ export class T4UsageStore {
       ? this.stmtListFiles.all()
       : this.stmtListFilesByProvider.all(provider)) as unknown as RawFileRow[];
     return rows.map(decodeFileRow);
+  }
+
+  *listFileBatches(provider?: UsageProviderKind): Generator<UsageFileMeta[]> {
+    const files = this.listFiles(provider);
+    for (let start = 0; start < files.length; start += READ_BATCH_SIZE) {
+      yield files.slice(start, start + READ_BATCH_SIZE);
+    }
+  }
+
+  isEmpty(): boolean {
+    return this.db.prepare("SELECT 1 FROM usage_files LIMIT 1").get() === undefined;
   }
 
   upsertCwdProbe(
@@ -1796,44 +1864,40 @@ export class T4UsageStore {
     return { records, tailRecords };
   }
 
-  private appendWindowBatch(
-    rows: readonly RawRecordRow[],
-    fileMetaByPath: ReadonlyMap<string, RawFileLightRow>,
-    grouped: Map<
-      string,
-      {
-        readonly path: string;
-        readonly provider: UsageProviderKind;
-        readonly codexCwd: string | null;
-        readonly origin: UsageFileOrigin;
-        readonly mtimeMs: number;
-        readonly records: UsageRecord[];
-      }
-    >,
-  ): void {
-    for (const row of rows) {
-      let bucket = grouped.get(row.source_path);
-      if (bucket === undefined) {
-        const meta = fileMetaByPath.get(row.source_path);
-        const origin: UsageFileOrigin =
-          meta !== undefined
-            ? meta.origin === "remote-ingest"
-              ? "remote-ingest"
-              : "local-scan"
-            : row.origin === "remote-ingest"
-              ? "remote-ingest"
-              : "local-scan";
-        bucket = {
-          path: row.source_path,
-          provider: (meta?.provider ?? row.provider) as UsageProviderKind,
-          codexCwd: meta?.codex_cwd ?? null,
-          origin,
-          mtimeMs: meta?.mtime_ms ?? row.timestamp_ms,
-          records: [],
-        };
-        grouped.set(row.source_path, bucket);
-      }
-      bucket.records.push(decodeRecordRow(row));
+  /**
+   * Keyset-paginated read, one page at a time, so the thread that receives a large window takes it
+   * in small pieces. Each page is grouped by file; `mergeUsageFiles` joins them.
+   */
+  *readWindowBatches(
+    windowStartMs: number,
+    batchSize = READ_BATCH_SIZE,
+  ): Generator<StoredUsageFileWithRecords[]> {
+    const fileMetaByPath = new Map<string, RawFileLightRow>();
+    let lastPath = "";
+    for (;;) {
+      const batch = this.stmtListFileMetaBatch.all(
+        lastPath,
+        batchSize,
+      ) as unknown as RawFileLightRow[];
+      for (const row of batch) fileMetaByPath.set(row.path, row);
+      if (batch.length < batchSize) break;
+      lastPath = batch[batch.length - 1]!.path;
+    }
+
+    let rows = this.stmtWindowRecordsFirst.all(
+      Math.trunc(windowStartMs),
+      batchSize,
+    ) as unknown as RawRecordRow[];
+    while (rows.length > 0) {
+      yield groupWindowRows(rows, fileMetaByPath);
+      if (rows.length < batchSize) break;
+      const last = rows[rows.length - 1]!;
+      rows = this.stmtWindowRecordsNext.all(
+        last.timestamp_ms,
+        last.provider,
+        last.id ?? 0,
+        batchSize,
+      ) as unknown as RawRecordRow[];
     }
   }
 
@@ -1841,97 +1905,11 @@ export class T4UsageStore {
     windowStartMs: number,
     batchSize = READ_BATCH_SIZE,
   ): StoredUsageFileWithRecords[] {
-    const fileMetaByPath = new Map<string, RawFileLightRow>();
-    let lastPath = "";
-    for (;;) {
-      const batch = this.stmtListFileMetaBatch.all(
-        lastPath,
-        batchSize,
-      ) as unknown as RawFileLightRow[];
-      for (const row of batch) fileMetaByPath.set(row.path, row);
-      if (batch.length < batchSize) break;
-      lastPath = batch[batch.length - 1]!.path;
+    const files = new Map<string, StoredUsageFileWithRecords>();
+    for (const batch of this.readWindowBatches(windowStartMs, batchSize)) {
+      mergeUsageFiles(files, batch);
     }
-
-    const grouped = new Map<
-      string,
-      {
-        readonly path: string;
-        readonly provider: UsageProviderKind;
-        readonly codexCwd: string | null;
-        readonly origin: UsageFileOrigin;
-        readonly mtimeMs: number;
-        readonly records: UsageRecord[];
-      }
-    >();
-    let rows = this.stmtWindowRecordsFirst.all(
-      Math.trunc(windowStartMs),
-      batchSize,
-    ) as unknown as RawRecordRow[];
-    while (rows.length > 0) {
-      this.appendWindowBatch(rows, fileMetaByPath, grouped);
-      if (rows.length < batchSize) break;
-      const last = rows[rows.length - 1]!;
-      rows = this.stmtWindowRecordsNext.all(
-        last.timestamp_ms,
-        last.provider,
-        last.id ?? 0,
-        batchSize,
-      ) as unknown as RawRecordRow[];
-    }
-    return [...grouped.values()];
-  }
-
-  /** Keyset-paginated read yielding between batches so large windows never freeze the event loop. */
-  async readFilesWithRecordsSinceAsync(
-    windowStartMs: number,
-    batchSize = READ_BATCH_SIZE,
-  ): Promise<StoredUsageFileWithRecords[]> {
-    const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
-    const fileMetaByPath = new Map<string, RawFileLightRow>();
-    let lastPath = "";
-    for (;;) {
-      if (this.closed) return [];
-      const batch = this.stmtListFileMetaBatch.all(
-        lastPath,
-        batchSize,
-      ) as unknown as RawFileLightRow[];
-      for (const row of batch) fileMetaByPath.set(row.path, row);
-      if (batch.length < batchSize) break;
-      lastPath = batch[batch.length - 1]!.path;
-      await yieldTick();
-    }
-
-    const grouped = new Map<
-      string,
-      {
-        readonly path: string;
-        readonly provider: UsageProviderKind;
-        readonly codexCwd: string | null;
-        readonly origin: UsageFileOrigin;
-        readonly mtimeMs: number;
-        readonly records: UsageRecord[];
-      }
-    >();
-    if (this.closed) return [];
-    let rows = this.stmtWindowRecordsFirst.all(
-      Math.trunc(windowStartMs),
-      batchSize,
-    ) as unknown as RawRecordRow[];
-    while (rows.length > 0) {
-      this.appendWindowBatch(rows, fileMetaByPath, grouped);
-      if (rows.length < batchSize) break;
-      const last = rows[rows.length - 1]!;
-      await yieldTick();
-      if (this.closed) return [];
-      rows = this.stmtWindowRecordsNext.all(
-        last.timestamp_ms,
-        last.provider,
-        last.id ?? 0,
-        batchSize,
-      ) as unknown as RawRecordRow[];
-    }
-    return [...grouped.values()];
+    return [...files.values()];
   }
 
   close(): void {

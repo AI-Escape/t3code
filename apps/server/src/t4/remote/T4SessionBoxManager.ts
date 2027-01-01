@@ -7,6 +7,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeOS from "node:os";
@@ -8075,7 +8076,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         `t4-bundle-list-${process.pid}-${NodeCrypto.randomBytes(6).toString("hex")}.lst`,
       );
       try {
-        NodeFS.writeFileSync(listPath, `${files.map((file) => file.rel).join("\0")}\0`, {
+        await NodeFSP.writeFile(listPath, `${files.map((file) => file.rel).join("\0")}\0`, {
           mode: 0o600,
         });
         return await createTarZstOrGz(
@@ -8083,7 +8084,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           maxBytes,
         );
       } finally {
-        tryRemoveFileSync(listPath);
+        await NodeFSP.rm(listPath, { force: true }).catch(() => undefined);
       }
     };
 

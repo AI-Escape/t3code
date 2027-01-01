@@ -175,7 +175,10 @@ is untouched: no upstream migration-id collisions
 planner statistics, and rolling back means ignoring one file. Its statements
 run in a worker, so a slow disk never stops T3 (AI-827), and other callers run
 between any two of them: a value read, changed and written back needs one
-transaction, or a lock that is not held while a message is delivered. Tables:
+transaction, or a lock that is not held while a message is delivered. No
+database of t4's is opened on the main thread, not even to read: a read can wait
+for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
+(T4UsageStoreThread). Tables:
 
 - `t4_handoffs` (id, kind, from, from_title, to, project, summary, created_at,
   updated_at, settled_at)

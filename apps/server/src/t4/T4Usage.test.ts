@@ -13,6 +13,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Tracer from "effect/Tracer";
 import * as HttpClient from "effect/http/HttpClient";
@@ -682,6 +683,54 @@ describe("T4Usage service (SQLite ledger end-to-end)", () => {
       ]),
     );
 
+  const remoteRow = (timestampMs: number, tokens: number, dedupeKey: string): UsageRecord => ({
+    provider: "claude",
+    timestampMs,
+    model: "claude-opus-5-5",
+    sessionId: "99999999-9999-4999-8999-999999999999",
+    totals: {
+      uncachedInputTokens: tokens,
+      cachedInputTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+    },
+    reportedCostUsd: null,
+    speed: "standard",
+    dedupeKey,
+  });
+
+  it.live("keeps T3 running while a usage ingest waits for the database (AI-827)", () => {
+    const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-wait-"));
+    return Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const usage = yield* T4Usage;
+      const nowMs = yield* Clock.currentTimeMillis;
+      const ingest = (dedupeKey: string) =>
+        usage.ingestUsage({
+          sourceKey: `session-box:box-9:.claude/projects/p/${dedupeKey}.jsonl`,
+          provider: "claude",
+          records: [remoteRow(nowMs, 100, dedupeKey)],
+        });
+      yield* ingest("first");
+      const other = new NodeSqlite.DatabaseSync(NodePath.join(config.stateDir, USAGE_DB_FILE_NAME));
+      try {
+        other.exec("BEGIN IMMEDIATE");
+        const write = yield* Effect.forkChild(ingest("second"), { startImmediately: true });
+        // A write on the event loop sleeps in SQLite here, and so does the commit it waits for.
+        // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- one turn of the event loop, not a wait for time
+        yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+        other.exec("COMMIT");
+        expect((yield* Fiber.join(write)).inserted).toBe(1);
+      } finally {
+        other.close();
+      }
+    }).pipe(
+      Effect.provide(makeUsageServiceLayer(home)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(home, { recursive: true, force: true }))),
+    );
+  });
+
   it.live("concurrent multi-window reads after a Codex append never double-count tokens", () => {
     const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-usage-concurrent-"));
     const sid = "22222222-2222-4222-8222-222222222222";
@@ -721,6 +770,25 @@ describe("T4Usage service (SQLite ledger end-to-end)", () => {
 
       const settled = totalTokens(yield* usage.readUsage({ days: 90, fresh: true }));
       expect(settled).toBe(1_500);
+
+      // Session Boxes send rows while two scans of the same growing transcript run.
+      NodeFS.appendFileSync(file, codexTokenLine(iso(30), 250, 0));
+      yield* Effect.all(
+        [
+          usage.readUsage({ days: 7, fresh: true }),
+          usage.readUsage({ days: 30, fresh: true }),
+          ...["k1", "k2", "k3"].map((key) =>
+            usage.ingestUsage({
+              sourceKey: "session-box:box-9:.claude/projects/p/remote.jsonl",
+              provider: "claude",
+              mode: "append",
+              records: [remoteRow(nowMs - 60_000, 10_000, key)],
+            }),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(totalTokens(yield* usage.readUsage({ days: 90, fresh: true }))).toBe(31_750);
     }).pipe(
       Effect.provide(makeUsageServiceLayer(home)),
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(home, { recursive: true, force: true }))),
