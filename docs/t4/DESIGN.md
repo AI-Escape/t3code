@@ -326,6 +326,13 @@ server, so every capture failed with "not a git repository".
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
 
+## Idle stop of a Session Box (AI-839)
+
+T3 stops a box 10 minutes after its thread goes quiet, and sees only the processes it started. So it
+first asks the machine, with the same rule as `working()` in t4's `devbox`: a job container or a
+5-minute load of 0.6 or more keeps the box, and so does a healthy box that cannot answer. The question
+never counts as activity, so the box stops at the first sweep after its job. A forced stop does not ask.
+
 ## Connections of a Session Box (AI-831)
 
 Codex and OpenCode threads share live connections, and find them by name alone. A connection runs
