@@ -3135,12 +3135,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (Option.isSome(boxesOpt)) {
       const remoteBox = yield* boxesOpt.value.getBoxForPath(cwd);
       if (remoteBox !== null && remoteBox.state !== "terminated") {
-        yield* boxesOpt.value
-          .ensureBoxReady(remoteBox.boxId)
-          .pipe(Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })));
-        const remoteStat = yield* boxesOpt.value
-          .fsStat(remoteBox, cwd, { wakeIfStopped: true })
-          .pipe(Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })));
+        // Interruptible also where the caller is not: nothing has started yet, and a box that hangs
+        // must not keep the server from stopping (AI-834).
+        const remoteStat = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+          Effect.andThen(boxesOpt.value.fsStat(remoteBox, cwd, { wakeIfStopped: true })),
+          Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })),
+          Effect.interruptible,
+        );
         if (remoteStat === null || !remoteStat.exists) {
           return yield* new TerminalCwdNotFoundError({ cwd });
         }
@@ -3489,6 +3490,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
                 shell: "/bin/bash",
                 cause,
               }),
+          ),
+          Effect.interruptible,
+          // A terminal already shown as starting has to end as failed.
+          Effect.catchCauseIf(Cause.hasInterruptsOnly, (cause) =>
+            Effect.fail(
+              new PtyAdapter.PtySpawnError({
+                adapter: "t4-session-box",
+                shell: "/bin/bash",
+                cause,
+              }),
+            ),
           ),
         );
         const remoteProcess = yield* boxesOpt.value.spawnPtyProcess(ready, {
@@ -4084,7 +4096,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       };
 
       const createdSession = session;
-      // Once the session is visible as starting, finish startup even if the opener disconnects.
+      // Once the session is visible as starting, finish startup even if the opener disconnects. Only
+      // the wait for a Session Box can be cut off, and then the terminal ends as failed.
       yield* modifyManagerState((state) => {
         const sessions = new Map(state.sessions);
         sessions.set(sessionKey, createdSession);

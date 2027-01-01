@@ -916,6 +916,13 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
+  /**
+   * t4 fork (AI-827): which of these threads `getThreadShell` would call failed, without reading
+   * the shells. A thread whose queue waits for a usage limit can be missing.
+   */
+  readonly listFailedThreadIds: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly hasProviderThread: (
     threadId: ThreadId,
     providerThreadId: ProviderThreadId,
@@ -13799,6 +13806,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
       );
 
+    const listFailedThreadIds: ProjectionStoreV2Shape["listFailedThreadIds"] = (threadIds) =>
+      sql<{ readonly thread_id: string; readonly status: string }>`
+        SELECT t.thread_id, presented.status
+        FROM json_each(${encodeIdList(threadIds)}) AS asked
+        CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = asked.value
+        CROSS JOIN orchestration_v2_projection_runs presented
+          ON presented.run_id = ${presentedShellRunId(sql.literal("t.thread_id"))}
+        WHERE t.deleted_at IS NULL
+      `.pipe(
+        Effect.map((rows) =>
+          rows
+            .filter((row) => shellStatusFromStoredRunStatus(row.status) === "failed")
+            .map((row) => ThreadId.make(row.thread_id)),
+        ),
+        Effect.mapError(shellSnapshotReadError),
+      );
+
     const getCheckpointScopeCwds: ProjectionStoreV2Shape["getCheckpointScopeCwds"] = () =>
       sql<{ readonly thread_id: ThreadId; readonly cwd: string }>`
         SELECT thread_id, json_extract(payload_json, '$.cwd') AS cwd
@@ -13858,6 +13882,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
       getThreadShell: readOnReader(getThreadShell),
+      listFailedThreadIds: readOnReader(listFailedThreadIds),
       hasProviderThread: readOnReader(hasProviderThread),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
       getThread: readOnReader(getThread),

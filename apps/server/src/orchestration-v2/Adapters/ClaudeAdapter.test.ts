@@ -12147,11 +12147,12 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             createdAt: "2026-12-29T12:00:00.000Z",
             updatedAt: "2026-12-29T12:00:00.000Z",
           } as const;
+          let boxWait: Effect.Effect<void> = Effect.void;
           const mockSessionBoxes = {
             getBoxForThread: () => Effect.succeed(mockBox),
             getBoxForPath: () => Effect.succeed(mockBox),
             ensureBoxReady: () =>
-              Effect.succeed({
+              Effect.as(boxWait, {
                 box: mockBox,
                 target: {} as T4SessionBoxManager.ReadySessionBox["target"],
               }),
@@ -12222,6 +12223,28 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             },
           });
           yield* opened.close;
+
+          // A background compaction opens its copy uninterruptibly; a stop ends its wait for the box
+          // all the same (AI-834).
+          const waiting = yield* Deferred.make<void>();
+          boxWait = Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never));
+          const opening = yield* runner
+            .open({
+              threadId: mockBox.threadId,
+              providerSessionId: ProviderSessionId.make("provider-session:claude:copy"),
+              untracked: true,
+              options: {
+                cwd: "/workspace",
+                model: "claude-sonnet-4-6",
+                tools: { type: "preset", preset: "claude_code" },
+                permissionMode: "bypassPermissions",
+                resume: turn1SessionId,
+              },
+            })
+            .pipe(Effect.uninterruptible, Effect.forkChild());
+          yield* Deferred.await(waiting);
+          yield* Fiber.interrupt(opening);
+          boxWait = Effect.void;
 
           assert.deepEqual(metadataCalls, [
             {
