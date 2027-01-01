@@ -4178,7 +4178,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const lastCredentialDigests = new Map<string, string>();
   let lastRamSecretsGen: string | null = null;
   let lastRamSecretKeys = new Set<string>();
-  let credentialWatcherInitialized = false;
 
   const nowIso = Effect.map(Clock.currentTimeMillis, (ms) =>
     DateTime.formatIso(DateTime.makeUnsafe(ms)),
@@ -5594,7 +5593,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   /**
    * Watches `mserv` credential files (Codex `auth.json` / `fleet.json`, Claude accounts,
    * Antigravity token, `.env`) and fans out additions, changes, and sign-outs (`null`)
-   * to every running Session Box.
+   * to every running Session Box. The first pass after a start sends everything, because
+   * anything may have changed while T3 was down (AI-826).
    */
   const pollCredentialChangesAndBroadcast: T4SessionBoxManager["Service"]["pollCredentialChangesAndBroadcast"] =
     Effect.fn("T4SessionBoxManager.pollCredentialChangesAndBroadcast")(function* () {
@@ -5689,21 +5689,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
       const secretsDir = env.T4_SECRETS_DIR?.trim() || "/run/t4-secrets";
       const currentRamGen = readRegularFileText(NodePath.join(secretsDir, "gen"));
-
-      if (!credentialWatcherInitialized) {
-        credentialWatcherInitialized = true;
-        for (const [id, entry] of current) {
-          lastCredentialDigests.set(id, entry.hash);
-        }
-        if (currentRamGen !== null) {
-          const initialRam = collectProjectedRamSecrets(secretsDir);
-          if (initialRam !== null) {
-            lastRamSecretsGen = initialRam.gen;
-            lastRamSecretKeys = new Set(initialRam.files.keys());
-          }
-        }
-        return 0;
-      }
 
       const codexAccounts: Record<
         string,
