@@ -794,12 +794,8 @@ const sendResume = Effect.fn("t4.T4Http.sendResume")(function* (queued: Shell, f
       createdBy: "system",
       creationSource: "server",
       stillCurrent: Effect.gen(function* () {
-        return stillWaiting(
-          queued,
-          yield* readShell(fresh.id),
-          yield* Clock.currentTimeMillis,
-        );
-      }),
+        return stillWaiting(queued, yield* readShell(fresh.id), yield* Clock.currentTimeMillis);
+      }).pipe(Effect.provideService(ThreadManagementService.ThreadManagementService, threads)),
     })
     .pipe(Effect.isSuccess);
 });
@@ -917,8 +913,11 @@ const resumesDoneAt = (queue: ReadonlyArray<Shell>, nowMs: number) => {
         return found.login === undefined ? found.retryAt : nowMs;
       }),
     );
-    const gaps = Math.ceil(requests.length / Math.max(1, startsPerGap(requests, nowMs, pace, logins)));
-    return Math.max(0, first - nowMs) + (gaps - 1) * pace.gapMs;
+    const gaps = Math.ceil(
+      requests.length / Math.max(1, startsPerGap(requests, nowMs, pace, logins)),
+    );
+    // Infinity: no login is signed in.
+    return (Number.isFinite(first) ? first - nowMs : 0) + (gaps - 1) * pace.gapMs;
   });
   return nowMs + Math.max(...waits) + PROBE_MS;
 };
@@ -2930,7 +2929,6 @@ export const layer = Layer.mergeAll(
         Effect.orElseSucceed(() => ({}) as typeof ResumeBody.Type),
       );
       const ledger = yield* T4Ledger.T4Ledger;
-      const threads = yield* ThreadManagementService.ThreadManagementService;
       const world = yield* ledger.world({ location: "active", unsettledOnly: true });
       const stopped = stoppedThreads(world, ledger);
       // Also those that cannot resume yet: the dashboard sorts its own paced queue by it.
@@ -2987,14 +2985,12 @@ export const layer = Layer.mergeAll(
         }
       }
       const logins = loginReader();
-      const requests = input.items.map(
-        ({ threadId, provider, model, resetAt }): StartRequest => ({
-          threadId,
-          instanceId: provider,
-          model,
-          resetAt,
-        }),
-      );
+      const requests = input.items.map(({ threadId, provider, model, resetAt }): StartRequest => ({
+        threadId,
+        instanceId: provider,
+        model,
+        resetAt,
+      }));
       const granted: string[] = [];
       let retryAt = Infinity;
       for (const asked of requests) {

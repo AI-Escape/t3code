@@ -359,15 +359,12 @@ describe("t4 limit resumes over several logins", () => {
       modelSelection: { instanceId: CODEX, model: "gpt-6.3-astra" },
       providerSessionId: codexAccountSessionId("y"),
     }));
-    // Five older Claude threads wait for two slots: they hold up neither Codex nor each other.
+    // Two of five older Claude threads have to wait, and hold up no Codex thread.
     const claude = ["1", "2", "3", "4", "5"].map((name, index) =>
       stopped(`claude-${name}`, RESET - 60 * MIN + index),
     );
     const ids = resumed(limitRecoveryCommands([...codex, ...claude], true, RESET));
-    expect(ids).toEqual([
-      ...claude.slice(0, 3).map(({ id }) => id),
-      ...codex.map(({ id }) => id),
-    ]);
+    expect(ids).toEqual([...claude.slice(0, 3).map(({ id }) => id), ...codex.map(({ id }) => id)]);
     const openedOn = codex.map(({ id, providerSessionId }) =>
       codexAccountFromSessionId(
         resolveCodexReusableSessionId(

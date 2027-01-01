@@ -5,12 +5,9 @@ import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
 import { accountPoolLogins } from "./limitCapacity.ts";
 
 /**
- * t4 fork: limit-stopped threads resume a few at a time (limitResumeOrder.ts says which first):
- * ~20 at once used a fresh 5-hour window in minutes (usa-rs, 2026-11-06). Each login takes
- * `T4_LIMIT_RESUME_BATCH` starts per `T4_LIMIT_RESUME_GAP_MINUTES` (default 3 per 5), or one while at
- * most 10% of its week is left (AI-877). A start is booked here on one login and opens on that login,
- * so the count is true. T3's sweep, `resume-limited` and the dashboard (`resume-pace`) share it. The
- * count is this server's: clients that share a login each give it that many.
+ * t4 fork: ~20 limit-stopped threads at once used a fresh 5-hour window in minutes (usa-rs,
+ * 2026-11-06). Each login takes a few starts per gap, or one while at most 10% of its week is left.
+ * A start is booked on a login and opens there, so the count is true (docs/t4/DESIGN.md, AI-877).
  */
 export interface ResumePace {
   readonly batch: number;
@@ -69,7 +66,7 @@ export interface StartRequest {
   readonly instanceId: string;
   readonly model: string;
   /** When the thread's own limit resets. Only a provider with one login goes by it. */
-  readonly resetAt?: string | null;
+  readonly resetAt?: string | null | undefined;
   /** The login its last session ran on, tried first: on another one Codex starts from a summary. */
   readonly lastLogin?: string | null;
 }

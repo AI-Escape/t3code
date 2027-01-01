@@ -10317,15 +10317,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           startTurn: (turnInput) => {
             const continuation =
               turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
-            // t4 fork (AI-877): a paced resume counts on the login it really runs on.
-            if (t4Account !== null) {
-              loginStarted(turnInput.threadId, adapterOptions.instanceId, t4Account.key);
-            }
             const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
             if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
             return Effect.gen(function* () {
               yield* rejectIfRetired;
+              // t4 fork (AI-877): a paced resume counts on the login it really runs on.
+              if (t4Account !== null) {
+                loginStarted(turnInput.threadId, adapterOptions.instanceId, t4Account.key);
+              }
               const continuesRestartGoal =
                 nativeThreadId != null && (yield* continuesRestartLoad(turnInput, nativeThreadId));
               const projectedGoal = turnInput.providerThread.goal;

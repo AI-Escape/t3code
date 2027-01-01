@@ -50,9 +50,7 @@ const blockedUntilMs = ({ modelSelection }: ProjectionStore.ProjectionLimitRecov
       ? codexAccountsBlockedUntil()
       : 0;
 
-const startRequest = (
-  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
-): StartRequest => ({
+const startRequest = (thread: ProjectionStore.ProjectionLimitRecoveryCandidate): StartRequest => ({
   threadId: thread.id,
   instanceId: thread.modelSelection.instanceId,
   model: thread.modelSelection.model,

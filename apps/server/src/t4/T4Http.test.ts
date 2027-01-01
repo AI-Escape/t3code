@@ -1520,7 +1520,8 @@ it.effect("resume-limited goes on with the other logins when one login's probe i
                 const now = yield* Clock.currentTimeMillis;
                 sent.push([(now - start) / 1_000, target.id]);
                 // `a` and Antigravity refuse: their limits have not reset.
-                if (target.id === "claudeAgent-1") markClaudeAccountExhausted("a", start + 7_200_000, now);
+                if (target.id === "claudeAgent-1")
+                  markClaudeAccountExhausted("a", start + 7_200_000, now);
                 else if (target.id !== "antigravity-1") running.add(target.id);
                 return {
                   messageId: MessageId.make(target.id),
@@ -1554,91 +1555,95 @@ it.effect("resume-limited goes on with the other logins when one login's probe i
   }),
 );
 
-it.effect("POST /api/t4/resume-pace books the dashboard's starts on the logins that have room", () =>
-  Effect.gen(function* () {
-    yield* claudeLogins(["a", "b", "c", "d"]);
-    const shells = new Map<string, OrchestrationV2ThreadShell>();
-    const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
-    yield* Effect.addFinalizer(() => Effect.promise(dispose));
-    const services = yield* operatorServices([], {
-      getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
-    });
-    const post = (body: unknown) =>
-      Effect.promise(async () => {
-        const res = await handler(
-          new Request("http://t4.local/api/t4/resume-pace", {
-            method: "POST",
-            headers: { "content-type": "application/json", authorization: "Bearer fixture" },
-            body: JSON.stringify(body),
-          }),
-          Context.makeUnsafe(services.mapUnsafe),
-        );
-        return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+it.effect(
+  "POST /api/t4/resume-pace books the dashboard's starts on the logins that have room",
+  () =>
+    Effect.gen(function* () {
+      yield* claudeLogins(["a", "b", "c", "d"]);
+      const shells = new Map<string, OrchestrationV2ThreadShell>();
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* operatorServices([], {
+        getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
       });
-    const items = (provider: string, from: number, to: number) =>
-      Array.from({ length: to - from + 1 }, (_, index) => ({
-        threadId: `${provider}-${from + index}`,
-        provider,
-        model: "test-model",
-        resetAt: null,
-      }));
-    const ids = (provider: string, from: number, to: number) =>
-      items(provider, from, to).map(({ threadId }) => threadId);
+      const post = (body: unknown) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request("http://t4.local/api/t4/resume-pace", {
+              method: "POST",
+              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              body: JSON.stringify(body),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+        });
+      const items = (provider: string, from: number, to: number) =>
+        Array.from({ length: to - from + 1 }, (_, index) => ({
+          threadId: `${provider}-${from + index}`,
+          provider,
+          model: "test-model",
+          resetAt: null,
+        }));
+      const ids = (provider: string, from: number, to: number) =>
+        items(provider, from, to).map(({ threadId }) => threadId);
 
-    expect((yield* post({ probe: true })).status).toBe(400);
-    const reading = { window: "seven_day", resetsAt: null };
-    expect(
-      yield* post({
-        provider: "claudeAgent",
-        weekly: [
-          { ...reading, key: "b", usedPercent: 92 },
-          { ...reading, key: "not-ours", usedPercent: 99 },
-        ],
-      }),
-    ).toEqual({ status: 200, body: { ok: true } });
+      expect((yield* post({ probe: true })).status).toBe(400);
+      const reading = { window: "seven_day", resetsAt: null };
+      expect(
+        yield* post({
+          provider: "claudeAgent",
+          weekly: [
+            { ...reading, key: "b", usedPercent: 92 },
+            { ...reading, key: "not-ours", usedPercent: 99 },
+          ],
+        }),
+      ).toEqual({ status: 200, body: { ok: true } });
 
-    const probe = yield* post({ items: items("claudeAgent", 1, 14), probe: true });
-    expect(probe.body).toEqual({
-      granted: ids("claudeAgent", 1, 1),
-      retryAfterMs: 1,
-      batch: 10,
-      gapMs: 300_000,
-    });
-    const rest = yield* post({ items: items("claudeAgent", 2, 14), probe: false });
-    expect(rest.body).toMatchObject({ granted: ids("claudeAgent", 2, 10), batch: 10 });
-    expect(rest.body.retryAfterMs).toBeGreaterThan(200_000);
-    expect(rest.body.retryAfterMs).toBeLessThanOrEqual(300_000);
-    expect((yield* post({ items: items("claudeAgent", 2, 3), probe: false })).body).toMatchObject({
-      granted: ids("claudeAgent", 2, 3),
-      retryAfterMs: null,
-    });
+      const probe = yield* post({ items: items("claudeAgent", 1, 14), probe: true });
+      expect(probe.body).toEqual({
+        granted: ids("claudeAgent", 1, 1),
+        retryAfterMs: 1,
+        batch: 10,
+        gapMs: 300_000,
+      });
+      const rest = yield* post({ items: items("claudeAgent", 2, 14), probe: false });
+      expect(rest.body).toMatchObject({ granted: ids("claudeAgent", 2, 10), batch: 10 });
+      expect(rest.body.retryAfterMs).toBeGreaterThan(200_000);
+      expect(rest.body.retryAfterMs).toBeLessThanOrEqual(300_000);
+      expect((yield* post({ items: items("claudeAgent", 2, 3), probe: false })).body).toMatchObject(
+        {
+          granted: ids("claudeAgent", 2, 3),
+          retryAfterMs: null,
+        },
+      );
 
-    // A refused probe marks its login, so the next probe goes to another one, until none is left.
-    resetResumePace();
-    const now = yield* Effect.sync(Date.now);
-    markClaudeAccountExhausted("a", now + 7_200_000, now);
-    const next = yield* post({ items: items("claudeAgent", 1, 2), probe: true });
-    expect(next.body).toMatchObject({ granted: ids("claudeAgent", 1, 1), batch: 9 });
-    for (const key of ["b", "c", "d"]) markClaudeAccountExhausted(key, now + 3_600_000, now);
-    const none = yield* post({ items: items("claudeAgent", 2, 2), probe: true });
-    expect(none.body).toMatchObject({ granted: [], batch: 0 });
-    expect(none.body.retryAfterMs).toBeGreaterThan(3_500_000);
+      // A refused probe marks its login, so the next probe goes to another one, until none is left.
+      resetResumePace();
+      const now = yield* Effect.sync(Date.now);
+      markClaudeAccountExhausted("a", now + 7_200_000, now);
+      const next = yield* post({ items: items("claudeAgent", 1, 2), probe: true });
+      expect(next.body).toMatchObject({ granted: ids("claudeAgent", 1, 1), batch: 9 });
+      for (const key of ["b", "c", "d"]) markClaudeAccountExhausted(key, now + 3_600_000, now);
+      const none = yield* post({ items: items("claudeAgent", 2, 2), probe: true });
+      expect(none.body).toMatchObject({ granted: [], batch: 0 });
+      expect(none.body.retryAfterMs).toBeGreaterThan(3_500_000);
 
-    // A provider with one login: T3 sees from the thread that its probe was refused.
-    const single = items("antigravity", 1, 3);
-    expect((yield* post({ items: single, probe: true })).body).toMatchObject({
-      granted: ids("antigravity", 1, 1),
-      batch: 3,
-    });
-    shells.set("antigravity-1", {
-      ...antigravityLimited("antigravity-1", "2099-01-01T00:00:00.000Z"),
-      latestRunCompletedAt: DateTime.makeUnsafe(FUTURE_EXHAUSTION_EPOCH_MS),
-    });
-    expect((yield* post({ items: single.slice(1), probe: true })).body).toMatchObject({
-      granted: [],
-      batch: 0,
-    });
-  }),
+      // A provider with one login: T3 sees from the thread that its probe was refused.
+      const single = items("antigravity", 1, 3);
+      expect((yield* post({ items: single, probe: true })).body).toMatchObject({
+        granted: ids("antigravity", 1, 1),
+        batch: 3,
+      });
+      shells.set("antigravity-1", {
+        ...antigravityLimited("antigravity-1", "2099-01-01T00:00:00.000Z"),
+        latestRunCompletedAt: DateTime.makeUnsafe(FUTURE_EXHAUSTION_EPOCH_MS),
+      });
+      expect((yield* post({ items: single.slice(1), probe: true })).body).toMatchObject({
+        granted: [],
+        batch: 0,
+      });
+    }),
 );
 
 it.effect(

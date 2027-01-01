@@ -1055,7 +1055,7 @@ describe("a limit stop that T3 saves late", () => {
             dispatch: () =>
               Clock.currentTimeMillis.pipe(
                 Effect.tap((at) => Effect.sync(() => resumes.push(minutesAfterEnd(at)))),
-                Effect.andThen(Effect.die("no provider runs in this test")),
+                Effect.as({ sequence: 1, storedEvents: [] }),
               ),
           }),
         ),
