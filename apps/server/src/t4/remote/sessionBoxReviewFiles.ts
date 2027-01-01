@@ -144,7 +144,7 @@ c=$?
 o=$(wc -c <"$d/o") e=$(wc -c <"$d/e")
 if [ $((o + e)) -gt ${MAX_COMPARISON_BYTES} ]; then echo "- 0 0"; else
   echo "$c $((o)) $((e))"
-  cat "$d/o" "$d/e"
+  cat "$d/o" "$d/e" || end 1
   [ "$c" = 0 ] && rm -rf "$d"
 fi`
 }

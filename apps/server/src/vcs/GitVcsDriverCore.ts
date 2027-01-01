@@ -262,6 +262,11 @@ const STATUS_UPSTREAM_REFRESH_ENV = Object.freeze({
   SSH_ASKPASS: "",
   SSH_ASKPASS_REQUIRE: "never",
 } satisfies NodeJS.ProcessEnv);
+/** t4 fork (AI-854): whether nobody waits for this work, so it may not start a Session Box. */
+const isBackgroundWork = Effect.gen(function* () {
+  return (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
+});
+
 const upstreamRefreshEnvironment = Effect.map(HostProcess.Environment, (environment) =>
   environment.T3CODE_GIT_PRESERVE_ASKPASS === "1"
     ? { ...STATUS_UPSTREAM_REFRESH_ENV, GIT_ASKPASS: environment.GIT_ASKPASS ?? "" }
@@ -1779,7 +1784,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const boxes = boxesOpt.value;
     const remoteBox = yield* boxes.getBoxForPath(input.cwd);
     if (remoteBox === null || remoteBox.state === "terminated") return null;
-    const isBackground = (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
+    const isBackground = yield* isBackgroundWork;
     if (isBackground) {
       // t4 fork (AI-854): never `ensureBoxReady`, which starts a box that is just stopping again.
       const target = boxes.targetForRunningBox(remoteBox);
@@ -3238,7 +3243,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     operation: string,
     cwd: string,
   ) {
-    const isBackground = (yield* GitVcsDriver.BackgroundGitWork) || (yield* VcsProcessBackground);
+    const isBackground = yield* isBackgroundWork;
     if (isBackground) {
       const box = yield* getNonRunningRemoteBox(cwd);
       if (box !== null) return cachedRemoteBranch(box);
@@ -7229,7 +7234,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const sessionBox = yield* SessionBoxGitReads.sessionBoxOfFolder(cwd);
     if (sessionBox !== null) {
       const prepared = yield* SessionBoxReviewFiles.prepareSessionBoxReviewIndex(
-        { ...sessionBox, cwd, isBackground: yield* GitVcsDriver.BackgroundGitWork },
+        { ...sessionBox, cwd, isBackground: yield* isBackgroundWork },
         {
           env: sessionBoxGitEnv(compare?.env ? { env: compare.env } : {}),
           untrackedPaths,
@@ -9349,7 +9354,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           {
             ...sessionBox,
             cwd: repositoryRoot,
-            isBackground: yield* GitVcsDriver.BackgroundGitWork,
+            isBackground: yield* isBackgroundWork,
           },
           {
             root: repositoryRoot,
