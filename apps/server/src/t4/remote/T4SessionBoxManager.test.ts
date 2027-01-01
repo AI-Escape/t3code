@@ -1876,6 +1876,117 @@ if (op === "launch") {
   );
 
   it.effect(
+    "stops a box after its last work, not after its idle agent closes, for every way an agent closes (AI-825)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-idle-agent",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-idle-agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const cwd = "/t3/worktrees/idle-agent";
+        NodeFS.mkdirSync(NodePath.join(agent.state.fsRoot, cwd), { recursive: true });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const working = new Set<string>();
+          const isThreadActive = (threadId: string) => Effect.sync(() => working.has(threadId));
+          mgr.setThreadActivityChecker(isThreadActive);
+          const at = (minutes: number) =>
+            DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS + minutes * 60_000));
+          const lastActiveAt = store
+            .getByBoxId("box-idle-agent")
+            .pipe(Effect.map((box) => box?.lastActiveAt));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-idle-agent",
+              threadId: "t-idle-agent",
+              worktreePath: cwd,
+              instanceId: "i-idle-agent",
+              privateIp: "172.31.2.60",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: at(0),
+              createdAt: at(0),
+              updatedAt: at(0),
+            }),
+          );
+          const ready = yield* mgr.ensureBoxReady("box-idle-agent");
+
+          const waitForInput = { command: "sh", args: ["-c", "echo ready; read line"], cwd };
+          const claude = mgr.spawnNodeChildProcess(ready, { ...waitForInput, cgroup: "ai-cli" });
+          yield* Effect.promise(() => new Promise((resolve) => claude.once("spawn", resolve)));
+          const codexScope = yield* Scope.make();
+          yield* mgr
+            .spawnEffectHandle(ready, { ...waitForInput, cgroup: "ai-cli" })
+            .pipe(Scope.provide(codexScope));
+          const antigravityScope = yield* Scope.make();
+          const antigravity = yield* mgr
+            .spawnEffectHandle(ready, { ...waitForInput, cgroup: "ai-cli" })
+            .pipe(Scope.provide(antigravityScope));
+
+          // A long command of T3's own that ends by itself counts when it ends.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const command = yield* mgr.spawnEffectHandle(ready, {
+                ...waitForInput,
+                cgroup: "work",
+              });
+              yield* TestClock.adjust("5 minutes");
+              yield* Stream.run(Stream.make(Buffer.from("done\n")), command.stdin);
+              expect(yield* command.exitCode).toBe(0);
+            }),
+          );
+          expect(yield* lastActiveAt).toBe(at(5));
+
+          // A turn that runs 25 minutes, then one on a child thread that shares the box.
+          working.add("t-idle-agent");
+          yield* TestClock.adjust("25 minutes");
+          yield* mgr.markWorkingBoxes(isThreadActive);
+          expect(yield* lastActiveAt).toBe(at(30));
+          working.clear();
+          yield* mgr.attachThreadToWorktree({ threadId: "t-idle-agent-child", worktreePath: cwd });
+          working.add("t-idle-agent-child");
+          yield* TestClock.adjust("10 minutes");
+          yield* mgr.markWorkingBoxes(isThreadActive);
+          expect(yield* lastActiveAt).toBe(at(40));
+          working.clear();
+
+          // The agents close early, as after a stop: the box still gets its idle time.
+          yield* TestClock.adjust("1 minute");
+          const claudeClosed = new Promise((resolve) => claude.once("close", resolve));
+          claude.stdin.end();
+          yield* Effect.promise(() => claudeClosed);
+          expect(yield* lastActiveAt).toBe(at(40));
+          yield* Scope.close(codexScope, Exit.void);
+          expect(yield* lastActiveAt).toBe(at(40));
+          yield* antigravity.kill();
+          yield* Effect.exit(antigravity.exitCode);
+          yield* Scope.close(antigravityScope, Exit.void);
+          expect(yield* lastActiveAt).toBe(at(40));
+          expect((yield* mgr.reap()).stopped).toEqual([]);
+
+          yield* TestClock.adjust("9 minutes");
+          yield* mgr.markWorkingBoxes(isThreadActive);
+          expect((yield* mgr.reap()).stopped).toEqual(["box-idle-agent"]);
+        }).pipe(Effect.provide(buildManagerLayer(f)));
+      }),
+  );
+
+  it.effect(
     "waits for kernel flock on reservations.lock before leasing preview ports and preserves the lock file",
     () =>
       Effect.gen(function* () {
@@ -2729,7 +2840,7 @@ if (op === "launch") {
             command: "sh",
             args: ["-c", "echo ready; cat >/dev/null"],
             cwd: "/t3/worktrees/ondone-term",
-            cgroup: "ai-cli",
+            cgroup: "work",
           });
           yield* Effect.promise(
             () =>
@@ -2789,7 +2900,7 @@ if (op === "launch") {
             command: "sh",
             args: ["-c", "echo ready; cat >/dev/null"],
             cwd: "/t3/worktrees/ondone-hib",
-            cgroup: "ai-cli",
+            cgroup: "work",
           });
           yield* Effect.promise(
             () =>

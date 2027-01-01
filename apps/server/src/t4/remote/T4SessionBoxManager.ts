@@ -3704,6 +3704,10 @@ export class T4SessionBoxManager extends Context.Service<
     /** Builds transport target for an already-running box without waking it. */
     readonly targetForRunningBox: (box: T4SessionBoxRow) => SessionBoxTarget | null;
     readonly touchActivity: (boxId: string) => Effect.Effect<void>;
+    /** Marks every running box active now whose own or attached thread is working. */
+    readonly markWorkingBoxes: (
+      isThreadActive: (threadId: string) => Effect.Effect<boolean>,
+    ) => Effect.Effect<void>;
     readonly setSessionMetadata: (
       threadId: string,
       meta: SessionBoxProviderMetadata,
@@ -6361,6 +6365,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
     }
     return false;
+  });
+
+  const markWorkingBoxes: T4SessionBoxManager["Service"]["markWorkingBoxes"] = Effect.fn(
+    "T4SessionBoxManager.markWorkingBoxes",
+  )(function* (isThreadActive) {
+    for (const box of yield* listBoxes()) {
+      if (box.state !== "running") continue;
+      if (yield* isAnyBoxThreadActive(box, isThreadActive)) yield* touchActivity(box.boxId);
+    }
   });
 
   const exportAndVerifySnapshot = Effect.fn("T4SessionBoxManager.exportAndVerifySnapshot")(
@@ -14263,6 +14276,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       },
     );
 
+  // AI-825: T3 closes an idle agent, so an agent's end is not work. markWorkingBoxes sees its work.
+  const endCountsAsActivity = (req: RemoteProcSpawnRequest) => req.cgroup !== "ai-cli";
+
   const spawnNodeChildProcess: T4SessionBoxManager["Service"]["spawnNodeChildProcess"] = (
     ready,
     req,
@@ -14277,7 +14293,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (cleaned) return;
       cleaned = true;
       release();
-      touchActivityFireAndForget(boxId);
+      if (endCountsAsActivity(req)) touchActivityFireAndForget(boxId);
     };
     let child: ReturnType<typeof spawnRemoteNodeChildProcess>;
     try {
@@ -14317,7 +14333,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (released) return Effect.void;
       released = true;
       release();
-      return shouldTouch ? touchActivity(boxId) : Effect.void;
+      return shouldTouch && endCountsAsActivity(req) ? touchActivity(boxId) : Effect.void;
     });
 
     const handle = yield* spawnRemoteEffectHandle(
@@ -14433,6 +14449,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     ensureBoxReady,
     targetForRunningBox,
     touchActivity,
+    markWorkingBoxes,
     setSessionMetadata,
     setThreadActivityChecker,
     updateCachedGitStatus,
