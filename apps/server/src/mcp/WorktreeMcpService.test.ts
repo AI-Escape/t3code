@@ -57,6 +57,7 @@ const environmentId = EnvironmentId.make("environment-worktree-test");
 const threadId = ThreadId.make("thread-worktree-test");
 const projectId = ProjectId.make("project-worktree-test");
 const workspaceRoot = "/repo/project";
+const seededRunId = RunId.make(`run:thread:${threadId}:ordinal:1`);
 const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
 const claudeDriver = ProviderDriverKind.make("claudeAgent");
 const claudeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
@@ -95,6 +96,7 @@ interface HarnessOptions {
   readonly dispatchCause?: unknown;
   readonly dispatchInterrupts?: boolean;
   readonly dispatchGate?: Effect.Effect<void>;
+  readonly onDispatched?: Effect.Effect<void>;
   readonly existingBranchWorktreePath?: string | null;
   readonly worktreeBaseMissing?: boolean;
 }
@@ -302,7 +304,9 @@ const makeHarness = (options: HarnessOptions = {}) => {
                           cause: options.dispatchCause,
                         }),
                       )
-                    : real.dispatch(command),
+                    : real
+                        .dispatch(command)
+                        .pipe(Effect.tap(() => options.onDispatched ?? Effect.void)),
             ),
           ),
       }),
@@ -360,7 +364,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     Layer.provide(layerWrappedGit),
     Layer.provide(layerWrappedSetupRunner),
     Layer.provide(layerVcsBroadcaster),
-    Layer.provide(layerSupport),
+    Layer.provideMerge(layerSupport),
   );
 
   return {
@@ -371,6 +375,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     fetchWorktreeBaseCommit,
     createWorktree,
     removeWorktree,
+    deleteLocalBranch,
     runForThread,
   };
 };
@@ -429,7 +434,11 @@ describe("t3_worktree_handoff", () => {
         expect.objectContaining({
           type: "thread.metadata.update",
           worktreePath: "/worktrees/project/feature/continue",
-          continuation: expect.objectContaining({ text: "Keep going." }),
+          // No run is active for a background helper, so the thread's last one asked.
+          continuation: expect.objectContaining({
+            text: "Keep going.",
+            requestedByRunId: seededRunId,
+          }),
         }),
       );
     });
@@ -683,6 +692,116 @@ describe("t3_worktree_handoff", () => {
         expect(yield* progress).toContain("The disk is full.");
         expect(yield* handoff).toMatchObject({ worktreePath: "/worktrees/project/feature/slow" });
         expect(yield* progress).toBeUndefined();
+      }).pipe(Effect.provide([harness.layer, Logger.layer([failures])]));
+    }),
+  );
+
+  // The user stops the asking run after the 90 second answer, while Git still works.
+  const stoppedWhileMade = Effect.fnUntraced(function* (input: {
+    readonly harness: ReturnType<typeof makeHarness>;
+    readonly reached: Deferred.Deferred<void>;
+    readonly activeRunId: RunId | null;
+  }) {
+    const service = yield* WorktreeMcpService.WorktreeMcpService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const fiber = yield* service
+      .handoff(
+        input.harness.scope,
+        { branch: "feature/slow", continuationPrompt: "Keep going." },
+        input.activeRunId,
+      )
+      .pipe(Effect.exit, Effect.forkChild);
+    yield* Deferred.await(input.reached);
+    yield* TestClock.adjust("90 seconds");
+    expectTypedFailure(yield* Fiber.join(fiber), { code: "handoff_in_progress" });
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop:worktree"),
+      threadId,
+    });
+    return { service, orchestrator };
+  });
+  const slowWorktree = (reached: Deferred.Deferred<void>, gate: Deferred.Deferred<void>) => ({
+    createWorktree: () =>
+      Deferred.succeed(reached, undefined).pipe(
+        Effect.andThen(Deferred.await(gate)),
+        Effect.as({
+          worktree: { path: "/worktrees/project/feature/slow", refName: "feature/slow" },
+        }),
+      ),
+  });
+
+  it.effect("keeps a thread stopped while its slow worktree was made (AI-874)", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const moved = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        git: slowWorktree(reached, gate),
+        onDispatched: Deferred.succeed(moved, undefined),
+      });
+      yield* Effect.gen(function* () {
+        const { orchestrator } = yield* stoppedWhileMade({
+          harness,
+          reached,
+          activeRunId: seededRunId,
+        });
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(moved);
+        const { thread, runs, messages } = yield* orchestrator.getThreadProjection(threadId);
+        expect(thread.worktreePath).toBe("/worktrees/project/feature/slow");
+        expect(runs.map((run) => run.status)).toEqual(["interrupted"]);
+        expect(messages.map((message) => message.text)).toEqual(["Move to a worktree."]);
+        expect(harness.removeWorktree).not.toHaveBeenCalled();
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("removes a slow worktree when a new run took the thread over (AI-874)", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const ended = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        git: slowWorktree(reached, gate),
+        onDispatched: Deferred.succeed(ended, undefined),
+      });
+      const failures = Logger.make(({ message }) => {
+        if (String(message).includes("failed after its call was answered")) {
+          Deferred.doneUnsafe(ended, Exit.void);
+        }
+      });
+      yield* Effect.gen(function* () {
+        const { service, orchestrator } = yield* stoppedWhileMade({
+          harness,
+          reached,
+          activeRunId: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:worktree"),
+          threadId,
+          messageId: MessageId.make("msg:worktree:new"),
+          text: "Do something else.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(ended);
+        expect(harness.removeWorktree).toHaveBeenCalledWith(
+          expect.objectContaining({ path: "/worktrees/project/feature/slow" }),
+        );
+        expect(harness.deleteLocalBranch).toHaveBeenCalledWith(
+          expect.objectContaining({ refName: "feature/slow" }),
+        );
+        const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+        expect(thread.worktreePath).toBeNull();
+        expect(runs.map((run) => run.status)).toEqual(["interrupted", "starting"]);
+        expect((yield* service.status(harness.scope)).handoff).toMatch(
+          /call t3_worktree_handoff again: .*Another run took over.*nothing was moved or sent/,
+        );
       }).pipe(Effect.provide([harness.layer, Logger.layer([failures])]));
     }),
   );
