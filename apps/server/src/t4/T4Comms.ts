@@ -160,6 +160,8 @@ export const sweep = Effect.gen(function* () {
       text = missedNote(overdue);
       nudge = { missedNudgedAt: now };
     } else continue;
+    // Before it goes out: a digest opened meanwhile starts with no nudge.
+    yield* noteNudge(thread.id, nudge);
     yield* delivery
       .deliver({
         target: thread,
@@ -169,7 +171,6 @@ export const sweep = Effect.gen(function* () {
         creationSource: "server",
       })
       .pipe(Effect.ignore);
-    yield* noteNudge(thread.id, nudge);
     yield* Effect.logInfo("t4: comms role nudged", { threadId: shortId(thread.id) });
   }
 }).pipe(Effect.ignoreCause({ log: true }));

@@ -109,10 +109,12 @@ const takeDue = Effect.fn("t4.fyiDigest.takeDue")(function* (
   if (last !== undefined && now - last < FYI_WINDOW_MS) return undefined;
   const items = yield* readItems(store, queueKey(pair.from, pair.to));
   yield* writeItems(store, queueKey(pair.from, pair.to), []);
+  // The queue is already empty: failing here would lose its messages, and a pair left on the list
+  // only costs the next sweep a look.
   yield* writePairs(
     store,
     (yield* readPairs(store)).filter((p) => p.from !== pair.from || p.to !== pair.to),
-  );
+  ).pipe(Effect.ignore);
   return items;
 }, pairsLock.withPermit);
 
