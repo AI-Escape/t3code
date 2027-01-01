@@ -3333,7 +3333,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // A cached layout outlives a removed cwd, which must still read as a missing cwd.
     if (
       !needsCurrentBranch &&
-      !(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true)))
+      !(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true))) &&
+      // t4 fork (AI-855): this machine never has a Session Box's folder, and its views came back empty.
+      !(yield* SessionBoxGitReads.isOnSessionBox(cwd))
     ) {
       return null;
     }
