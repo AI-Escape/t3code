@@ -21,7 +21,7 @@ import {
   type SessionBoxTarget,
 } from "./RemoteProcessTransport.ts";
 
-export const REMOTE_PRIVATE_ROOT = "/home/max/private";
+const REMOTE_PRIVATE_ROOT = "/home/max/private";
 /** Reason returned when a pull stops early because a thread needs the box. */
 export const PRIVATE_PULL_YIELDED = "box_needed";
 
@@ -340,7 +340,7 @@ export function writePrivateFileSync(
   }
 }
 
-export function inspectLocalPrivateFileSync(
+function inspectLocalPrivateFileSync(
   homeDir: string,
   normRel: string,
 ):
