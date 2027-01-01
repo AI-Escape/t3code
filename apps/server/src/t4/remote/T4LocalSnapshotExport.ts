@@ -1369,9 +1369,11 @@ async function stageCheckpointBundle(input: {
 }): Promise<{ readonly sizeBytes: number; readonly leftBehind: string | null }> {
   if (input.refPrefixes.length === 0) return { sizeBytes: 0, leftBehind: null };
   const bundlePath = NodePath.join(input.gitStageDir, "checkpoints.bundle");
+  const deadline = performance.now() + CHECKPOINT_BUNDLE_TIMEOUT_MS;
   const git = (args: ReadonlyArray<string>) =>
     execFileBuffer("git", ["-C", input.worktreeReal, ...args], {
-      timeoutMs: CHECKPOINT_BUNDLE_TIMEOUT_MS,
+      // Zero would mean no limit.
+      timeoutMs: Math.max(1, Math.ceil(deadline - performance.now())),
       env: buildGitEnv(),
     });
   const discard = (leftBehind: string) => {
