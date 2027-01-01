@@ -339,6 +339,12 @@ server, so every capture failed with "not a git repository".
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
 
+## How T3 stops (AI-834)
+
+A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:
+keep only the write that must finish in there, never the wait for a box, a lock or a turn before it.
+Each stop adds one line with the time per step to `<userdata>/logs/stop-times.log`.
+
 ## Idle stop of a Session Box (AI-839)
 
 T3 stops a box 10 minutes after its thread goes quiet, and sees only the processes it started. So it

@@ -479,7 +479,7 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         const started = Promise.withResolvers<void>();
         const slowDisk = Promise.withResolvers<void>();
         const rename = NodeFS.promises.rename;
-        yield* Effect.acquireRelease(
+        const renames = yield* Effect.acquireRelease(
           Effect.sync(() =>
             vi.spyOn(NodeFS.promises, "rename").mockImplementationOnce(async (from, to) => {
               started.resolve();
@@ -493,7 +493,12 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           store.updateBox("box-1", { state: "hibernated", updatedAt: now }),
         );
         yield* Effect.promise(() => started.promise);
+        // A box that is only used waits for no file, or a server that stops waits for them all (AI-834).
+        yield* store.updateBox("box-1", { lastActiveAt: now, updatedAt: now });
         const newer = yield* Effect.forkChild(store.deleteBox("box-0"));
+        const queued = yield* Effect.forEach(Array.from({ length: 20 }), () =>
+          Effect.forkChild(store.syncActiveIndex()),
+        );
         // Room for the newer write to land first if nothing orders the two.
         yield* Effect.promise(
           // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- turns of the event loop for real file I/O; nothing is timed
@@ -502,7 +507,10 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
         slowDisk.resolve();
         yield* Fiber.join(older);
         yield* Fiber.join(newer);
+        yield* Effect.forEach(queued, Fiber.join);
         expect(NodeFS.readFileSync(f.activeIndexPath, "utf8")).not.toContain("box-0");
+        // Everyone who queued behind the slow write shares the next one.
+        expect(renames).toHaveBeenCalledTimes(2);
       }).pipe(
         Effect.provide(
           T4SessionBoxStore.layerWithOptions({ activeIndexPath: f.activeIndexPath }).pipe(

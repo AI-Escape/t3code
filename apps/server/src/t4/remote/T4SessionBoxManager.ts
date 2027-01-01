@@ -77,7 +77,7 @@ import {
   normalizeSafeArtifactRelPath,
 } from "./sessionBoxArtifactRules.ts";
 import { sendChangedFolders, type SessionBoxFolderBundle } from "./sessionBoxDefaultsSync.ts";
-import { inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
+import { copyForRequest, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
   artifactsSafeToUnpack,
@@ -6133,13 +6133,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: "artifact path escapes ~/artifacts",
       });
     }
-    yield* Effect.tryPromise({
-      try: () =>
-        inFileTurn(destPath, async () => {
-          const st = await NodeFS.promises.lstat(destPath).catch(() => null);
-          if (st?.isFile() && (await hasSameContent(destPath, st.size, bytes, actualSha))) return;
-          await writeFileAtomically(destPath, bytes);
-        }),
+    yield* copyForRequest({
+      try: (signal) =>
+        inFileTurn(
+          destPath,
+          async () => {
+            const st = await NodeFS.promises.lstat(destPath).catch(() => null);
+            if (st?.isFile() && (await hasSameContent(destPath, st.size, bytes, actualSha))) return;
+            await writeFileAtomically(destPath, bytes);
+          },
+          signal,
+        ),
       catch: (cause) =>
         new T4SessionBoxError({
           operation: "artifact-sync-write",
@@ -6147,7 +6151,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           reason: "failed writing artifact file",
           cause,
         }),
-    }).pipe(Effect.uninterruptible);
+    });
     return { ok: true, path: destPath, size: bytes.byteLength } as const;
   });
 
@@ -6184,12 +6188,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`,
       });
     }
-    const outcome = yield* Effect.promise(() =>
-      writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, bytes, actualSha, {
-        mode: input.mode,
-        mtimeMs: input.mtimeMs,
-      }),
-    ).pipe(Effect.uninterruptible);
+    const outcome = yield* copyForRequest({
+      try: (signal) =>
+        writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, bytes, actualSha, {
+          mode: input.mode,
+          mtimeMs: input.mtimeMs,
+          signal,
+        }),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "private-sync-write",
+          boxId: input.boxId,
+          reason: "failed writing private file",
+          cause,
+        }),
+    });
     if (!outcome.ok) {
       return yield* new T4SessionBoxError({
         operation: outcome.kind === "validation" ? "private-sync" : "private-sync-write",
