@@ -86,6 +86,10 @@ export const effortOf = (selection: ModelSelection): string | null => {
 export const describeModel = (name: string, effort: string | null): string =>
   effort === null ? name : `${name}, ${effort}`;
 
+/** The card's option for `model`; also how an answer that picked it begins. */
+export const switchLabel = (model: RmModel): string =>
+  `Switch to ${describeModel(model.name, effortOf(model.selection))}`;
+
 const effortDescriptor = (model: ServerProviderModel) =>
   model.capabilities?.optionDescriptors?.find(
     (descriptor) => descriptor.type === "select" && EFFORT_OPTION_IDS.has(descriptor.id),

@@ -5,7 +5,14 @@
  */
 import type { ModelSelection } from "@t3tools/contracts";
 
-import { describeModel, effortOf, type RmModel, type RmModels, withEffort } from "./rmModels.ts";
+import {
+  describeModel,
+  effortOf,
+  type RmModel,
+  type RmModels,
+  switchLabel,
+  withEffort,
+} from "./rmModels.ts";
 
 export interface RmModelPick {
   readonly model: RmModel;
@@ -59,14 +66,15 @@ const sentencePattern = (families: ReadonlyArray<string>) =>
       String.raw`(?:[\s-]*(?<after>${VERSION}))?`,
       String.raw`(?:\s*[,·:(-]?\s*(?:(?:at|with|on)\s+)?(?<effort>${EFFORT})(?:\s+(?:effort|reasoning))?\)?)?`,
       String.raw`(?:\s+on\s+(?<on>${BRAND}))?`,
-      String.raw`(?:,?\s+(?:please|now|right now|right away|instead|for now|thanks|thank you))*\s*[.!]*$`,
+      String.raw`(?:,?\s+(?:please|now|right now|right away|instead|for now|pls|thanks|thank you))*\s*[.!]*$`,
     ].join(""),
     "i",
   );
 
-/** A sentence beside the command that takes it back, limits it or attaches a condition to it. */
+/** A sentence beside a typed command that can take it back or attach a condition to it. */
 const TAKES_BACK =
-  /^(?:but|only|unless|if|when|once|after|until|not|never ?mind|actually|wait|hold on|cancel|or|maybe)\b|\b(?:switch|switching|switched|change (?:the |its )?model)\b/i;
+  /^(?:but|only (?:if|when|once|after|for)|unless|if|when|once|after|until|not|never ?mind|actually|wait|hold on|cancel|or|maybe)\b/i;
+const MENTIONS_SWITCH = /\b(?:switch|switching|switched|change (?:the |its )?model)\b/i;
 
 /** How the dashboard sends "Ask first": a question to the release manager, never a command. */
 const ASKS_FIRST = /^Before I answer your question, I need more context:/m;
@@ -142,7 +150,8 @@ const resolve = (
 
 /**
  * `text` is the answer without the card's own Wait or Retry option; `picked` is the model chosen in
- * the dashboard's Model list. The same model from both is one choice.
+ * the dashboard's Model list. The same model from both is one choice. A picked model stands whatever
+ * the note below it says, as a note can name models or begin with "If".
  */
 export const readRmModelAnswer = (input: {
   readonly text: string;
@@ -156,9 +165,12 @@ export const readRmModelAnswer = (input: {
   const pattern = sentencePattern(families);
   const namesModel = new RegExp(String.raw`\b(?:${families.join("|")})\b|\bgpt-?\s?\d`, "i");
 
-  const readable = ASKS_FIRST.test(input.text)
+  const [firstLine = "", ...below] = input.text.replace(/\r\n?/g, "\n").split("\n");
+  const option = models.all.find((model) => switchLabel(model) === firstLine.trim());
+  const text = option === undefined ? input.text : below.join("\n").trim();
+  const readable = ASKS_FIRST.test(text)
     ? ""
-    : withoutQuotes(input.text.replace(/\r\n?/g, "\n").replaceAll("’", "'"));
+    : withoutQuotes(text.replace(/\r\n?/g, "\n").replaceAll("’", "'"));
   const commands: Array<NonNullable<RegExpExecArray["groups"]>> = [];
   const rest: Array<string> = [];
   let introducesQuote = false;
@@ -169,9 +181,11 @@ export const readRmModelAnswer = (input: {
     introducesQuote = sentence.endsWith(":");
   }
   const unclear =
-    rest.some((sentence) => TAKES_BACK.test(sentence) || namesModel.test(sentence)) ||
-    // A mark that is left over opened a quote which never closed.
-    (commands.length > 0 && /["“”„«»`]/.test(readable));
+    rest.some((sentence) => MENTIONS_SWITCH.test(sentence) || namesModel.test(sentence)) ||
+    (commands.length > 0 &&
+      (rest.some((sentence) => TAKES_BACK.test(sentence)) ||
+        // A mark that is left over opened a quote which never closed.
+        /["“”„«»`]/.test(readable)));
 
   const wanted: Array<Wanted> = [];
   let refused: string | undefined;
@@ -181,6 +195,9 @@ export const readRmModelAnswer = (input: {
     if (model === undefined) refused = `${slug} is not a model this release manager can run on.`;
     else wanted.push({ model, effort: effort || undefined });
   }
+  if (option !== undefined) {
+    wanted.push({ model: option, effort: effortOf(option.selection) ?? undefined });
+  }
   if (!unclear) {
     for (const groups of commands) {
       const resolved = resolve(models, groups);
@@ -188,9 +205,7 @@ export const readRmModelAnswer = (input: {
       else wanted.push(resolved);
     }
   }
-  const note = (
-    unclear ? input.text : noteWithout(input.text, pattern, commands.length > 0)
-  ).trim();
+  const note = (unclear ? text : noteWithout(text, pattern, commands.length > 0)).trim();
   if (refused !== undefined) return { kind: "refused", reason: refused, note };
   if (wanted.length === 0) return { kind: unclear ? "unclear" : "none", note };
 

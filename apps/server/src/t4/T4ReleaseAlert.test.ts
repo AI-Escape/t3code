@@ -921,7 +921,10 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         "GPT-6.2 Sol is used up until 1:46 PM PT. Nothing was switched.",
       );
       yield* keepsOpen({ answers: { "question-1": `${wait}\n\nShip #7147 first.` } }, "saved");
-      yield* keepsOpen({ answer: "Should we switch to Fable?" }, "did not clearly name one model");
+      yield* keepsOpen(
+        { answer: "Should we switch to Fable?" },
+        "not clearly a switch to one model",
+      );
       codexUsed = 20;
       const staleId = String(first?.requestId);
       expect(yield* answer({ requestId: staleId, answer: "Switch to Fable 5.2, high" })).toEqual(
@@ -999,6 +1002,33 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         options: [{ id: "effort", value: "medium" }],
       });
       expect(h.delivered.at(-1)?.text).toContain("Fable 5.2, medium");
+
+      // After an error the old model could run, but nobody asked for it.
+      h.delivered.length = 0;
+      h.setRm({
+        ...stoppedOnOpus(RESET_ISO),
+        lastErrorClass: "provider_error",
+        usageLimitResetAt: null,
+      });
+      yield* sweep;
+      yield* TestClock.adjust(15 * MIN);
+      yield* sweep;
+      requestId = String((yield* card)?.requestId);
+      yield* keepsOpen(
+        { answers: { "question-1": "Retry now (Recommended)\n\nCan you switch to Fable?" } },
+        "not clearly a switch to one model",
+      );
+      yield* sweep;
+      expect(h.delivered).toEqual([]);
+      const pickedWithNote = {
+        requestId,
+        answer: "Switch to Fable 5.2, high\n\nShip #7146 first. If it fails, tell me.",
+        submissionId: nextSubmission(),
+      };
+      expect(yield* answer(pickedWithNote)).toEqual(ok);
+      expect(h.delivered.map(({ text }) => text)).toEqual([
+        expect.stringMatching(/switched to Fable 5\.2, high[^]*If it fails, tell me\.[^]*Can you/),
+      ]);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -1035,7 +1065,12 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         ["Switch to Opus 4.1", "refused", ""],
         ["Switch to sol, max", "refused", ""],
         ["Switch to sol. Switch to astra.", "refused", ""],
-        ["Ship #12 first", "none", "Ship #12 first"],
+        ["Switch to sol\nOnly ship #12.", sol, "Only ship #12."],
+        ...["If #12 fails, tell me.", "Ship the Opus pricing switch last."].map(
+          (below) => [`Switch to Fable 5.2, high\n\n${below}`, "Fable 5.2, high", below] as const,
+        ),
+        ["Switch to Fable 5.2, high\n\nSwitch to sol", "refused", ""],
+        ["If #12 fails, tell me.", "none", "If #12 fails, tell me."],
         [askFirst, "none", askFirst],
         ...[
           "Don't switch to sol",

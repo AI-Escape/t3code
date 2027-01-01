@@ -2981,7 +2981,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
-      /** A card answer is about to start: only a goal command still goes before it. */
+      /** A card answer is about to start: only a goal command or an older answer goes before it. */
       readonly beforeCardAnswer?: boolean;
     },
   ) {
@@ -3089,7 +3089,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (
         options?.beforeCardAnswer === true &&
-        (queuedMessage === undefined || parseGoalCommand(queuedMessage) === null)
+        (queuedMessage === undefined ||
+          (parseGoalCommand(queuedMessage) === null && !carriesCardAnswer(queuedMessage.id)))
       ) {
         return;
       }

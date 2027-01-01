@@ -451,10 +451,13 @@ of the 29 waiting messages named that model themselves, and moving the thread al
   A note read one turn later comes after the release it was meant to hold.
 - **The same holds when the limit resets.** T3 resumes the thread seconds later, long before a sweep, so
   the saved note goes out as that resume. A message from another thread can come first and brings the
-  note along. The note can then arrive twice: nobody knows yet whether that turn will run.
+  note along. The note can then arrive more than once: nobody knows yet whether that turn will run.
+- **After an error only an answer starts it again.** T3 does not resume that stop, and a sweep that sent
+  a saved note would restart the old model while the question still asks which one to use.
 - **It is saved before it is sent.** After a crash in between, the sweep sends it again under its key.
-- **A switch nobody asked for is worse than asking again.** Only a sentence that is nothing but the
-  command counts. Anything else stays a note, and the same question stays open under a new request id.
+- **A switch nobody asked for is worse than asking again.** A picked option stands, whatever the note
+  below it says. Of typed text only a sentence that is nothing but the command counts. Anything else
+  stays a note, and the same question stays open under a new request id.
   The dashboard then shows the reason, and a late answer to the old one changes nothing.
 - **The card lists only models with known quota; a typed name may also be unknown.** What T3 reports for
   Gemini has no quota, because t4's clients do not give it the Google login, so the dashboard's own

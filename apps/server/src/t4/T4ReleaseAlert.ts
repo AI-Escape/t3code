@@ -36,6 +36,7 @@ import {
   modelName,
   type RmCapacity,
   type RmModels,
+  switchLabel,
 } from "./rmModels.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import type * as T4Ledger from "./T4Ledger.ts";
@@ -455,9 +456,6 @@ const stoppedLabelOf = (models: RmModels, rm: Shell, state: BlockedReleaseManage
 const wasSwitched = (rm: Shell, state: BlockedReleaseManagerState): boolean =>
   rm.providerInstanceId !== state.providerInstanceId || rm.modelSelection.model !== state.model;
 
-const switchLabel = (model: RmModels["offered"][number]): string =>
-  `Switch to ${describeModel(model.name, effortOf(model.selection))}`;
-
 const buildAlertCardContent = (input: {
   readonly rm: Shell;
   readonly state: BlockedReleaseManagerState;
@@ -824,6 +822,8 @@ export const deliverHeldNotes = Effect.fn("t4.T4ReleaseAlert.deliverHeldNotes")(
     if (rm === null || rm.deletedAt !== null || isRetired(rm) || isShortRunningBlip(rm, now))
       continue;
     if (!isReleaseManagerHealthy(rm, now)) {
+      // After an error only an answer starts it again, and that answer brings the notes along.
+      if (state.outgoing === null && rm.lastErrorClass !== "usage_limit") continue;
       const models = yield* loadRmModels({ projectId: rm.projectId, current: state.model });
       if (cannotRun(models, rm, now)) continue;
     }
@@ -995,6 +995,13 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
   }
 
   const wasSwitchedBefore = wasSwitched(thread, state);
+  // Whatever the quota: on an error stop the old model would take it for an instruction.
+  if (answer.kind === "unclear" && !wasSwitchedBefore) {
+    return yield* askAgain(
+      "Nothing was switched, because your answer was not clearly a switch to one model. It is saved as a note for the release manager.",
+      answer.note,
+    );
+  }
   const selection =
     answer.kind === "pick"
       ? answer.pick.selection
@@ -1015,9 +1022,7 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
     }
     if (cannotRun(models, thread, now)) {
       return yield* askAgain(
-        answer.kind === "unclear"
-          ? "Nothing was switched, because your answer did not clearly name one model. It is saved as a note for the release manager."
-          : "Your note is saved. The release manager gets it as soon as it can run.",
+        "Your note is saved. The release manager gets it as soon as it can run.",
         answer.note,
       );
     }
