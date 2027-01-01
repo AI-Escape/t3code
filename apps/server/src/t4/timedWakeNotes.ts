@@ -129,7 +129,7 @@ export const timedWakeTurnNote = Effect.fn("t4.timedWakeNotes.turn")(function* (
       continue;
     const history = yield* readTimedWakeHistory(sql, wake, run.id);
     if (timedWakeDone(history, wake.dueAt)) continue;
-    const started = timedWakeStarted(history);
+    const started = timedWakeStarted(history, wake.dueAt);
     if (!started && now <= wake.dueAt + TIMED_WAKE_GRACE_MS) continue;
     // Once the user wrote here, they decide in the conversation, and the question is closed.
     if (wake.askedAt !== null && (yield* userWroteSince(sql, threadId, wake.askedAt, message.id)))

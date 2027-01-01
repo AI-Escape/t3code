@@ -19,6 +19,7 @@ import {
   readTimedWakeHistory,
   readTimedWakes,
   type TimedWake,
+  timedWakeDone,
   timedWakeStarted,
   wakeStep,
 } from "./timedWakes.ts";
@@ -34,7 +35,10 @@ const requestIdOf = (wake: AskedWake): string => `${REQUEST_PREFIX}${wake.askedA
 
 type AskedWake = TimedWake & { readonly askedAt: number };
 
-/** The open questions, of every thread or of one. Words of the user in the thread settle one. */
+/**
+ * The open questions, of every thread or of one. Words of the user in the thread settle one, and so
+ * does a resumed turn that checked how far a begun step got.
+ */
 const readAsked = Effect.fn("t4.T4TimedWakeCards.readAsked")(function* (
   sql: SqlClient.SqlClient,
   threadId?: string,
@@ -44,7 +48,10 @@ const readAsked = Effect.fn("t4.T4TimedWakeCards.readAsked")(function* (
       wake.askedAt !== null && (threadId === undefined || wake.threadId === threadId),
   );
   return yield* Effect.filter(asked, (wake) =>
-    Effect.map(userWroteSince(sql, wake.threadId, wake.askedAt), (wrote) => !wrote),
+    Effect.gen(function* () {
+      if (yield* userWroteSince(sql, wake.threadId, wake.askedAt)) return false;
+      return !timedWakeDone(yield* readTimedWakeHistory(sql, wake), wake.dueAt);
+    }),
   );
 });
 
@@ -89,7 +96,7 @@ const contentOf = Effect.fn("t4.T4TimedWakeCards.content")(function* (
   wake: AskedWake,
   now: number,
 ) {
-  const started = timedWakeStarted(yield* readTimedWakeHistory(sql, wake));
+  const started = timedWakeStarted(yield* readTimedWakeHistory(sql, wake), wake.dueAt);
   const at = formatPacificTime(wake.dueAt, now) ?? "its time";
   const title = wakeStep(wake.title).replace(/[.!?]?$/, "");
   const step = wakeStep(wake.prompt).trim();

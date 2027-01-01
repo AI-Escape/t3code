@@ -271,25 +271,37 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
   return { sent: true, runs } satisfies TimedWakeHistory;
 });
 
+const beganInTime = (run: TimedWakeRun, dueAt: number): boolean =>
+  run.startedAt !== null && run.startedAt <= dueAt + TIMED_WAKE_GRACE_MS;
+
+/** The runs from the first one on that may have begun the step. A later turn was told not to. */
+const runsSinceStart = (history: TimedWakeHistory, dueAt: number): ReadonlyArray<TimedWakeRun> => {
+  const first = history.runs.findIndex(
+    (run) => run.acted && (run.carriesWake || beganInTime(run, dueAt)),
+  );
+  return first === -1 ? [] : history.runs.slice(first);
+};
+
 /** Whether the step may be done in part, so nothing may start it again. */
-export const timedWakeStarted = (history: TimedWakeHistory): boolean =>
-  history.runs.some((run) => run.acted);
+export const timedWakeStarted = (history: TimedWakeHistory, dueAt: number): boolean =>
+  runsSinceStart(history, dueAt).length > 0;
 
 /** Nobody has to do or ask anything more: it was carried out, or a person stopped it. */
 export const timedWakeDone = (history: TimedWakeHistory, dueAt: number): boolean => {
   const latest = history.runs.at(-1);
   if (latest === undefined) return false;
-  if (latest.status === "rolled_back") return true;
-  if (latest.startedAt !== null && latest.stopRequested && latest.endedAt !== null) return true;
-  const finished = history.runs.filter(
-    (run) => run.status === "completed" && !run.unread && (run.carriesWake || run.resumes),
-  );
-  // A turn that began later was told not to start the step, only to finish one that had begun.
+  // Only of a turn that could have done it: a later one was stopped for something else.
+  const stopped =
+    latest.status === "rolled_back" ||
+    (latest.startedAt !== null && latest.stopRequested && latest.endedAt !== null);
+  if (stopped && (latest.carriesWake || beganInTime(latest, dueAt))) return true;
+  const finished = (run: TimedWakeRun) =>
+    run.status === "completed" && !run.unread && (run.carriesWake || run.resumes);
+  // A turn that began later was told not to start the step. After a start it was told to check how
+  // far the step got and to ask about the rest, so it needs no second question either.
   return (
-    finished.some(
-      (run) => run.startedAt !== null && run.startedAt <= dueAt + TIMED_WAKE_GRACE_MS,
-    ) ||
-    (finished.includes(latest) && timedWakeStarted(history))
+    history.runs.some((run) => finished(run) && beganInTime(run, dueAt)) ||
+    runsSinceStart(history, dueAt).some(finished)
   );
 };
 
@@ -359,7 +371,7 @@ export const nextTimedWakeStep = (input: {
     return settling && latest.status !== "completed" ? wait : { type: "done" };
   }
   const why = describeStop(latest, now);
-  const started = timedWakeStarted(history);
+  const started = timedWakeStarted(history, dueAt);
   const resetAt =
     latest.failure?.class === "usage_limit" ? Date.parse(latest.failure.resetAt ?? "") : NaN;
   if (latest.failure?.class === "usage_limit") {

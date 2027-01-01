@@ -38,6 +38,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4TimedWakeCards from "./T4TimedWakeCards.ts";
+import { carriesCardAnswer } from "./answerReceipts.ts";
 import { LIMIT_RESET_OPENING } from "./t4Notes.ts";
 
 // AI-889: the reboot of Jan 1, 2027, approved for 11:00 AM PT and stopped after three seconds.
@@ -89,6 +90,8 @@ const scenario = <A, E>(
     readonly sql: SqlClient.SqlClient;
     readonly threads: ThreadManagementService.ThreadManagementService["Service"];
     readonly service: ScheduledTaskService.ScheduledTaskService["Service"];
+    /** The open cards, as the dashboard lists them. */
+    readonly cards: Effect.Effect<ReadonlyArray<Record<string, unknown>>>;
     /** Runs the turn that waits to start, and returns what its agent reads. */
     readonly runTurn: Effect.Effect<string>;
     /** Ends the newest run, after a command when it `acted`. */
@@ -101,6 +104,8 @@ const scenario = <A, E>(
     readonly onlyAtThisTime?: boolean;
     /** T3 is off from before the wake's time until then. */
     readonly offUntil?: string;
+    /** Runs before T3 goes off. */
+    readonly beforeOff?: (sql: SqlClient.SqlClient) => Effect.Effect<void>;
     /** A turn that runs already and takes no messages. */
     readonly busy?: boolean;
     /** The thread runs on Codex, whose turns can really start here, and no other model is listed. */
@@ -304,6 +309,16 @@ const scenario = <A, E>(
         sql,
         threads,
         service,
+        cards: DateTime.now.pipe(
+          Effect.flatMap((at) =>
+            T4TimedWakeCards.pendingTimedWakeCards({
+              sql,
+              threads,
+              now: DateTime.toEpochMillis(at),
+            }),
+          ),
+          Effect.orDie,
+        ),
         runTurn: effectWorker.drain().pipe(
           Effect.andThen(runs),
           // The end of the turn arrives after the drain.
@@ -341,7 +356,10 @@ const scenario = <A, E>(
     if (options.offUntil === undefined) {
       return yield* seed.pipe(Effect.andThen(run), Effect.provide(layer));
     }
-    yield* seed.pipe(Effect.provide(layer));
+    yield* seed.pipe(
+      Effect.andThen(options.beforeOff?.(sql) ?? Effect.void),
+      Effect.provide(layer),
+    );
     yield* TestClock.setTime(Date.parse(options.offUntil));
     return yield* run.pipe(Effect.provide(layer));
   }).pipe(
@@ -476,6 +494,52 @@ it.effect("T3 was off until 12 minutes after its time: the user is asked, nothin
         assert.lengthOf(yield* sent, 0);
       }),
     { offUntil: "2027-01-01T19:12:00.000Z" },
+  ),
+);
+
+it.effect("T3 restarted right after the wake was sent: it is not sent again", () =>
+  scenario(
+    ({ sent, end, task }) =>
+      Effect.gen(function* () {
+        yield* TestClock.adjust("2 minutes");
+        assert.lengthOf(yield* sent, 1);
+        yield* end("failed", { acted: true });
+        yield* TestClock.adjust("1 minute");
+        assert.deepEqual(yield* task, {
+          status: "failed",
+          next: null,
+          error: "Neon 4 was used up until Jan 2, 1:55 PM PT",
+        });
+        assert.lengthOf(yield* sent, 1);
+      }),
+    {
+      beforeOff: (sql) =>
+        TestClock.adjust("605 seconds").pipe(
+          // It went down before the send's outcome was saved.
+          Effect.andThen(sql`UPDATE scheduled_tasks SET last_run_status = 'running'`),
+          Effect.asVoid,
+          Effect.orDie,
+        ),
+      offUntil: "2027-01-01T19:02:00.000Z",
+    },
+  ),
+);
+
+it.effect("T3 restarted just before the wake was sent: it is still sent, once", () =>
+  scenario(
+    ({ sent }) =>
+      Effect.gen(function* () {
+        yield* TestClock.adjust("5 minutes");
+        assert.lengthOf(yield* sent, 1);
+      }),
+    {
+      beforeOff: (sql) =>
+        sql`UPDATE scheduled_tasks SET last_run_status = 'running', last_run_at = ${DUE}`.pipe(
+          Effect.asVoid,
+          Effect.orDie,
+        ),
+      offUntil: "2027-01-01T19:02:00.000Z",
+    },
   ),
 );
 
@@ -650,16 +714,22 @@ it.effect("whatever restarts the session hours later, the agent is told not to d
 
 it.effect("a reboot cuts off its own turn: the agent checks it and never repeats it", () =>
   scenario(
-    ({ threads, end, runTurn }) =>
+    ({ threads, end, runTurn, cards }) =>
       Effect.gen(function* () {
         yield* TestClock.adjust("605 seconds");
         yield* end("failed", { acted: true });
         yield* TestClock.adjust("3 minutes");
         yield* runTurn;
+        assert.lengthOf(yield* cards, 1);
         yield* threads.sendToThread(message(RESUMES[1]!));
         const onTime = yield* runTurn;
         assert.include(onTime, "Never repeat a part that was done.");
         assert.include(onTime, "Then finish what is left.");
+        // That turn checked the step and asks about the rest itself, also after other work.
+        assert.lengthOf(yield* cards, 0);
+        yield* threads.sendToThread(message({ id: "pr", text: "CI is red.", createdBy: "agent" }));
+        yield* end("failed");
+        assert.lengthOf(yield* cards, 0);
       }),
     { onCodex: true },
   ),
@@ -690,21 +760,22 @@ it.effect("an ordinary wake's resume is told the time only when it comes much la
 );
 
 it.effect("the card: one question, whose answer reaches the agent once and closes it", () =>
-  scenario(({ sql, threads, service, sent, end, task }) =>
+  scenario(({ sql, threads, service, sent, end, task, cards }) =>
     Effect.gen(function* () {
       yield* TestClock.adjust("605 seconds");
       for (const _ of [1, 2, 3]) {
-        assert.lengthOf(
-          yield* T4TimedWakeCards.pendingTimedWakeCards({ sql, threads, now: Date.parse(DUE) }),
-          0,
-        );
+        assert.lengthOf(yield* cards, 0);
         yield* end("failed");
         yield* TestClock.adjust("1 minute");
       }
-      const now = Date.parse("2027-01-01T19:05:00.000Z");
-      const cards = yield* T4TimedWakeCards.pendingTimedWakeCards({ sql, threads, now });
+      // T3 resumes the session hours later. That turn does other work only.
+      yield* TestClock.adjust("3 hours");
+      yield* threads.sendToThread(message(RESUMES[0]!));
+      yield* end("completed", { acted: true });
+      const now = Date.parse("2027-01-01T22:05:00.000Z");
+      const open = yield* cards;
       assert.deepEqual(
-        cards.map(({ title, options }) => ({ title, options })),
+        open.map(({ title, options }) => ({ title, options })),
         [
           {
             title: '"Reboot mserv" was not done at 11:00 AM PT. Do it now?',
@@ -712,7 +783,7 @@ it.effect("the card: one question, whose answer reaches the agent once and close
           },
         ],
       );
-      const requestId = String(cards[0]?.requestId);
+      const requestId = String(open[0]?.requestId);
       const answer = Effect.fnUntraced(function* (text: string) {
         const thread = (yield* threads.getThreadShell(threadId))!;
         return yield* T4TimedWakeCards.answerTimedWake({
@@ -732,9 +803,12 @@ it.effect("the card: one question, whose answer reaches the agent once and close
         body: { ok: true, replayed: true },
       });
       const sends = yield* sent;
-      assert.lengthOf(sends, 4);
-      assert.include(sends[3]?.text, "My answer: Do it now.\n\nDo it now, once.");
-      assert.lengthOf(yield* T4TimedWakeCards.pendingTimedWakeCards({ sql, threads, now }), 0);
+      assert.lengthOf(sends, 5);
+      assert.include(sends[4]?.text, "My answer: Do it now.\n\nDo it now, once.");
+      const { messages } = yield* threads.getThreadRecords(threadId, ["messages"]);
+      const answered = messages.find(({ text }) => text === sends[4]?.text);
+      assert.isTrue(carriesCardAnswer(answered?.id ?? ""));
+      assert.lengthOf(yield* cards, 0);
     }),
   ),
 );
