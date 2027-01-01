@@ -25,6 +25,7 @@ import {
   carriesCardAnswer,
   formatQuestionAnswerReply,
   isCardAnswer,
+  restartsReleaseManager,
 } from "../t4/answerReceipts.ts";
 import {
   normalizeThreadPullRequestKey,
@@ -2981,8 +2982,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
-      /** A card answer is about to start: only a goal command or an older answer goes before it. */
-      readonly beforeCardAnswer?: boolean;
     },
   ) {
     let selectedQueuedRunId = options?.queuedRunId;
@@ -3087,13 +3086,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      if (
-        options?.beforeCardAnswer === true &&
-        (queuedMessage === undefined ||
-          (parseGoalCommand(queuedMessage) === null && !carriesCardAnswer(queuedMessage.id)))
-      ) {
-        return;
-      }
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedRun = {
         ...storedQueuedRun,
@@ -19952,10 +19944,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
           Effect.andThen(
-            startNextQueuedRun(command.threadId, {
-              latestRunEnded: true,
-              ...(carriesCardAnswer(command.messageId) ? { beforeCardAnswer: true } : {}),
-            }),
+            restartsReleaseManager(command.messageId)
+              ? Effect.void
+              : startNextQueuedRun(command.threadId, { latestRunEnded: true }),
           ),
         ),
       );

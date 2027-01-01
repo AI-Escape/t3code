@@ -39,6 +39,13 @@ export const isCardAnswer = (messageId: string): boolean => CARD_ANSWER_ID.test(
 export const carriesCardAnswer = (messageId: string): boolean =>
   isCardAnswer(messageId.replace(SENT_AGAIN, ""));
 
+/** Starts the key of the message that a stopped release manager goes on with (AI-871). */
+export const RM_RESTART_KEY_PREFIX = "t4:dashboard-answer:rm-restart:";
+
+/** It brings what the user wrote meanwhile, so nothing that waits may start before it. */
+export const restartsReleaseManager = (messageId: string): boolean =>
+  messageId.startsWith(`message:${RM_RESTART_KEY_PREFIX}`);
+
 interface AskedQuestion {
   readonly id: string;
   readonly question: string;

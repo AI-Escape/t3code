@@ -764,7 +764,7 @@ const sendOutgoing = Effect.fnUntraced(function* (input: {
           createdBy: "user",
           creationSource: "web",
           idempotencyKey: `rm-blocked-answer:${outgoing.key}`,
-          answersCard: true,
+          restartsReleaseManager: true,
         }),
       ),
       Effect.as(true),

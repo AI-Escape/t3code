@@ -392,6 +392,7 @@ describe("Spec: Queue and Holds", () => {
         }),
         Thread.queue(t1, "pinned handoff", { modelSelection: claudeModel }),
         Thread.queue(t1, "later handoff", { createdBy: "agent", creationSource: "mcp" }),
+        Thread.queue(t1, "older answer", { messageId: "async-answer:older" }),
       ),
       Story.emit(
         Provider.turnFailed(t1, {
@@ -402,19 +403,25 @@ describe("Spec: Queue and Holds", () => {
         }),
       ),
       Story.when(Thread.setModel(t1, codexModel, { moveQueued: true })),
-      // A card's answer is read before everything that waited.
+      // It can hold back a release, so it is read before everything that waited.
       Story.when(
-        Thread.send(t1, "You were switched", { messageId: "message:t4:dashboard-answer:rm" }),
+        Thread.send(t1, "You were switched", {
+          messageId: "message:t4:dashboard-answer:rm-restart:1",
+        }),
       ),
       Story.call(story.providers.claude.unloadThread, { threadId: t1 }),
       Story.succeed(story.providers.claude.unloadThread),
-      ...["You were switched", "pinned notice", "pinned handoff", "later handoff"].flatMap(
-        (text) => [
-          Story.turnStarts(t1, new RegExp(text), { provider: story.providers.codex }),
-          Story.emit(Provider.turnCompleted(t1)),
-        ],
-      ),
-      Story.runs(t1, ["failed", "completed", "completed", "completed", "completed"]),
+      ...[
+        "You were switched",
+        "older answer",
+        "pinned notice",
+        "pinned handoff",
+        "later handoff",
+      ].flatMap((text) => [
+        Story.turnStarts(t1, new RegExp(text), { provider: story.providers.codex }),
+        Story.emit(Provider.turnCompleted(t1)),
+      ]),
+      Story.runs(t1, ["failed", "completed", "completed", "completed", "completed", "completed"]),
     );
   });
 

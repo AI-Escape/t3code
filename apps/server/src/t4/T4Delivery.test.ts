@@ -9,7 +9,7 @@ import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
-import { carriesCardAnswer } from "./answerReceipts.ts";
+import { restartsReleaseManager } from "./answerReceipts.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
@@ -284,7 +284,7 @@ describe("question notes", () => {
       yield* delivery.deliver({
         target: stopped,
         text: "Ship #42.",
-        answersCard: true,
+        restartsReleaseManager: true,
         force: true,
       });
       assert.deepEqual(texts, [
@@ -396,15 +396,15 @@ describe("idempotencyKey", () => {
         assert.notEqual(captured[0]!.messageId, onLiveQuestion.messageId);
         assert.notEqual(onSnoozed.messageId, onLiveQuestion.messageId);
 
-        // The orchestrator reads a card's answer first, and knows one only by its message id.
-        const answered = yield* delivery.deliver({
+        // The orchestrator starts this one before all that waits, and knows it only by its message id.
+        const restart = yield* delivery.deliver({
           target: settled,
           text: "Switch to Astra",
           idempotencyKey: key,
-          answersCard: true,
+          restartsReleaseManager: true,
         });
-        assert.isTrue(carriesCardAnswer(answered.messageId));
-        assert.isFalse(carriesCardAnswer(firstSettled.messageId));
+        assert.isTrue(restartsReleaseManager(restart.messageId));
+        assert.isFalse(restartsReleaseManager(firstSettled.messageId));
       }),
   );
 

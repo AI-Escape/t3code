@@ -20,6 +20,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { RM_RESTART_KEY_PREFIX } from "./answerReceipts.ts";
 import { rmAlertKey, withHeldNotes } from "./rmHeldNotes.ts";
 import * as T4Store from "./T4Store.ts";
 import {
@@ -46,8 +47,8 @@ export interface T4DeliverInput {
    * availability guard (`deliveryKey`) so user follow-ups still reach settled/snoozed/waiting threads.
    */
   readonly idempotencyKey?: string;
-  /** With `idempotencyKey`: the user answers a card, so this is read before all that waits. */
-  readonly answersCard?: true;
+  /** With `idempotencyKey`: a stopped release manager goes on with this, before all that waits. */
+  readonly restartsReleaseManager?: true;
   readonly stillCurrent?: Effect.Effect<boolean>;
   readonly senderThreadId?: ThreadId;
   readonly interrupt?: boolean;
@@ -288,7 +289,7 @@ const make = Effect.gen(function* () {
     };
     const atFirst = modeFor(target);
     const message =
-      input.answersCard === true ? input.text : yield* withUserNotes(target, input.text);
+      input.restartsReleaseManager === true ? input.text : yield* withUserNotes(target, input.text);
     const text =
       input.force === true
         ? message
@@ -347,8 +348,8 @@ const make = Effect.gen(function* () {
     const baseKey =
       (input.deliveryKey !== undefined
         ? "t4:job:"
-        : input.answersCard === true
-          ? "t4:dashboard-answer:"
+        : input.restartsReleaseManager === true
+          ? RM_RESTART_KEY_PREFIX
           : "t4:dashboard-message:") +
       (yield* hashes
         .digestHex(Digest.sha256, new TextEncoder().encode(target.id + ":" + key))
