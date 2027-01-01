@@ -5,6 +5,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 
 import { useLauncher } from "../launchProcess.testkit.ts";
 import type { SessionBoxTarget } from "./RemoteProcessTransport.ts";
@@ -13,7 +16,7 @@ import {
   type StartedMockSessionAgent,
 } from "./SessionBoxMockAgent.testkit.ts";
 import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
-import { inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
+import { copyForRequest, inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
   type CopyLimits,
@@ -482,6 +485,33 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
       "report.pdf",
     ]);
   });
+
+  it.effect("a cut-off upload ends the copy it began and gives up one still in line (AI-834)", () =>
+    Effect.gen(function* () {
+      const report = artifact("USA-1/report.pdf");
+      const begun = yield* Deferred.make<void>();
+      const slowDisk = Promise.withResolvers<void>();
+      const upload = (work: () => Promise<void>) =>
+        copyForRequest({
+          try: (signal) => inFileTurn(report, work, signal),
+          catch: () => "not copied",
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+      writeArtifact("USA-1/report.pdf", "first", MTIME_MS);
+      const first = yield* upload(async () => {
+        Deferred.doneUnsafe(begun, Effect.void);
+        await slowDisk.promise;
+        await replaceFile(report, "begun", 0o644);
+      });
+      const inLine = yield* upload(() => replaceFile(report, "never begun", 0o644));
+      yield* Deferred.await(begun);
+      const stopping = yield* Fiber.interruptAll([first, inLine]).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      slowDisk.resolve();
+      yield* Fiber.join(stopping);
+      expect(NodeFS.readFileSync(report, "utf8")).toBe("begun");
+    }),
+  );
 
   it("lets other work run while it compares a folder mserv already has", async () => {
     for (let i = 0; i < 3_000; i += 1) {
