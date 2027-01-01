@@ -20,6 +20,14 @@ import type * as ThreadManagementService from "../orchestration-v2/ThreadManagem
 import type * as Project from "../project/ProjectService.ts";
 import { isThreadProviderBlocked, limitStillOn } from "./limitCapacity.ts";
 import { formatPacificTime } from "./pacificTime.ts";
+import {
+  type KeyedMessage,
+  parseNotes,
+  parseOutgoing,
+  RM_ALERT_META_PREFIX,
+  rmAlertKey,
+  withNotes,
+} from "./rmHeldNotes.ts";
 import { readRmModelAnswer } from "./rmModelAnswer.ts";
 import {
   describeModel,
@@ -38,7 +46,7 @@ import { ago, hasBlockingRuntimeRequest, isRetired, isRunning, isSnoozed } from 
 type Shell = OrchestrationV2ThreadShell;
 type Row = T4Store.T4ReleaseRow;
 
-export const RM_ALERT_META_PREFIX = "rm-alert:";
+export { RM_ALERT_META_PREFIX, rmAlertKey };
 const RM_BLOCKED_REQUEST_PREFIX = "t4:rm-blocked:";
 /** The dashboard leaves the model change of such a card to this server (AI-871). */
 const RM_BLOCKED_V2_PREFIX = `${RM_BLOCKED_REQUEST_PREFIX}v2:`;
@@ -54,12 +62,6 @@ const ACK_FALLBACK_MS = 24 * 3600_000;
 const MAX_WAITING_LIST = 15;
 const KEPT_SUBMISSIONS = 20;
 const QUESTION_ID = "question-1";
-
-/** A message under its idempotency key, so that it reaches the thread once. */
-interface KeyedMessage {
-  readonly key: string;
-  readonly text: string;
-}
 
 export interface BlockedReleaseManagerState {
   readonly blockedSince: number;
@@ -96,8 +98,6 @@ export interface WaitingReleaseItem {
 export const isRmBlockedRequestId = (requestId: string | null | undefined): requestId is string =>
   typeof requestId === "string" && requestId.startsWith(RM_BLOCKED_REQUEST_PREFIX);
 
-export const rmAlertKey = (threadId: string): string => `${RM_ALERT_META_PREFIX}${threadId}`;
-
 const requestIdOf = (threadId: string, blockedSince: number, revision: number): string =>
   `${RM_BLOCKED_V2_PREFIX}${threadId}:${blockedSince}${revision === 0 ? "" : `:${revision}`}`;
 
@@ -115,11 +115,6 @@ const isRequestOf = (
 const rmHasNonSecretCard = (t: {
   readonly pendingRuntimeRequest?: Shell["pendingRuntimeRequest"];
 }): boolean => t.pendingRuntimeRequest != null && t.pendingRuntimeRequest.userOnly !== true;
-
-const parseOutgoing = (value: unknown): KeyedMessage | null => {
-  const { key, text } = (value ?? {}) as { readonly key?: unknown; readonly text?: unknown };
-  return typeof key === "string" && typeof text === "string" ? { key, text } : null;
-};
 
 export const parseBlockedState = (raw: string | undefined): BlockedReleaseManagerState | null => {
   if (!raw) return null;
@@ -146,9 +141,7 @@ export const parseBlockedState = (raw: string | undefined): BlockedReleaseManage
       acknowledgedAt: typeof parsed.acknowledgedAt === "number" ? parsed.acknowledgedAt : null,
       ackUntil: typeof parsed.ackUntil === "number" ? parsed.ackUntil : null,
       refusal: typeof parsed.refusal === "string" ? parsed.refusal : null,
-      notes: Array.isArray(parsed.notes)
-        ? parsed.notes.filter((note): note is string => typeof note === "string")
-        : [],
+      notes: parseNotes(parsed.notes),
       outgoing: parseOutgoing(parsed.outgoing),
       submissionIds: Array.isArray(parsed.submissionIds)
         ? parsed.submissionIds.filter((id): id is string => typeof id === "string")
@@ -449,12 +442,15 @@ const labelOf = (models: RmModels, selection: ModelSelection): string =>
     effortOf(selection),
   );
 
+/** Without the effort: a quota counts for the whole model. */
+const stoppedModelOf = (models: RmModels, state: BlockedReleaseManagerState): string =>
+  models.all.find((entry) => entry.selection.model === state.model)?.name ?? modelName(state.model);
+
 /** What the release manager ran on when it stopped, also once the thread is set to another model. */
 const stoppedLabelOf = (models: RmModels, rm: Shell, state: BlockedReleaseManagerState): string =>
   rm.modelSelection.model === state.model
     ? labelOf(models, rm.modelSelection)
-    : (models.all.find((entry) => entry.selection.model === state.model)?.name ??
-      modelName(state.model));
+    : stoppedModelOf(models, state);
 
 const wasSwitched = (rm: Shell, state: BlockedReleaseManagerState): boolean =>
   rm.providerInstanceId !== state.providerInstanceId || rm.modelSelection.model !== state.model;
@@ -475,8 +471,8 @@ const buildAlertCardContent = (input: {
   const isLimit = state.reason === "usage_limit";
   const resetText = isLimit ? formatPacificTime(state.resetAt, now) : null;
   const stoppedFor = ago(state.blockedSince, now);
-  const stoppedLabel = stoppedLabelOf(models, rm, state);
-  const usedUp = `${stoppedLabel} is used up${resetText === null ? "" : ` until ${resetText}`}`;
+  const stoppedModel = stoppedModelOf(models, state);
+  const usedUp = `${stoppedModel} is used up${resetText === null ? "" : ` until ${resetText}`}`;
 
   const question =
     state.refusal !== null
@@ -491,18 +487,16 @@ const buildAlertCardContent = (input: {
           label: resetText
             ? `Wait until ${resetText} (Recommended)`
             : "Wait for reset (Recommended)",
-          description: resetText
-            ? `Releases carry on by themselves at ${resetText}.`
-            : "Releases carry on by themselves once there is quota again.",
+          description: "Releases carry on by themselves.",
         },
         ...switches,
         {
           label: "Retry now",
-          description: `Try ${stoppedLabel} again, for example after adding credits.`,
+          description: `Try ${stoppedModel} again, for example after adding credits.`,
         },
       ]
     : [
-        { label: "Retry now (Recommended)", description: `Start ${stoppedLabel} again.` },
+        { label: "Retry now (Recommended)", description: `Start ${stoppedModel} again.` },
         ...switches,
         { label: "Got it", description: "Close this question without starting anything." },
       ];
@@ -513,9 +507,9 @@ const buildAlertCardContent = (input: {
     listed.push(`  - +${work.length - MAX_WAITING_LIST} more`);
   }
 
+  // The question already says why they are paused, and why the last answer changed nothing.
   const brief = [
-    ...(state.refusal === null ? [] : [state.refusal, ""]),
-    `Releases on **${project}** have been paused for ${stoppedFor}: ${isLimit ? usedUp : `the release manager stopped on an error (${stoppedLabel})`}. ${countLabel} to merge or deploy.`,
+    `Releases on **${project}** have been paused for ${stoppedFor}. ${countLabel} to merge or deploy.`,
     "",
     ...(wasSwitched(rm, state)
       ? [
@@ -524,13 +518,12 @@ const buildAlertCardContent = (input: {
         ]
       : []),
     switches.length > 0
-      ? "Pick a model below or type its name, and the release manager carries on now with everything that waits for it."
-      : "None of the usual models has known quota left right now. You can still type the name of another model.",
+      ? "Pick a model or type its name to carry on now with everything that waits."
+      : "No usual model has known quota left. You can still type another model's name.",
     "",
     ":::details Waiting PRs & status",
-    `- **Release manager:** ${rm.title} (${stoppedLabel})`,
-    `- **Stopped since:** ${formatPacificTime(state.blockedSince, now) ?? "earlier"} (${stoppedFor} ago)`,
-    ...(isLimit ? [`- **Reset:** ${resetText ?? "Unknown"}`] : []),
+    `- **Release manager:** ${rm.title} (${stoppedLabelOf(models, rm, state)})`,
+    `- **Stopped since:** ${formatPacificTime(state.blockedSince, now) ?? "earlier"}`,
     ...state.notes.map((note) => `- **Your saved note:** ${clip(note, 240)}`),
     `- **Waiting work (${work.length}):**`,
     ...(listed.length > 0 ? listed : ["  - Pending release handoff"]),
@@ -746,19 +739,12 @@ const cannotRun = (models: RmModels, rm: Shell, now: number): boolean => {
   );
 };
 
-const unavailableReason = (label: string, capacity: RmCapacity, now: number): string | null => {
-  if (capacity.state === "off") return `${capacity.why}, so ${label} can't run.`;
+const unavailableReason = (model: string, capacity: RmCapacity, now: number): string | null => {
+  if (capacity.state === "off") return `${capacity.why}, so ${model} can't run.`;
   if (capacity.state !== "used-up") return null;
   const until = formatPacificTime(capacity.until, now);
-  return `${label} is used up${until === null ? "" : ` until ${until}`}.`;
+  return `${model} is used up${until === null ? "" : ` until ${until}`}.`;
 };
-
-/** What the user wrote while nothing could run, in one message with `lead`, oldest first. */
-const withNotes = (lead: string | null, notes: ReadonlyArray<string>): string =>
-  [
-    ...(lead === null ? [] : [lead]),
-    ...(notes.length === 0 ? [] : ["The user wrote this while you were stopped:", ...notes]),
-  ].join("\n\n");
 
 /** False when it did not reach the thread; `outgoing` is saved then. */
 const sendOutgoing = Effect.fnUntraced(function* (input: {
@@ -792,6 +778,37 @@ const sendOutgoing = Effect.fnUntraced(function* (input: {
     );
 });
 
+/** Sends what is saved for `rm`. False when it did not reach the thread; it stays saved then. */
+const sendHeldNotes = Effect.fnUntraced(function* (input: {
+  readonly store: T4Store.T4StoreShape;
+  readonly delivery: T4Delivery.T4DeliveryShape;
+  readonly rm: Shell;
+  readonly state: BlockedReleaseManagerState;
+  readonly now: number;
+}) {
+  const { store, delivery, rm, state, now } = input;
+  // One message: a restart that came first could ship what the note holds back.
+  const lead =
+    rm.status === "failed"
+      ? "You can run again. Check release_queue and t3_owed and carry on with the releases."
+      : null;
+  const outgoing = state.outgoing ?? {
+    key: `notes:${rm.id}:${now}`,
+    text: withNotes(lead, state.notes),
+  };
+  if (!(yield* sendOutgoing({ store, delivery, rm, state, outgoing }))) return false;
+  yield* store.setMeta(
+    rmAlertKey(rm.id),
+    serializeBlockedState({ ...state, notes: [], outgoing: null }),
+  );
+  return true;
+});
+
+const hasHeldNotes = (
+  state: BlockedReleaseManagerState | null,
+): state is BlockedReleaseManagerState =>
+  state !== null && (state.notes.length > 0 || state.outgoing !== null);
+
 /** Notes written for a stopped release manager reach it as soon as it runs, or can run, again. */
 export const deliverHeldNotes = Effect.fn("t4.T4ReleaseAlert.deliverHeldNotes")(function* (input: {
   readonly store: T4Store.T4StoreShape;
@@ -802,7 +819,7 @@ export const deliverHeldNotes = Effect.fn("t4.T4ReleaseAlert.deliverHeldNotes")(
   const { store, delivery, threads, now } = input;
   for (const [key, raw] of yield* store.metaByPrefix(RM_ALERT_META_PREFIX)) {
     const state = parseBlockedState(raw);
-    if (state === null || (state.notes.length === 0 && state.outgoing === null)) continue;
+    if (!hasHeldNotes(state)) continue;
     const rm = yield* threads.getThreadShell(ThreadId.make(key.slice(RM_ALERT_META_PREFIX.length)));
     if (rm === null || rm.deletedAt !== null || isRetired(rm) || isShortRunningBlip(rm, now))
       continue;
@@ -810,15 +827,37 @@ export const deliverHeldNotes = Effect.fn("t4.T4ReleaseAlert.deliverHeldNotes")(
       const models = yield* loadRmModels({ projectId: rm.projectId, current: state.model });
       if (cannotRun(models, rm, now)) continue;
     }
-    const outgoing = state.outgoing ?? {
-      key: `notes:${rm.id}:${now}`,
-      text: withNotes(null, state.notes),
-    };
-    if (yield* sendOutgoing({ store, delivery, rm, state, outgoing })) {
-      yield* store.setMeta(key, serializeBlockedState({ ...state, notes: [], outgoing: null }));
-    }
+    yield* sendHeldNotes({ store, delivery, rm, state, now });
   }
 }, blockedStateLock.withPermit);
+
+/**
+ * Called before a thread is resumed after its usage limit. True when saved notes went out: they are
+ * the resume then. Fails when they could not be sent, so that it does not run without them.
+ */
+export const resumeWithHeldNotes = Effect.fn("t4.T4ReleaseAlert.resumeWithHeldNotes")(
+  function* (input: {
+    readonly store: T4Store.T4StoreShape;
+    readonly delivery: T4Delivery.T4DeliveryShape;
+    readonly threads: ThreadManagementService.ThreadManagementService["Service"];
+    readonly threadId: ThreadId;
+    readonly now: number;
+  }) {
+    const { store, delivery, threads, threadId, now } = input;
+    const key = rmAlertKey(threadId);
+    const state = parseBlockedState((yield* store.metaValues([key])).get(key));
+    if (!hasHeldNotes(state)) return false;
+    const rm = yield* threads.getThreadShell(threadId);
+    if (rm === null || rm.status !== "failed") return false;
+    if (!(yield* sendHeldNotes({ store, delivery, rm, state, now }))) {
+      return yield* new T4Delivery.T4DeliveryError({
+        message: "could not send the user's saved notes",
+      });
+    }
+    return true;
+  },
+  blockedStateLock.withPermit,
+);
 
 const TRY_AGAIN = {
   status: 503,
@@ -993,7 +1032,11 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
   const label = answer.kind === "pick" ? answer.pick.label : labelOf(models, selection);
   const isSwitch = answer.kind === "pick" || wasSwitchedBefore;
   const nothingDone = isSwitch ? "Nothing was switched." : "Nothing was sent.";
-  const unavailable = unavailableReason(label, capacityOf(models, selection), now);
+  const unavailable = unavailableReason(
+    entryOf(models, selection)?.name ?? modelName(selection.model),
+    capacityOf(models, selection),
+    now,
+  );
   if (unavailable !== null) return yield* askAgain(`${unavailable} ${nothingDone}`, answer.note);
 
   if (isSwitch) {

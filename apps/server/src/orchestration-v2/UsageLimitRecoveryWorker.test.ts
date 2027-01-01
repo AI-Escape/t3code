@@ -25,6 +25,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -49,6 +50,7 @@ import { nextResumeSlotAt, resetResumePace, takeResumeSlot } from "../t4/limitRe
 import { assembleQuestionBrief } from "../t4/questionBrief.ts";
 import * as T4Ledger from "../t4/T4Ledger.ts";
 import * as T4LedgerTestkit from "../t4/T4Ledger.testkit.ts";
+import * as T4Store from "../t4/T4Store.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -1272,7 +1274,7 @@ describe("the order in which a usage limit's threads resume", () => {
   });
 
   /** Runs the sweep from the reset on, for threads that leave the list once they are resumed. */
-  const resumesOf = (names: ReadonlyArray<string>, ledgerFails: boolean) =>
+  const resumesOf = (names: ReadonlyArray<string>, ledgerFails: boolean, savedNote?: string) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(resetMs);
       resetResumePace();
@@ -1285,28 +1287,35 @@ describe("the order in which a usage limit's threads resume", () => {
       );
       const minute = Clock.currentTimeMillis.pipe(Effect.map((at) => (at - resetMs) / MINUTE));
       const resumes: Array<readonly [minute: number, name: string]> = [];
+      const texts: string[] = [];
       const ledgerReads: number[] = [];
       const layerThreads = Layer.effect(
         ThreadManagementService.ThreadManagementService,
         Effect.gen(function* () {
           const threads = yield* ThreadManagementService.ThreadManagementService;
           const sink = yield* EventSink.EventSinkV2;
+          const start = Effect.fnUntraced(function* (message: {
+            readonly threadId: ThreadId;
+            readonly commandId: string;
+            readonly text: string;
+          }) {
+            const now = yield* DateTime.now;
+            resumes.push([yield* minute, message.threadId.slice("thread:".length)]);
+            texts.push(message.text);
+            const run = makeRun(message.threadId, RunId.make(message.commandId), now, {
+              ordinal: 2,
+              status: "running",
+            });
+            yield* sink
+              .write({ events: [runEvent(`event:${message.commandId}`, "run.created", run)] })
+              .pipe(Effect.orDie);
+            return { sequence: 0, delivery: "started" } as never;
+          });
           return ThreadManagementService.ThreadManagementService.of({
             ...threads,
             dispatch: (command) =>
-              Effect.gen(function* () {
-                if (command.type !== "message.dispatch") return yield* Effect.die(command.type);
-                const now = yield* DateTime.now;
-                resumes.push([yield* minute, command.threadId.slice("thread:".length)]);
-                const run = makeRun(command.threadId, RunId.make(command.commandId), now, {
-                  ordinal: 2,
-                  status: "running",
-                });
-                yield* sink
-                  .write({ events: [runEvent(`event:${command.commandId}`, "run.created", run)] })
-                  .pipe(Effect.orDie);
-                return { sequence: 0 } as never;
-              }),
+              command.type === "message.dispatch" ? start(command) : Effect.die(command.type),
+            sendToThread: start,
           });
         }),
       );
@@ -1326,10 +1335,24 @@ describe("the order in which a usage limit's threads resume", () => {
               ),
           }),
         ),
-      ).pipe(Layer.provide(T4LedgerTestkit.layerMemory));
+      ).pipe(Layer.provideMerge(T4LedgerTestkit.layerMemory));
       yield* Effect.gen(function* () {
         yield* seed(names);
-        yield* Layer.build(UsageLimitRecoveryWorker.layer.pipe(Layer.provide(layerCountedLedger)));
+        const t4 = yield* Layer.build(layerCountedLedger);
+        if (savedNote !== undefined) {
+          yield* Context.get(t4, T4Store.T4Store).setMeta(
+            "rm-alert:thread:release-manager",
+            JSON.stringify({
+              blockedSince: resetMs - 40 * MINUTE,
+              providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
+              model: "test-model",
+              notes: [savedNote],
+            }),
+          );
+        }
+        yield* Layer.build(
+          UsageLimitRecoveryWorker.layer.pipe(Layer.provide(Layer.succeedContext(t4))),
+        );
         yield* TestClock.adjust("20 minutes");
       }).pipe(
         Effect.provide(
@@ -1338,7 +1361,7 @@ describe("the order in which a usage limit's threads resume", () => {
           ),
         ),
       );
-      return { resumes, ledgerReads };
+      return { resumes, texts, ledgerReads };
     });
 
   it.effect("release manager, then the user's newest word, then the oldest stop", () =>
@@ -1358,6 +1381,23 @@ describe("the order in which a usage limit's threads resume", () => {
       ]);
       // Not while the pace has no free slot, and not for the last thread: there is nothing to order.
       assert.deepEqual(ledgerReads, [0, 5]);
+    }),
+  );
+
+  // The note can hold back a release that the plain resume would ship first.
+  it.effect("a saved note is what resumes the release manager (AI-871)", () =>
+    Effect.gen(function* () {
+      const { resumes, texts } = yield* resumesOf(
+        ["release-manager", "no-word"],
+        false,
+        "Hold #42 until Monday.",
+      );
+      assert.deepEqual(resumes, [
+        [0, "release-manager"],
+        [0, "no-word"],
+      ]);
+      assert.match(texts[0]!, /carry on with the releases\.[^]*Hold #42 until Monday\.$/);
+      assert.equal(texts[1], "Continue where you left off.");
     }),
   );
 

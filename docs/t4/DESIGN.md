@@ -447,6 +447,9 @@ of the 29 waiting messages named that model themselves, and moving the thread al
   thread's model, so the next switch needs nothing special. Wakes of the old session move too.
 - **The answer starts before everything that waits**, and it carries every note the user saved meanwhile.
   A note read one turn later comes after the release it was meant to hold.
+- **The same holds when the limit resets.** T3 resumes the thread seconds later, long before a sweep, so
+  the saved note goes out as that resume. A message from another thread can come first and brings the
+  note along. The note can then arrive twice: nobody knows yet whether that turn will run.
 - **It is saved before it is sent.** After a crash in between, the sweep sends it again under its key.
 - **A switch nobody asked for is worse than asking again.** Only a sentence that is nothing but the
   command counts. Anything else stays a note, and the same question stays open under a new request id.

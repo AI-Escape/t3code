@@ -20,6 +20,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { rmAlertKey, withHeldNotes } from "./rmHeldNotes.ts";
 import * as T4Store from "./T4Store.ts";
 import {
   hasBlockingRuntimeRequest,
@@ -209,6 +210,15 @@ const make = Effect.gen(function* () {
       : `${notes.map((note) => `(Thread tools: ${note})`).join("\n\n")}\n\n${text}`;
   });
 
+  /** A message can start a stopped release manager: it then brings what the user wrote (AI-871). */
+  const withUserNotes = (target: OrchestrationV2ThreadShell, text: string) =>
+    target.status !== "failed"
+      ? Effect.succeed(text)
+      : store.metaValues([rmAlertKey(target.id)]).pipe(
+          Effect.map((saved) => withHeldNotes(text, saved.get(rmAlertKey(target.id)))),
+          Effect.orElseSucceed(() => text),
+        );
+
   const refuseIfClosed = (target: OrchestrationV2ThreadShell) => {
     if (target.archivedAt === null) return Effect.void;
     const parentId =
@@ -244,7 +254,8 @@ const make = Effect.gen(function* () {
   ) {
     yield* refuseIfClosed(input.target);
     const header = `Message from thread "${input.sender.title}" (${shortId(input.sender.id)}):\n\n`;
-    return yield* withNotes(input.target, header + input.text, input.queued === true);
+    const text = yield* withUserNotes(input.target, header + input.text);
+    return yield* withNotes(input.target, text, input.queued === true);
   });
 
   const deliver: T4DeliveryShape["deliver"] = Effect.fn("t4.T4Delivery.deliver")(function* (
@@ -276,10 +287,12 @@ const make = Effect.gen(function* () {
       return { running, restart, queued: !restart && input.patient === true };
     };
     const atFirst = modeFor(target);
+    const message =
+      input.answersCard === true ? input.text : yield* withUserNotes(target, input.text);
     const text =
       input.force === true
-        ? input.text
-        : yield* withNotes(target, input.text, atFirst.queued && atFirst.running);
+        ? message
+        : yield* withNotes(target, message, atFirst.queued && atFirst.running);
     const describeHow = (
       delivery: ThreadManagementService.ThreadManagementSendResult["delivery"],
       queuedWhileRunning: boolean,

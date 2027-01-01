@@ -543,9 +543,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         expect(qRes.status).toBe(200);
         expect(qRes.body.responseMode).toBe("message");
         expect((qRes.body.brief as { text: string }).text).toContain("#7146");
-        expect((qRes.body.brief as { text: string }).text).toContain(
-          "type the name of another model",
-        );
+        expect((qRes.body.brief as { text: string }).text).toContain("type another model's name");
 
         // 3. Answering "Wait until ..." acknowledges quietly without dispatching a failing turn.
         const firstOptions = pending[0]?.options;
@@ -917,10 +915,10 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         expect((yield* card)?.requestId).toBe(again?.requestId);
         requestId = String(again?.requestId);
       });
-      yield* keepsOpen({ answer: "Retry now" }, "Opus 5.6, high is used up until 1:46 PM PT.");
+      yield* keepsOpen({ answer: "Retry now" }, "Opus 5.6 is used up until 1:46 PM PT.");
       yield* keepsOpen(
         { answer: "Switch to sol" },
-        "GPT-6.2 Sol, high is used up until 1:46 PM PT. Nothing was switched.",
+        "GPT-6.2 Sol is used up until 1:46 PM PT. Nothing was switched.",
       );
       yield* keepsOpen({ answers: { "question-1": `${wait}\n\nShip #7147 first.` } }, "saved");
       yield* keepsOpen({ answer: "Should we switch to Fable?" }, "did not clearly name one model");

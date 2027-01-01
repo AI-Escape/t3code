@@ -690,6 +690,15 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
     const nowMs = yield* Clock.currentTimeMillis;
     if (!stillWaiting(thread, fresh, nowMs)) return false;
     if (!takeResumeSlot(nowMs, pace)) continue;
+    const delivery = yield* T4Delivery.T4Delivery;
+    const withNotes = yield* T4ReleaseAlert.resumeWithHeldNotes({
+      store: yield* T4Store.T4Store,
+      delivery,
+      threads,
+      threadId: fresh.id,
+      now: nowMs,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (withNotes !== false) return withNotes === true;
     // A due Claude or Codex retry can race the scheduled worker. Use its guarded command and identity.
     if (
       fresh.providerInstanceId === CLAUDE_INSTANCE_ID ||
@@ -699,7 +708,6 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
       if (due?.type === "message.dispatch")
         return yield* threads.dispatch(due).pipe(Effect.isSuccess);
     }
-    const delivery = yield* T4Delivery.T4Delivery;
     const pendingQuestion = fresh.pendingRuntimeRequest;
     let interruptedQuestionId: OrchestrationV2RuntimeRequest["id"] | undefined;
     if (pendingQuestion !== null && isNonBlockingMessageQuestion(pendingQuestion)) {
