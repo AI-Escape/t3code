@@ -71,12 +71,15 @@ import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import {
+  makeMessage,
   makeProviderThread,
   makeRun,
   makeThread,
+  messageUpdatedEvent,
   providerThreadUpdatedEvent,
   runEvent,
   threadCreatedEvent,
+  turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 
 declare module "node:sqlite" {
@@ -2079,6 +2082,80 @@ it.effect("lists the failed threads that their shells call failed", () =>
       [...(yield* store.listFailedThreadIds([...threadIds, ThreadId.make("thread:unknown")]))],
       failed,
     );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// t4 fork (AI-868)
+it.effect("t4's own notes do not count as the user's word, in SQL and in memory", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const note = "Note from t4, not the user: your detached job finished.";
+    const failed = 'Your last turn failed ("overloaded") and stopped; this note is from t4.';
+    const reopened = "(Thread tools: Your thread was settled; this message reopened it.)\n\n";
+    const resume = "Continue where you left off.";
+    const cases: ReadonlyArray<{ id?: string; text: string; counts: boolean }> = [
+      { text: note, counts: false },
+      { text: failed, counts: false },
+      { text: reopened + note, counts: false },
+      { text: reopened + failed, counts: false },
+      { id: "t4:bulk-resume-msg:operation:thread", text: resume, counts: false },
+      { id: "t4:brief-resume:request:operation", text: resume, counts: false },
+      { text: resume, counts: true },
+      { text: `${reopened}Also the phone view`, counts: true },
+      { text: `Why did I get this?\n\n${note}`, counts: true },
+      { id: "async-answer:request", text: "Approve", counts: true },
+      { id: "t4:launch:message", text: "Fix the import", counts: true },
+    ];
+    const answeredAt = DateTime.makeUnsafe("2027-01-01T05:00:00.000Z");
+    const askedAt = DateTime.makeUnsafe("2027-01-01T06:00:00.000Z");
+    const laterAt = DateTime.makeUnsafe("2027-01-01T20:00:00.000Z");
+    for (const [index, { id, text, counts }] of cases.entries()) {
+      const threadId = ThreadId.make(`thread:t4-note:${index}`);
+      const message = (name: string, at: DateTime.Utc, body: string, messageId = name) =>
+        messageUpdatedEvent(
+          `event:${threadId}:${name}`,
+          makeMessage(threadId, MessageId.make(`${messageId}:${index}`), at, {
+            role: "user",
+            text: body,
+          }),
+        );
+      for (const event of [
+        threadCreatedEvent(`event:${threadId}:created`, makeThread(threadId, answeredAt)),
+        message("answer", answeredAt, "Approve", "async-answer:last-night"),
+        turnItemUpdatedEvent(`event:${threadId}:link`, {
+          id: TurnItemId.make(`item:${threadId}:link`),
+          threadId,
+          runId: null,
+          nodeId: NodeId.make(`node:${threadId}`),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "waiting",
+          title: null,
+          startedAt: askedAt,
+          completedAt: null,
+          updatedAt: askedAt,
+          type: "link_request",
+          reason: "Link the machine",
+          linkStatus: "pending",
+        }),
+        message("later", laterAt, text, id),
+      ])
+        yield* store.apply(event);
+
+      const shells = [
+        yield* store.getThreadShell(threadId),
+        ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+      ];
+      for (const shell of shells) {
+        assert.deepEqual(shell?.latestUserAuthoredMessageAt, counts ? laterAt : answeredAt, text);
+        // A link card waits until the user writes.
+        assert.equal(shell?.pendingRuntimeRequest === null, counts, text);
+      }
+      assert.lengthOf(yield* store.getSettlementCandidates(threadId), counts ? 1 : 0, text);
+    }
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -1,7 +1,7 @@
 import * as DateTime from "effect/DateTime";
 
 /**
- * t4 fork: limit-stopped threads resume a few at a time, oldest stop first, at
+ * t4 fork: limit-stopped threads resume a few at a time (limitResumeOrder.ts says which first), at
  * the reset and from the dashboard's Resume all (one shared pace): ~20 at once
  * used a fresh 5-hour window in minutes (usa-rs, 2026-11-06). Per client:
  * `T4_LIMIT_RESUME_BATCH` per `T4_LIMIT_RESUME_GAP_MINUTES` (default 3 per 5).

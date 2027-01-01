@@ -122,6 +122,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import * as T4ColdArchive from "../t4/T4ColdArchive.ts";
+import { isT4Note, isT4NoteSql } from "../t4/t4Notes.ts";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
@@ -2396,7 +2397,11 @@ export function threadShellFromProjection(
     );
   const latestUserAuthoredMessageAt =
     userMessages.find(
-      (message) => message.createdBy === "user" && message.scheduledTaskId === undefined,
+      (message) =>
+        message.createdBy === "user" &&
+        message.scheduledTaskId === undefined &&
+        // t4 fork (AI-868): mirrored in SQL by isT4NoteSql.
+        !isT4Note(message),
     )?.updatedAt ?? null;
   const latestCompletedRunRequestedAt =
     runs
@@ -11944,7 +11949,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ${
           authored
             ? sql`AND json_extract(message.payload_json, '$.createdBy') = 'user'
-                  AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL`
+                  AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+                  AND NOT ${isT4NoteSql(sql, "message")}`
             : sql``
         }
         AND NOT ${isIdleCompactionMessage("message")}
@@ -12644,6 +12650,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     WHERE message.thread_id = t.thread_id AND message.role = 'user'
                       AND json_extract(message.payload_json, '$.createdBy') = 'user'
                       AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+                      AND NOT ${isT4NoteSql(sql, "message")}
                       AND NOT ${isIdleCompactionMessage("message")}
                       AND message.updated_at > COALESCE(
                         json_extract(link.payload_json, '$.startedAt'), link.updated_at

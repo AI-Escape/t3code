@@ -170,7 +170,7 @@ newline; selecting the message copies it back as a `copy` fence.
 | Interrupted background   | `tick_interrupted_background` | Same: V2 already reports background work killed by a restart; ours fills gaps only.                                                                                                                                                                                                                                                                                               |
 | Unstarted runs           | (new, AI-88)                  | A run a restart catches before Claude took its prompt (no provider turn) gets `provider-runtime.continue`; it sends that run's own message again, not "continue". Upstream cancelled it and the message (a wake, a handoff) was lost.                                                                                                                                             |
 | Unread steers after Stop | (new, AI-96)                  | The Claude adapter stamps each steer with a uuid and follows Claude's `command_lifecycle` frames; a steer Claude never started when the turn is stopped or fails is `steer.updated` cancelled, and `T4UnreadSteerReactor` sends it again as the next turn (`queue_after_active`). Claude holds a steer until its running command returns, and Stop closes the CLI with the queue. |
-| Limited-thread resume    | `cmd_resume`                  | Operator action: probe one thread, then 3 at a time 60 s apart, release managers first, skipping threads already moving.                                                                                                                                                                                                                                                          |
+| Limited-thread resume    | `cmd_resume`                  | Operator action: probe one thread, then a few at a time at T3's shared pace, in the order below, skipping threads already moving.                                                                                                                                                                                                                                                 |
 
 ## 5. State
 
@@ -232,12 +232,24 @@ bearer token:
 - `POST /api/t4/threads/:id/delete` — `t4 run`'s throwaway threads
 - `POST /api/t4/launch` — launch with a preset and linked issues (the dashboard's Linear spawn)
 - `POST /api/t4/threads/:id/restore` — unarchive / unsettle / unsnooze
-- `POST /api/t4/resume-limited` — the limited-thread resume
+- `POST /api/t4/resume-limited` — the limited-thread resume. Every reply, `dryRun`
+  included, carries `order`: the ids of all open threads whose last turn failed,
+  in the order they resume, also those whose logins are still used up. The
+  dashboard sorts its own paced queue by it.
 - `POST /api/t4/threads/:id/message` — operator message
 - `GET /api/t4/threads/:id/context` — what the user typed in the thread, their
   card answers, what is open, and up to three open threads outside its launch
   family whose titles look like the same work (AI-172; read by t4's
   `t4-rules-hook` after a compaction and before a card goes up)
+
+After a usage limit only a few threads resume at a time, so one order decides who
+waits hours (`t4/limitResumeOrder.ts`; T3's own sweep, this route and the
+dashboard all use it): release managers, then threads with a word from the user
+no more than 24 hours before their stop, newest word first, then the oldest
+stop. A helper takes the place of the thread it works for. The user's last word
+is `latestUserAuthoredMessageAt`, which leaves out t4's own notes
+(`t4/t4Notes.ts`): they arrive as `createdBy: "user"`, and signing them `system`
+would reopen no task for a helper's parent and leave queued messages on hold.
 
 The t4 dashboard and reaper move to these plus V2's read routes, adapted to
 the V2 thread shape. Dashboard features are unchanged.
