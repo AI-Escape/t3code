@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 
+import { useLauncher } from "../launchProcess.testkit.ts";
 import type { SessionBoxTarget } from "./RemoteProcessTransport.ts";
 import {
   startMockSessionAgent,
@@ -27,6 +28,8 @@ const MTIME_MS = Date.parse("2026-12-31T12:00:00.000Z");
 const MIB = 1024 * 1024;
 
 describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-818, AI-819)", () => {
+  const { startedHere } = useLauncher();
+
   let tmp = "";
   let homeDir = "";
   let agent: StartedMockSessionAgent;
@@ -157,6 +160,7 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
       sent: 2,
       noRoom: 0,
     });
+    expect(startedHere("t4-private-restore-")).toEqual([]);
     const boxDir = NodePath.join(tmp, "box/home/max/private");
     const onBox = (name: string) =>
       NodeFS.readFileSync(NodePath.join(boxDir, "USA-1", name), "utf8");

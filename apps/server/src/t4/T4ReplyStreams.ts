@@ -3,7 +3,6 @@
  * t4 fork (AI-655): supervises an optional per-client event-stream subprocess (e.g. `usars events`)
  * that emits NDJSON event notices so `T4ReplyWatch` wakes immediately instead of polling on timers.
  */
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -20,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
+import * as LaunchProcess from "./launchProcess.ts";
 import * as T4Store from "./T4Store.ts";
 
 const META_KEY = "reply-event-stream-state";
@@ -279,22 +279,24 @@ const formatIsoOrNull = (ms: number | null): string | null =>
 
 const nodeStreamSpawner: StreamSpawner = {
   spawn: (command, env) => {
-    const child = NodeChildProcess.spawn("bash", ["-c", command], {
+    const child = LaunchProcess.spawn("bash", ["-c", command], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
       env,
     });
-    child.stdout?.setEncoding("utf8");
-    child.stderr?.setEncoding("utf8");
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     return {
-      pid: child.pid ?? null,
+      get pid() {
+        return child.pid ?? null;
+      },
       onStdout: (listener) => {
-        child.stdout?.on("data", (chunk: string | Buffer) => {
+        child.stdout.on("data", (chunk: string | Buffer) => {
           listener(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
         });
       },
       onStderr: (listener) => {
-        child.stderr?.on("data", (chunk: string | Buffer) => {
+        child.stderr.on("data", (chunk: string | Buffer) => {
           listener(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
         });
       },
@@ -679,7 +681,6 @@ const make = Effect.fn("t4.T4ReplyStreams.make")(function* (options?: T4ReplyStr
 
     yield* Effect.logInfo("t4.reply-streams.started", {
       stream: def.name,
-      pid: proc.pid,
       afterId: lastEventId,
       isRestart,
     });

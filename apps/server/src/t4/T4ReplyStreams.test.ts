@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
+import { useLauncher } from "./launchProcess.testkit.ts";
 import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
@@ -121,6 +122,8 @@ const isPidAlive = (pid: number): boolean => {
 };
 
 describe("T4ReplyStreams (AI-655)", () => {
+  const { startedHere } = useLauncher();
+
   it.effect(
     "filters streams strictly by active client (T4_CLIENT and T4_LABEL) and merges config files by name",
     () =>
@@ -597,6 +600,7 @@ describe("T4ReplyStreams (AI-655)", () => {
 
       const grandchildPid = Number(NodeFS.readFileSync(childPidFile, "utf8").trim());
       expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+      expect(startedHere(childPidFile)).toEqual([]);
 
       // Closing the scope sends SIGTERM to -child.pid, killing both bash and its grandchild sleep.
       yield* Scope.close(scope, Exit.void);

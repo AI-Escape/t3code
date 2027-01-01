@@ -3,7 +3,6 @@
  * t4 fork (AI-769): Local worktree snapshot exporter matching `t4-session-agent`'s `hydrateSnapshot`.
  * Strictly isolates one worktree from mserv's shared `.git` (no sibling branches, no shared stashes).
  */
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -11,6 +10,8 @@ import * as NodePath from "node:path";
 
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
+
+import * as LaunchProcess from "../launchProcess.ts";
 
 const DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES = 524_288_000;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
@@ -724,34 +725,26 @@ function collectReviewCacheFiles(input: {
   return results;
 }
 
-function execFileBuffer(
+async function execFileBuffer(
   command: string,
   args: ReadonlyArray<string>,
   options: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv } = {},
 ): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    NodeChildProcess.execFile(
-      command,
-      [...args],
-      {
-        encoding: "buffer",
-        maxBuffer: 128 * 1024 * 1024,
-        timeout: options.timeoutMs ?? GIT_SUBPROCESS_TIMEOUT_MS,
-        env: options.env ?? process.env,
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const stderrText = Buffer.isBuffer(stderr) ? stderr.toString("utf8").trim() : "";
-          const detail = stderrText ? `: ${stderrText.slice(0, 400)}` : "";
-          reject(
-            new Error(`${command} ${args.slice(0, 4).join(" ")} failed${detail}`, { cause: err }),
-          );
-          return;
-        }
-        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
-      },
-    );
+  const failed = (detail: string, cause: unknown) =>
+    new Error(`${command} ${args.slice(0, 4).join(" ")} failed${detail}`, { cause });
+  const { code, signal, stdout, stderr } = await LaunchProcess.execFile(command, args, {
+    timeoutMs: options.timeoutMs ?? GIT_SUBPROCESS_TIMEOUT_MS,
+    maxBytes: 128 * 1024 * 1024,
+    env: options.env,
+  }).catch((cause: unknown) => {
+    throw failed("", cause);
   });
+  if (code === 0) return stdout;
+  const stderrText = stderr.toString("utf8").trim();
+  throw failed(
+    stderrText ? `: ${stderrText.slice(0, 400)}` : "",
+    new Error(`Ended with ${code === null ? signal : `exit code ${code}`}`),
+  );
 }
 
 async function hasZstd(): Promise<boolean> {

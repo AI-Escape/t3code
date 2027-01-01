@@ -6,7 +6,6 @@
  * may be deleted, and mserv -> box for files too big for the bootstrap bundle. All of them compare
  * file lists, so none depends on what a box says about itself.
  */
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -14,6 +13,7 @@ import * as NodePath from "node:path";
 
 import * as DateTime from "effect/DateTime";
 
+import * as LaunchProcess from "../launchProcess.ts";
 import {
   agentFsList,
   agentFsRead,
@@ -994,9 +994,9 @@ async function boxRoomBytes(target: SessionBoxTarget): Promise<number> {
 
 function runTar(args: ReadonlyArray<string>, signal?: AbortSignal): Promise<number | null> {
   return new Promise((resolve) => {
-    const child = NodeChildProcess.spawn("tar", [...args], {
-      stdio: "ignore",
-      ...(signal !== undefined ? { signal } : {}),
+    const child = LaunchProcess.spawn("tar", [...args], {
+      stdio: ["ignore", "ignore", "ignore"],
+      signal,
     });
     child.on("error", () => resolve(null));
     child.on("close", (code) => resolve(code));

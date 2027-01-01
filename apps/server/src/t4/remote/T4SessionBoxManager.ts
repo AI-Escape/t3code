@@ -4,7 +4,6 @@
  * t4 fork (AI-770, AI-771): Ephemeral per-session EC2 Session Box manager (lifecycle,
  * opt-in policy, credential/shared-home sync, preview port leases, and remote I/O).
  */
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -35,6 +34,7 @@ import {
 } from "@t3tools/contracts";
 import type * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ServerConfig from "../../config.ts";
+import * as LaunchProcess from "../launchProcess.ts";
 import { hasBlockingRuntimeRequest, isRunning, isSettled, isSnoozed } from "../T4Threads.ts";
 
 import {
@@ -792,37 +792,18 @@ function sha256Hex(content: Buffer | Uint8Array | string): string {
   return NodeCrypto.createHash("sha256").update(content).digest("hex");
 }
 
-function runExecFile(
+/** Rejects when the command could not start; an end by signal or time limit counts as exit code 1. */
+async function runExecFile(
   command: string,
   args: ReadonlyArray<string>,
   options: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ readonly stdout: string; readonly stderr: string; readonly code: number }> {
-  return new Promise((resolve, reject) => {
-    NodeChildProcess.execFile(
-      command,
-      [...args],
-      {
-        timeout: options.timeoutMs ?? 120_000,
-        maxBuffer: 16 * 1024 * 1024,
-        env: options.env ?? process.env,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const code =
-            typeof (error as { code?: unknown }).code === "number"
-              ? (error as { code: number }).code
-              : 1;
-          if (typeof (error as { code?: unknown }).code === "string") {
-            reject(error);
-            return;
-          }
-          resolve({ stdout: String(stdout), stderr: String(stderr), code });
-          return;
-        }
-        resolve({ stdout: String(stdout), stderr: String(stderr), code: 0 });
-      },
-    );
+  const { stdout, stderr, code } = await LaunchProcess.execFile(command, args, {
+    timeoutMs: options.timeoutMs ?? 120_000,
+    maxBytes: 16 * 1024 * 1024,
+    env: options.env,
   });
+  return { stdout: stdout.toString("utf8"), stderr: stderr.toString("utf8"), code: code ?? 1 };
 }
 
 export type DevboxAwsCommand =
@@ -1215,7 +1196,7 @@ function runDevboxJobChildWithStdin(
   options: { readonly timeoutMs: number; readonly env: NodeJS.ProcessEnv },
 ): Promise<DevboxJobDriverResult> {
   return new Promise((resolve) => {
-    const child = NodeChildProcess.spawn(command, [...args], {
+    const child = LaunchProcess.spawn(command, [...args], {
       stdio: ["pipe", "pipe", "pipe"],
       env: options.env,
     });
@@ -2479,7 +2460,7 @@ async function acquireReservationFlockLocks(
     return { lockPaths: [], release: async () => {} };
   }
   return await new Promise<FlockLockHandle>((resolve, reject) => {
-    const child = NodeChildProcess.spawn("python3", ["-u", "-c", FLOCK_HOLDER_PY, ...sorted], {
+    const child = LaunchProcess.spawn("python3", ["-u", "-c", FLOCK_HOLDER_PY, ...sorted], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     let settled = false;
@@ -2673,7 +2654,7 @@ async function runTarArchive(
   | { readonly ok: false; readonly reason: "too_large" | "failed" }
 > {
   return await new Promise((resolve) => {
-    const child = NodeChildProcess.spawn("tar", [...tarArgs], {
+    const child = LaunchProcess.spawn("tar", [...tarArgs], {
       stdio: ["ignore", "pipe", "ignore"],
     });
     const chunks: Array<Buffer> = [];
