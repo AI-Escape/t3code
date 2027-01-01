@@ -13,7 +13,8 @@ import * as Schema from "effect/Schema";
 
 import * as LaunchProcess from "../launchProcess.ts";
 
-const DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES = 524_288_000;
+/** Smaller than a box's own limit: this export copies the files on T3's main thread. */
+export const DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES = 524_288_000;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP_ENVELOPE_RESERVE_BYTES = 112 * 1024 * 1024;
 const MAX_SNAPSHOT_ENCODED_B64_BYTES = MAX_BOOTSTRAP_BODY_BYTES - BOOTSTRAP_ENVELOPE_RESERVE_BYTES;

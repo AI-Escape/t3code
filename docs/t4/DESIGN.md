@@ -432,6 +432,8 @@ and every loop swept all boxes, held a git place and took the place of whoever l
   could not go on later (`canResumeLater`) keeps its box.
 - **A sweep asks AWS once.** A box missing from that answer, or changed since, waits for the next sweep,
   because "not in the answer" must never read as "gone".
+- **A box that stopped less than 2 minutes ago is never a ghost.** AWS can still say "running" for some
+  seconds after a stop, by t4 or by the box itself, and a ghost with a safe snapshot loses its disk.
 
 ## Messages to a Session Box (AI-863)
 
@@ -463,6 +465,28 @@ them told the user three times that it waited for an answer it already had.
   that nothing else runs under the old goal.
 - **A typed message keeps its place.** The session does not wait for it, and the composer shows the line
   with "Send now" beside it.
+
+## What a moved conversation left out (AI-872)
+
+When a conversation moves to a new session, the record of the move named every left-out item by ID,
+twice. On a thread with 123,222 of them that was 20.5 MB in one event, and every live listener was cut
+off. Nobody reads the whole list: the prompt names the 20 newest, and a later turn start only asks
+whether one item was already accounted for.
+
+- **The record holds two forms.** `history.omittedItemIds` lists the 20 newest. `history.omittedThrough`
+  holds one pair per run: its ordinal and the position of its last left-out item. Items of another
+  thread (a fork) or without a run (an import) get no pair, because no turn start ever asks about them.
+- **A pair covers only items of its own run.** A queued message can stand among the items of the run
+  before it, so a position range alone would lose it when its run fails. What a run gains after the
+  move stands past its pair and is still carried.
+- **Every caller passes whole runs, and that is what makes a pair right.** Only a retry passes less: it
+  skips what is already accounted for. A new caller that skips other items of a run would have a later
+  turn take them for delivered.
+- **Older records list every ID, in `history` and in `delivery`.** They are never rewritten, so both
+  lists are still read. A turn start loads the lists only from records it can use (`getTurnStartContext`).
+- **At the next merge of T3:** take #62926 and #62961 as they come, and turn the `omittedRuns` entries
+  of #62961 into pairs in `omittedHistory`. Upstream's own form lists messages by ID and would be about
+  7 MB on our largest thread. Keep our copy of #65290 through v0.1.18, which does not have it.
 
 ## Connections of a Session Box (AI-831)
 
