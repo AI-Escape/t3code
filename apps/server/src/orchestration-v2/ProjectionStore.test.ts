@@ -9289,6 +9289,91 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("a provider thread's cleanup leaves its thread's own date alone", () =>
+    Effect.gen(function* () {
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const createdAt = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:provider-thread-cleanup");
+      yield* projectionStore.apply({
+        id: EventId.make("event:provider-thread-cleanup:created"),
+        type: "thread.created",
+        threadId,
+        occurredAt: createdAt,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:provider-thread-cleanup"),
+          title: "Provider thread cleanup",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: threadId,
+          },
+          forkedFrom: null,
+          createdAt,
+          updatedAt: createdAt,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: createdAt,
+          deletedAt: null,
+        },
+      });
+      const created = (yield* projectionStore.getThreadProjection(threadId)).thread;
+      const update = (name: string, seconds: number, cleanup?: true) => {
+        const updatedAt = DateTime.add(createdAt, { seconds });
+        const id = ProviderThreadId.make(`provider-thread:provider-thread-cleanup:${name}`);
+        return projectionStore
+          .apply({
+            id: EventId.make(`event:provider-thread-cleanup:${name}`),
+            type: "provider-thread.updated",
+            threadId,
+            driver,
+            occurredAt: updatedAt,
+            ...(cleanup === undefined ? {} : { cleanup }),
+            payload: {
+              id,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt,
+              updatedAt,
+            },
+          })
+          .pipe(
+            Effect.andThen(projectionStore.getThreadProjection(threadId)),
+            Effect.map(({ thread }) => ({ thread, id, updatedAt })),
+          );
+      };
+
+      const cleaned = yield* update("cleanup", 5, true);
+      assert.deepEqual(cleaned.thread, { ...created, activeProviderThreadId: cleaned.id });
+      const used = yield* update("used", 10);
+      assert.deepEqual(used.thread, {
+        ...created,
+        activeProviderThreadId: used.id,
+        updatedAt: used.updatedAt,
+      });
+    }),
+  );
+
   it.effect("preserves delegated completion ownership across stale run and task updates", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
