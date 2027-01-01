@@ -1,0 +1,190 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { expect, it } from "@effect/vitest";
+import {
+  MessageId,
+  NodeId,
+  type OrchestrationV2ThreadShell,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
+
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { briefResumeMessagePrefix } from "./questionBrief.ts";
+import * as T4Delivery from "./T4Delivery.ts";
+import * as T4MissingBriefs from "./T4MissingBriefs.ts";
+
+const NOW = Date.UTC(2027, 0, 1, 23);
+const minutesAgo = (minutes: number) => DateTime.makeUnsafe(NOW - minutes * 60_000);
+const requestId = RuntimeRequestId.make("req-theme-card");
+
+interface Turn {
+  readonly status: string;
+  readonly endedMinutesAgo: number;
+  readonly reply: string;
+  readonly userMessageId?: string;
+}
+
+/** A session whose first turn asked the question, with the turns given. */
+const session = (
+  name: string,
+  turns: ReadonlyArray<Turn>,
+  shell: Partial<OrchestrationV2ThreadShell> = {},
+) => {
+  const threadId = ThreadId.make(`t4-${name}`);
+  const runId = (index: number) => RunId.make(`run:${name}:${index + 1}`);
+  const last = turns.length - 1;
+  const thread = {
+    ...liveThreadShell(threadId, { activeRunId: null }),
+    status: turns[last]!.status,
+    latestRunId: runId(last),
+    latestRunCompletedAt: minutesAgo(turns[last]!.endedMinutesAgo),
+    latestRunRequestedAt: minutesAgo(turns[last]!.endedMinutesAgo + 1),
+    latestUserMessageAt: minutesAgo(turns[last]!.endedMinutesAgo + 1),
+    pendingRuntimeRequest: {
+      id: requestId,
+      kind: "user_input",
+      createdAt: minutesAgo(180),
+      blocking: false,
+    },
+    ...shell,
+  } as OrchestrationV2ThreadShell;
+  const records = {
+    runs: turns.map((turn, index) => ({
+      id: runId(index),
+      threadId,
+      ordinal: index + 1,
+      status: turn.status,
+      userMessageId: turn.userMessageId ?? `user-${index}`,
+      completedAt: minutesAgo(turn.endedMinutesAgo),
+    })),
+    messages: turns.map((turn, index) => ({
+      id: MessageId.make(`reply-${index}`),
+      runId: runId(index),
+      role: "assistant",
+      text: turn.reply,
+      streaming: false,
+      createdAt: minutesAgo(turn.endedMinutesAgo),
+    })),
+    runtimeRequests: [
+      {
+        id: requestId,
+        kind: "user_input",
+        status: "pending",
+        createdAt: minutesAgo(180),
+        nativeRequestRef: null,
+        responseCapability: { type: "message" },
+      },
+    ],
+    turnItems: [
+      {
+        type: "user_input_request",
+        id: TurnItemId.make("item-ask"),
+        runId: runId(0),
+        nodeId: NodeId.make("node-ask"),
+        ordinal: 1,
+        status: "running",
+        requestId,
+        questions: [{ id: "q1", header: "Question", question: "Go live?", options: [] }],
+        updatedAt: minutesAgo(180),
+      },
+    ],
+  };
+  return { thread, records };
+};
+
+const LIMIT = "You've hit your weekly limit · resets Jan 4, 4pm (America/Los_Angeles)";
+const cutByLimit: Turn = { status: "failed", endedMinutesAgo: 179, reply: LIMIT };
+const answeredSibling: Turn = { status: "completed", endedMinutesAgo: 5, reply: "Noted, thanks." };
+
+const sweep = Effect.fnUntraced(function* (
+  { thread, records }: ReturnType<typeof session>,
+  failReads: boolean = false,
+) {
+  const sent: Array<Parameters<T4Delivery.T4DeliveryShape["deliver"]>[0]> = [];
+  yield* T4MissingBriefs.sweep.pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        NodeCrypto.layer,
+        Layer.succeed(T4Delivery.T4Delivery, {
+          deliver: (input) =>
+            (input.stillCurrent ?? Effect.succeed(true)).pipe(
+              Effect.flatMap((current) =>
+                current
+                  ? Effect.sync(() => {
+                      sent.push(input);
+                      return { messageId: input.messageId!, delivery: "started", how: "delivered" };
+                    })
+                  : Effect.fail(new T4Delivery.T4DeliveryError({ message: "changed" })),
+              ),
+            ),
+        } as T4Delivery.T4DeliveryShape),
+        Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          getShellSnapshot: () => Effect.succeed({ threads: [thread] }),
+          getThreadShell: () => Effect.succeed(thread),
+          getProjectThreadRecords: (_target: unknown, fields: ReadonlyArray<string>) =>
+            failReads && fields.includes("messages")
+              ? Effect.fail("busy")
+              : Effect.succeed(records),
+        } as unknown as ThreadManagementService.ThreadManagementServiceShape),
+      ),
+    ),
+  );
+  return sent;
+});
+
+it.effect("asks once for a brief that no turn of the card wrote, whatever woke the session", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(NOW);
+    const turns = [cutByLimit, answeredSibling];
+    const [ask, ...more] = yield* sweep(session("theme", turns));
+    expect(more).toEqual([]);
+    expect(ask?.text).toBe(T4MissingBriefs.MISSING_BRIEF_NOTE);
+    expect(ask?.messageId?.startsWith(briefResumeMessagePrefix(requestId))).toBe(true);
+    expect(yield* sweep(session("theme", turns))).toEqual([]);
+
+    // The turn it starts is the card's own: cut short it is asked again, finished it is not.
+    const asked = { userMessageId: ask!.messageId!, endedMinutesAgo: 4 };
+    const cutAgain = [...turns, { ...asked, status: "failed", reply: LIMIT }, answeredSibling];
+    expect(yield* sweep(session("theme", cutAgain))).toHaveLength(1);
+    const empty = [...turns, { ...asked, status: "completed", reply: "" }, answeredSibling];
+    expect(yield* sweep(session("theme-asked", empty))).toEqual([]);
+  }),
+);
+
+it.effect("leaves every other session alone", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(NOW);
+    const turns = [cutByLimit, answeredSibling];
+    const wrote = { ...answeredSibling, reply: "The pages are built. Approve to go live." };
+    const quiet = {
+      "has its brief": session("ready", [wrote]),
+      "turn stopped": session("stopped", [
+        cutByLimit,
+        { ...answeredSibling, status: "interrupted" },
+      ]),
+      "turn failed": session("failed", [cutByLimit]),
+      "just ended": session("fresh", [cutByLimit, { ...answeredSibling, endedMinutesAgo: 0 }]),
+      running: session("running", turns, { activeRunId: RunId.make("run:running:3") }),
+      snoozed: session("snoozed", turns, { snoozedUntil: minutesAgo(-60) }),
+      settled: session("settled", turns, { settledOverride: "settled" }),
+      "out of usage": session("limited", turns, {
+        usageLimitResetAt: DateTime.formatIso(minutesAgo(-60)),
+      }),
+    };
+    for (const [why, quietSession] of Object.entries(quiet)) {
+      expect(yield* sweep(quietSession), why).toEqual([]);
+    }
+    const unfiled = session("unfiled", turns);
+    Object.assign(unfiled.records.turnItems[0]!, { runId: null });
+    expect(yield* sweep(unfiled), "card without a turn").toEqual([]);
+    expect(yield* sweep(session("unread", turns), true), "could not be read").toEqual([]);
+    expect(yield* sweep(session("unread", turns)), "read a minute later").toHaveLength(1);
+  }),
+);

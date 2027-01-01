@@ -110,6 +110,9 @@ Claude adapter switches (environment, set in t4's compose):
   its call and brief land in the wake's own turn, later (AI-850).
   After a restart, a finished turn's brief gives way only to the answer to a note that
   asked for the brief (`OPEN_CARD_BRIEF_NOTE`); any other answer is a work update (AI-858).
+  A turn that was cut still gives its brief when it had replied and then stayed silent: T3 had
+  missed its end. Any other cut leaves the card without one, and the next message can be from
+  anyone, so T3 asks for the brief once the session rests (`t4/T4MissingBriefs.ts`, AI-878).
   A usa-rs `Plan` card is held until the turn with the call ends
   (`t4/planBriefGate.ts`), in memory only. Its note says so, and that a turn cut
   off first has to ask again: five cards were lost that way in 12 days while their
