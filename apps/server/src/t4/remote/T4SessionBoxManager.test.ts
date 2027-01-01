@@ -7920,6 +7920,104 @@ if (op === "launch") {
   );
 
   it.effect(
+    "asks AWS about a stopped box once in 15 minutes, and again after a failed answer, a machine still stopping, or a wake (AI-836)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-836";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-836"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+
+        let answer: T4SessionBoxManager.AwsDescribeResult | null = null;
+        const layer = buildManagerLayer(f, {
+          config: { pricingMode: "on-demand" },
+          awsDriver: {
+            ...f.awsDriver,
+            describe: async (input) => {
+              f.awsCalls.push({ op: "describe", boxId: input.boxId, instanceId: input.instanceId });
+              if (answer === null) throw new Error("RequestLimitExceeded");
+              return answer;
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          const pass = Effect.fnUntraced(function* (minute: number) {
+            const before = f.awsCalls.length;
+            const result = yield* mgr.reap({ nowMs: BASE_TIME_MS + minute * 60_000 });
+            return { ...result, calls: f.awsCalls.slice(before).map((call) => call.op) };
+          });
+          const callsOfPasses = (from: number, to: number) =>
+            Effect.forEach(
+              Array.from({ length: to - from + 1 }, (_, index) => from + index),
+              (minute) => pass(minute).pipe(Effect.map(({ calls }) => calls)),
+            ).pipe(Effect.map((calls) => calls.flat()));
+
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-836",
+              worktreePath: "/t3/worktrees/ai-836",
+              instanceId: "i-836",
+              privateIp: "172.31.10.20",
+              directEndpoint: agent.url,
+              pricingMode: "on-demand",
+              state: "stopped",
+              stoppedAt: nowIso,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+
+          // Until AWS says "stopped", every pass asks.
+          expect(yield* callsOfPasses(0, 1)).toEqual(["describe", "describe"]);
+          answer = { state: "stopping", privateIp: null };
+          expect(yield* callsOfPasses(2, 3)).toEqual(["describe", "describe"]);
+
+          answer = { state: "stopped", privateIp: null };
+          expect(yield* callsOfPasses(4, 18)).toEqual(["describe"]);
+
+          // A machine that starts behind T3's back is found at the next lookup.
+          expect(yield* callsOfPasses(19, 25)).toEqual(["describe"]);
+          answer = { state: "running", privateIp: "172.31.10.20" };
+          expect(yield* callsOfPasses(26, 33)).toEqual([]);
+          const found = yield* pass(34);
+          expect(found.stopped).toEqual([boxId]);
+          expect(found.calls).toEqual(["describe", "stop"]);
+
+          answer = { state: "stopped", privateIp: null };
+          expect(yield* callsOfPasses(35, 36)).toEqual(["describe"]);
+          yield* mgr.ensureBoxReady(boxId);
+          expect(yield* mgr.stopBox(boxId)).toEqual({ ok: true });
+          expect(yield* callsOfPasses(37, 38)).toEqual(["describe"]);
+
+          // The box still hibernates on time while the answer is remembered.
+          expect((yield* pass(4 * 60 - 1)).calls).toEqual(["describe"]);
+          const onTime = yield* pass(4 * 60);
+          expect(onTime.hibernated).toEqual([boxId]);
+          expect(onTime.calls).toEqual(["terminate"]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
     "stages request_secret files per-box, shares parent box with subagents, restores/prunes on wake, removes expired strictly on owning boxes, and stages temp tool files without waking (AI-798)",
     () =>
       Effect.gen(function* () {
