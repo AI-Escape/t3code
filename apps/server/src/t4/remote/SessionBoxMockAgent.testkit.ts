@@ -81,6 +81,10 @@ export interface MockAgentState {
   failFsListPaths: Set<string>;
   failFsReadPaths: Set<string>;
   fsReadDelayMs: number;
+  /** Runs before each command; what it returns runs in its place. */
+  beforeCommand: (command: string) => readonly [command: string, ...args: Array<string>] | void;
+  /** Every command that is over, as `<command> <cwd>`. */
+  readonly commandsEnded: Array<string>;
   fsWriteErrorStatus: number | null;
   secretSyncErrorStatus: number | null;
   /** AI-839: what this machine's Docker and load say when T3 asks whether work still runs on it. */
@@ -279,6 +283,8 @@ export async function startMockSessionAgent(
     failFsListPaths: new Set(),
     failFsReadPaths: new Set(),
     fsReadDelayMs: 0,
+    beforeCommand: () => {},
+    commandsEnded: [],
     fsWriteErrorStatus: null,
     secretSyncErrorStatus: null,
     work: {},
@@ -471,7 +477,17 @@ export async function startMockSessionAgent(
               ? ["-c", "kill -TERM $$"]
               : args.map((arg) => arg.replace("/proc/loadavg", loadFile));
         }
-        const child = NodeChildProcess.spawn(body.command, args, {
+        // What the file routes cannot read, a command cannot read either.
+        const unreadable = [...state.failFsListPaths, ...state.failFsReadPaths]
+          .map((path) => mapPath(state.fsRoot, path))
+          .filter((path) => NodeFS.existsSync(path))
+          .map((path) => ({ path, mode: NodeFS.statSync(path).mode & 0o777 }));
+        for (const { path } of unreadable) NodeFS.chmodSync(path, 0);
+        const [command, ...commandArgs] = state.beforeCommand(body.command) ?? [
+          body.command,
+          ...args,
+        ];
+        const child = NodeChildProcess.spawn(command, commandArgs, {
           cwd: mappedCwd,
           env: { ...process.env, ...boxEnv },
           stdio: ["pipe", "pipe", "pipe"],
@@ -509,6 +525,8 @@ export async function startMockSessionAgent(
           }
         });
         child.on("close", (code, signal) => {
+          for (const { path, mode } of unreadable) NodeFS.chmodSync(path, mode);
+          state.commandsEnded.push(`${body.command} ${body.cwd}`);
           if (heldStdout.length > 0) {
             const output = rewriteBytes(Buffer.concat(heldStdout), toServer);
             if (tracked.socket && !tracked.socket.destroyed) {
