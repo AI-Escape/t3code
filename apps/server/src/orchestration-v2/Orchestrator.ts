@@ -21,7 +21,11 @@ import { isListedThreadLineage, sameThreadGroup, threadIssueKeysEqual } from "@t
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import { redactKeyTitles } from "../t4/redactTitles.ts";
-import { formatQuestionAnswerReply, isCardAnswerMessage } from "../t4/answerReceipts.ts";
+import {
+  carriesCardAnswer,
+  formatQuestionAnswerReply,
+  isCardAnswer,
+} from "../t4/answerReceipts.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -271,7 +275,11 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
-import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  cardAnswerQueuePosition,
+  isAutomaticCompletionRun,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   endOrphanedNativeSubagent,
@@ -9471,6 +9479,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       steerWhenReadyRunId === undefined &&
       command.modelSelection === undefined &&
       queuedRunStop === undefined &&
+      !carriesCardAnswer(command.messageId) &&
       !followsCurrentConversation(incomingMessage) &&
       !isBufferedProviderNotification(incomingMessage)
     ) {
@@ -9486,11 +9495,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
     const sentByUserFromClient =
       command.steerFollowUpOfRunId === undefined &&
-      command.createdBy === "user" &&
-      (command.creationSource === "web" ||
-        command.creationSource === "mobile" ||
+      ((command.createdBy === "user" &&
+        (command.creationSource === "web" || command.creationSource === "mobile")) ||
         // t4 fork (AI-167): a card answer is the user's own send, wherever it was given.
-        isCardAnswerMessage(command)) &&
+        isCardAnswer(command.messageId)) &&
       command.scheduledTaskId === undefined;
     const heldRunsToRelease =
       sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
@@ -9625,8 +9633,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.createdBy === "agent" &&
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
-      let steerFollowUpQueuePosition: number | undefined;
-      if (command.steerFollowUpAfterRunOrdinal !== undefined) {
+      // Only an early place is set here: the runs from it on move back by one.
+      let earlyQueuePosition: number | undefined;
+      if (carriesCardAnswer(command.messageId)) {
+        earlyQueuePosition = cardAnswerQueuePosition(projection, incomingMessage);
+      } else if (command.steerFollowUpAfterRunOrdinal !== undefined) {
         const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
         const steerOrdinal =
           projection.turnItems.find(
@@ -9638,7 +9649,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             item.type === "user_message" && item.ordinal < steerOrdinal ? [item.messageId] : [],
           ),
         );
-        steerFollowUpQueuePosition =
+        earlyQueuePosition =
           Math.max(
             0,
             ...projection.runs
@@ -9646,6 +9657,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (candidate) =>
                   candidate.status === "queued" &&
                   (candidate.ordinal <= afterRunOrdinal ||
+                    carriesCardAnswer(candidate.userMessageId) ||
                     earlierSteerMessageIds.has(candidate.userMessageId)),
               )
               .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
@@ -9676,7 +9688,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuePosition:
           queuedRunStop !== undefined
             ? 1
-            : (steerFollowUpQueuePosition ??
+            : (earlyQueuePosition ??
               Math.max(
                 0,
                 ...projection.runs
@@ -9775,11 +9787,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: run,
       });
-      if (steerFollowUpQueuePosition !== undefined) {
+      if (earlyQueuePosition !== undefined) {
         for (const queued of projection.runs) {
           if (
             queued.status !== "queued" ||
-            (queued.queuePosition ?? queued.ordinal) < steerFollowUpQueuePosition
+            (queued.queuePosition ?? queued.ordinal) < earlyQueuePosition
           )
             continue;
           yield* emitEvent({

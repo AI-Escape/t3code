@@ -23,11 +23,21 @@ export const dashboardAnswerCommandId = (
       : `t4:dashboard-answer:${random}`,
   );
 
-/** The message a message-mode card's answer is sent as (`async-answer:<requestId>`). */
-export const isCardAnswerMessage = (command: {
-  readonly createdBy: string;
-  readonly messageId: string;
-}): boolean => command.createdBy === "user" && command.messageId.startsWith("async-answer:");
+/**
+ * Ids of the messages that bring the user's answer to a card: a question's, one whose card was
+ * closed or replaced meanwhile (T4Http), a secret card's and a link card's.
+ */
+const CARD_ANSWER_ID =
+  /^(?:async-answer:|message:t4:dashboard-answer:|message:secret-request:|message:link-request:)/;
+/** Put before the id of a message that Stop dropped unread, once per Stop (T4UnreadSteerReactor). */
+const SENT_AGAIN = /^(?:message:t4-unread-steer:)+/;
+
+/** The user answers a card with this message, now. */
+export const isCardAnswer = (messageId: string): boolean => CARD_ANSWER_ID.test(messageId);
+
+/** The session waits for this message, so it is read next (AI-866). Also when it is sent again. */
+export const carriesCardAnswer = (messageId: string): boolean =>
+  isCardAnswer(messageId.replace(SENT_AGAIN, ""));
 
 interface AskedQuestion {
   readonly id: string;

@@ -390,6 +390,21 @@ then held the release manager for 16 minutes, and no other owner heard that thei
 - **One owner does not hold up the others.** `deliverReleases` waits 20 seconds for each owner, then the
   send goes on in the background. It is the same send: the next pass leaves it alone until it ends.
 
+## The answer to a card is read next (AI-866)
+
+A card answer that could not be steered stood behind every older message. A release manager with 12 of
+them told the user three times that it waited for an answer it already had.
+
+- **`answerReceipts.ts` is the one place that knows which messages bring an answer**, by their ids: a
+  question's, one for a card closed meanwhile, a secret's, a link's, and each of them sent again after
+  Stop. A new kind of card needs its id there, or its answer is read last.
+- **It takes both the place and the order of delivery.** `queuePosition` says nothing between messages
+  and notifications, and the answer to a secret or link card is a notification.
+- **Answers keep their order, and a `/goal` that is first stays first.** It can have stopped a turn so
+  that nothing else runs under the old goal.
+- **A typed message keeps its place.** The session does not wait for it, and the composer shows the line
+  with "Send now" beside it.
+
 ## Connections of a Session Box (AI-831)
 
 Codex and OpenCode threads share live connections, and find them by name alone. A connection runs
