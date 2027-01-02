@@ -252,7 +252,7 @@ describe("the thread that takes files from Session Boxes (AI-923)", () => {
       });
       expect(box.readHome(`${area}/AI-1/newer.txt`)).toBe("on mserv");
       expect(box.readHome(`${area}/AI-1/older.txt`)).toBe("from before");
-      // `t4-reaper` deletes artifacts by age, so one keeps the time it arrived here.
+      // An artifact has the time it arrived here, a private file its own.
       expect(NodeFS.statSync(at("older.txt")).mtimeMs === NOW_MS).toBe(area === "private");
 
       const unpacked = boxFile(area, "AI-1/newer.txt", "unpacked", { mtimeMs: NOW_MS - HOUR_MS });
