@@ -88,14 +88,13 @@ const ask = Effect.fn("SessionBoxAntigravityHelpers.ask")(
 );
 
 /**
- * Reuses an answer that keeps a turn open, never one that lets it end. Helpers wait for each other
- * to ask, so an answer that took long is reused for longer: otherwise it is old before the next
- * helper's turn, and each of them asks again.
+ * Helpers wait for each other to ask, so an answer that took long is reused for longer: otherwise
+ * it is old before the next helper's turn, and each of them asks again.
  */
-const reuseWhileAtWork = <Answer>(
+const makeReuse = <Answer>(
   decode: (text: string) => Effect.Effect<Answer, Schema.SchemaError>,
   none: Answer,
-  atWork: (answer: Answer) => number,
+  reusable: (answer: Answer) => boolean,
 ) => {
   const recent = new Map<
     string,
@@ -112,7 +111,7 @@ const reuseWhileAtWork = <Answer>(
     const heard = yield* ask(remote, question, decode, none);
     const endedAt = yield* Clock.currentTimeMillis;
     const answer = heard ?? last?.answer ?? none;
-    if (atWork(answer) === 0) {
+    if (!reusable(answer)) {
       recent.delete(key);
       return answer;
     }
@@ -133,12 +132,14 @@ interface Session {
 
 /** `AntigravityChildWork.ts`'s readers for a Session Box. No answer counts as no helpers. */
 export const makeSessionBoxAntigravityHelpers = () => {
-  const askChildren = reuseWhileAtWork(
+  const askChildren = makeReuse(
     decodeChildren,
     { atWork: [], ended: [] },
-    ({ atWork }) => atWork.length,
+    // "Nothing works" ends a turn.
+    ({ atWork }) => atWork.length > 0,
   );
-  const askDetached = reuseWhileAtWork(decodeDetached, [], (children) => children.length);
+  // This one only finds helpers T3 lost track of.
+  const askDetached = makeReuse(decodeDetached, [], () => true);
   return {
     readChildrenAtWork: (
       remote: SessionBox,

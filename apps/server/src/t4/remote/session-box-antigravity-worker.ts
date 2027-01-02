@@ -21,14 +21,16 @@ const main = Effect.gen(function* () {
   yield* Console.log(yield* answerAntigravityHelperQuestion(question));
 });
 
+// Stdout carries the answer alone, so a failure is logged here and not by `runMain`.
 NodeRuntime.runMain(
   main.pipe(
+    Effect.tapCause((cause) => Effect.logError(cause)),
     Effect.provide(
       Layer.mergeAll(
         NodeServices.layer,
-        // Stdout carries the answer alone.
         Logger.layer([Logger.withConsoleError(Logger.formatLogFmt)]),
       ),
     ),
   ),
+  { disableErrorReporting: true },
 );

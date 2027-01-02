@@ -1189,6 +1189,14 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       expect(yield* ask("call_a")).toEqual([["call_a"], 0]);
       yield* TestClock.adjust("14 seconds");
       expect(yield* ask("call_a")).toEqual([[], 1]);
+
+      // Looking for lost helpers ends no turn, so a slow failure there is not repeated per helper.
+      const lost = onBox.readDetachedChildrenAtWork(remote, {
+        profileDirectory: profile,
+        rootSessionId: ROOT,
+      });
+      const before = runs;
+      expect([yield* lost, yield* lost, runs - before]).toEqual([[], [], 1]);
     }),
   );
 

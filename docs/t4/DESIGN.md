@@ -456,8 +456,8 @@ a turn there ended while its helpers still worked.
   sent and started like the checkpoint worker). The files cannot be copied instead: one is a live SQLite
   database, a missing one makes a finished helper look busy, and a session with 58 helpers has 20 MB.
 - **Nothing is started for a session without helper records.** One small file request says so.
-- **Only "still works" is reused**, for 5 seconds, because T3 polls each helper on its own. "Nothing
-  works" ends a turn and is always asked again.
+- **"Still works" is reused** for 5 seconds, because T3 polls each helper on its own. "Nothing works"
+  ends a turn and is always asked again.
 - **A slow answer is reused for twice the time it took.** Helpers ask one after the other, under the lock
   that Stop needs for its 15 seconds. With a fixed time, an answer of 6 seconds was old before the next
   helper's turn, so 8 helpers kept Stop waiting for over a minute. A question is given up after 7 seconds.
