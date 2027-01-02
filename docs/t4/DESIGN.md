@@ -427,6 +427,13 @@ entry that only a real event can close, and a guard that nudges whoever owes it.
   the current release manager independently of the thread's handoff. A shipment, drop or
   named event wakes that manager for a fresh decision and never grants approval. Unresolved
   work gets an individual check after two hours and a combined daily follow-up after a day.
+  A PR can also go live inside another one (AI-966): GitHub names the PR that brought its merge
+  commit, or a closed PR's last commit, into the default branch. A repository released by hand
+  has no production deploy to compare with, so there t4 records such a PR as shipped when the
+  release manager has recorded that other one. An ordinary PR stays the release manager's call,
+  because being contained in a shipped commit proves nothing there: t4 #1095 (docs) was live at
+  once while #1093 and #1094, in the same commit, waited for a rollout. A closed PR is dropped
+  only when GitHub says that no other one holds its commits; an unreadable answer is asked again.
   `T4_RELEASE_WATCH=off` stops the GitHub deploy checks.
 
 ## Checkpoints of a Session Box (AI-823)

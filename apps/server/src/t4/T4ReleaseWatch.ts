@@ -2,6 +2,8 @@
 /**
  * t4 fork (AI-177): marks a queued or waited-on PR shipped once a successful production deploy
  * contains its merge commit. The guard uses the same merge evidence for daily reminders.
+ * A repository released by hand has no such deploy: there a PR that went in with another one is
+ * live when the release manager has recorded that one (AI-966).
  */
 import { ProjectId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -33,8 +35,6 @@ type Cache = typeof Cache.Type;
 const CacheJson = Schema.fromJsonString(Cache);
 const decodeCache = Schema.decodeUnknownEffect(CacheJson);
 const encodeCache = Schema.encodeEffect(CacheJson);
-/** `;` ends the key, so deleting one PR's cache by prefix never takes PR #12's with #1's. */
-const cacheKey = (projectId: string, pr: number) => `release-watch:${projectId}:${pr};`;
 
 const Run = Schema.Struct({
   databaseId: Schema.optional(Schema.Number),
@@ -54,10 +54,25 @@ const PrView = Schema.Struct({
   files: Schema.optional(Schema.Array(Schema.Struct({ path: Schema.String }))),
   changedFiles: Schema.optional(Schema.Number),
   mergeCommit: Schema.optional(Schema.NullOr(Schema.Struct({ oid: Schema.String }))),
+  headRefOid: Schema.optional(Schema.String),
 });
 const decodePrView = Schema.decodeUnknownEffect(Schema.fromJsonString(PrView));
 const decodePrList = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ number: Schema.Number, ...PrView.fields }))),
+);
+
+const decodeCommitPrs = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Struct({
+        number: Schema.Number,
+        state: Schema.String,
+        merged_at: Schema.NullOr(Schema.String),
+        merge_commit_sha: Schema.NullOr(Schema.String),
+        base: Schema.Struct({ ref: Schema.String }),
+      }),
+    ),
+  ),
 );
 
 const PROD = /prod/i;
@@ -107,8 +122,8 @@ export const foreignPr = (
 /** compare(base...head) answers whether head contains base; kept for the server's life. */
 const contains = new Map<string, boolean>();
 
-const shippedText = (pr: number, run: Run) =>
-  `shipped: PR #${pr} is live in production - t4 saw it in "${run.workflowName ?? "a production deploy"}" (${run.updatedAt ? pacific(Date.parse(run.updatedAt)) : "just now"}). Verify, close your Linear.`;
+const shippedText = (pr: number, viaPr: number | null, run: Run | undefined) =>
+  `shipped: PR #${pr} is live in production${run ? ` - t4 saw it in "${run.workflowName ?? "a production deploy"}" (${run.updatedAt ? pacific(Date.parse(run.updatedAt)) : "just now"})` : ""}. Verify, close your Linear.${viaPr === null ? "" : ` ${T4Releases.wentOutWith(viaPr)}`}`;
 
 /** Include unshipped merges without a handoff in the same daily follow-up. */
 export const releaseMerges = Effect.fn("t4.releaseMerges")(function* (
@@ -119,7 +134,7 @@ export const releaseMerges = Effect.fn("t4.releaseMerges")(function* (
   const store = yield* T4Store.T4Store;
   const keys = rows
     .filter((r) => r.state !== "held" && r.state !== "shipped")
-    .map((row) => [row.pr, cacheKey(row.projectId, row.pr)] as const);
+    .map((row) => [row.pr, T4Store.releaseWatchKey(row)] as const);
   if (!keys.length) return merged;
   const values = yield* store.metaValues(keys.map(([, key]) => key));
   for (const [pr, key] of keys) {
@@ -211,9 +226,12 @@ export const sweep = Effect.gen(function* () {
       ],
       cwd,
     );
-    const deploys = (
-      runsJson ? yield* decodeRuns(runsJson).pipe(Effect.orElseSucceed(() => [])) : []
-    )
+    const runs = runsJson
+      ? yield* decodeRuns(runsJson).pipe(Effect.orElseSucceed(() => undefined))
+      : undefined;
+    // Unreadable is not "no production deploy".
+    if (runs === undefined) continue;
+    const deploys = runs
       .filter(isProductionRun)
       .map((run) => ({
         ...run,
@@ -231,15 +249,32 @@ export const sweep = Effect.gen(function* () {
       // Later runs usually contain the PR too. Prefer the first matching run
       // in the existing lookback, using undated runs only as a fallback.
       .sort((a, b) => (a.updatedAt ?? "9999").localeCompare(b.updatedAt ?? "9999"));
-    // No production deploy workflow here: the release manager's own `shipped` stays the signal.
-    if (deploys.length === 0) continue;
+    const byHand = deploys.length === 0;
+
+    /**
+     * The PR that brought a commit into the default branch. `null`: no other PR holds it.
+     * `undefined`: not known yet, because another one still can bring it in or GitHub didn't answer.
+     */
+    const carrierOf = Effect.fn("t4.carrierOf")(function* (sha: string, pr: number) {
+      const json = yield* gh(["api", `repos/{owner}/{repo}/commits/${sha}/pulls`], cwd);
+      if (!json) return undefined;
+      const holders = yield* decodeCommitPrs(json).pipe(Effect.orElseSucceed(() => undefined));
+      if (holders === undefined) return undefined;
+      const carrier = holders.find((other) => other.merged_at && other.base.ref === defaultBranch);
+      if (carrier) return carrier;
+      return holders.some(
+        (other) => other.number !== pr && (other.state === "open" || other.merged_at),
+      )
+        ? undefined
+        : null;
+    });
 
     for (const { pr, row } of prs) {
       // Held is the release manager's call (a user-gated promotion, a revert, a wait on staff):
       // the watch never overrides it.
       if (row?.state === "held") continue;
       if (!row && (yield* store.releaseOutcome({ projectId, pr }))) continue;
-      const key = cacheKey(projectId, pr);
+      const key = T4Store.releaseWatchKey({ projectId, pr });
       const stored = yield* store.meta(key).pipe(Effect.orElseSucceed(() => undefined));
       let cache: Cache =
         stored === undefined
@@ -262,7 +297,10 @@ export const sweep = Effect.gen(function* () {
               })),
             );
       if (
-        (cache.mergeSha === null || (split && !cache.components)) &&
+        (cache.mergeSha === null ||
+          // Looked up while no production deploy was among the newest runs.
+          (!byHand && cache.mergedAt === null) ||
+          (split && !cache.components)) &&
         !cache.closed &&
         now - cache.lookedAt >= LOOKUP_EVERY_MS
       ) {
@@ -273,15 +311,27 @@ export const sweep = Effect.gen(function* () {
             "view",
             String(pr),
             "--json",
-            "state,mergedAt,baseRefName,mergeCommit" + (split ? ",files,changedFiles" : ""),
+            "state,mergedAt,baseRefName,mergeCommit,headRefOid" +
+              (split ? ",files,changedFiles" : ""),
           ],
           cwd,
         );
         const view = viewJson
           ? yield* decodePrView(viewJson).pipe(Effect.orElseSucceed(() => undefined))
           : undefined;
-        if (view?.state === "CLOSED") cache = { ...cache, closed: true };
-        else if (view?.state === "MERGED" && view.mergeCommit && foreignPr(row, view.mergedAt)) {
+        if (view?.state === "CLOSED" && view.headRefOid) {
+          const carrier = yield* carrierOf(view.headRefOid, pr);
+          if (carrier === null || (carrier && foreignPr(row, carrier.merged_at)))
+            cache = { ...cache, closed: true };
+          else if (carrier)
+            cache = {
+              ...cache,
+              mergeSha: carrier.merge_commit_sha,
+              mergedAt: carrier.merged_at,
+              viaPr: carrier.number,
+              ...(split ? { components: requiredComponents(view) } : {}),
+            };
+        } else if (view?.state === "MERGED" && view.mergeCommit && foreignPr(row, view.mergedAt)) {
           // Merged long before it was queued: the same number in this repo, not the owner's PR
           // (another repo's PR filed in this queue). Never look at it again.
           cache = { ...cache, closed: true };
@@ -323,7 +373,19 @@ export const sweep = Effect.gen(function* () {
                 viaPr: via.number,
               };
           }
+          if (byHand && cache.mergeSha !== null) {
+            // "Contained in a shipped commit" proves nothing here: documentation is live at once,
+            // while other PRs in the same commit still wait for a rollout.
+            const carrier = yield* carrierOf(cache.mergeSha, pr);
+            cache = {
+              ...cache,
+              mergeSha: carrier ? cache.mergeSha : null,
+              viaPr: carrier && carrier.number !== pr ? carrier.number : null,
+            };
+          }
         }
+        // The guard reads a merge time as "waits for a production deploy".
+        if (byHand) cache = { ...cache, mergedAt: null };
       }
 
       if (cache.closed && row === undefined) {
@@ -333,7 +395,6 @@ export const sweep = Effect.gen(function* () {
           observedAbsent: true,
           notice: { batch: `closed:${projectId}:${pr}:${now}` },
         });
-        yield* store.deleteMeta(key).pipe(Effect.ignore);
         continue;
       }
 
@@ -369,32 +430,44 @@ export const sweep = Effect.gen(function* () {
         }
       }
 
-      if (shippedBy !== undefined) {
+      const liveWithCarrier =
+        byHand &&
+        cache.viaPr !== null &&
+        (yield* store.releaseOutcome({ projectId, pr: cache.viaPr })) === "shipped";
+
+      if (shippedBy !== undefined || liveWithCarrier) {
+        const release =
+          shippedBy === undefined
+            ? {
+                releaseId: `with:${cache.viaPr}`,
+                note: `went out with PR #${cache.viaPr} (seen by t4)`,
+              }
+            : {
+                releaseId:
+                  shippedBy.databaseId === undefined
+                    ? `revision:${deployedSha(shippedBy)}`
+                    : `run:${shippedBy.databaseId}`,
+                deployedSha: deployedSha(shippedBy),
+                deployedAt: shippedBy.updatedAt,
+                note: `live in "${shippedBy.workflowName ?? "production"}" (seen by t4)`,
+              };
         yield* store.updateRelease({
           projectId,
           pr,
           state: "shipped",
           observed: row ?? null,
           notice: {
-            batch: `deploy:${projectId}:${pr}:${shippedBy.databaseId ?? deployedSha(shippedBy)}:${now}`,
-            body:
-              shippedText(pr, shippedBy) +
-              (cache.viaPr !== null ? ` It went out with PR #${cache.viaPr}.` : ""),
+            batch: `deploy:${projectId}:${pr}:${release.releaseId}:${now}`,
+            body: shippedText(pr, cache.viaPr, shippedBy),
           },
-          releaseId:
-            shippedBy.databaseId === undefined
-              ? `revision:${deployedSha(shippedBy)}`
-              : `run:${shippedBy.databaseId}`,
-          deployedSha: deployedSha(shippedBy),
-          deployedAt: shippedBy.updatedAt,
+          ...release,
           at: DateTime.formatIso(DateTime.makeUnsafe(now)),
-          note: `live in "${shippedBy.workflowName ?? "production"}" (seen by t4)`,
         });
-        yield* store.deleteMeta(key).pipe(Effect.ignore);
         yield* Effect.logInfo("t4.release-watch-shipped", {
           projectId,
           pr,
-          deploy: shippedBy.workflowName,
+          deploy: shippedBy?.workflowName ?? null,
+          via: cache.viaPr,
           owner: row?.ownerThreadId ? shortId(row.ownerThreadId) : null,
           waiters: waiters.filter((w) => w.projectId === projectId && w.pr === pr).length,
         });
