@@ -596,10 +596,11 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     } as const;
   }
   const before = previous === undefined ? undefined : yield* configOf(previous);
-  // An older dashboard tab and `t4-role` do not send the list.
+  // An older dashboard tab does not send the list. Where there is none yet, none is added either:
+  // `t4-role` compares the answer with what it sent.
   const config: RoleConfig =
-    input.config.fallbacks === undefined
-      ? { ...input.config, fallbacks: before?.fallbacks ?? null }
+    input.config.fallbacks === undefined && before?.fallbacks !== undefined
+      ? { ...input.config, fallbacks: before.fallbacks }
       : input.config;
   const refused = yield* refusedFallbacks(config.fallbacks ?? [], before?.fallbacks ?? []);
   if (refused !== null) return { error: refused } as const;

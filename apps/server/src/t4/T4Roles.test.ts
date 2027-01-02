@@ -1224,17 +1224,21 @@ describe("t4 roles", () => {
       assert.deepEqual((yield* call("")).body.fallbacks, []);
 
       const own = [choice("gpt-6.2-sol"), choice("gemini-4-neon")];
-      const made = yield* call("", role(own));
+      const made = yield* call("", role());
       assert.equal(made.status, 200, JSON.stringify(made.body));
       const { id } = made.body.role;
       const saved = Effect.map(call(""), ({ body }) => body.roles[0]);
-      // An older dashboard tab sends no list.
-      yield* call("", role(undefined, id));
-      assert.deepEqual((yield* saved).config.fallbacks, own);
       assert.isNull((yield* saved).status.fallback);
-      for (const fallbacks of [[], null]) {
-        yield* call("", role(fallbacks, id));
-        assert.deepEqual((yield* saved).config.fallbacks, fallbacks);
+      // `t4-role` and an older dashboard tab send none: what is stored stays, also when that is none.
+      const withoutList = role(undefined, id);
+      assert.deepEqual((yield* call("", withoutList)).body.role.config, withoutList.config);
+      assert.deepEqual((yield* saved).config, withoutList.config);
+      for (const fallbacks of [own, [], null]) {
+        const config = { ...withoutList.config, fallbacks };
+        for (const sent of [role(fallbacks, id), withoutList]) {
+          assert.deepEqual((yield* call("", sent)).body.role.config, config);
+          assert.deepEqual((yield* saved).config, config);
+        }
       }
 
       for (const [fallbacks, error] of [

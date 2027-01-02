@@ -544,7 +544,8 @@ question, and any other role stood still: its check-ins were held, or failed on 
 - **Nothing moves under work that still runs**: a turn, its question, a command in the background.
 - **It runs as a job of its own and again before the triggers of each sweep.** The triggers of one sweep
   can take minutes, which must not hold up a stopped role, and what they start must not go to a model
-  that is used up.
+  that is used up. The two start in the same tick, and a save can come in between, so each reads the role
+  again under the lock: an older copy would undo a pick that the other one had just kept.
 
 ## A release manager reads what waits together (AI-901)
 
