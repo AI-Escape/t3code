@@ -7224,7 +7224,7 @@ describe("a finished session that is opened again (AI-956)", () => {
   );
 
   it.effect.each([
-    "its own turn ran here since",
+    "its own turn ran here since, and the box was ended once more",
     "a fork's turn ran here since, now archived",
     "the box has no copy",
     "the copy's file is gone",
@@ -7248,8 +7248,10 @@ describe("a finished session that is opened again (AI-956)", () => {
           }),
         });
       switch (reason) {
-        case "its own turn ran here since":
+        case "its own turn ran here since, and the box was ended once more":
           yield* ranHere(threadId);
+          yield* TestClock.adjust("1 minute");
+          expect(yield* session.boxes.terminateBox(boxId)).toEqual({ ok: true });
           break;
         case "a fork's turn ran here since, now archived": {
           const fork = ThreadId.make("thread:reopen:fork");

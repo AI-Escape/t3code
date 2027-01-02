@@ -8015,7 +8015,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           yield* store
             .updateBox(box.boxId, {
               state: "terminated",
-              terminatedAt: now,
+              // A second end keeps the time: work done here since the first must still count (AI-956).
+              terminatedAt: box.state === "terminated" ? (box.terminatedAt ?? now) : now,
               instanceId: null,
               privateIp: null,
               attachedThreadsJson: null,
