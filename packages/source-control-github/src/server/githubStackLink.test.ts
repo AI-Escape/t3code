@@ -177,7 +177,7 @@ it.effect("refuses to branch a stack whose layer below already has one above it"
   }),
 );
 
-it.effect.each(["staging", "Staging", "release/2026.1"])(
+it.effect.each(["staging", "Staging", "release/2026.1", "t4"])(
   "leaves a PR on %s out of that branch's open release PR",
   (base) =>
     Effect.gen(function* () {

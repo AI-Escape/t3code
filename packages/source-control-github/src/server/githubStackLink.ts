@@ -1,3 +1,4 @@
+import { isLongLivedBranchName } from "@t3tools/shared/git";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -51,12 +52,6 @@ const decodeBranch = Schema.decodeEffect(
 
 // Well past any stack a person reviews; it only stops a base-branch cycle.
 const MAX_LAYERS = 30;
-
-// t4 fork: a stack ends at an integration or release branch, so a feature PR never joins that
-// branch's own open release PR (`staging -> main`).
-const LONG_LIVED_BRANCH =
-  /^(?:main|master|staging|stage|dev|develop|development|production|prod|release|beta|canary|next|qa|uat|trunk|integration|releases?\/.*)$/i;
-const isLongLivedBranchName = (ref: string): boolean => LONG_LIVED_BRANCH.test(ref);
 
 /**
  * Puts a pull request into a native stack with the open pull requests below it, which its base
@@ -113,6 +108,8 @@ export const linkGitHubPullRequestStack = Effect.fn("linkGitHubPullRequestStack"
       );
       // Top first; reversed into the host's bottom-to-top order when sent.
       const above = [input.number];
+      // t4 fork: a stack ends at an integration or release branch, so a feature PR never joins that
+      // branch's own open release PR (`staging -> main`).
       while (
         current.base.ref !== current.base.repo.default_branch &&
         !isLongLivedBranchName(current.base.ref)
