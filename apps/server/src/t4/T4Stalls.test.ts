@@ -445,7 +445,7 @@ describe("who stopped the turn (AI-902)", () => {
       expect(added).toContain("These T3 tools never answered: pull_request_create.");
       expect(added).toContain("check for its effect before you call it again");
       expect(added).toMatch(
-        /T3 itself stopped the calls named here\..*"User rejected".*for those calls alone.*not the user/,
+        /T3 itself stopped the unanswered calls named here\..*"User rejected".*for those calls alone.*not the user/,
       );
       expect(added).toContain("Anything the user did stop or decline still stands.");
     }
@@ -467,7 +467,7 @@ describe("who stopped the turn (AI-902)", () => {
       });
       expect(cuts).toEqual([{ runId, reason: T4Stalls.STALL_RECOVERY_REASON }]);
       expect(notes).toHaveLength(1);
-      expect(notes[0]).toContain("T3 itself stopped the calls named here");
+      expect(notes[0]).toContain("T3 itself stopped the unanswered calls named here");
       expect(stalls).toBe(1);
     }).pipe(Effect.provide(T4PlanBriefGate.layer)),
   );

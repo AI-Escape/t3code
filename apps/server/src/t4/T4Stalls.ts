@@ -164,8 +164,8 @@ export const stallNote = (
     ? ""
     : ` These T3 tools never answered: ${hungT3Tools.join(", ")}. Each may still have done its ` +
       "work, so check for its effect before you call it again. Other calls of that step may not " +
-      "have run at all. T3 itself stopped the calls named here. Claude Code may mark them " +
-      '"User rejected" and say to stop and wait: for those calls alone, that was this restart ' +
+      "have run at all. T3 itself stopped the unanswered calls named here. Claude Code may mark " +
+      'them "User rejected" and say to stop and wait: for those calls alone, that was this restart ' +
       "and not the user, so don't wait or ask for a go-ahead because of it. Anything the user did " +
       "stop or decline still stands.") +
   ")";
