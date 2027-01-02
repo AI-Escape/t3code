@@ -1,7 +1,7 @@
 /**
  * t4 fork (AI-871): the models a stopped release manager can move to, and whether each has quota
- * left. Only its card and a wake that is right at one time (AI-889) use this: agents and the model
- * pickers keep their own lists.
+ * left. Only its card, a wake that is right at one time (AI-889) and the fallback of standing roles
+ * (AI-930) use this: agents and the model pickers keep their own lists.
  */
 import {
   isProviderAvailable,
@@ -68,6 +68,8 @@ export interface RmModels {
   readonly offered: ReadonlyArray<RmModel>;
   /** Of the same models, the used-up one that has quota again first, and when. */
   readonly returning: { readonly model: RmModel; readonly at: number } | null;
+  /** Why no model of a provider can run, by its instance: one that is off may list none at all. */
+  readonly offProviders: ReadonlyMap<string, string>;
 }
 
 /** `opus` and `5.6` of `claude-opus-5-6`. */
@@ -214,23 +216,21 @@ const usedUpUntil = (provider: ServerProvider, model: string, now: number): numb
   }
 };
 
+const offReason = (provider: ServerProvider, enabledForProject: boolean): string | null => {
+  const label = providerLabel(provider.driver);
+  if (!provider.enabled || provider.status === "disabled") return `${label} is turned off`;
+  if (!enabledForProject) return `${label} is turned off for this project`;
+  if (!provider.installed || !isProviderAvailable(provider)) return `${label} is not installed`;
+  return provider.auth.status === "unauthenticated" ? `${label} is signed out` : null;
+};
+
 const capacityOf = (input: {
   readonly provider: ServerProvider;
-  readonly enabledForProject: boolean;
   readonly model: string;
   readonly now: number;
   readonly env: NodeJS.ProcessEnv;
 }): RmCapacity => {
   const { provider, model, now, env } = input;
-  const label = providerLabel(provider.driver);
-  if (!provider.enabled || provider.status === "disabled")
-    return { state: "off", why: `${label} is turned off` };
-  if (!input.enabledForProject)
-    return { state: "off", why: `${label} is turned off for this project` };
-  if (!provider.installed || !isProviderAvailable(provider))
-    return { state: "off", why: `${label} is not installed` };
-  if (provider.auth.status === "unauthenticated")
-    return { state: "off", why: `${label} is signed out` };
   const poolBlockedUntil = accountPoolBlockedUntil(provider.instanceId, model, env);
   if (poolBlockedUntil !== undefined) {
     if (poolBlockedUntil <= now) return { state: "free" };
@@ -251,16 +251,21 @@ const capacityOf = (input: {
     : { state: "unknown" };
 };
 
-/** Every model the release manager of `projectId` could run on; `current` is never offered. */
+/**
+ * Every model the release manager of `projectId` could run on (null: whatever one project turned
+ * off); `current` is never offered.
+ */
 export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
-  readonly projectId: ProjectId;
+  readonly projectId: ProjectId | null;
   readonly current: string;
   readonly env?: NodeJS.ProcessEnv;
 }) {
   const env = input.env ?? process.env;
   const now = yield* Clock.currentTimeMillis;
   const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
-  if (Option.isNone(registry)) return { all: [], offered: [], returning: null } as RmModels;
+  if (Option.isNone(registry)) {
+    return { all: [], offered: [], returning: null, offProviders: new Map() } as RmModels;
+  }
   const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const settings = Option.isNone(settingsService)
     ? Option.none()
@@ -275,6 +280,7 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
   ];
 
   const all: Array<RmModel> = [];
+  const offProviders = new Map<string, string>();
   for (const reported of yield* registry.value.getProviders) {
     const prefix = DRIVER_PREFIXES[reported.driver];
     if (prefix === undefined) continue;
@@ -283,9 +289,16 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
       const status = yield* geminiStatus(env);
       if (status !== null) provider = withGeminiStatus(reported, status, now);
     }
-    const enabledForProject = Option.isNone(settings)
-      ? true
-      : resolveProjectProviderInstanceEnabled(settings.value, input.projectId, reported.instanceId);
+    const enabledForProject =
+      Option.isNone(settings) || input.projectId === null
+        ? true
+        : resolveProjectProviderInstanceEnabled(
+            settings.value,
+            input.projectId,
+            reported.instanceId,
+          );
+    const why = offReason(provider, enabledForProject);
+    if (why !== null) offProviders.set(provider.instanceId, why);
     for (const model of provider.models) {
       // Antigravity also resells Claude models, without the quota of the Claude accounts.
       if (
@@ -319,7 +332,10 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
         ...identityOf(model.slug),
         driver: provider.driver,
         efforts,
-        capacity: capacityOf({ provider, enabledForProject, model: model.slug, now, env }),
+        capacity:
+          why !== null
+            ? { state: "off", why }
+            : capacityOf({ provider, model: model.slug, now, env }),
       });
     }
   }
@@ -339,5 +355,6 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
     all,
     offered: listed.filter((model) => model.capacity.state === "free"),
     returning: returning ?? null,
+    offProviders,
   } as RmModels;
 });

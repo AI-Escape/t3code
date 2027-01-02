@@ -58,7 +58,7 @@ const RM_BLOCKED_V2_PREFIX = `${RM_BLOCKED_REQUEST_PREFIX}v2:`;
 /** Continuous stoppage before alerting the user (avoids transient blips and 1-min hand-offs). */
 const RM_ALERT_AFTER_MS = 15 * 60_000;
 /** Skip opening a new usage-limit card when the known reset is already imminent. */
-const RM_ALERT_MIN_REMAINING_MS = 15 * 60_000;
+export const RM_ALERT_MIN_REMAINING_MS = 15 * 60_000;
 /** A turn running past this duration proves the RM recovered (2-second limit failures never clear). */
 const RM_RUNNING_HEALTHY_MS = 30_000;
 /** Fallback acknowledgement expiry when no reset timestamp is known. */
@@ -193,7 +193,7 @@ const runRequestedMs = (rm: Pick<Shell, "latestRunRequestedAt" | "updatedAt">): 
 };
 
 /** True while a newly dispatched turn is still inside its first 30 s (may fail in 2 s on a limit). */
-const isShortRunningBlip = (
+export const isShortRunningBlip = (
   rm: Pick<Shell, "activeRunId" | "status" | "latestRunRequestedAt" | "updatedAt">,
   nowMs: number,
 ): boolean => isRunning(rm) && nowMs - runRequestedMs(rm) < RM_RUNNING_HEALTHY_MS;
@@ -378,8 +378,9 @@ const clearAlertMeta = (
 };
 
 // The sweep must not write back a card the user answered meanwhile, nor one answer sent twice count
-// as two. Held through the answer's delivery: only the sweep and other answers wait for it.
-const blockedStateLock = Semaphore.makeUnsafe(1);
+// as two, nor an answer and the fallback of a role (AI-930) both move one thread. Held through the
+// delivery: only the sweep, that fallback and other answers wait for it.
+export const blockedStateLock = Semaphore.makeUnsafe(1);
 
 /**
  * Reconcile blocked-RM state during `T4ReleaseGuard.sweep`: open one card after
@@ -532,7 +533,7 @@ const entryOf = (models: RmModels, selection: ModelSelection) =>
       entry.selection.instanceId === selection.instanceId,
   );
 
-const labelOf = (models: RmModels, selection: ModelSelection): string =>
+export const labelOf = (models: RmModels, selection: ModelSelection): string =>
   describeModel(
     entryOf(models, selection)?.name ?? modelName(selection.model),
     effortOf(selection),
@@ -881,6 +882,9 @@ const unavailableReason = (model: string, capacity: RmCapacity, now: number): st
   return `${model} is used up${until === null ? "" : ` until ${until}`}.`;
 };
 
+/** Starts the key of a message the fallback of a role sends: nobody but t4 wrote that one. */
+const FALLBACK_KEY_PREFIX = "role-fallback:";
+
 /** False when it did not reach the thread; `outgoing` is saved then. */
 const sendOutgoing = Effect.fnUntraced(function* (input: {
   readonly store: T4Store.T4StoreShape;
@@ -898,8 +902,9 @@ const sendOutgoing = Effect.fnUntraced(function* (input: {
           target: rm,
           text: outgoing.text,
           force: true,
-          createdBy: "user",
-          creationSource: "web",
+          ...(outgoing.key.startsWith(FALLBACK_KEY_PREFIX)
+            ? { createdBy: "system", creationSource: "server" }
+            : { createdBy: "user", creationSource: "web" }),
           idempotencyKey: `rm-blocked-answer:${outgoing.key}`,
           restartsReleaseManager: true,
         }),
@@ -1018,6 +1023,33 @@ const refusedSwitch = (error: unknown, label: string): string | null => {
   }
 };
 
+/** Puts a thread and all that waits for it on `selection`. Null, or why it was refused. */
+export const switchModel = Effect.fn("t4.T4ReleaseAlert.switchModel")(function* (input: {
+  readonly threads: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadId: ThreadId;
+  readonly selection: ModelSelection;
+  readonly label: string;
+  readonly now: number;
+}) {
+  const { threads, threadId, selection, label, now } = input;
+  return yield* threads
+    .dispatch({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make(`t4:rm-switch:${threadId}:${now}`),
+      threadId,
+      modelSelection: selection,
+      moveQueued: true,
+    })
+    .pipe(
+      Effect.as(null),
+      Effect.catch((error) =>
+        Effect.logWarning("t4.rm-switch-failed", { threadId, error }).pipe(
+          Effect.as({ reason: refusedSwitch(error, label) }),
+        ),
+      ),
+    );
+});
+
 /** What an answer leads to. A switch picked for a later time takes the same steps then. */
 const followThrough = (input: {
   readonly store: T4Store.T4StoreShape;
@@ -1096,22 +1128,7 @@ const followThrough = (input: {
     if (unavailable !== null) return yield* askAgain(`${unavailable} ${nothingDone}`, note);
 
     if (isSwitch) {
-      const refused = yield* threads
-        .dispatch({
-          type: "thread.model-selection.set",
-          commandId: CommandId.make(`t4:rm-switch:${thread.id}:${now}`),
-          threadId: thread.id,
-          modelSelection: selection,
-          moveQueued: true,
-        })
-        .pipe(
-          Effect.as(null),
-          Effect.catch((error) =>
-            Effect.logWarning("t4.rm-switch-failed", { threadId: thread.id, error }).pipe(
-              Effect.as({ reason: refusedSwitch(error, label) }),
-            ),
-          ),
-        );
+      const refused = yield* switchModel({ threads, threadId: thread.id, selection, label, now });
       if (refused !== null) {
         return refused.reason === null
           ? TRY_AGAIN
@@ -1127,6 +1144,55 @@ const followThrough = (input: {
   });
   return { save, askAgain, tell, start };
 };
+
+/** What a crash kept from being sent goes along with the next message. */
+const notesWithUnsent = (stored: BlockedReleaseManagerState, nextKey: string) =>
+  stored.outgoing !== null && stored.outgoing.key !== nextKey
+    ? [stored.outgoing.text]
+    : stored.notes;
+
+/**
+ * Whether the user decided what a stopped release manager does next: a switch for a later time, or
+ * "Wait" until then.
+ */
+export const isLeftToUser = (state: BlockedReleaseManagerState | null, now: number): boolean =>
+  state !== null &&
+  (state.timed !== null ||
+    (state.acknowledgedAt !== null && state.ackUntil !== null && now < state.ackUntil));
+
+/**
+ * Starts a stopped role again on the model it was just moved to (AI-930), the way an answer does:
+ * before all that waits, with the notes the user saved, and its card closes. False when the message
+ * did not reach the thread. The caller holds `blockedStateLock`.
+ */
+export const carryOn = Effect.fn("t4.T4ReleaseAlert.carryOn")(function* (input: {
+  readonly store: T4Store.T4StoreShape;
+  readonly delivery: T4Delivery.T4DeliveryShape;
+  readonly threads: ThreadManagementService.ThreadManagementService["Service"];
+  readonly thread: Shell;
+  readonly lead: string;
+  readonly key: string;
+  readonly now: number;
+}) {
+  const { store, delivery, threads, thread, lead, now } = input;
+  const key = rmAlertKey(thread.id);
+  const answerKey = `${FALLBACK_KEY_PREFIX}${input.key}`;
+  const saved = parseBlockedState((yield* store.metaValues([key])).get(key));
+  const stored = stoppageOf(thread, saved, now);
+  const state = { ...stored, notes: notesWithUnsent(stored, answerKey), outgoing: null };
+  const { tell } = followThrough({
+    store,
+    delivery,
+    threads,
+    thread,
+    stored,
+    state,
+    answerKey,
+    now,
+  });
+  const { status } = yield* tell(lead, thread.modelSelection);
+  return status === 200;
+});
 
 /**
  * Handle `POST /api/t4/threads/:threadId/answer` for a `t4:rm-blocked:*` card. An answer that can't
@@ -1164,11 +1230,9 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
     return { status: 200, body: { ok: true, replayed: true } };
   }
   const answerKey = `${requestId}:${submissionId ?? text}`;
-  const unsent = stored.outgoing;
   const state: BlockedReleaseManagerState = {
     ...stored,
-    // What a crash kept from being sent goes along with this answer.
-    notes: unsent !== null && unsent.key !== answerKey ? [unsent.text] : stored.notes,
+    notes: notesWithUnsent(stored, answerKey),
     outgoing: null,
     submissionIds:
       submissionId === undefined
