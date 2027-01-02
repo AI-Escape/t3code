@@ -820,6 +820,14 @@ connections from outside.
 - **What the main thread knows about a box reaches the thread first.** Whether an old private file is a
   copy or a change depends on how the box started, so `boxStarts` and `placing` are awaited before the
   box can send. `SessionBoxFilesThread` keeps it all, because a thread that starts again has to know too.
+- **The box says which files are old copies (AI-905).** A box that starts again offers every file once
+  more, and only it knows which ones it had before: it marks them `fromBefore`, with their time. Such a
+  file never replaces a newer one here, in either folder. T3 remembers nothing for that, so it also
+  holds when T3 restarts in the middle of it.
+- **Only `~/private` has a memory rule besides**, for boxes from before the mark and for files T3 itself
+  puts on a running box. `~/artifacts` must not get one: a file there has the time it arrived here,
+  because `t4-reaper` deletes by age. It nearly always looks newer than the box's, so a file unpacked
+  with an old date after the start would be lost.
 - **No answer means "send it again".** When T3 stops or the thread dies, the connection closes, or T3's
   own port answers 500. A write that began is done first, and only then is it `ok`.
 - **The main thread decides about tokens**, and the thread remembers a good one for a minute, by its

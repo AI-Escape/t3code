@@ -1129,7 +1129,11 @@ export const boxFile = (
   area: "artifacts" | "private",
   relPath: string,
   text: string,
-  more: { readonly mode?: number; readonly mtimeMs?: number } = {},
+  more: {
+    readonly mode?: number;
+    readonly mtimeMs?: number;
+    readonly fromBefore?: boolean;
+  } = {},
 ) => {
   const bytes = Buffer.from(text);
   return { area, relPath, size: bytes.byteLength, sha256: sha256(bytes), bytes, ...more };
