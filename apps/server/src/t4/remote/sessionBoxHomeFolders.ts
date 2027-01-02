@@ -163,7 +163,7 @@ export interface HomeFolder {
   readonly decideCopy: (local: NodeFS.Stats, remote: RemoteFile) => CopyDecision;
 }
 
-const isNewerOnMserv = (local: NodeFS.Stats, remoteMtimeMs: number): boolean =>
+const isNewerOnMserv = (local: { readonly mtimeMs: number }, remoteMtimeMs: number): boolean =>
   local.mtimeMs > remoteMtimeMs + MTIME_TOLERANCE_MS;
 
 const isSameTime = (local: NodeFS.Stats, remoteMtimeMs: number): boolean =>
@@ -212,6 +212,7 @@ export const ARTIFACTS_FOLDER: HomeFolder = {
 export interface HomeFileEntry {
   readonly rel: string;
   readonly size: number;
+  readonly mtimeMs: number;
 }
 
 export type TreeEntry =
@@ -314,7 +315,7 @@ export async function collectSafeFiles(
   });
   return entries.flatMap((entry) =>
     entry.kind === "file" && folder.safeRelPath(entry.rel) !== null
-      ? [{ rel: entry.rel, size: entry.size }]
+      ? [{ rel: entry.rel, size: entry.size, mtimeMs: entry.mtimeMs }]
       : [],
   );
 }
@@ -800,9 +801,12 @@ async function unpackList(packed: Buffer): Promise<Array<string>> {
   return fields;
 }
 
+/** What lies at a path on the box. `other` is a link, or anything else that is no file or folder. */
+type BoxPlace = RemoteFile | "folder" | "other";
+
 /**
  * Every copyable file of one folder on the box, or only those below the top folders in `inside`.
- * Throws when any folder in it cannot be listed.
+ * `places` gets everything seen on the way, by path. Throws when any folder in it cannot be listed.
  */
 async function listRemoteFiles(
   folder: HomeFolder,
@@ -812,14 +816,18 @@ async function listRemoteFiles(
     readonly leftOut?: NotedNames;
     readonly oneByOne?: NotedNames;
     readonly inside?: ReadonlySet<string>;
+    readonly places?: Map<string, BoxPlace>;
   } = {},
 ): Promise<Array<RemoteFile>> {
-  const { leftOut, oneByOne, inside } = options;
+  const { leftOut, oneByOne, inside, places } = options;
   const remoteRoot = `${REMOTE_HOME}/${folder.name}`;
   const root = await session.request("stat_root_failed", (timeoutMs) =>
     agentFsStat(target, remoteRoot, timeoutMs),
   );
-  if (!root.exists || root.type !== "dir") return [];
+  if (!root.exists || root.type !== "dir") {
+    if (root.exists) places?.set("", "other");
+    return [];
+  }
   if (root.realPath && NodePath.posix.resolve(root.realPath) !== remoteRoot) {
     throw new Error(`remote ~/${folder.name} root resolved outside ${remoteRoot}`);
   }
@@ -836,6 +844,8 @@ async function listRemoteFiles(
   ): string | null => {
     if (relDir === "" && inside?.has(entry.name) === false) return null;
     const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    const file = { rel, size: entry.size ?? 0, mtimeMs: entry.mtimeMs ?? null };
+    places?.set(rel, entry.type === "file" ? file : entry.type === "dir" ? "folder" : "other");
     if (entry.type === "dir") {
       const parent = relDir.split("/").at(-1) || undefined;
       if (!folder.isUnsafeSegment(entry.name) && !folder.isExcludedDir(entry.name, parent)) {
@@ -843,7 +853,7 @@ async function listRemoteFiles(
       }
       if (leftOut !== undefined) noteName(leftOut, `${rel}/`);
     } else if (entry.type === "file" && folder.safeRelPath(rel) !== null) {
-      files.push({ rel, size: entry.size ?? 0, mtimeMs: entry.mtimeMs ?? null });
+      files.push(file);
     } else if (leftOut !== undefined) noteName(leftOut, rel);
     return null;
   };
@@ -1358,6 +1368,50 @@ export async function pullLinkedArtifacts(
   return noted;
 }
 
+/** What of mserv's files may go to a box, and what may not because the box has something else there. */
+interface FilesForBox {
+  readonly files: ReadonlyArray<HomeFileEntry>;
+  readonly taken: NotedNames;
+}
+
+/**
+ * Compares `files` with one list of the box's folder. A session can have put a link or a file where
+ * mserv still has the old folder: unpacking below it fails the box's whole start, and rsync would
+ * replace it, so those files stay on mserv (AI-895).
+ */
+async function filesForBox(
+  folder: HomeFolder,
+  target: SessionBoxTarget,
+  session: CopySession,
+  files: ReadonlyArray<HomeFileEntry>,
+  isWanted: (file: HomeFileEntry, onBox: RemoteFile | undefined) => boolean,
+  options: { readonly inside?: ReadonlySet<string> } = {},
+): Promise<FilesForBox> {
+  const places = new Map<string, BoxPlace>();
+  await listRemoteFiles(folder, target, session, { ...options, places });
+  const isBelowFolders = (rel: string): boolean => {
+    let dir = rel;
+    do {
+      dir = dir.slice(0, Math.max(0, dir.lastIndexOf("/")));
+      if ((places.get(dir) ?? "folder") !== "folder") return false;
+    } while (dir !== "");
+    return true;
+  };
+  const taken = noNames();
+  const wanted = files.filter((file) => {
+    const place = places.get(file.rel);
+    if (typeof place === "string" || !isBelowFolders(file.rel)) {
+      noteName(taken, file.rel);
+      return false;
+    }
+    return isWanted(file, place);
+  });
+  return { files: wanted, taken };
+}
+
+const isMissingOrOlderOnBox = (file: HomeFileEntry, onBox: RemoteFile | undefined): boolean =>
+  onBox === undefined || (onBox.mtimeMs !== null && isNewerOnMserv(file, onBox.mtimeMs));
+
 /** Room a box can give to restored files and still have its floor of free space. */
 async function boxRoomBytes(target: SessionBoxTarget): Promise<number> {
   const health = await agentHealth(target);
@@ -1392,36 +1446,37 @@ rm -rf "$dir" "$dir.tar"
 exit $code`;
 
 /**
- * Sends files that did not fit the bootstrap bundle to the box as one streamed archive. Only files
- * the box lacks, or has an older version of, are sent.
+ * Sends `~/private` files to the box as one streamed archive: only those the box lacks, or has an
+ * older version of.
  */
 export async function restorePrivateFiles(input: {
   readonly target: SessionBoxTarget;
   readonly homeDir: string;
-  readonly relPaths: ReadonlyArray<string>;
+  readonly files: ReadonlyArray<HomeFileEntry>;
   readonly signal?: AbortSignal | undefined;
-}): Promise<{ readonly sent: number; readonly noRoom: number }> {
+}): Promise<{ readonly sent: number; readonly noRoom: number; readonly taken: NotedNames }> {
   const session = makeCopySession({
     noProgressMs: RESTORE_LIST_LIMIT_MS,
     maxMs: RESTORE_LIST_LIMIT_MS,
     signal: input.signal,
   });
-  const onBox = new Map(
-    (await listRemoteFiles(PRIVATE_FOLDER, input.target, session)).map((file) => [file.rel, file]),
+  const { files, taken } = await filesForBox(
+    PRIVATE_FOLDER,
+    input.target,
+    session,
+    input.files,
+    isMissingOrOlderOnBox,
   );
   const needed: Array<HomeFileEntry> = [];
-  for (const rel of input.relPaths) {
-    const local = await locateFile(PRIVATE_FOLDER, input.homeDir, rel, { create: false });
-    if (local.kind !== "file") continue;
-    const remote = onBox.get(rel);
-    if (
-      remote === undefined ||
-      (remote.mtimeMs !== null && isNewerOnMserv(local.stat, remote.mtimeMs))
-    ) {
-      needed.push({ rel, size: local.stat.size });
-    }
-  }
-  if (needed.length === 0) return { sent: 0, noRoom: 0 };
+  const seen = new Map<string, LocalDir>();
+  await drainQueue([...files], COMPARE_AT_ONCE, async (file) => {
+    const local = await locateFile(PRIVATE_FOLDER, input.homeDir, file.rel, {
+      create: false,
+      seen,
+    });
+    if (local.kind === "file") needed.push({ ...file, size: local.stat.size });
+  });
+  if (needed.length === 0) return { sent: 0, noRoom: 0, taken };
 
   // The archive and the unpacked files sit on the box's disk together for a moment.
   let roomBytes = (await boxRoomBytes(input.target)) / 2;
@@ -1432,7 +1487,7 @@ export async function restorePrivateFiles(input: {
     sending.push(file.rel);
   }
   const noRoom = needed.length - sending.length;
-  if (sending.length === 0) return { sent: 0, noRoom };
+  if (sending.length === 0) return { sent: 0, noRoom, taken };
 
   const name = `.t4-restore-${NodeCrypto.randomBytes(6).toString("hex")}`;
   const workDir = await NodeFS.promises.mkdtemp(
@@ -1472,41 +1527,39 @@ export async function restorePrivateFiles(input: {
     if (unpacked.code !== 0) {
       throw new Error(`unpack exited ${unpacked.code}: ${unpacked.stderr.slice(0, 300)}`);
     }
-    return { sent: sending.length, noRoom };
+    return { sent: sending.length, noRoom, taken };
   } finally {
     await NodeFS.promises.rm(workDir, { recursive: true, force: true });
   }
 }
 
 /**
- * The `files` that may be unpacked over a disk nobody compared with mserv since it last ran. A file
- * the box has too stays out when either copy is over what the box sends by itself: mserv then may
- * have an older or a half-written one. Throws when the box cannot list its files.
+ * The `files` that may be unpacked over the box's own disk. `checked`: all its files are on mserv, so
+ * only what it lacks or has older. `unchecked`: nobody compared it with mserv since it last ran, so a
+ * file the box has too stays out when either copy is over what the box sends by itself: mserv then
+ * may have an older or a half-written one. Throws when the box cannot list its files.
  */
-export async function artifactsSafeToUnpack(input: {
+export async function artifactsToUnpack(input: {
   readonly target: SessionBoxTarget;
   readonly files: ReadonlyArray<HomeFileEntry>;
+  readonly disk: "checked" | "unchecked";
   readonly signal?: AbortSignal | undefined;
-}): Promise<ReadonlySet<string>> {
+}): Promise<FilesForBox> {
   const session = makeCopySession({
     noProgressMs: UNPACK_LIST_LIMIT_MS,
     maxMs: UNPACK_LIST_LIMIT_MS,
     signal: input.signal,
   });
-  const inside = new Set(input.files.map(({ rel }) => rel.split("/")[0]!));
-  const onBox = new Map(
-    (await listRemoteFiles(ARTIFACTS_FOLDER, input.target, session, { inside })).map((file) => [
-      file.rel,
-      file.size,
-    ]),
-  );
-  return new Set(
-    input.files.flatMap(({ rel, size }) => {
-      const boxSize = onBox.get(rel);
-      return boxSize !== undefined && Math.max(size, boxSize) > BOX_ARTIFACT_COPY_MAX_BYTES
-        ? []
-        : [rel];
-    }),
+  return filesForBox(
+    ARTIFACTS_FOLDER,
+    input.target,
+    session,
+    input.files,
+    input.disk === "checked"
+      ? isMissingOrOlderOnBox
+      : ({ size }, onBox) =>
+          onBox === undefined || Math.max(size, onBox.size) <= BOX_ARTIFACT_COPY_MAX_BYTES,
+    { inside: new Set(input.files.map(({ rel }) => rel.split("/")[0]!)) },
   );
 }
 
@@ -1531,6 +1584,7 @@ export interface ArtifactRestoreResult {
   readonly leftBehind: number;
   readonly leftBehindBytes: number;
   readonly failed: NotedNames;
+  readonly taken: NotedNames;
 }
 
 /**
@@ -1554,12 +1608,14 @@ export async function restoreArtifactFiles(input: {
     maxMs: RESTORE_LIST_LIMIT_MS,
     signal: input.signal,
   });
-  const onBox = new Set(
-    (await listRemoteFiles(ARTIFACTS_FOLDER, target, session)).map((file) => file.rel),
+  const { files, taken } = await filesForBox(
+    ARTIFACTS_FOLDER,
+    target,
+    session,
+    input.files,
+    (_, onBox) => onBox === undefined,
   );
-  const missing = input.files
-    .filter((file) => !onBox.has(file.rel))
-    .toSorted((a, b) => a.size - b.size || a.rel.localeCompare(b.rel));
+  const missing = files.toSorted((a, b) => a.size - b.size || a.rel.localeCompare(b.rel));
   const failed = noNames();
   let sent = 0;
   let sentBytes = 0;
@@ -1631,5 +1687,6 @@ export async function restoreArtifactFiles(input: {
     leftBehind: left.length,
     leftBehindBytes: left.reduce((total, file) => total + file.size, 0),
     failed,
+    taken,
   };
 }

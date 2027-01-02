@@ -311,7 +311,6 @@ function unsettledStoppedProviderTurn(
 }
 
 export const isProviderTurnStartError = Schema.is(ProviderTurnStartError);
-const isSessionBoxError = Schema.is(T4SessionBoxManager.T4SessionBoxError);
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const isProviderAdapterOpenSessionError = Schema.is(
@@ -1395,27 +1394,23 @@ export const layer: Layer.Layer<
         if (input.willRetry === true) return yield* failure;
         const { worktreePath } = projection.thread;
         // A box's folder is never on this machine, so only the box's own error says what is wrong.
-        // Its text is also what the automatic recovery looks for (AI-863).
-        const boxError =
-          failure._tag === "WorktreeRecreateError" && isSessionBoxError(failure.cause)
-            ? failure.cause
-            : undefined;
+        // Its text, which this message ends in, is what the automatic recovery looks for (AI-863).
+        const isBoxFailure = failure._tag === "SessionBoxNotStartedError";
         // Git can refuse the checkout, e.g. while the branch is checked out in the project folder.
         // A folder still missing gets the same recovery as one the provider finds missing.
         const stillMissing =
-          boxError === undefined &&
+          !isBoxFailure &&
           worktreePath !== null &&
           !(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true)));
         yield* settleStartFailure({
           signal: "worktree-recreate-failure",
-          title:
-            boxError === undefined
-              ? "Couldn't recreate thread workspace"
-              : "Couldn't start the Session Box",
-          error: boxError ?? failure,
+          title: isBoxFailure
+            ? "Couldn't start the Session Box"
+            : "Couldn't recreate thread workspace",
+          error: failure,
           ...(stillMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: missingWorkspaceMessage(worktreePath) }
-            : { message: (boxError ?? failure).message }),
+            : { message: failure.message }),
         });
         return;
       }

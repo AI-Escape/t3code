@@ -44,6 +44,17 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
   }
 }
 
+/** t4 fork (AI-895): the folder is on a Session Box, whose disk or saved copy still has the work. */
+export class SessionBoxNotStartedError extends Schema.TaggedError<SessionBoxNotStartedError>()(
+  "SessionBoxNotStartedError",
+  { boxId: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
+    return `This session's work is saved, but its machine did not start.${reason}`;
+  }
+}
+
 class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoBaseError>()(
   "WorktreeRecreateNoBaseError",
   { worktreePath: Schema.String, branch: Schema.String },
@@ -333,12 +344,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
         // Nothing on this disk depends on the wait, and the box wakes without us (AI-834).
         yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
           Effect.mapError(
-            (cause) =>
-              new WorktreeRecreateError({
-                worktreePath,
-                branch: branch ?? remoteBox.branch ?? "HEAD",
-                cause,
-              }),
+            (cause) => new SessionBoxNotStartedError({ boxId: remoteBox.boxId, cause }),
           ),
           Effect.interruptible,
         );
@@ -453,6 +459,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
 
 type RestoreError =
   | WorktreeRecreateError
+  | SessionBoxNotStartedError
   | WorktreeRecreateNoBaseError
   | TaskFolders.TaskFolderCheckoutBlockedError;
 

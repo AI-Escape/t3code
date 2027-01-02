@@ -414,7 +414,9 @@ export async function startMockSessionAgent(
               input: archive,
               stdio: ["pipe", "ignore", "ignore"],
             }).status;
-          if (untar("--zstd") !== 0) untar("-z");
+          if (untar("--zstd") !== 0 && untar("-z") !== 0) {
+            throw new Error("failed to unpack artifactsBundleB64");
+          }
           for (const rel of listFiles(artifactsDir)) recordSentArtifact(rel);
         }
         if (input.onBootstrap) {
