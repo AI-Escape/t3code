@@ -192,12 +192,16 @@ transaction, or a lock that is not held while a message is delivered. No
 database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (T4UsageStoreThread), and so have the files that come from Session Boxes
-(below). Nor does t4 start a process from T3's own, on any thread:
-the kernel copies T3's memory map for it and holds up the main thread meanwhile,
-so code outside Effect starts them with `launchProcess.ts`. Session Boxes are
-read from memory, so only T4SessionBoxStore may write `t4_session_boxes`, and the
-last use saved there can be a minute old, except after a snapshot: a box's disk
-is deleted only when its snapshot is newer than its last use. Tables:
+(below) and each packing of a session's files for its own machine
+(`LocalSnapshotExportThread`). Nor does t4 start a process from T3's own, on any
+thread: the kernel copies T3's memory map for it and holds up the main thread
+meanwhile, so code outside Effect starts them with `launchProcess.ts`. Only the
+main thread has T3's launcher, so the packing asks it to run git and tar, and to
+keep the line for each shared clone: two threads can hold one of Node's own locks
+at once (AI-962). Session Boxes are read from memory, so only T4SessionBoxStore may write
+`t4_session_boxes`, and the last use saved there can be a minute old, except after
+a snapshot: a box's disk is deleted only when its snapshot is newer than its last
+use. Tables:
 
 - `t4_handoffs` (id, kind, from, from_title, to, project, summary, created_at,
   updated_at, settled_at)
