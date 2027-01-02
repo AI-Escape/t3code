@@ -7652,24 +7652,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 SELECT run_id FROM orchestration_v2_projection_runs
                 WHERE thread_id = ${threadId} AND provider_thread_id = ${start.providerThreadId}
                 UNION
-                SELECT run_id FROM orchestration_v2_projection_run_attempts
-                WHERE thread_id = ${threadId} AND provider_thread_id = ${start.providerThreadId}`
-          }
-          ${
-            native.length > 0 || nativeThreadId === null
-              ? sql``
-              : sql`UNION
-                -- Its session can have run under another provider thread.
-                SELECT run_id FROM orchestration_v2_projection_run_attempts
-                WHERE thread_id = ${threadId}
-                  AND json_extract(payload_json, '$.nativeThreadId') = ${nativeThreadId}`
+                SELECT attempts.run_id FROM orchestration_v2_projection_provider_turns AS turns
+                CROSS JOIN orchestration_v2_projection_run_attempts AS attempts
+                  ON attempts.attempt_id = turns.run_attempt_id
+                WHERE turns.provider_thread_id = ${start.providerThreadId}`
           }
           UNION
           SELECT json_extract(runs.payload_json, '$.restartContinuationOfRunId')
           FROM kept CROSS JOIN orchestration_v2_projection_runs AS runs USING (run_id)
         )
+        -- The + keeps SQLite from an index on the thread, which visits every run of it.
         SELECT payload_json FROM orchestration_v2_projection_runs
-        WHERE thread_id = ${threadId} AND run_id IN (SELECT run_id FROM kept)
+        WHERE +thread_id = ${threadId} AND run_id IN (SELECT run_id FROM kept)
         ORDER BY ordinal ASC
       `.pipe(Effect.flatMap(decodeStartRun(threadId)));
       const attempts = yield* sql<PayloadRow>`
@@ -7680,7 +7674,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       `.pipe(Effect.flatMap(decodeStartAttempt(threadId)));
       const providerTurns = yield* sql<PayloadRow>`
         SELECT payload_json FROM orchestration_v2_projection_provider_turns
-        WHERE thread_id = ${threadId} AND provider_turn_id IN (
+        WHERE +thread_id = ${threadId} AND provider_turn_id IN (
           SELECT provider_turn_id FROM orchestration_v2_projection_provider_turns
           WHERE run_attempt_id IN (
             SELECT value FROM json_each(${encodeIdList(attempts.map((attempt) => attempt.id))})
