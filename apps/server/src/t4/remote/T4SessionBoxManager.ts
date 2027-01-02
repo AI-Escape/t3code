@@ -261,6 +261,23 @@ export interface PreviewProxyDriver {
   }) => Promise<ReadonlyArray<PreviewRoute>>;
 }
 
+/**
+ * t4 fork (AI-915): a folder that is on a box though it is not the session's own, for one call. Only
+ * git on that box knows of it, and the same path on this machine is another folder.
+ */
+export const FolderOnSessionBox = Context.Reference<{
+  readonly folder: string;
+  readonly boxId: string;
+} | null>("t4/remote/FolderOnSessionBox", { defaultValue: () => null });
+
+/** Whether `targetPath` is in the folder that `FolderOnSessionBox` names. */
+export const isInFolderOnSessionBox = (targetPath: string) =>
+  Effect.map(
+    Effect.service(FolderOnSessionBox),
+    (held) =>
+      held !== null && (targetPath === held.folder || targetPath.startsWith(`${held.folder}/`)),
+  );
+
 export interface ReadySessionBox {
   readonly box: T4SessionBoxRow;
   readonly target: SessionBoxTarget;
@@ -4411,8 +4428,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return found;
   });
 
-  const getBoxForPath: T4SessionBoxManager["Service"]["getBoxForPath"] = (targetPath) =>
-    store.findOwningBoxByPath(targetPath).pipe(Effect.orElseSucceed(() => null));
+  const getBoxForPath: T4SessionBoxManager["Service"]["getBoxForPath"] = Effect.fnUntraced(
+    function* (targetPath) {
+      const held = yield* FolderOnSessionBox;
+      return held !== null && (yield* isInFolderOnSessionBox(targetPath))
+        ? yield* getBoxById(held.boxId)
+        : yield* store.findOwningBoxByPath(targetPath).pipe(Effect.orElseSucceed(() => null));
+    },
+  );
 
   const listBoxes: T4SessionBoxManager["Service"]["listBoxes"] = (opts) =>
     store.listAll(opts).pipe(Effect.orElseSucceed(() => []));

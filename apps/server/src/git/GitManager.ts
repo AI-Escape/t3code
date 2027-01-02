@@ -102,6 +102,7 @@ import { type GitManagerFailureReason, GitManagerServiceError } from "@t3tools/c
 import { graphemePrefix } from "../utils/graphemePrefix.ts";
 import * as SessionBoxFileSystem from "../t4/remote/sessionBoxFileSystem.ts";
 import * as SessionBoxGitReads from "../t4/remote/sessionBoxGitReads.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isAliasOfUpstreamHead, isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
@@ -3750,14 +3751,31 @@ export const make = Effect.gen(function* () {
       },
       Effect.orElseSucceed(() => null),
     );
+    // t4 fork (AI-915): git on a box lists worktrees of that box, and only its session's own folder
+    // is known to be there.
+    const sessionBox = yield* SessionBoxGitReads.sessionBoxOfFolder(cwd);
+    const onSessionBox =
+      sessionBox === null || worktree === sessionBox.box.worktreePath
+        ? null
+        : { folder: worktree, boxId: sessionBox.box.boxId };
     const own = yield* commonDir(cwd);
-    if (own === null || own !== (yield* commonDir(worktree))) {
+    if (onSessionBox !== null && own === `${onSessionBox.boxId}\0${path.join(worktree, ".git")}`) {
+      // That path is this machine's clone too, and T3 remembers what it read there by path (AI-862).
+      return yield* fail(
+        "worktree-stale",
+        `${worktree}, where Git lists ${branch}, is the clone itself, not a worktree of this repository. Nothing was pushed. Check ${branch} out in a worktree, then try again.`,
+      );
+    }
+    const listedIn = yield* commonDir(worktree).pipe(
+      Effect.provideService(T4SessionBoxManager.FolderOnSessionBox, onSessionBox),
+    );
+    if (own === null || own !== listedIn) {
       return yield* fail(
         "worktree-stale",
         `${worktree}, where Git lists ${branch}, is not a worktree of this repository now. Nothing was pushed. Run git worktree repair or prune, then try again.`,
       );
     }
-    return worktree;
+    return { worktree, onSessionBox };
   });
 
   // A user is waiting on these, so a host's background rate-limit pause must not refuse them.
@@ -3766,10 +3784,16 @@ export const make = Effect.gen(function* () {
   const createPullRequest: GitManager["Service"]["createPullRequest"] = Effect.fn(
     "GitManager.createPullRequest",
   )(function* (request) {
-    const input =
-      request.headBranch === undefined
-        ? request
-        : { ...request, cwd: yield* worktreeOfBranch(request.cwd, request.headBranch) };
+    if (request.headBranch === undefined) return yield* createPullRequestOfFolder(request);
+    const { worktree, onSessionBox } = yield* worktreeOfBranch(request.cwd, request.headBranch);
+    return yield* createPullRequestOfFolder({ ...request, cwd: worktree }).pipe(
+      Effect.provideService(T4SessionBoxManager.FolderOnSessionBox, onSessionBox),
+    );
+  }, asUserAction);
+
+  const createPullRequestOfFolder: GitManager["Service"]["createPullRequest"] = Effect.fn(
+    "GitManager.createPullRequestOfFolder",
+  )(function* (input) {
     const opening =
       input.private === true ? openPrivatePullRequest(input) : pushAndOpenPullRequest(input);
     const opened = yield* input.pushHooks === undefined
@@ -3809,7 +3833,7 @@ export const make = Effect.gen(function* () {
           ),
         ));
     return { ...result, labelsAdded };
-  }, asUserAction);
+  });
 
   /**
    * Makes the pull request a draft, and answers why when it is not one. A host with no draft

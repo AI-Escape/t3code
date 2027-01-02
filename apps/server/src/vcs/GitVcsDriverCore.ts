@@ -3226,7 +3226,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
   ) {
     const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-    if (Option.isNone(boxesOpt)) return null;
+    // t4 fork (AI-915): what a box's record keeps is of the session's own folder only.
+    if (Option.isNone(boxesOpt) || (yield* T4SessionBoxManager.isInFolderOnSessionBox(cwd))) {
+      return null;
+    }
     const box = yield* boxesOpt.value.getBoxForPath(cwd);
     if (box === null || box.state === "running") return null;
     return box;
@@ -5402,7 +5405,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     details: GitVcsDriver.GitStatusDetails,
   ) {
     const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-    if (Option.isNone(boxesOpt)) return;
+    if (Option.isNone(boxesOpt) || (yield* T4SessionBoxManager.isInFolderOnSessionBox(cwd))) return;
     const box = yield* boxesOpt.value.getBoxForPath(cwd);
     if (box !== null && box.state === "running") {
       const serialized = serializeCachedGitStatus(details);

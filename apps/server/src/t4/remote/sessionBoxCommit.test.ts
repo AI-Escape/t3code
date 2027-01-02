@@ -44,6 +44,7 @@ import {
   NOW,
   writeProgram,
 } from "./sessionBoxGit.testkit.ts";
+import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
 
 const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
 
@@ -319,6 +320,82 @@ it.live("a pull request of a branch on a box never comes from the server's clone
       assert.deepEqual(created, []);
       yield* open(box.branch);
       assert.deepEqual(created, [{ title: box.branch, body: "Body" }]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        makeStatusLayer(world.tmp, {
+          layerTextGeneration: makeCodexLayer(world.tmp),
+          created,
+        }).pipe(Layer.provideMerge(world.layer)),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.live("a pull request opens from a second worktree on the session's box", () =>
+  Effect.gen(function* () {
+    const world = yield* makeBoxes(["healthy", "healthy"]);
+    const box = world.boxes[0]!;
+    const otherBox = world.boxes[1]!;
+    const created: Array<{ readonly title: string; readonly body: string }> = [];
+    yield* Effect.gen(function* () {
+      yield* world.register;
+      const manager = yield* GitManager.GitManager;
+      const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+      const open = (headBranch: string, options?: { readonly draft: true }) =>
+        manager.createPullRequest({
+          cwd: box.cwd,
+          headBranch,
+          projectId: ProjectId.make("p-1"),
+          title: headBranch,
+          body: "Body",
+          ...options,
+        });
+      /** A worktree in the box's home folder; `here` is where that path is on the box's disk. */
+      const second = (branch: string) => {
+        const here = NodePath.join(box.onBox, "../../work", branch);
+        world.git(box.onBox, "worktree", "add", "-q", "-b", branch, here);
+        NodeFS.writeFileSync(NodePath.join(here, `${branch}.txt`), "two\n");
+        world.git(here, "add", ".");
+        world.git(here, "commit", "-q", "-m", branch);
+        return here;
+      };
+      const pushed = (branch: string) =>
+        world.git(NodePath.join(world.tmp, "origin"), "rev-parse", branch);
+      const ownStatus = Effect.map(store.getByBoxId(box.boxId), (row) => ({
+        branch: row?.branch,
+        status: row?.cachedGitStatusJson,
+      }));
+
+      yield* (yield* GitVcsDriver.GitVcsDriver).statusDetailsLocal(box.cwd);
+      const before = yield* ownStatus;
+      assert.equal(before.branch, box.branch);
+      assert.isString(before.status);
+
+      // The server and another box have a worktree at the same path, with other commits on the branch.
+      const plain = second("plain");
+      for (const repo of [world.serverRepo, otherBox.onBox]) {
+        const samePath = NodePath.join(repo, "../../work/plain");
+        world.git(repo, "worktree", "add", "-q", "-b", "plain", samePath);
+        world.git(samePath, "commit", "-q", "--allow-empty", "-m", "elsewhere");
+      }
+      yield* open("plain");
+      assert.equal(pushed("plain"), world.git(plain, "rev-parse", "HEAD"));
+      assert.deepEqual(created.splice(0), [{ title: "plain", body: "Body" }]);
+
+      const draft = second("draft");
+      const opened = yield* open("draft", { draft: true });
+      assert.isUndefined(opened.notDrafted);
+      assert.equal(pushed("draft"), world.git(draft, "rev-parse", "HEAD"));
+      assert.deepEqual(created, [{ title: "draft", body: "Body" }]);
+
+      // The box's record still tells of the session's own folder.
+      assert.deepEqual(yield* ownStatus, before);
+
+      NodeFS.rmSync(second("gone"), { recursive: true });
+      const refused = yield* open("gone").pipe(Effect.flip);
+      assert.include(String(refused.message), "is not a worktree of this repository now");
+      assert.throws(() => pushed("gone"));
     }).pipe(
       Effect.scoped,
       Effect.provide(
