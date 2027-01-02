@@ -14,6 +14,8 @@ export interface BoxFile extends BoxFileContent {
   readonly relPath: string;
   readonly mode?: number | null | undefined;
   readonly mtimeMs?: number | null | undefined;
+  /** The box has no record of having sent it, and it was on its disk before this boot (AI-905). */
+  readonly fromBefore?: boolean | undefined;
 }
 
 const MAX_FILES = 500;
@@ -36,6 +38,7 @@ const decodeList = Schema.decodeUnknownOption(
           sha256: TrimmedText,
           mode: Schema.optional(Schema.NullOr(Count)),
           mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
+          fromBefore: Schema.optional(Schema.Boolean),
           bytes: Schema.Boolean,
         }),
       ).check(Schema.isMaxLength(MAX_FILES)),

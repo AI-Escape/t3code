@@ -19,6 +19,7 @@ import {
   normalizeSafePrivateRelPath,
   PRIVATE_FOLDER,
   sha256Hex,
+  staysOnMserv,
   timeOf,
   writeHomeFile,
 } from "./sessionBoxHomeFiles.ts";
@@ -94,15 +95,13 @@ const sentFile = {
   relPath: TrimmedText,
   sha256: TrimmedText,
   contentB64: Schema.String,
+  mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
+  fromBefore: Schema.optional(Schema.Boolean),
 };
 const decodeArtifact = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct(sentFile)));
 const decodePrivate = Schema.decodeUnknownOption(
   Schema.fromJsonString(
-    Schema.Struct({
-      ...sentFile,
-      mode: Schema.optional(Schema.NullOr(Count)),
-      mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
-    }),
+    Schema.Struct({ ...sentFile, mode: Schema.optional(Schema.NullOr(Count)) }),
   ),
 );
 
@@ -113,16 +112,14 @@ const decodePrivate = Schema.decodeUnknownOption(
 export type PlacedLate = ReadonlyArray<string> | null;
 
 /**
- * A box forgets what it sent when its power goes, so after a start on its own disk it sends all of
- * `~/private` again, each file with its own time. Only the first content of a path is such a copy;
- * the next one is a change made on the box, also when `cp -p` gave it an old time.
+ * For boxes that do not mark old copies (`fromBefore`), and for files T3 puts on a running box. After
+ * a start on its own disk a box sends all of `~/private` again. Only the first content of a path is
+ * such a copy; the next one is a change made there, also when `cp -p` gave it an old time.
  */
 interface PrivateResend {
   readonly placedLate: Set<string> | null;
   /** The hash of the first content per path, or null once the box sent another. */
   readonly firstSha: Map<string, string | null>;
-  /** Files mserv had newer, for the log. */
-  kept: Set<string>;
 }
 
 export interface SessionBoxFilesOptions {
@@ -150,7 +147,32 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
   const lists = makeHomeFileLists({ homeDir, dir: options.listDir }, log);
   // Kept through a stop: a box still sends files while it shuts down.
   const resends = new Map<string, PrivateResend>();
-  const keptLogs = new Map<ReturnType<typeof setTimeout>, () => void>();
+  /** Files mserv had newer, per box, until the log names them. */
+  const kept = new Map<
+    string,
+    { readonly names: Set<string>; readonly timer: ReturnType<typeof setTimeout> }
+  >();
+
+  const logKept = (boxId: string) => {
+    const { names, timer } = kept.get(boxId)!;
+    clearTimeout(timer);
+    kept.delete(boxId);
+    log("info", "t4 session box sent older files again; mserv's stay", {
+      boxId,
+      count: names.size,
+      names: [...names].slice(0, 20),
+    });
+  };
+  const noteKept = (boxId: string, name: string) => {
+    const waiting = kept.get(boxId);
+    if (waiting !== undefined) {
+      waiting.names.add(name);
+      return;
+    }
+    const timer = setTimeout(() => logKept(boxId), KEPT_LOG_DELAY_MS);
+    timer.unref();
+    kept.set(boxId, { names: new Set([name]), timer });
+  };
 
   const takeArtifact = async (input: FileToTake, signal: AbortSignal) => {
     const { boxId, bytes } = input;
@@ -174,44 +196,34 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       });
     }
     try {
-      const state = await inFileTurn(
+      const taken = await inFileTurn(
         path,
         async () => {
           const st = await NodeFS.promises.lstat(path).catch(() => null);
-          if (st?.isFile() && (await hasSameContent(path, st.size, input))) return "same";
-          if (bytes === null) return "needed";
+          const { size } = input;
+          if (st?.isFile()) {
+            if (await hasSameContent(path, st.size, input)) return { state: "same", size } as const;
+            // Nothing but the box's mark counts: mserv's copy has the time it arrived here, so it
+            // looks newer than a file that was just unpacked on the box with an old date.
+            if (staysOnMserv(st, input.mtimeMs, input.fromBefore)) {
+              return { state: "kept", size: st.size } as const;
+            }
+          }
+          if (bytes === null) return { state: "needed", size } as const;
           await writeFileAtomically(path, bytes);
           const mtimeMs = await timeOf(path);
-          if (mtimeMs !== null) input.written.push(["artifacts", normRel, input.size, mtimeMs]);
-          return "written";
+          if (mtimeMs !== null) input.written.push(["artifacts", normRel, size, mtimeMs]);
+          return { state: "written", size } as const;
         },
         signal,
       );
-      return { state, path, size: input.size } as const;
+      if (taken.state === "kept") noteKept(boxId, `~/artifacts/${normRel}`);
+      return { ...taken, path };
     } catch (cause) {
       if (signal.aborted) throw cause;
       const reason = "failed writing artifact file";
       throw new RefusedFileError({ operation: "artifact-sync-write", boxId, reason, cause });
     }
-  };
-
-  const noteKept = (boxId: string, resend: PrivateResend, rel: string) => {
-    const isWaitingForLog = resend.kept.size > 0;
-    resend.kept.add(rel);
-    if (isWaitingForLog) return;
-    const logNow = () => {
-      keptLogs.delete(timer);
-      const names = [...resend.kept];
-      resend.kept = new Set();
-      log("info", "t4 session box sent older ~/private files again; mserv's stay", {
-        boxId,
-        count: names.length,
-        names: names.slice(0, 20),
-      });
-    };
-    const timer = setTimeout(logNow, KEPT_LOG_DELAY_MS);
-    timer.unref();
-    keptLogs.set(timer, logNow);
   };
 
   const takePrivate = async (input: FileToTake, signal: AbortSignal) => {
@@ -245,7 +257,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     const outcome = await writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, input, {
       mode: input.mode,
       mtimeMs: input.mtimeMs,
-      keepNewer: isResent,
+      keepNewer: isResent || input.fromBefore === true,
       signal,
     }).catch((cause: unknown) => {
       if (signal.aborted) throw cause;
@@ -262,7 +274,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       });
     }
     // An error would make the box refuse to be saved; `PRIVATE_FOLDER` decides the last copy alike.
-    if (outcome.state === "kept" && resend !== undefined) noteKept(boxId, resend, normRel);
+    if (outcome.state === "kept") noteKept(boxId, `~/private/${normRel}`);
     if (outcome.state === "written" && outcome.mtimeMs !== null) {
       input.written.push(["private", normRel, outcome.size, outcome.mtimeMs]);
     }
@@ -381,7 +393,6 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       resends.set(boxId, {
         placedLate: placedLate === null ? null : new Set(placedLate),
         firstSha: new Map(),
-        kept: new Set(),
       });
     },
 
@@ -401,10 +412,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
 
     /** Logs what waits for its minute. */
     logKept: () => {
-      for (const [timer, logNow] of keptLogs) {
-        clearTimeout(timer);
-        logNow();
-      }
+      for (const boxId of kept.keys()) logKept(boxId);
     },
   };
 }
