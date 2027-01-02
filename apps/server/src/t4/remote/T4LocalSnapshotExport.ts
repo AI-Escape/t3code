@@ -2,6 +2,8 @@
 /**
  * t4 fork (AI-769): Local worktree snapshot exporter matching `t4-session-agent`'s `hydrateSnapshot`.
  * Strictly isolates one worktree from mserv's shared `.git` (no sibling branches, no shared stashes).
+ * Its file calls wait for the disk, so it runs in a thread of its own (AI-962): T3 calls
+ * `exportLocalWorktreeSnapshot` in `LocalSnapshotExportThread.ts`.
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -11,9 +13,9 @@ import * as NodePath from "node:path";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
-import * as LaunchProcess from "../launchProcess.ts";
+import type * as LaunchProcess from "../launchProcess.ts";
 
-/** Smaller than a box's own limit: this export copies the files on T3's main thread. */
+/** Smaller than a box's own limit: this export copies the files before it packs them. */
 export const DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES = 524_288_000;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP_ENVELOPE_RESERVE_BYTES = 112 * 1024 * 1024;
@@ -110,6 +112,38 @@ export class T4LocalSnapshotError extends Schema.TaggedError<T4LocalSnapshotErro
 
 export const isT4LocalSnapshotTooLargeError = Schema.is(T4LocalSnapshotTooLargeError);
 export const isT4LocalSnapshotError = Schema.is(T4LocalSnapshotError);
+
+/** Everything an export can fail with, as plain data and back. */
+export const LocalSnapshotFailure = Schema.Union([
+  T4LocalSnapshotTooLargeError,
+  T4LocalSnapshotError,
+  Schema.Defect(),
+]);
+
+/** What an export leaves behind when its thread dies. Nothing exists there before it starts. */
+export interface LocalSnapshotWorkPaths {
+  readonly stageDir: string;
+  readonly tmpArchivePath: string;
+}
+
+export const localSnapshotWorkPaths = (destPath: string): LocalSnapshotWorkPaths => {
+  const nonce = NodeCrypto.randomBytes(6).toString("hex");
+  return {
+    stageDir: NodePath.join(NodeOS.tmpdir(), `t4-local-snap-stage-${nonce}`),
+    tmpArchivePath: NodePath.join(
+      NodePath.dirname(destPath),
+      `.${NodePath.basename(destPath)}.${process.pid}.${nonce}.tmp`,
+    ),
+  };
+};
+
+/** What an export leaves to T3's main thread. */
+export interface LocalSnapshotHost {
+  /** A process may not start from the export's own thread (`launchProcess.ts`). */
+  readonly execFile: typeof LaunchProcess.execFile;
+  /** Resolves when this export may pin refs in a shared `.git`, with the way to end its turn. */
+  readonly takeGitTurn: (commonGitDir: string) => Promise<() => void>;
+}
 
 interface SizedItem {
   readonly path: string;
@@ -250,28 +284,23 @@ const REVIEW_THREAD_KINDS = ["plan", "prod", "comms"] as const;
 const REVIEW_THREAD_SCOPE_BUCKETS = ["gate", "latest", "failures"] as const;
 
 let cachedZstdAvailable: boolean | null = null;
-const commonGitLocks = new Map<string, Promise<void>>();
+let host: LocalSnapshotHost;
+
+export const setLocalSnapshotHost = (next: LocalSnapshotHost): void => {
+  host = next;
+};
 
 /**
  * Serializes temporary ref pinning + bundle creation per shared `.git` directory so concurrent
- * detached-HEAD exports on the same repo never contend on `refs/t4-snap-head`.
+ * detached-HEAD exports on the same repo never contend on `refs/t4-snap-head`, whose name the box
+ * looks for.
  */
-async function withCommonGitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = commonGitLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.then(() => next);
-  commonGitLocks.set(key, chained);
-  await prev;
+async function withCommonGitLock<T>(commonGitDir: string, fn: () => Promise<T>): Promise<T> {
+  const endTurn = await host.takeGitTurn(commonGitDir);
   try {
     return await fn();
   } finally {
-    release();
-    if (commonGitLocks.get(key) === chained) {
-      commonGitLocks.delete(key);
-    }
+    endTurn();
   }
 }
 
@@ -733,13 +762,15 @@ async function execFileBuffer(
 ): Promise<Buffer> {
   const failed = (detail: string, cause: unknown) =>
     new Error(`${command} ${args.slice(0, 4).join(" ")} failed${detail}`, { cause });
-  const { code, signal, stdout, stderr } = await LaunchProcess.execFile(command, args, {
-    timeoutMs: options.timeoutMs ?? GIT_SUBPROCESS_TIMEOUT_MS,
-    maxBytes: 128 * 1024 * 1024,
-    env: options.env,
-  }).catch((cause: unknown) => {
-    throw failed("", cause);
-  });
+  const { code, signal, stdout, stderr } = await host
+    .execFile(command, args, {
+      timeoutMs: options.timeoutMs ?? GIT_SUBPROCESS_TIMEOUT_MS,
+      maxBytes: 128 * 1024 * 1024,
+      env: options.env,
+    })
+    .catch((cause: unknown) => {
+      throw failed("", cause);
+    });
   if (code === 0) return stdout;
   const stderrText = stderr.toString("utf8").trim();
   throw failed(
@@ -1551,8 +1582,9 @@ function collectProviderFiles(input: {
   return results;
 }
 
-export async function exportLocalWorktreeSnapshot(
+export async function packLocalWorktree(
   input: LocalSnapshotExportInput,
+  { stageDir, tmpArchivePath }: LocalSnapshotWorkPaths,
 ): Promise<LocalSnapshotExportResult> {
   const maxBytes = input.maxBytes ?? DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES;
   const maxEncodedBytes = input.maxEncodedBytes ?? MAX_SNAPSHOT_ENCODED_B64_BYTES;
@@ -1588,13 +1620,8 @@ export async function exportLocalWorktreeSnapshot(
     });
   }
 
-  const destDir = NodePath.dirname(input.destPath);
-  NodeFS.mkdirSync(destDir, { recursive: true });
-  const stageDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-stage-"));
-  const tmpArchivePath = NodePath.join(
-    destDir,
-    `.${NodePath.basename(input.destPath)}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`,
-  );
+  NodeFS.mkdirSync(NodePath.dirname(input.destPath), { recursive: true });
+  NodeFS.mkdirSync(stageDir, { mode: 0o700 });
   let renamed = false;
 
   try {

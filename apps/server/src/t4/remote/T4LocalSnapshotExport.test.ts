@@ -4,14 +4,20 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodePerfHooks from "node:perf_hooks";
+import type * as NodeWorkerThreads from "node:worker_threads";
 
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import * as LaunchProcess from "../launchProcess.ts";
 import { useLauncher } from "../launchProcess.testkit.ts";
+import { exportLocalWorktreeSnapshot } from "./LocalSnapshotExportThread.ts";
 import {
-  exportLocalWorktreeSnapshot,
   isT4LocalSnapshotError,
   isT4LocalSnapshotTooLargeError,
+  localSnapshotWorkPaths,
+  packLocalWorktree,
+  setLocalSnapshotHost,
 } from "./T4LocalSnapshotExport.ts";
 
 function runGit(cwd: string, args: ReadonlyArray<string>): string {
@@ -1027,5 +1033,179 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the thread an export runs in (AI-962)", () => {
+  useLauncher();
+
+  /** A folder to pack, and a temp folder that only this test's exports use. */
+  const makeExport = () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-thread-"));
+    const at = (name: string) => NodePath.join(root, name);
+    for (const name of ["work", "home", "tmp", "bin", "snapshots"]) NodeFS.mkdirSync(at(name));
+    NodeFS.writeFileSync(at("work/notes.txt"), "notes\n");
+    vi.stubEnv("TMPDIR", at("tmp"));
+    return {
+      at,
+      input: {
+        worktreePath: at("work"),
+        destPath: at("snapshots/box.tar.zst"),
+        threadId: "t-thread",
+        homeDir: at("home"),
+        provider: null,
+      },
+      useInstead: (command: "git" | "tar", script: string) => {
+        NodeFS.writeFileSync(at(`bin/${command}`), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+        vi.stubEnv("PATH", `${at("bin")}:${process.env.PATH}`);
+      },
+      leftBehind: () => ["tmp", "snapshots"].flatMap((name) => NodeFS.readdirSync(at(name))),
+      [Symbol.dispose]: () => {
+        vi.unstubAllEnvs();
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      },
+    };
+  };
+  const failureOf = (exporting: Promise<unknown>) =>
+    exporting.then(
+      () => undefined,
+      (cause: unknown) => cause,
+    );
+  const nextThread = () =>
+    new Promise<NodeWorkerThreads.Worker>((resolve) => {
+      process.once("worker", resolve);
+    });
+
+  it("keeps T3's event loop turning while it packs a folder with many files", async () => {
+    using made = makeExport();
+    for (let n = 0; n < 3_000; n += 1) NodeFS.writeFileSync(made.at(`work/${n}.txt`), `${n}\n`);
+    const longestGapDuring = async (pack: () => Promise<{ readonly untrackedCount: number }>) => {
+      const gaps = NodePerfHooks.monitorEventLoopDelay({ resolution: 1 });
+      gaps.enable();
+      expect((await pack()).untrackedCount).toBe(3_001);
+      gaps.disable();
+      return gaps.max;
+    };
+
+    const inItsThread = await longestGapDuring(() => exportLocalWorktreeSnapshot(made.input));
+    setLocalSnapshotHost({
+      execFile: LaunchProcess.execFile,
+      takeGitTurn: async () => () => undefined,
+    });
+    const onThisThread = await longestGapDuring(() =>
+      packLocalWorktree(made.input, localSnapshotWorkPaths(made.input.destPath)),
+    );
+    expect(inItsThread).toBeLessThan(onThisThread / 3);
+  });
+
+  it("gives back a missing worktree, a failed tar and a folder it cannot make, and cleans up", async () => {
+    using made = makeExport();
+    const missing = made.at("gone");
+    const noWorktree = await failureOf(
+      exportLocalWorktreeSnapshot({ ...made.input, worktreePath: missing }),
+    );
+    expect(isT4LocalSnapshotError(noWorktree)).toBe(true);
+    expect(noWorktree).toMatchObject({
+      code: "invalid_input",
+      message: `worktreePath does not exist or is unreadable: ${missing}`,
+      cause: { message: expect.stringContaining("ENOENT") },
+    });
+
+    const noFolder = await failureOf(
+      exportLocalWorktreeSnapshot({
+        ...made.input,
+        destPath: made.at("work/notes.txt/box.tar.zst"),
+      }),
+    );
+    expect(noFolder).toBeInstanceOf(Error);
+    expect(isT4LocalSnapshotError(noFolder)).toBe(false);
+    expect(noFolder).toMatchObject({ message: expect.stringMatching(/^E[A-Z]+: .*notes\.txt/) });
+
+    made.useInstead("tar", "echo half > \"$3\"; echo 'no space left' >&2; exit 2");
+    const noArchive = await failureOf(exportLocalWorktreeSnapshot(made.input));
+    expect(isT4LocalSnapshotError(noArchive)).toBe(true);
+    expect(noArchive).toMatchObject({
+      code: "export_failed",
+      message: expect.stringMatching(/^tar .* failed: no space left$/),
+      cause: { cause: { message: "Ended with exit code 2" } },
+    });
+    expect(made.leftBehind()).toEqual([]);
+  });
+
+  it("fails with a reason when the thread dies, and removes what it and its command wrote", async () => {
+    using made = makeExport();
+    NodeChildProcess.execFileSync("mkfifo", [made.at("began"), made.at("go-on")]);
+    made.useInstead(
+      "tar",
+      `echo half > "$3"; echo > ${made.at("began")}; cat ${made.at("go-on")}; echo more > "$3"`,
+    );
+    const started = nextThread();
+    const failure = failureOf(exportLocalWorktreeSnapshot(made.input));
+    const thread = await started;
+    await NodeFS.promises.readFile(made.at("began"));
+    expect(made.leftBehind()).toEqual([
+      expect.stringMatching(/^t4-local-snap-stage-/),
+      expect.stringMatching(/^\.box\.tar\.zst\..*\.tmp$/),
+    ]);
+
+    await thread.terminate();
+    await NodeFS.promises.writeFile(made.at("go-on"), "");
+    const died = await failure;
+    expect(isT4LocalSnapshotError(died)).toBe(true);
+    expect(died).toMatchObject({
+      code: "export_failed",
+      message: "the thread that packs the session's files stopped: exit code 1",
+    });
+    expect(made.leftBehind()).toEqual([]);
+  });
+
+  it("gives each of several exports of one repository its own commit", async () => {
+    using made = makeExport();
+    const { baseRepo, worktreesDir } = setupMultiWorktreeRepo(made.at("tmp"));
+    const heads = [1, 2, 3, 4].map((n) => {
+      const worktreePath = NodePath.join(worktreesDir, `wt-${n}`);
+      runGit(baseRepo, ["worktree", "add", "--detach", worktreePath, "origin/main"]);
+      runGit(worktreePath, ["commit", "--allow-empty", "-m", `commit ${n}`]);
+      return { n, worktreePath, head: runGit(worktreePath, ["rev-parse", "HEAD"]).trim() };
+    });
+    const packed = await Promise.all(
+      heads.map(async ({ n, worktreePath }) => {
+        const destPath = made.at(`snapshots/box-${n}.tar.zst`);
+        await exportLocalWorktreeSnapshot({ ...made.input, worktreePath, destPath });
+        extractArchive(destPath, made.at(`out-${n}`));
+        const bundle = made.at(`out-${n}/git/repo.bundle`);
+        return runGit(baseRepo, ["bundle", "list-heads", bundle]).trim();
+      }),
+    );
+    expect(packed).toEqual(heads.map(({ head }) => `${head} refs/t4-snap-head`));
+    expect(runGit(baseRepo, ["for-each-ref", "refs/t4-snap-head"])).toBe("");
+  });
+
+  it("lets the next export of a repository begin when a thread dies while it pins refs there", async () => {
+    using made = makeExport();
+    const { baseRepo, worktreesDir } = setupMultiWorktreeRepo(made.at("tmp"));
+    const worktreePath = NodePath.join(worktreesDir, "wt");
+    runGit(baseRepo, ["worktree", "add", "--detach", worktreePath, "origin/main"]);
+    runGit(worktreePath, ["commit", "--allow-empty", "-m", "work"]);
+    NodeChildProcess.execFileSync("mkfifo", [made.at("began"), made.at("go-on")]);
+    const git = NodeChildProcess.execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" });
+    made.useInstead(
+      "git",
+      `case "$*" in *" bundle create "*)
+        mkdir ${made.at("first")} && echo > ${made.at("began")} && cat ${made.at("go-on")};;
+      esac
+      exec ${git.trim()} "$@"`,
+    );
+
+    const started = nextThread();
+    const failure = failureOf(exportLocalWorktreeSnapshot({ ...made.input, worktreePath }));
+    const thread = await started;
+    await NodeFS.promises.readFile(made.at("began"));
+    await thread.terminate();
+    const destPath = made.at("snapshots/next.tar.zst");
+    const next = exportLocalWorktreeSnapshot({ ...made.input, worktreePath, destPath });
+    await NodeFS.promises.writeFile(made.at("go-on"), "");
+    expect(await failure).toMatchObject({ code: "export_failed" });
+    expect(await next).toMatchObject({ snapshotPath: destPath, hasBundle: true });
   });
 });

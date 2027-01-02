@@ -192,12 +192,16 @@ transaction, or a lock that is not held while a message is delivered. No
 database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (T4UsageStoreThread), and so have the files that come from Session Boxes
-(below). Nor does t4 start a process from T3's own, on any thread:
-the kernel copies T3's memory map for it and holds up the main thread meanwhile,
-so code outside Effect starts them with `launchProcess.ts`. Session Boxes are
-read from memory, so only T4SessionBoxStore may write `t4_session_boxes`, and the
-last use saved there can be a minute old, except after a snapshot: a box's disk
-is deleted only when its snapshot is newer than its last use. Tables:
+(below) and each packing of a session's files for its own machine
+(`LocalSnapshotExportThread`). Nor does t4 start a process from T3's own, on any
+thread: the kernel copies T3's memory map for it and holds up the main thread
+meanwhile, so code outside Effect starts them with `launchProcess.ts`. Only the
+main thread has T3's launcher, so the packing asks it to run git and tar, and to
+keep the line for each shared clone: two threads can hold one of Node's own locks
+at once (AI-962). Session Boxes are read from memory, so only T4SessionBoxStore may write
+`t4_session_boxes`, and the last use saved there can be a minute old, except after
+a snapshot: a box's disk is deleted only when its snapshot is newer than its last
+use. Tables:
 
 - `t4_handoffs` (id, kind, from, from_title, to, project, summary, created_at,
   updated_at, settled_at)
@@ -598,6 +602,25 @@ first asks the machine, with the same rule as `working()` in t4's `devbox`: a jo
 5-minute load of 0.6 or more keeps the box, and so does a healthy box that cannot answer. The question
 never counts as activity, so the box stops at the first sweep after its job. A forced stop does not ask.
 
+## A Session Box whose agent hangs (AI-960)
+
+An agent that hangs still takes connections and never answers, on a machine AWS calls healthy. T3 asked
+it again forever, and the session stood still. After 5 minutes and 5 failed tries T3 restarts the machine
+on the same disk, at most once an hour, and then sets it up like any box that rebooted.
+
+- **Silence counts only while the link is known to work.** After a relay outage, or after T3 itself stood
+  still, every box is silent at once, and a restart ends the commands of all of them. So another box
+  must have answered within the minute, or this is the only silent box and its own port still takes
+  connections. Two hanging boxes therefore wait until a third one answers.
+- **The last look before a restart waits much longer than the others.** The agent on a busy machine can
+  be slow for minutes, and a restart would end the work that makes it slow.
+- **A box is looked at until it is set up, not until it answers.** After a restart the agent answers
+  `/health` and refuses everything else, a save before an idle stop too, and an idle session asks for
+  nothing that would set it up.
+- **The restart gives the sessions their tries back**, because those failed on the silent agent, and
+  tells them what stopped. A turn cut off by it is resumed whatever its error says: the provider only
+  sees its process end.
+
 ## Waiting for a place (AI-844)
 
 `maxRunning` limits how many boxes run. Waiting for a place once was a loop in each waiting session,
@@ -819,6 +842,9 @@ that took seconds and ran hundreds of times a day.
   the newest completed run with some other property gets a wrong answer when that run is an old one. Add
   the property to `readTurnStartRuns`, or read all runs with `getThreadRecords` when the step is rare.
 - **There is no separate path for short threads,** so the stories run the same read and catch this.
+- **Look at the plan of a new query, not at its time.** `thread_id = ? AND <id> IN (…)` can use the index
+  on the thread and visit every row of it. In memory that takes 50 ms, from disk over a second, and in a
+  small test database nothing. `+thread_id` makes SQLite use the key. `TurnStartReads.test.ts` checks it.
 
 ## Connections of a Session Box (AI-831)
 
