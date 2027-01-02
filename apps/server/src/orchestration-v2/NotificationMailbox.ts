@@ -19,6 +19,8 @@ type PromptMessage =
   | OrchestrationV2ConversationMessage
   | Extract<OrchestrationV2TurnItem, { type: "user_message" }>;
 
+const READ_CHARS = 20_000;
+
 function threadMessageReference(message: PromptMessage): string {
   const read = {
     threadId: message.threadId,
@@ -26,9 +28,12 @@ function threadMessageReference(message: PromptMessage): string {
       "messageId" in message
         ? message.id
         : IdAllocator.derive.userTurnItem({ messageId: message.id }),
-    maxCharsPerItem: 20_000,
+    maxCharsPerItem: READ_CHARS,
   };
-  return `Read the message with t3_thread_read ${JSON.stringify(read)}`;
+  const reference = `Read the message with t3_thread_read ${JSON.stringify(read)}`;
+  return message.text.length <= READ_CHARS
+    ? reference
+    : `${reference}. It is ${message.text.length} characters long, so read on with textOffset=nextTextOffset until nothing is cut off.`;
 }
 
 /**
@@ -41,7 +46,10 @@ function isThreadMessage(message: PromptMessage, opensThread: boolean) {
     // t3_thread_read returns the stored text without attached composer records.
     !message.context?.records.length &&
     message.createdBy === "agent" &&
-    (message.senderThreadId !== undefined || message.linkedSender !== undefined) &&
+    (message.senderThreadId !== undefined ||
+      message.linkedSender !== undefined ||
+      // t4 fork (AI-901): several threads' messages in one.
+      ("joinedMessageIds" in message && message.joinedMessageIds !== undefined)) &&
     withMessageSenderNote(message, message.text) !== message.text
   );
 }

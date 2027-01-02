@@ -11,7 +11,8 @@ import * as Layer from "effect/Layer";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { T4UnreadSteerReactor, UNREAD_STEER_NOTE, layer } from "./T4UnreadSteerReactor.ts";
+import { typedByUser } from "./answerReceipts.ts";
+import { T4UnreadSteerReactor, layer } from "./T4UnreadSteerReactor.ts";
 
 const threadId = ThreadId.make("thread:unread-steer");
 const messageId = MessageId.make("message:typed-mid-turn");
@@ -37,6 +38,10 @@ const steerEvent = (payload: Record<string, unknown>) =>
 const run = (
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
   thread: { archivedAt: string | null } = { archivedAt: null },
+  message: { readonly createdBy: string; readonly text: string } = {
+    createdBy: "user",
+    text: typed,
+  },
 ) =>
   Effect.gen(function* () {
     const dispatched: Array<Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0]> = [];
@@ -57,7 +62,7 @@ const run = (
                 getMessagesById: (_threadId, ids) =>
                   Effect.succeed(
                     new Map(
-                      ids.map((id) => [id, { id, text: typed, attachments: [] }] as const),
+                      ids.map((id) => [id, { id, attachments: [], ...message }] as const),
                     ) as never,
                   ),
               }),
@@ -78,11 +83,31 @@ it.effect("sends a steer Stop dropped unread as the next turn", () =>
     assert.equal(command?.type, "message.dispatch");
     if (command?.type !== "message.dispatch") return;
     assert.equal(command.threadId, threadId);
-    assert.equal(command.text, `${UNREAD_STEER_NOTE}\n\n${typed}`);
+    assert.equal(
+      command.text,
+      `You were stopped before you read this message from the user, which arrived while your last turn ran:\n\n${typed}`,
+    );
     assert.deepEqual(command.dispatchMode, { type: "queue_after_active" });
     // Derived ids: a replayed event dispatches the same command, which T3 dedupes.
     assert.equal(command.commandId, `server:t4-unread-steer:${messageId}`);
     assert.equal(command.messageId, `message:t4-unread-steer:${messageId}`);
+  }),
+);
+
+// AI-901: a release manager reads the user's words before what other threads sent.
+it.effect.each([
+  { by: "the user", createdBy: "user", typedByThem: true },
+  { by: "another thread", createdBy: "agent", typedByThem: false },
+])("keeps who wrote it over two Stops (by $by)", ({ createdBy, typedByThem }) =>
+  Effect.gen(function* () {
+    let message = { createdBy, text: "hold #7" };
+    for (const _ of ["first Stop", "second Stop"]) {
+      const [command] = yield* run([steerEvent({})], undefined, message);
+      if (command?.type !== "message.dispatch") return assert.fail("nothing was sent again");
+      message = { createdBy: command.createdBy, text: command.text };
+      assert.match(message.text, /^You were stopped before you read this message[^]*hold #7$/);
+      assert.equal(typedByUser(message as never), typedByThem);
+    }
   }),
 );
 

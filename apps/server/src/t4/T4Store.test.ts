@@ -13,6 +13,7 @@ import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as T4Delivery from "./T4Delivery.ts";
+import { releaseManagerBriefFor } from "./rmBrief.ts";
 import * as T4Releases from "./T4Releases.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
@@ -113,7 +114,7 @@ describe("T4Store", () => {
           assert.equal(rows[0]?.pr, 6332);
           for (let pr = 1; pr <= 9; pr++)
             yield* store.updateRelease({ projectId: "app", pr, state: "held" });
-          const brief = yield* T4Releases.releaseManagerBriefFor({ id: "new", projectId: "app" }, {
+          const brief = yield* releaseManagerBriefFor({ id: "new", projectId: "app" }, {
             live: [],
           } as never);
           assert.include(brief, "10 open - #6332 held");

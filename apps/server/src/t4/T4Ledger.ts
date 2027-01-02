@@ -16,7 +16,13 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Config from "./T4Config.ts";
 import * as T4Store from "./T4Store.ts";
 import { activeThreadRoleFor, registerActiveThreadRole } from "./roleInstructions.ts";
-import { isRetired, isSettled, lastActivityMs } from "./T4Threads.ts";
+import {
+  isRetired,
+  lastActivityMs,
+  liveEntries,
+  requesterClosed,
+  targetClosed,
+} from "./T4Threads.ts";
 
 type Shell = OrchestrationV2ThreadShell;
 
@@ -45,41 +51,6 @@ export interface T4WorldOpenHandoffsOptions {
   readonly extraThreadIds?: ReadonlyArray<ThreadId>;
   /** Narrow open handoffs to this project (plus any entry touching `extraThreadIds`). */
   readonly projectId?: ProjectId;
-}
-
-/**
- * `requester_closed()`: a debt is void once the thread that asked is settled,
- * archived or gone - nothing can act on the answer, and it must not block the
- * owner's settle.
- */
-function requesterClosed(
-  entry: Pick<T4Store.T4Handoff, "fromThreadId">,
-  byId: ReadonlyMap<string, Shell>,
-): boolean {
-  const from = byId.get(entry.fromThreadId);
-  return (
-    from === undefined || from.deletedAt !== null || from.archivedAt !== null || isSettled(from)
-  );
-}
-
-/** A target that is archived or deleted cannot receive or answer a handoff (AI-232). */
-function targetClosed(
-  entry: Pick<T4Store.T4Handoff, "toThreadId">,
-  byId: ReadonlyMap<string, Shell>,
-): boolean {
-  const to = byId.get(entry.toThreadId);
-  return to === undefined || to.deletedAt !== null || to.archivedAt !== null;
-}
-
-/** Open entries that still bind someone. */
-function liveEntries(
-  entries: ReadonlyArray<T4Store.T4Handoff>,
-  byId: ReadonlyMap<string, Shell>,
-): ReadonlyArray<T4Store.T4Handoff> {
-  return entries.filter(
-    (entry) =>
-      entry.settledAt === null && !requesterClosed(entry, byId) && !targetClosed(entry, byId),
-  );
 }
 
 /** The standing role a thread holds (AI-140), if any. */

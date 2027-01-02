@@ -22,7 +22,7 @@ import * as T4Delivery from "./T4Delivery.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import { deployedSha, isProductionRun } from "./T4ReleaseWatch.ts";
 import { hasBlockingRuntimeRequest, isRetired, stateOf } from "./T4Threads.ts";
-import * as T4Releases from "./T4Releases.ts";
+import { releaseManagerBriefFor } from "./rmBrief.ts";
 import * as T4Store from "./T4Store.ts";
 // t4 fork (AI-770): never execute local gh run-watch checks inside a remote Session Box worktreePath.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
@@ -902,7 +902,7 @@ const make = Effect.gen(function* () {
           };
           if (!ledger.isReleaseManager(probeWorld, target)) return "";
           const world = yield* ledger.world([target]);
-          return yield* T4Releases.releaseManagerBriefFor(target, world);
+          return yield* releaseManagerBriefFor(target, world);
         }).pipe(
           Effect.provideService(T4Store.T4Store, store),
           Effect.orElseSucceed(() => ""),

@@ -7,6 +7,8 @@ import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
+import type * as T4Store from "./T4Store.ts";
+
 export type T4ThreadState = "archived" | "running" | "waiting-you" | "settled" | "snoozed" | "idle";
 
 type Shell = Pick<
@@ -193,4 +195,39 @@ export function slugOf(text: string, max = 32): string {
     .replaceAll(/[^a-z0-9]+/g, "-")
     .replaceAll(/^-+|-+$/g, "");
   return slug.slice(0, max).replace(/-+$/, "") || "task";
+}
+
+/**
+ * `requester_closed()`: a debt is void once the thread that asked is settled,
+ * archived or gone - nothing can act on the answer, and it must not block the
+ * owner's settle.
+ */
+export function requesterClosed(
+  entry: Pick<T4Store.T4Handoff, "fromThreadId">,
+  byId: ReadonlyMap<string, Shell>,
+): boolean {
+  const from = byId.get(entry.fromThreadId);
+  return (
+    from === undefined || from.deletedAt !== null || from.archivedAt !== null || isSettled(from)
+  );
+}
+
+/** A target that is archived or deleted cannot receive or answer a handoff (AI-232). */
+export function targetClosed(
+  entry: Pick<T4Store.T4Handoff, "toThreadId">,
+  byId: ReadonlyMap<string, Shell>,
+): boolean {
+  const to = byId.get(entry.toThreadId);
+  return to === undefined || to.deletedAt !== null || to.archivedAt !== null;
+}
+
+/** Open entries that still bind someone. */
+export function liveEntries(
+  entries: ReadonlyArray<T4Store.T4Handoff>,
+  byId: ReadonlyMap<string, Shell>,
+): ReadonlyArray<T4Store.T4Handoff> {
+  return entries.filter(
+    (entry) =>
+      entry.settledAt === null && !requesterClosed(entry, byId) && !targetClosed(entry, byId),
+  );
 }
