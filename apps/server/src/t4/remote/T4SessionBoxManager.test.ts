@@ -16129,6 +16129,17 @@ if (id === "i-camel") {
       loseDisk: store
         .updateBox(boxId, { state: "hibernated", instanceId: null, updatedAt: now })
         .pipe(Effect.andThen(startOnNewDisk)),
+      /** T3 has sent all that had to follow the start. Until then its archive comes and goes. */
+      hasRest: eventually(
+        store
+          .getByBoxId(boxId)
+          .pipe(
+            Effect.map(
+              (box) =>
+                box?.sessionMetadataJson?.includes('"artifactsRestorePending":true') !== true,
+            ),
+          ),
+      ),
       write: (rel: string, text: string, minutesLater = 0) => {
         const mtimeMs = BASE_TIME_MS + minutesLater * 60_000;
         agent.writePrivateFile(rel, text, { mtimeMs });
@@ -16239,11 +16250,9 @@ if (id === "i-camel") {
 
             box.agent.state.fsWriteErrorStatus = null;
             const kept = inBoth({ "plain/keep.txt": "keep" });
-            const hasAll = eventually(
-              Effect.sync(() => JSON.stringify(box.files()) === JSON.stringify(kept)),
-            );
             yield* box.wake;
-            yield* hasAll;
+            yield* box.hasRest;
+            expect(box.files()).toEqual(kept);
             yield* box.stop;
 
             const { fsListCalls, fsStatCalls, fsWriteCalls, spawns } = box.agent.state;
@@ -16269,7 +16278,8 @@ if (id === "i-camel") {
             yield* Fiber.join(starting);
             expect(Object.keys(box.files().private)).not.toContain("plain/keep.txt");
             NodeFS.writeFileSync(mayUnpack, "");
-            yield* hasAll;
+            yield* box.hasRest;
+            expect(box.files()).toEqual(kept);
           }),
         { maxPrivateBundleBytes: 1, maxArtifactsBundleBytes: 1 },
       ),
@@ -16298,7 +16308,7 @@ if (id === "i-camel") {
   );
 
   it.effect(
-    "gives back what the session changed since its last stop when its disk is lost, and a cut-off copy forgets nothing (AI-944)",
+    "gives back what the session changed since its last stop when its disk is lost, and forgets nothing after a cut-off copy or a failed look (AI-944)",
     () =>
       withHomeBoxes((f) =>
         Effect.gen(function* () {
@@ -16339,6 +16349,20 @@ if (id === "i-camel") {
           yield* box.stop;
           state.failFsReadPaths.clear();
           yield* box.loseDisk;
+          expect(box.files()).toEqual(files);
+
+          // The list cannot be read while the new disk starts, so the next start sends the files.
+          yield* box.stop;
+          const list = homeListPath(f, "box-lost");
+          NodeFS.renameSync(list, `${list}.aside`);
+          NodeFS.mkdirSync(list);
+          yield* box.loseDisk;
+          expect(box.files()).toEqual(inBoth({}));
+          NodeFS.rmdirSync(list);
+          NodeFS.renameSync(`${list}.aside`, list);
+          yield* box.stop;
+          yield* box.wake;
+          yield* box.hasRest;
           expect(box.files()).toEqual(files);
         }),
       ),

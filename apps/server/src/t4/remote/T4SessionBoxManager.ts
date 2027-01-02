@@ -8850,7 +8850,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   /**
    * AI-944: what the session had on its last disk, or has not got on this one yet, besides the files
-   * in `covered`. Nothing when the lists cannot be read: a box starts without them too.
+   * in `covered`. A box starts without them when the lists cannot be read (`isComplete` is false).
    */
   const findListedFiles = Effect.fn("T4SessionBoxManager.findListedFiles")(function* (
     box: T4SessionBoxRow,
@@ -8872,11 +8872,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       Effect.tapError((cause) =>
         Effect.logWarning("t4 session box starts without the files of its list", { boxId, cause }),
       ),
-      Effect.orElseSucceed((): FoundHomeFiles => ({ private: [], artifacts: [] })),
+      Effect.orElseSucceed(() => null),
     );
     const last = (files: FoundHomeFiles["private"]): ReadonlyArray<HomeFileEntry> =>
       files.map((file) => ({ ...file, isLast: true }));
-    return { private: last(found.private), artifacts: last(found.artifacts) };
+    return {
+      private: last(found?.private ?? []),
+      artifacts: last(found?.artifacts ?? []),
+      isComplete: found !== null,
+    };
   });
 
   /** The ~/artifacts files a box's threads work with: review records first, then issue folders. */
@@ -9577,7 +9581,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             artifactsUnfinished: true,
             covered: { private: privateGroups.covered, artifacts: artifactGroups.covered },
           })
-        : { private: [], artifacts: [] };
+        : { private: [], artifacts: [], isComplete: true };
     const withListed = (
       { groups }: FileGroups,
       listed: ReadonlyArray<HomeFileEntry>,
@@ -9906,37 +9910,52 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
     const isRestoreUnfinished = !isNewDisk && preBootstrapMeta.artifactsRestorePending === true;
     if (isNewDisk && includesBundles) {
-      yield* setArtifactsRestorePending(box.boxId, artifactsBundle.overflow.length > 0);
+      yield* setArtifactsRestorePending(
+        box.boxId,
+        artifactsBundle.overflow.length > 0 || !listedForNewDisk.isComplete,
+      );
     }
-    const filesForOwnDisk = Effect.gen(function* () {
+    const findForOwnDisk = (covered: FindHomeFiles["covered"]) =>
+      findListedFiles(box, {
+        disk: "its own",
+        artifactsUnfinished: isRestoreUnfinished,
+        covered,
+      });
+    const privateForOwnDisk = Effect.gen(function* () {
       // A checked disk has nearly all of ~/private, and lists it with one command now that it takes
       // commands. Before, it answers folder by folder, and a repo's copy has thousands (AI-895).
       const inPrivate =
         opts.disk === "checked" && includesBundles
           ? yield* collectPrivateGroupsForBox(box)
           : NO_GROUPS;
-      const inArtifacts = isRestoreUnfinished ? yield* collectArtifactGroupsForBox(box) : NO_GROUPS;
-      const listed = yield* findListedFiles(box, {
-        disk: "its own",
-        artifactsUnfinished: isRestoreUnfinished,
-        covered: { private: inPrivate.covered, artifacts: inArtifacts.covered },
-      });
-      return {
-        private: withListed(inPrivate, listed.private).flat(),
-        artifacts: withListed(inArtifacts, listed.artifacts).flat(),
-      };
+      const listed = yield* findForOwnDisk({ private: inPrivate.covered, artifacts: null });
+      return withListed(inPrivate, listed.private).flat();
     });
-    const overflow = { private: privateOverflow, artifacts: artifactsBundle.overflow };
-    if (isNewDisk && overflow.private.length + overflow.artifacts.length === 0) return;
+    const artifactsForOwnDisk = Effect.gen(function* () {
+      const inArtifacts = isRestoreUnfinished ? yield* collectArtifactGroupsForBox(box) : NO_GROUPS;
+      const listed = yield* findForOwnDisk({ private: null, artifacts: inArtifacts.covered });
+      const files = withListed(inArtifacts, listed.artifacts).flat();
+      return { files, isComplete: listed.isComplete };
+    });
+    const artifactsForNewDisk = {
+      files: artifactsBundle.overflow,
+      isComplete: listedForNewDisk.isComplete,
+    };
+    if (isNewDisk && privateOverflow.length + artifactsForNewDisk.files.length === 0) return;
     const isPrivateThere = yield* Deferred.make<void>();
-    yield* (isNewDisk ? Effect.succeed(overflow) : filesForOwnDisk).pipe(
-      Effect.tap((files) => restorePrivate(box, target, files.private, opts.disk)),
+    yield* (isNewDisk ? Effect.succeed(privateOverflow) : privateForOwnDisk).pipe(
+      Effect.flatMap((files) => restorePrivate(box, target, files, opts.disk)),
       Effect.ensuring(Deferred.succeed(isPrivateThere, undefined)),
       // After ~/private, which the thread waits for.
-      Effect.flatMap((files) =>
-        files.artifacts.length > 0 || isRestoreUnfinished
-          ? restoreArtifactOverflow(box, target, files.artifacts)
+      Effect.andThen(isNewDisk ? Effect.succeed(artifactsForNewDisk) : artifactsForOwnDisk),
+      Effect.tap(({ files }) =>
+        files.length > 0 || isRestoreUnfinished
+          ? restoreArtifactOverflow(box, target, files)
           : Effect.void,
+      ),
+      // The files of a list that could not be read wait for the next start.
+      Effect.flatMap(({ isComplete }) =>
+        isComplete ? Effect.void : setArtifactsRestorePending(box.boxId, true),
       ),
       Effect.forkIn(managerScope),
     );

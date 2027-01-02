@@ -99,8 +99,8 @@ export interface FindHomeFiles {
   readonly disk: "new" | "its own";
   /** Whether a disk of its own still waits for `~/artifacts` files. */
   readonly artifactsUnfinished: boolean;
-  /** Folders and files that go to the box anyway. */
-  readonly covered: Readonly<Record<FolderName, ReadonlyArray<string>>>;
+  /** Folders and files that go to the box anyway. Null: nothing of that folder is looked for. */
+  readonly covered: Readonly<Record<FolderName, ReadonlyArray<string> | null>>;
 }
 
 /** Files of the list that the box may need and mserv still has as noted. */
@@ -258,8 +258,9 @@ export function makeHomeFileLists(
   const findInFolder = async (
     folder: HomeFolder,
     rows: ReadonlyArray<Row>,
-    covered: ReadonlyArray<string>,
+    covered: ReadonlyArray<string> | null,
   ) => {
+    if (covered === null) return { found: [], changed: [] };
     const coveredPaths = new Set(covered);
     const isCovered = (rel: string) => {
       for (let end = rel.length; end > 0; end = rel.lastIndexOf("/", end - 1)) {
