@@ -2556,7 +2556,9 @@ const make = Effect.gen(function* () {
       const convDirs = new Set<string>();
       for (const profile of profiles) {
         const conv = path.join(profilesDir, profile, "antigravity-acp", "conversations");
-        if (NodeFS.existsSync(conv)) convDirs.add(conv);
+        if (yield* fileSystem.exists(conv).pipe(Effect.orElseSucceed(() => false))) {
+          convDirs.add(conv);
+        }
       }
       if (convDirs.size === 0) return;
       const existing = yield* fromStore(() => activeStore.listFiles("antigravity"));

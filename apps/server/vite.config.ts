@@ -119,6 +119,8 @@ export default mergeConfig(
               "src/t4/remote/local-snapshot-export-worker.ts",
               // t4 fork (AI-967): the thread that opens Antigravity's session databases.
               "src/t4/antigravity-databases-worker.ts",
+              // t4 fork (AI-968): the thread that counts the tokens in them.
+              "src/t4/antigravity-usage-worker.ts",
             ],
       outDir: packBootstrap ? "dist-exe" : packExecutable ? cliAssetDir : "dist",
       sourcemap: !packExecutable,

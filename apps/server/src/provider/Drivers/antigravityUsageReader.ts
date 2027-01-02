@@ -11,6 +11,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { inUsageThread } from "../../t4/antigravityUsageThread.ts";
+
 type FieldValue = number | bigint | Uint8Array;
 type Fields = Map<number, FieldValue[]>;
 
@@ -304,7 +306,7 @@ const metadataScan = (table: "gen_metadata" | "steps", column: "data" | "metadat
     END AS data
   FROM ${table} ORDER BY rowid`;
 
-const readDatabase = Effect.fn("readDatabase")(function* (
+export const readDatabaseHere = Effect.fn("readDatabase")(function* (
   path: string,
   sessionId: string,
   fallbackTimestamp: number,
@@ -457,6 +459,9 @@ const readDatabase = Effect.fn("readDatabase")(function* (
   );
 });
 
+// t4 fork (AI-968): the server does it in a thread.
+const readDatabase = inUsageThread(readDatabaseHere);
+
 function usageCandidates(
   sessionId: string,
   generations: ReadonlyArray<{ idx: number; entry: Metadata }>,
@@ -525,7 +530,7 @@ function usageCandidates(
   return records;
 }
 
-export type AntigravityDatabaseData = Effect.Success<ReturnType<typeof readDatabase>>;
+export type AntigravityDatabaseData = Effect.Success<ReturnType<typeof readDatabaseHere>>;
 
 export interface CachedDatabase {
   readonly fingerprint: string;
