@@ -35,7 +35,7 @@ const reply = (message: BoxFilesThreadReply) => {
 const files = makeSessionBoxFiles(options, (level, message, fields) =>
   reply({ type: "log", level, message, fields }),
 );
-for (const [boxId, placedLate] of boxes) files.boxStarts(boxId, placedLate);
+for (const [boxId, start] of boxes) files.boxStarts(boxId, start);
 
 const reasonOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
@@ -234,7 +234,7 @@ main.on("message", (message: BoxFilesThreadMessage) => {
       handedOver.get(message.id)?.giveUp.abort();
       return;
     case "box-starts":
-      files.boxStarts(message.boxId, message.placedLate);
+      files.boxStarts(message.boxId, message.start);
       reply({ type: "answer", id: message.id, answer: null });
       return;
     case "placing":
