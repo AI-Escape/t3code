@@ -497,7 +497,14 @@ async function destinationPath(folder: HomeFolder, homeDir: string, rel: string)
 }
 
 type WriteHomeFileOutcome =
-  | { readonly ok: true; readonly path: string; readonly size: number; readonly written: boolean }
+  | {
+      readonly ok: true;
+      readonly path: string;
+      readonly size: number;
+      readonly written: boolean;
+      /** `keepNewer` left mserv's own file in place. */
+      readonly kept?: true;
+    }
   | {
       readonly ok: false;
       readonly kind: "validation" | "write";
@@ -538,6 +545,8 @@ export const writeHomeFile = (
   opts?: {
     readonly mode?: number | null | undefined;
     readonly mtimeMs?: number | null | undefined;
+    /** Leaves a file on mserv that is newer than `mtimeMs`. */
+    readonly keepNewer?: boolean;
     readonly signal?: AbortSignal;
   },
 ): Promise<WriteHomeFileOutcome> =>
@@ -572,6 +581,14 @@ export const writeHomeFile = (
           }
         }
         return { ok: true, path: destPath, size: bytes.byteLength, written: false };
+      }
+      if (
+        opts?.keepNewer === true &&
+        opts.mtimeMs != null &&
+        place.kind === "file" &&
+        isNewerOnMserv(place.stat, opts.mtimeMs)
+      ) {
+        return { ok: true, path: destPath, size: place.stat.size, written: false, kept: true };
       }
 
       try {
@@ -1453,6 +1470,8 @@ export async function restorePrivateFiles(input: {
   readonly target: SessionBoxTarget;
   readonly homeDir: string;
   readonly files: ReadonlyArray<HomeFileEntry>;
+  /** Told right before and after files appear on the box, also when only some of them did. */
+  readonly onPlacing?: (rels: ReadonlyArray<string>) => void;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly sent: number; readonly noRoom: number; readonly taken: NotedNames }> {
   const session = makeCopySession({
@@ -1517,13 +1536,14 @@ export async function restorePrivateFiles(input: {
       { path: `${REMOTE_HOME}/private/${name}.tar`, localPath: archivePath, mode: 0o600 },
       input.signal !== undefined ? { signal: input.signal } : undefined,
     );
+    input.onPlacing?.(sending);
     const unpacked = await runRemoteCommand(input.target, {
       command: "sh",
       args: ["-c", RESTORE_SCRIPT, "sh", name],
       cwd: REMOTE_HOME,
       cgroup: "work",
       timeoutMs: RESTORE_UNPACK_TIMEOUT_MS,
-    });
+    }).finally(() => input.onPlacing?.(sending));
     if (unpacked.code !== 0) {
       throw new Error(`unpack exited ${unpacked.code}: ${unpacked.stderr.slice(0, 300)}`);
     }
