@@ -1123,3 +1123,17 @@ export async function startMockRelayConnectProxy(options?: {
     },
   };
 }
+
+/** A file as a box sends it with `/api/t4/internal/file-sync`. */
+export const boxFile = (
+  area: "artifacts" | "private",
+  relPath: string,
+  text: string,
+  more: { readonly mode?: number; readonly mtimeMs?: number } = {},
+) => {
+  const bytes = Buffer.from(text);
+  return { area, relPath, size: bytes.byteLength, sha256: sha256(bytes), bytes, ...more };
+};
+
+/** The same file when the box only asks whether mserv needs it. */
+export const withoutBytes = (file: ReturnType<typeof boxFile>) => ({ ...file, bytes: null });

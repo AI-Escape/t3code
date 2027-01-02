@@ -44,11 +44,14 @@ import {
   loadSessionBoxConfig,
   type SessionBoxConfig,
 } from "./sessionBoxConfig.ts";
+import { withCopySlot } from "./sessionBoxFileWrites.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
 import {
+  boxFile,
   startMockRelayConnectProxy,
   startMockSessionAgent,
+  withoutBytes,
   type StartedMockSessionAgent,
 } from "./SessionBoxMockAgent.testkit.ts";
 
@@ -14281,6 +14284,206 @@ if (id === "i-camel") {
         ),
       );
     },
+  );
+
+  it.effect.each(["unchecked", "new"] as const)(
+    "a box that asks before it sends never puts an old ~/private file over a newer one: %s disk (AI-912)",
+    (disk) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-912";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const onMserv = (name: string) => NodePath.join(f.homeDir, "private/AI-912", name);
+        const textOnMserv = (name: string) => NodeFS.readFileSync(onMserv(name), "utf8");
+        const writeOnMserv = (name: string, text: string, aheadMs: number) => {
+          NodeFS.mkdirSync(onMserv(""), { recursive: true });
+          const at = (BASE_TIME_MS + aheadMs) / 1000;
+          NodeFS.writeFileSync(onMserv(name), text);
+          NodeFS.utimesSync(onMserv(name), at, at);
+        };
+        const fromBox = (name: string, text: string, aheadMs: number) =>
+          boxFile("private", `AI-912/${name}`, text, { mtimeMs: BASE_TIME_MS + aheadMs });
+
+        // The unpack of the late files waits between its end and T3 hearing of it.
+        const unpacked = NodePath.join(f.tmp, "unpacked");
+        const goOn = NodePath.join(f.tmp, "go-on");
+        NodeChildProcess.execFileSync("mkfifo", [unpacked, goOn]);
+        agent.state.beforeCommand = (command, args) =>
+          command === "sh"
+            ? [
+                "bash",
+                "-c",
+                'sh "${@:3}"; code=$?; echo > "$1"; read -r < "$2"; exit $code',
+                "bash",
+                unpacked,
+                goOn,
+                ...args,
+              ]
+            : undefined;
+        writeOnMserv("asked-early.md", "placed", 0);
+        writeOnMserv("asked-late.md", "placed", 0);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const sync = (...files: ReadonlyArray<T4SessionBoxManager.BoxFile>) =>
+            mgr
+              .syncFilesFromBox({ boxId, files })
+              .pipe(Effect.map((results) => results.map(({ state }) => state)));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-912",
+              worktreePath: "/t3/worktrees/ai-912",
+              branch: "fix/ai-912",
+              instanceId: disk === "new" ? null : "i-912",
+              pricingMode: "on-demand",
+              state: disk === "new" ? "hibernated" : "stopped",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const early = fromBox("asked-early.md", "placed", 0);
+          const late = fromBox("asked-late.md", "placed", 0);
+          const putBack = fromBox("asked-early.md", "put back", -3_600_000);
+          if (disk === "new") {
+            const start = yield* Effect.forkChild(mgr.ensureBoxReady(boxId));
+            yield* Effect.promise(() => NodeFS.promises.readFile(unpacked));
+            expect(
+              NodeFS.readdirSync(NodePath.join(f.tmp, "agent/home/max/private/AI-912")),
+            ).toEqual(["asked-early.md", "asked-late.md"]);
+            expect(yield* sync(withoutBytes(early))).toEqual(["have"]);
+            yield* Effect.promise(() => NodeFS.promises.writeFile(goOn, "\n"));
+            expect((yield* Fiber.join(start)).box.state).toBe("running");
+          } else {
+            expect((yield* mgr.ensureBoxReady(boxId)).box.state).toBe("running");
+            expect(yield* sync(withoutBytes(early))).toEqual(["have"]);
+          }
+
+          // The other session goes on writing; then the box asks about the copies T3 gave it.
+          for (const name of ["asked-early.md", "asked-late.md"]) {
+            writeOnMserv(name, "the other session's next", 60_000);
+          }
+          expect(yield* sync(withoutBytes(late), late)).toEqual(["kept", "kept"]);
+          expect(textOnMserv("asked-late.md")).toBe("the other session's next");
+
+          // Other content is this session's own change, with an old time too.
+          expect(yield* sync(withoutBytes(putBack))).toEqual(["send"]);
+          expect(yield* sync(putBack)).toEqual(["ok"]);
+          expect(textOnMserv("asked-early.md")).toBe("put back");
+          expect(yield* sync(fromBox("asked-late.md", "changed", 120_000))).toEqual(["ok"]);
+          expect(textOnMserv("asked-late.md")).toBe("changed");
+
+          // A file T3 did not place is the session's own on a new disk, and may be old on its own disk.
+          writeOnMserv("own.md", "the other session's", 60_000);
+          const own = fromBox("own.md", "this session's", 0);
+          expect(yield* sync(withoutBytes(own))).toEqual([disk === "new" ? "send" : "kept"]);
+          expect(yield* sync(own)).toEqual([disk === "new" ? "ok" : "kept"]);
+        }).pipe(
+          Effect.provide(
+            buildManagerLayer(f, { healthPollIntervalMs: 10, maxPrivateBundleBytes: 1 }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "starts no further file of a request after five seconds, and forgets that the rest came (AI-912)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-912-later";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const plan = NodePath.join(f.homeDir, "private/AI-912/plan.md");
+        NodeFS.mkdirSync(NodePath.dirname(plan), { recursive: true });
+        NodeFS.writeFileSync(plan, "the other session's");
+        NodeFS.utimesSync(plan, BASE_TIME_MS / 1000, BASE_TIME_MS / 1000);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const oldPlan = (text: string) =>
+          boxFile("private", "AI-912/plan.md", text, { mtimeMs: BASE_TIME_MS - 60_000 });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-912-later",
+              worktreePath: "/t3/worktrees/ai-912",
+              instanceId: "i-912-later",
+              state: "stopped",
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          yield* mgr.ensureBoxReady(boxId);
+
+          const slowDisk = Promise.withResolvers<void>();
+          for (let slot = 0; slot < 2; slot += 1) void withCopySlot(() => slowDisk.promise);
+          const request = yield* mgr
+            .syncFilesFromBox({
+              boxId,
+              files: [
+                boxFile("artifacts", "AI-912/1.txt", "1"),
+                boxFile("artifacts", "AI-912/2.txt", "2"),
+                boxFile("artifacts", "AI-912/3.txt", "3"),
+                oldPlan("old"),
+              ],
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("5 seconds");
+          slowDisk.resolve();
+          expect((yield* Fiber.join(request)).map(({ state }) => state)).toEqual([
+            "ok",
+            "ok",
+            "later",
+            "later",
+          ]);
+          expect(NodeFS.readdirSync(NodePath.join(f.homeDir, "artifacts/AI-912"))).toEqual([
+            "1.txt",
+            "2.txt",
+          ]);
+
+          // Had the late one counted as the first content, this one would be a change and be written.
+          expect(
+            yield* mgr.syncFilesFromBox({ boxId, files: [oldPlan("old, but another text")] }),
+          ).toEqual([{ state: "kept" }]);
+          expect(NodeFS.readFileSync(plan, "utf8")).toBe("the other session's");
+        }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+      }),
   );
 
   it.effect(

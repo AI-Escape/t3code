@@ -9,7 +9,7 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 
 // Node has four threads for every file call in T3, and a slow disk holds each one for a second.
-const COPY_WRITES_AT_ONCE = 2;
+export const COPY_WRITES_AT_ONCE = 2;
 
 let freeCopySlots = COPY_WRITES_AT_ONCE;
 const waitingForCopySlot: Array<() => void> = [];
