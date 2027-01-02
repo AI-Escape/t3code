@@ -1320,8 +1320,7 @@ export const layer = Layer.effect(
             DELETE FROM scheduled_tasks
             WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
               AND pending_outcome_message_id = ${messageId}
-              AND last_run_status = 'succeeded'
-              AND (next_run_at IS NULL OR json_extract(schedule_json, '$.onlyAtThisTime') = 1)
+              AND last_run_status = 'succeeded' AND next_run_at IS NULL
               AND json_extract(schedule_json, '$.type') = 'once'
               AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
             RETURNING task_id
@@ -2062,7 +2061,22 @@ export const layer = Layer.effect(
     ) {
       const nowMs = DateTime.toEpochMillis(now);
       const shell = yield* threadManagement.getThreadShell(threadId);
-      if (shell === null) return yield* runTask(task, "scheduled");
+      const askAbout = (why: string) =>
+        rescheduleMissedRun(task, now, "the user is asked about a timed wake", why);
+      if (shell === null || shell.deletedAt !== null) {
+        return yield* askAbout("its thread was deleted");
+      }
+      // The question shows only on a thread that is not archived. Sending a wake brings one back too.
+      const ask = (why: string) =>
+        shell.archivedAt === null
+          ? askAbout(why)
+          : threadManagement
+              .dispatch({
+                type: "thread.unarchive",
+                commandId: CommandId.make(`scheduled-task:${task.id}:${nowMs}:ask:unarchive`),
+                threadId,
+              })
+              .pipe(Effect.andThen(askAbout(why)));
       const history = yield* TimedWakes.readTimedWakeHistory(sql, {
         taskId: task.id,
         threadId,
@@ -2077,8 +2091,6 @@ export const layer = Layer.effect(
           Effect.orElseSucceed(() => false),
         ),
       });
-      const ask = (why: string) =>
-        rescheduleMissedRun(task, now, "the user is asked about a timed wake", why);
       // An edit since the poll moved the row on, and wins.
       const unchanged = sql`task_id = ${task.id} AND next_run_at IS ${task.nextRunAt}
         AND updated_at = ${task.updatedAt} AND last_run_status <> 'running'`;
@@ -2097,7 +2109,7 @@ export const layer = Layer.effect(
       if (step.type === "ask") return yield* ask(step.why);
       const { after } = step;
       const footer = (switched: Parameters<typeof TimedWakes.timedWakeFooter>[0]["switched"]) =>
-        TimedWakes.timedWakeFooter({ dueAt, now: nowMs, after, switched });
+        TimedWakes.timedWakeFooter({ dueAt, now: nowMs, why: after?.why ?? null, switched });
       // It joins a turn that runs, whose provider works.
       if (after === null && isRunning(shell)) {
         return yield* runTask(task, "scheduled", undefined, undefined, {
@@ -2115,7 +2127,7 @@ export const layer = Layer.effect(
       if (model === null || own === undefined) {
         const reason =
           after !== null
-            ? TimedWakes.describeStop(after, nowMs)
+            ? after.why
             : own === undefined
               ? "its model could not be read"
               : TimedWakes.describeUsedUp(own, nowMs);

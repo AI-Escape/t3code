@@ -12,32 +12,32 @@ import type * as ThreadManagementService from "../orchestration-v2/ThreadManagem
 import type * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import { formatPacificTime } from "./pacificTime.ts";
 import { isRunning } from "./T4Threads.ts";
-import { userWroteSince } from "./timedWakeNotes.ts";
 import {
   loadWakeModels,
   pickWakeModel,
   readTimedWakeHistory,
   readTimedWakes,
+  TIMED_WAKE_REQUEST_PREFIX,
   type TimedWake,
   timedWakeDone,
   timedWakeStarted,
   wakeStep,
 } from "./timedWakes.ts";
 
-const REQUEST_PREFIX = "t4:timed-wake:";
 const QUESTION_ID = "timed-wake";
 
 export const isTimedWakeRequestId = (requestId: string | null | undefined): requestId is string =>
-  requestId?.startsWith(REQUEST_PREFIX) === true;
+  requestId?.startsWith(TIMED_WAKE_REQUEST_PREFIX) === true;
 
 /** With the time it was asked at: an answer to an earlier question about the same task is stale. */
-const requestIdOf = (wake: AskedWake): string => `${REQUEST_PREFIX}${wake.askedAt}:${wake.taskId}`;
+const requestIdOf = (wake: AskedWake): string =>
+  `${TIMED_WAKE_REQUEST_PREFIX}${wake.askedAt}:${wake.taskId}`;
 
 type AskedWake = TimedWake & { readonly askedAt: number };
 
 /**
- * The open questions, of every thread or of one. Words of the user in the thread settle one, and so
- * does a resumed turn that checked how far a begun step got.
+ * The open questions, of every thread or of one. A resumed turn that checked how far a begun step
+ * got settles one. Words of the user do not: only the agent can tell whether they are about it.
  */
 const readAsked = Effect.fn("t4.T4TimedWakeCards.readAsked")(function* (
   sql: SqlClient.SqlClient,
@@ -48,10 +48,7 @@ const readAsked = Effect.fn("t4.T4TimedWakeCards.readAsked")(function* (
       wake.askedAt !== null && (threadId === undefined || wake.threadId === threadId),
   );
   return yield* Effect.filter(asked, (wake) =>
-    Effect.gen(function* () {
-      if (yield* userWroteSince(sql, wake.threadId, wake.askedAt)) return false;
-      return !timedWakeDone(yield* readTimedWakeHistory(sql, wake), wake.dueAt);
-    }),
+    Effect.map(readTimedWakeHistory(sql, wake), (history) => !timedWakeDone(history)),
   );
 });
 
@@ -66,7 +63,8 @@ const NOT_STARTED: ReadonlyArray<CardOption> = [
   {
     label: "Do it now",
     description: "On any model with quota left, or as soon as there is one.",
-    instruction: "Do it now, once. It is fine that this is later than planned.",
+    instruction:
+      "Do it now, once. It is fine that this is later than planned. If it was done since then after all, do not do it again: tell me.",
   },
   {
     label: "Don't do it",
@@ -96,7 +94,7 @@ const contentOf = Effect.fn("t4.T4TimedWakeCards.content")(function* (
   wake: AskedWake,
   now: number,
 ) {
-  const started = timedWakeStarted(yield* readTimedWakeHistory(sql, wake), wake.dueAt);
+  const started = timedWakeStarted(yield* readTimedWakeHistory(sql, wake));
   const at = formatPacificTime(wake.dueAt, now) ?? "its time";
   const title = wakeStep(wake.title).replace(/[.!?]?$/, "");
   const step = wakeStep(wake.prompt).trim();

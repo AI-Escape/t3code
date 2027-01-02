@@ -92,7 +92,7 @@ const scenario = <A, E>(
     readonly service: ScheduledTaskService.ScheduledTaskService["Service"];
     /** The open cards, as the dashboard lists them. */
     readonly cards: Effect.Effect<ReadonlyArray<Record<string, unknown>>>;
-    /** Runs the turn that waits to start, and returns what its agent reads. */
+    /** Runs the turns that wait to start, and returns what their agent reads. */
     readonly runTurn: Effect.Effect<string>;
     /** Ends the newest run, after a command when it `acted`. */
     readonly end: (
@@ -138,7 +138,10 @@ const scenario = <A, E>(
       },
       adapters: ["antigravity", "claudeAgent", "codex"].map((instanceId) =>
         instanceId === "codex" && options.onCodex === true
-          ? makeCapturingCodexAdapter(turns, { response: "ok", modelSelection: ASTRA })
+          ? {
+              ...makeCapturingCodexAdapter(turns, { response: "ok", modelSelection: ASTRA }),
+              getCapabilities: adapter(instanceId, options.busy !== true).getCapabilities,
+            }
           : adapter(instanceId, options.busy !== true),
       ),
       decorateThreadManagement: (real) => ({
@@ -319,27 +322,27 @@ const scenario = <A, E>(
           ),
           Effect.orDie,
         ),
-        runTurn: effectWorker.drain().pipe(
-          Effect.andThen(runs),
-          // The end of the turn arrives after the drain.
-          Effect.flatMap((all) =>
-            threads
+        runTurn: Effect.gen(function* () {
+          for (;;) {
+            yield* effectWorker.drain();
+            const open = (yield* runs).find((run) => run.completedAt === null);
+            if (open === undefined) break;
+            // The end of a turn, and the start of the one that waited for it, arrive after the drain.
+            yield* threads
               .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
               .pipe(
                 Stream.filter(
                   ({ event }) =>
                     event.type === "run.updated" &&
-                    event.payload.id === all.at(-1)?.id &&
-                    event.payload.completedAt !== null,
+                    event.payload.id === open.id &&
+                    (event.payload.completedAt !== null ||
+                      (open.status === "queued" && event.payload.status !== "queued")),
                 ),
                 Stream.runHead,
-              ),
-          ),
-          Effect.andThen(effectWorker.drain()),
-          Effect.andThen(Ref.getAndSet(turns, [])),
-          Effect.map((started) => started.map((turn) => turn.text).join("\n=====\n")),
-          Effect.orDie,
-        ),
+              );
+          }
+          return (yield* Ref.getAndSet(turns, [])).map((turn) => turn.text).join("\n=====\n");
+        }).pipe(Effect.orDie),
         task: sql<{
           readonly status: string;
           readonly next: string | null;
@@ -562,6 +565,38 @@ it.effect("a wake that still waits behind other work at 11:10 is not done late",
   ),
 );
 
+// The scheduler looks every 30 seconds, so the first one starts before it has asked.
+it.effect.each([
+  { late: "1 second", asked: 0 },
+  { late: "10 minutes", asked: 1 },
+] as const)(
+  "its turn starts $late after the ten minutes: the user decides, not that turn",
+  ({ late, asked }) =>
+    scenario(
+      ({ sent, runTurn, end, cards, task }) =>
+        Effect.gen(function* () {
+          yield* TestClock.adjust("20 minutes");
+          yield* TestClock.adjust(late);
+          assert.lengthOf(yield* cards, asked);
+          // The long build ends, and the turn of the wake follows at once.
+          const read = yield* runTurn;
+          assert.include(read, "was right only at 11:00 AM PT and was not done then.");
+          assert.include(read, "Do not do it now");
+          // It did other work only.
+          yield* end("completed", { acted: true });
+          yield* TestClock.adjust("2 hours");
+          assert.lengthOf(yield* sent, 1);
+          assert.lengthOf(yield* cards, 1);
+          assert.deepEqual(yield* task, {
+            status: "failed",
+            next: null,
+            error: "the session was still busy with other work",
+          });
+        }),
+      { busy: true, onCodex: true },
+    ),
+);
+
 it.effect("a resume that gets in first wins, and the wake is not lost", () =>
   scenario(
     ({ sent, runs, end, task }) =>
@@ -681,7 +716,7 @@ const resumeButton = Effect.fnUntraced(function* (
 
 it.effect("whatever restarts the session hours later, the agent is told not to do the step", () =>
   scenario(
-    ({ threads, end, task, runTurn }) =>
+    ({ threads, service, end, task, runTurn, cards }) =>
       Effect.gen(function* () {
         yield* TestClock.adjust("605 seconds");
         const stopped = yield* end("failed");
@@ -700,12 +735,20 @@ it.effect("whatever restarts the session hours later, the agent is told not to d
           assert.include(text, "right only at 11:00 AM PT and was not done then. It is 1:55 PM PT");
           assert.include(text, "Do not do it now");
         }
-        // The user's own words decide, and after them nothing is open anymore.
+        // Only the agent can tell whether the user's own words are about it, so it closes the question.
         yield* threads.sendToThread(
-          message({ id: "own", text: "Reboot it now please.", createdBy: "user" }),
+          message({ id: "own", text: "What is the disk usage?", createdBy: "user" }),
         );
-        assert.include(yield* runTurn, "Do it only if the message below asks for it.");
+        assert.include(
+          yield* runTurn,
+          'first close that question with delete_scheduled_task {"scheduledTaskId": "task:reboot"}',
+        );
+        assert.lengthOf(yield* cards, 1);
         yield* threads.sendToThread(message({ ...RESUMES[0]!, id: "limit-resume:2" }));
+        assert.include(yield* runTurn, "Do not do it now");
+        yield* service.delete({ id: taskId });
+        assert.lengthOf(yield* cards, 0);
+        yield* threads.sendToThread(message({ ...RESUMES[0]!, id: "limit-resume:3" }));
         assert.notInclude(yield* runTurn, "Note from T3");
       }),
     { onCodex: true },

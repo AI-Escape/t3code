@@ -514,14 +514,20 @@ would have rebooted the server then, without asking.
   read the prompt, or did nothing with it, is replaced by another.
   The next turn checks how far the step got and asks about the rest itself, because it knows more than
   T3's question, which then closes.
+- **Only a turn that began in time can have done it.** A later one is told not to do the step, so the
+  work it does instead says nothing about it. The note and the run's start use the same moment:
+  otherwise a turn that starts at the ten minutes could do the step and still be asked about.
 - **Another model is tried only when T3 does not resume the session in time.** A limit that resets
   within minutes stays with the resume (AI-838). Each send names the run it follows (`ifLatestRunId`)
   and is refused when another one started meanwhile, so the two never both do the step.
 - **After ten minutes the user is asked, and T3's resume stays on.** Other work in the session may go on
   at the reset. Seven senders can start a stopped session again, so the warning is added where all of
   them end: at the start of a turn (`timedWakeNotes.ts`). A new sender needs nothing, but one that
-  sends as the user needs its opening in `isResumeMessage`, or it counts as the user's own words, and
-  those close the question.
+  sends as the user needs its opening in `isResumeMessage`, or the agent reads it as the user's own
+  words.
+- **What the user writes does not close the question by itself.** T3 cannot tell "reboot it now" from a
+  question about disk space. The agent can, so it closes the question by deleting the task, and does
+  that before the step: a reboot leaves no turn to do it in.
 - **The prompt carries the time limit too.** A busy turn can read a wake long after it was sent, and no
   turn starts then.
 

@@ -22,6 +22,7 @@ import {
   readTimedWakes,
   SCHEDULED_MESSAGE_PREFIX,
   TIMED_WAKE_GRACE_MS,
+  TIMED_WAKE_REQUEST_PREFIX,
   type TimedWake,
   timedWakeDone,
   timedWakeStarted,
@@ -44,58 +45,36 @@ const isOwnWord = (message: TurnMessage): boolean =>
   message.notification === undefined &&
   !isResumeMessage(message);
 
-/** Whether the user wrote in `threadId` after `since`, which settles an open question about it. */
-export const userWroteSince = (
-  sql: SqlClient.SqlClient,
-  threadId: ThreadId,
-  since: number,
-  exceptMessageId: string | null = null,
-) =>
-  sql<{
-    readonly id: string;
-    readonly text: string | null;
-    readonly other: string | null;
-  }>`
-    SELECT message_id AS id, json_extract(payload_json, '$.text') AS text,
-      COALESCE(
-        json_extract(payload_json, '$.scheduledTaskId'), json_extract(payload_json, '$.notification')
-      ) AS other
-    FROM orchestration_v2_projection_messages
-    WHERE thread_id = ${threadId} AND role = 'user'
-      AND created_at > ${DateTime.formatIso(DateTime.makeUnsafe(since))}
-      AND message_id IS NOT ${exceptMessageId}
-      AND json_extract(payload_json, '$.createdBy') = 'user'
-  `.pipe(
-    NodeSqliteClient.readOnly,
-    Effect.map((rows) =>
-      rows.some(
-        (row) => row.other === null && !isResumeMessage({ id: row.id, text: row.text ?? "" }),
-      ),
-    ),
-  );
-
 const quoted = (wake: TimedWake): string => {
   const step = wakeStep(wake.prompt).trim();
   return `The step: ${JSON.stringify(step.length <= MAX_STEP_CHARS ? step : `${step.slice(0, MAX_STEP_CHARS).toWellFormed()}…`)}`;
 };
 
+/** The row is the question, so deleting it closes that. Only the agent can tell what words settle. */
+const closing = (wake: TimedWake): string =>
+  `delete_scheduled_task {"scheduledTaskId": ${JSON.stringify(wake.taskId)}}`;
+
 const notDoneNote = (wake: TimedWake, now: number, ownWord: boolean): string =>
   [
     `Note from T3: a step of this thread was right only at ${formatPacificTime(wake.dueAt, now)} and was not done then. It is ${formatPacificTime(now, now)} now.`,
     ownWord
-      ? "Do it only if the message below asks for it. If it does not, leave it: the user has an open question about it."
+      ? `The user has an open question about it. If the message below says what to do with the step, first close that question with ${closing(wake)}, then do as it says, and do the step at most once. If it does not, leave the step and the question alone.`
       : "Do not do it now, also when earlier messages here ask for it. The user is being asked about it, and the answer comes as a new message. Do not ask again. Carry on with any other work you have.",
     quoted(wake),
   ].join("\n");
 
 const startedNote = (wake: TimedWake, now: number, ownWord: boolean): string => {
   const late = now > wake.dueAt + TIMED_WAKE_GRACE_MS;
+  const close = `run ${closing(wake)}, so that T3 does not ask about it too`;
+  const left = ownWord
+    ? ", unless the message below asks for it"
+    : ": ask the user before you do it";
   return [
     `Note from T3: you had started on a step that was for ${formatPacificTime(wake.dueAt, now)} when your turn was cut off. It is ${formatPacificTime(now, now)} now. Parts of the step may be done: a reboot, for example, cuts off the turn that asked for it.`,
     "First check how far it got. Never repeat a part that was done.",
     late
-      ? `If everything was done, finish its checks. If a part is left that cannot be undone, it is too late for it now${ownWord ? ", unless the message below asks for it" : ": ask the user before you do it"}.`
-      : "Then finish what is left.",
+      ? `If everything was done, finish its checks. If a part is left that cannot be undone, it is too late for it now${left}. Then ${close}.`
+      : `Then finish what is left. When all of it is done, ${close}.`,
     quoted(wake),
   ].join("\n");
 };
@@ -120,20 +99,19 @@ export const timedWakeTurnNote = Effect.fn("t4.timedWakeNotes.turn")(function* (
   const notes: Array<string> = [];
   for (const wake of yield* readTimedWakes(sql, threadId)) {
     if (now < wake.dueAt) continue;
-    // "Run now" is the user's own decision to do it at another time.
+    // "Run now" is the user's own decision to do it at another time, and so is the answer to T3's
+    // question, whose turn can start before the question is closed.
     if (
-      message.scheduledTaskId === wake.taskId &&
-      message.id.startsWith(SCHEDULED_MESSAGE_PREFIX) &&
-      !message.id.endsWith(":scheduled")
+      (message.scheduledTaskId === wake.taskId &&
+        message.id.startsWith(SCHEDULED_MESSAGE_PREFIX) &&
+        !message.id.endsWith(":scheduled")) ||
+      (message.id.startsWith(TIMED_WAKE_REQUEST_PREFIX) && message.id.includes(`:${wake.taskId}:`))
     )
       continue;
     const history = yield* readTimedWakeHistory(sql, wake, run.id);
-    if (timedWakeDone(history, wake.dueAt)) continue;
-    const started = timedWakeStarted(history, wake.dueAt);
+    if (timedWakeDone(history)) continue;
+    const started = timedWakeStarted(history);
     if (!started && now <= wake.dueAt + TIMED_WAKE_GRACE_MS) continue;
-    // Once the user wrote here, they decide in the conversation, and the question is closed.
-    if (wake.askedAt !== null && (yield* userWroteSince(sql, threadId, wake.askedAt, message.id)))
-      continue;
     notes.push(started ? startedNote(wake, now, ownWord) : notDoneNote(wake, now, ownWord));
   }
   if (notes.length > 0) return notes.join("\n\n");
@@ -143,10 +121,11 @@ export const timedWakeTurnNote = Effect.fn("t4.timedWakeNotes.turn")(function* (
       SELECT json_extract(schedule_json, '$.runAt') AS run_at FROM scheduled_tasks
       WHERE task_id = ${message.scheduledTaskId} AND json_valid(schedule_json)
     `.pipe(NodeSqliteClient.readOnly);
-    const dueAt = Date.parse(task?.run_at ?? "");
-    return message.id.endsWith(":scheduled") && now - dueAt > LATE_MS
-      ? lateNote("this was planned for", dueAt, now)
-      : "";
+    // A repeating task has no one time, so it goes by when it was sent.
+    const sentAt = /:(\d+):scheduled$/.exec(message.id)?.[1];
+    if (sentAt === undefined) return "";
+    const at = task?.run_at == null ? Number(sentAt) : Date.parse(task.run_at);
+    return now - at > LATE_MS ? lateNote("this was planned for", at, now) : "";
   }
   if (ownWord) return "";
   const previous = latestExecutedRun(input.runs.filter((other) => other.id !== run.id));

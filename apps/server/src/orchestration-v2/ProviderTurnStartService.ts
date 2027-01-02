@@ -32,7 +32,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -2063,20 +2062,7 @@ export const layer: Layer.Layer<
             pullRequests: projection.thread.pullRequests,
             compactionMessageIds: compactionMessageIds(),
           });
-      // t4 fork (AI-889): every way to restart a stopped session ends here, so here it reads that a
-      // step was right only at a time that has passed. A failed read fails the start, as above.
-      const timedWakeNote =
-        attempt.reason === "steering_restart" || compactionMessageIds().has(run.userMessageId)
-          ? ""
-          : yield* timedWakeTurnNote({
-              sql,
-              threadId,
-              run,
-              runs: projection.runs,
-              message,
-              now: yield* Clock.currentTimeMillis,
-            });
-      const turnContext = [
+      let turnContext = [
         !compactionMessageIds().has(run.userMessageId) &&
         previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
           ? SERVER_FAILURE_INTERRUPT_NOTE
@@ -2089,7 +2075,6 @@ export const layer: Layer.Layer<
           ? ""
           : stoppedPullRequestWatchesNote(stoppedPullRequestWatches),
         scheduledContext,
-        timedWakeNote,
       ]
         .filter((part) => part !== "")
         .join("\n\n");
@@ -3025,6 +3010,20 @@ export const layer: Layer.Layer<
         return;
       }
       const now = yield* DateTime.now;
+      // t4 fork (AI-889): every way to restart a stopped session ends here, so here it reads that a
+      // step was right only at a time that has passed. By the moment the run is recorded as started,
+      // which is what later tells whether it began in time. A failed read fails the start, as above.
+      if (attempt.reason !== "steering_restart" && !compactionMessageIds().has(run.userMessageId)) {
+        const timedWakeNote = yield* timedWakeTurnNote({
+          sql,
+          threadId,
+          run,
+          runs: projection.runs,
+          message,
+          now: DateTime.toEpochMillis(now),
+        });
+        turnContext = [turnContext, timedWakeNote].filter((part) => part !== "").join("\n\n");
+      }
       const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
       const {
         sameNativeThread,

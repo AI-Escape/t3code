@@ -40,6 +40,9 @@ const NEAR_RESET_MS = 5 * 60_000;
 /** Starts the id of every message a scheduled task sends; the task id and start time follow. */
 export const SCHEDULED_MESSAGE_PREFIX = "scheduled-task-message:";
 
+/** Starts the id of T3's question about one, and of the message that brings the answer. */
+export const TIMED_WAKE_REQUEST_PREFIX = "t4:timed-wake:";
+
 export const timedWakeDueAt = (schedule: ScheduledTaskSchedule): number | null =>
   schedule.type === "once" && schedule.onlyAtThisTime === true ? Date.parse(schedule.runAt) : null;
 
@@ -106,6 +109,9 @@ export interface TimedWakeRun {
   /** When it could read the wake; null before it started. */
   readonly startedAt: number | null;
   readonly endedAt: number | null;
+  /** It began within the ten minutes, or the user ran the wake themselves. A later turn is told not
+   * to do the step (timedWakeNotes.ts), so what it does says nothing about it. */
+  readonly inTime: boolean;
   /** The wake's own message went to this run. */
   readonly carriesWake: boolean;
   /** It goes on with what was stopped. Any other run was asked for something else. */
@@ -157,11 +163,12 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
   const from = `${prefix}${wake.dueAt}`;
   const until = `${prefix}:`;
   const sent = yield* sql<{
+    readonly message_id: string;
     readonly run_id: RunId | null;
     readonly created_at: string;
     readonly item_status: string | null;
   }>`
-    SELECT m.run_id, m.created_at, (
+    SELECT m.message_id, m.run_id, m.created_at, (
       SELECT i.status FROM orchestration_v2_projection_turn_items i
       WHERE i.run_id = m.run_id AND i.type = 'user_message'
         AND json_extract(i.payload_json, '$.messageId') = m.message_id
@@ -234,18 +241,23 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
     .filter((row) => row.run_id !== exceptRunId)
     .map((row) => {
       const carrier = carriers.get(row.run_id);
-      const startedAt = row.started_at === null ? null : Date.parse(row.started_at);
+      const runStartedAt = row.started_at === null ? null : Date.parse(row.started_at);
+      const startedAt =
+        runStartedAt === null || carrier === undefined
+          ? runStartedAt
+          : Math.max(runStartedAt, Date.parse(carrier.created_at));
       const run: TimedWakeRun & { readonly ordinal: number } = {
         runId: row.run_id,
         ordinal: row.ordinal,
         status: row.status,
         instanceId: row.provider_instance_id,
         model: row.model ?? "",
-        startedAt:
-          startedAt === null || carrier === undefined
-            ? startedAt
-            : Math.max(startedAt, Date.parse(carrier.created_at)),
+        startedAt,
         endedAt: row.completed_at === null ? null : Date.parse(row.completed_at),
+        inTime:
+          startedAt !== null &&
+          (startedAt <= wake.dueAt + TIMED_WAKE_GRACE_MS ||
+            carrier?.message_id.endsWith(":manual") === true),
         carriesWake: carrier !== undefined,
         resumes:
           row.continues !== null ||
@@ -271,37 +283,31 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
   return { sent: true, runs } satisfies TimedWakeHistory;
 });
 
-const beganInTime = (run: TimedWakeRun, dueAt: number): boolean =>
-  run.startedAt !== null && run.startedAt <= dueAt + TIMED_WAKE_GRACE_MS;
-
-/** The runs from the first one on that may have begun the step. A later turn was told not to. */
-const runsSinceStart = (history: TimedWakeHistory, dueAt: number): ReadonlyArray<TimedWakeRun> => {
-  const first = history.runs.findIndex(
-    (run) => run.acted && (run.carriesWake || beganInTime(run, dueAt)),
-  );
+/** The runs from the first one on that may have begun the step. */
+const runsSinceStart = (history: TimedWakeHistory): ReadonlyArray<TimedWakeRun> => {
+  const first = history.runs.findIndex((run) => run.acted && run.inTime);
   return first === -1 ? [] : history.runs.slice(first);
 };
 
 /** Whether the step may be done in part, so nothing may start it again. */
-export const timedWakeStarted = (history: TimedWakeHistory, dueAt: number): boolean =>
-  runsSinceStart(history, dueAt).length > 0;
+export const timedWakeStarted = (history: TimedWakeHistory): boolean =>
+  runsSinceStart(history).length > 0;
 
 /** Nobody has to do or ask anything more: it was carried out, or a person stopped it. */
-export const timedWakeDone = (history: TimedWakeHistory, dueAt: number): boolean => {
+export const timedWakeDone = (history: TimedWakeHistory): boolean => {
   const latest = history.runs.at(-1);
   if (latest === undefined) return false;
-  // Only of a turn that could have done it: a later one was stopped for something else.
-  const stopped =
-    latest.status === "rolled_back" ||
-    (latest.startedAt !== null && latest.stopRequested && latest.endedAt !== null);
-  if (stopped && (latest.carriesWake || beganInTime(latest, dueAt))) return true;
+  if (
+    latest.inTime &&
+    (latest.status === "rolled_back" || (latest.stopRequested && latest.endedAt !== null))
+  )
+    return true;
   const finished = (run: TimedWakeRun) =>
     run.status === "completed" && !run.unread && (run.carriesWake || run.resumes);
-  // A turn that began later was told not to start the step. After a start it was told to check how
-  // far the step got and to ask about the rest, so it needs no second question either.
+  // After a start, a later turn was told to check how far the step got and to ask about the rest.
   return (
-    history.runs.some((run) => finished(run) && beganInTime(run, dueAt)) ||
-    runsSinceStart(history, dueAt).some(finished)
+    history.runs.some((run) => run.inTime && finished(run)) ||
+    runsSinceStart(history).some(finished)
   );
 };
 
@@ -322,7 +328,7 @@ const clip = (text: string, max: number): string => {
 };
 
 /** Why a run ended without doing the step: `Neon 4 was used up until Jan 2, 1:55 PM PT`. */
-export const describeStop = (run: TimedWakeRun, now: number): string => {
+const describeStop = (run: TimedWakeRun, now: number): string => {
   const model = nameOf(run.model);
   if (run.failure?.class === "usage_limit") {
     const until = formatPacificTime(run.failure.resetAt ?? null, now);
@@ -335,10 +341,26 @@ export const describeStop = (run: TimedWakeRun, now: number): string => {
   return `${model} ended its turn without reading it`;
 };
 
+/** Why it is not done, by the last turn that should have done it. */
+const whyNotDone = (history: TimedWakeHistory, now: number): string => {
+  const stopped = history.runs.findLast(
+    (run) =>
+      run.endedAt !== null &&
+      (run.inTime || run.startedAt === null) &&
+      (run.carriesWake || run.resumes),
+  );
+  return stopped === undefined
+    ? "the session was still busy with other work"
+    : describeStop(stopped, now);
+};
+
 export type TimedWakeStep =
   | { readonly type: "wait"; readonly until: number }
   /** To a model of `pickWakeModel`; `after` is the last run, which must still be the last one. */
-  | { readonly type: "send"; readonly after: TimedWakeRun | null }
+  | {
+      readonly type: "send";
+      readonly after: { readonly runId: RunId; readonly why: string } | null;
+    }
   | { readonly type: "done" }
   | { readonly type: "ask"; readonly why: string };
 
@@ -360,18 +382,18 @@ export const nextTimedWakeStep = (input: {
     return history.sent ? wait : { type: "send", after: null };
   }
   if (latest.endedAt === null) {
-    // One that runs goes on however long it takes; one not read yet would be late.
-    return (latest.startedAt === null || latest.unread) && late
-      ? { type: "ask", why: "the session was still busy with other work" }
-      : wait;
+    // One that began in time goes on however long it takes, and so does one that checks a begun step.
+    return !late || (latest.inTime && !latest.unread) || timedWakeStarted(history)
+      ? wait
+      : { type: "ask", why: whyNotDone(history, now) };
   }
   // A restart's continuation or a message put back in the queue comes right after the stop.
   const settling = now - latest.endedAt < FOLLOW_UP_MS;
-  if (timedWakeDone(history, dueAt)) {
+  if (timedWakeDone(history)) {
     return settling && latest.status !== "completed" ? wait : { type: "done" };
   }
-  const why = describeStop(latest, now);
-  const started = timedWakeStarted(history, dueAt);
+  const why = whyNotDone(history, now);
+  const started = timedWakeStarted(history);
   const resetAt =
     latest.failure?.class === "usage_limit" ? Date.parse(latest.failure.resetAt ?? "") : NaN;
   if (latest.failure?.class === "usage_limit") {
@@ -384,7 +406,7 @@ export const nextTimedWakeStep = (input: {
     return wait;
   }
   if (started || late || latest.status === "cancelled") return { type: "ask", why };
-  return { type: "send", after: latest };
+  return { type: "send", after: { runId: latest.runId, why } };
 };
 
 export interface WakeModel {
@@ -472,16 +494,16 @@ export const describeUsedUp = (model: WakeModel, now: number): string => {
 export const timedWakeFooter = (input: {
   readonly dueAt: number;
   readonly now: number;
-  /** The last run, when that one did not do it. */
-  readonly after: TimedWakeRun | null;
+  /** Why it was not done the first time, when this is another try. */
+  readonly why: string | null;
   /** Set when another model than the thread's own does it. */
   readonly switched: { readonly from: WakeModel; readonly to: WakeModel } | null;
 }): string => {
-  const { dueAt, now, after, switched } = input;
+  const { dueAt, now, why, switched } = input;
   const at = (ms: number) => formatPacificTime(ms, now);
   const reason =
-    after !== null
-      ? `${describeStop(after, now)} before it did anything`
+    why !== null
+      ? `${why} before it did anything`
       : switched !== null
         ? describeUsedUp(switched.from, now)
         : null;
