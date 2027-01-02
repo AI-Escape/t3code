@@ -16543,8 +16543,11 @@ if (id === "i-camel") {
         expect(machineCalls()).toEqual([]);
 
         for (const boxId of both) agentOf(boxId).state.hangs = false;
-        for (let round = 0; round < 2; round += 1) {
-          yield* mgr.ensureBoxReady("box-hangs");
+        for (const answered of [
+          mgr.ensureBoxReady("box-hangs"),
+          mgr.pollCredentialChangesAndBroadcast(),
+        ]) {
+          yield* answered;
           agentOf("box-hangs").state.hangs = true;
           yield* TestClock.adjust("16 seconds");
           yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
