@@ -303,6 +303,10 @@ const waiterNotice = (
   }
 };
 
+/** Ends the shipped notice of a PR that went live inside another one. Its waiters read it too. */
+export const wentOutWith = (pr: number) => `It went out with PR #${pr}.`;
+const WENT_OUT_WITH = /It went out with PR #\d+\./;
+
 /** How long one recipient can hold up the others: a send can recreate a worktree first (AI-863). */
 const RECIPIENT_WAIT = "20 seconds";
 
@@ -359,7 +363,10 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
             ? ""
             : ` Project: ${yield* projectTitle(first.projectId)}.`);
     } else {
-      text = waiterNotice(first.state, first, yield* projectTitle(first.projectId));
+      const carrier = WENT_OUT_WITH.exec(first.body ?? "")?.[0];
+      text =
+        waiterNotice(first.state, first, yield* projectTitle(first.projectId)) +
+        (carrier ? ` ${carrier}` : "");
     }
     const stillCurrent = store.pendingReleaseNotices(first.batch).pipe(
       Effect.map((current) =>

@@ -199,6 +199,8 @@ describe("T4Store", () => {
         const store = yield* T4Store.T4Store;
         const one = { projectId: "app", pr: 1, threadId: "listener" };
         const two = { ...one, pr: 2 };
+        for (const pr of [1, 2, 12])
+          yield* store.setMeta(T4Store.releaseWatchKey({ projectId: "app", pr }), "looked up");
         yield* store.waitForRelease(one);
         yield* store.waitForRelease(two);
         yield* store.updateRelease({
@@ -223,6 +225,11 @@ describe("T4Store", () => {
           ],
         );
         assert.equal((yield* store.releaseQueue())[0]?.dependency?.outcome, "dropped");
+        // What the release watch looked up goes with the result, also when a person recorded it.
+        assert.deepEqual(
+          [...(yield* store.metaByPrefix("release-watch:")).keys()],
+          [T4Store.releaseWatchKey({ projectId: "app", pr: 12 })],
+        );
         assert.equal(yield* store.waitForRelease(one), "shipped");
         assert.lengthOf(yield* store.pendingReleaseNotices(), 1);
       }).pipe(Effect.provide(layer)),

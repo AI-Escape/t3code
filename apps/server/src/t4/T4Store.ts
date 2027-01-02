@@ -111,6 +111,12 @@ const encodeBlocker = Schema.encodeSync(Schema.fromJsonString(Blocker));
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 type Dependency = typeof Dependency.Type;
 type ReleaseKey = { readonly projectId: string; readonly pr: number };
+/**
+ * What the release watch (T4ReleaseWatch.ts) knows of a PR in `t4_meta`, until its release is
+ * resolved. `;` ends the key, so PR #1's is never a prefix of PR #12's.
+ */
+export const releaseWatchKey = ({ projectId, pr }: ReleaseKey) =>
+  `release-watch:${projectId}:${pr};`;
 type Notice = { readonly batch: string; readonly sender?: string; readonly body?: string };
 export interface ReleaseNotice extends ReleaseKey {
   readonly threadId: string;
@@ -1086,6 +1092,7 @@ const make = Effect.gen(function* () {
   ) {
     // A watched PR may never have had a queue row. A drop removes its row.
     if (!row || state === "dropped") yield* setMeta(resultKey(key), state);
+    yield* sql`DELETE FROM t4_meta WHERE key = ${releaseWatchKey(key)}`;
     yield* sql`UPDATE t4_release_queue SET updated_at = ${at},
       dependency = json_set(dependency, '$.resolvedAt', ${at}, '$.outcome', ${state})
       WHERE state = 'held' AND state != 'shipped'
