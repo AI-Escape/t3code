@@ -3922,11 +3922,46 @@ export const layer: Layer.Layer<
       });
     });
 
+    /** Ends a run that did not start, unless it changed since `expected` was read. */
+    const endStartingRun = Effect.fn("ProviderTurnStartService.endStartingRun")(function* (
+      expected: Pick<OrchestrationV2Run, "id" | "threadId" | "activeAttemptId" | "rootNodeId">,
+      item: Pick<Extract<OrchestrationV2TurnItem, { type: "error" }>, "type" | "title" | "failure">,
+    ) {
+      const runId = expected.id;
+      const projection = yield* projectionStore.getTurnStartContext(expected.threadId, runId);
+      const run = projection.runs.find((candidate) => candidate.id === runId);
+      if (
+        run === undefined ||
+        run.status !== "starting" ||
+        run.activeAttemptId !== expected.activeAttemptId ||
+        run.rootNodeId !== expected.rootNodeId
+      )
+        return;
+      const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+      const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+      if (rootNode === undefined || attempt === undefined) {
+        return yield* new ProviderTurnStartRunStateMissingError({ runId });
+      }
+      yield* writeBeforeStart({
+        run,
+        rootNode,
+        attempt,
+        turnItems: projection.turnItems,
+        signal: "provider-turn-start-failure",
+        status: "failed",
+        now: yield* DateTime.now,
+        providerInstanceId: run.providerInstanceId,
+        itemProviderThreadId: run.providerThreadId,
+        item,
+      });
+    });
+
     const startWithWorkspaceLease: ProviderTurnStartServiceV2Shape["start"] = Effect.fn(
       "ProviderTurnStartService.start",
     )(
       function* (input) {
         let startingRun: OrchestrationV2Run | undefined;
+        let heldRun: OrchestrationV2Run | undefined;
         const captureStartingRun = (run: OrchestrationV2Run) => {
           startingRun = run;
         };
@@ -3953,6 +3988,7 @@ export const layer: Layer.Layer<
                 (message) => message.id === run.userMessageId && message.createdBy === "agent",
               )
             ) {
+              heldRun = run;
               admission = yield* launches.acquire(
                 run.providerInstanceId,
                 thread.delegatedFrom?.threadId ?? thread.lineage.parentThreadId ?? thread.id,
@@ -4038,6 +4074,22 @@ export const layer: Layer.Layer<
           }
         }).pipe(
           Effect.scoped,
+          // t4 fork (AI-932): the run ends at its limit like one the provider stopped, so its parent
+          // hears when it goes on, and T3 starts it then.
+          Effect.catchTags({
+            HelperStartLimitedError: ({ message, resumesAt }) =>
+              heldRun === undefined
+                ? Effect.void
+                : endStartingRun(heldRun, {
+                    type: "error",
+                    title: "Usage limit reached",
+                    failure: makeProviderFailure({
+                      class: "usage_limit",
+                      message,
+                      resetAt: DateTime.formatIso(DateTime.makeUnsafe(resumesAt)),
+                    }),
+                  }),
+          }),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -4068,40 +4120,15 @@ export const layer: Layer.Layer<
     return ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
-        function* ({ threadId, runId, attemptId, rootNodeId, message }) {
-          const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
-          const run = projection.runs.find((candidate) => candidate.id === runId);
-          if (
-            run === undefined ||
-            run.status !== "starting" ||
-            run.activeAttemptId !== attemptId ||
-            run.rootNodeId !== rootNodeId
-          )
-            return;
-          const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
-          const attempt = projection.attempts.find(
-            (candidate) => candidate.id === run.activeAttemptId,
-          );
-          if (rootNode === undefined || attempt === undefined) {
-            return yield* new ProviderTurnStartRunStateMissingError({ runId });
-          }
-          yield* writeBeforeStart({
-            run,
-            rootNode,
-            attempt,
-            turnItems: projection.turnItems,
-            signal: "provider-turn-start-failure",
-            status: "failed",
-            now: yield* DateTime.now,
-            providerInstanceId: run.providerInstanceId,
-            itemProviderThreadId: run.providerThreadId,
-            item: {
+        ({ threadId, runId, attemptId, rootNodeId, message }) =>
+          endStartingRun(
+            { id: runId, threadId, activeAttemptId: attemptId, rootNodeId },
+            {
               type: "error",
               title: "Turn failed to start",
               failure: makeProviderFailure({ message: message ?? START_GAVE_UP_MESSAGE }),
             },
-          });
-        },
+          ),
         (effect, { runId }) =>
           effect.pipe(
             Effect.mapError((cause) =>

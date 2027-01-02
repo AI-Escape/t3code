@@ -21,14 +21,12 @@ import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usag
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
-import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -47,7 +45,6 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
-import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
   LIMIT_RESUME_MESSAGE_PREFIX,
@@ -131,6 +128,7 @@ import * as T4Usage from "./T4Usage.ts";
 // t4 fork (AI-770): Session Box control-plane manager.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 import { boxFilesPort } from "./remote/sessionBoxConfig.ts";
+import { antigravityProfileDirOf } from "./remote/sessionBoxConversations.ts";
 import {
   BOX_FILE_ROUTES,
   BOX_FILES_MAX_BODY_BYTES,
@@ -1314,23 +1312,9 @@ export const layer = Layer.mergeAll(
       const claudeProjectSlug = worktreePath.replace(/[^A-Za-z0-9]/g, "-");
       let antigravityProfileDir: string | null = null;
       if (provider === "antigravity") {
-        const [serverConfigOpt, digestOpt, pathOpt] = yield* Effect.all([
-          Effect.serviceOption(ServerConfig.ServerConfig),
-          Effect.serviceOption(Digest.Digest),
-          Effect.serviceOption(Path.Path),
-        ]);
-        if (Option.isSome(serverConfigOpt) && Option.isSome(digestOpt) && Option.isSome(pathOpt)) {
-          const instanceId = activeProviderThread?.providerInstanceId ?? thread.providerInstanceId;
-          const dirs = yield* resolveAntigravityInstanceDirectories(
-            serverConfigOpt.value.stateDir,
-            instanceId,
-          ).pipe(
-            Effect.provideService(Digest.Digest, digestOpt.value),
-            Effect.provideService(Path.Path, pathOpt.value),
-            Effect.orElseSucceed(() => null),
-          );
-          antigravityProfileDir = dirs?.profile ?? null;
-        }
+        antigravityProfileDir = yield* antigravityProfileDirOf(
+          activeProviderThread?.providerInstanceId ?? thread.providerInstanceId,
+        );
       }
 
       const isThreadActive = (tid: string) =>

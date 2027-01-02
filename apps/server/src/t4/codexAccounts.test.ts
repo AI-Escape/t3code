@@ -16,6 +16,7 @@ import {
   codexRolloutMatchesAccount,
   codexShadowLaunchArgs,
   codexSideProcessLaunch,
+  endCodexAccountMark,
   ensureCodexShadowHome,
   everyCodexAccountUsedUp,
   hasCodexAccounts,
@@ -154,6 +155,34 @@ describe("t4 codexAccounts", () => {
     expect(isCodexAccountExhausted("acct-2", 60_000 + 3_600_000 - 1, env)).toBe(true);
     expect(isCodexAccountExhausted("acct-2", 60_000 + 3_600_000, env)).toBe(false);
     expect(home2).toBeTruthy();
+  });
+
+  it("ends a used-up mark only when that account's usage shows room (AI-932)", () => {
+    const { env } = setup();
+    const window = (usedPercent: number, modelIds?: ReadonlyArray<string>) => ({
+      id: `w-${usedPercent}`,
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent,
+      ...(modelIds && { modelIds }),
+    });
+    markCodexAccountExhausted("acct-1", 50_000, 1_000, env);
+    markCodexAccountExhausted("acct-2", 60_000, 1_000, env);
+    for (const usage of [
+      { windows: [] },
+      { windows: [window(20), window(100)] },
+      { windows: [window(20, ["gpt-6.3-astra"])] },
+      { windows: [window(20)], unavailable: { reason: "probeFailed" as const } },
+    ]) {
+      endCodexAccountMark("acct-1", usage, env);
+      expect(everyCodexAccountUsedUp(1_000, env)).toBe(true);
+    }
+    endCodexAccountMark("acct-1", { windows: [window(20), window(0)] }, env);
+    expect(isCodexAccountExhausted("acct-1", 1_000, env)).toBe(false);
+    expect(isCodexAccountExhausted("acct-2", 1_000, env)).toBe(true);
+    expect(
+      codexSideProcessLaunch({ homePath: "", launchArgs: "" }, {}, 1_000, env).accountKey,
+    ).toBe("acct-1");
   });
 
   it("sees state clears and list reorders made externally by the dashboard", async () => {

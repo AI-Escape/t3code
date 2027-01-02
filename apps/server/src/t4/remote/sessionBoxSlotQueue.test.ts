@@ -12,6 +12,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { useLauncher } from "../launchProcess.testkit.ts";
@@ -405,6 +406,7 @@ describe("the queue for a Session Box (AI-844)", () => {
           pendingRuntimeRequest: null,
           pendingBackgroundTasks: [],
           runningSubagentCount: 0,
+          activeProviderThreadId: null,
         };
         yield* world.addBox("box-agent", running("box-agent"));
         const agent = mgr.spawnNodeChildProcess(yield* mgr.ensureBoxReady("box-agent"), {
@@ -426,6 +428,10 @@ describe("the queue for a Session Box (AI-844)", () => {
                 agent.kill("SIGKILL");
               }),
           } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+          Effect.provideService(
+            ProjectionStore.ProjectionStoreV2,
+            {} as unknown as ProjectionStore.ProjectionStoreV2["Service"],
+          ),
         );
         yield* until(() => agents.get("box-agent")!.state.spawns.length > 0);
         yield* world.addBox("box-save", running("box-save", 9));

@@ -234,10 +234,14 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
 
     const opus = "claude-opus-5-5";
     const fable = "claude-fable-5-2";
-    const resetMs = 10 * 60_000;
-    const usedUp = (...accounts: ReadonlyArray<string>) =>
-      Object.fromEntries(accounts.map((key) => [key, startMs + resetMs]));
-    /** Which of `models` start at once, and which only at the pool's reset. */
+    const resetMs = 4 * 60_000;
+    const usedUpFor = (ms: number, ...accounts: ReadonlyArray<string>) =>
+      Object.fromEntries(accounts.map((key) => [key, startMs + ms]));
+    const usedUp = (...accounts: ReadonlyArray<string>) => usedUpFor(resetMs, ...accounts);
+    /**
+     * Which of `models` start at once, which only after `waitMs` (the pool's reset), and how long the
+     * others would have waited. `limitedFor` is what a caller hears before it delegates.
+     */
     const starts = (input: {
       readonly instance: "claudeAgent" | "codex";
       readonly report: "final" | "restored" | "retry";
@@ -245,6 +249,8 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
       readonly all?: Record<string, number>;
       readonly fable?: Record<string, number>;
       readonly models: ReadonlyArray<string>;
+      readonly reportedMs?: number;
+      readonly waitMs?: number;
     }) =>
       Effect.gen(function* () {
         const since = yield* Clock.currentTimeMillis;
@@ -259,7 +265,9 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
         const launches = yield* DelegateLaunches.DelegateLaunches;
         const instance = ProviderInstanceId.make(input.instance);
         const now = yield* DateTime.now;
-        const resetAt = DateTime.formatIso(DateTime.add(now, { minutes: 1 }));
+        const resetAt = DateTime.formatIso(
+          DateTime.add(now, { milliseconds: input.reportedMs ?? 60_000 }),
+        );
         yield* input.report === "restored"
           ? launches.observe(instance, { resetAt, model: input.limited, updatedAt: now })
           : launches.observe(
@@ -283,7 +291,13 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
               },
               { timedRetries: new Map(), model: input.limited },
             );
+        const limitedFor: Array<number | null> = [];
+        for (const model of new Set(input.models)) {
+          const until = yield* launches.limitedUntil(instance, model);
+          limitedFor.push(until === null ? null : until - since);
+        }
         const started: string[] = [];
+        const ended: number[] = [];
         const waiting = yield* Queue.unbounded<void>();
         yield* Effect.forEach(
           input.models,
@@ -296,14 +310,20 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
               started.push(model);
               yield* launches.accepted(attempt);
               return yield* Effect.never;
-            }).pipe(Effect.scoped),
+            }).pipe(
+              Effect.scoped,
+              Effect.catchTags({
+                HelperStartLimitedError: ({ resumesAt }) =>
+                  Effect.sync(() => ended.push(resumesAt - since)),
+              }),
+            ),
           { concurrency: "unbounded", discard: true },
         ).pipe(Effect.forkScoped);
         yield* Queue.takeN(waiting, input.models.length);
         yield* TestClock.adjust(1);
         const atOnce = [...started];
-        yield* TestClock.adjust(resetMs);
-        return { atOnce, later: started.slice(atOnce.length) };
+        yield* TestClock.adjust(input.waitMs ?? resetMs);
+        return { atOnce, later: started.slice(atOnce.length), ended, limitedFor };
       }).pipe(
         Effect.provide(
           Layer.fresh(
@@ -323,7 +343,7 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
             all: usedUp("one"),
             models: [opus, opus],
           }),
-          { atOnce: [opus, opus], later: [] },
+          { atOnce: [opus, opus], later: [], ended: [], limitedFor: [null] },
           `${report} on ${instance}, another account free`,
         );
       }
@@ -340,8 +360,34 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
             ...marks,
             models: [fable, opus, opus],
           }),
-          { atOnce: [opus, opus], later: [fable] },
+          { atOnce: [opus, opus], later: [fable], ended: [], limitedFor: [null, null] },
           `${report}, no Fable left`,
+        );
+      }
+      // t4 fork (AI-932): a longer wait ends the start, and its parent hears until when.
+      const hours = 3 * 3_600_000;
+      assert.deepEqual(
+        yield* starts({
+          instance: "claudeAgent",
+          report,
+          limited: fable,
+          fable: usedUpFor(hours, "one", "two"),
+          models: [fable, opus],
+        }),
+        { atOnce: [opus], later: [], ended: [hours], limitedFor: [hours, null] },
+        `${report}, no Fable left for hours`,
+      );
+      for (const instance of ["claudeAgent", "codex"] as const) {
+        assert.deepEqual(
+          yield* starts({
+            instance,
+            report,
+            limited: opus,
+            all: usedUpFor(hours, "one", "two"),
+            models: [opus, opus],
+          }),
+          { atOnce: [], later: [], ended: [hours, hours], limitedFor: [hours] },
+          `${report} on ${instance}, no account left for hours`,
         );
       }
     }
@@ -349,6 +395,18 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
     assert.deepEqual(
       (yield* starts({ instance: "claudeAgent", report: "final", ...usedUpPool })).atOnce,
       [],
+    );
+    // The account that stopped the helper is free again in an hour, another one in 4 minutes.
+    assert.deepEqual(
+      yield* starts({
+        instance: "codex",
+        report: "final",
+        limited: opus,
+        reportedMs: 3_600_000,
+        all: { ...usedUpFor(3_600_000, "one"), ...usedUp("two") },
+        models: [opus],
+      }),
+      { atOnce: [], later: [opus], ended: [], limitedFor: [null] },
     );
     // After a restart the gate lets one start probe the login, as it does without a pool.
     assert.deepEqual(

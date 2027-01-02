@@ -417,6 +417,36 @@ after the stop and started the same work again, so both were paid for.
 - **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
   helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
 
+## A helper that cannot start because of a usage limit (AI-932)
+
+Delegated starts pass a queue (`DelegateLaunches`), which holds them while the provider is used up. A
+parent ends its turn for its helper and heard nothing of that wait, so it did not pick another model.
+
+- **The 5 minutes of AI-856 hold here too** (`LIMIT_RESUME_HOLD_MS`). A shorter wait stays in the queue.
+  For a longer one `delegate_task` refuses and names the time, before anything is created. A start that
+  is already in the queue ends as a usage-limit stop, so the rules above tell its parent and resume it.
+  It never ran, so its thread's history, with the task, goes to the new conversation.
+- **The account pool decides, not the account that ran out** (`opensAt`). The queue saw only that one,
+  while another account can be free earlier. Without any signed-in account the start goes on, so the
+  provider says what is wrong.
+- **`quotaBlocks` leaves out the long waits.** It keeps the worker from claiming a start, and a start
+  that is never claimed cannot leave the queue.
+- **A refusal for Codex reads its usage again.** Nothing else does between two starts of T3, so an
+  account that was reset early stayed used up. A reading with room ends the mark
+  (`endCodexAccountMark`). For Claude the dashboard does that.
+
+## Conversations on a rebuilt Session Box (AI-914)
+
+A box that loses its disk comes back from a saved copy. That copy held only the main session's
+conversation, so a helper there failed at its next message with "No conversation found".
+
+- **T3 names the open helpers' conversations at each save**, from its own records
+  (`readOpenConversation`), because what the box manager remembers is gone after a restart. Settled and
+  archived helpers are left out. The box keeps what fits, last used first, before the checkpoints.
+- **Before Claude resumes on a box, T3 asks the box for the conversation.** When it is missing, the
+  thread goes on in a new one with its history, in the same run, as on this machine. A box that cannot
+  answer leaves it to the CLI: a wrong "missing" would throw a conversation away.
+
 ## How T3 stops (AI-834)
 
 A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:

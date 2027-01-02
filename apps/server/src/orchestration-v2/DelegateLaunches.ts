@@ -22,12 +22,28 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import { CODEX_INSTANCE_ID } from "../t4/codexAccounts.ts";
 import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
 import type { EffectOutboxError } from "./EffectOutbox.ts";
+import { LIMIT_RESUME_HOLD_MS } from "./usageLimitRecovery.ts";
+
+/**
+ * t4 fork (AI-932): a helper's start leaves the queue when its limit is on for longer than its
+ * parent is kept waiting. Its parent ended its turn for this helper and hears nothing meanwhile.
+ */
+export class HelperStartLimitedError extends Schema.TaggedError<HelperStartLimitedError>()(
+  "HelperStartLimitedError",
+  { resumesAt: Schema.Number },
+) {
+  override get message(): string {
+    return "No account has usage left for this helper, so it did not start.";
+  }
+}
 
 // A provider accepts a turn before it sends the first retry. Count recent launches
 // beyond that receipt, but never hold a permit for the lifetime of a waiting parent.
@@ -158,7 +174,7 @@ interface Job {
   readonly arrival: number;
   parentTurn: number;
   grantOrder?: number;
-  ready: Deferred.Deferred<void>;
+  ready: Deferred.Deferred<void, HelperStartLimitedError>;
 }
 interface QuotaHold {
   readonly model?: string | Pick<ServerProviderUsageWindow, "id" | "modelIds">;
@@ -313,19 +329,46 @@ function limit(account: Account, now: number, until = now) {
   });
 }
 
-function modelBlocked({ modelResets }: Account, model: string | undefined) {
+function limitsModel(id: string, { model: window }: QuotaHold, model: string) {
   return (
-    model &&
-    modelResets.size &&
-    (modelResets.has(model) ||
-      modelResets
-        .values()
-        .some(
-          ({ model: window }) =>
-            typeof window === "object" &&
-            (window.modelIds?.includes(model) ?? windowLimitsModel(window, model)),
-        ))
+    id === model ||
+    (typeof window === "object" &&
+      (window.modelIds?.includes(model) ?? windowLimitsModel(window, model)))
   );
+}
+
+function modelBlocked({ modelResets }: Account, model: string | undefined) {
+  return model && modelResets.entries().some(([id, hold]) => limitsModel(id, hold, model));
+}
+
+/**
+ * t4 fork (AI-932): when a start of `model` can begin, or a past time for now. t4's pool knows all
+ * its accounts, while the queue saw only the one that ran out. Without any signed-in account the
+ * start goes on, so the provider says what is wrong.
+ */
+function opensAt(
+  account: Account | undefined,
+  instanceId: ProviderInstanceId,
+  model: string | undefined,
+) {
+  const pool = accountPoolBlockedUntil(instanceId, model);
+  if (pool !== undefined) return Number.isFinite(pool) ? pool : 0;
+  let at = quotaDeadline(account?.quota);
+  if (model)
+    for (const [id, hold] of account?.modelResets ?? [])
+      if (limitsModel(id, hold, model)) at = Math.max(at, hold.reset);
+  return at;
+}
+
+/** t4 fork (AI-932): takes away what still holds `model` once its pool has an account again. */
+function open(account: Account, model: string | undefined, now: number) {
+  if (account.quota?.reset) {
+    delete account.quota;
+    account.pressure = transition(account.pressure, now, { type: "quota-opened" });
+  }
+  if (model)
+    for (const [id, hold] of account.modelResets)
+      if (limitsModel(id, hold, model)) account.modelResets.delete(id);
 }
 
 function nextJob(account: Account, waiting: ReadonlySet<string>) {
@@ -354,6 +397,14 @@ export class DelegateLaunches extends Context.Service<
   DelegateLaunches,
   {
     readonly quotaBlocks: Effect.Effect<readonly [ProviderInstanceId, string | null][]>;
+    /**
+     * t4 fork (AI-932): when a helper on this provider and model could start, or null when that is
+     * no longer than its parent is kept waiting.
+     */
+    readonly limitedUntil: (
+      instanceId: ProviderInstanceId,
+      model: string,
+    ) => Effect.Effect<number | null>;
     readonly acquire: (
       instanceId: ProviderInstanceId,
       parent: ThreadId,
@@ -362,8 +413,11 @@ export class DelegateLaunches extends Context.Service<
       model?: string,
       checkout?: string,
     ) => Effect.Effect<
-      { valid: Effect.Effect<boolean>; retry: Effect.Effect<void, EffectOutboxError> },
-      EffectOutboxError,
+      {
+        valid: Effect.Effect<boolean>;
+        retry: Effect.Effect<void, EffectOutboxError | HelperStartLimitedError>;
+      },
+      EffectOutboxError | HelperStartLimitedError,
       Scope.Scope
     >;
     readonly accepted: (attemptId: RunAttemptId) => Effect.Effect<void>;
@@ -398,6 +452,16 @@ const make = Effect.gen(function* () {
   );
   const accounts = new Map<string, Account>();
   const knownAccounts = new WeakMap<ProviderInstance, string>();
+  const scope = yield* Effect.scope;
+  // t4 fork (AI-932): Codex usage is otherwise read only at startup or when someone opens the usage
+  // view, so an account that was reset early would stay marked used up.
+  const recheckUsage = Effect.fn("DelegateLaunches.recheckUsage")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    if (instanceId !== CODEX_INSTANCE_ID) return;
+    const refresh = (yield* instances.getInstance(instanceId))?.snapshot.refreshUsage;
+    if (refresh) yield* refresh().pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
+  });
   const wake = yield* Queue.sliding<void>(1);
   const signal = Queue.offer(wake, undefined).pipe(Effect.asVoid);
   const accountKey = Effect.fn("DelegateLaunches.accountKey")(function* (
@@ -672,6 +736,16 @@ const make = Effect.gen(function* () {
     }
     for (const [key, account] of accounts) {
       const { launches, pending } = account;
+      for (const job of pending) {
+        const at = opensAt(account, job.instanceId, job.model);
+        if (at <= now) open(account, job.model, now);
+        else if (at <= now + LIMIT_RESUME_HOLD_MS) deadline = Math.min(deadline, at);
+        else {
+          pending.delete(job);
+          yield* recheckUsage(job.instanceId);
+          yield* Deferred.fail(job.ready, new HelperStartLimitedError({ resumesAt: at }));
+        }
+      }
       for (const [model, { reset }] of account.modelResets) {
         if (reset > now) deadline = Math.min(deadline, reset);
         else {
@@ -748,12 +822,14 @@ const make = Effect.gen(function* () {
   return DelegateLaunches.of({
     quotaBlocks: Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
+      // A start with a longer wait must be claimed, or it could not leave the queue.
+      const parks = (at: number) => at > now && at <= now + LIMIT_RESUME_HOLD_MS;
       const blocked: [ProviderInstanceId, string | null][] = [];
       for (const { instanceId, driverKind, snapshot } of yield* instances.listInstances) {
         const { key } = yield* accountKey(instanceId);
         const account = accounts.get(key);
         if (driverKind !== "opencode") {
-          if (quotaDeadline(account?.quota) > now) {
+          if (account?.quota && parks(opensAt(account, instanceId, undefined))) {
             blocked.push([instanceId, null]);
             continue;
           }
@@ -763,15 +839,22 @@ const make = Effect.gen(function* () {
         for (const { slug, aliases = [] } of (yield* snapshot.getSnapshot).models)
           for (const model of [slug, ...aliases]) {
             const pool = accounts.get(launchKey(key, model));
-            if (pool && (quotaDeadline(pool.quota) > now || modelBlocked(pool, model)))
-              blocked.push([instanceId, model]);
+            if (pool && parks(opensAt(pool, instanceId, model))) blocked.push([instanceId, model]);
           }
       }
       return blocked;
     }),
+    limitedUntil: Effect.fn("DelegateLaunches.limitedUntil")(function* (instanceId, model) {
+      const now = yield* Clock.currentTimeMillis;
+      const { key } = yield* accountKey(instanceId);
+      const at = opensAt(accounts.get(launchKey(key, model)), instanceId, model);
+      if (at <= now + LIMIT_RESUME_HOLD_MS) return null;
+      yield* recheckUsage(instanceId);
+      return at;
+    }),
     acquire: Effect.fn("DelegateLaunches.acquire")(
       function* (instanceId, parent, attemptId, slot, model, checkout) {
-        const ready = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void, HelperStartLimitedError>();
         const { key, provider } = yield* accountKey(instanceId);
         const job = yield* Effect.acquireRelease(
           Effect.sync(() => {
@@ -819,7 +902,7 @@ const make = Effect.gen(function* () {
           job.account.launches.delete(attemptId);
           movePending((id) => (id === instanceId ? current.key : undefined));
           job.account = accountFor(launchKey(current.key, model));
-          job.ready = Deferred.makeUnsafe<void>();
+          job.ready = Deferred.makeUnsafe<void, HelperStartLimitedError>();
           job.account.pending.add(job);
           yield* wait;
         });

@@ -10,7 +10,11 @@ import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- join account home and state paths.
 import * as NodePath from "node:path";
 
-import { ProviderInstanceId, ProviderSessionId } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  ProviderSessionId,
+  type ServerProviderUsageLimits,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import { isAccountStateWriting, writeAccountState } from "./accountStateFile.ts";
@@ -623,6 +627,8 @@ export const codexSideProcessLaunch = (
   readonly homePath: string;
   readonly launchArgs: string;
   readonly environment: NodeJS.ProcessEnv;
+  /** The listed account it runs on; absent without t4 Codex accounts. */
+  readonly accountKey?: string;
 } => {
   if (!hasCodexAccounts(env)) {
     return {
@@ -637,10 +643,12 @@ export const codexSideProcessLaunch = (
       homePath: settings.homePath,
       launchArgs: settings.launchArgs,
       environment,
+      accountKey: picked.key,
     };
   }
   ensureCodexShadowHome(picked.home, env);
   return {
+    accountKey: picked.key,
     homePath: picked.home,
     launchArgs: codexShadowLaunchArgs(picked.home, settings.launchArgs),
     environment: codexAccountEnvironment(environment, picked),
@@ -668,6 +676,23 @@ export const markCodexAccountExhausted = (
   const untils = available.map((entry) => marks.get(entry.key) ?? 0);
   if (untils.some((at) => at <= nowMs)) return nowMs;
   return Math.min(...untils);
+};
+
+/**
+ * Ends `key`'s used-up mark when a usage reading of that account shows room (AI-932): after an early
+ * reset it would otherwise count as used up until the reset first named. A limit that names models
+ * does not use up the account.
+ */
+export const endCodexAccountMark = (
+  key: string,
+  usage: Pick<ServerProviderUsageLimits, "windows" | "unavailable">,
+  env: NodeJS.ProcessEnv = process.env,
+): void => {
+  const windows = usage.windows.filter((window) => window.modelIds === undefined);
+  if (usage.unavailable !== undefined || windows.length === 0) return;
+  if (windows.some((window) => (window.usedPercent ?? 100) >= 100)) return;
+  const marks = loadState(env);
+  if (marks.delete(key)) saveState(env, marks);
 };
 
 /** Whether a limit on `current` hands the thread to another Codex account at once. */
