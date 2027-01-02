@@ -2071,6 +2071,7 @@ exit 0
           ScheduledTaskService.ScheduledTaskService,
           ScheduledTaskService.ScheduledTaskService.of({
             list: () => unimplementedTask("list"),
+            pendingWakes: () => unimplementedTask("pendingWakes"),
             find: () => unimplementedTask("find"),
             findSettled: () => unimplementedTask("findSettled"),
             subscribeList: () => Stream.empty,

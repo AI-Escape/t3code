@@ -3161,6 +3161,13 @@ it.effect("GET /api/t4/state?scope=active sends of each list only what the overv
       yield* store.queueRelease({ ...key, ownerThreadId, title: `PR ${pr}`, at: at(queued) });
       yield* store.updateRelease({ ...key, state, at: at(updated) });
     }
+    yield* store.updateRelease({
+      projectId: "p",
+      pr: 10,
+      ownerThreadId: other,
+      state: "shipped",
+      at: "2026-12-25T17:59:00.000Z",
+    });
     yield* store.recordHandoff({
       kind: "handoff",
       fromThreadId: mine,
