@@ -340,6 +340,8 @@ type LocalFile =
 interface LocateOptions {
   /** Makes missing parent folders. */
   readonly create: boolean;
+  /** Closes parent folders that others can read, as `create` does too. */
+  readonly tighten?: boolean;
   /** Answers already given for a folder; only while nothing is written. */
   readonly seen?: Map<string, LocalDir>;
 }
@@ -427,7 +429,7 @@ async function inspectDir(
   if (!st.isDirectory()) {
     return { kind: "invalid", failure: "write", reason: `non-directory blocking ${label}` };
   }
-  if (options.create && folder.ownerOnly && (st.mode & 0o077) !== 0) {
+  if ((options.create || options.tighten) && folder.ownerOnly && (st.mode & 0o077) !== 0) {
     try {
       await NodeFS.promises.chmod(path, 0o700);
     } catch (cause) {
@@ -589,7 +591,10 @@ export const writeHomeFile = (
     rel,
     async () => {
       const { bytes, size } = content;
-      const place = await locateFile(folder, homeDir, rel, { create: bytes !== null });
+      const place = await locateFile(folder, homeDir, rel, {
+        create: bytes !== null,
+        tighten: true,
+      });
       const label = placeLabel(folder, rel);
       if (place.kind === "invalid") {
         return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };

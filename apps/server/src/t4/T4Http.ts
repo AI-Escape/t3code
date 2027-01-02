@@ -370,7 +370,7 @@ const decodeArtifactSyncBody = Schema.decodeUnknownOption(
     contentB64: Schema.String,
   }),
 );
-// 32 MiB raw file base64-encodes to ~42.67 MiB; allow 48 MiB JSON body headroom on private-sync.
+// A 32 MiB file is ~42.67 MiB as base64 on private-sync, and file-sync takes several files at once.
 const BOX_FILES_MAX_BODY_BYTES = 48 * 1024 * 1024;
 const decodePrivateSyncBody = Schema.decodeUnknownOption(
   Schema.Struct({

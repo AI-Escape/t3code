@@ -5659,9 +5659,12 @@ exit 0
         expect(NodeFS.existsSync(NodePath.join(homeDir, "artifacts"))).toBe(false);
 
         NodeFS.mkdirSync(NodePath.join(homeDir, "private/AI-912"), { recursive: true });
-        NodeFS.writeFileSync(onMserv("private", "same.md"), "same", { mode: 0o644 });
+        NodeFS.mkdirSync(onMserv("private", "open"), { mode: 0o755 });
+        NodeFS.writeFileSync(onMserv("private", "open/same.md"), "same", { mode: 0o644 });
         NodeFS.writeFileSync(onMserv("private", "same-size.md"), "mine", { mode: 0o600 });
         NodeFS.writeFileSync(onMserv("private", "blocked"), "a file");
+        // Two pieces for the comparison, and a bit.
+        const long = "a line of a log\n".repeat((2 * 1024 * 1024) / 16 + 1);
         const answers: ReadonlyArray<readonly [unknown, T4SessionBoxManager.BoxFile]> = [
           [{ state: "ok" }, good],
           [{ state: "ok" }, boxFile("private", "AI-912/new.txt", "private", { mode: 0o755 })],
@@ -5685,7 +5688,14 @@ exit 0
             { state: "refused", status: 500, error: expect.stringContaining("non-directory") },
             boxFile("private", "AI-912/blocked/in.md", "x"),
           ],
-          [{ state: "have" }, withoutBytes(boxFile("private", "AI-912/same.md", "same"))],
+          [{ state: "have" }, withoutBytes(boxFile("private", "AI-912/open/same.md", "same"))],
+          [{ state: "ok" }, boxFile("artifacts", "AI-912/long.log", long)],
+          [{ state: "have" }, withoutBytes(boxFile("artifacts", "AI-912/long.log", long))],
+          [{ state: "send" }, withoutBytes(boxFile("artifacts", "AI-912/long.log", `${long}!`))],
+          [
+            { state: "send" },
+            withoutBytes(boxFile("artifacts", "AI-912/long.log", `${long.slice(1)}!`)),
+          ],
           [{ state: "send" }, withoutBytes(boxFile("private", "AI-912/same-size.md", "gone"))],
           [{ state: "send" }, withoutBytes(boxFile("private", "AI-912/lacks/new.md", "x"))],
           [{ state: "send" }, withoutBytes(boxFile("artifacts", "AI-912/lacks/new.md", "x"))],
@@ -5703,12 +5713,14 @@ exit 0
         expect(textOnMserv("private", "same-size.md")).toBe("mine");
         expect(NodeFS.readdirSync(onMserv("artifacts", "")).toSorted()).toEqual([
           "empty.txt",
+          "long.log",
           "new.txt",
         ]);
         expect(NodeFS.existsSync(onMserv("private", "lacks"))).toBe(false);
         for (const [name, mode] of [
           ["new.txt", 0o700],
-          ["same.md", 0o600],
+          ["open", 0o700],
+          ["open/same.md", 0o600],
         ] as const) {
           expect(NodeFS.statSync(onMserv("private", name)).mode & 0o777).toBe(mode);
         }
