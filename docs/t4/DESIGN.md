@@ -457,10 +457,12 @@ after the stop and started the same work again, so both were paid for.
   question; one that waits for a launched thread still waits for its commands, since a launched thread
   is nobody's helper. `task_cancel` and the closing of a finished helper's process don't use the rule:
   the command still runs, and the first has to stop it and the second must not.
-- **The helper's own sub-helpers still count as its work.** Their result starts the helper at once, also
-  before the reset, in a run that continues the open task. A parent that was told of the stop before
-  that never got this run's answer. A result that is queued behind the stop does wait for the reset,
-  and so do later results of the same run, which join it.
+- **The resumed task waits for what the stopped run left running** (`runIdsWithResumed`). A command can
+  outlast the reset. The resumed run then ends on "waiting for the tests", and the parent would take that
+  for the answer.
+- **A sub-helper that still runs does hold it back.** Its result starts the helper at once, also before
+  the reset, in a run that continues the open task. A parent that was told of the stop before that never
+  got this run's answer. A result that is queued behind the stop waits for the reset like any notice.
 - **A notice that waits behind the stop continues the resumed run's task.** On a task of its own, the
   parent got a second, empty result, or the answer under the name of the notice. A Monitor update is
   left out, as always: its "nothing new" took the place of the answer.

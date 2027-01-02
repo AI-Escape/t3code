@@ -245,6 +245,7 @@ import {
   delegatedTaskRuns,
   isRestartContinuationSource,
   latestRestartContinuation,
+  runIdsWithResumed,
   runOutcome,
 } from "./RestartBackgroundNote.ts";
 import {
@@ -12403,7 +12404,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
         .toSorted((a, b) => b.ordinal - a.ordinal);
       followupIds = [
-        (followups.find((row) => workRunIds.has(row.id)) ?? followups[0])?.delegatedTaskId,
+        (
+          followups.find((row) =>
+            [...runIdsWithResumed(row, records.runs)].some((id) => workRunIds.has(id)),
+          ) ?? followups[0]
+        )?.delegatedTaskId,
       ];
     } else {
       // t4 fork (AI-856): nor does a run after a usage-limit stop open a second task for the
@@ -18418,16 +18423,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const message = messages.get(run.userMessageId);
             return !monitorRuns.has(run.id) &&
               (message?.notification !== undefined || message?.delegatedCompletion !== undefined)
-              ? [{ run, resultsOfRunId: message.delegatedCompletion?.parentRunId }]
+              ? [{ run, resultOfTaskIds: message.delegatedCompletion?.taskIds ?? [] }]
               : [];
           });
         }),
       );
   };
   // t4 fork (AI-856): a limit-stopped helper's background work and queued notices wait for the same
-  // reset, so they don't hold back the word of the stop. Its own delegated tasks do: a result starts
-  // the helper at once, unless it joins a queued one of the same run. This only decides when there is
-  // a result: a command can still run in the helper, so its process must stay.
+  // reset, so they don't hold back the word of the stop. A delegated task of its own that still runs
+  // does, because its result starts the helper at once. This only decides when there is a result: a
+  // command can still run in the helper, so its process must stay.
   const openWork = Effect.fn("Orchestrator.openWork")(function* (
     childThreadId: ThreadId,
     { runs, subagents, providerThreads }: HelperWork,
@@ -18441,7 +18446,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       subagents: subagents.filter(
         (task) =>
           task.origin === "app_owned" &&
-          !notices.some((notice) => notice.resultsOfRunId === task.runId),
+          !notices.some((notice) => notice.resultOfTaskIds.includes(task.id)),
       ),
       providerThreads: providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
     };
@@ -18891,7 +18896,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           taskRuns,
           options.task.cancelledRunId === undefined
             ? childControls
-            : { subagents: childControls.subagents, providerThreads: [] },
+            : { ...childControls, providerThreads: [] },
         )
       )
         return;

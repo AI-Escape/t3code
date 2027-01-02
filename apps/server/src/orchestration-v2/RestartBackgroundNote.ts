@@ -18,9 +18,14 @@ import {
 import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
-import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+  runRanAfter,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 
 import { stallNoteCutRunId } from "../t4/t4Notes.ts";
+import { isDashboardResume } from "./usageLimitRecovery.ts";
 
 type Work = OrchestrationV2RestartCancelledBackgroundWork;
 type Attempt = Pick<OrchestrationV2RunAttempt, "id" | "runId">;
@@ -474,6 +479,31 @@ export function delegatedTaskRuns(
   return projection.runs.filter((run) => owned.has(run.id));
 }
 
+const resumedRun = (
+  run: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined =>
+  isDashboardResume(run.userMessageId)
+    ? (latestExecutedRun(runs.filter((row) => row.ordinal < run.ordinal)) ?? undefined)
+    : runs.find((row) => row.id === run.usageLimitContinuationOfRunId);
+
+/**
+ * t4 fork (AI-856): this run and, when it resumed one that a usage limit stopped, that one too. What
+ * the stopped run left running is work of the resumed one.
+ */
+export function runIdsWithResumed(
+  run: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): ReadonlySet<RunId> {
+  const ids = new Set<RunId>();
+  let next: OrchestrationV2Run | undefined = run;
+  while (next !== undefined && !ids.has(next.id)) {
+    ids.add(next.id);
+    next = resumedRun(next, runs);
+  }
+  return ids;
+}
+
 /**
  * A follow-up task's runs still owe a subagent they started its result, or still await
  * background work they started, as the original task waits on both.
@@ -481,6 +511,7 @@ export function delegatedTaskRuns(
 export function delegatedTaskAwaitsWork(
   runs: ReadonlyArray<OrchestrationV2Run>,
   child: {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
     readonly subagents: ReadonlyArray<
       Pick<OrchestrationV2Subagent, "runId" | "status" | "completionDelivery">
     >;
@@ -489,7 +520,9 @@ export function delegatedTaskAwaitsWork(
     >;
   },
 ): boolean {
-  const runIds = new Set<string | null>(runs.map((run) => run.id));
+  const runIds = new Set<string | null>(
+    runs.flatMap((run) => [...runIdsWithResumed(run, child.runs)]),
+  );
   return (
     child.subagents.some((task) => runIds.has(task.runId) && subagentHoldsCompletion(task)) ||
     child.providerThreads.some((thread) =>
