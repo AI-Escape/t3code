@@ -797,21 +797,28 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
   const waitsForTests = Story.emit(
     Provider.backgroundTasks(child, [{ taskId: "tests", kind: "command", awaited: true }]),
   );
-  const testsNotice = Story.when(
-    Thread.queue(child, "TESTS ENDED", {
-      createdBy: "agent",
-      creationSource: "provider",
-      notification: {
-        source: { kind: "command" },
-        outcome: "completed",
-        summary: "TESTS ENDED",
-      },
-    }),
-  );
+  const notice = (text: string, kind: "command" | "monitor" = "command") =>
+    Story.when(
+      Thread.queue(child, text, {
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: {
+          source: { kind },
+          outcome: kind === "monitor" ? "updated" : "completed",
+          summary: text,
+        },
+      }),
+    );
+  const testsNotice = notice("TESTS ENDED");
   const noTestsLeft = Story.emit(Provider.backgroundTasks(child, []));
   /** The command ends and its notice queues behind the stop. */
   const testsEnd = [noTestsLeft, testsNotice];
   /** As with Claude, whose ended command stays in the list until its notice is read. */
+  const testsEndOwed = Story.emit(
+    Provider.backgroundTasks(child, [
+      { taskId: "tests", kind: "command", awaited: true, ended: true },
+    ]),
+  );
   const testsNoticeRead = [...Story.turnStarts(child, "TESTS ENDED"), noTestsLeft];
   const grandchild = Thread.ref("limit-grandchild");
   const delegatesPart = [
@@ -848,7 +855,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     { task: "its first task", lastWord: null },
     { task: "a follow-up", lastWord: "REVIEWED" },
   ] as const)(
-    "tells its parent at once although $task left a command running, and the answer once (after the notice it says: $lastWord)",
+    "tells its parent of a long stop once the command that $task left running ends, and the answer once (after the notice it says: $lastWord)",
     ({ task, lastWord }) =>
       Effect.gen(function* () {
         const { story, sweep } = yield* limitServer({ ownProcess: true, backgroundWork: true });
@@ -860,10 +867,12 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
           waitsForTests,
           wait.starts,
           stops(60),
-          ...wakes(DUE_IN_AN_HOUR),
-          wait.endsWith("failed"),
           sweep,
           Story.advance("6 minutes"),
+          told(...earlier),
+          testsEndOwed,
+          ...wakes(DUE_IN_AN_HOUR),
+          wait.endsWith("failed"),
           testsNotice,
           Story.advance("54 minutes"),
           told(...earlier, DUE_IN_AN_HOUR),
@@ -903,7 +912,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     { task: "a follow-up", resumedBy: "T3" },
     { task: "a follow-up", resumedBy: "the dashboard" },
   ] as const)(
-    "waits for the command that $task left running when it outlasts the reset, and tells its parent the answer once (resumed by $resumedBy)",
+    "tells its parent only the answer when the command that $task left running outlasts the reset (resumed by $resumedBy)",
     ({ task, resumedBy }) =>
       Effect.gen(function* () {
         const { story, sweep } = yield* limitServer({ ownProcess: true, backgroundWork: true });
@@ -913,37 +922,133 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
           ...(task === "a follow-up" ? followUp : []),
           waitsForTests,
           stops(60),
-          ...wakes(DUE_IN_AN_HOUR),
           sweep,
           Story.advance("60 minutes"),
           resumedBy === "T3" ? sweep : dashboardResume,
           ...Story.turnStarts(child, /Continue where you left off\./),
           ...says("WAITING FOR TESTS"),
           Story.advance("1 minute"),
-          told(...earlier, DUE_IN_AN_HOUR),
+          told(...earlier),
+          testsEndOwed,
           testsNotice,
           ...testsNoticeRead,
           ...answers(),
           Story.advance("10 minutes"),
-          told(...earlier, DUE_IN_AN_HOUR, ANSWER),
+          told(...earlier, ANSWER),
         );
       }).pipe(atStopTime),
   );
 
-  it.effect.each([{ running: true }, { running: false }])(
-    "keeps its process after a long stop only for a command that still runs in it: $running",
-    ({ running }) =>
+  it.effect.each(
+    (["its first task", "a follow-up"] as const).flatMap((task) =>
+      (["another command's notice", "its own helper's result", "a Monitor update"] as const).map(
+        (wokenBy) => ({ task, wokenBy }),
+      ),
+    ),
+  )(
+    "tells its parent only the answer of $task when the limit stops a run that $wokenBy started, and an earlier command outlasts the reset",
+    ({ task, wokenBy }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ backgroundWork: true });
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up" ? followUp : []),
+          ...(wokenBy === "its own helper's result" ? delegatesPart : []),
+          waitsForTests,
+          ...says("WAITING FOR ALL OF IT"),
+          ...(wokenBy === "its own helper's result"
+            ? [...partEnds, ...Story.turnStarts(child, /PART_OK/)]
+            : [
+                notice("LINT SAYS", wokenBy === "a Monitor update" ? "monitor" : "command"),
+                ...Story.turnStarts(child, "LINT SAYS"),
+              ]),
+          stops(60),
+          sweep,
+          Story.advance("60 minutes"),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says("WAITING FOR TESTS"),
+          Story.advance("1 minute"),
+          told(...earlier),
+          testsEndOwed,
+          testsNotice,
+          ...testsNoticeRead,
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...earlier, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ stopped: "a Monitor update" }, { stopped: "another follow-up" }] as const)(
+    "keeps a follow-up open that waits for its command when the limit stops the run of $stopped",
+    ({ stopped }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ backgroundWork: true });
+        const other = stopped === "another follow-up";
+        const settled = (...expected: ReadonlyArray<boolean>) =>
+          Story.projection(parent, ({ subagents }) =>
+            assert.deepEqual(
+              subagents.map(({ result }) => result !== null),
+              expected,
+            ),
+          );
+        const open = settled(true, false, ...(other ? [true] : []));
+        yield* story(
+          ...delegates,
+          ...followUp,
+          waitsForTests,
+          ...says("WAITING FOR TESTS"),
+          ...(other
+            ? [
+                Story.when(
+                  Thread.send(child, "And the docs", {
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    senderThreadId: parent,
+                  }),
+                ),
+              ]
+            : [notice("ONE CHECK LEFT", "monitor")]),
+          ...Story.turnStarts(child),
+          stops(60),
+          ...(other ? wakes(DUE_IN_AN_HOUR) : []),
+          open,
+          sweep,
+          Story.advance("6 minutes"),
+          // Its command ends, and the notice waits for the reset.
+          testsEndOwed,
+          testsNotice,
+          open,
+          Story.advance("54 minutes"),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says("DOCS CHECKED"),
+          ...(other ? wakes(/\[completed\]:\nDOCS CHECKED$/) : []),
+          ...testsNoticeRead,
+          ...answers(),
+          Story.advance("10 minutes"),
+          settled(true, true, ...(other ? [true, true] : [])),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ owed: true }, { owed: false }])(
+    "keeps its process after a long stop only for the notice of a command that is still in it: $owed",
+    ({ owed }) =>
       Effect.gen(function* () {
         const { story } = yield* limitServer({ ownProcess: true });
         yield* story(
           ...delegates,
-          ...(running ? [waitsForTests] : []),
+          ...(owed ? [waitsForTests] : []),
           stops(60),
+          ...(owed ? [testsEndOwed] : []),
           ...wakes(DUE_IN_AN_HOUR),
           Story.projection(child, ({ providerSessions }) =>
             assert.deepEqual(
               providerSessions.map(({ status }) => status),
-              running ? ["ready"] : [],
+              owed ? ["ready"] : [],
             ),
           ),
         );

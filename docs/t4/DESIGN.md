@@ -464,19 +464,23 @@ after the stop and started the same work again, so both were paid for.
   12pm") is the reset of one account, and a parent that read it planned around the wrong time.
 - **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
   helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
-- **A command the helper left running does not hold back the word of the stop** (`openWork`), and
-  neither do its queued notices: none of them can bring an answer before the same reset. While they
-  counted as work, a parent heard of the stop when the notice was handled (USA-RS, Jan 2: 9 and 11
-  minutes late, and only because T3 restarted). A thread that waits for the helper asks the same
-  question; one that waits for a launched thread still waits for its commands, since a launched thread
-  is nobody's helper. `task_cancel` and the closing of a finished helper's process don't use the rule:
-  the command still runs, and the first has to stop it and the second must not.
-- **The resumed task waits for what the stopped run left running** (`runIdsWithResumed`). A command can
-  outlast the reset. The resumed run then ends on "waiting for the tests", and the parent would take that
-  for the answer.
-- **A sub-helper that still runs does hold it back.** Its result starts the helper at once, also before
-  the reset, in a run that continues the open task. A parent that was told of the stop before that never
-  got this run's answer. A result that is queued behind the stop waits for the reset like any notice.
+- **The parent hears of the stop once nothing of the helper runs any more** (`openWork`). What has ended
+  and only waits with its notice or result can't start the helper before the reset. While that counted
+  as work, a parent heard of the stop when the notice was handled (USA-RS, Jan 2: 9 and 11 minutes
+  late, and only because T3 restarted; otherwise about 2 hours). Claude's ended command stays in the
+  thread's background list until its notice is read, so the adapter marks it `ended`.
+- **Work that still runs holds the word of the stop back.** A command can outlast the reset. The resumed
+  run then ends on "waiting for the tests", and a parent already told of the stop gets that as the
+  answer: what the resumed task has to wait for can have been started by any earlier run. A sub-helper's
+  result starts the helper at once, also before the reset, and that answer found no open task. Since
+  Dec 28, the commands of 7 stopped helpers ended within 7 minutes of the stop.
+- **A stop speaks only for the task it stopped** (`followupWork`). Another follow-up of the same helper,
+  whose own command or notice is still to come, stays open. So does the follow-up when the limit stops
+  a Monitor update's run: the parent hears nothing of that stop, and the resumed run continues the
+  follow-up, as a wake does.
+- **A thread that waits for the helper asks the same question.** One that waits for a launched thread
+  still waits for its notices, since a launched thread is nobody's helper. `task_cancel` and the closing
+  of a finished helper's process don't use the rule: Claude's process holds the notice.
 - **A notice that waits behind the stop continues the resumed run's task.** On a task of its own, the
   parent got a second, empty result, or the answer under the name of the notice. A Monitor update is
   left out, as always: its "nothing new" took the place of the answer.

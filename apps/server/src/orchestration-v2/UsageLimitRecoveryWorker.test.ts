@@ -262,7 +262,7 @@ describe("limitRecoveryCommand arming", () => {
     },
     {
       cancel: "after its limit",
-      cancelStatus: "failed",
+      cancelStatus: "cancel_requested",
       resumed: false,
       resetIn: 30,
       savedLate: 0,
@@ -502,11 +502,13 @@ describe("limitRecoveryCommand arming", () => {
           yield* Fiber.join(childFailed);
           yield* worker.drain();
           yield* sweep;
-          if (resetIn > 5)
+          // A long stop is told at once, unless a command still runs.
+          const toldBefore = resetIn > 5 && !("command" in options);
+          if (toldBefore)
             assert.notEqual((yield* Fiber.join(firstResult)).completionDelivery?.state, "disposed");
           if (cancel === "after its limit") {
             cancelled = yield* cancelTask;
-            if (resetIn <= 5)
+            if (!toldBefore)
               assert.equal((yield* Fiber.join(firstResult)).completionDelivery?.state, "disposed");
           }
           if (cancel === "never") {

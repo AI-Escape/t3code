@@ -246,7 +246,6 @@ import {
   delegatedTaskRuns,
   isRestartContinuationSource,
   latestRestartContinuation,
-  runIdsWithResumed,
   runOutcome,
 } from "./RestartBackgroundNote.ts";
 import {
@@ -12407,15 +12406,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
         .toSorted((a, b) => b.ordinal - a.ordinal);
       followupIds = [
-        (
-          followups.find((row) =>
-            [...runIdsWithResumed(row, records.runs)].some((id) => workRunIds.has(id)),
-          ) ?? followups[0]
-        )?.delegatedTaskId,
+        (followups.find((row) => workRunIds.has(row.id)) ?? followups[0])?.delegatedTaskId,
       ];
     } else {
       // t4 fork (AI-856): nor does a run after a usage-limit stop open a second task for the
-      // follow-up that stop left open, or that a notice opened while it waited behind the stop.
+      // follow-up that stop left open, or that a notice opened while it waited behind the stop. A
+      // resume of a run of no follow-up (a Monitor update's) continues the latest, as a wake does.
       const { runs, messages } = yield* projectionStore
         .getThreadRecords(command.threadId, ["runs", "messages"], {
           messageRoles: ["user"],
@@ -12430,15 +12426,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         waitingNotices = (yield* queuedNotices(child.id, runs).pipe(mapDispatchError(command))).map(
           (notice) => notice.run,
         );
-        followupIds = runs
-          .flatMap((row) => row.delegatedTaskId ?? [])
-          .filter((id) => {
-            const own = delegatedTaskRuns({ runs, messages }, id);
-            return (
-              own.some((row) => row.id === stopped.id) ||
-              own.every((row) => waitingNotices.includes(row))
-            );
-          });
+        const ids = runs
+          .toSorted((a, b) => b.ordinal - a.ordinal)
+          .flatMap((row) => row.delegatedTaskId ?? []);
+        const own = (id: NodeId) => delegatedTaskRuns({ runs, messages }, id);
+        const resumes =
+          command.usageLimitContinuationOfRunId !== undefined ||
+          isDashboardResume(command.messageId);
+        const ofStopped = ids.filter((id) => own(id).some((row) => row.id === stopped.id));
+        followupIds = [
+          ...ofStopped,
+          ...ids.filter((id) => own(id).every((row) => waitingNotices.includes(row))),
+          ...(resumes && ofStopped.length === 0 ? ids.slice(0, 1) : []),
+        ];
       }
     }
     const parent = yield* projectionStore
@@ -18432,10 +18432,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
   };
-  // t4 fork (AI-856): a limit-stopped helper's background work and queued notices wait for the same
-  // reset, so they don't hold back the word of the stop. A delegated task of its own that still runs
-  // does, because its result starts the helper at once. This only decides when there is a result: a
-  // command can still run in the helper, so its process must stay.
+  // t4 fork (AI-856): what a limit-stopped helper waited for and has ended, with its notice or result
+  // queued, can't start the helper before the reset, so it does not hold back the word of the stop.
+  // Work that still runs does: told earlier, the parent would take "waiting for the tests", said
+  // after the reset, for the answer.
   const openWork = Effect.fn("Orchestrator.openWork")(function* (
     childThreadId: ThreadId,
     { runs, subagents, providerThreads }: HelperWork,
@@ -18447,13 +18447,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return {
       runs: runs.filter((run) => !notices.some((notice) => notice.run === run)),
       subagents: subagents.filter(
-        (task) =>
-          task.origin === "app_owned" &&
-          !notices.some((notice) => notice.resultOfTaskIds.includes(task.id)),
+        (task) => !notices.some((notice) => notice.resultOfTaskIds.includes(task.id)),
       ),
-      providerThreads: providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
+      providerThreads: providerThreads.map((thread) => ({
+        ...thread,
+        pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter((task) => !task.ended),
+      })),
     };
   });
+  /** A follow-up's work as `openWork` leaves it only when the limit stopped a run of that follow-up. */
+  const followupWork = <A extends Pick<DelegatedChildControls, "runs" | "messages">>(
+    read: A,
+    open: A,
+    taskId: NodeId,
+  ): A => {
+    const stopped = latestExecutedRun(read.runs);
+    return delegatedTaskRuns(read, taskId).some((run) => run.id === stopped?.id) ? open : read;
+  };
 
   // One timer per held helper: its parent is told when the hold ends without a resumed run.
   const limitHolds = yield* FiberMap.make<ThreadId>();
@@ -18899,7 +18909,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           taskRuns,
           options.task.cancelledRunId === undefined
             ? childControls
-            : { ...childControls, providerThreads: [] },
+            : { subagents: childControls.subagents, providerThreads: [] },
         )
       )
         return;
@@ -19205,7 +19215,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (cancelled ? cancelAwaitsWork : progress.state !== "result_available")
       )
         continue;
-      yield* finalizeAppOwnedSubagentTask(childControls, {
+      const own =
+        task.id === forkedFrom.nodeId ? childControls : followupWork(read, childControls, task.id);
+      yield* finalizeAppOwnedSubagentTask(own, {
         ...options,
         task,
         ...(progress.resultRun === undefined ? {} : { resultRun: progress.resultRun }),
@@ -21810,7 +21822,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (event.type !== "provider-thread.updated") return false;
     const holding = new Set(
       (event.payload.pendingBackgroundTasks ?? [])
-        .filter((task) => backgroundWorkHoldsCompletion([task]))
+        .filter((task) => !task.ended && backgroundWorkHoldsCompletion([task]))
         .map((task) => task.taskId),
     );
     const previous = holdingTaskIdsByProviderThread.get(event.payload.id);
@@ -21988,7 +22000,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ["runs", "messages", "subagents", "providerThreads", "turnItems"],
         { messageRoles: ["user"], turnItemTypes: ["user_message"], turnItemStatuses: ["pending"] },
       );
-      const child = { ...read, ...(yield* openWork(childThreadId, read)) };
+      const open = { ...read, ...(yield* openWork(childThreadId, read)) };
+      const child = taskId === undefined ? open : followupWork(read, open, taskId);
       if (taskId !== undefined) {
         const runs = delegatedTaskRuns(child, taskId);
         const run = delegatedTaskResultRun(runs);
