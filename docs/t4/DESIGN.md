@@ -306,6 +306,30 @@ or session opens on that one:
   dashboard that is off does not slow resumes.
 - The count is per server: clients that share a login each start that many on it.
 
+The pace lets sessions in, not turns (`t4/limitLine.ts`, AI-885). Counting only
+resumes did not help: at three resets, timers, messages and notices started 170
+idle sessions at once, next to 25 resumes that had waited for a place. So while
+a stopped session waits for a login, an idle one that could take it waits in the
+same line before a message nobody typed starts it:
+
+- **Idle means its last turn ended over an hour ago.** Work that goes on by
+  itself comes back within minutes and must not stop in the middle.
+- **Its message waits in the session's own queue**, marked with when it came. So
+  the place survives a restart, and what a person writes meanwhile starts at once
+  with the waiting messages behind it. The sweep alone starts it.
+- **A free place goes to the first in the line, whoever asks.** The sweep knows
+  the line. `resume-limited` and `resume-pace` get no place while somebody ahead
+  could start on that login now, and ask again a tick later. What a person
+  clicks goes before the last group.
+- **Nobody holds up the others.** One that can't start (its model used up, a
+  failed start waiting for its retry, booked by the dashboard) is stepped past.
+- **A helper never waits**: it belongs to a session that has its place.
+- **A session the limit stopped itself** reads its messages right after T3
+  resumes it. If nothing will resume it, they start it: a queue behind a limited
+  run never drains by itself.
+- **Automatic settlement leaves these sessions open**, or their messages would be
+  dropped unread.
+
 The t4 dashboard and reaper move to these plus V2's read routes, adapted to
 the V2 thread shape. Dashboard features are unchanged.
 

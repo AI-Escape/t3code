@@ -150,6 +150,8 @@ const scenario = <A, E>(
         sendToThread: (input) =>
           Effect.gen(function* () {
             const count = (yield* Ref.get(sent)).length + 1;
+            // AI-885: a wake that is right only at its time waits for nobody.
+            if (options.onlyAtThisTime !== false) assert.isUndefined(input.timerDueAt);
             if (options.beforeSend !== undefined) {
               const { runs } = yield* real.getThreadRecords(threadId, ["runs"]).pipe(Effect.orDie);
               yield* options.beforeSend(count, yield* Ref.get(writer), runs.at(-1));

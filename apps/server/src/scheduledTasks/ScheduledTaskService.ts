@@ -77,6 +77,7 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
 import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "../t4/codexAccounts.ts";
+import { isUserReminder } from "../t4/limitLine.ts";
 import { cronRetryAt, limitOutlastsRetry, onceRetryAt } from "../t4/scheduleRetry.ts";
 import { isRunning } from "../t4/T4Threads.ts";
 import * as TimedWakes from "../t4/timedWakes.ts";
@@ -1746,6 +1747,11 @@ export const layer = Layer.effect(
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
               ...(timed?.modelSelection == null ? {} : { modelSelection: timed.modelSelection }),
               ...(timed?.ifLatestRunId == null ? {} : { ifLatestRunId: timed.ifLatestRunId }),
+              // t4 fork (AI-885): Run now, a wake that is right only at its time and a reminder the
+              // user asked for never wait for the sessions a usage limit stopped.
+              ...(trigger === "manual" || timed !== undefined || isUserReminder(prompt)
+                ? {}
+                : { timerDueAt: iso(slot ?? startedAt) }),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
             })

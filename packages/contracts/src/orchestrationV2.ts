@@ -962,6 +962,8 @@ export const OrchestrationV2Run = Schema.Struct({
   /** The sender asked for a separate turn; it holds back later auto sends only once it has waited a while. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
   steerWhenReadyRunId: Schema.optional(RunId),
+  /** t4 fork (AI-885): since when it waits for its turn in the line after a usage limit. */
+  waitsInLineSince: Schema.optional(IsoDateTime),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -3934,6 +3936,11 @@ export const OrchestrationV2Command = Schema.Union([
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     /** t4 fork (AI-889): refused unless this is still the last run that started in the thread. */
     ifLatestRunId: Schema.optional(RunId),
+    /**
+     * t4 fork (AI-885): when this timer was due. It may wait for its turn after a usage limit; a
+     * scheduled message without it starts at once.
+     */
+    timerDueAt: Schema.optional(IsoDateTime),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
     delegatedCompletion: Schema.optional(

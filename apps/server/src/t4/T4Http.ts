@@ -74,10 +74,17 @@ import * as T4Spawn from "./T4Spawn.ts";
 import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Store from "./T4Store.ts";
 import { threadOfCodexTurn, wakeSourcesFor } from "./T4WakeSources.ts";
-import { limitResumeOrder } from "./limitResumeOrder.ts";
+import {
+  CLICKED_PLACE,
+  comparePlaces,
+  type LinePlace,
+  limitResumePlaces,
+  placeBySince,
+} from "./limitResumeOrder.ts";
 import {
   cancelStart,
   claimResumeRun,
+  expectClick,
   findStart,
   loginReader,
   loginRefused,
@@ -88,6 +95,7 @@ import {
   type StartRequest,
   startsPerGap,
   takeStart,
+  waitingAhead,
 } from "./limitResumePace.ts";
 import {
   closedCardAnswerText,
@@ -569,12 +577,12 @@ const body = <S extends Schema.Top>(schema: S) =>
   );
 
 /** Open threads whose last turn failed, on a usage limit or otherwise, in the order they resume. */
-const stoppedThreads = (world: T4Ledger.T4World, ledger: T4Ledger.T4LedgerShape) =>
+const stoppedThreads = (world: T4Ledger.T4World, placeOf: (thread: Shell) => LinePlace) =>
   world.threads
     .filter(
       (thread) => thread.archivedAt === null && !isSettled(thread) && thread.status === "failed",
     )
-    .toSorted(limitResumeOrder(world, ledger.isReleaseManager));
+    .toSorted((a, b) => comparePlaces(placeOf(a), placeOf(b)));
 
 /** `limited_threads()`: those a usage limit stopped and whose accounts can run again. */
 const limitedThreads = (stopped: ReadonlyArray<Shell>, nowMs: number) =>
@@ -713,11 +721,13 @@ const LOGIN_CHECK_MS = 60_000;
 /**
  * Resumes `queue` in its order, each thread as soon as a login it can use has a slot, and returns
  * those it sent on. The first start on each login probes it: the next one there waits 20 s, and goes
- * out only if the limit has reset. A thread whose logins are all used up leaves the queue.
+ * out only if the limit has reset. A thread whose logins are all used up leaves the queue. Those
+ * ahead of `placeOf` in the line after the limit go first, whoever starts them (AI-885).
  */
 export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
   queue: ReadonlyArray<Shell>,
   pace: ReturnType<typeof resumePace> = resumePace(),
+  placeOf: (thread: Shell) => LinePlace = placeBySince,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const resumed: Array<Shell["id"]> = [];
@@ -747,7 +757,8 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
       wakeAt = Math.min(wakeAt, retryAt);
     };
     for (const thread of waiting) {
-      const found = findStart(startRequest(thread), now, { pace, logins, holds });
+      const place = placeOf(thread);
+      const found = findStart(startRequest(thread), now, { pace, logins, holds, place });
       if (found.login === undefined) {
         if (!found.blocked) wait(thread, found.retryAt);
         continue;
@@ -756,7 +767,7 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
       if (!stillWaiting(thread, fresh, yield* Clock.currentTimeMillis)) continue;
       const request = yield* withLastLogin(startRequest(fresh), fresh);
       const nowMs = yield* Clock.currentTimeMillis;
-      const start = takeStart(request, nowMs, { pace, holds });
+      const start = takeStart(request, nowMs, { pace, holds, place });
       if (start.login === undefined) {
         if (!start.blocked) wait(thread, start.retryAt);
         continue;
@@ -780,11 +791,19 @@ export const resumeOnPace = Effect.fn("T4Http.resumeOnPace")(function* (
 });
 
 /** When the last of `queue` should go out, if the logins stay as they are. */
-const resumesDoneAt = (queue: ReadonlyArray<Shell>, nowMs: number) => {
+export const resumesDoneAt = (
+  queue: ReadonlyArray<Shell>,
+  nowMs: number,
+  placeOf: (thread: Shell) => LinePlace = placeBySince,
+) => {
   const pace = resumePace();
   const logins = loginReader();
-  const providers = Map.groupBy(queue.map(startRequest), ({ instanceId }) => instanceId);
-  const waits = [...providers.values()].map((requests) => {
+  const providers = Map.groupBy(
+    queue.map((thread) => ({ request: startRequest(thread), place: placeOf(thread) })),
+    ({ request }) => request.instanceId,
+  );
+  const waits = [...providers.values()].map((asking) => {
+    const requests = asking.map(({ request }) => request);
     const first = Math.min(
       ...requests.map((request) => {
         const found = findStart(request, nowMs, { pace, logins });
@@ -792,7 +811,8 @@ const resumesDoneAt = (queue: ReadonlyArray<Shell>, nowMs: number) => {
       }),
     );
     const gaps = Math.ceil(
-      requests.length / Math.max(1, startsPerGap(requests, nowMs, pace, logins)),
+      (requests.length + waitingAhead(asking, nowMs, logins)) /
+        Math.max(1, startsPerGap(requests, nowMs, pace, logins)),
     );
     // Infinity: no login is signed in.
     return (Number.isFinite(first) ? first - nowMs : 0) + (gaps - 1) * pace.gapMs;
@@ -2851,7 +2871,8 @@ export const layer = Layer.mergeAll(
       );
       const ledger = yield* T4Ledger.T4Ledger;
       const world = yield* ledger.world({ location: "active", unsettledOnly: true });
-      const stopped = stoppedThreads(world, ledger);
+      const placeOf = limitResumePlaces(world, ledger.isReleaseManager);
+      const stopped = stoppedThreads(world, placeOf);
       // Also those that cannot resume yet: the dashboard sorts its own paced queue by it.
       const order = stopped.map((thread) => thread.id);
       const todo = limitedThreads(stopped, yield* Clock.currentTimeMillis);
@@ -2866,11 +2887,11 @@ export const layer = Layer.mergeAll(
       if (todo.length === 0) return json({ started: false, threads: listed, order });
       // When the last resume should go out, for the dashboard's "resuming".
       const finishesAt = DateTime.formatIso(
-        DateTime.makeUnsafe(resumesDoneAt(todo, yield* Clock.currentTimeMillis)),
+        DateTime.makeUnsafe(resumesDoneAt(todo, yield* Clock.currentTimeMillis, placeOf)),
       );
       if (!claimResumeRun()) return json({ started: false, running: true, threads: listed, order });
       yield* Effect.forkDetach(
-        resumeOnPace(todo).pipe(
+        resumeOnPace(todo, undefined, placeOf).pipe(
           Effect.ignoreCause({ log: true }),
           Effect.ensuring(Effect.sync(releaseResumeRun)),
         ),
@@ -2914,7 +2935,13 @@ export const layer = Layer.mergeAll(
       let retryAt = Infinity;
       for (const asked of requests) {
         const now = yield* Clock.currentTimeMillis;
-        const found = findStart(asked, now, { by: "dashboard", pace, logins });
+        const found = findStart(asked, now, {
+          by: "dashboard",
+          pace,
+          logins,
+          place: CLICKED_PLACE,
+        });
+        if (found.login === undefined) expectClick(asked, found.retryAt, now);
         if (found.login === undefined || (input.probe && granted.length > 0)) {
           retryAt = Math.min(retryAt, found.login === undefined ? found.retryAt : now);
           continue;
@@ -2927,6 +2954,7 @@ export const layer = Layer.mergeAll(
           by: "dashboard",
           pace,
           logins,
+          place: CLICKED_PLACE,
         });
         if (start.login === undefined) retryAt = Math.min(retryAt, start.retryAt);
         else granted.push(asked.threadId);

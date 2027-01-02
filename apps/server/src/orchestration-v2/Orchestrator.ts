@@ -170,6 +170,7 @@ import {
 } from "../t4/questionBrief.ts";
 import {
   decidedStop,
+  isResumeMessage,
   restartedRunId,
   STALL_NOTE_STOPPED,
   STALL_RECOVERY_REASON,
@@ -179,7 +180,14 @@ import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
 import { currentBriefFor } from "../t4/rmBrief.ts";
 import { isUsersWord, readTogether, usersWordsFirst } from "../t4/rmWaitingMessages.ts";
 // t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
-import { bookedLogin } from "../t4/limitResumePace.ts";
+import {
+  goesOnAfterLimit,
+  mayWaitInLine,
+  STANDS_STILL_MS,
+  stoppedSessionsOf,
+  waitsInLine,
+} from "../t4/limitLine.ts";
+import { bookedLogin, isBooked, sessionsWaitFor, stoppedSessions } from "../t4/limitResumePace.ts";
 import {
   CODEX_INSTANCE_ID,
   codexAccountFromSessionId,
@@ -569,6 +577,11 @@ export interface HelperLimitStop {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /**
+   * t4 fork (AI-885): starts the first message of a thread that waited in the line after a usage
+   * limit and has its place now. False when nothing started, so the place is free again.
+   */
+  readonly startWaitingRun: (threadId: ThreadId) => Effect.Effect<boolean, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
@@ -1350,7 +1363,7 @@ function followsCurrentConversation(
   );
 }
 
-function queuedRunModelSelection(
+export function queuedRunModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   run: OrchestrationV2Run,
 ): ModelSelection {
@@ -3219,6 +3232,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
+      /** t4 fork (AI-885): it has its place in the line after a usage limit. */
+      readonly hasPlace?: boolean;
     },
   ) {
     let selectedQueuedRunId = options?.queuedRunId;
@@ -3293,6 +3308,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               projection = yield* readCommandProjection(threadId, recentRuns);
               cancelledStaleWake = true;
               break;
+            }
+            // t4 fork (AI-885): a later message that does not wait can still start.
+            if (
+              options?.hasPlace !== true &&
+              options?.userStarted !== true &&
+              waitsInLine(candidate, projection.runs)
+            ) {
+              continue;
             }
             const candidateSelection = queuedRunModelSelection(projection, candidate);
             // Skip runs targeting a usage-limited provider so later runnable runs can drain.
@@ -4786,6 +4809,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause,
         }),
     ),
+  );
+
+  const startWaitingRun: OrchestratorV2Shape["startWaitingRun"] = Effect.fn(
+    "Orchestrator.startWaitingRun",
+  )(
+    function* (threadId) {
+      // Somebody wrote meanwhile: their turn runs already, and the waiting messages follow it.
+      if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
+      yield* startNextQueuedRun(threadId, { hasPlace: true });
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+        runStatuses: ["preparing", "starting", "running", "waiting"],
+      });
+      return runs.length > 0;
+    },
+    (effect, threadId) =>
+      threadDispatch.withLock(threadId, effect).pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestratorDispatchError({
+              commandId: CommandId.make(`command:system:start-waiting-run:${threadId}`),
+              commandType: "message.dispatch",
+              cause,
+            }),
+        ),
+      ),
   );
 
   const dispatchDelegatedTaskCompletionDeliveryResolution = Effect.fn(
@@ -9828,8 +9876,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           recovery.resetAt === wakeFailure.resetAt))
         ? (latestRun ?? undefined)
         : undefined;
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? limitedWakeRun;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
+    const afterLimit =
+      (activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? limitedWakeRun) === undefined &&
+      latestRun !== null &&
+      pendingMergeBackTransfers.length === 0 &&
+      (activeProviderThread !== undefined ||
+        projection.providerThreads.some(({ id }) => id === latestRun.providerThreadId))
+        ? yield* waitsAfterLimit({ command, projection, latestRun, modelSelection })
+        : null;
+    const queueBehindRun =
+      activeRun ??
+      worktreeMissingRun ??
+      steerFollowUpSource ??
+      limitedWakeRun ??
+      (afterLimit === null ? undefined : (latestRun ?? undefined));
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
       dispatchMode.type === "start_immediately" ||
@@ -10058,11 +10119,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         activeAttemptId: attemptId,
         status: "queued",
         ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
+        ...(afterLimit === "line"
+          ? {
+              waitsInLineSince: DateTime.formatIso(
+                command.timerDueAt === undefined ? now : DateTime.makeUnsafe(command.timerDueAt),
+              ),
+            }
+          : {}),
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
         steerFollowUpSource?.status === "cancelled" ||
-        (heldRunsToRelease.length === 0 &&
+        // Without the wait it would have started past the held ones.
+        (afterLimit === null &&
+          heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !wakeSkipsHold &&
           queuedRunStop?.skipsHeldQueue !== true)
@@ -16421,6 +16491,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     runId: RunId,
   ) => projectionStore.hasRunInterruptRequest(threadId, runId).pipe(mapDispatchError(command));
 
+  /**
+   * t4 fork (AI-885): how a message nobody typed waits for an idle thread after a usage limit, or
+   * null. "resume": T3 resumes the thread by itself, and the message is read right after that.
+   * "line": the thread stood still, so it waits for its turn with the sessions a limit stopped.
+   */
+  const waitsAfterLimit = Effect.fnUntraced(function* (input: {
+    readonly command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
+    readonly projection: OrchestrationV2ThreadProjection;
+    readonly latestRun: OrchestrationV2Run;
+    readonly modelSelection: ModelSelection;
+  }): Effect.fn.Return<"resume" | "line" | null, OrchestratorV2Error> {
+    const { command, projection, latestRun, modelSelection } = input;
+    const { threadId } = command;
+    const { instanceId, model } = modelSelection;
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    if (!mayWaitInLine(command, projection.thread) || isBooked(threadId, instanceId, nowMs))
+      return null;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const stoppedThreads = (only?: ThreadId) =>
+      projectionStore
+        .getLimitRecoveryCandidates({
+          ...(only === undefined ? {} : { threadId: only }),
+          now,
+          autoResume: settings.autoResumeLimitedThreads,
+          snooze: settings.snoozeLimitedThreads,
+          includePendingResumes: true,
+        })
+        .pipe(mapDispatchError(command));
+    if (
+      latestRun.providerInstanceId === instanceId &&
+      latestRootProviderFailure(latestRun, projection.turnItems)?.class === "usage_limit"
+    ) {
+      // Only a resume starts a queue behind a limited run.
+      if (
+        latestRun.modelSelection.model !== model ||
+        isResumeMessage({ id: command.messageId, text: command.text })
+      )
+        return null;
+      const [stopped] = yield* stoppedThreads(threadId);
+      return stopped !== undefined &&
+        (yield* automaticLimitResume(stopped, settings, nowMs, (stoppedId, runId) =>
+          stopReachedRun(command, stoppedId, runId),
+        )) === "on"
+        ? "resume"
+        : null;
+    }
+    if (
+      latestRun.completedAt === null ||
+      nowMs - DateTime.toEpochMillis(latestRun.completedAt) <= STANDS_STILL_MS
+    )
+      return null;
+    // Behind one that waits, so that they are read in the order they came.
+    if (projection.runs.some((run) => waitsInLine(run, projection.runs))) return "line";
+    const stopped =
+      stoppedSessions() ??
+      stoppedSessionsOf(yield* stoppedThreads(), settings.autoResumeLimitedThreads, nowMs);
+    return sessionsWaitFor({ threadId, instanceId, model }, stopped, nowMs) ? "line" : null;
+  });
+
   const markStoppedRun = Effect.fnUntraced(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
@@ -19592,6 +19722,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           }
         }
+        // t4 fork (AI-885): these messages start or follow by themselves; settling would drop them.
+        if (runs.some((run) => goesOnAfterLimit(thread, run, runs))) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "A message waits for the thread's turn after a usage limit.",
+          });
+        }
         // The completion reaction starts or holds the queue just after a run ends; settling
         // first would cancel an automatic wake it was about to start.
         const endedAt = latest?.completedAt;
@@ -21932,6 +22070,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    startWaitingRun,
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,

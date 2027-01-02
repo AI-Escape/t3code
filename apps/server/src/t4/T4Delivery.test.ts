@@ -162,6 +162,46 @@ describe("deliver", () => {
     }).pipe(Effect.provide(deliveryLayer)),
   );
 
+  it.effect.each([
+    {
+      target: "idle",
+      shell: { status: "completed" },
+      run: { waitsInLineSince: "2027-01-01T22:00:00.000Z" },
+      how: /^it was idle, .* waits for its turn among them, then starts it by itself$/,
+    },
+    {
+      target: "stopped by the limit",
+      shell: { status: "failed", lastErrorClass: "usage_limit" },
+      run: {},
+      how: /^a usage limit stopped it; T3 resumes it by itself, and it reads the message right after/,
+    },
+  ] as const)("says how a message waits after a usage limit: $target (AI-885)", (waits) =>
+    Effect.gen(function* () {
+      const target = { ...running, activeRunId: null, ...waits.shell };
+      const delivery = yield* T4Delivery.T4Delivery.pipe(
+        Effect.provide(
+          T4Delivery.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadManagement.ThreadManagementService)({
+                  getThreadShell: () => Effect.succeed(target),
+                  sendToThread: () =>
+                    Effect.succeed({ delivery: "queued", run: waits.run } as never),
+                }),
+                Layer.mock(T4Store.T4Store)({ metaValues: () => Effect.succeed(new Map()) }),
+                NodeCrypto.layer,
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.match(
+        (yield* delivery.deliver({ target, text: "fyi", patient: true })).how,
+        waits.how,
+      );
+    }),
+  );
+
   it.effect(
     "omits modelSelection when delivering to a release manager on its configured provider",
     () =>

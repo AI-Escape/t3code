@@ -29,6 +29,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -2729,6 +2730,81 @@ it.effect(
           { taskId: cronContinue, mode: "queue" },
           { taskId: intervalContinue, mode: "queue" },
         ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "a timer says when it was due, so it can wait its turn; Run now and the user's reminder do not (AI-885)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2027-01-01T21:30:00.000Z"));
+      const projectId = ProjectId.make("project:test");
+      const sends = yield* Queue.unbounded<readonly [text: string, dueAt: string | undefined]>();
+      let tick: Effect.Effect<void> = Effect.void;
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadEventSequence: () => Effect.succeed(0),
+              streamStoredEventsFrom: () => Stream.never,
+              getThreadShell: () => Effect.succeed(threadShell(projectId)),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
+              sendToThread: (input) =>
+                Queue.offer(sends, [input.text, input.timerDueAt]).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, {
+              register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                Effect.map(Effect.context<R>(), (context) => {
+                  if (name !== "scheduled-tasks") return;
+                  tick = work.pipe(Effect.provideContext(context), Effect.orDie);
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const reminder = "REMINDER for the user, asked Friday: call the supplier.";
+        const save = (id: string, prompt: string) =>
+          service.upsert({
+            id: ScheduledTaskId.make(id),
+            title: prompt,
+            prompt,
+            enabled: true,
+            schedule: { type: "once", runAt: "2027-01-01T22:00:00.000Z" },
+            projectId,
+            threadId: ThreadId.make(`thread:${id}`),
+            workspaceStrategy: { type: "root" },
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+        yield* save("task:timer", "Check the report");
+        yield* save("task:reminder", reminder);
+        yield* save("task:now", "Check it now");
+        yield* service.runNow({ id: ScheduledTaskId.make("task:now") });
+        assert.deepEqual(yield* Queue.take(sends), ["Check it now", undefined]);
+        yield* TestClock.setTime(Date.parse("2027-01-01T22:00:04.000Z"));
+        yield* tick;
+        assert.sameDeepMembers(
+          [yield* Queue.take(sends), yield* Queue.take(sends), yield* Queue.take(sends)],
+          [
+            ["Check the report", "2027-01-01T22:00:00.000Z"],
+            // The same timer, at its own time.
+            ["Check it now", "2027-01-01T22:00:00.000Z"],
+            [reminder, undefined],
+          ],
+        );
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
