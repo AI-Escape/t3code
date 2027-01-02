@@ -1864,7 +1864,7 @@ fs.writeFileSync(${JSON.stringify(dir)} + "/" + input.session_id, input.tool_inp
         const wakeBrief = "The plan: new labels on 12 shelves.";
         const otherText = "That review is already handled.";
 
-        type Queued = "wake" | "agent" | "user";
+        type Queued = "wake" | "agent" | "user" | "script";
         const scenario = (input: {
           readonly name: string;
           /** What is queued behind the turn the card is filed under. */
@@ -1903,10 +1903,12 @@ fs.writeFileSync(${JSON.stringify(dir)} + "/" + input.session_id, input.tool_inp
                 type: "message.dispatch",
                 commandId: CommandId.make(`${key}-send-${index}`),
                 threadId,
-                messageId: MessageId.make(`${key}-message-${index}`),
+                messageId: MessageId.make(
+                  `${from === "script" ? "t4:script:" : ""}${key}-message-${index}`,
+                ),
                 text: `Message from ${from}`,
                 attachments: [],
-                createdBy: from === "user" || from === "start" ? "user" : "agent",
+                createdBy: from === "wake" || from === "agent" ? "agent" : "user",
                 creationSource: from === "wake" ? "provider" : from === "agent" ? "server" : "web",
                 ...(from === "wake"
                   ? {
@@ -2252,6 +2254,13 @@ fs.writeFileSync(${JSON.stringify(dir)} + "/" + input.session_id, input.tool_inp
                 filedTurn: {},
                 wakeTurn: { status: "completed", holdsCall: true },
                 expected: "dropped",
+              },
+              {
+                name: "a script writes before the wake turn ends",
+                queued: ["wake", "script"],
+                filedTurn: {},
+                wakeTurn: { status: "completed", holdsCall: true },
+                expected: "posted",
               },
               {
                 name: "an agent result waits behind a finished card",

@@ -19,7 +19,7 @@ import { isNonBlockingMessageQuestion, readOpenCard } from "./openQuestionBrief.
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import { briefResumeMessagePrefix } from "./questionBrief.ts";
 import * as T4Delivery from "./T4Delivery.ts";
-import { decidedStop } from "./t4Notes.ts";
+import { decidedStop, isWrittenByUser } from "./t4Notes.ts";
 import {
   hasBlockingRuntimeRequest,
   isRetired,
@@ -113,7 +113,7 @@ const isLost = Effect.fn("t4.isLostPlanCard")(function* (
   });
   return !messages.some(
     (message) =>
-      message.createdBy === "user" && DateTime.toEpochMillis(message.createdAt) > mark.askedAt,
+      isWrittenByUser(message) && DateTime.toEpochMillis(message.createdAt) > mark.askedAt,
   );
 });
 

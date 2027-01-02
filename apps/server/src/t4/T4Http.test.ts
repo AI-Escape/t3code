@@ -620,12 +620,15 @@ const makeLaunchHttpHarness = Effect.fn("test.makeLaunchHttpHarness")(function* 
     ),
   );
 
-  const postLaunch = (payload: Record<string, unknown>) =>
+  const postLaunch = (
+    payload: Record<string, unknown>,
+    headers: Readonly<Record<string, string>> = {},
+  ) =>
     Effect.promise(() =>
       handler(
         new Request("http://t4.local/api/t4/launch", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...headers },
           body: JSON.stringify(payload),
         }),
         Context.makeUnsafe(services.mapUnsafe),
@@ -780,6 +783,25 @@ it.effect(
       expect(missingProject.status).toBe(404);
       expect(missingProject.body).toEqual({ error: "project not found" });
     }),
+);
+
+it.effect("POST /api/t4/launch marks the first message of a session a script starts (AI-891)", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeLaunchHttpHarness();
+    const payload = { projectId: harness.projectId, message: "Own it", modelPreset: "codex" };
+    for (const headers of [{ "x-t4-sender": "script" }, { "x-t4-sender": "dashboard" }, {}])
+      expect((yield* harness.postLaunch({ ...payload, title: "Own it" }, headers)).status).toBe(
+        200,
+      );
+    const uuid = "[0-9a-f-]{36}";
+    for (const [index, id] of ["t4:launch:script:", "t4:launch:", "t4:launch:"].entries()) {
+      const launched = harness.launchedInputs[index]!;
+      expect(launched.initialMessage?.messageId).toMatch(new RegExp(`^${id}${uuid}$`));
+      expect(launched.commandId).toMatch(new RegExp(`^t4:launch:${uuid}$`));
+      expect(launched.threadId).toMatch(new RegExp(`^t4-${uuid}$`));
+      expect(launched).toMatchObject({ createdBy: "user", creationSource: "web" });
+    }
+  }),
 );
 
 const FUTURE_EXHAUSTION_EPOCH_MS = Date.UTC(2099, 0, 1);
@@ -2709,12 +2731,20 @@ it.effect(
         threadId: threadA,
       });
 
-      const postMessage = (threadId: ThreadId, payload: Record<string, unknown>) =>
+      const postMessage = (
+        threadId: ThreadId,
+        payload: Record<string, unknown>,
+        headers: Readonly<Record<string, string>> = {},
+      ) =>
         Effect.promise(async () => {
           const res = await handler(
             new Request(`http://t4.local/api/t4/threads/${threadId}/message`, {
               method: "POST",
-              headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+              headers: {
+                "content-type": "application/json",
+                authorization: "Bearer fixture",
+                ...headers,
+              },
               body: JSON.stringify(payload),
             }),
             Context.makeUnsafe(services.mapUnsafe),
@@ -2879,6 +2909,96 @@ it.effect(
       });
       expect(subFollowUp.status).toBe(200);
       expect((yield* orchestrator.getThreadShell(subId))?.archivedAt).toBeNull();
+
+      // 7. A script's note says so by its id, posts once, and is delivered like the user's (AI-891).
+      const helperId = ThreadId.make("thread:delegated-task:script-note");
+      const taskId = NodeId.make("node:script-note-task");
+      const { thread: sub } = yield* orchestrator.getThreadProjection(subId);
+      const parentRun = (yield* orchestrator.getThreadProjection(threadA)).runs[0]!;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("create:helper"),
+            type: "thread.created",
+            threadId: helperId,
+            occurredAt: subNow,
+            payload: {
+              ...sub,
+              id: helperId,
+              activeProviderThreadId: null,
+              forkedFrom: { type: "node", nodeId: taskId },
+            },
+          },
+          {
+            id: EventId.make("create:helper-task"),
+            type: "subagent.updated",
+            threadId: threadA,
+            occurredAt: subNow,
+            payload: {
+              id: taskId,
+              threadId: threadA,
+              runId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: codexId,
+              providerThreadId: null,
+              childThreadId: helperId,
+              nativeTaskRef: null,
+              prompt: "Check CI",
+              title: "Check CI",
+              model: null,
+              completionDelivery: { state: "acknowledged", observedByRunId: null },
+              status: "completed",
+              result: "CI is red.",
+              startedAt: subNow,
+              completedAt: subNow,
+              updatedAt: subNow,
+            },
+          },
+        ],
+      });
+      const script = { "x-t4-sender": "script" };
+      const note = { text: "CI is green, go on.", submissionId: "sub-script-note-001" };
+      const noted = yield* postMessage(helperId, note, script);
+      expect(noted.body.messageId).toMatch(/^t4:script:message:t4:dashboard-message:[0-9a-f]{64}$/);
+      expect((yield* postMessage(helperId, note, script)).body.messageId).toBe(
+        noted.body.messageId,
+      );
+      expect((yield* orchestrator.getThreadProjection(helperId)).messages).toMatchObject([
+        { id: noted.body.messageId, createdBy: "user", creationSource: "web" },
+      ]);
+      // The helper works for its parent again, which gets the answer.
+      const tasks = (yield* orchestrator.getThreadProjection(threadA)).subagents;
+      expect(tasks.find((task) => task.id !== taskId)).toMatchObject({
+        childThreadId: helperId,
+        prompt: note.text,
+        result: null,
+      });
+
+      // What the user had waiting goes out, as after their own message.
+      yield* postMessage(threadA, { text: "Also the phone view" });
+      const waiting = (yield* orchestrator.getThreadProjection(threadA)).runs.at(-1)!;
+      expect(waiting.status).toBe("queued");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("hold:thread-a"),
+            type: "run.updated",
+            threadId: threadA,
+            runId: waiting.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...waiting, queueHeld: true },
+          },
+        ],
+      });
+      const unkeyed = yield* postMessage(threadA, { text: "CI is green." }, script);
+      expect(unkeyed.body.messageId).toMatch(/^t4:script:[0-9a-f-]{36}$/);
+      const held = (yield* orchestrator.getThreadProjection(threadA)).runs.find(
+        (run) => run.id === waiting.id,
+      );
+      expect(held?.queueHeld).toBe(false);
     });
   },
 );

@@ -38,7 +38,7 @@ const steerEvent = (payload: Record<string, unknown>) =>
 const run = (
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
   thread: { archivedAt: string | null } = { archivedAt: null },
-  message: { readonly createdBy: string; readonly text: string } = {
+  message: { readonly createdBy: string; readonly text: string; readonly id?: string } = {
     createdBy: "user",
     text: typed,
   },
@@ -98,13 +98,14 @@ it.effect("sends a steer Stop dropped unread as the next turn", () =>
 it.effect.each([
   { by: "the user", createdBy: "user", typedByThem: true },
   { by: "another thread", createdBy: "agent", typedByThem: false },
-])("keeps who wrote it over two Stops (by $by)", ({ createdBy, typedByThem }) =>
+  { by: "a script", createdBy: "user", id: "t4:script:1", typedByThem: false },
+])("keeps who wrote it over two Stops (by $by)", ({ createdBy, typedByThem, id = messageId }) =>
   Effect.gen(function* () {
-    let message = { createdBy, text: "hold #7" };
+    let message = { createdBy, text: "hold #7", id };
     for (const _ of ["first Stop", "second Stop"]) {
       const [command] = yield* run([steerEvent({})], undefined, message);
       if (command?.type !== "message.dispatch") return assert.fail("nothing was sent again");
-      message = { createdBy: command.createdBy, text: command.text };
+      message = { createdBy: command.createdBy, text: command.text, id: command.messageId };
       assert.match(message.text, /^You were stopped before you read this message[^]*hold #7$/);
       assert.equal(typedByUser(message as never), typedByThem);
     }

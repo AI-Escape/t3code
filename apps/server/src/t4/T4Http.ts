@@ -63,7 +63,7 @@ import { factsFor } from "./T4Facts.ts";
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4ReleaseAlert from "./T4ReleaseAlert.ts";
 import * as T4TimedWakeCards from "./T4TimedWakeCards.ts";
-import { LIMIT_RESET_OPENING } from "./t4Notes.ts";
+import { LIMIT_RESET_OPENING, SCRIPT_LAUNCH_ID_PREFIX } from "./t4Notes.ts";
 import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
@@ -575,6 +575,11 @@ const body = <S extends Schema.Top>(schema: S) =>
     Effect.flatMap((request) => request.json),
     Effect.flatMap(Schema.decodeUnknownEffect(schema)),
   );
+
+/** The dashboard and t4's scripts use one token, so a script says that it is one (AI-891). */
+const isFromScript = HttpServerRequest.HttpServerRequest.pipe(
+  Effect.map((request) => request.headers["x-t4-sender"] === "script"),
+);
 
 /** Open threads whose last turn failed, on a usage limit or otherwise, in the order they resume. */
 const stoppedThreads = (world: T4Ledger.T4World, placeOf: (thread: Shell) => LinePlace) =>
@@ -2028,6 +2033,7 @@ export const layer = Layer.mergeAll(
   route("POST", "/api/t4/launch", AuthOrchestrationOperateScope, () =>
     Effect.gen(function* () {
       const input = yield* body(LaunchBody);
+      const fromScript = yield* isFromScript;
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const config = yield* T4Config.T4ServerConfig;
       const crypto = yield* SecureRandom.SecureRandom;
@@ -2098,7 +2104,9 @@ export const layer = Layer.mergeAll(
                     startFromOrigin: true,
                   },
             initialMessage: {
-              messageId: MessageId.make(`t4:launch:${id}`),
+              messageId: MessageId.make(
+                fromScript ? `${SCRIPT_LAUNCH_ID_PREFIX}${id}` : `t4:launch:${id}`,
+              ),
               text: input.message,
               attachments: [],
             },
@@ -2305,6 +2313,7 @@ export const layer = Layer.mergeAll(
           text: input.text,
           ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
           interrupt: input.interrupt === true,
+          fromScript: yield* isFromScript,
           createdBy: isSystem ? "system" : "user",
           creationSource: isSystem ? "server" : "web",
         })

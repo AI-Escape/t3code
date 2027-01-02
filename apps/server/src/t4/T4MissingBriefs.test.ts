@@ -32,8 +32,8 @@ interface Turn {
   readonly endedMinutesAgo: number;
   readonly reply: string;
   readonly userMessageId?: string;
-  /** Who wrote the message that started it. */
-  readonly from?: "user";
+  /** Who wrote the message that started it. A script signs as the user. */
+  readonly from?: "user" | "script";
   /** The reply was finished this long before the turn ended. */
   readonly silentMinutes?: number;
   readonly workAfterReply?: boolean;
@@ -74,10 +74,10 @@ const session = (
     })),
     messages: turns.flatMap((turn, index) => [
       {
-        id: MessageId.make(`start-${index}`),
+        id: MessageId.make(turn.from === "script" ? `t4:script:${index}` : `start-${index}`),
         runId: runId(index),
         role: "user",
-        createdBy: turn.from ?? "agent",
+        createdBy: turn.from === undefined ? "agent" : "user",
         text: "Go on.",
         streaming: false,
         createdAt: minutesAgo(turn.endedMinutesAgo + (turn.silentMinutes ?? 0) + 2),
@@ -359,6 +359,15 @@ describe("a Plan card held when its turn was cut (AI-888)", () => {
       yield* hold("stalled").pipe(Effect.provide(T4PlanBriefGate.layer));
       const stalled = stop("stalled", "t4 stall recovery");
       expect(yield* sweep(stalled as never), "cut by the stall job").toHaveLength(1);
+    }).pipe(Effect.provide(storeLayer)),
+  );
+
+  it.effect("is asked again when only a script wrote since (AI-891)", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      yield* hold("script").pipe(Effect.provide(T4PlanBriefGate.layer));
+      const script = planSession("script", [cutByLimit, { ...answeredSibling, from: "script" }]);
+      expect(yield* sweep(script as never)).toHaveLength(1);
     }).pipe(Effect.provide(storeLayer)),
   );
 
