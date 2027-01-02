@@ -2519,6 +2519,70 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       }).pipe(Effect.provide(layerSession)),
     );
 
+    // t4 fork (AI-958)
+    it.effect.each([
+      { label: "sends it again", newerSteer: false },
+      { label: "leaves it pending once a newer steer takes its place", newerSteer: true },
+    ])("$label when agy refuses a steer while a tool waits for permission", ({ newerSteer }) =>
+      Effect.gen(function* () {
+        const refused = yield* Deferred.make<void>();
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.6.7",
+            holdsFirstPrompt: true,
+            initialToolCalls: [],
+            skipInitialReply: true,
+            skipInitialUsage: true,
+            onFollowUpPrompt: ({ attempt, send }) =>
+              attempt === 1
+                ? Deferred.succeed(refused, undefined).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        EffectAcpErrors.AcpRequestError.internalError(
+                          `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                        ),
+                      ),
+                    ),
+                  )
+                : send(u.msg("Brief answer.")).pipe(
+                    Effect.andThen(send(AGY_USAGE)),
+                    Effect.as(END_TURN),
+                  ),
+          },
+        );
+        const steerId = MessageId.make("message-antigravity-refused-steer");
+        const newerId = MessageId.make("message-antigravity-newer-steer");
+        const turn = yield* agy.thread.startTurn("prompt 1");
+        yield* agy.send(u.thought("Thinking."));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "reasoning",
+        );
+        yield* turn.steer("Keep it brief", { messageId: steerId });
+        yield* Deferred.await(refused);
+        if (newerSteer) yield* turn.steer("One line only", { messageId: newerId });
+        yield* TestClock.adjust("1 minute");
+
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(turn), "Brief answer.");
+        assert.deepEqual(
+          agy.prompts.slice(1).map(({ prompt }) => prompt),
+          ["Keep it brief", newerSteer ? "One line only" : "Keep it brief"].map((text) => [
+            { type: "text" as const, text },
+          ]),
+        );
+        // A message left pending goes out after the turn; any other counts as delivered.
+        const lastStatus = new Map(
+          steerEvents(agy.harness.events()).map(([id, status]) => [id, status] as const),
+        );
+        assert.deepEqual(
+          [...lastStatus].flatMap(([id, status]) => (status === "pending" ? [id] : [])),
+          newerSteer ? [steerId] : [],
+        );
+      }).pipe(Effect.provide(layerSession)),
+    );
+
     // regression: #51206 agy left the steer's session/prompt open after its final reply
     it.effect("completes a steered turn whose steer prompt stays open", () =>
       Effect.gen(function* () {
