@@ -27,6 +27,9 @@ export const isT4Note = (message: { readonly id: string; readonly text: string }
 export const LIMIT_RESET_OPENING =
   "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset.";
 
+/** Begins the note of the restart that follows a turn without output (T4Stalls.ts). */
+export const STALL_OPENING = "(Thread tools: your turn stalled - no output for";
+
 /**
  * t4 fork (AI-889): a message that only makes a stopped session go on, so it asks for nothing new.
  * T3's Resume button sends no text, and its run names the one it goes on with.
@@ -34,6 +37,7 @@ export const LIMIT_RESET_OPENING =
 export const isResumeMessage = (message: { readonly id: string; readonly text: string }): boolean =>
   opensWith(message.text, "Continue where you left off.") ||
   opensWith(message.text, LIMIT_RESET_OPENING) ||
+  opensWith(message.text, STALL_OPENING) ||
   isT4Note(message);
 
 /** `isT4Note` for a row of `orchestration_v2_projection_messages`. */

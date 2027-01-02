@@ -21,6 +21,7 @@ import * as T4ProviderActivity from "./providerActivity.ts";
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Store from "./T4Store.ts";
 import { hasBlockingRuntimeRequest, isRunning, shortId } from "./T4Threads.ts";
+import { STALL_OPENING } from "./t4Notes.ts";
 import { limitedT3Tool } from "./t3ToolTime.ts";
 
 /** What a turn cut here shows as its stop; any other stop is somebody's decision. */
@@ -134,7 +135,7 @@ export const stallNote = (
   { minutes, hungT3Tools }: SilentTurn,
   lost: { readonly question: boolean; readonly secret: boolean },
 ) =>
-  `(Thread tools: your turn stalled - no output for ${minutes} minutes - and was restarted. Any ` +
+  `${STALL_OPENING} ${minutes} minutes - and was restarted. Any ` +
   "messages that arrived meanwhile are above in the conversation. Pick up where you were. " +
   (lost.question
     ? "The question you asked the user was lost with that turn, they never saw it: ask it again."

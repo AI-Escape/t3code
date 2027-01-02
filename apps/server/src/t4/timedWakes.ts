@@ -266,7 +266,9 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
       AND (r.completed_at IS NULL OR julianday(r.completed_at) >= julianday(${first.created_at}))
   `.pipe(NodeSqliteClient.readOnly);
   const sentAt = Date.parse(first.created_at);
+  const tries = new Set<RunId>();
   const runs = rows
+    .toSorted((left, right) => left.ordinal - right.ordinal)
     .filter((row) => row.run_id !== exceptRunId)
     .map((row) => {
       const carrier = carriers.get(row.run_id);
@@ -274,6 +276,13 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
       const again = row.message_id.indexOf(prefix);
       const carriesWake =
         carrier !== undefined || (again > 0 && row.message_id.slice(again) >= from);
+      // One that names its run goes on with that one's work, which may be the user's own question.
+      const resumes =
+        row.continues === null
+          ? row.message_text !== null &&
+            isResumeMessage({ id: row.message_id, text: row.message_text })
+          : tries.has(row.continues);
+      if (carriesWake || resumes) tries.add(row.run_id);
       const runStartedAt = row.started_at === null ? null : Date.parse(row.started_at);
       const startedAt =
         runStartedAt === null || carrier === undefined
@@ -292,10 +301,7 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
           (startedAt <= wake.dueAt + TIMED_WAKE_GRACE_MS ||
             carrier?.message_id.endsWith(":manual") === true),
         carriesWake,
-        resumes:
-          row.continues !== null ||
-          (row.message_text !== null &&
-            isResumeMessage({ id: row.message_id, text: row.message_text })),
+        resumes,
         unread: carrier?.item_status === "pending",
         acted: row.acted === 1 && carrier?.item_status !== "pending",
         stoppedBy:
@@ -379,7 +385,7 @@ const describeStop = (run: TimedWakeRun, now: number): string => {
   if (run.failure !== null)
     return `${model} stopped on an error: ${clip(run.failure.message, 160).replace(/\.$/, "")}`;
   if (run.status === "cancelled") return "it was taken out of the queue before it ran";
-  if (run.status === "interrupted") return `${model} was cut off`;
+  if (run.status === "interrupted" || run.status === "failed") return `${model} was cut off`;
   return `${model} ended its turn without reading it`;
 };
 

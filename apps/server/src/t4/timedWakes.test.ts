@@ -37,6 +37,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Config from "./T4Config.ts";
+import { stallNote } from "./T4Stalls.ts";
 import * as T4TimedWakeCards from "./T4TimedWakeCards.ts";
 import { carriesCardAnswer } from "./answerReceipts.ts";
 import { LIMIT_RESET_OPENING } from "./t4Notes.ts";
@@ -687,6 +688,11 @@ const RESUMES: ReadonlyArray<Pick<Message, "text" | "createdBy"> & { readonly id
     createdBy: "user",
   },
   { id: "limit-reset", text: `${LIMIT_RESET_OPENING} Carry on.)`, createdBy: "system" },
+  {
+    id: "stall",
+    text: stallNote({ minutes: 20, hungT3Tools: [] }, { question: false, secret: false }),
+    createdBy: "user",
+  },
 ];
 
 const message = (input: Pick<Message, "text" | "createdBy"> & { readonly id: string }) =>
@@ -760,6 +766,42 @@ it.effect("the user stops it: it is over, also after they write, unless they res
   ),
 );
 
+it.effect("T3 resumes only the user's own question: they are still asked about the step", () =>
+  scenario(({ threads, sent, runs, write, end, cards }) =>
+    Effect.gen(function* () {
+      const resetAt = "2027-01-01T19:04:00.000Z";
+      yield* TestClock.adjust("605 seconds");
+      yield* end("failed", { resetAt });
+      yield* threads.sendToThread(
+        message({ id: "own", text: "What is the disk usage?", createdBy: "user" }),
+      );
+      const question = yield* end("failed", { resetAt });
+      yield* TestClock.adjust("4 minutes");
+      const now = yield* DateTime.now;
+      const id = RunId.make("run:resumed-question");
+      yield* write({
+        id: EventId.make("seed:resumed-question"),
+        type: "run.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...question,
+          id,
+          ordinal: (yield* runs).length + 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+          usageLimitContinuationOfRunId: question.id,
+        },
+      });
+      yield* end("completed");
+      yield* TestClock.adjust("3 minutes");
+      assert.lengthOf(yield* sent, 2);
+      assert.lengthOf(yield* cards, 1);
+    }),
+  ),
+);
+
 it.effect("another agent stops it: the user is asked", () =>
   scenario(({ threads, runs, sent, cards }) =>
     Effect.gen(function* () {
@@ -813,7 +855,7 @@ it.effect("whatever restarts the session hours later, the agent is told not to d
           yield* threads.sendToThread(message(resume));
           read.push(yield* runTurn);
         }
-        assert.lengthOf(read, 8);
+        assert.lengthOf(read, RESUMES.length + 1);
         for (const text of read) {
           assert.include(text, "right only at 11:00 AM PT and was not done then. It is 1:55 PM PT");
           assert.include(text, "Do not do it now");
