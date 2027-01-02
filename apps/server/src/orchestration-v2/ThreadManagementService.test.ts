@@ -247,6 +247,7 @@ it.effect.each([
   const threadId = ThreadId.make(`thread:worktree-gone:${running}`);
   const layer = makeLayer({
     worktreeRestore: Layer.succeed(ThreadWorktreeRestore, {
+      findSessionBox: () => Effect.succeed(null),
       markSetupPending: () => Effect.void,
       pendingSetup: () => Effect.undefined,
       setupDone: () => Effect.void,
@@ -368,6 +369,7 @@ const makeBoxFixture = Effect.fn("makeBoxFixture")(function* (
     getBoxForThread: (threadId: string) =>
       Effect.succeed(threadId === boxThreadId ? { boxId: "box-1", state: "stopped" } : null),
     getBoxForPath: () => Effect.succeed(null),
+    getBoxById: (boxId: string) => Effect.succeed({ boxId, state: "stopped" }),
     ensureBoxReady: () => ensureBoxReady,
   } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
   const layer = makeLayer({

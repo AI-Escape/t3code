@@ -281,6 +281,59 @@ describe("the thread that takes files from Session Boxes (AI-923)", () => {
     ]);
   });
 
+  it("takes a session's own old-dated ~/private file after a start on its own disk, and none that T3 put there (AI-905)", async () => {
+    await using box = await startThread();
+    const names = ["listed.csv", "single.csv", "later.csv", "placed.md", "changed.md", "plan.md"];
+    NodeFS.mkdirSync(box.atHome("private/AI-1"), { recursive: true });
+    for (const name of names) {
+      const path = box.atHome(`private/AI-1/${name}`);
+      NodeFS.writeFileSync(path, "newer on mserv");
+      NodeFS.utimesSync(path, NOW_MS / 1000, NOW_MS / 1000);
+    }
+    const old = (name: string, text: string, fromBefore?: boolean) =>
+      boxFile("private", `AI-1/${name}`, text, {
+        mtimeMs: NOW_MS - HOUR_MS,
+        ...(fromBefore === undefined ? {} : { fromBefore }),
+      });
+    const send = (...files: Parameters<typeof fileSyncBody>[1]) =>
+      box.post("file-sync", fileSyncBody("box-1", files));
+    const onMserv = (name: string) => box.readHome(`private/AI-1/${name}`);
+    await box.thread.boxStarts("box-1", "its own");
+    for (const when of ["before", "after"] as const) {
+      await box.thread.placing("box-1", ["AI-1/placed.md", "AI-1/changed.md"], when);
+    }
+
+    const listed = old("listed.csv", "unpacked", false);
+    expect(await send(withoutBytes(listed), listed)).toEqual(answered("send", "ok"));
+    expect(onMserv("listed.csv")).toBe("unpacked");
+    const { bytes, ...sent } = old("single.csv", "unpacked", false);
+    const single = { ...sent, boxId: "box-1", contentB64: bytes.toString("base64") };
+    expect((await box.post("private-sync", Buffer.from(JSON.stringify(single)))).status).toBe(200);
+    expect(onMserv("single.csv")).toBe("unpacked");
+
+    // The box cannot tell T3's file from one the session made; only the next content is a change.
+    const changed = old("changed.md", "placed by T3", false);
+    expect(await send(withoutBytes(changed), changed)).toEqual(answered("kept", "kept"));
+    expect(await send(old("changed.md", "put back", false))).toEqual(answered("ok"));
+    // An older box does not say which files are new.
+    expect(await send(old("plan.md", "first"))).toEqual(answered("kept"));
+    expect(await send(old("plan.md", "second"))).toEqual(answered("ok"));
+
+    const { isBack } = await box.killThread();
+    await isBack;
+    expect(
+      await send(old("placed.md", "placed by T3", false), old("later.csv", "unpacked", false)),
+    ).toEqual(answered("kept", "ok"));
+    expect(names.map(onMserv)).toEqual([
+      "unpacked",
+      "unpacked",
+      "unpacked",
+      "newer on mserv",
+      "put back",
+      "second",
+    ]);
+  });
+
   it("asks about a good token once while it is remembered, and about a bad one every time", async () => {
     await using box = await startThread();
     const body = artifact("AI-1/a.txt", "a");

@@ -39,6 +39,7 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
@@ -4435,6 +4436,311 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.include(String(resume.cause), "Retry worktree setup");
       assert.isTrue((yield* dispatcher.runFor("issue")).queueHeld);
     }),
+  );
+
+  // A new session whose worktree is still being set up.
+  const launchCutInSetup = Effect.fn("launchCutInSetup")(function* (
+    threadId: ThreadId,
+    asked: Pick<
+      Extract<OrchestrationV2Command, { type: "thread.create" }>,
+      "createdBy" | "creationSource"
+    > & { readonly scheduledTaskId?: ScheduledTaskId } = {
+      createdBy: "user",
+      creationSource: "web",
+    },
+  ) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { scheduledTaskId, ...origin } = asked;
+    const projectId = ProjectId.make(`${threadId}:project`);
+    yield* seedProject({
+      projectId,
+      title: "Project",
+      workspaceRoot: process.cwd(),
+      defaultModelSelection: modelSelection,
+      createdAt: DateTime.formatIso(yield* DateTime.now),
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`${threadId}:launch`),
+      threadId,
+      projectId,
+      title: "New session",
+      ...origin,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      initialMessage: {
+        messageId: MessageId.make(`${threadId}:launch`),
+        ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
+        text: "Run the checks",
+        attachments: [],
+        workspaceStrategy: { type: "worktree", baseRef: "main" },
+      },
+    });
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    yield* orchestrator.dispatch({
+      type: "prepared-run.progress",
+      commandId: CommandId.make(`${threadId}:progress`),
+      threadId,
+      runId: run.id,
+      phase: "worktree",
+    });
+    return { projectId, run: (yield* orchestrator.getThreadProjection(threadId)).runs[0]! };
+  });
+  const interruptRequestedEvent = (run: OrchestrationV2Run, at: DateTime.Utc) =>
+    ({
+      id: EventId.make(`${run.threadId}:stop`),
+      type: "turn-item.updated",
+      threadId: run.threadId,
+      runId: run.id,
+      occurredAt: at,
+      payload: {
+        id: TurnItemId.make(`${run.threadId}:stop`),
+        type: "run_interrupt_request",
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        providerThreadId: run.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed",
+        title: "Interrupt requested",
+        message: "Stop",
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+      },
+    }) as const;
+
+  it.effect.each([
+    { name: "a user", createdBy: "user", creationSource: "web" },
+    { name: "an agent", createdBy: "agent", creationSource: "mcp" },
+    { name: "t4", createdBy: "system", creationSource: "server" },
+    {
+      name: "a schedule",
+      createdBy: "user",
+      creationSource: "web",
+      scheduledTaskId: ScheduledTaskId.make("recurring"),
+    },
+  ] as const)(
+    "keeps the workspace setup of $name through three restarts, then offers Retry",
+    ({ name, ...asked }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const threadId = ThreadId.make(`restart-setup-${name.replaceAll(" ", "-")}`);
+        const { run } = yield* launchCutInSetup(threadId, asked);
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(run.status, "preparing");
+        for (let restart = 0; restart < 3; restart++) {
+          // The second one is a crash: nothing ran at the stop.
+          if (restart !== 1) yield* recovery.reconcile("shutdown");
+          yield* TestClock.adjust("1 second");
+          assert.deepEqual((yield* recovery.recover).preparingRuns, [{ threadId, runId: run.id }]);
+          const { runs, turnItems } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(runs, before.runs);
+          assert.deepEqual(turnItems, before.turnItems);
+        }
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual((yield* recovery.recover).preparingRuns, []);
+        const given = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(given.runs[0]?.status, "interrupted");
+        assert.isTrue(given.turnItems.some((item) => item.type === "run_interrupt_result"));
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          commandId: CommandId.make(`${threadId}:retry`),
+          threadId,
+          runId: run.id,
+        });
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status,
+          "preparing",
+        );
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect.each(["stop", "stop cut short", "archive", "settle", "snooze"] as const)(
+    "does not set up a workspace again after %s",
+    (action) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const threadId = ThreadId.make(`restart-setup-${action.replaceAll(" ", "-")}`);
+        const { run } = yield* launchCutInSetup(threadId);
+        const command = { commandId: CommandId.make(`${threadId}:${action}`), threadId };
+        const now = yield* DateTime.now;
+        if (action === "stop cut short" || action === "settle") {
+          const { thread } = yield* orchestrator.getThreadProjection(threadId);
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              action === "stop cut short"
+                ? interruptRequestedEvent(run, now)
+                : {
+                    id: EventId.make(`${threadId}:settled`),
+                    type: "thread.metadata-updated",
+                    threadId,
+                    occurredAt: now,
+                    payload: { ...thread, settledOverride: "settled", settledAt: now },
+                  },
+            ],
+          });
+        } else {
+          yield* orchestrator.dispatch(
+            action === "stop"
+              ? { ...command, type: "run.interrupt", runId: run.id }
+              : action === "archive"
+                ? { ...command, type: "thread.archive" }
+                : {
+                    ...command,
+                    type: "thread.snooze",
+                    snoozedUntil: DateTime.formatIso(DateTime.add(now, { days: 1 })),
+                  },
+          );
+        }
+        yield* recovery.reconcile("shutdown");
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual((yield* recovery.recover).preparingRuns, []);
+        const [after] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.equal(after?.status, action === "archive" ? "cancelled" : "interrupted");
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect("a restart during worktree setup holds the next scheduled message until Retry", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const threadId = ThreadId.make("restart-worktree");
+      const scheduledTaskId = ScheduledTaskId.make("recurring");
+      const { projectId } = yield* launchCutInSetup(threadId, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+      });
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+        projectSettingsOverrides: { [projectId]: { continueThreadsAfterServerUpdate: false } },
+      });
+      assert.deepEqual((yield* recovery.recover).preparingRuns, []);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("next-slot"),
+        threadId,
+        messageId: MessageId.make("next-slot"),
+        scheduledTaskId,
+        text: "Run the checks",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "auto",
+      });
+      const { thread, runs, visibleTurnItems } = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(thread.worktreePath);
+      assert.isTrue(
+        visibleTurnItems.some(
+          ({ item }) => item.type === "run_interrupt_result" && item.runId === runs[0]?.id,
+        ),
+        "clients show Retry on this row",
+      );
+      assert.equal(runs[1]?.status, "queued");
+      assert.isTrue(runs[1]?.queueHeld);
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make("retry-setup"),
+        threadId,
+        runId: runs[0]!.id,
+      });
+      const retried = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(retried.runs[0]?.status, "preparing");
+      assert.include(retried.runs[1], { status: "queued", queueHeld: false });
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect.each(["stop", "crash"] as const)(
+    "sends a new session's first message again after a %s, up to three attempts",
+    (cut) =>
+      Effect.gen(function* () {
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`restart-first-send-${cut}`);
+        const thread = yield* queueTestThread(threadId);
+        yield* thread.send("first", "user", true);
+        const first = yield* thread.runFor("first");
+        const restart = Effect.gen(function* () {
+          if (cut === "stop") {
+            yield* recovery.prepareForShutdown;
+            yield* recovery.reconcile("shutdown");
+          }
+          yield* TestClock.adjust("1 second");
+          yield* recovery.recover;
+        });
+        const claim = outbox.claimNext({ workerId: "restart-worker", lane: "turns" });
+        for (let attempt = 0; attempt < 3; attempt++) {
+          yield* restart;
+          assert.deepEqual(yield* thread.runFor("first"), first);
+          const start = Option.getOrThrow(yield* claim);
+          assert.deepEqual(start.request, { type: "provider-turn.start", runId: first.id });
+          // The next restart cuts the worker before it reaches the provider.
+        }
+        yield* restart;
+        assert.include(yield* thread.runFor("first"), { status: "queued", queueHeld: true });
+        assert.isTrue(Option.isNone(yield* claim));
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect.each(["disabled", "stop", "started", "follow-up"] as const)(
+    "keeps an unsent user message held on restart after %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`restart-hold-${scenario}`);
+        const thread = yield* queueTestThread(threadId);
+        if (scenario === "follow-up") {
+          yield* thread.send("earlier", "user", true);
+          yield* thread.end("earlier", "completed");
+        }
+        yield* thread.send("prompt", "user", true);
+        const run = yield* thread.runFor("prompt");
+        const now = yield* DateTime.now;
+        if (scenario === "started" || scenario === "stop") {
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              scenario === "stop"
+                ? interruptRequestedEvent(run, now)
+                : {
+                    id: EventId.make(`${threadId}:cut`),
+                    type: "run.updated",
+                    threadId,
+                    runId: run.id,
+                    occurredAt: now,
+                    payload: { ...run, status: "running", startedAt: now },
+                  },
+            ],
+          });
+        }
+        yield* recovery.prepareForShutdown;
+        yield* recovery.reconcile("shutdown");
+        if (scenario === "disabled") {
+          yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+            projectSettingsOverrides: {
+              [`${threadId}:project`]: { continueThreadsAfterServerUpdate: false },
+            },
+          });
+        }
+        yield* recovery.recover;
+        assert.include(yield* thread.runFor("prompt"), { status: "queued", queueHeld: true });
+        const resends = yield* outbox.listByCommandId(
+          CommandId.make(`command:restart-resend:${run.id}`),
+        );
+        assert.deepEqual(
+          resends.filter((effect) => effect.status === "pending"),
+          [],
+        );
+      }),
   );
 
   it.effect.each(["startup"] as const)(

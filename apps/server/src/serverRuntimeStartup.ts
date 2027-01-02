@@ -492,6 +492,35 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
   },
 );
 
+/** t4 fork (AI-959): sets up the workspaces again that the restart cut, each one on its own. */
+const prepareCutRuns = Effect.fn("serverRuntimeStartup.prepareCutRuns")(function* (
+  runs: ProviderRuntimeRecovery.ProviderRuntimeRecoverySummary["preparingRuns"],
+) {
+  const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
+  yield* Effect.forEach(
+    runs,
+    ({ threadId, runId }) =>
+      threadLaunch
+        .prepareRun({
+          commandId: CommandId.make(`command:restart-prepare-workspace:${runId}`),
+          threadId,
+          runId,
+        })
+        .pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("Failed to set up a workspace again after a restart", {
+                threadId,
+                runId,
+                cause,
+              }),
+          ),
+        ),
+    { discard: true },
+  );
+});
+
 const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: StartupOptions) {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const keybindings = yield* Keybindings.Keybindings;
@@ -746,6 +775,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* options?.activate ?? Effect.void;
     yield* Effect.logDebug("Accepting commands");
     yield* commandGate.signalCommandReady;
+    yield* runStartupPhase("cut-runs.prepare", prepareCutRuns(recovery.preparingRuns));
     yield* Effect.logDebug("startup phase: publishing ready event");
     yield* runStartupPhase(
       "ready.publish",

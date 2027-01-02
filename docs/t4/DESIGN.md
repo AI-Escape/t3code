@@ -484,6 +484,26 @@ after the stop and started the same work again, so both were paid for.
   12pm") is the reset of one account, and a parent that read it planned around the wrong time.
 - **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
   helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
+- **The parent hears of the stop once nothing of the helper runs any more** (`openWork`). What has ended
+  and only waits with its notice or result can't start the helper before the reset. While that counted
+  as work, a parent heard of the stop when the notice was handled (USA-RS, Jan 2: 9 and 11 minutes
+  late, and only because T3 restarted; otherwise about 2 hours). Claude's ended command stays in the
+  thread's background list until its notice is read, so the adapter marks it `ended`.
+- **Work that still runs holds the word of the stop back.** A command can outlast the reset. The resumed
+  run then ends on "waiting for the tests", and a parent already told of the stop gets that as the
+  answer: what the resumed task has to wait for can have been started by any earlier run. A sub-helper's
+  result starts the helper at once, also before the reset, and that answer found no open task. Since
+  Dec 28, the commands of 7 stopped helpers ended within 7 minutes of the stop.
+- **A stop speaks only for the task it stopped** (`followupWork`). Another follow-up of the same helper,
+  whose own command or notice is still to come, stays open. So does the follow-up when the limit stops
+  a Monitor update's run: the parent hears nothing of that stop, and the resumed run continues the
+  follow-up, as a wake does.
+- **A thread that waits for the helper asks the same question.** One that waits for a launched thread
+  still waits for its notices, since a launched thread is nobody's helper. `task_cancel` and the closing
+  of a finished helper's process don't use the rule: Claude's process holds the notice.
+- **A notice that waits behind the stop continues the resumed run's task.** On a task of its own, the
+  parent got a second, empty result, or the answer under the name of the notice. A Monitor update is
+  left out, as always: its "nothing new" took the place of the answer.
 
 ## A helper that cannot start because of a usage limit (AI-932)
 
@@ -536,6 +556,33 @@ back without its Python environment and without the record of its development da
 A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:
 keep only the write that must finish in there, never the wait for a box, a lock or a turn before it.
 Each stop adds one line with the time per step to `<userdata>/logs/stop-times.log`.
+
+## A session that a restart cut during its setup (AI-959)
+
+A restart cancelled every run whose workspace was still being set up. Nobody was told, a helper's parent
+got a cancelled task, and a schedule lost its run. Now the run stays `preparing` and the next start sets
+it up again. Upstream does this for the steps of its workflows only.
+
+- **Recovery decides, not the setup.** When the server stops, the setup is interrupted like any other work.
+  It used to record that as a failure, which would undo what recovery had just kept, so
+  `ThreadLaunchService` leaves a setup that the stop itself cut alone.
+- **A setup is reserved by its run.** The start, and the caller who repeats a launch or a delegation under
+  its own key, can ask for the same run at once. By command id, each of them would set it up. Every attempt
+  still writes under ids of its own, because an earlier attempt's ids only replay what it did.
+- **The setup starts only once the server accepts commands.** Before that, an update can still go back to
+  the old version, which would then run beside a setup that the new one started.
+- **It is set up again three times at most**, as for a prompt that is sent again: a setup that brings the
+  server down would do so forever. At the fourth cut the run is `interrupted`, not `cancelled`. Only that
+  offers Retry, and the next message after a cancelled one would start in the project's main checkout.
+- **An empty box is ended before the next setup.** The cut setup had its box, which would run on and keep
+  the folder name, so the session would get a second machine and a `-2` folder. If it cannot be ended, the
+  setup fails: Retry and the sweep for failed setups (AI-766) end boxes by the same rule.
+- **A recorded worktree is used again only when it is there.** A clean stop removes it, and the write that
+  clears its path can be lost with the server.
+- **A new session's first message is sent again even after a crash.** Upstream holds it unless the stop was
+  planned and under five minutes ago. This server runs unattended, an agent's prompt is already sent again
+  after a crash, and nothing tells the user that the new session waits for a click. Later messages of a user
+  stay held, because they may no longer fit after what the crash cut.
 
 ## Idle stop of a Session Box (AI-839)
 
@@ -801,8 +848,8 @@ connection ran on a box under the plain name made every Codex thread without a b
   the old connection lets go of the conversation. Between two machines there is no shared file to
   protect and a deleted box never answers, so that detach is a plain one, and `detachFromBox` limits
   the whole wait. Each step of a detach has a limit of its own, but there is one per subagent.
-- **The conversation of a deleted box does not come back with it.** Codex keeps it in a file on the
-  box, so the thread goes on in a new Codex conversation with its visible history.
+- **The conversation of a deleted box comes back only with its saved copy.** Codex keeps it in a file on
+  the box. Without a copy the thread goes on in a new Codex conversation with its visible history.
 
 ## Git of a Session Box (AI-854)
 
@@ -874,11 +921,13 @@ connections from outside.
   copy or a change depends on how the box started, so `boxStarts` and `placing` are awaited before the
   box can send. `SessionBoxFilesThread` keeps it all, because a thread that starts again has to know too.
 - **The box says which files are old copies (AI-905).** A box that starts again offers every file once
-  more, and only it knows which ones it had before: it marks them `fromBefore`, with their time. Such a
-  file never replaces a newer one here, in either folder. T3 remembers nothing for that, so it also
-  holds when T3 restarts in the middle of it.
-- **Only `~/private` has a memory rule besides**, for boxes from before the mark and for files T3 itself
-  puts on a running box. `~/artifacts` must not get one: a file there has the time it arrived here, so
+  more, and only it knows which ones it had before: it says so of every file with `fromBefore`, and
+  sends their time. Such a file never replaces a newer one here, in either folder. T3 remembers nothing
+  for that, so it also holds when T3 restarts in the middle of it. `false` means the session's own work,
+  which wins with an old date too; only an older box leaves `false` out.
+- **Only `~/private` has a memory rule besides**, for a file an older box says nothing about and for
+  files T3 itself puts on a running box: those come back with `false`, because the box cannot tell them
+  from its own. `~/artifacts` must not get one: a file there has the time it arrived here, so
   it nearly always looks newer than the box's, and a file unpacked with an old date after the start
   would be lost.
 - **No answer means "send it again".** When T3 stops or the thread dies, the connection closes, or T3's
@@ -908,5 +957,32 @@ A session's next disk got only the folders named exactly like its issues. Everyt
 - **A disk that ran since T3 last compared it gets only files it lacks**, never another version of one:
   the version on the disk can be newer. What a disk of its own lacks in `~/artifacts` follows after the
   start, because looking through all of it first would hold up every wake.
-- **A finished session that is opened again gets a new box**, which starts from the lists of its earlier
-  ones until it has its own.
+- **A finished session that is opened again gets its own box back (AI-956)**, with that box's own list. A
+  new box of the same session starts from the lists of its earlier ones until it has its own.
+
+## A finished session that is opened again (AI-956)
+
+Finishing a session saves a copy of its box and deletes the machine. Its next message then got a
+checkout on this machine and a new conversation: none of the files git does not know, and work that
+Session Boxes should keep off this machine.
+
+- **The ended box becomes a hibernated one again, and that is all.** A hibernated box starts from the same
+  kind of copy, so nothing new has to start, retry or stop it. `reopenBox` only changes the record, so a
+  sender never waits for a machine (AI-863).
+- **Only a thread that is about to work reopens its box** (`sessionBoxToWorkOn`): a turn, a send, a
+  terminal, a rewind. Everything else asks `sessionBoxForThread`, which takes an ended box as ended.
+  Otherwise looking at a finished session, or cleaning up after it, would bring its box back.
+- **Work that ran here since wins.** When any thread of the folder started a turn after the box ended, the
+  newest files are on this machine, and the copy would hide them. That counts forks, helpers, and
+  archived or deleted threads, because they all wrote to the same folder. A turn has started once it
+  reached its model, so one that failed before that does not count.
+- **The box must have ended in the thread's present folder.** A thread can move to another worktree, and a
+  box holds only its own.
+- **A box without a usable copy changes nothing**: the session goes on here, as it did before. A database
+  that cannot be read is an error that the turn tries again, because a checkout here would make this
+  machine the one with the newest work for good.
+- **A message can come while the box is being ended.** The start waits for the end and then finds no box,
+  so `restoreMissingWorktree` asks once more and starts the reopened one. Only once: a second end in
+  the same start is not a race any more.
+- **The removal of old copies looks at the box again under its lock.** Its pass can take minutes, and a box
+  that was opened again in that time needs its copy to start.
