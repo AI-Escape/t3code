@@ -541,7 +541,7 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
   });
 
   it.effect.each([
-    { saved: OPUS, told: /switched to Opus 5\.6, high because GPT-6\.2 Sol is used up/ },
+    { saved: OPUS, told: /switched to Opus 5\.6, high because GPT-6\.2 Sol hit its usage limit\./ },
     { saved: SOL, told: /switched to GPT-6\.2 Sol, high because it can run again\./ },
   ])("leaves a stopped role where the user moved it until $saved.model is saved", (next) =>
     withRole("rf-stopped-picked", {}, ({ thread, story, reads, look, pass, runsOn, saves }) =>

@@ -468,12 +468,12 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
     if (isLeftToUser(parseBlockedState(card), now)) return yield* save(current);
   }
 
-  const describe = (model: string, capacity: RmCapacity) =>
-    describeUsedUp({ name: entryOf(models, model)?.name ?? modelName(model), capacity }, now);
-  const whyItLeaves = block === null ? null : describe(current.model, block);
-  // Since it stopped, somebody can have picked another model, and that one has room.
+  const nameOf = (model: string) => entryOf(models, model)?.name ?? modelName(model);
+  const whyItLeaves =
+    block === null ? null : describeUsedUp({ name: nameOf(current.model), capacity: block }, now);
+  // Since it stopped, somebody can have picked another model, and either can have room by now.
   const whyItStopped =
-    resume?.why ?? whyItLeaves ?? describe(stoppedOn ?? current.model, { state: "unknown" });
+    resume?.why ?? whyItLeaves ?? `${nameOf(stoppedOn ?? current.model)} hit its usage limit`;
   const isStopped = isLimitStop || (thread.status === "failed" && block?.state === "off");
   const pending =
     isStopped && thread.latestRunId !== null
