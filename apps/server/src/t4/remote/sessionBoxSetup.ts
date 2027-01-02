@@ -12,7 +12,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 
 /**
  * The command of the project's setup script, or null when it has none or the thread may not run
- * it: the same rule as `ProjectSetupScriptRunner`, whose script runs in a new worktree.
+ * it. `ProjectSetupScriptRunner` runs the same script in a new worktree.
  */
 export const readSetupCommand = Effect.fn("t4.readSetupCommand")(function* (threadId: string) {
   const threads = yield* ThreadManagementService.ThreadManagementService;

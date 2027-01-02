@@ -459,6 +459,7 @@ back without its Python environment and without the record of its development da
 - **After a rebuild T3 runs the project's own setup script, as in a new worktree.** A project without
   one, and a thread that may not run project scripts, get the plain `t4-setup-worktree`. So does a
   lookup that fails, because setup never keeps a box from starting. A box that only slept runs neither.
+  The start waits up to 60 seconds for it, so a longer setup belongs in the background.
 - **A saved copy takes an ignored file only by its full name** (`KEPT_IGNORED_FILES`, here and in the
   box's agent). A pattern or a size rule would take key files along, and copies stay for 30 days.
 
