@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/process-env-in-effect -- t4 account tests swap the container's Claude account env.
 // oxlint-disable effecttsgo/node-builtin-import -- the test writes Claude account files in a temp folder.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -165,7 +164,8 @@ it.effect("lists pending wakes as the full list has them", () =>
     ]) {
       yield* insertRow(sql, row, now);
     }
-    yield* insertRow(sql, { ...wake, id: "3", prompt: "older" }, "2026-09-08T12:00:00.000Z");
+    const older = { ...wake, id: "3", prompt: "older", threadId: "b" };
+    yield* insertRow(sql, older, "2026-09-08T12:00:00.000Z");
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const pending = yield* service.pendingWakes();
@@ -176,11 +176,15 @@ it.effect("lists pending wakes as the full list has them", () =>
       const { tasks } = yield* service.list();
       assert.deepEqual(
         pending,
-        tasks.flatMap(({ enabled, threadId, prompt, schedule, nextRunAt }) =>
+        tasks.flatMap(({ enabled, threadId, title, prompt, schedule, nextRunAt }) =>
           enabled && threadId !== null && nextRunAt !== null
-            ? [{ threadId, prompt, schedule, nextRunAt }]
+            ? [{ threadId, title, prompt, schedule, nextRunAt }]
             : [],
         ),
+      );
+      assert.deepEqual(
+        yield* service.pendingWakes("a"),
+        pending.filter((task) => task.threadId === "a"),
       );
     }).pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

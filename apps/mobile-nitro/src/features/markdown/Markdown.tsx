@@ -173,6 +173,7 @@ export const Markdown = memo(function Markdown(props: MarkdownProps) {
       {parts.map((part, index) =>
         part.kind === "image" ? (
           <View key={`img:${part.line}:${part.slot ?? 0}`} layout={IMAGE_PART_LAYOUT}>
+            {/* oxlint-disable-next-line react/immutability -- map runs during render, so the count never changes after it */}
             {props.renderImage!(part.image, imageIndex++)}
           </View>
         ) : (

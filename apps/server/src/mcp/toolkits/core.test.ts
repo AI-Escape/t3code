@@ -513,14 +513,11 @@ it.effect("posts a durable question using the calling provider session", () => {
     });
     // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
     const previous = process.env.T4_CLIENT;
-    // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
     process.env.T4_CLIENT = "usa-rs";
     const held = yield* ask.pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
           if (previous === undefined) delete process.env.T4_CLIENT;
-          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
           else process.env.T4_CLIENT = previous;
         }),
       ),
@@ -730,13 +727,10 @@ if ((data.tool_input?.questions ?? []).some((q) => q.header === "UI")) {
     yield* fileSystem.chmod(hook, 0o755);
     // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
     const previous = process.env.T4_CODEX_ASK_GUARD;
-    // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
     process.env.T4_CODEX_ASK_GUARD = hook;
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
-        // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
         if (previous === undefined) delete process.env.T4_CODEX_ASK_GUARD;
-        // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
         else process.env.T4_CODEX_ASK_GUARD = previous;
       }),
     );

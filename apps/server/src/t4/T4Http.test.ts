@@ -1,5 +1,4 @@
 // oxlint-disable effecttsgo/node-builtin-import -- tests write temporary account state files.
-// oxlint-disable effecttsgo/process-env-in-effect -- tests configure T4_*_ACCOUNTS env vars.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -3287,8 +3286,9 @@ it.effect("GET /api/t4/state?scope=active sends of each list only what the overv
           }),
         pendingWakes: () =>
           Effect.succeed(
-            wakes.map(({ threadId, prompt, schedule, nextRunAt }) => ({
+            wakes.map(({ threadId, title, prompt, schedule, nextRunAt }) => ({
               threadId,
+              title,
               prompt,
               schedule,
               nextRunAt,
