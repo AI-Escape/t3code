@@ -419,6 +419,72 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
     }
   });
 
+  it("takes the worktree's database record although git ignores it, and no other ignored file (AI-940)", async () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-kept-"));
+    try {
+      const { baseRepo, worktreesDir } = setupMultiWorktreeRepo(root);
+      const record = "backend/.dev-neon-branch.json";
+      const untrackedOf = async (
+        name: string,
+        ignore: string,
+        writeRecord: (path: string) => void,
+      ) => {
+        const wt = NodePath.join(worktreesDir, name);
+        runGit(baseRepo, ["worktree", "add", "-b", `feat/${name}`, wt, "origin/main"]);
+        NodeFS.writeFileSync(NodePath.join(wt, ".gitignore"), ignore);
+        NodeFS.mkdirSync(NodePath.join(wt, "backend", ".venv"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(wt, "backend", ".env"), "KEY=1");
+        NodeFS.writeFileSync(NodePath.join(wt, "backend", ".dev-ai-key.json"), "{}");
+        NodeFS.writeFileSync(NodePath.join(wt, "backend", ".venv", "pyvenv.cfg"), "home");
+        writeRecord(NodePath.join(wt, record));
+        const destPath = NodePath.join(root, "snapshots", `${name}.tar.zst`);
+        const { untrackedCount } = await exportLocalWorktreeSnapshot({
+          worktreePath: wt,
+          destPath,
+          threadId: `t-${name}`,
+          homeDir: NodePath.join(root, "home"),
+          provider: "claude",
+        });
+        const extracted = NodePath.join(root, `extracted-${name}`);
+        extractArchive(destPath, extracted);
+        const untracked = NodePath.join(extracted, "untracked");
+        const files = NodeFS.readdirSync(untracked, { recursive: true, withFileTypes: true })
+          .filter((entry) => !entry.isDirectory())
+          .map((entry) =>
+            NodePath.relative(untracked, NodePath.join(entry.parentPath, entry.name)),
+          );
+        return {
+          untrackedCount,
+          files: files.toSorted(),
+          record: NodePath.join(untracked, record),
+        };
+      };
+      const keys = "backend/.env\nbackend/.dev-ai-key.json\nbackend/.venv/\n";
+      const write = (path: string) => {
+        NodeFS.writeFileSync(path, '{"branch":"dev-1"}', { mode: 0o600 });
+      };
+
+      const ignored = await untrackedOf("ignored", `${keys}${record}\n`, write);
+      expect(ignored.files).toEqual([".gitignore", record]);
+      expect(NodeFS.readFileSync(ignored.record, "utf8")).toBe('{"branch":"dev-1"}');
+      expect(NodeFS.statSync(ignored.record).mode & 0o777).toBe(0o600);
+
+      const folder = await untrackedOf("folder", "backend/\n", write);
+      expect(folder.files).toEqual([".gitignore", record]);
+
+      const seen = await untrackedOf("seen", keys, write);
+      expect(seen.files).toEqual([".gitignore", record]);
+      expect(seen.untrackedCount).toBe(2);
+
+      const link = await untrackedOf("link", `${keys}${record}\n`, (path) =>
+        NodeFS.symlinkSync(".env", path),
+      );
+      expect(link.files).toEqual([".gitignore"]);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("refuses with structured snapshot_too_large (uncompressed & encoded caps) and unarchivable special files with zero silent drops", async () => {
     const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-local-snap-caps-"));
     try {

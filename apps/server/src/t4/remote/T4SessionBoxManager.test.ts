@@ -34,8 +34,14 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../../config.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { useLauncher } from "../launchProcess.testkit.ts";
 import { RESTART_QUESTION_NOTE } from "../questionsAsMessages.ts";
+import * as T4Jobs from "../T4Jobs.ts";
 import * as T4Sql from "../T4Sql.ts";
 import * as T4Store from "../T4Store.ts";
 import { isSessionBoxThreadActive } from "../T4Threads.ts";
@@ -4700,6 +4706,129 @@ if (op === "launch") {
       }),
   );
 
+  it.effect.each([
+    { when: "the project has a setup script", runs: "project" },
+    { when: "the project has no setup script", runs: "plain", scripts: [] },
+    {
+      when: "a link below full access started the thread",
+      runs: "plain",
+      thread: Effect.succeed({
+        projectId: "p-1",
+        linkOrigin: { sessionId: "link-1", label: "Laptop", access: "auto" },
+      }),
+    },
+    { when: "the thread is not there", runs: "plain", thread: Effect.succeed(null) },
+    { when: "the thread cannot be read", runs: "plain", thread: Effect.fail("disk I/O error") },
+    { when: "the project cannot be read", runs: "plain", project: Effect.die("no database") },
+  ])("a rebuilt box runs the $runs setup when $when, a woken one none (AI-940)", (given) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* Effect.acquireRelease(Effect.sync(makeFixture), (fixture) =>
+        Effect.sync(() => fixture.cleanup()),
+      );
+      const agent = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startMockSessionAgent({
+            boxId: "box-rebuilt",
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, "agent-rebuilt"),
+          }),
+        ),
+        (started) => Effect.promise(() => started.close()),
+      );
+      f.setDefaultAgent(agent);
+      const snapshotPath = NodePath.join(f.tmp, "saved.tar.zst");
+      NodeFS.writeFileSync(snapshotPath, "saved copy");
+      const setup = {
+        id: "setup",
+        name: "Setup",
+        command: `[[ -v T3CODE_WORKTREE_PATH || -v T3CODE_PROJECT_ROOT ]] || touch set-up`,
+        icon: "configure" as const,
+        runOnWorktreeCreate: true,
+      };
+      const other = { ...setup, id: "test", command: "touch wrong", runOnWorktreeCreate: false };
+
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        yield* T4Jobs.connectSessionBoxes(mgr).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                getThreadShell: () => given.thread ?? Effect.succeed({ projectId: "p-1" }),
+                hasUnsettledCheckpointCapture: () => Effect.succeed(false),
+              } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+              Layer.succeed(ProjectService.ProjectService, {
+                getById: () => given.project ?? Effect.succeedSome({ id: "p-1", scripts: [] }),
+              } as unknown as ProjectService.ProjectService["Service"]),
+              ServerSettings.layerTest({
+                defaultProjectScripts: [other, ...(given.scripts ?? [setup])],
+              }),
+              Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, {
+                releaseIdleOnBox: () => Effect.void,
+              } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+              Layer.succeed(
+                ProjectionStore.ProjectionStoreV2,
+                {} as unknown as ProjectionStore.ProjectionStoreV2["Service"],
+              ),
+            ),
+          ),
+        );
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const worktreePath = "/t3/worktrees/rebuilt";
+        yield* store.upsertBox(
+          makeBoxRow({
+            boxId: "box-rebuilt",
+            threadId: "t-rebuilt",
+            worktreePath,
+            state: "hibernated",
+            hibernatedAt: nowIso,
+            snapshotPath,
+            snapshotSha256: NodeCrypto.createHash("sha256").update("saved copy").digest("hex"),
+            snapshotCreatedAt: nowIso,
+            lastActiveAt: nowIso,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }),
+        );
+        const setups = () =>
+          agent.state.spawns
+            .filter(({ args }) => args.some((arg) => arg.includes("T3CODE_WORKTREE_PATH")))
+            .map(({ command, args, cwd, cgroup }) => ({ command, args, cwd, cgroup }));
+        const ran = {
+          command: "bash",
+          args: [
+            "-c",
+            `unset T3CODE_WORKTREE_PATH T3CODE_PROJECT_ROOT; ${
+              given.runs === "project"
+                ? setup.command
+                : "if [ -x /defaults/bin/t4-setup-worktree ]; then /defaults/bin/t4-setup-worktree; fi"
+            }`,
+          ],
+          cwd: worktreePath,
+          cgroup: "work",
+        };
+
+        expect((yield* mgr.ensureBoxReady("box-rebuilt")).box.state).toBe("running");
+        expect(agent.state.bootstraps[0]?.snapshotB64).toBeDefined();
+        expect(setups()).toEqual([ran]);
+        expect(NodeFS.readdirSync(NodePath.join(f.tmp, "agent-rebuilt", worktreePath))).toEqual(
+          given.runs === "project" ? ["set-up"] : [],
+        );
+
+        expect(yield* mgr.stopBox("box-rebuilt", { force: true })).toEqual({ ok: true });
+        expect((yield* mgr.ensureBoxReady("box-rebuilt")).box.state).toBe("running");
+        expect(f.awsCalls.map(({ op }) => op).filter((op) => op !== "describe")).toEqual([
+          "launch",
+          "stop",
+          "start",
+        ]);
+        expect(setups()).toEqual([ran]);
+      }).pipe(Effect.provide(buildManagerLayer(f, { config: { previewProxyUrl: null } })));
+    }),
+  );
+
   it.effect(
     "migrateLocalThread enforces activity guards, size caps, main-repo protection, rollback on wake/HEAD failure, post-hydrate setup, and local retirement",
     () =>
@@ -4968,7 +5097,7 @@ if (op === "launch") {
             expect(
               liveAgent.state.spawns.some(
                 (s) =>
-                  s.command === "sh" &&
+                  s.command === "bash" &&
                   s.cwd === NodePath.resolve(wtMain) &&
                   s.args.some((a) => a.includes("/defaults/bin/t4-setup-worktree")),
               ),

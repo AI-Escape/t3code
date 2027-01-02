@@ -754,6 +754,8 @@ const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
 const MAX_PERSISTED_STAGED_REQUEST_SECRETS = 200;
 const REQUEST_SECRET_FILE_RE = /^[0-9a-f]{32}$/;
 const DEFAULT_REMOTE_SECRETS_DIR = "/run/t4-secrets";
+const PLAIN_WORKTREE_SETUP =
+  "if [ -x /defaults/bin/t4-setup-worktree ]; then /defaults/bin/t4-setup-worktree; fi";
 const REQUEST_SECRETS_SUBDIR = "request-secrets";
 const MAX_IN_MEMORY_STAGED_UPLOAD_CACHE = 2_000;
 const ARTIFACT_DIVERGENCE_MTIME_TOLERANCE_MS = 1_000;
@@ -3787,6 +3789,10 @@ export class T4SessionBoxManager extends Context.Service<
     readonly setConversationReader: (
       fn: (threadId: string) => Effect.Effect<SessionBoxConversation | null>,
     ) => void;
+    /** Reads what a thread's project runs in a new worktree, or null for none (AI-940). */
+    readonly setSetupCommandReader: (
+      fn: (threadId: string) => Effect.Effect<string | null>,
+    ) => void;
     readonly updateCachedGitStatus: (boxId: string, statusJson: string) => Effect.Effect<void>;
     readonly getCachedGitStatus: (worktreePath: string) => Effect.Effect<string | null>;
     /** Acquires an active-process refcount token so reaper never stops the box mid-operation. */
@@ -4992,6 +4998,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         return provider === null ? [] : [{ provider, nativeSessionId, antigravityProfileDir }];
       });
   });
+
+  let readSetupCommand: (threadId: string) => Effect.Effect<string | null> = () =>
+    Effect.succeed(null);
+  const setSetupCommandReader: T4SessionBoxManager["Service"]["setSetupCommandReader"] = (fn) => {
+    readSetupCommand = fn;
+  };
 
   const acquireActiveRefSync = (boxId: string): (() => void) => {
     activeRefCounts.set(boxId, (activeRefCounts.get(boxId) ?? 0) + 1);
@@ -11192,15 +11204,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   includeArtifactsBundle,
                 });
                 if (hydrateSnapshot) {
-                  // Restore gitignored worktree setup (CLAUDE.local.md, AGENTS.override.md,
-                  // .claude/skills/, .agents/skills/, and loopback alias) on every snapshot hydrate.
+                  // A saved copy holds nothing git ignores, so set the worktree up like a new one
+                  // (AI-940). In bash, like the terminal of a new worktree.
+                  const setupCommand =
+                    (yield* readSetupCommand(updated.threadId)) ?? PLAIN_WORKTREE_SETUP;
                   yield* Effect.tryPromise({
                     try: () =>
                       runRemoteCommand(built, {
-                        command: "sh",
+                        command: "bash",
                         args: [
                           "-c",
-                          "unset T3CODE_WORKTREE_PATH T3CODE_PROJECT_ROOT; if [ -x /defaults/bin/t4-setup-worktree ]; then /defaults/bin/t4-setup-worktree; fi",
+                          `unset T3CODE_WORKTREE_PATH T3CODE_PROJECT_ROOT; ${setupCommand}`,
                         ],
                         cwd: updated.worktreePath,
                         cgroup: "work",
@@ -11216,19 +11230,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   }).pipe(
                     Effect.tap((setupRes) =>
                       setupRes.code !== 0
-                        ? Effect.logWarning(
-                            "t4 session box post-hydrate t4-setup-worktree exited non-zero",
-                            {
-                              boxId: updated.boxId,
-                              worktreePath: updated.worktreePath,
-                              exitCode: setupRes.code,
-                              stderr: setupRes.stderr.slice(0, 500),
-                            },
-                          )
+                        ? Effect.logWarning("t4 session box post-hydrate setup exited non-zero", {
+                            boxId: updated.boxId,
+                            worktreePath: updated.worktreePath,
+                            exitCode: setupRes.code,
+                            stderr: setupRes.stderr.slice(0, 500),
+                          })
                         : Effect.void,
                     ),
                     Effect.tapError((cause) =>
-                      Effect.logWarning("t4 session box post-hydrate t4-setup-worktree failed", {
+                      Effect.logWarning("t4 session box post-hydrate setup failed", {
                         boxId: updated.boxId,
                         worktreePath: updated.worktreePath,
                         cause,
@@ -15099,6 +15110,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     setThreadActivityChecker,
     setIdleAgentCloser,
     setConversationReader,
+    setSetupCommandReader,
     updateCachedGitStatus,
     getCachedGitStatus,
     withActiveRef,

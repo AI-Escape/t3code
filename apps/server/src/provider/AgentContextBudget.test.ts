@@ -1,7 +1,18 @@
+// oxlint-disable effecttsgo/node-builtin-import -- t4 fork: a mock box's own disk.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { expect, it, vi } from "@effect/vitest";
+import {
+  CommandId,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -41,6 +52,7 @@ import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
 } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as PendingSettleScripts from "../orchestration-v2/PendingSettleScripts.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
@@ -72,6 +84,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
@@ -107,6 +120,12 @@ import { T4Ledger } from "../t4/T4Ledger.ts";
 import { T4ReplyWatch } from "../t4/T4ReplyWatch.ts";
 import { T4RunWatch } from "../t4/T4RunWatch.ts";
 import { T4Store } from "../t4/T4Store.ts";
+// t4 fork: a Session Box for the runtime layer's own test.
+import * as T4 from "../t4/layer.ts";
+import { startMockSessionAgent } from "../t4/remote/SessionBoxMockAgent.testkit.ts";
+import { ensureSessionBoxKeyPair } from "../t4/remote/sessionBoxConfig.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as T4SessionBoxStore from "../t4/remote/T4SessionBoxStore.ts";
 import { buildCodexAdditionalContext } from "./CodexDeveloperInstructions.ts";
 import * as DocumentText from "./DocumentText.ts";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -461,3 +480,123 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
     }),
   );
 });
+
+// t4 fork (AI-940): here because this file already builds the server's own runtime layer. Nothing
+// else would notice a runtime that leaves its Session Boxes without the project's setup script.
+it.effect("the server's runtime tells its Session Boxes the project's setup script", () =>
+  Effect.gen(function* () {
+    const home = yield* Effect.acquireRelease(
+      Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-runtime-box-"))),
+      (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+    );
+    const { publicKey } = ensureSessionBoxKeyPair(NodePath.join(home, "box.pem"));
+    const agent = yield* Effect.acquireRelease(
+      Effect.promise(() =>
+        startMockSessionAgent({
+          boxId: "box-runtime",
+          client: "test",
+          publicKey,
+          fsRoot: NodePath.join(home, "box"),
+        }),
+      ),
+      (started) => Effect.promise(() => started.close()),
+    );
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        for (const [name, value] of Object.entries({
+          HOME: home,
+          T4_CLIENT: "test",
+          T4_CLIENT_DIR: NodePath.join(home, "client"),
+          T4_DEFAULTS_DIR: NodePath.join(home, "defaults"),
+          T4_SESSION_BOX_ED25519_KEY: NodePath.join(home, "box.pem"),
+          T4_SESSION_BOX_MOCK_ENDPOINT: agent.url,
+          T4_SESSION_BOX_PROJECTS: "*",
+        })) {
+          vi.stubEnv(name, value);
+        }
+      }),
+      () => Effect.sync(() => vi.unstubAllEnvs()),
+    );
+
+    yield* Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+      const boxes = yield* T4SessionBoxManager.T4SessionBoxManager;
+      const projectId = ProjectId.make("project-box");
+      const threadId = ThreadId.make("thread-box");
+      yield* projects.create({
+        commandId: CommandId.make("create-project"),
+        projectId,
+        title: "Box",
+        workspaceRoot: home,
+        scripts: [
+          {
+            id: "setup",
+            name: "Setup",
+            command: "echo the project's own",
+            icon: "configure",
+            runOnWorktreeCreate: true,
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-thread"),
+        threadId,
+        projectId,
+        title: "Box",
+        modelSelection: { instanceId: ProviderInstanceId.make("claude"), model: "claude-opus-5-6" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const snapshotPath = NodePath.join(home, "saved.tar.zst");
+      NodeFS.writeFileSync(snapshotPath, "saved copy");
+      const at = DateTime.formatIso(yield* DateTime.now);
+      yield* store.upsertBox({
+        boxId: "box-runtime",
+        threadId,
+        projectId,
+        worktreePath: "/t3/worktrees/box",
+        branch: null,
+        instanceId: null,
+        privateIp: null,
+        directEndpoint: null,
+        az: null,
+        instanceType: null,
+        pricingMode: "on-demand",
+        state: "hibernated",
+        lastActiveAt: at,
+        stoppedAt: at,
+        hibernatedAt: at,
+        terminatedAt: null,
+        snapshotPath,
+        // Of "saved copy".
+        snapshotSha256: "bde37ef1f26b31a3f49579a38b1bf287041ee046b3b8a4f8b6c31f2918ff5d02",
+        snapshotCreatedAt: at,
+        cachedGitStatusJson: null,
+        preferredPortLo: null,
+        error: null,
+        createdAt: at,
+        updatedAt: at,
+      });
+
+      yield* boxes.ensureBoxReady("box-runtime");
+      expect(agent.state.spawns.map(({ args }) => args.at(-1))).toContain(
+        "unset T3CODE_WORKTREE_PATH T3CODE_PROJECT_ROOT; echo the project's own",
+      );
+    }).pipe(
+      // Layers memoize by reference, so these are the boxes the runtime itself connected.
+      Effect.provide(
+        layerRuntime.pipe(
+          Layer.provideMerge(T4.layerSessionBoxes),
+          Layer.provide(layerVcsStatusAndTasks),
+        ),
+      ),
+    );
+  }),
+);

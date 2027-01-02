@@ -451,6 +451,17 @@ conversation, so a helper there failed at its next message with "No conversation
   thread goes on in a new one with its history, in the same run, as on this machine. A box that cannot
   answer leaves it to the CLI: a wrong "missing" would throw a conversation away.
 
+## The worktree of a rebuilt Session Box (AI-940)
+
+A saved copy holds commits, changes and untracked files, but nothing git ignores. So the worktree came
+back without its Python environment and without the record of its development database.
+
+- **After a rebuild T3 runs the project's own setup script, as in a new worktree.** A project without
+  one, and a thread that may not run project scripts, get the plain `t4-setup-worktree`. So does a
+  lookup that fails, because setup never keeps a box from starting. A box that only slept runs neither.
+- **A saved copy takes an ignored file only by its full name** (`KEPT_IGNORED_FILES`, here and in the
+  box's agent). A pattern or a size rule would take key files along, and copies stay for 30 days.
+
 ## How T3 stops (AI-834)
 
 A stop waits for every open request, so a wait inside `Effect.uninterruptible` holds the whole server:

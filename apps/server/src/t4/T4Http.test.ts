@@ -3540,6 +3540,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3810,6 +3811,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3881,6 +3883,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -4610,6 +4613,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -4775,6 +4779,7 @@ it.effect.each([
               setThreadActivityChecker: vi.fn(),
               setIdleAgentCloser: vi.fn(),
               setConversationReader: vi.fn(),
+              setSetupCommandReader: vi.fn(),
               spawnNodeChildProcess: vi.fn(),
               openBoxFilesPort: ({ host, port }) =>
                 Effect.sync(() => {

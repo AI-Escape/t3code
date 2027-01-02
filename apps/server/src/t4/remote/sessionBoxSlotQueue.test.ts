@@ -15,6 +15,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { useLauncher } from "../launchProcess.testkit.ts";
 import * as T4Jobs from "../T4Jobs.ts";
 import * as T4Sql from "../T4Sql.ts";
@@ -432,6 +434,11 @@ describe("the queue for a Session Box (AI-844)", () => {
             ProjectionStore.ProjectionStoreV2,
             {} as unknown as ProjectionStore.ProjectionStoreV2["Service"],
           ),
+          Effect.provideService(
+            ProjectService.ProjectService,
+            {} as unknown as ProjectService.ProjectService["Service"],
+          ),
+          Effect.provide(ServerSettings.layerTest()),
         );
         yield* until(() => agents.get("box-agent")!.state.spawns.length > 0);
         yield* world.addBox("box-save", running("box-save", 9));
