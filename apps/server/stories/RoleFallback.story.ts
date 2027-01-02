@@ -220,7 +220,8 @@ const makeWorld = (input: {
     SecureRandom.layerWebCrypto,
     Layer.succeed(ServerSettings.ServerSettingsService, settings),
     only(ProviderRegistry, {
-      getProviders: Effect.map(Clock.currentTimeMillis, (now) =>
+      // Gives way to the other job, as the real one does while it reads a quota.
+      getProviders: Effect.map(Effect.andThen(Effect.yieldNow, Clock.currentTimeMillis), (now) =>
         [
           [SOL, "GPT-6.2-Sol"],
           [OPUS, "Claude Opus 5.6"],
@@ -249,8 +250,11 @@ const makeWorld = (input: {
     return decodeConfig(role!.configJson);
   });
   const look = Story.server(
-    "a minute's look at the models",
-    T4Roles.sweepModels.pipe(Effect.provide(layer)),
+    "a minute's look at the models, by both jobs at once",
+    Effect.all([T4Roles.sweepModels, T4Roles.sweepModels], {
+      concurrency: "unbounded",
+      discard: true,
+    }).pipe(Effect.provide(layer)),
   );
   const story = Story.make({
     name,
@@ -267,7 +271,7 @@ const makeWorld = (input: {
     store,
     story,
     config,
-    /** One pass of the job. */
+    /** One pass of the jobs. */
     look,
     /** `minutes` go by, with a pass each. */
     pass: (minutes: number) =>
@@ -284,15 +288,18 @@ const makeWorld = (input: {
       ),
     saves: (change: Partial<T4Roles.RoleConfig>) =>
       Story.server(
-        "the user saves the role",
+        "the user saves the role while the job looks",
         Effect.gen(function* () {
-          const saved = yield* T4Roles.saveRole({
+          const body = {
             id: "role-1",
             kind: "release-manager",
             title: "Release manager",
             projectId: `project:${name}`,
             enabled: true,
             config: { ...(yield* config), ...change },
+          };
+          const [saved] = yield* Effect.all([T4Roles.saveRole(body), T4Roles.sweepModels], {
+            concurrency: "unbounded",
           });
           assert.notProperty(saved, "error");
         }).pipe(Effect.provide(layer)),
@@ -497,6 +504,22 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
       ),
     );
   });
+
+  it.effect("leaves a stopped role on the model to which the user moved it", () =>
+    withRole("rf-stopped-picked", {}, ({ thread, story, reads, look, pass, runsOn }) =>
+      story(
+        Story.runningTurn(thread, "release what is green"),
+        look,
+        reads(SOL, { until: START + 5 * HOUR }),
+        stops(thread, 5 * HOUR),
+        Story.when(Thread.setModel(thread, NEON)),
+        leaves(thread),
+        pass(2),
+        runsOn(NEON, NEON),
+        Story.runs(thread, ["failed"]),
+      ),
+    ),
+  );
 
   it.effect("does not take the model of a wake that is right only now for a pick (AI-889)", () =>
     withRole("rf-wake", {}, ({ thread, story, reads, look, pass, runsOn, schedules }) => {

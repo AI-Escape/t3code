@@ -33,6 +33,7 @@ import {
   fallbackStatus,
   forgetPlacement,
   ownModelOf,
+  noteModelIsReplaced,
   placeRoles,
   refusedFallbacks,
   RELEASE_MANAGER_KIND,
@@ -519,6 +520,14 @@ const keepModel = Effect.fn("t4.T4Roles.keepModel")(
   Effect.ignoreCause({ log: true }),
 );
 
+const savedRoles = {
+  read: (roleId: string) =>
+    Effect.map(savedRole(roleId), (role) =>
+      role === undefined ? undefined : { ...role.row, ...role.config },
+    ),
+  keepModel,
+};
+
 const briefToTellKey = (roleId: string) => `role-brief-to-tell:${roleId}`;
 
 /** A role as saved now: a tick's own copy is from before its triggers ran, up to minutes ago. */
@@ -657,6 +666,9 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     launchedNewThread = true;
   }
   threadId = row.threadId;
+  if (previous !== undefined && !Equal.equals(before?.model, config.model)) {
+    yield* noteModelIsReplaced(previous).pipe(Effect.ignoreCause({ log: true }));
+  }
   yield* store.upsertRole(row).pipe(roleRowsLock.withPermit);
   if (threadId !== null) {
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
@@ -694,10 +706,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
       yield* store.deleteMeta(triggerKey(id, trigger.id)).pipe(Effect.ignore);
   }
   // AI-930: another model takes effect now, or when the turn ends.
-  yield* placeRoles([{ ...row, ...config }], {
-    isChosen: previous !== undefined && !Equal.equals(before?.model, config.model),
-    keepModel,
-  }).pipe(Effect.ignoreCause({ log: true }));
+  yield* placeRoles([row], savedRoles).pipe(Effect.ignoreCause({ log: true }));
   const saved = (yield* savedRole(id)) ?? { row, config };
   return { role: { ...saved.row, config: saved.config } } as const;
 });
@@ -723,8 +732,8 @@ export const deleteRole = Effect.fn("t4.T4Roles.delete")(function* (id: string) 
   yield* store.deleteMeta(checkInsKey(id)).pipe(Effect.ignore);
   yield* store.deleteMeta(briefToTellKey(id)).pipe(Effect.ignore);
   yield* store.deleteMeta(turnsKey(id)).pipe(Effect.ignore);
-  yield* forgetPlacement(id).pipe(Effect.ignore);
   yield* store.deleteRole(id);
+  yield* forgetPlacement(id).pipe(Effect.ignore);
   yield* syncRoleState;
   return { ok: true } as const;
 });
@@ -1126,8 +1135,8 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
 export const sweepModels = Effect.gen(function* () {
   const roles = yield* runtimes;
   yield* placeRoles(
-    roles.map(({ row, config }) => ({ ...row, ...config })),
-    { isChosen: false, keepModel },
+    roles.map(({ row }) => row),
+    savedRoles,
   );
 }).pipe(Effect.ignoreCause({ log: true }));
 

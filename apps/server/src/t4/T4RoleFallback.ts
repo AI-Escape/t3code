@@ -57,6 +57,9 @@ const OTHER_ACCOUNT_MS = 5 * 60_000;
 /** How long a model is left alone when nobody knows when it has room again. */
 const UNKNOWN_RESET_MS = 60 * 60_000;
 
+/** Stands for the run in `usedUp` of a model to which T3 refused to switch. */
+const REFUSED = "";
+
 /** A model that is left alone until `until`, or for an hour from `at` when that is not known. */
 const UsedUp = Schema.Struct({
   until: Schema.NullOr(Schema.Number),
@@ -169,9 +172,10 @@ const readPlacement = Effect.fnUntraced(function* (roleId: string) {
     : yield* decodePlacement(text).pipe(Effect.orElseSucceed(() => null));
 });
 
+/** Once the role itself is gone, so that no look that is under way writes it again. */
 export const forgetPlacement = Effect.fnUntraced(function* (roleId: string) {
   yield* (yield* T4Store.T4Store).deleteMeta(placementKey(roleId));
-});
+}, blockedStateLock.withPermit);
 
 /** Clients send more options than somebody picked, so only these count. */
 const isSame = (left: ModelSelection, right: ModelSelection): boolean =>
@@ -181,6 +185,30 @@ const isSame = (left: ModelSelection, right: ModelSelection): boolean =>
 
 const isOneOf = (selections: ReadonlyArray<ModelSelection>, selection: ModelSelection) =>
   selections.some((other) => isSame(other, selection));
+
+/** Before another model is saved for a role: what its thread runs on until then is no pick. */
+export const noteModelIsReplaced = Effect.fn("t4.T4RoleFallback.noteModelIsReplaced")(function* (
+  role: Pick<RoleWithModel, "id" | "threadId">,
+) {
+  if (role.threadId === null) return;
+  const store = yield* T4Store.T4Store;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const thread = yield* threads.getThreadShell(ThreadId.make(role.threadId));
+  if (thread === null) return;
+  const current = thread.modelSelection;
+  const saved: Placement = (yield* readPlacement(role.id)) ?? {
+    threadId: thread.id,
+    own: current,
+    placed: [],
+    stop: null,
+    usedUp: {},
+    away: null,
+    resume: null,
+  };
+  if (isOneOf(saved.placed, current)) return;
+  const text = yield* encodePlacement({ ...saved, placed: [...saved.placed, current] });
+  yield* store.setMeta(placementKey(role.id), text);
+}, blockedStateLock.withPermit);
 
 /** For Settings: what a role runs on while that is not its own model, and why. */
 export const fallbackStatus = Effect.fn("t4.T4RoleFallback.status")(function* (
@@ -282,21 +310,30 @@ const blockOf = (
   const why = models.offProviders.get(instanceId);
   if (why !== undefined) return { state: "off", why };
   const entry = usedUp[model];
-  return entry === undefined ? null : { state: "used-up", until: entry.until };
+  if (entry === undefined) return null;
+  return entry.runId === REFUSED
+    ? { state: "off", why: "T3 refused it" }
+    : { state: "used-up", until: entry.until };
 };
 
-/** Asks `T4Roles` to make what somebody picked on the thread the role's own model. */
-type KeepModel<R> = (role: RoleWithModel, picked: ModelSelection) => Effect.Effect<void, never, R>;
+/** The roles as `T4Roles` saves them. */
+interface SavedRoles<E, R> {
+  readonly read: (roleId: string) => Effect.Effect<RoleWithModel | undefined, E, R>;
+  /** Makes what somebody picked on the role's thread its own model. */
+  readonly keepModel: (
+    role: RoleWithModel,
+    picked: ModelSelection,
+  ) => Effect.Effect<void, never, R>;
+}
 
-const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <R>(input: {
-  readonly role: RoleWithModel & { readonly threadId: string };
-  readonly allRoles: Fallbacks;
-  readonly models: RmModels;
-  readonly isWaking: boolean;
-  readonly isChosen: boolean;
-  readonly keepModel: KeepModel<R>;
-}) {
-  const { role, models } = input;
+const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
+  roleId: string,
+  models: RmModels,
+  savedRoles: SavedRoles<E, R>,
+) {
+  // Two jobs and a save can look at once: an older copy would undo what the one before kept.
+  const role = yield* savedRoles.read(roleId);
+  if (role === undefined || role.threadId === null) return;
   const store = yield* T4Store.T4Store;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const now = yield* Clock.currentTimeMillis;
@@ -309,13 +346,13 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <R>(input: 
   // A model saved in Settings since is newer than the thread's, and a new thread starts on any.
   const isMoved =
     saved === null
-      ? !input.isChosen && !isSame(current, configured)
+      ? !isSame(current, configured)
       : saved.threadId === thread.id &&
         isSame(saved.own, configured) &&
         !isOneOf(saved.placed, current);
   const isPicked = isMoved && !(yield* isOnWakeModel(thread));
   const own = isPicked ? current : configured;
-  if (!isSame(own, configured)) yield* input.keepModel(role, own);
+  if (!isSame(own, configured)) yield* savedRoles.keepModel(role, own);
 
   const isLimitStop = thread.status === "failed" && thread.lastErrorClass === "usage_limit";
   const stoppedRunId = isLimitStop ? thread.latestRunId : null;
@@ -365,7 +402,7 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <R>(input: 
 
   const order = [
     own,
-    ...(role.fallbacks ?? input.allRoles).flatMap(({ model, effort }) => {
+    ...(role.fallbacks ?? (yield* allRolesFallbacks)).flatMap(({ model, effort }) => {
       const entry = model === own.model ? undefined : entryOf(models, model);
       const selection = entry === undefined ? null : withEffort(entry, effort);
       return selection === null ? [] : [selection];
@@ -397,14 +434,15 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <R>(input: 
 
   const target = order.find((selection) => blockOf(models, usedUp, selection) === null);
   const isThere = target !== undefined && isSame(target, current);
+  if (target === undefined || (isThere && resume === null)) return yield* save(current);
   const isHeld =
     !role.enabled ||
-    input.isWaking ||
     isRetired(thread) ||
     isSnoozed(thread, now) ||
     isSessionBoxThreadActive(thread) ||
-    (yield* threads.hasUnsettledCheckpointCapture(thread.id));
-  if (target === undefined || isHeld || (isThere && resume === null)) return yield* save(current);
+    (yield* threads.hasUnsettledCheckpointCapture(thread.id)) ||
+    (yield* threadsWithTimedWake).has(thread.id);
+  if (isHeld) return yield* save(current);
   const block = blockOf(models, usedUp, current);
   const isSoonBack =
     block?.state === "used-up" &&
@@ -447,7 +485,7 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <R>(input: 
         current,
         refused.reason === null
           ? {}
-          : { usedUp: { ...usedUp, [target.model]: { until: null, at: now, runId: "" } } },
+          : { usedUp: { ...usedUp, [target.model]: { until: null, at: now, runId: REFUSED } } },
       );
     }
     yield* Effect.logInfo("t4: role moved to another model", {
@@ -486,31 +524,14 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <R>(input: 
  * Puts each role's thread on the first of its models that has room: one that stopped goes on there
  * with everything that waits for it, an idle one runs its next turn there.
  */
-export const placeRoles = Effect.fn("t4.T4RoleFallback.placeRoles")(function* <R>(
-  roles: ReadonlyArray<RoleWithModel>,
-  options: {
-    /** The user just saved another model for them: what their threads run on is then no pick. */
-    readonly isChosen: boolean;
-    readonly keepModel: KeepModel<R>;
-  },
+export const placeRoles = Effect.fn("t4.T4RoleFallback.placeRoles")(function* <E, R>(
+  roles: ReadonlyArray<Pick<RoleWithModel, "id" | "projectId">>,
+  savedRoles: SavedRoles<E, R>,
 ) {
-  const allRoles = yield* allRolesFallbacks;
-  const waking = yield* threadsWithTimedWake;
-  for (const role of roles) {
-    const { threadId } = role;
-    if (threadId === null) continue;
-    const models = yield* loadRmModels({
-      projectId: ProjectId.make(role.projectId),
-      current: "",
-    });
+  for (const { id, projectId } of roles) {
+    const models = yield* loadRmModels({ projectId: ProjectId.make(projectId), current: "" });
     // Before the providers are known, nothing tells where to go.
     if (models.all.length === 0) continue;
-    yield* placeRole({
-      ...options,
-      role: { ...role, threadId },
-      allRoles,
-      models,
-      isWaking: waking.has(threadId),
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* placeRole(id, models, savedRoles).pipe(Effect.ignoreCause({ log: true }));
   }
 });
