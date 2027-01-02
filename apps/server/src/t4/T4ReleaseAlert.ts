@@ -450,8 +450,9 @@ export const reconcileReleaseManager = Effect.fn("t4.T4ReleaseAlert.reconcile")(
       threads,
       thread: rm,
       stored: existing,
-      // Asked again hours later, it is a new question.
-      state: { ...existing, openedAt: null },
+      // Asked again hours later, it is a new question. What a failed resume left unsent are the
+      // same notes, which go along here.
+      state: { ...existing, openedAt: null, outgoing: null },
       answerKey: `${existing.requestId}:timed`,
       now,
     });
@@ -480,7 +481,10 @@ export const reconcileReleaseManager = Effect.fn("t4.T4ReleaseAlert.reconcile")(
   const stoppage = stoppageOf(rm, existing, now);
   let next: BlockedReleaseManagerState = {
     ...stoppage,
-    ...(stoppage.runId !== null && stoppage.runId === rm.latestRunId ? {} : stoppedOn(rm)),
+    // Until a switch picked for later, what stopped stays what it was picked for.
+    ...(stoppage.timed !== null || (stoppage.runId !== null && stoppage.runId === rm.latestRunId)
+      ? {}
+      : stoppedOn(rm)),
     ...stopReason,
     errorSnippet: stopReason.errorSnippet ?? stoppage.errorSnippet,
   };

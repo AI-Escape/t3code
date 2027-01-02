@@ -1357,6 +1357,20 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         expect(yield* card).toBeUndefined();
         expect([h.switches, h.delivered]).toEqual([[], []]);
 
+        // T3's own resume failed to send: the note is not read a second time after the switch.
+        h.broken.deliver = true;
+        const resumed = yield* Effect.gen(function* () {
+          return yield* T4ReleaseAlert.resumeWithHeldNotes({
+            store: yield* T4Store.T4Store,
+            delivery: yield* T4Delivery.T4Delivery,
+            threads: yield* ThreadManagementService,
+            threadId: h.getRm().id,
+            now: AT - MIN,
+          });
+        }).pipe(Effect.provide(h.baseLayer), Effect.option);
+        expect(resumed).toEqual(Option.none());
+        h.broken.deliver = false;
+
         // A message from another thread started a run that failed on the same limit.
         h.setRm({
           status: "running",
@@ -1381,6 +1395,28 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
           ),
         ]);
         expect(yield* card).toBeUndefined();
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect("keeps the effort when the user sets the same model by hand before that", () =>
+      Effect.gen(function* () {
+        const { h, sweep, answer } = yield* waiting();
+        yield* answer(PICK);
+        const byHand = { ...FABLE, options: [{ id: "effort", value: "medium" }] };
+        h.setRm({
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          modelSelection: { ...byHand, instanceId: ProviderInstanceId.make("claudeAgent") },
+          latestRunId: "run:by-hand" as never,
+        });
+        yield* TestClock.adjust(2 * MIN);
+        yield* sweep;
+        expect(h.delivered).toEqual([]);
+        yield* TestClock.setTime(DUE);
+        yield* sweep;
+        expect(h.switches.at(-1)?.modelSelection).toEqual(byHand);
+        expect(h.delivered.map(({ text }) => text)).toEqual([
+          expect.stringMatching(/^You were switched to Fable 5\.2, medium because Opus 5\.6 hit /),
+        ]);
       }).pipe(Effect.provide(TestClock.layer())),
     );
 
