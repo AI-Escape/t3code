@@ -1,11 +1,17 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { afterEach, assert, describe, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  type ServerProvider,
   MessageId,
   ProjectId,
   ProviderInstanceId,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -14,11 +20,15 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as HttpRouter from "effect/http/HttpRouter";
+
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
@@ -29,6 +39,7 @@ import {
 } from "./T4Config.ts";
 import { T4Delivery, T4DeliveryError, type T4DeliverInput } from "./T4Delivery.ts";
 import { roleOf } from "./T4Facts.ts";
+import * as T4Http from "./T4Http.ts";
 import {
   briefUpdatedMessage,
   checkInMessage,
@@ -43,7 +54,8 @@ import {
   triggerMessage,
 } from "./T4Roles.ts";
 import { activeThreadRoleFor, clearActiveThreadRoles } from "./roleInstructions.ts";
-import { T4Store, type T4RoleRow } from "./T4Store.ts";
+import * as T4Sql from "./T4Sql.ts";
+import { layer as layerT4Store, T4Store, type T4RoleRow } from "./T4Store.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
 import {
   claudeAutoCompactWindowFor,
@@ -68,6 +80,9 @@ const empty = {
 const item = (id: string) => ({ id, title: `issue ${id}`, url: `https://x/${id}` });
 const now = Date.parse("2026-11-23T20:00:00.000Z");
 const decodeConfig = Schema.decodeSync(T4ServerConfigJson);
+const noSchedules = Layer.mock(ScheduledTaskService)({
+  list: () => Effect.succeed({ tasks: [] }),
+});
 
 describe("t4 roles", () => {
   afterEach(() => {
@@ -302,6 +317,7 @@ describe("t4 roles", () => {
             } as never),
         }),
         Layer.mock(ScheduledTaskService)({
+          list: () => Effect.succeed({ tasks: [] }),
           upsert: (input) =>
             Effect.sync(() => {
               upsertedCheckIns.push({ prompt: input.prompt });
@@ -506,6 +522,7 @@ describe("t4 roles", () => {
         };
 
         const layer = Layer.mergeAll(
+          noSchedules,
           Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
           Layer.mock(T4Store)({
             roles: () => Effect.succeed([roleRow]),
@@ -657,6 +674,7 @@ describe("t4 roles", () => {
       };
 
       const layer = Layer.mergeAll(
+        noSchedules,
         Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
         Layer.mock(T4Store)({
           roles: () => Effect.succeed([roleRow]),
@@ -774,6 +792,7 @@ describe("t4 roles", () => {
         JSON.parse(rows.find((r) => r.projectId === projectId)!.configJson).triggers[0]
           .everyMinutes;
       const layer = Layer.mergeAll(
+        noSchedules,
         Layer.succeed(T4ServerConfig, defaultT4ServerConfig),
         Layer.mock(T4Store)({
           roles: () => Effect.sync(() => [...rows]),
@@ -1047,6 +1066,7 @@ describe("t4 roles", () => {
         const compactOf = (projectId: string) =>
           JSON.parse(rows.find((r) => r.projectId === projectId)!.configJson).compactAtTokens;
         const layer = Layer.mergeAll(
+          noSchedules,
           Layer.succeed(T4ServerConfig, {
             ...defaultT4ServerConfig,
             releaseManagerCompactAtTokens: 300_000,
@@ -1098,5 +1118,149 @@ describe("t4 roles", () => {
           layer,
         );
       }),
+  );
+
+  it.effect("serves and saves fallbacks for one role and for all of them (AI-930)", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("proj-1");
+      const choice = (model: string, effort = "high") => ({ model, effort });
+      const fromFile = [choice("claude-opus-5-6")];
+      const model = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-sol" };
+      const provider = (driver: string, optionId: string, slugs: ReadonlyArray<string>) =>
+        ({
+          instanceId: driver,
+          driver,
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          models: slugs.map((slug) => ({
+            slug,
+            name: slug,
+            capabilities: {
+              optionDescriptors: [
+                { type: "select", id: optionId, options: ["low", "high"].map((id) => ({ id })) },
+              ],
+            },
+          })),
+        }) as unknown as ServerProvider;
+      const providers = [
+        provider("claudeAgent", "effort", ["claude-opus-5-6", "claude-fable-5-2"]),
+        provider("codex", "reasoningEffort", ["gpt-6.2-sol", "gpt-6.3-astra"]),
+        provider("antigravity", "thought_level", ["gemini-4-neon"]),
+      ];
+      const layer = Layer.mergeAll(
+        SecureRandom.layerWebCrypto,
+        noSchedules,
+        layerT4Store.pipe(Layer.provide(T4Sql.layerMemory), Layer.provide(NodeCrypto.layer)),
+        Layer.succeed(T4ServerConfig, {
+          ...defaultT4ServerConfig,
+          ...resolveT4ServerConfig(decodeConfig({ roleFallbacks: fromFile })),
+          releaseManagerModel: model,
+        }),
+        Layer.mock(EnvironmentAuth)({
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("dashboard"),
+              subject: "dashboard",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        }),
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
+        Layer.mock(ProjectService)({
+          getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/x" } as never),
+        }),
+        Layer.mock(ThreadManagementService)({
+          getShellSnapshot: () => Effect.succeed({ threads: [] } as never),
+        }),
+        Layer.mock(ThreadLaunchService)({}),
+        Layer.mock(T4Delivery)({}),
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const services = yield* Layer.build(layer);
+      const call = (path: string, body?: unknown) =>
+        Effect.promise(async () => {
+          const response = await handler(
+            new Request(`http://t4.local/api/t4/roles${path}`, {
+              method: body === undefined ? "GET" : "POST",
+              headers: { authorization: "Bearer fixture", "content-type": "application/json" },
+              ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          return { status: response.status, body: (await response.json()) as any };
+        });
+      const role = (fallbacks?: unknown, id?: string) => ({
+        ...(id === undefined ? {} : { id }),
+        kind: "sentry-watch",
+        title: "Sentry watch",
+        projectId,
+        enabled: false,
+        config: {
+          brief: "",
+          model,
+          compactAtTokens: null,
+          checkIns: [],
+          triggers: [],
+          quietHours: null,
+          maxTriggerTurnsPerDay: 5,
+          ...(fallbacks === undefined ? {} : { fallbacks }),
+        },
+      });
+
+      // The file's list counts until one is saved, and an empty one is a choice too.
+      const first = yield* call("");
+      assert.deepEqual(first.body.fallbacks, fromFile);
+      assert.deepEqual(first.body.releaseManager.model, model);
+      const both = [choice("claude-opus-5-6", "low"), choice("gemini-4-neon")];
+      assert.deepEqual(yield* call("/fallbacks", { fallbacks: both }), {
+        status: 200,
+        body: { ok: true, fallbacks: both },
+      });
+      assert.deepEqual((yield* call("")).body.fallbacks, both);
+      yield* call("/fallbacks", { fallbacks: [] });
+      assert.deepEqual((yield* call("")).body.fallbacks, []);
+
+      const own = [choice("gpt-6.2-sol"), choice("gemini-4-neon")];
+      const made = yield* call("", role());
+      assert.equal(made.status, 200, JSON.stringify(made.body));
+      const { id } = made.body.role;
+      const saved = Effect.map(call(""), ({ body }) => body.roles[0]);
+      assert.isNull((yield* saved).status.fallback);
+      // `t4-role` and an older dashboard tab send none: what is stored stays, also when that is none.
+      const withoutList = role(undefined, id);
+      assert.deepEqual((yield* call("", withoutList)).body.role.config, withoutList.config);
+      assert.deepEqual((yield* saved).config, withoutList.config);
+      for (const fallbacks of [own, [], null]) {
+        const config = { ...withoutList.config, fallbacks };
+        for (const sent of [role(fallbacks, id), withoutList]) {
+          assert.deepEqual((yield* call("", sent)).body.role.config, config);
+          assert.deepEqual((yield* saved).config, config);
+        }
+      }
+
+      for (const [fallbacks, error] of [
+        [[...both, ...own], /at most 3/],
+        [[both[0], choice("claude-opus-5-6")], /only once/],
+        [[choice("gpt-1")], /does not know the model "gpt-1"/],
+        [[choice("gemini-4-neon", "max")], /no effort "max"/],
+      ] as const) {
+        for (const refused of [
+          yield* call("/fallbacks", { fallbacks }),
+          yield* call("", role(fallbacks, id)),
+        ]) {
+          assert.equal(refused.status, 400);
+          assert.match(refused.body.error, error);
+        }
+      }
+      assert.isNull((yield* saved).config.fallbacks);
+
+      // A list keeps the entry of a provider that was turned off since and lists no models now.
+      yield* call("", role(own, id));
+      providers.splice(1, 1);
+      assert.equal((yield* call("", role([own[0]], id))).status, 200);
+    }),
   );
 });

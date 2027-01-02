@@ -15,6 +15,7 @@ import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -25,9 +26,19 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
-import { clientDefaultModelSelection } from "./T4DefaultModel.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
+import {
+  allRolesFallbacks,
+  fallbackStatus,
+  forgetPlacement,
+  ownModelOf,
+  noteModelIsReplaced,
+  placeRoles,
+  refusedFallbacks,
+  RELEASE_MANAGER_KIND,
+  type RoleWithModel,
+} from "./T4RoleFallback.ts";
 import * as T4Store from "./T4Store.ts";
 import { isTransientNetworkError } from "./transientNetwork.ts";
 import { roleOf } from "./T4Facts.ts";
@@ -62,6 +73,11 @@ const QuietHours = Schema.Struct({ start: Schema.String, end: Schema.String });
 export const RoleConfig = Schema.Struct({
   brief: Schema.String,
   model: Schema.NullOr(ModelSelection),
+  /**
+   * AI-930: what it runs on, in order, while `model` has no room. Null or absent: the All roles
+   * list; empty: nothing.
+   */
+  fallbacks: Schema.optional(Schema.NullOr(Schema.Array(T4Config.RoleFallback))),
   compactAtTokens: Schema.NullOr(Schema.Number),
   checkIns: Schema.Array(CheckIn),
   triggers: Schema.Array(Trigger),
@@ -133,8 +149,6 @@ const TRANSIENT_BACKOFF_AFTER = 3;
 const TRANSIENT_BACKOFF_MINUTES = 15;
 const PROBE_TIMEOUT = "60 seconds";
 const RM_COMPACT_KEY = "rm-compact-at";
-/** A project's release manager is a standing role of this kind (made by `ensureReleaseManagerRoles`). */
-const RELEASE_MANAGER_KIND = "release-manager";
 const rmRoleId = (projectId: string) => `role-rm-${projectId}`;
 /**
  * Every 15 minutes (5 until AI-544): release managers ride their own deploys, so this is a safety
@@ -376,6 +390,8 @@ export const listRoles = Effect.fn("t4.T4Roles.list")(function* () {
   const rows = yield* store.roles();
   const now = yield* Clock.currentTimeMillis;
   const { tasks } = yield* scheduled.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] })));
+  const fallbacks = yield* allRolesFallbacks;
+  const { releaseManagerModel } = yield* T4Config.T4ServerConfig;
   const roles = [];
   for (const row of rows) {
     const config = yield* configOf(row);
@@ -420,10 +436,15 @@ export const listRoles = Effect.fn("t4.T4Roles.list")(function* () {
         }),
         triggers: triggerStatus,
         triggerTurnsToday: yield* turnsToday(store, row.id, now),
+        fallback: yield* fallbackStatus({ ...row, ...config }, shell),
       },
     });
   }
-  return { roles, releaseManager: yield* rmCompaction };
+  return {
+    roles,
+    fallbacks,
+    releaseManager: { ...(yield* rmCompaction), model: releaseManagerModel },
+  };
 });
 
 const pinCommand = (type: "thread.pin" | "thread.unpin", threadId: string, uuid: string) => ({
@@ -478,6 +499,34 @@ const syncCheckIns = Effect.fn("t4.T4Roles.syncCheckIns")(function* (
 
 // The minute sweep rewrites whole release-manager rows; it must not put back a config just saved.
 const roleRowsLock = Semaphore.makeUnsafe(1);
+
+/** What somebody picked on a role's thread is its own model from now on, unless Settings has a newer one. */
+const keepModel = Effect.fn("t4.T4Roles.keepModel")(
+  function* (role: RoleWithModel, picked: ModelSelection) {
+    const store = yield* T4Store.T4Store;
+    const saved = yield* savedRole(role.id);
+    if (saved === undefined || !Equal.equals(saved.config.model, role.model)) return;
+    const configJson = yield* encodeConfig({ ...saved.config, model: picked });
+    const now = yield* Clock.currentTimeMillis;
+    yield* store.upsertRole({ ...saved.row, configJson, updatedAt: iso(now) });
+    yield* Effect.logInfo("t4: a model picked by hand is the role's own now", {
+      roleId: role.id,
+      kind: role.kind,
+      from: saved.config.model,
+      to: picked,
+    });
+  },
+  roleRowsLock.withPermit,
+  Effect.ignoreCause({ log: true }),
+);
+
+const savedRoles = {
+  read: (roleId: string) =>
+    Effect.map(savedRole(roleId), (role) =>
+      role === undefined ? undefined : { ...role.row, ...role.config },
+    ),
+  keepModel,
+};
 
 const briefToTellKey = (roleId: string) => `role-brief-to-tell:${roleId}`;
 
@@ -546,12 +595,21 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
       error: "a project's release manager role is made with its release manager - edit that one",
     } as const;
   }
-  const serverConfig = yield* T4Config.T4ServerConfig;
-  const modelSelection =
-    input.config.model ??
-    (isRm ? serverConfig.releaseManagerModel : null) ??
-    (yield* clientDefaultModelSelection(project.id));
-  if (modelSelection === undefined || modelSelection === null) {
+  const before = previous === undefined ? undefined : yield* configOf(previous);
+  // An older dashboard tab does not send the list. Where there is none yet, none is added either:
+  // `t4-role` compares the answer with what it sent.
+  const config: RoleConfig =
+    input.config.fallbacks === undefined && before?.fallbacks !== undefined
+      ? { ...input.config, fallbacks: before.fallbacks }
+      : input.config;
+  const refused = yield* refusedFallbacks(config.fallbacks ?? [], before?.fallbacks ?? []);
+  if (refused !== null) return { error: refused } as const;
+  const modelSelection = yield* ownModelOf({
+    kind: isRm ? RELEASE_MANAGER_KIND : input.kind,
+    model: config.model,
+    projectId: project.id,
+  });
+  if (modelSelection === undefined) {
     return { error: "this client has no default model set - choose a model" } as const;
   }
   const id = previous?.id ?? `role-${yield* crypto.uuidV4().pipe(Effect.orDie)}`;
@@ -571,7 +629,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     projectId: isRm ? previous!.projectId : project.id,
     threadId: isRm ? previous!.threadId : threadId,
     enabled: isRm ? true : input.enabled,
-    configJson: yield* encodeConfig(input.config).pipe(Effect.orDie),
+    configJson: yield* encodeConfig(config).pipe(Effect.orDie),
     createdAt: previous?.createdAt ?? iso(now),
     updatedAt: iso(now),
   };
@@ -583,7 +641,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
       id: row.id,
       kind: row.kind,
       title: row.title,
-      brief: input.config.brief,
+      brief: config.brief,
     });
     const launched = yield* launches
       .launch({
@@ -597,7 +655,7 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
         workspaceStrategy: { type: "root" },
         initialMessage: {
           messageId: MessageId.make(`t4:role:${uuid}`),
-          text: roleIntro(row, input.config),
+          text: roleIntro(row, config),
           attachments: [],
         },
         createdBy: "user",
@@ -609,6 +667,9 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
     launchedNewThread = true;
   }
   threadId = row.threadId;
+  if (previous !== undefined && !Equal.equals(before?.model, config.model)) {
+    yield* noteModelIsReplaced(previous).pipe(Effect.ignoreCause({ log: true }));
+  }
   yield* store.upsertRole(row).pipe(roleRowsLock.withPermit);
   if (threadId !== null) {
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
@@ -626,27 +687,29 @@ export const saveRole = Effect.fn("t4.T4Roles.save")(function* (input: SaveRoleB
         .pipe(Effect.ignore);
     }
   }
-  yield* syncCheckIns(row, input.config, modelSelection);
+  yield* syncCheckIns(row, config, modelSelection);
   yield* syncRoleState;
-  const before = previous === undefined ? undefined : yield* configOf(previous);
   // AI-241: deliver brief edits to an existing enabled role thread so they take effect immediately.
   if (
     !launchedNewThread &&
     row.enabled &&
     threadId !== null &&
     before !== undefined &&
-    before.brief.trim() !== input.config.brief.trim()
+    before.brief.trim() !== config.brief.trim()
   ) {
     yield* store.setMeta(briefToTellKey(id), row.updatedAt);
     yield* tellBrief(id).pipe(Effect.ignoreCause({ log: true }));
   }
   // Trigger states of triggers that were removed.
-  const kept = new Set(input.config.triggers.map((trigger) => trigger.id));
+  const kept = new Set(config.triggers.map((trigger) => trigger.id));
   for (const trigger of before?.triggers ?? []) {
     if (!kept.has(trigger.id))
       yield* store.deleteMeta(triggerKey(id, trigger.id)).pipe(Effect.ignore);
   }
-  return { role: { ...row, config: input.config } } as const;
+  // AI-930: another model takes effect now, or when the turn ends.
+  yield* placeRoles([row], savedRoles).pipe(Effect.ignoreCause({ log: true }));
+  const saved = (yield* savedRole(id)) ?? { row, config };
+  return { role: { ...saved.row, config: saved.config } } as const;
 });
 
 export const deleteRole = Effect.fn("t4.T4Roles.delete")(function* (id: string) {
@@ -671,6 +734,7 @@ export const deleteRole = Effect.fn("t4.T4Roles.delete")(function* (id: string) 
   yield* store.deleteMeta(briefToTellKey(id)).pipe(Effect.ignore);
   yield* store.deleteMeta(turnsKey(id)).pipe(Effect.ignore);
   yield* store.deleteRole(id);
+  yield* forgetPlacement(id).pipe(Effect.ignore);
   yield* syncRoleState;
   return { ok: true } as const;
 });
@@ -1068,10 +1132,21 @@ const ensureReleaseManagerRoles = Effect.gen(function* () {
   if (moveCompact300k) yield* store.setMeta(RM_COMPACT_300K_KEY, iso(now));
 }).pipe(roleRowsLock.withPermit, Effect.ignoreCause({ log: true }));
 
+/** AI-930: a job of its own each minute, as the triggers of a sweep can take minutes. */
+export const sweepModels = Effect.gen(function* () {
+  const roles = yield* runtimes;
+  yield* placeRoles(
+    roles.map(({ row }) => row),
+    savedRoles,
+  );
+}).pipe(Effect.ignoreCause({ log: true }));
+
 /** Every minute: release managers' roles, the compaction table, then each enabled role's due triggers. */
 export const sweep = Effect.gen(function* () {
   yield* ensureReleaseManagerRoles;
   yield* syncRoleState;
+  // What a trigger starts now must run on a model that has room.
+  yield* sweepModels;
   const roles = yield* runtimes;
   yield* Effect.forEach(
     roles,

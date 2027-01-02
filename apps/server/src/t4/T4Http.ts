@@ -66,6 +66,7 @@ import { LIMIT_RESET_OPENING } from "./t4Notes.ts";
 import * as T4ReplyStreams from "./T4ReplyStreams.ts";
 import * as T4ReplyWatch from "./T4ReplyWatch.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
+import * as T4RoleFallback from "./T4RoleFallback.ts";
 import * as T4Roles from "./T4Roles.ts";
 import * as T4Schedules from "./T4Schedules.ts";
 import * as T4Spawn from "./T4Spawn.ts";
@@ -2353,6 +2354,13 @@ export const layer = Layer.mergeAll(
       return json({
         releaseManager: yield* T4Roles.setReleaseManagerCompaction(input.compactAtTokens),
       });
+    }),
+  ),
+  route("POST", "/api/t4/roles/fallbacks", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const { fallbacks } = yield* body(T4RoleFallback.SaveFallbacksBody);
+      const saved = yield* T4RoleFallback.saveAllRolesFallbacks(fallbacks);
+      return "error" in saved ? json(saved, 400) : json(saved);
     }),
   ),
   route("POST", "/api/t4/roles/:id/delete", AuthOrchestrationOperateScope, (params) =>
