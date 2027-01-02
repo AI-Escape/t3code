@@ -1837,6 +1837,70 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  // regression: AI-970 a continuation replayed the start of a call that an earlier turn had finished
+  it.effect("keeps a call's time and result when a queued turn runs before the continuation", () =>
+    Effect.gen(function* () {
+      const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
+      yield* agy.thread.turn("chart");
+      yield* agy.send(u.cmdDone(agy.command));
+      yield* agy.send(u.thought("The merges went through. Recording them."));
+      const call = {
+        toolCallId: "call_record",
+        kind: "other",
+        title: "Record merges",
+        rawInput: { prs: [1, 2] },
+      } as const;
+      yield* agy.send({ sessionUpdate: "tool_call", ...call, status: "pending" });
+      const permission = yield* agy
+        .controller()
+        .requestPermission({
+          sessionId: SESSION_ID,
+          toolCall: { ...call, status: "pending" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+
+      const queued = yield* agy.thread.startTurn("Also check the labels");
+      yield* Fiber.join(permission);
+      const ranAt = yield* DateTime.now;
+      const { toolCallId } = call;
+      yield* agy.send({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+      yield* TestClock.adjust("1 second");
+      yield* agy.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "completed",
+        rawOutput: { recorded: 2 },
+      });
+      yield* agy.send(u.msg("Recorded. The labels are fine."));
+      yield* agy.send(AGY_USAGE);
+      yield* agy.releaseSteer;
+      yield* TestClock.adjust("10 seconds");
+      assert.equal((yield* queued.awaitTerminal()).status, "completed");
+      const callIn = (turn: AdapterHarness.TurnHandle) =>
+        agy.harness.turnItems(turn).find((i) => i.nativeItemRef?.nativeId === toolCallId);
+      const finished = callIn(queued);
+
+      yield* TestClock.adjust("2 minutes");
+      const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+      yield* agy.send(u.msg("Nothing else to do."));
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("10 seconds");
+      assert.equal((yield* cont.awaitTerminal()).status, "completed");
+      assert.isTrue(agy.harness.turnItems(cont).some((i) => i.type === "reasoning"));
+      assert.isUndefined(callIn(cont));
+      assert.deepEqual(callIn(queued), finished);
+      assert.deepInclude(finished, {
+        status: "completed",
+        title: call.title,
+        input: call.rawInput,
+        output: { recorded: 2 },
+        startedAt: ranAt,
+        completedAt: DateTime.add(ranAt, { seconds: 1 }),
+      });
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   const abortAfter = (reason: string) =>
     `E1218 09:20:17.230196  80 errorreport.go:271] write /private/session: ${reason}\nSIGABRT: abort\n` +
     "x".repeat(180000);

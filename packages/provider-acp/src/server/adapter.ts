@@ -8920,6 +8920,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* emitProviderRetry(context, "completed");
           }
           yield* applySteerBoundaryUpdate(context, notification);
+          if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            // A call begun between turns runs in whichever turn first grants its permission. Its
+            // buffered start moves there too, or the later continuation replays it over the result.
+            const startsThisCall = (buffered: EffectAcpSchema.SessionNotification) =>
+              buffered.sessionId === notification.sessionId &&
+              "toolCallId" in buffered.update &&
+              buffered.update.toolCallId === update.toolCallId;
+            const starts = yield* Ref.modify(wakeBuffer, (current) => [
+              current.filter(startsThisCall),
+              current.filter((buffered) => !startsThisCall(buffered)),
+            ]);
+            for (const event of starts.flatMap((start) => parseSessionUpdateEvent(start).events)) {
+              if (event._tag === "ToolCallUpdated") {
+                yield* emitTool(context, event.toolCall, undefined, event.rawPayload);
+              }
+            }
+          }
           if (
             context.outgoingPrompt !== undefined &&
             (update.sessionUpdate === "user_message" ||
