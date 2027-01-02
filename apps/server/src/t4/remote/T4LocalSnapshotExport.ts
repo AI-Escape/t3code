@@ -940,6 +940,16 @@ async function checkTrackedDirsForSpecialNodes(worktreeReal: string): Promise<vo
   }
 }
 
+/**
+ * AI-940: the only ignored files a saved copy takes, each by its full name, because ignored files
+ * also hold keys. The box's agent keeps the same list in t4's `remote/session-agent/snapshot-git.ts`:
+ * change both together.
+ */
+const KEPT_IGNORED_FILES = [
+  // Which development database copy belongs to the worktree (usa-rs).
+  "backend/.dev-neon-branch.json",
+];
+
 async function listUntrackedNodes(
   worktreeReal: string,
   isGit: boolean,
@@ -981,6 +991,22 @@ async function listUntrackedNodes(
     } else {
       failSpecialNode(rel);
     }
+  }
+  // Git's own list, because it does not look behind a folder that is a symlink.
+  const ignored = await runGitBuffer(worktreeReal, [
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ...KEPT_IGNORED_FILES,
+  ]);
+  for (const rel of ignored.toString("utf8").split("\0")) {
+    if (!KEPT_IGNORED_FILES.includes(rel)) continue;
+    const abs = NodePath.join(worktreeReal, rel);
+    const st = NodeFS.lstatSync(abs, { throwIfNoEntry: false });
+    if (st?.isFile()) out.push({ kind: "file", rel, abs, sizeBytes: st.size });
   }
   return { nodes: out, skippedPlaudCount: counters.skippedPlaudCount };
 }
