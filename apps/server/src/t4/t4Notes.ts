@@ -39,8 +39,11 @@ export const CARD_ANSWER_ID_PREFIXES = [
   "message:link-request:",
   "t4:timed-wake:",
 ] as const;
-// The last is what the user types when they decline an approval (Orchestrator.ts).
-const USER_ANSWER_ID_PREFIXES = [...CARD_ANSWER_ID_PREFIXES, "approval-feedback:"] as const;
+const USER_ANSWER_ID_PREFIXES = [
+  ...CARD_ANSWER_ID_PREFIXES,
+  // What the user types when they decline an approval (Orchestrator.ts).
+  "approval-feedback:",
+] as const;
 
 /** Before the whole id of a message whose sender said it is a script (`x-t4-sender`, T4Http.ts). */
 export const SCRIPT_NOTE_ID_PREFIX = "t4:script:";
