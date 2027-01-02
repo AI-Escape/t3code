@@ -105,19 +105,20 @@ const decodePrivate = Schema.decodeUnknownOption(
   ),
 );
 
-/**
- * Null: every path. On a new disk only what T3 put there after the start can come back, so this names
- * those files, and all others are the session's own work.
- */
-export type PlacedLate = ReadonlyArray<string> | null;
+/** The disk a box started on, and the `~/private` files T3 put there since. */
+export interface BoxStart {
+  readonly disk: "new" | "its own";
+  readonly placed: ReadonlySet<string>;
+}
 
 /**
- * For boxes that do not mark old copies (`fromBefore`), and for files T3 puts on a running box. After
- * a start on its own disk a box sends all of `~/private` again. Only the first content of a path is
- * such a copy; the next one is a change made there, also when `cp -p` gave it an old time.
+ * For boxes that do not say which files are old copies (`fromBefore`), and for files T3 puts on a
+ * running box. After a start on its own disk a box sends all of `~/private` again. Only the first
+ * content of a path is such a copy; the next one is a change made there, also when `cp -p` gave it an
+ * old time.
  */
-interface PrivateResend {
-  readonly placedLate: Set<string> | null;
+interface PrivateResend extends BoxStart {
+  readonly placed: Set<string>;
   /** The hash of the first content per path, or null once the box sent another. */
   readonly firstSha: Map<string, string | null>;
 }
@@ -249,7 +250,10 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       throw new RefusedFileError({ operation: "private-sync", boxId, reason });
     }
     const noted = resends.get(boxId);
-    const resend = noted?.placedLate?.has(normRel) === false ? undefined : noted;
+    // `false` says it is no old copy, but the box cannot tell a file T3 put there from its own.
+    const mayBeCopy =
+      noted?.placed.has(normRel) || (noted?.disk === "its own" && input.fromBefore !== false);
+    const resend = mayBeCopy ? noted : undefined;
     const firstSha = resend?.firstSha.get(normRel);
     // The same content again: the box missed the answer, or asked before it sent the bytes.
     const isResent = resend !== undefined && (firstSha === undefined || firstSha === actualSha);
@@ -389,11 +393,8 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
           );
     },
 
-    boxStarts: (boxId: string, placedLate: PlacedLate) => {
-      resends.set(boxId, {
-        placedLate: placedLate === null ? null : new Set(placedLate),
-        firstSha: new Map(),
-      });
+    boxStarts: (boxId: string, { disk, placed }: BoxStart) => {
+      resends.set(boxId, { disk, placed: new Set(placed), firstSha: new Map() });
     },
 
     /** T3 puts these files on the box, so their next content is no change made there. */
@@ -401,7 +402,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       const resend = resends.get(boxId);
       if (resend === undefined) return;
       for (const rel of rels) {
-        resend.placedLate?.add(rel);
+        resend.placed.add(rel);
         resend.firstSha.delete(rel);
       }
     },

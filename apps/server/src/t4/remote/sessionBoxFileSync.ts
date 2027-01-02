@@ -14,7 +14,10 @@ export interface BoxFile extends BoxFileContent {
   readonly relPath: string;
   readonly mode?: number | null | undefined;
   readonly mtimeMs?: number | null | undefined;
-  /** The box has no record of having sent it, and it was on its disk before this boot (AI-905). */
+  /**
+   * The box has no record of having sent it, and it was on its disk before this boot (AI-905). An
+   * older box sends only `true`, or nothing at all.
+   */
   readonly fromBefore?: boolean | undefined;
 }
 
