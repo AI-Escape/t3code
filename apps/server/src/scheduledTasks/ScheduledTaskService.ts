@@ -3,6 +3,7 @@ import {
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
+  type RunId,
   ScheduledTask,
   ScheduledTaskError,
   ScheduledTaskId,
@@ -77,6 +78,8 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CLAUDE_INSTANCE_ID, everyClaudeAccountUsedUp } from "../t4/claudeAccounts.ts";
 import { CODEX_INSTANCE_ID, everyCodexAccountUsedUp } from "../t4/codexAccounts.ts";
 import { cronRetryAt, limitOutlastsRetry, onceRetryAt } from "../t4/scheduleRetry.ts";
+import { isRunning } from "../t4/T4Threads.ts";
+import * as TimedWakes from "../t4/timedWakes.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -112,7 +115,8 @@ export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
 const directRunFireKey = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime, trigger: string) =>
   `${taskId}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
-const scheduledMessageId = (fireKey: string) => MessageId.make(`scheduled-task-message:${fireKey}`);
+const scheduledMessageId = (fireKey: string) =>
+  MessageId.make(`${TimedWakes.SCHEDULED_MESSAGE_PREFIX}${fireKey}`);
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
@@ -640,6 +644,13 @@ export const layer = Layer.effect(
       Effect.asVoid,
     );
 
+    // t4 fork (AI-889): a wake that is right only at its time stays due until it is done or the user
+    // is asked (runTimedWake); the others retry at their own pace.
+    const retryOnceAt = (task: ScheduledTask, runsSoFar: number, nowMs: number): string | null =>
+      task.enabled && TimedWakes.isTimedWake(task)
+        ? iso(DateTime.makeUnsafe(nowMs + TimedWakes.TIMED_WAKE_CHECK_MS))
+        : onceRetryAt(task, runsSoFar, nowMs);
+
     const selectAllRows = () =>
       sql<ScheduledTaskRow>`
       SELECT
@@ -1041,7 +1052,7 @@ export const layer = Layer.effect(
             { ...source, lastRunAt: startedAtIso },
             now,
             keepCadence ? source.nextRunAt : null,
-          ) ?? onceRetryAt(source, source.runCount + 1, DateTime.toEpochMillis(now));
+          ) ?? retryOnceAt(source, source.runCount + 1, DateTime.toEpochMillis(now));
         yield* sql`
           UPDATE scheduled_tasks
           SET last_run_status = 'failed',
@@ -1333,10 +1344,16 @@ export const layer = Layer.effect(
             : UNSUCCESSFUL_RUN_ERRORS[run.status]);
         // t4 fork (AI-167, AI-232): a cancelled or rate-limited one-shot or recurring cron task stays
         // due for bounded retry; cron retries never collide with or cross the next regular tick.
-        const task =
-          run.status === "cancelled" || failure?.class === "usage_limit"
-            ? yield* findTask(taskId)
+        const stored = yield* findTask(taskId);
+        // t4 fork (AI-889): runTimedWake decides what comes next, whatever ended the run. A "Run now"
+        // before its time changes nothing.
+        const timedNow = yield* localNow;
+        const timedDueAt = stored === null ? null : TimedWakes.timedWakeDueAt(stored.schedule);
+        const timedRetryAt =
+          timedDueAt !== null && timedDueAt <= DateTime.toEpochMillis(timedNow)
+            ? iso(timedNow)
             : null;
+        const task = run.status === "cancelled" || failure?.class === "usage_limit" ? stored : null;
         const outcomeNowMs = task === null ? 0 : DateTime.toEpochMillis(yield* localNow);
         const retryState =
           task !== null && task.schedule.type === "cron" && task.nextRunAt !== null
@@ -1369,6 +1386,7 @@ export const layer = Layer.effect(
           ));
         // t4 fork (AI-539): when nothing resumes it, no retry while the limit is still on.
         const retryAt =
+          timedRetryAt !== null ||
           resumesItself ||
           (failure?.class === "usage_limit" && limitOutlastsRetry(failure.resetAt, plannedRetryAt))
             ? null
@@ -1383,6 +1401,7 @@ export const layer = Layer.effect(
           UPDATE scheduled_tasks
           SET last_run_status = 'failed', last_run_error = ${error}, last_run_queued = 0,
               next_run_at = CASE
+                WHEN enabled = 1 AND ${timedRetryAt} IS NOT NULL THEN ${timedRetryAt}
                 WHEN enabled = 1 AND json_extract(schedule_json, '$.type') = 'once'
                   THEN COALESCE(next_run_at, ${retryAt})
                 WHEN enabled = 1 AND json_extract(schedule_json, '$.type') = 'cron'
@@ -1500,6 +1519,12 @@ export const layer = Layer.effect(
         readonly dispatched: Ref.Ref<boolean>;
       },
       slot?: DateTime.DateTime,
+      // t4 fork (AI-889): runTimedWake.
+      timed?: {
+        readonly footer: string;
+        readonly modelSelection: ScheduledTask["modelSelection"] | null;
+        readonly ifLatestRunId: RunId | null;
+      },
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
@@ -1674,7 +1699,10 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = scheduledMessageId(fireKey);
-        const prompt = webhook?.prompt ?? active.prompt;
+        const prompt =
+          timed === undefined
+            ? (webhook?.prompt ?? active.prompt)
+            : `${active.prompt}\n\n${timed.footer}`;
         const threadMode = scheduledTaskThreadMode(active);
 
         const boundThreadId = active.threadId === null ? null : ThreadId.make(active.threadId);
@@ -1705,6 +1733,8 @@ export const layer = Layer.effect(
                   ? "auto"
                   : boundMode,
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+              ...(timed?.modelSelection == null ? {} : { modelSelection: timed.modelSelection }),
+              ...(timed?.ifLatestRunId == null ? {} : { ifLatestRunId: timed.ifLatestRunId }),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
             })
@@ -1821,9 +1851,10 @@ export const layer = Layer.effect(
                   keepIntervalSlot ? scheduleSource.nextRunAt : null,
                 ) ??
                 // t4 fork (AI-167): a one-shot whose scheduled send failed stays due.
-                (runSucceeded || trigger !== "scheduled"
+                ((runSucceeded && !TimedWakes.isTimedWake(scheduleSource)) ||
+                trigger !== "scheduled"
                   ? null
-                  : onceRetryAt(
+                  : retryOnceAt(
                       scheduleSource,
                       scheduleSource.runCount + 1,
                       DateTime.toEpochMillis(completedAt),
@@ -2020,6 +2051,95 @@ export const layer = Layer.effect(
       return held;
     });
 
+    // t4 fork (AI-889): carries out a wake that is right only at its time, or has the user asked.
+    // Its row is due until one of the two is settled, then deleted or left failed with no next run.
+    const runTimedWake = Effect.fn("ScheduledTaskService.runTimedWake")(function* (
+      task: ScheduledTask,
+      threadId: ThreadId,
+      dueAt: number,
+      now: DateTime.DateTime,
+    ) {
+      const nowMs = DateTime.toEpochMillis(now);
+      const shell = yield* threadManagement.getThreadShell(threadId);
+      const askAbout = (why: string) =>
+        rescheduleMissedRun(task, now, "the user is asked about a timed wake", why);
+      if (shell === null || shell.deletedAt !== null) {
+        return yield* askAbout("its thread was deleted");
+      }
+      // The question shows only on a thread that is not archived. Sending a wake brings one back too.
+      const ask = (why: string) =>
+        shell.archivedAt === null
+          ? askAbout(why)
+          : threadManagement
+              .dispatch({
+                type: "thread.unarchive",
+                commandId: CommandId.make(`scheduled-task:${task.id}:${nowMs}:ask:unarchive`),
+                threadId,
+              })
+              .pipe(Effect.andThen(askAbout(why)));
+      const history = yield* TimedWakes.readTimedWakeHistory(sql, {
+        taskId: task.id,
+        threadId,
+        dueAt,
+      });
+      const step = TimedWakes.nextTimedWakeStep({
+        dueAt,
+        now: nowMs,
+        history,
+        autoResume: yield* serverSettings.getSettings.pipe(
+          Effect.map((settings) => settings.autoResumeLimitedThreads),
+          Effect.orElseSucceed(() => false),
+        ),
+      });
+      // An edit since the poll moved the row on, and wins.
+      const unchanged = sql`task_id = ${task.id} AND next_run_at IS ${task.nextRunAt}
+        AND updated_at = ${task.updatedAt} AND last_run_status <> 'running'`;
+      if (step.type === "wait") {
+        // Clients show nothing of this, so it does not send them the whole list again.
+        yield* sql`
+          UPDATE scheduled_tasks SET next_run_at = ${iso(DateTime.makeUnsafe(step.until))}
+          WHERE ${unchanged}
+        `;
+        return yield* dueTasks.invalidate;
+      }
+      if (step.type === "done") {
+        yield* sql`DELETE FROM scheduled_tasks WHERE ${unchanged}`;
+        return yield* notifyChanged;
+      }
+      if (step.type === "ask") return yield* ask(step.why);
+      const { after } = step;
+      const footer = (switched: Parameters<typeof TimedWakes.timedWakeFooter>[0]["switched"]) =>
+        TimedWakes.timedWakeFooter({ dueAt, now: nowMs, why: after?.why ?? null, switched });
+      // It joins a turn that runs, whose provider works.
+      if (after === null && isRunning(shell)) {
+        return yield* runTask(task, "scheduled", undefined, undefined, {
+          footer: footer(null),
+          modelSelection: null,
+          ifLatestRunId: null,
+        });
+      }
+      const models = yield* TimedWakes.loadWakeModels(sql, {
+        projectId: shell.projectId,
+        own: shell.modelSelection,
+      });
+      const model = TimedWakes.pickWakeModel(models, history.runs);
+      const own = models.find((candidate) => candidate.own);
+      if (model === null || own === undefined) {
+        const reason =
+          after !== null
+            ? after.why
+            : own === undefined
+              ? "its model could not be read"
+              : TimedWakes.describeUsedUp(own, nowMs);
+        return yield* ask(`${reason}, and no other model had quota left`);
+      }
+      yield* runTask(task, "scheduled", undefined, undefined, {
+        footer: footer(model.own ? null : { from: own, to: model }),
+        modelSelection: model.own ? null : model.selection,
+        ifLatestRunId: after?.runId ?? null,
+      });
+    });
+
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
         const nowMs = yield* Clock.currentTimeMillis;
@@ -2066,6 +2186,10 @@ export const layer = Layer.effect(
                   "missed",
                   "Missed a scheduled run because the server was not running at that time.",
                 );
+              }
+              const timedDueAt = TimedWakes.timedWakeDueAt(task.schedule);
+              if (timedDueAt !== null && task.threadId !== null) {
+                return yield* runTimedWake(task, ThreadId.make(task.threadId), timedDueAt, now);
               }
               // t4 fork: heldForProviderLimit.
               if (yield* heldForProviderLimit(task, nowMs)) return;
@@ -2168,7 +2292,16 @@ export const layer = Layer.effect(
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${retry ? iso(retryAt.value) : keepCadence ? nextRunAfterRun(task, now, task.nextRunAt) : next},
+                    next_run_at = ${
+                      // t4 fork (AI-889): runTimedWake finds out whether it was sent.
+                      task.enabled && TimedWakes.isTimedWake(task)
+                        ? iso(now)
+                        : retry
+                          ? iso(retryAt.value)
+                          : keepCadence
+                            ? nextRunAfterRun(task, now, task.nextRunAt)
+                            : next
+                    },
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN ${retry ? 1 : 0} = 1 THEN 0 WHEN EXISTS (
                       SELECT 1 FROM scheduled_task_webhook_pending
@@ -2408,7 +2541,15 @@ export const layer = Layer.effect(
               ),
             }
           : input.schedule.type === "once"
-            ? { type: "once", runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)) }
+            ? {
+                type: "once",
+                runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)),
+                // t4 fork (AI-889): a client that does not know the field must not drop it.
+                ...((input.schedule.onlyAtThisTime ??
+                (existingTask?.schedule.type === "once" && existingTask.schedule.onlyAtThisTime))
+                  ? { onlyAtThisTime: true }
+                  : {}),
+              }
             : input.schedule;
       let webhook;
       if (input.schedule.type === "webhook") {

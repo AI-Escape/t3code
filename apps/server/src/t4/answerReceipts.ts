@@ -25,10 +25,10 @@ export const dashboardAnswerCommandId = (
 
 /**
  * Ids of the messages that bring the user's answer to a card: a question's, one whose card was
- * closed or replaced meanwhile (T4Http), a secret card's and a link card's.
+ * closed or replaced meanwhile (T4Http), a secret card's, a link card's and a timed wake's.
  */
 const CARD_ANSWER_ID =
-  /^(?:async-answer:|message:t4:dashboard-answer:|message:secret-request:|message:link-request:)/;
+  /^(?:async-answer:|message:t4:dashboard-answer:|message:secret-request:|message:link-request:|t4:timed-wake:)/;
 /** Put before the id of a message that Stop dropped unread, once per Stop (T4UnreadSteerReactor). */
 const SENT_AGAIN = /^(?:message:t4-unread-steer:)+/;
 

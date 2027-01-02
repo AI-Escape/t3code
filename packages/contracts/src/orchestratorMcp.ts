@@ -79,8 +79,9 @@ const OrchestratorMcpScheduleFromJsonString = Schema.fromJsonString(
 export const OrchestratorMcpOnceAfterDelaySchedule = Schema.Struct({
   type: Schema.Literal("once"),
   delayMs: Schema.Int.check(Schema.isGreaterThan(0)).annotate({
-    description: "Run once after this many milliseconds, e.g. 7200000 for two hours.",
+    description: "Run after this many milliseconds, e.g. 7200000 for two hours.",
   }),
+  onlyAtThisTime: Schema.optional(Schema.Boolean),
 });
 
 const OrchestratorMcpSchedule = Schema.Union([

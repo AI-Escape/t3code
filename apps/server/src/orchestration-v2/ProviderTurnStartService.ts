@@ -42,6 +42,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
@@ -55,6 +56,7 @@ import {
 } from "./sessionBoxInboundStaging.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import { detachFromBox } from "../t4/remote/sessionBoxConnection.ts";
+import { timedWakeTurnNote } from "../t4/timedWakeNotes.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -476,6 +478,7 @@ export const layer: Layer.Layer<
   | Path.Path
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
+  | SqlClient.SqlClient
   | GitWorkflowService.GitWorkflowService
   | ProjectService.ProjectService
   | ProjectStore.ProjectStoreV2
@@ -508,6 +511,7 @@ export const layer: Layer.Layer<
     const capturedServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -2053,7 +2057,7 @@ export const layer: Layer.Layer<
             pullRequests: projection.thread.pullRequests,
             compactionMessageIds: compactionMessageIds(),
           });
-      const turnContext = [
+      let turnContext = [
         !compactionMessageIds().has(run.userMessageId) &&
         previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
           ? SERVER_FAILURE_INTERRUPT_NOTE
@@ -3001,6 +3005,20 @@ export const layer: Layer.Layer<
         return;
       }
       const now = yield* DateTime.now;
+      // t4 fork (AI-889): every way to restart a stopped session ends here, so here it reads that a
+      // step was right only at a time that has passed. By the moment the run is recorded as started,
+      // which is what later tells whether it began in time. A failed read fails the start, as above.
+      if (attempt.reason !== "steering_restart" && !compactionMessageIds().has(run.userMessageId)) {
+        const timedWakeNote = yield* timedWakeTurnNote({
+          sql,
+          threadId,
+          run,
+          runs: projection.runs,
+          message,
+          now: DateTime.toEpochMillis(now),
+        });
+        turnContext = [turnContext, timedWakeNote].filter((part) => part !== "").join("\n\n");
+      }
       const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
       const {
         sameNativeThread,

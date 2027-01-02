@@ -21,6 +21,12 @@ const isBareAnyOf = (value: Json): value is { anyOf: Array<Json> } =>
   Predicate.isObject(value) && Array.isArray(value.anyOf) && Object.keys(value).length === 1;
 
 // A `Schema.fromJsonString` fallback. Advertised beside object shapes, it invites stringified input.
+// t4 fork (AI-889): a date for `schedule_task` is `at` in every text; `runAt` says the same.
+const isRunAtForm = (schema: unknown) =>
+  Predicate.isObject(schema) &&
+  Predicate.isObject(schema.properties) &&
+  "runAt" in schema.properties;
+
 const isJsonStringSchema = (value: Json) =>
   Predicate.isObject(value) &&
   value.type === "string" &&
@@ -127,7 +133,12 @@ const compact = (
   if (Array.isArray(result.anyOf)) {
     const branches = result.anyOf
       .flatMap((branch) => (isBareAnyOf(branch) ? branch.anyOf : [branch]))
-      .filter((branch) => !(optional && isNullSchema(branch)) && !isJsonStringSchema(branch))
+      .filter(
+        (branch) =>
+          !(optional && isNullSchema(branch)) &&
+          !isJsonStringSchema(branch) &&
+          !isRunAtForm(branch),
+      )
       .filter(
         (branch, index, all) =>
           all.findIndex((other) => JSON.stringify(other) === JSON.stringify(branch)) === index,
@@ -316,7 +327,7 @@ const antigravityDescriptions: Readonly<Record<string, string>> = {
   preview_open:
     "Open a preview tab in this thread. Reuse the existing tab unless asked to open a new one.",
   release_queue: "stopWaiting mirrors waitFor.",
-  schedule_task: "For a wake, set schedule.type to 'once' with delayMs. Update by id.",
+  schedule_task: "A wake: schedule.type 'once' with delayMs or at. Update by id.",
   t3_handoff:
     "Send a handoff. Omit to to hand finished work to the release manager (queues PR). With to (even an RM), sends a direct message (done/ask/fyi) without queuing. Use check to find the RM.",
   t3_thread_launch:

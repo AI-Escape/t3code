@@ -213,10 +213,23 @@ const MAX_LISTED_TASKS = 10;
 // t4 fork: 50 x 1,500-char reads (upstream: 10).
 const DEFAULT_THREAD_LIST_LIMIT = 50;
 const DEFAULT_THREAD_READ_LIMIT = 50;
+/** t4 fork: {type:'once', delayMs} is stored as {type:'once', runAt}. */
+const storedSchedule = Effect.fnUntraced(function* (
+  schedule: OrchestratorMcpScheduleTaskInput["schedule"],
+) {
+  if (!("delayMs" in schedule)) return schedule;
+  const { delayMs, ...once } = schedule;
+  return {
+    ...once,
+    runAt: DateTime.formatIso(DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + delayMs)),
+  };
+});
 const DEFAULT_THREAD_RUN_LIMIT = 1;
 // t4 fork (AI-93): long items cost agents their context; a cut item says how to read on.
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 1_500;
 const SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 120;
+const ONLY_AT_THIS_TIME_REFUSAL =
+  "onlyAtThisTime needs one thread to come back to, so a task that starts new threads can't have it.";
 const THREAD_READ_TRUNCATED_NOTE =
   "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`.";
 const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
@@ -2906,16 +2919,16 @@ const make = Effect.gen(function* () {
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
-      // t4 fork: {type:'once', delayMs} is stored as {type:'once', runAt}.
-      const schedule =
-        "delayMs" in input.schedule
-          ? {
-              type: "once" as const,
-              runAt: DateTime.formatIso(
-                DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + input.schedule.delayMs),
-              ),
-            }
-          : input.schedule;
+      const schedule = yield* storedSchedule(input.schedule);
+      // t4 fork (AI-889): timedWakes.ts watches over one wake in one thread.
+      if (
+        schedule.type === "once" &&
+        schedule.onlyAtThisTime === true &&
+        boundThread === undefined &&
+        !bindToCurrentThread
+      ) {
+        return yield* failure("invalid_request", ONLY_AT_THIS_TIME_REFUSAL);
+      }
       // Scope the idempotency key by provider session so two callers
       // reusing the same clientRequestId cannot collide on one task row.
       const commandId =
@@ -3059,26 +3072,18 @@ const make = Effect.gen(function* () {
           (threadId === null) === (existing.threadId === null)
             ? existing.workspaceStrategy
             : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
+        const schedule =
+          input.schedule === undefined ? existing.schedule : yield* storedSchedule(input.schedule);
+        if (schedule.type === "once" && schedule.onlyAtThisTime === true && threadId === null) {
+          return yield* failure("invalid_request", ONLY_AT_THIS_TIME_REFUSAL);
+        }
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           requireExisting: true,
           title: firstLineTitle(input.title) ?? existing.title,
           prompt: input.prompt ?? existing.prompt,
           enabled: input.enabled ?? existing.enabled,
-          // t4 fork: {type:'once', delayMs} is stored as {type:'once', runAt}.
-          schedule:
-            input.schedule === undefined
-              ? existing.schedule
-              : "delayMs" in input.schedule
-                ? {
-                    type: "once" as const,
-                    runAt: DateTime.formatIso(
-                      DateTime.makeUnsafe(
-                        (yield* Clock.currentTimeMillis) + input.schedule.delayMs,
-                      ),
-                    ),
-                  }
-                : input.schedule,
+          schedule,
           projectId: existing.projectId,
           threadId,
           threadMode:
