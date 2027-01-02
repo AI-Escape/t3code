@@ -43,6 +43,8 @@ const makeBoxes = () => {
   const service = {
     getBoxForThread: (threadId: string) => lookUp(byThread, threadId),
     getBoxForPath: (path: string) => lookUp(byFolder, path),
+    // A box that is deleted here left no saved copy, so nothing can open it again.
+    listBoxes: () => Effect.succeed([]),
     // Checkpoints of a folder on a box run there; null says that the box is stopped.
     runCommand: () => Effect.succeed(null),
     ensureBoxReady: () => Effect.succeed({} as T4SessionBoxManager.ReadySessionBox),

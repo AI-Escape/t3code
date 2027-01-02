@@ -49,7 +49,7 @@ const layerRestore = WorktreeRestore.layerThreadWorktreeRestore.pipe(
 );
 
 const layerTest = layerRestore.pipe(
-  Layer.provideMerge(ProjectStore.layer),
+  Layer.provideMerge(Layer.merge(ProjectStore.layer, ProjectionStore.layer)),
   Layer.provideMerge(layerRealGit),
   Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provideMerge(SqlitePersistence.layerMemory),

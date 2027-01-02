@@ -48,6 +48,7 @@ import * as EffectWorker from "../src/orchestration-v2/EffectWorker.ts";
 import type * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../src/orchestration-v2/ProjectStore.ts";
 import type * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../src/orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import type * as ProviderSessionManager from "../src/orchestration-v2/ProviderSessionManager.ts";
@@ -360,6 +361,9 @@ export function layerWithRegistry<Error>(
   ).pipe(Layer.provide(McpProviderSessions.layer));
   const layerContinuationRequests =
     options.continuationRequests ?? ProviderContinuationRequests.layer;
+  const layerWorktreeRestore = layerThreadWorktreeRestore.pipe(
+    Layer.provide(Layer.merge(ProjectStore.layer, layerProjectionStore)),
+  );
   const layerLeaves = Layer.mergeAll(
     registryLayer.pipe(
       Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
@@ -407,7 +411,7 @@ export function layerWithRegistry<Error>(
       ),
     ),
     options.worktreeSetup?.pending === undefined
-      ? layerThreadWorktreeRestore
+      ? layerWorktreeRestore
       : Layer.effect(
           ThreadWorktreeRestore,
           Effect.map(ThreadWorktreeRestore, (real) =>
@@ -417,7 +421,7 @@ export function layerWithRegistry<Error>(
               runSetupOnce: (_worktreePath, setup) => setup,
             }),
           ),
-        ).pipe(Layer.provide(layerThreadWorktreeRestore)),
+        ).pipe(Layer.provide(layerWorktreeRestore)),
   );
   const layerReplayRuntime = Layer.mergeAll(
     RuntimeLayer.layerCore,
