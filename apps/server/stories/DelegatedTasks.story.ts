@@ -1547,6 +1547,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
                   "completed",
                   "failed",
                 ]),
+                Story.advance("1 minute"),
                 told(...earlier),
                 commands("ended", "ended"),
                 notice("BUILD ENDED"),
