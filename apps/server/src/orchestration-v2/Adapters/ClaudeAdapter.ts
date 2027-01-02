@@ -13,6 +13,7 @@ import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptS
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 // t4 fork (AI-770): remote Session Box execution for ClaudeAdapter.
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
+import { boxLacksClaudeConversation } from "../../t4/remote/sessionBoxConversations.ts";
 import {
   commandDescription,
   dynamicToolTitle,
@@ -18570,7 +18571,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   });
                 }
                 // t4 fork (AI-770): Session Box transcripts live on EC2 and its snapshot, not mserv
-                // local disk; skip the local check and let remote Claude --resume verify after wake.
+                // local disk, so the box is asked (AI-914).
                 const liveSessionBoxesOpt = yield* Effect.serviceOption(
                   T4SessionBoxManager.T4SessionBoxManager,
                 );
@@ -18584,7 +18585,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                         threadIds: [threadInput.threadId, threadInput.providerThread.appThreadId],
                         paths: [threadInput.runtimePolicy?.cwd, session.cwd],
                       });
-                if (remoteSessionBox !== null) {
+                if (sessionBoxes !== undefined && remoteSessionBox !== null) {
+                  // A rebuilt box can lack it. As in `open`, a stop must not wait for the box.
+                  const lacksConversation = yield* boxLacksClaudeConversation(
+                    sessionBoxes,
+                    remoteSessionBox,
+                    nativeThreadId,
+                  ).pipe(Effect.interruptible);
+                  if (lacksConversation) {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver: CLAUDE_PROVIDER,
+                      detail: `The Session Box has no Claude conversation ${nativeThreadId} to resume.`,
+                    });
+                  }
                   yield* markOpenedNativeThread(nativeThreadId);
                 } else {
                   // An unreadable transcript leaves the resume to the CLI.

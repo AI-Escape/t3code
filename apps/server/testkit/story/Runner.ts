@@ -59,6 +59,8 @@ export interface StoryOptions extends Pick<
   readonly name?: string;
   readonly defaultModel?: ModelSelection;
   readonly settings?: { readonly backgroundCompactionEnabled?: boolean };
+  /** t4 fork (AI-932): delegated starts pass the launch queue, as they do in the server. */
+  readonly launchQueue?: boolean;
 }
 
 export interface StoryRunner<Key extends string> {
@@ -83,6 +85,7 @@ const run = Effect.fn("Story.run")(function* (
     providers,
     settings,
     databaseLayer: layerDatabase = SqlitePersistence.layerMemory,
+    launchQueue = false,
     ...harnessOptions
   }: StoryOptions & {
     readonly providers: ReadonlyArray<readonly [string, StubAdapter.StoryProviderConfig]>;
@@ -179,20 +182,23 @@ const run = Effect.fn("Story.run")(function* (
 
   const workers = yield* FiberSet.make<void, never>();
   let workerFailure: string | undefined;
+  const claim = launchQueue ? { launchSlot: { capacity: 8, release: Effect.void } } : {};
   const startWorker = Effect.suspend(() => {
     const handoff = quiescence.tracker.enqueue();
     return FiberSet.run(
       workers,
-      quiescence.tracker.busy(Effect.sync(handoff).pipe(Effect.andThen(worker.runOnce()))).pipe(
-        Effect.provideService(Quiescence.Quiescence, quiescence.tracker),
-        Effect.asVoid,
-        Effect.catchCause((cause) =>
-          Effect.sync(() => {
-            if (!Cause.hasInterruptsOnly(cause)) workerFailure ??= String(Cause.squash(cause));
-          }),
+      quiescence.tracker
+        .busy(Effect.sync(handoff).pipe(Effect.andThen(worker.runOnce(claim))))
+        .pipe(
+          Effect.provideService(Quiescence.Quiescence, quiescence.tracker),
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Effect.sync(() => {
+              if (!Cause.hasInterruptsOnly(cause)) workerFailure ??= String(Cause.squash(cause));
+            }),
+          ),
+          Effect.ensuring(Effect.sync(handoff)),
         ),
-        Effect.ensuring(Effect.sync(handoff)),
-      ),
     );
   });
 

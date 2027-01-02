@@ -16,6 +16,7 @@ import {
   codexRolloutMatchesAccount,
   codexShadowLaunchArgs,
   codexSideProcessLaunch,
+  endCodexAccountMark,
   ensureCodexShadowHome,
   everyCodexAccountUsedUp,
   hasCodexAccounts,
@@ -154,6 +155,43 @@ describe("t4 codexAccounts", () => {
     expect(isCodexAccountExhausted("acct-2", 60_000 + 3_600_000 - 1, env)).toBe(true);
     expect(isCodexAccountExhausted("acct-2", 60_000 + 3_600_000, env)).toBe(false);
     expect(home2).toBeTruthy();
+  });
+
+  it("ends a used-up mark only when that account's usage shows room (AI-932)", () => {
+    const { env } = setup();
+    const window = (usedPercent: number, modelIds?: ReadonlyArray<string>) => ({
+      id: `w-${usedPercent}`,
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent,
+      ...(modelIds && { modelIds }),
+    });
+    markCodexAccountExhausted("acct-1", 50_000, 1_000, env);
+    markCodexAccountExhausted("acct-2", 60_000, 1_000, env);
+    const marked = () => {
+      const side = codexSideProcessLaunch({ homePath: "", launchArgs: "" }, {}, 1_000, env);
+      expect(side.account?.key).toBe("acct-1");
+      return side.account!;
+    };
+    for (const usage of [
+      { windows: [] },
+      { windows: [window(20), window(100)] },
+      { windows: [window(20, ["gpt-6.3-astra"])] },
+      { windows: [window(20)], unavailable: { reason: "probeFailed" as const } },
+    ]) {
+      endCodexAccountMark(marked(), usage, env);
+      expect(everyCodexAccountUsedUp(1_000, env)).toBe(true);
+    }
+    const room = { windows: [window(20), window(0)] };
+    // The account ran out again while its usage was being read.
+    const before = marked();
+    markCodexAccountExhausted("acct-1", 55_000, 1_000, env);
+    endCodexAccountMark(before, room, env);
+    expect(everyCodexAccountUsedUp(1_000, env)).toBe(true);
+    endCodexAccountMark(marked(), room, env);
+    expect(isCodexAccountExhausted("acct-1", 1_000, env)).toBe(false);
+    expect(isCodexAccountExhausted("acct-2", 1_000, env)).toBe(true);
+    expect(marked().markedUntil).toBeUndefined();
   });
 
   it("sees state clears and list reorders made externally by the dashboard", async () => {

@@ -401,6 +401,12 @@ export interface RemoteAntigravityProbeResultItem {
   readonly error?: string;
 }
 
+export interface RemoteSnapshotConversation {
+  readonly provider: "claude" | "codex" | "antigravity";
+  readonly nativeSessionId: string;
+  readonly antigravityProfileDir?: string | null;
+}
+
 export interface RemoteSnapshotExportRequest {
   readonly worktreePath: string;
   readonly threadId: string;
@@ -408,6 +414,8 @@ export interface RemoteSnapshotExportRequest {
   readonly nativeSessionId?: string | null;
   readonly claudeProjectSlug?: string | null;
   readonly antigravityProfileDir?: string | null;
+  /** Of the open helpers on the box, last used first: what fits is saved too (AI-914). */
+  readonly helperConversations?: ReadonlyArray<RemoteSnapshotConversation>;
   readonly maxBytes: number;
 }
 

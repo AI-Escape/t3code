@@ -363,7 +363,7 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
         ".codex/sessions/2026/12/rollout-2026-codex-s1.jsonl",
       ]);
 
-      // Antigravity: captures brain/<id>/ and **/<id>.pb, never antigravity-oauth-token.
+      // Antigravity: captures brain/<id>/ and conversations/<id>.db, never antigravity-oauth-token.
       const agyProfile = NodePath.join(root, "agy-profile");
       NodeFS.mkdirSync(NodePath.join(agyProfile, "antigravity-acp", "brain", "agy-1"), {
         recursive: true,
@@ -382,10 +382,12 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
         NodePath.join(agyProfile, "antigravity-acp", "brain", "agy-other", "task.md"),
         "# Other\n",
       );
-      NodeFS.writeFileSync(
-        NodePath.join(agyProfile, "antigravity-acp", "conversations", "agy-1.pb"),
-        Buffer.from([1, 2, 3]),
-      );
+      for (const name of ["agy-1.db", "agy-1.db-wal", "agy-1.db-shm", "agy-other.db"]) {
+        NodeFS.writeFileSync(
+          NodePath.join(agyProfile, "antigravity-acp", "conversations", name),
+          Buffer.from([1, 2, 3]),
+        );
+      }
       NodeFS.writeFileSync(
         NodePath.join(agyProfile, "antigravity-acp", "antigravity-oauth-token"),
         "secret-oauth",
@@ -401,7 +403,7 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
         nativeSessionId: "agy-1",
         antigravityProfileDir: agyProfile,
       });
-      expect(agyRes.providerFileCount).toBe(2);
+      expect(agyRes.providerFileCount).toBe(3);
       const agyExtract = NodePath.join(root, "extracted-agy");
       extractArchive(agyDest, agyExtract);
       const agyManifest = JSON.parse(
@@ -409,7 +411,8 @@ describe("T4LocalSnapshotExport (AI-769)", () => {
       ) as Array<{ base: string; relPath: string }>;
       expect(agyManifest.map((p) => `${p.base}:${p.relPath}`).toSorted()).toEqual([
         "antigravity:antigravity-acp/brain/agy-1/task.md",
-        "antigravity:antigravity-acp/conversations/agy-1.pb",
+        "antigravity:antigravity-acp/conversations/agy-1.db",
+        "antigravity:antigravity-acp/conversations/agy-1.db-wal",
       ]);
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });

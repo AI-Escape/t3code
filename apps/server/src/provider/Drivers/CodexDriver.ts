@@ -58,7 +58,11 @@ import {
   codexReasoningDefaultOverride,
 } from "../../t4/codexReasoningDefault.ts";
 // t4 fork: codexAccounts.
-import { CODEX_INSTANCE_ID, codexSideProcessLaunch } from "../../t4/codexAccounts.ts";
+import {
+  CODEX_INSTANCE_ID,
+  codexSideProcessLaunch,
+  endCodexAccountMark,
+} from "../../t4/codexAccounts.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
@@ -347,7 +351,7 @@ export const CodexDriver: ProviderDriver<
               codexSideProcessLaunch(effectiveConfig, processEnv, DateTime.toEpochMillis(now)),
             ),
           )
-        : Effect.succeed({
+        : Effect.succeed<ReturnType<typeof codexSideProcessLaunch>>({
             homePath: effectiveConfig.homePath,
             launchArgs: effectiveConfig.launchArgs,
             environment: processEnv,
@@ -387,7 +391,15 @@ export const CodexDriver: ProviderDriver<
             launchArgs: side.launchArgs,
           },
           environment: side.environment,
-        }),
+        }).pipe(
+          // t4 fork (AI-932)
+          Effect.tap((reading) =>
+            Effect.sync(() => {
+              if (side.account && reading && "usageLimits" in reading)
+                endCodexAccountMark(side.account, reading.usageLimits);
+            }),
+          ),
+        ),
       ),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );

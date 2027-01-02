@@ -12371,7 +12371,7 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
     );
 
     it.effect(
-      "resumeThread skips local transcript scan on Session Boxes and still fails on missingNativeThreads or terminated/unowned boxes",
+      "resumeThread asks the Session Box for the conversation and still fails on missingNativeThreads or terminated/unowned boxes",
       () =>
         Effect.gen(function* () {
           const fileSystem = yield* FileSystem.FileSystem;
@@ -12427,7 +12427,28 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
                 };
               }),
             setSessionMetadata: () => Effect.void,
+            fsStat: (_box: unknown, file: string) =>
+              boxFiles === "unreachable"
+                ? Effect.fail(
+                    new T4SessionBoxManager.T4SessionBoxError({
+                      operation: "fs-stat",
+                      reason: "no answer",
+                    }),
+                  )
+                : Effect.succeed(
+                    boxFiles.has(file)
+                      ? { exists: true, size: boxFiles.get(file) }
+                      : { exists: file === projects },
+                  ),
+            fsList: () => Effect.succeed([{ name: "-t3-worktrees-sb-resume-test", type: "dir" }]),
           } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+          const projects = "/home/max/.claude/projects";
+          const fileOf = (id: string) => `${projects}/-t3-worktrees-sb-resume-test/${id}.jsonl`;
+          let boxFiles: ReadonlyMap<string, number> | "unreachable" = new Map([
+            [fileOf("sb-native-session-1"), 10],
+            [fileOf("sb-native-session-child"), 10],
+            [fileOf("sb-native-session-empty"), 0],
+          ]);
 
           const deadStreamEnded = yield* Deferred.make<void>();
           let failNextOpenNotFound = false;
@@ -12474,7 +12495,7 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             },
           };
 
-          // 1. Brand-new hibernated Session Box thread with no local transcript succeeds without waking box.
+          // 1. A hibernated Session Box has the conversation, and mserv's disk does not.
           const resumedMain = yield* h.runtime
             .resumeThread({
               threadId: mainThreadId,
@@ -12483,7 +12504,7 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             })
             .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
           assert.equal(resumedMain.nativeThreadRef?.nativeId, "sb-native-session-1");
-          assert.equal(ensureReadyCalls, 0);
+          assert.equal(ensureReadyCalls, 1);
 
           // 2. Delegated child thread sharing the box's worktree path also resumes via getBoxForPath.
           const resumedChild = yield* h.runtime
@@ -12502,6 +12523,40 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
             })
             .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes));
           assert.equal(resumedChild.nativeThreadRef?.nativeId, "sb-native-session-child");
+
+          // t4 fork (AI-914): a rebuilt box without the helper's conversation goes on in a fresh one.
+          const resumeChild = (nativeId: string) =>
+            h.runtime
+              .resumeThread({
+                threadId: childThreadId,
+                runtimePolicy,
+                providerThread: {
+                  ...remoteThread,
+                  appThreadId: childThreadId,
+                  nativeThreadRef: {
+                    driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                    nativeId,
+                    strength: "strong",
+                  },
+                },
+              })
+              .pipe(
+                Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, mockSessionBoxes),
+              );
+          for (const lost of ["sb-native-session-lost", "sb-native-session-empty"]) {
+            assert.equal(
+              (yield* Effect.flip(resumeChild(lost)))._tag,
+              "ProviderAdapterResumeThreadError",
+            );
+          }
+          // Without an answer from the box the CLI decides.
+          const files = boxFiles;
+          boxFiles = "unreachable";
+          assert.equal(
+            (yield* resumeChild("sb-native-session-lost")).nativeThreadRef?.nativeId,
+            "sb-native-session-lost",
+          );
+          boxFiles = files;
 
           // 3. Subsequent startTurn passes resume: nativeThreadId (openedNativeThreads was marked).
           failNextOpenNotFound = true;

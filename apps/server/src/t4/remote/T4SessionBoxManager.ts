@@ -85,6 +85,7 @@ import {
   type SessionBoxFilesOptions,
 } from "./sessionBoxFiles.ts";
 import { SessionBoxFilesThread, type BoxFilesPort } from "./SessionBoxFilesThread.ts";
+import type { SessionBoxConversation } from "./sessionBoxConversations.ts";
 import { copyForRequest, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
@@ -3782,6 +3783,10 @@ export class T4SessionBoxManager extends Context.Service<
     ) => void;
     /** Closes the idle agents on a box, so it can stop early for a session that waits (AI-844). */
     readonly setIdleAgentCloser: (fn: (boxId: string) => Effect.Effect<void>) => void;
+    /** Reads which conversation an open helper goes on with, so the saved copy keeps it (AI-914). */
+    readonly setConversationReader: (
+      fn: (threadId: string) => Effect.Effect<SessionBoxConversation | null>,
+    ) => void;
     readonly updateCachedGitStatus: (boxId: string, statusJson: string) => Effect.Effect<void>;
     readonly getCachedGitStatus: (worktreePath: string) => Effect.Effect<string | null>;
     /** Acquires an active-process refcount token so reaper never stops the box mid-operation. */
@@ -4967,6 +4972,26 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const setIdleAgentCloser: T4SessionBoxManager["Service"]["setIdleAgentCloser"] = (fn) => {
     closeIdleAgents = fn;
   };
+
+  let readConversation: (threadId: string) => Effect.Effect<SessionBoxConversation | null> = () =>
+    Effect.succeed(null);
+  const setConversationReader: T4SessionBoxManager["Service"]["setConversationReader"] = (fn) => {
+    readConversation = fn;
+  };
+  const helperConversations = Effect.fn("T4SessionBoxManager.helperConversations")(function* (
+    box: T4SessionBoxRow,
+  ) {
+    const found = yield* Effect.forEach(getAttachedThreadsForBox(box), (id) =>
+      readConversation(id),
+    );
+    return found
+      .filter((conversation) => conversation !== null)
+      .toSorted((a, b) => b.usedAtMs - a.usedAtMs)
+      .flatMap(({ driver, nativeSessionId, antigravityProfileDir }) => {
+        const provider = normalizeSnapshotProvider(driver);
+        return provider === null ? [] : [{ provider, nativeSessionId, antigravityProfileDir }];
+      });
+  });
 
   const acquireActiveRefSync = (boxId: string): (() => void) => {
     activeRefCounts.set(boxId, (activeRefCounts.get(boxId) ?? 0) + 1);
@@ -6572,6 +6597,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ? rawClaudeSlug.trim()
           : freshBox.worktreePath.replace(/[^A-Za-z0-9]/g, "-");
       const antigravityProfileDir = effectiveMeta.antigravityProfileDir ?? null;
+      const helpers = yield* helperConversations(freshBox);
       const preExportRefGen = activeRefGenerations.get(box.boxId) ?? 0;
       const activeBefore = markStaleIfActive
         ? yield* isAnyBoxThreadActive(freshBox, opts?.isThreadActive)
@@ -6587,6 +6613,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               nativeSessionId,
               claudeProjectSlug,
               antigravityProfileDir,
+              ...(helpers.length > 0 ? { helperConversations: helpers } : {}),
               maxBytes: cfg.maxSnapshotBytes,
             },
             opts?.timeoutMs,
@@ -15071,6 +15098,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     setSessionMetadata,
     setThreadActivityChecker,
     setIdleAgentCloser,
+    setConversationReader,
     updateCachedGitStatus,
     getCachedGitStatus,
     withActiveRef,

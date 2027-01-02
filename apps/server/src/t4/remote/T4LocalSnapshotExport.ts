@@ -1488,7 +1488,8 @@ function collectProviderFiles(input: {
     const acpRoot = NodePath.join(profileDir, "antigravity-acp");
     const safeIds = allSessionIds.filter(isSafeSingleSegment);
     if (safeIds.length === 0) return results;
-    const pbNames = new Set(safeIds.map((id) => `${id}.pb`));
+    // The newest part of a conversation can still be in its write log.
+    const conversationFiles = new Set(safeIds.flatMap((id) => [`${id}.db`, `${id}.db-wal`]));
 
     const pushProfileFile = (absPath: string, sizeBytes: number): void => {
       const relPath = NodePath.relative(profileDir, absPath).split(NodePath.sep).join("/");
@@ -1503,6 +1504,8 @@ function collectProviderFiles(input: {
         absPath,
         stageRel: `antigravity/${relPath}`,
         sizeBytes,
+        // SQLite removes the write log when the conversation is closed.
+        skipIfMissing: relPath.endsWith(".db-wal"),
       });
     };
 
@@ -1512,8 +1515,8 @@ function collectProviderFiles(input: {
         pushProfileFile(item.abs, item.size);
       }
     }
-    for (const item of walkFilesRecursive(acpRoot)) {
-      if (pbNames.has(NodePath.basename(item.abs))) {
+    for (const item of walkFilesRecursive(NodePath.join(acpRoot, "conversations"))) {
+      if (conversationFiles.has(NodePath.basename(item.abs))) {
         pushProfileFile(item.abs, item.size);
       }
     }

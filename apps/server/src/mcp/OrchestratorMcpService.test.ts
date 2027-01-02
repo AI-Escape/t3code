@@ -68,6 +68,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as DelegateLaunches from "../orchestration-v2/DelegateLaunches.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
@@ -89,6 +90,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
@@ -2478,6 +2480,107 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                     }),
                 }),
             }),
+          ),
+        );
+      }),
+  );
+
+  // t4 fork (AI-932)
+  it.effect.each(["for hours", "for hours, already accepted", "not"] as const)(
+    "starts no helper on a model that is used up: %s",
+    (limited) =>
+      Effect.gen(function* () {
+        const model = "gpt-6.3-astra";
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        const asked: Array<ReadonlyArray<string>> = [];
+        const task = makeSubagent({
+          id: taskId,
+          threadId: parentThreadId,
+          childThreadId,
+          providerInstanceId: codexInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          model,
+          status: "running",
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const delegation = service.delegateTask(scope, {
+            task: "Review the change.",
+            target: { providerInstanceId: codexInstanceId, model },
+            mode: "async",
+            clientRequestId: limited,
+          });
+          if (limited === "for hours") {
+            const error = yield* delegation.pipe(Effect.flip);
+            assert.equal(error.code, "provider_unavailable");
+            assert.match(
+              error.message,
+              /^`gpt-6\.3-astra` \(codex\) is used up until Jan 7, 5:10 PM PT, so no helper was started\./,
+            );
+            assert.deepEqual(commands, []);
+          } else {
+            assert.equal((yield* delegation).model, model);
+            assert.equal(commands.length, 1);
+          }
+          assert.deepEqual(
+            asked,
+            limited === "for hours, already accepted" ? [] : [[codexInstanceId, model]],
+          );
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              providers: [
+                providerSnapshot({
+                  instanceId: codexInstanceId,
+                  driver: ProviderDriverKind.make("codex"),
+                  model,
+                }),
+              ],
+              adapterInstanceIds: [codexInstanceId],
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  hasReceipt: () => Effect.succeed(limited === "for hours, already accepted"),
+                  getThreadRecords: (threadId) =>
+                    Effect.succeed(
+                      threadId === parentThreadId
+                        ? parentProjection(commands.length > 0 ? [task] : [])
+                        : {
+                            ...childProjection,
+                            thread: {
+                              ...childProjection.thread,
+                              providerInstanceId: codexInstanceId,
+                              modelSelection: { instanceId: codexInstanceId, model },
+                            },
+                          },
+                    ),
+                  dispatch: (command) =>
+                    Effect.sync(() => {
+                      commands.push(command);
+                      return {
+                        sequence: 1,
+                        storedEvents: [subagentUpdatedEvent(1, task)],
+                      };
+                    }),
+                }),
+            }).pipe(
+              Layer.provide(
+                Layer.effect(
+                  DelegateLaunches.DelegateLaunches,
+                  Effect.map(DelegateLaunches.DelegateLaunches, (real) => ({
+                    ...real,
+                    limitedUntil: (...request: Parameters<typeof real.limitedUntil>) =>
+                      Effect.sync(() => {
+                        asked.push(request);
+                        return limited === "not" ? null : Date.parse("2027-01-07T17:10:00-08:00");
+                      }),
+                  })),
+                ).pipe(
+                  Layer.provide(DelegateLaunches.layer),
+                  Layer.provide(ProviderInstanceRegistry.layerEmpty),
+                ),
+              ),
+            ),
           ),
         );
       }),

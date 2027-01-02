@@ -103,6 +103,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as DelegateLaunches from "../orchestration-v2/DelegateLaunches.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -175,6 +176,7 @@ import * as T4Facts from "../t4/T4Facts.ts";
 // t4 fork: agents delegate only on models the user chose.
 import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import { formatPacificTime } from "../t4/pacificTime.ts";
 import * as StallRestarts from "../t4/stallRestarts.ts";
 import { restartedRunId } from "../t4/t4Notes.ts";
 
@@ -1724,6 +1726,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const capturedSessionBoxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+  const delegateLaunches = yield* Effect.serviceOption(DelegateLaunches.DelegateLaunches);
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3534,6 +3537,17 @@ const make = Effect.gen(function* () {
           callerSelection: parent.thread.modelSelection,
         });
         if (refusal !== undefined) return yield* failure("invalid_request", refusal);
+        // t4 fork (AI-932): the caller can pick another model now, and would wait for hours.
+        if (Option.isSome(delegateLaunches)) {
+          const { instanceId, model } = target.modelSelection;
+          const resumesAt = yield* delegateLaunches.value.limitedUntil(instanceId, model);
+          const now = yield* Clock.currentTimeMillis;
+          if (resumesAt !== null)
+            return yield* failure(
+              "provider_unavailable",
+              `\`${model}\` (${instanceId}) is used up until ${formatPacificTime(resumesAt, now)}, so no helper was started. Use another provider or model. For a review, run \`t4-review-model <kind>\` again and use the model it names now. If only this model will do, set a wake for that time with \`schedule_task\`.`,
+            );
+        }
       }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,

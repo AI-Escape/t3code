@@ -18,6 +18,10 @@ import * as ServerSettings from "../src/serverSettings.ts";
 import { resetClaudeAccountState } from "../src/t4/claudeAccounts.ts";
 import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
 import { resetResumePace, takeStart } from "../src/t4/limitResumePace.ts";
+import {
+  readOpenConversation,
+  type SessionBoxConversation,
+} from "../src/t4/remote/sessionBoxConversations.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
 import * as T4Http from "../src/t4/T4Http.ts";
 import * as T4LedgerTestkit from "../src/t4/T4Ledger.testkit.ts";
@@ -585,7 +589,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
 
   /** A server that resumes limited threads by itself. Every story stops its helper at 7:13 AM PT. */
   const limitServer = Effect.fn("limitServer")(function* (
-    options: Pick<StoryOptions, "name" | "databaseLayer"> & {
+    options: Pick<StoryOptions, "name" | "databaseLayer" | "launchQueue"> & {
       readonly provider?: "codex" | "claudeAgent";
       readonly autoResume?: boolean;
       readonly backgroundWork?: boolean;
@@ -1015,6 +1019,67 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
               ProviderSessionId.make(`provider-session:codex:t4-acct:${account}`),
             ),
           ),
+        );
+      }).pipe(atStopTime),
+  );
+
+  // t4 fork (AI-914)
+  it.effect(
+    "the saved copy of its box keeps an open helper's conversation, not a closed one's",
+    () =>
+      Effect.gen(function* () {
+        const { story } = yield* limitServer();
+        const read = (check: (found: SessionBoxConversation | null) => void) =>
+          Story.server(
+            "the box asks for the helper's conversation",
+            Effect.gen(function* () {
+              const threads = yield* ThreadManagementService.ThreadManagementService;
+              const { subagents } = yield* threads.getThreadProjection(parent);
+              check(yield* readOpenConversation(subagents[0]!.childThreadId!));
+            }),
+          );
+        yield* story(
+          ...delegates,
+          read((found) => {
+            assert.equal(found?.driver, "codex");
+            assert.isNotEmpty(found?.nativeSessionId);
+          }),
+          ...answers(),
+          Story.when(Thread.settle(child)),
+          Story.call(Provider.unloadThread, { threadId: child }),
+          Story.succeed(Provider.unloadThread),
+          read((found) => assert.isNull(found)),
+        );
+      }).pipe(atStopTime),
+  );
+
+  // t4 fork (AI-932)
+  it.effect.each(["codex", "claudeAgent"] as const)(
+    "does not hold a %s helper whose accounts are used up for hours: its parent hears it at once",
+    (provider) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ provider, launchQueue: true });
+        const useUp = yield* twoAccounts;
+        const usedUp =
+          /\[failed\]:\nIt stopped at a usage limit\. T3 resumes it by itself at about 10:13 AM PT, and its answer then comes as a new message\./;
+        yield* story(
+          ...Story.runningTurn(parent, "Delegate a review"),
+          useUp("acct-1", "acct-2"),
+          Story.when(
+            Thread.delegate(parent, "Review the change", { as: child, completionWake: "always" }),
+          ),
+          // The parent hears it while it still works.
+          Story.call(Provider.steerTurn, { threadId: parent, text: usedUp }),
+          Story.succeed(Provider.steerTurn),
+          Story.emit(Provider.turnCompleted(parent)),
+          Story.runs(child, ["failed"]),
+          sweep,
+          Story.advance("180 minutes"),
+          sweep,
+          // It never started, so what it goes on with is its task.
+          ...Story.turnStarts(child, /Review the change/),
+          ...answers(),
+          told(usedUp, ANSWER),
         );
       }).pipe(atStopTime),
   );

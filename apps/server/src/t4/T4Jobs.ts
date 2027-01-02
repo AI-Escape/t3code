@@ -33,6 +33,7 @@ import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Settle from "./T4Settle.ts";
 import * as T4Stalls from "./T4Stalls.ts";
 import { isSessionBoxThreadActive } from "./T4Threads.ts";
+import { readOpenConversation } from "./remote/sessionBoxConversations.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 /** Runs `job` at most once per `everyMs`. */
@@ -50,14 +51,18 @@ const throttled = Effect.fn("t4.T4Jobs.throttled")(function* <E, R>(
 });
 
 /**
- * Tells the boxes whether a thread still works, and how to close an idle agent. Both services are
- * required: without one of them a box would stop under a save, or never stop early (AI-844).
+ * Tells the boxes whether a thread still works, how to close an idle agent, and which conversation
+ * a helper goes on with. All services are required: without one of them a box would stop under a
+ * save, never stop early (AI-844), or come back without its helpers' conversations (AI-914).
  */
 export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(function* (
   boxes: T4SessionBoxManager.T4SessionBoxManager["Service"],
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const reads = yield* Effect.context<
+    ThreadManagementService.ThreadManagementService | ProjectionStore.ProjectionStoreV2
+  >();
   const readThreadActive = (threadId: string) =>
     threads
       .getThreadShell(ThreadId.make(threadId))
@@ -74,6 +79,16 @@ export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(fu
     );
   boxes.setThreadActivityChecker(isThreadActive);
   boxes.setIdleAgentCloser(providerSessions.releaseIdleOnBox);
+  boxes.setConversationReader((threadId) =>
+    readOpenConversation(threadId).pipe(
+      Effect.provideContext(reads),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("t4 session box copy leaves out a helper", { threadId }, cause).pipe(
+          Effect.as(null),
+        ),
+      ),
+    ),
+  );
   return { readThreadActive, isThreadActive };
 });
 

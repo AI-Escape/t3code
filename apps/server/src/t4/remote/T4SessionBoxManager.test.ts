@@ -1681,6 +1681,11 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
               boxId: "box-meta",
               threadId: "thread-meta",
               worktreePath: "/t3/worktrees/usa-7700",
+              attachedThreadsJson: JSON.stringify([
+                "helper-claude",
+                "helper-closed",
+                "helper-codex",
+              ]),
               instanceId: "i-meta",
               privateIp: "172.31.1.55",
               directEndpoint: agent.url,
@@ -1703,6 +1708,19 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           // Fresh manager instance over the same SQLite store starts with empty in-memory maps.
           yield* Effect.gen(function* () {
             const mgr2 = yield* T4SessionBoxManager.T4SessionBoxManager;
+            // t4 fork (AI-914): the box's open helpers, last used first.
+            mgr2.setConversationReader((threadId) =>
+              Effect.succeed(
+                threadId === "helper-closed"
+                  ? null
+                  : {
+                      driver: threadId === "helper-codex" ? "codex" : "claudeAgent",
+                      nativeSessionId: `native-${threadId}`,
+                      antigravityProfileDir: null,
+                      usedAtMs: threadId === "helper-codex" ? 2 : 1,
+                    },
+              ),
+            );
             const res = yield* mgr2.stopBox("box-meta", { force: true });
             expect(res).toEqual({ ok: true });
           }).pipe(Effect.provide(makeMgrLayer()));
@@ -1715,6 +1733,18 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
               nativeSessionId: "sess-persist-1",
               claudeProjectSlug: "-t3-worktrees-usa-7700",
               antigravityProfileDir: "/agy/prof",
+              helperConversations: [
+                {
+                  provider: "codex",
+                  nativeSessionId: "native-helper-codex",
+                  antigravityProfileDir: null,
+                },
+                {
+                  provider: "claude",
+                  nativeSessionId: "native-helper-claude",
+                  antigravityProfileDir: null,
+                },
+              ],
               maxBytes: f.baseConfig.maxSnapshotBytes,
             },
           ]);
