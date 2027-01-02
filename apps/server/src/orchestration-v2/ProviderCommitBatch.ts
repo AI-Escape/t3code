@@ -19,7 +19,8 @@ const MAX_BYTES = 1024 * 1024;
 const MIN_HOLD_MILLIS = 100;
 // t4 fork (AI-853): on a busy server another write always waits, and every cut batch queues for the
 // writer again, so the snapshots fell minutes behind. A transaction may hold the writer as long as
-// its oldest job has waited, up to this. A waiting command still cuts it after the current job.
+// its oldest job has waited, up to this. That holds for a waiting command too: most commands wait
+// for their own thread's jobs in this line, so a batch per command made them wait longer.
 const MAX_HOLD_MILLIS = 400;
 // A stream waiting this long ranks like a main thread, so subagents cannot starve.
 const STARVATION_MILLIS = 30_000;
@@ -340,11 +341,13 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
             BigInt(Math.min(MAX_HOLD_MILLIS, Math.max(MIN_HOLD_MILLIS, Math.trunc(waited)))) *
             1_000_000n;
           for (const { job, superseded } of units) {
-            // A waiting command needs only its own thread's earlier snapshots.
-            if (taken > 0 && waitingWrites.size > 0) {
-              const elapsed = (yield* Clock.monotonicTimeNanos) - startedAt;
+            if (
+              taken > 0 &&
+              waitingWrites.size > 0 &&
+              (yield* Clock.monotonicTimeNanos) - startedAt >= maxHoldNanos
+            ) {
+              // A waiting command needs only its own thread's earlier snapshots.
               for (const [jobs, priority] of waitingWrites) {
-                if (priority !== "command" && elapsed < maxHoldNanos) continue;
                 if (
                   !units.some(
                     (unit, index) =>
