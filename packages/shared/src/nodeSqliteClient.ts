@@ -1094,24 +1094,25 @@ let passive;
 let deadline;
 let lastAttempt = 0;
 // t4 fork: when to ask for a restart of the WAL. Each refusal doubles the new frames to wait for.
-let asked = false;
+let asked;
 let restartAt = workerData.restartFrames;
 let restartGap = workerData.frames;
 const wantsRestart = ({ log, checkpointed }) => {
-  if (asked) return false;
+  if (asked !== undefined) return false;
   if (log >= 0 && log < workerData.restartFrames) {
     restartAt = workerData.restartFrames;
     restartGap = workerData.frames;
   }
-  asked = log >= restartAt && log - checkpointed < workerData.frames;
-  return asked;
+  if (log < restartAt || log - checkpointed >= workerData.frames) return false;
+  asked = log;
+  return true;
 };
-const restarted = (outcome) => {
-  asked = false;
+const restarted = ({ outcome, log = asked }) => {
+  asked = undefined;
   if (outcome === "not now") return;
   if (outcome === "done") restartGap = workerData.frames;
   // The WAL keeps its old length until the next save, so a restart that worked has to wait too.
-  restartAt = frames.get().log + restartGap;
+  restartAt = log + restartGap;
   if (outcome === "refused") restartGap = Math.min(restartGap * 2, workerData.restartFrames);
 };
 const check = (force) => {
@@ -1140,7 +1141,7 @@ const check = (force) => {
     deadline = undefined;
   }
   // Retry even if a reader pinned frame zero and writes have stopped.
-  if (pending) deadline ??= setTimeout(() => run(check, true), workerData.maxAgeMs);
+  if (pending) deadline ??= setTimeout(() => run(true), workerData.maxAgeMs);
   else lastAttempt = 0;
   parentPort.postMessage({
     type: "checked",
@@ -1149,15 +1150,15 @@ const check = (force) => {
     restart: wantsRestart(state),
   });
 };
-const run = (step, input) => {
+const run = (force) => {
   try {
-    step(input);
+    check(force);
   } catch (error) {
     parentPort.postMessage({ type: "failed", message: String(error && error.message ? error.message : error) });
   }
 };
 parentPort.on("message", (message) =>
-  message.type === "restarted" ? run(restarted, message.outcome) : run(check, false),
+  message.type === "restarted" ? restarted(message) : run(false),
 );
 `;
 
@@ -1217,7 +1218,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
   const restartLog = writer.restartLog.pipe(
     Effect.tap(({ type, outcome, heldMs, log, error }) => {
       // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
-      if (!stopped) worker.postMessage({ type, outcome });
+      if (!stopped) worker.postMessage({ type, outcome, log });
       return Effect.annotateCurrentSpan({
         "db.wal_restart.outcome": outcome,
         ...(heldMs !== undefined && { "db.wal_restart.held_ms": heldMs }),

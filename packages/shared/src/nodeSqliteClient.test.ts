@@ -1167,11 +1167,14 @@ const withBusyLog = <A, E>(use: (busy: BusyLog) => Effect.Effect<A, E>) =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 it.effect("restarts a long WAL between two saves while short reads go on", () =>
-  withBusyLog(({ sql, save }) =>
+  withBusyLog(({ sql, look, save }) =>
     Effect.gen(function* () {
-      const looks = yield* Effect.replicateEffect(save, 18);
       const untilRestart: ReadonlyArray<Look> = [[1], [2], [3], [4], [5], [6], [7], [8, "done"]];
-      assert.deepEqual(looks, [...untilRestart, ...untilRestart, [1], [2]]);
+      assert.deepEqual(yield* Effect.replicateEffect(save, 8), untilRestart);
+      // The WAL keeps its old length until the next save, which is no reason to ask again.
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 8 }]);
+      assert.deepEqual(yield* look, [8]);
+      assert.deepEqual(yield* Effect.replicateEffect(save, 10), [...untilRestart, [1], [2]]);
       assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 18 }]);
       assert.deepEqual(yield* sql`PRAGMA busy_timeout`, [{ timeout: 4321 }]);
     }),
