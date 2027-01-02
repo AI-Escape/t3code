@@ -1,13 +1,16 @@
 import * as NodeSqlite from "node:sqlite";
+import type * as NodeWorkerThreads from "node:worker_threads";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
+import * as AntigravityDatabases from "../../t4/antigravityDatabases.ts";
 import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
@@ -144,7 +147,7 @@ const reusable = (failure: OrchestrationV2ProviderFailure) =>
 const failureOf = <A>(outcome: A | "completed") =>
   outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
 
-describe("watchAntigravityPromptOutcome", () => {
+it.layer(AntigravityDatabases.layer)("watchAntigravityPromptOutcome", (it) => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -645,3 +648,79 @@ describe("watchAntigravityPromptOutcome", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
+
+it.effect(
+  "reads the session log in one thread, and in the next when that one died (AI-967)",
+  () => {
+    const warnings: Array<unknown> = [];
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "0f4d3b52-8f6e-4f0e-9a51-6c1f1f0a7d21";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const file = path.join(conversations, `${sessionId}.db`);
+      const database = new NodeSqlite.DatabaseSync(file);
+      database.exec("PRAGMA journal_mode = WAL");
+      database.exec(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload)",
+      );
+      const insert = database.prepare("INSERT INTO steps (step_type, step_payload) VALUES (?, ?)");
+      insert.run(USER_INPUT, Buffer.from("Run the fixture."));
+      const watch = watchAntigravityPromptOutcome(profileDirectory, sessionId);
+      const end = { stopReason: "end_turn" } as const;
+
+      const started = new Promise<NodeWorkerThreads.Worker>((resolve) => {
+        process.once("worker", resolve);
+      });
+      using readHere = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare");
+      const check = yield* watch;
+      const secondCheck = yield* watch;
+      insert.run(ERROR_MESSAGE, QUOTA_ERROR);
+      assert.equal(failureOf(yield* check(end))?.failure.class, "usage_limit");
+
+      const open = yield* Effect.promise(() => AntigravityDatabases.openAntigravityDatabase(file));
+      const thread = yield* Effect.promise(() => started);
+      const isOver = thread.terminate();
+      for (const _ of ["while it stops", "afterwards"]) {
+        const answer = yield* Effect.promise(async () => {
+          try {
+            return await open.exec("PRAGMA user_version");
+          } catch (cause) {
+            return String(cause);
+          }
+        });
+        assert.match(String(answer), /stopped: exit code 1/);
+        yield* Effect.promise(() => isOver);
+      }
+      assert.equal(failureOf(yield* secondCheck(end))?.failure.class, "usage_limit");
+      assert.deepEqual(readHere.mock.calls, []);
+      assert.deepEqual(warnings, []);
+
+      const lastCheck = yield* watch;
+      database.close();
+      yield* fs.writeFileString(
+        file,
+        "not a database, and longer than its header of 100 bytes".repeat(9),
+      );
+      assert.isUndefined(yield* lastCheck(end));
+      const unread = yield* watch;
+      assert.isUndefined(yield* unread(end));
+      assert.equal(
+        failureOf(yield* unread({ stopReason: "refusal" }))?.failure.class,
+        "usage_limit",
+      );
+      assert.deepEqual(warnings, [
+        ["Could not read the Antigravity session log after the prompt."],
+        ["Could not read the Antigravity session log before the prompt."],
+      ]);
+    }).pipe(
+      Effect.provide([
+        NodeServices.layer,
+        AntigravityDatabases.layer,
+        Logger.layer([Logger.make(({ message }) => void warnings.push(message))]),
+      ]),
+    );
+  },
+);

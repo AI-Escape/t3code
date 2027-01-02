@@ -1,9 +1,9 @@
 /** t4 fork (AI-923): the requests in which a Session Box sends its files. */
-import * as NodeWorkerThreads from "node:worker_threads";
 import * as Effect from "effect/Effect";
 
 import type { BoxFile } from "./sessionBoxFileSync.ts";
 import type { BoxFileRoute } from "./sessionBoxFiles.ts";
+import { fileLines } from "./sessionBoxFileWrites.ts";
 import type { T4SessionBoxManager } from "./T4SessionBoxManager.ts";
 
 type Manager = Pick<T4SessionBoxManager["Service"], "takeBoxFiles">;
@@ -62,18 +62,7 @@ export const sendFiles = (mgr: Manager, boxId: string, files: ReadonlyArray<BoxF
     Effect.map(({ body }) => body.results as ReadonlyArray<{ readonly state: string }>),
   );
 
-const turnOf = (path: string) => `t4-box-files:file:${path}`;
-
-/**
- * Resolves once somebody has the turn of this file or waits for it, in whichever thread:
- * `locks.query` lists only what the calling thread asked for.
- */
+/** Resolves once somebody has the turn of this file or waits for it, in whichever thread. */
 export const untilInTurn = async (path: string) => {
-  const isFree = () =>
-    NodeWorkerThreads.locks.request(turnOf(path), { ifAvailable: true }, (lock) => lock !== null);
-  while (await isFree()) await new Promise((resolve) => setImmediate(resolve));
+  while (!fileLines.has(path)) await new Promise((resolve) => setImmediate(resolve));
 };
-
-/** Waits for the turn of this file as a copy does, without a copy slot. */
-export const untilTurnComes = (path: string) =>
-  NodeWorkerThreads.locks.request(turnOf(path), async () => undefined);

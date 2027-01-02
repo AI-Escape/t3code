@@ -1,7 +1,6 @@
-// oxlint-disable effecttsgo/node-builtin-import -- node:sqlite and lstat read the native session log.
+// oxlint-disable effecttsgo/node-builtin-import -- lstat checks the native session log.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
 
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -11,6 +10,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import {
+  openAntigravityDatabase,
+  type AntigravityDatabase,
+} from "../../t4/antigravityDatabases.ts";
 import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
@@ -112,42 +115,41 @@ class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLo
 
 const sessionLogError = (cause: unknown) => new AntigravitySessionLogError({ cause });
 
-const readSteps = <A>(file: string, read: (database: NodeSqlite.DatabaseSync) => A) =>
-  Effect.try({
-    try: () => {
-      const database = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+const readSteps = <A>(file: string, read: (database: AntigravityDatabase) => Promise<A>) =>
+  Effect.tryPromise({
+    try: async () => {
+      const database = await openAntigravityDatabase(file);
       try {
-        database.exec("PRAGMA busy_timeout = 100");
+        await database.exec("PRAGMA busy_timeout = 100");
         const hasSteps =
-          database
+          (await database
             .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
-            .get() !== undefined;
-        return hasSteps ? read(database) : undefined;
+            .get()) !== undefined;
+        return hasSteps ? await read(database) : undefined;
       } finally {
-        database.close();
+        await database.close();
       }
     },
     catch: sessionLogError,
   });
 
-const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
-  const index = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
+const lastStepIndex = async (database: AntigravityDatabase) => {
+  const index = (await database.prepare("SELECT max(idx) AS idx FROM steps").get())?.idx;
   return typeof index === "number" ? index : -1;
 };
 
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
 const lastStepAfter =
   (index: number, turnStartIndex: number, steered: boolean) =>
-  (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
+  async (database: AntigravityDatabase): Promise<LastStep | undefined> => {
     const columns = new Set(
-      database
-        .prepare("SELECT name FROM pragma_table_info('steps')")
-        .all()
-        .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+      (await database.prepare("SELECT name FROM pragma_table_info('steps')").all()).flatMap(
+        (column) => (typeof column.name === "string" ? [column.name] : []),
+      ),
     );
     const hasStatus = columns.has("status");
     const hasFormat = columns.has("step_format");
-    const row = database
+    const row = await database
       .prepare(
         `SELECT idx, step_type AS type, ${hasStatus ? "status" : "NULL"} AS status,
            ${hasFormat ? "step_format" : "NULL"} AS format,
@@ -163,15 +165,15 @@ const lastStepAfter =
     if (plannerFinal && steered) {
       plannerFinal =
         typeof row.idx === "number" &&
-        database
+        (await database
           .prepare("SELECT 1 FROM steps WHERE idx > ? AND idx < ? AND step_type = ? LIMIT 1")
-          .get(index, row.idx, USER_INPUT_STEP_TYPE) !== undefined;
+          .get(index, row.idx, USER_INPUT_STEP_TYPE)) !== undefined;
     }
     if (plannerFinal && hasFormat) {
       if (row.format !== 0 || typeof row.idx !== "number") {
         plannerFinal = false;
       } else {
-        const full = database
+        const full = await database
           .prepare(
             "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
           )
@@ -182,9 +184,9 @@ const lastStepAfter =
       }
     }
     const reachedModel =
-      database
+      (await database
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
-        .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
+        .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE)) !== undefined;
     return {
       type: row.type,
       status,
