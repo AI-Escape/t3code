@@ -3056,19 +3056,19 @@ function isSafeUploadOrPlaudArtifactPath(normRel: string): boolean {
   );
 }
 
-function isRegularNonSymlinkLocalFile(filePath: string): boolean {
+async function isRegularNonSymlinkLocalFile(filePath: string): Promise<boolean> {
   try {
-    const st = NodeFS.lstatSync(filePath);
+    const st = await NodeFS.promises.lstat(filePath);
     return !st.isSymbolicLink() && st.isFile();
   } catch {
     return false;
   }
 }
 
-function validateControlPlaneArtifactPath(
+async function validateControlPlaneArtifactPath(
   homeDir: string,
   rawRelPath: string,
-): ValidatedControlPlaneArtifact | null {
+): Promise<ValidatedControlPlaneArtifact | null> {
   if (!rawRelPath || /[\0\r\n]/.test(rawRelPath)) return null;
   const normRel = normalizeSafeRelPath(rawRelPath);
   if (normRel === null) return null;
@@ -3084,8 +3084,8 @@ function validateControlPlaneArtifactPath(
   const artifactsRoot = NodePath.resolve(resolvedHome, "artifacts");
   let realArtifactsRoot: string;
   try {
-    if (!NodeFS.statSync(artifactsRoot).isDirectory()) return null;
-    realArtifactsRoot = NodeFS.realpathSync(artifactsRoot);
+    if (!(await NodeFS.promises.stat(artifactsRoot)).isDirectory()) return null;
+    realArtifactsRoot = await NodeFS.promises.realpath(artifactsRoot);
   } catch {
     return null;
   }
@@ -3098,7 +3098,7 @@ function validateControlPlaneArtifactPath(
     cur = NodePath.join(cur, seg);
     let st: NodeFS.Stats;
     try {
-      st = NodeFS.lstatSync(cur);
+      st = await NodeFS.promises.lstat(cur);
     } catch {
       return null;
     }
@@ -3114,7 +3114,7 @@ function validateControlPlaneArtifactPath(
 
   let realTarget: string;
   try {
-    realTarget = NodeFS.realpathSync(cur);
+    realTarget = await NodeFS.promises.realpath(cur);
   } catch {
     return null;
   }
@@ -3254,17 +3254,17 @@ function extractDelimitedCandidate(
  * (balanced parens and `<...>`), backticks, quotes, bullet lists, inline prose, and filenames with
  * spaces/parentheses by longest-prefix matching against real directory entries on disk.
  */
-export function extractControlPlaneArtifactPaths(
+export async function extractControlPlaneArtifactPaths(
   texts: ReadonlyArray<string>,
   homeDir: string,
-): ReadonlyArray<ValidatedControlPlaneArtifact> {
+): Promise<ReadonlyArray<ValidatedControlPlaneArtifact>> {
   if (!texts.some((text) => text.includes("/artifacts/"))) {
     return [];
   }
   const resolvedHome = NodePath.resolve(homeDir);
   const artifactsRoot = NodePath.resolve(resolvedHome, "artifacts");
   try {
-    if (!NodeFS.statSync(artifactsRoot).isDirectory()) return [];
+    if (!(await NodeFS.promises.stat(artifactsRoot)).isDirectory()) return [];
   } catch {
     return [];
   }
@@ -3279,12 +3279,13 @@ export function extractControlPlaneArtifactPaths(
     readonly isFile: boolean;
   }
   const dirCache = new Map<string, ReadonlyArray<CachedEntry>>();
-  const readEntries = (dir: string): ReadonlyArray<CachedEntry> => {
+  const readEntries = async (dir: string): Promise<ReadonlyArray<CachedEntry>> => {
     const cached = dirCache.get(dir);
     if (cached !== undefined) return cached;
     let out: Array<CachedEntry> = [];
     try {
-      const dirents = NodeFS.readdirSync(dir, { withFileTypes: true });
+      // Waits for the folder's lock, which another program holds while it waits for the disk (AI-937).
+      const dirents = await NodeFS.promises.readdir(dir, { withFileTypes: true });
       for (const entry of dirents) {
         if (entry.isSymbolicLink() || isUnsafeArtifactSegment(entry.name)) continue;
         if (entry.isDirectory() || entry.isFile()) {
@@ -3303,22 +3304,22 @@ export function extractControlPlaneArtifactPaths(
   const walkRealFsPrefix = (
     rest: string,
     allowPercentDecode: boolean,
-  ): ValidatedControlPlaneArtifact | null => {
-    const walk = (
+  ): Promise<ValidatedControlPlaneArtifact | null> => {
+    const walk = async (
       curDir: string,
       pos: number,
       segments: ReadonlyArray<string>,
       depth: number,
-    ): ValidatedControlPlaneArtifact | null => {
+    ): Promise<ValidatedControlPlaneArtifact | null> => {
       if (depth >= MAX_WALK_DEPTH || pos >= rest.length) return null;
-      const entries = readEntries(curDir);
+      const entries = await readEntries(curDir);
       for (const entry of entries) {
         const consumed = matchSegmentAgainstText(rest, pos, entry.name, allowPercentDecode);
         if (consumed === null) continue;
         const nextPos = pos + consumed;
         if (entry.isDir) {
           if (rest[nextPos] !== "/") continue;
-          const nested = walk(
+          const nested = await walk(
             NodePath.join(curDir, entry.name),
             nextPos + 1,
             [...segments, entry.name],
@@ -3328,7 +3329,7 @@ export function extractControlPlaneArtifactPaths(
         } else if (entry.isFile) {
           if (!isValidFileEndBoundary(rest, nextPos)) continue;
           const relPath = [...segments, entry.name].join("/");
-          const validated = validateControlPlaneArtifactPath(homeDir, relPath);
+          const validated = await validateControlPlaneArtifactPath(homeDir, relPath);
           if (validated !== null) return validated;
         }
       }
@@ -3337,10 +3338,10 @@ export function extractControlPlaneArtifactPaths(
     return walk(artifactsRoot, 0, [], 0);
   };
 
-  const tryValidateCandidateVariants = (
+  const tryValidateCandidateVariants = async (
     rawCandidate: string,
     isFileUrl: boolean,
-  ): ValidatedControlPlaneArtifact | null => {
+  ): Promise<ValidatedControlPlaneArtifact | null> => {
     const candidates = new Set<string>();
     const addVariant = (value: string) => {
       const trimmed = value.trim();
@@ -3363,7 +3364,7 @@ export function extractControlPlaneArtifactPaths(
       if (decoded !== null) addVariant(decoded);
     }
     for (const candidate of candidates) {
-      const validated = validateControlPlaneArtifactPath(homeDir, candidate);
+      const validated = await validateControlPlaneArtifactPath(homeDir, candidate);
       if (validated !== null) return validated;
     }
     return null;
@@ -3426,11 +3427,11 @@ export function extractControlPlaneArtifactPaths(
         let validated: ValidatedControlPlaneArtifact | null = null;
         const delimited = extractDelimitedCandidate(line, match.prefixStart, match.relStart);
         if (delimited !== null) {
-          validated = tryValidateCandidateVariants(delimited, match.isFileUrl);
+          validated = await tryValidateCandidateVariants(delimited, match.isFileUrl);
         }
         if (validated === null) {
           const rest = line.slice(match.relStart);
-          validated = walkRealFsPrefix(rest, match.isFileUrl || rest.includes("%"));
+          validated = await walkRealFsPrefix(rest, match.isFileUrl || rest.includes("%"));
         }
         if (validated !== null && !seenRelPaths.has(validated.relPath)) {
           seenRelPaths.add(validated.relPath);
@@ -3658,6 +3659,12 @@ function countFittingUncompressed(files: ReadonlyArray<HomeFileEntry>, maxBytes:
   return end === -1 ? files.length : end;
 }
 
+const pathExists = (path: string): Promise<boolean> =>
+  NodeFS.promises.access(path).then(
+    () => true,
+    () => false,
+  );
+
 async function persistCollectedMediaFile(
   imagesDir: string,
   file: {
@@ -3672,7 +3679,7 @@ async function persistCollectedMediaFile(
     const safeName = NodePath.basename(file.fileName);
     const dest = NodePath.join(imagesDir, `${sha.slice(0, 10)}-${safeName}`);
     await inFileTurn(dest, async () => {
-      if (!NodeFS.existsSync(dest)) await writeFileAtomically(dest, bytes);
+      if (!(await pathExists(dest))) await writeFileAtomically(dest, bytes);
     });
     return dest;
   } catch {
@@ -4127,6 +4134,13 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const previewPortLock = yield* Semaphore.make(1);
   const slotClaimLock = yield* Semaphore.make(1);
+
+  // Node has four threads for every file call in T3. Copies from the boxes may hold two of them
+  // (`COPY_WRITES_AT_ONCE`), and a look at a folder on a busy disk holds one for seconds.
+  const localFileLooks = Semaphore.makeUnsafe(1);
+  /** Uninterruptible, or the next look starts while the thread of a given-up one still hangs. */
+  const lookAtLocalFiles = <A>(look: () => Promise<A>): Effect.Effect<A> =>
+    localFileLooks.withPermit(Effect.promise(look).pipe(Effect.uninterruptible));
 
   // Refcounts, in-flight lifecycle barriers, tracked interactive PTYs, and child-thread attachments.
   const activeRefCounts = new Map<string, number>();
@@ -8809,7 +8823,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         const resolvedWorktree = NodePath.resolve(box.worktreePath);
         worktreeCandidates.add(resolvedWorktree);
         try {
-          worktreeCandidates.add(NodeFS.realpathSync(resolvedWorktree));
+          worktreeCandidates.add(await NodeFS.promises.realpath(resolvedWorktree));
         } catch {
           // Worktree may not exist locally (e.g., already migrated/removed or test fixture).
         }
@@ -8863,7 +8877,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const collectArtifactGroupsForBox = Effect.fn("T4SessionBoxManager.collectArtifactGroupsForBox")(
     function* (box: T4SessionBoxRow) {
-      if (!NodeFS.existsSync(NodePath.join(homeDir, "artifacts"))) return [];
       const threadIds = [
         ...new Set(
           [box.threadId, ...parseAttachedThreadsJson(box.attachedThreadsJson)]
@@ -8946,7 +8959,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const privateRoot = NodePath.join(homeDir, "private");
     let rootStat: NodeFS.Stats;
     try {
-      rootStat = NodeFS.lstatSync(privateRoot);
+      rootStat = await NodeFS.promises.lstat(privateRoot);
     } catch {
       return [];
     }
@@ -9033,7 +9046,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const collectPrivateGroupsForBox = Effect.fn("T4SessionBoxManager.collectPrivateGroupsForBox")(
     function* (box: T4SessionBoxRow) {
-      if (!NodeFS.existsSync(NodePath.join(homeDir, "private"))) return [];
       const threadIds = [
         ...new Set(
           [box.threadId, ...parseAttachedThreadsJson(box.attachedThreadsJson)]
@@ -9551,7 +9563,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         persistedArtifacts,
         (relPath) =>
           Effect.gen(function* () {
-            const validated = validateControlPlaneArtifactPath(homeDir, relPath);
+            const validated = yield* lookAtLocalFiles(() =>
+              validateControlPlaneArtifactPath(homeDir, relPath),
+            );
             if (validated === null) return;
             const remoteStat = yield* Effect.tryPromise({
               try: () => agentFsStat(target, validated.remotePath),
@@ -9641,7 +9655,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           Effect.gen(function* () {
             if (
               !isSafeNativeAttachmentRemotePath(entry.remotePath) ||
-              !isRegularNonSymlinkLocalFile(entry.localPath)
+              !(yield* lookAtLocalFiles(() => isRegularNonSymlinkLocalFile(entry.localPath)))
             ) {
               return;
             }
@@ -11862,35 +11876,38 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return yield* ensureBoxReady(boxId, { waitUntilFree: true });
   });
 
-  const isStrictlyInsideDir = (parentDir: string, candidatePath: string): boolean => {
+  const isStrictlyInsideDir = async (
+    parentDir: string,
+    candidatePath: string,
+  ): Promise<boolean> => {
     const normParent = NodePath.resolve(parentDir);
     const normCand = NodePath.resolve(candidatePath);
     if (normCand === normParent || !normCand.startsWith(`${normParent}${NodePath.sep}`)) {
       return false;
     }
     try {
-      const realParent = NodeFS.realpathSync(normParent);
-      const realCand = NodeFS.realpathSync(normCand);
+      const realParent = await NodeFS.promises.realpath(normParent);
+      const realCand = await NodeFS.promises.realpath(normCand);
       return realCand !== realParent && realCand.startsWith(`${realParent}${NodePath.sep}`);
     } catch {
       return false;
     }
   };
 
-  const isSameExistingPath = (a: string, b: string): boolean => {
+  const isSameExistingPath = async (a: string, b: string): Promise<boolean> => {
     const normA = NodePath.resolve(a);
     const normB = NodePath.resolve(b);
     if (normA === normB) return true;
     try {
-      return NodeFS.realpathSync(normA) === NodeFS.realpathSync(normB);
+      return (await NodeFS.promises.realpath(normA)) === (await NodeFS.promises.realpath(normB));
     } catch {
       return false;
     }
   };
 
-  const isExistingDirectory = (targetPath: string): boolean => {
+  const isExistingDirectory = async (targetPath: string): Promise<boolean> => {
     try {
-      return NodeFS.statSync(targetPath).isDirectory();
+      return (await NodeFS.promises.stat(targetPath)).isDirectory();
     } catch {
       return false;
     }
@@ -11922,19 +11939,23 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }).pipe(Effect.orElseSucceed(() => null));
 
       if (removeRes !== null && removeRes.code === 0) {
-        return !NodeFS.existsSync(worktreePath);
+        return !(yield* Effect.promise(() => pathExists(worktreePath)));
       }
 
       const combinedOutput = `${removeRes?.stderr ?? ""}\n${removeRes?.stdout ?? ""}`;
       if (
         /not a working tree/i.test(combinedOutput) &&
-        isStrictlyInsideDir(worktreesDir, worktreePath) &&
-        !isSameExistingPath(worktreePath, projectWorkspaceRoot)
+        (yield* Effect.promise(() => isStrictlyInsideDir(worktreesDir, worktreePath))) &&
+        !(yield* Effect.promise(() => isSameExistingPath(worktreePath, projectWorkspaceRoot)))
       ) {
-        const removedByFallback = yield* Effect.try({
-          try: () => {
-            NodeFS.rmSync(worktreePath, { recursive: true, force: true });
-            return !NodeFS.existsSync(worktreePath);
+        const removedByFallback = yield* Effect.tryPromise({
+          try: async () => {
+            // `NodeFS.promises.rm` asks for a whole tree at once and fills Node's four file threads.
+            const removal = await runExecFile("rm", ["-rf", "--", worktreePath], {
+              timeoutMs: 600_000,
+            });
+            if (removal.code !== 0) throw new Error(removal.stderr.trim() || "rm failed");
+            return !(await pathExists(worktreePath));
           },
           catch: (cause) =>
             new T4SessionBoxError({
@@ -12038,7 +12059,11 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           } as const;
         }
 
-        if (isSameExistingPath(normalizedWorktree, input.project.workspaceRoot)) {
+        if (
+          yield* Effect.promise(() =>
+            isSameExistingPath(normalizedWorktree, input.project.workspaceRoot),
+          )
+        ) {
           return {
             ok: false,
             reason: "main_repo_checkout",
@@ -12046,7 +12071,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           } as const;
         }
 
-        if (!isExistingDirectory(normalizedWorktree)) {
+        if (!(yield* Effect.promise(() => isExistingDirectory(normalizedWorktree)))) {
           return {
             ok: false,
             reason: "invalid_worktree",
@@ -14164,7 +14189,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           ready.box.boxId,
           Effect.gen(function* () {
             for (const localPath of localPaths) {
-              if (!isRegularNonSymlinkLocalFile(localPath)) {
+              if (!(yield* lookAtLocalFiles(() => isRegularNonSymlinkLocalFile(localPath)))) {
                 yield* Effect.logWarning(
                   "t4 session box skipped missing or non-regular inbound attachment",
                   { boxId: ready.box.boxId, localPath },
@@ -14237,7 +14262,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (box === null || box.state === "terminated") {
           return empty;
         }
-        const files = extractControlPlaneArtifactPaths(texts, homeDir);
+        const files = yield* lookAtLocalFiles(() =>
+          extractControlPlaneArtifactPaths(texts, homeDir),
+        );
         if (files.length === 0) {
           return empty;
         }
