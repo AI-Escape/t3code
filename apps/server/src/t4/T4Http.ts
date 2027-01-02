@@ -109,7 +109,13 @@ import {
   isUiCard,
   type QuestionMessage,
 } from "./questionBrief.ts";
-import { readSecretBrief, readThreadContext, relatedThreads } from "./T4ThreadContext.ts";
+import {
+  readSameIssueThreads,
+  readSecretBrief,
+  readThreadContext,
+  readThreadLaunch,
+  relatedThreads,
+} from "./T4ThreadContext.ts";
 import {
   hasBlockingRuntimeRequest,
   isRetired,
@@ -2407,12 +2413,26 @@ export const layer = Layer.mergeAll(
       const thread = yield* threads.getThreadShell(threadId);
       if (thread === null) return json({ error: "thread not found" }, 404);
       const context = yield* readThreadContext(threadId);
+      const launch = yield* readThreadLaunch(threadId);
       // Open threads outside this one's launch family whose titles look like the same work: the
       // hook names them before a plan card goes up ("another session is working on same thing").
       const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
       const linkedIssues = yield* store.issueLinks(threadId);
       const issues = linkedIssues.map((link) => link.identifier);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const asked = new URL(request.url, "http://t4.local").searchParams
+        .get("issue")
+        ?.trim()
+        .toUpperCase();
+      const sameIssue = yield* readSameIssueThreads({
+        threadId,
+        projectId: thread.projectId,
+        issues:
+          asked && !issues.includes(asked)
+            ? [...linkedIssues, { provider: "linear", identifier: asked }]
+            : linkedIssues,
+      });
       const world = yield* ledger.world({
         location: "active",
         projectId: thread.projectId,
@@ -2441,7 +2461,9 @@ export const layer = Layer.mergeAll(
         threadId,
         title: thread.title,
         issues,
+        launch,
         ...context,
+        sameIssue,
         related,
       });
     }),

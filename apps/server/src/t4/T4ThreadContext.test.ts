@@ -15,6 +15,7 @@ import {
   compactionContextText,
   type ContextItem,
   readThreadContext,
+  readThreadLaunch,
   relatedThreads,
   userWords,
 } from "./T4ThreadContext.ts";
@@ -91,6 +92,14 @@ describe("t4 thread context (AI-172)", () => {
         text: "Email to act on for acme: Always ship\n\nNotes from the user for this task:\n\n(none)",
       });
       yield* insert("theirs", { ...steer, id: "other-item", text: "Outside this thread." });
+      yield* insert("spawned", {
+        ...steer,
+        id: "brief",
+        ordinal: 0,
+        createdBy: "agent",
+        text: `Build it. ${"x".repeat(20_000)}`,
+      });
+      yield* insert("spawned", { ...steer, id: "later", ordinal: 1, text: "Looks good." });
       const approved = {
         id: "approval-item",
         ordinal: 1,
@@ -114,6 +123,19 @@ describe("t4 thread context (AI-172)", () => {
       expect(restored).not.toContain("Outside this thread.");
       expect(restored).not.toContain("Always ship");
       expect(compactionContextText(context, true)).not.toContain("Always ship");
+
+      // AI-906: the launch is the first message whoever sent it, and only this read carries it.
+      expect(yield* readThreadLaunch(ThreadId.make("mine"))).toEqual({
+        at: "2026-11-28T17:14:00.000Z",
+        by: "user",
+        text: "Email to act on for acme: Always ship\n\nNotes from the user for this task:\n\n(none)",
+      });
+      const brief = yield* readThreadLaunch(ThreadId.make("spawned"));
+      expect(brief).toMatchObject({ by: "agent", text: expect.stringMatching(/^Build it\. x/) });
+      expect(brief?.text).toHaveLength(16_000);
+      expect(yield* readThreadLaunch(ThreadId.make("empty"))).toBeNull();
+      const spawned = yield* readThreadContext(ThreadId.make("spawned"));
+      expect(compactionContextText(spawned)).not.toContain("Build it.");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
   it("restores unread human steers and typed card notes ahead of conversational history", () => {
@@ -469,5 +491,63 @@ describe("t4 thread context (AI-172)", () => {
     expect(restored).toContain("req-invoice-multi");
     expect(restored).toContain("act on their selection immediately");
     expect(restored).toContain("Options: Fix A | Fix B");
+  });
+
+  const KEEP = { label: "Keep it", description: "The page stays as it is." };
+  const MERGE = { label: "Merge", description: "One search box for both.", value: "merge-both" };
+  const MERGE_LATER = { label: "Merge - later", description: "After the demo." };
+  it.each([
+    ["a pick", false, "Keep it", ["Keep it"]],
+    ["a pick by its value", false, "merge-both", ["Merge"]],
+    [
+      "a pick with a typed note",
+      false,
+      "Keep it\n\nGeneral note:\nThis looks good but ...\nMerge",
+      ["Keep it"],
+    ],
+    [
+      "a pick begun on a replaced card",
+      false,
+      '(I started this answer on your earlier question - "Ship it?" - before you replaced it with this one.)\n\nKeep it',
+      ["Keep it"],
+    ],
+    ["a typed answer", false, "Keep it, but merge the two later", []],
+    ["a multi-select", true, ["Merge", "Keep it"], ["Keep it", "Merge"]],
+    [
+      "a multi-select with a note on one pick",
+      true,
+      ["Merge - later - after May"],
+      ["Merge - later"],
+    ],
+    [
+      "a multi-select stored as bullets with a note",
+      true,
+      "- Keep it\n- Merge - only for staff\n  and the phone\n\nGeneral note:\n- Merge - later",
+      ["Keep it", "Merge"],
+    ],
+    [
+      "a multi-select stored as lines",
+      true,
+      "Keep it\nMerge - later",
+      ["Keep it", "Merge - later"],
+    ],
+    ["a typed answer on a multi-select", true, "Neither of these", []],
+  ] as const)("names the options chosen by %s (AI-906)", (_, multiSelect, answer, labels) => {
+    const options = [KEEP, MERGE, MERGE_LATER];
+    const [entry] = buildThreadContext([
+      {
+        type: "user_input_request",
+        ordinal: 1,
+        status: "completed",
+        questions: [{ id: "q1", header: "Plan", question: "Which one?", multiSelect, options }],
+        questionAnswer: { answers: { q1: answer } },
+      },
+    ]).answers;
+    expect(entry?.picked).toEqual(
+      options
+        .filter(({ label }) => (labels as ReadonlyArray<string>).includes(label))
+        .map(({ label, description }) => ({ label, description })),
+    );
+    expect(entry?.options).toEqual(["Keep it", "Merge", "Merge - later"]);
   });
 });

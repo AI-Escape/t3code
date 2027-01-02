@@ -249,7 +249,18 @@ bearer token:
 - `GET /api/t4/threads/:id/context` — what the user typed in the thread, their
   card answers, what is open, and up to three open threads outside its launch
   family whose titles look like the same work (AI-172; read by t4's
-  `t4-rules-hook` after a compaction and before a card goes up)
+  `t4-rules-hook` after a compaction and before a card goes up). A repo script on
+  a session machine, where there is no `t3` command, reads these too (AI-906):
+  - `launch`: `{at, by, text}`, the session's first message whoever sent it (`by`
+    is `user`, `agent` or `system`), cut at 16,000 characters, or null. It can be
+    an agent's brief, so it stays out of what an agent gets after a compaction.
+  - `sameIssue`: `[{threadId, title, issues}]`, the project's other sessions linked
+    to one of this session's issues, settled and archived ones too, newest link
+    first, at most 20. `issues` holds the issues they share, not all of the other
+    session's. `?issue=USA-6441` adds an issue to look up, for a session with no
+    linked issue.
+  - `picked` on each answer: `[{label, description}]`, the options the user chose
+    as the card described them. An answer in the user's own words has an empty list.
 
 After a usage limit only a few threads resume at a time, so one order decides who
 waits hours (`t4/limitResumeOrder.ts`; T3's own sweep, this route and the

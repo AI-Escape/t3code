@@ -7,7 +7,8 @@
 import {
   type OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
-  type ThreadId,
+  type ProjectId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -16,9 +17,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { isHostVerifiedSystemMessage } from "./systemMessages.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
 import { sharedKeywords } from "./T4Spawn.ts";
+import * as T4Store from "./T4Store.ts";
 
 /** The fields of a turn item this reads; `OrchestrationV2TurnItem` fits it. */
 export interface ContextItem {
@@ -38,7 +41,11 @@ export interface ContextItem {
     readonly header?: string | undefined;
     readonly question?: string | undefined;
     readonly multiSelect?: boolean | undefined;
-    readonly options?: ReadonlyArray<{ readonly label: string }>;
+    readonly options?: ReadonlyArray<{
+      readonly label: string;
+      readonly description?: string | undefined;
+      readonly value?: string | undefined;
+    }>;
   }>;
   readonly questionAnswer?: {
     readonly answers?: Readonly<Record<string, unknown>>;
@@ -57,6 +64,8 @@ export interface ThreadContext {
     readonly multiSelect?: boolean;
     readonly options: ReadonlyArray<string>;
     readonly picks?: ReadonlyArray<string>;
+    /** The options the user chose, as the card described them; empty for an answer in own words. */
+    readonly picked: ReadonlyArray<{ readonly label: string; readonly description: string }>;
     readonly answer: string;
   }>;
   readonly open: ReadonlyArray<{
@@ -177,6 +186,45 @@ const answerPicks = (value: unknown): ReadonlyArray<string> => {
   return text.length === 0 ? [] : [text];
 };
 
+/** Put before an answer the user began on a card that was replaced meanwhile. */
+const BEGUN_ON_EARLIER_CARD =
+  /^\(I started this answer on your earlier question - [\s\S]*? - before you replaced it with this one\.\)\s*/;
+
+/**
+ * The options an answer chose. A note sits under its pick, so only the first line names one. The
+ * dashboard can store a multi-select as one text: a line per pick (`A`, `- A` or `A - its note`),
+ * then a blank line and the note.
+ */
+const pickedOptions = (
+  question: NonNullable<ContextItem["questions"]>[number],
+  picks: ReadonlyArray<string>,
+): ThreadContext["answers"][number]["picked"] => {
+  const options = question.options ?? [];
+  const named = (line: string) => options.find((o) => o.label === line || o.value === line);
+  const chosen = new Set(
+    picks.flatMap((pick) => {
+      const lines = pick
+        .replace(BEGUN_ON_EARLIER_CARD, "")
+        .split("\n")
+        .map((line) => line.trimEnd());
+      if (question.multiSelect !== true) return [named(lines[0] ?? "")];
+      const end = lines.indexOf("");
+      return (end < 0 ? lines : lines.slice(0, end)).map((line) => {
+        const text = line.replace(/^- /, "");
+        return (
+          named(text) ??
+          options
+            .filter((o) => text.startsWith(`${o.label} - `))
+            .toSorted((a, b) => b.label.length - a.label.length)[0]
+        );
+      });
+    }),
+  );
+  return options
+    .filter((option) => chosen.has(option))
+    .map(({ label, description }) => ({ label, description: description ?? "" }));
+};
+
 export const buildThreadContext = (
   items: ReadonlyArray<ContextItem>,
   limits: { readonly notes?: number; readonly answers?: number } = {},
@@ -234,6 +282,7 @@ export const buildThreadContext = (
         ...(q.multiSelect === true ? { multiSelect: true } : {}),
         options: (q.options ?? []).map((o) => o.label),
         ...(isMulti ? { picks: picks.map((p) => clip(p, 500)) } : {}),
+        picked: pickedOptions(q, picks),
         answer: clip(answer, 1500),
       });
     }
@@ -330,6 +379,56 @@ export const readThreadContext = Effect.fn("t4.readThreadContext")(function* (th
       }),
     ),
   );
+});
+
+/**
+ * The session's first message, whoever sent it. Call it after `readThreadContext`, which brings a
+ * cold-archived session's rows back.
+ */
+export const readThreadLaunch = Effect.fn("t4.readThreadLaunch")(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_turn_items
+    WHERE thread_id = ${threadId} AND type = 'user_message'
+    ORDER BY ordinal, turn_item_id LIMIT 1
+  `.pipe(NodeSqliteClient.readOnly);
+  const item = row && Option.getOrUndefined(decodeItem(row.payload_json));
+  if (item?.type !== "user_message") return null;
+  return {
+    at: iso(item.startedAt ?? item.updatedAt),
+    by: item.createdBy,
+    text: clip(item.text, 16_000),
+  };
+});
+
+/**
+ * The project's other sessions linked to one of these issues, settled and archived ones too, newest
+ * link first. Looks up each issue and then only the sessions it names, never the whole project.
+ */
+export const readSameIssueThreads = Effect.fn("t4.readSameIssueThreads")(function* (input: {
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId;
+  readonly issues: ReadonlyArray<{ readonly provider: string; readonly identifier: string }>;
+}) {
+  const store = yield* T4Store.T4Store;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const links = (yield* Effect.forEach(input.issues, ({ provider, identifier }) =>
+    store.issueLinksFor(provider, identifier),
+  ))
+    .flat()
+    .filter((link) => link.threadId !== input.threadId)
+    .toSorted((a, b) => b.linkedAt.localeCompare(a.linkedAt));
+  if (links.length === 0) return [];
+  const byThread = Map.groupBy(links, (link) => ThreadId.make(link.threadId));
+  const known = yield* threads.getThreadLinkMetadata([...byThread.keys()]);
+  return [...byThread]
+    .flatMap(([threadId, shared]) => {
+      const thread = known[threadId];
+      if (thread?.projectId !== input.projectId) return [];
+      const issues = [...new Set(shared.map((link) => link.identifier))];
+      return [{ threadId, title: thread.title, issues }];
+    })
+    .slice(0, 20);
 });
 
 export const compactionContextText = (context: ThreadContext, steersOnly = false): string => {
