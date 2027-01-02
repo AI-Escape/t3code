@@ -1830,8 +1830,17 @@ const make = Effect.gen(function* () {
 
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(
     "ThreadManagementService.interruptThread",
-  )(function* (input) {
-    const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
+  )(function* (request) {
+    // t4 fork (AI-908): between the stall guard's cut and its restart no turn is active, and the
+    // restart is what this stops. Read first, as it can start while the runs are read.
+    const restarting = StallRestarts.comingIn(request.threadId);
+    const target = yield* getProjectThreadRecords(request, ["runs", "providerTurns"]);
+    const input: ThreadManagementInterruptInput =
+      request.runId === undefined &&
+      restarting !== undefined &&
+      latestActiveRun(target) === undefined
+        ? { ...request, runId: restarting, followRestart: true }
+        : request;
     const explicitRun =
       input.runId === undefined
         ? undefined
