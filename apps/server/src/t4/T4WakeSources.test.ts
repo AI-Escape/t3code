@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { NodeId, ProjectId } from "@t3tools/contracts";
+import { NodeId, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -11,7 +11,12 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
-import { type WakeInputs, wakeSourcesFor, wakeSourcesOf } from "./T4WakeSources.ts";
+import {
+  type WakeInputs,
+  wakeSourcesFor,
+  wakeSourcesInLists,
+  wakeSourcesOf,
+} from "./T4WakeSources.ts";
 
 const shell = (over: Partial<WakeInputs["shell"]> = {}): WakeInputs["shell"] =>
   ({
@@ -39,6 +44,13 @@ const inputs = (over: Partial<WakeInputs> = {}): WakeInputs => ({
   ...over,
 });
 
+/** A look at one thread, which finds the same as the look at many. */
+const look = Effect.fnUntraced(function* (id: string) {
+  const own = yield* wakeSourcesFor(id);
+  assert.deepStrictEqual((yield* wakeSourcesInLists())(shell({ id: ThreadId.make(id) })), own);
+  return own;
+});
+
 const kinds = (input: WakeInputs) => wakeSourcesOf(input).sources.map((s) => s.kind);
 
 it.effect("reports an open release-manager handoff even without a watched or queued PR", () => {
@@ -64,12 +76,12 @@ it.effect("reports an open release-manager handoff even without a watched or que
       projectId,
       summary: "Release verification complete",
     });
-    assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, [
+    assert.deepStrictEqual((yield* look("t1"))?.sources, [
       { kind: "handoff", detail: "handoff: Release verification complete" },
     ]);
-    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
+    assert.deepStrictEqual((yield* look("rm"))?.sources, []);
     yield* store.settleHandoffs({ fromThreadId: "t1", toThreadId: "rm" });
-    assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+    assert.deepStrictEqual((yield* look("t1"))?.sources, []);
     const hold = { projectId, ownerThreadId: "t1", pr: 6332, state: "held" } as const;
     yield* store.updateRelease({
       ...hold,
@@ -79,23 +91,48 @@ it.effect("reports an open release-manager handoff even without a watched or que
         nextAction: "Assign slot",
       },
     });
-    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, [
+    assert.deepStrictEqual((yield* look("rm"))?.sources, [
       { kind: "release", detail: "#6332 Assign slot" },
     ]);
     // Editing note alone preserves the operational hold; explicit userPause clears it (AI-500).
     yield* store.updateRelease({ ...hold, note: "Still waiting on #6201" });
-    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, [
+    assert.deepStrictEqual((yield* look("rm"))?.sources, [
       { kind: "release", detail: "#6332 Assign slot" },
     ]);
     yield* store.updateRelease({ ...hold, userPause: true });
-    assert.deepStrictEqual((yield* wakeSourcesFor("rm"))?.sources, []);
-    assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+    assert.deepStrictEqual((yield* look("rm"))?.sources, []);
+    assert.deepStrictEqual((yield* look("t1"))?.sources, []);
     yield* store.setMeta("completion-open:t1", "pending");
     yield* store.setMeta("recovery-armed:t1", "1");
-    const afterLegacyMeta = yield* wakeSourcesFor("t1");
+    const afterLegacyMeta = yield* look("t1");
     assert.deepStrictEqual(afterLegacyMeta?.sources, []);
     assert.isFalse("completion" in (afterLegacyMeta ?? {}));
     assert.equal(yield* store.meta("completion-open:t1"), "pending");
+    const at = "2026-12-01T17:00:00.000Z";
+    yield* store.addReleaseWaiter({ projectId, pr: 6400, threadId: "t1" });
+    yield* store.insertWake({
+      threadId: "t1",
+      threadTitle: "Owner",
+      byThreadId: "t1",
+      note: "Look again",
+      schedule: { kind: "at", spec: at },
+      due: at,
+      createdAt: at,
+      fired: 0,
+    });
+    yield* store.setSettleRequest("t1", at);
+    assert.deepStrictEqual(yield* look("t1"), {
+      threadId: "t1",
+      sources: [
+        { kind: "wake", detail: "1 t4 wake(s)" },
+        { kind: "release", detail: "waiting on PR #6400" },
+      ],
+      exempt: null,
+      settling: true,
+    });
+    const other = yield* look("rm");
+    assert.deepStrictEqual(other?.sources, []);
+    assert.isFalse(other?.settling);
   }).pipe(Effect.provide(layer));
 });
 
@@ -148,12 +185,10 @@ it.effect("finds only the scheduled wakes that will still reach this thread", ()
       }),
     );
     yield* Effect.gen(function* () {
-      assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, [
-        { kind: "wake", detail: "pending" },
-      ]);
+      assert.deepStrictEqual((yield* look("t1"))?.sources, [{ kind: "wake", detail: "pending" }]);
       // A list that cannot be read counts as no wake.
       yield* sql`DROP TABLE scheduled_tasks`;
-      assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+      assert.deepStrictEqual((yield* look("t1"))?.sources, []);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -73,7 +73,9 @@ import * as EventStore from "../EventStore.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import { answerAntigravityHelperQuestion } from "../../t4/remote/sessionBoxAntigravityQuestions.ts";
 import { sessionBoxOnThisDisk } from "../../t4/remote/SessionBoxMockAgent.testkit.ts";
+import { loadSessionBoxWorker } from "../../t4/remote/sessionBoxWorker.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
   type AntigravityAdapterOptions,
@@ -513,6 +515,24 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     pollParkedSubagents: Effect.andThen(parkedPollerAsleep.await, TestClock.adjust("3 seconds")),
     continuation: { createdBy: "agent" as const, creationSource: "provider" as const },
   };
+});
+
+/** A Session Box whose helper questions are answered in this process, in step with the test clock. */
+const sessionBoxAnsweringHere = (): T4SessionBoxManager.T4SessionBoxManager["Service"] => ({
+  ...sessionBoxOnThisDisk().manager,
+  runCommand: (_box, input) =>
+    answerAntigravityHelperQuestion(String(input.stdin)).pipe(
+      Effect.orDie,
+      Effect.map((stdout) => ({
+        code: 0,
+        signal: null,
+        stdout,
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+      })),
+    ),
 });
 
 /** Opens an Antigravity harness whose first prompt emits a running command or detached child. */
@@ -2519,6 +2539,70 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       }).pipe(Effect.provide(layerSession)),
     );
 
+    // t4 fork (AI-958)
+    it.effect.each([
+      { label: "sends it again", newerSteer: false },
+      { label: "leaves it pending once a newer steer takes its place", newerSteer: true },
+    ])("$label when agy refuses a steer while a tool waits for permission", ({ newerSteer }) =>
+      Effect.gen(function* () {
+        const refused = yield* Deferred.make<void>();
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.6.7",
+            holdsFirstPrompt: true,
+            initialToolCalls: [],
+            skipInitialReply: true,
+            skipInitialUsage: true,
+            onFollowUpPrompt: ({ attempt, send }) =>
+              attempt === 1
+                ? Deferred.succeed(refused, undefined).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        EffectAcpErrors.AcpRequestError.internalError(
+                          `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                        ),
+                      ),
+                    ),
+                  )
+                : send(u.msg("Brief answer.")).pipe(
+                    Effect.andThen(send(AGY_USAGE)),
+                    Effect.as(END_TURN),
+                  ),
+          },
+        );
+        const steerId = MessageId.make("message-antigravity-refused-steer");
+        const newerId = MessageId.make("message-antigravity-newer-steer");
+        const turn = yield* agy.thread.startTurn("prompt 1");
+        yield* agy.send(u.thought("Thinking."));
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "reasoning",
+        );
+        yield* turn.steer("Keep it brief", { messageId: steerId });
+        yield* Deferred.await(refused);
+        if (newerSteer) yield* turn.steer("One line only", { messageId: newerId });
+        yield* TestClock.adjust("1 minute");
+
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(turn), "Brief answer.");
+        assert.deepEqual(
+          agy.prompts.slice(1).map(({ prompt }) => prompt),
+          ["Keep it brief", newerSteer ? "One line only" : "Keep it brief"].map((text) => [
+            { type: "text" as const, text },
+          ]),
+        );
+        // A message left pending goes out after the turn; any other counts as delivered.
+        const lastStatus = new Map(
+          steerEvents(agy.harness.events()).map(([id, status]) => [id, status] as const),
+        );
+        assert.deepEqual(
+          [...lastStatus].flatMap(([id, status]) => (status === "pending" ? [id] : [])),
+          newerSteer ? [steerId] : [],
+        );
+      }).pipe(Effect.provide(layerSession)),
+    );
+
     // regression: #51206 agy left the steer's session/prompt open after its final reply
     it.effect("completes a steered turn whose steer prompt stays open", () =>
       Effect.gen(function* () {
@@ -2558,10 +2642,15 @@ describe("AntigravityAdapter work after the prompt ends", () => {
   });
 
   it.effect.each([
-    { reports: "after the prompt ends", duringPrompt: false },
-    { reports: "while the prompt runs", duringPrompt: true },
-  ])("keeps a detached subagent running until it reports $reports", ({ duringPrompt }) =>
+    { reports: "after the prompt ends", duringPrompt: false, where: "on this machine" },
+    { reports: "while the prompt runs", duringPrompt: true, where: "on this machine" },
+    { reports: "after the prompt ends", duringPrompt: false, where: "on a Session Box" },
+    { reports: "while the prompt runs", duringPrompt: true, where: "on a Session Box" },
+  ])("keeps a detached subagent running until it reports $reports $where", (testCase) =>
     Effect.gen(function* () {
+      const { duringPrompt } = testCase;
+      const onBox = testCase.where === "on a Session Box";
+      if (onBox) yield* Effect.promise(() => loadSessionBoxWorker("antigravity"));
       const profile = yield* makeAgyProfile("t3-ag-kids-");
       yield* profile.seedSubagent("child-1");
       const report = profile.writeJson(SESSION_ID, "messages", "report.json", {
@@ -2571,7 +2660,11 @@ describe("AntigravityAdapter work after the prompt ends", () => {
 
       const agy = yield* openRunningCommand(
         {},
-        { profileDirectory: profile.dir, detachedChild: true },
+        {
+          profileDirectory: profile.dir,
+          detachedChild: true,
+          ...(onBox ? { sessionBoxes: sessionBoxAnsweringHere() } : {}),
+        },
       );
       const turn = yield* agy.thread.startTurn("research");
       yield* agy.awaitPromptSettled();
@@ -2579,6 +2672,8 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       if (!duringPrompt) {
         yield* TestClock.adjust("10 minutes");
         yield* report;
+        // A Session Box's "still works" is reused for at most this long.
+        if (onBox) yield* TestClock.adjust("14 seconds");
         yield* agy.send(u.msg("The researcher found it."));
         yield* agy.send(AGY_USAGE);
         yield* TestClock.adjust("3 seconds");

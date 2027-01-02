@@ -360,7 +360,7 @@ t4's doctrine and skills are updated to name the MCP tools.
 
 - The t4 image builds this fork (pnpm 11, Node 24) and runs the server bundle
   (`node apps/server/scripts/cli.ts build`, `node dist/bin.mjs`), pinned to a fork commit.
-  `build:bundle` alone leaves out the checkpoint worker for Session Boxes.
+  `build:bundle` alone leaves out the workers for Session Boxes.
 - Upstream releases merge into `t4`; fork code lives in new files where
   possible, with small marked hooks in upstream files.
 
@@ -445,6 +445,26 @@ server, so every capture failed with "not a git repository".
 - **Moving a session to a box** brings the checkpoints of the threads in that worktree in
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
+
+## Antigravity's own helpers on a Session Box (AI-953)
+
+T3 tells from Antigravity's files whether a helper that it started itself (`invoke_subagent`) still works.
+AI-770 had a second, shorter version of those rules for boxes. It read a file Antigravity never writes, so
+a turn there ended while its helpers still worked.
+
+- **The same readers run on the box**, in a worker of their own (`session-box-antigravity-worker.ts`,
+  sent and started like the checkpoint worker). The files cannot be copied instead: one is a live SQLite
+  database, a missing one makes a finished helper look busy, and a session with 58 helpers has 20 MB.
+- **Nothing is started for a session without helper records.** One small file request says so.
+- **"Still works" is reused** for 5 seconds, because T3 polls each helper on its own. "Nothing works"
+  ends a turn and is always asked again.
+- **A slow answer is reused for twice the time it took.** Helpers ask one after the other, under the lock
+  that Stop needs for its 15 seconds. With a fixed time, an answer of 6 seconds was old before the next
+  helper's turn, so 8 helpers kept Stop waiting for over a minute. A question is given up after 7 seconds.
+- **"Still works" outlives failed runs for 30 seconds.** A box is slowest to answer while its helpers
+  work hard.
+- **A swarm worker that waits for a message shows as idle on a box.** T3 would otherwise ask about it
+  every 3 seconds for as long as it waits.
 
 ## A helper that a usage limit stops (AI-856)
 
@@ -745,10 +765,26 @@ whether one item was already accounted for.
   skips what is already accounted for. A new caller that skips other items of a run would have a later
   turn take them for delivered.
 - **Older records list every ID, in `history` and in `delivery`.** They are never rewritten, so both
-  lists are still read. A turn start loads the lists only from records it can use (`getTurnStartContext`).
+  lists still count. A turn start does not load them (AI-951): SQLite parses a whole record for each
+  field, 91 MB on our largest thread. `getTurnStartContext` keeps the rest of such a record in memory and
+  names it in `longHandoffIds`. Ask about single items with `getLeftOutItemIds`, and read the record with
+  `getContextHandoffs` before writing it back, or its lists are lost.
 - **At the next merge of T3:** take #62926 and #62961 as they come, and turn the `omittedRuns` entries
   of #62961 into pairs in `omittedHistory`. Upstream's own form lists messages by ID and would be about
   7 MB on our largest thread. Keep our copy of #65290 through v0.1.18, which does not have it.
+
+## What a turn start reads of its thread (AI-951)
+
+A turn start used to read every run, attempt and provider turn. On a release manager with 16,776 runs
+that took seconds and ran hundreds of times a day.
+
+- **`getTurnStartContext` leaves out old completed runs.** Each question a start asks walks back to the
+  newest run that answers it, or is about runs that did not complete. The store finds the first kind
+  with one query each and keeps everything from the oldest of them on, and all runs of the second kind.
+- **A new question needs its own run in that read.** Code in `ProviderTurnStartService` that asks about
+  the newest completed run with some other property gets a wrong answer when that run is an old one. Add
+  the property to `readTurnStartRuns`, or read all runs with `getThreadRecords` when the step is rare.
+- **There is no separate path for short threads,** so the stories run the same read and catch this.
 
 ## Connections of a Session Box (AI-831)
 

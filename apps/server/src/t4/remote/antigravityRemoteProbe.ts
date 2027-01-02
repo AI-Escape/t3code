@@ -2,7 +2,6 @@
  * t4 fork (AI-770): Batched `POST /antigravity/probe` reader for Antigravity `profileDirectory`
  * state on remote Session Boxes (replaces local `AntigravityChildWork` filesystem reads over 1 RTT).
  */
-import type { AcpPromptBackgroundActivity } from "@t3tools/provider-acp/server/adapter";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -19,7 +18,7 @@ import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 
 const TRANSCRIPT_TAIL_BYTES = 262_144;
-const NATIVE_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+export const NATIVE_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const SAFE_LOG_FILENAME_RE = /^[A-Za-z0-9._-]{1,160}$/;
 const DEFAULT_MANAGED_HOOKS_PATH = "/defaults/antigravity-managed/hooks.json";
 const PROFILE_PREP_TIMEOUT_MS = 15_000;
@@ -209,26 +208,6 @@ const REMOTE_ANTIGRAVITY_PROFILE_PREP_SCRIPT = [
   'process.stdout.write(JSON.stringify({ ok: true, tokenLinked, profileMcpNames }) + "\\n");',
 ].join("\n");
 
-interface RemoteSwarmRoster {
-  readonly members?: ReadonlyArray<{
-    readonly conversationId?: string;
-    readonly state?: string;
-    readonly working?: boolean;
-    readonly killed?: boolean;
-    readonly stopped?: boolean;
-  }>;
-}
-
-function parseSwarmRoster(content: string | undefined): RemoteSwarmRoster | null {
-  if (!content) return null;
-  try {
-    const parsed = JSON.parse(content) as RemoteSwarmRoster;
-    return typeof parsed === "object" && parsed !== null ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 function parseExecutedModel(content: string | undefined): string | undefined {
   if (!content) return undefined;
   const lines = content.split("\n");
@@ -327,114 +306,6 @@ export const probeAntigravityExecutedModel = Effect.fn("t4.antigravityRemoteProb
     return entry?.ok ? parseExecutedModel(entry.content) : undefined;
   },
 );
-
-export const probeAntigravityChildrenAtWork = Effect.fn("t4.antigravityRemoteProbe.childrenAtWork")(
-  function* (
-    manager: T4SessionBoxManager.T4SessionBoxManager["Service"],
-    box: T4SessionBoxRow,
-    profileDirectory: string,
-    rootSessionId: string,
-    toolCallIds: ReadonlyArray<string>,
-  ): Effect.fn.Return<{
-    readonly atWork: ReadonlyArray<string>;
-    readonly parked: ReadonlyArray<string>;
-    readonly ended: ReadonlyArray<string>;
-  }> {
-    const empty = { atWork: [], parked: [], ended: [] };
-    if (!NATIVE_ID_RE.test(rootSessionId) || toolCallIds.length === 0) return empty;
-    const results = yield* manager
-      .antigravityProbe(box, {
-        profileDirectory,
-        paths: [
-          {
-            kind: "readdir",
-            rel: ["antigravity-acp", "brain", rootSessionId, ".system_generated", "subagents"],
-          },
-          {
-            kind: "readFile",
-            rel: [
-              "antigravity-acp",
-              "brain",
-              rootSessionId,
-              ".system_generated",
-              "swarm",
-              "roster.json",
-            ],
-            tailBytes: TRANSCRIPT_TAIL_BYTES,
-          },
-        ],
-      })
-      .pipe(Effect.orElseSucceed(() => null));
-    if (results === null) return empty;
-    const rosterItem = results[1];
-    const parsed = rosterItem?.ok ? parseSwarmRoster(rosterItem.content) : null;
-    if (parsed === null) return empty;
-    const members = Array.isArray(parsed.members) ? parsed.members : [];
-    const atWork: Array<string> = [];
-    const parked: Array<string> = [];
-    const ended: Array<string> = [];
-    for (const id of toolCallIds) {
-      const convId = id.startsWith("swarm:") ? id.slice(6) : id;
-      const member = members.find((m) => m.conversationId === convId);
-      if (!member) continue;
-      if (
-        member.killed ||
-        member.stopped ||
-        member.state === "killed" ||
-        member.state === "stopped"
-      ) {
-        ended.push(id);
-      } else if (member.working || member.state === "working") {
-        atWork.push(id);
-      } else {
-        parked.push(id);
-      }
-    }
-    return { atWork, parked, ended };
-  },
-);
-
-export const probeAntigravityBackgroundActivity = Effect.fn(
-  "t4.antigravityRemoteProbe.backgroundActivity",
-)(function* (
-  manager: T4SessionBoxManager.T4SessionBoxManager["Service"],
-  box: T4SessionBoxRow,
-  profileDirectory: string,
-  rootSessionId: string,
-): Effect.fn.Return<AcpPromptBackgroundActivity | undefined> {
-  if (!NATIVE_ID_RE.test(rootSessionId)) return undefined;
-  const results = yield* manager
-    .antigravityProbe(box, {
-      profileDirectory,
-      paths: [
-        {
-          kind: "readFile",
-          rel: [
-            "antigravity-acp",
-            "brain",
-            rootSessionId,
-            ".system_generated",
-            "swarm",
-            "roster.json",
-          ],
-          tailBytes: TRANSCRIPT_TAIL_BYTES,
-        },
-      ],
-    })
-    .pipe(Effect.orElseSucceed(() => null));
-  const rosterItem = results?.[0];
-  const parsed = rosterItem?.ok ? parseSwarmRoster(rosterItem.content) : null;
-  if (parsed === null) return undefined;
-  const members = Array.isArray(parsed.members) ? parsed.members : [];
-  const working = members.filter(
-    (m) => !m.killed && !m.stopped && (m.working === true || m.state === "working"),
-  );
-  if (working.length === 0) return undefined;
-  return {
-    holdsDeadline: true,
-    progressTokens: working.map((m) => m.conversationId ?? "worker"),
-  };
-});
 
 export const probeAntigravityLogTail = Effect.fn("t4.antigravityRemoteProbe.logTail")(function* (
   manager: T4SessionBoxManager.T4SessionBoxManager["Service"],

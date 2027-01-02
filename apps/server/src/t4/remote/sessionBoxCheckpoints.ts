@@ -1,16 +1,7 @@
-// oxlint-disable effecttsgo/node-builtin-import -- hashes and packs the worker file it sends.
 /**
  * t4 fork (AI-823): checkpoint operations that touch files as well as git run whole on the Session
- * Box that holds the worktree, by `session-box-checkpoint-worker.ts`. The file is sent once per
- * version, so a box that is already running needs no new image.
+ * Box that holds the worktree, by `session-box-checkpoint-worker.ts`.
  */
-import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-import * as NodeUtil from "node:util";
-
 import {
   VcsProcessExitError,
   VcsProcessSpawnError,
@@ -29,6 +20,7 @@ import {
   CheckpointRequest,
   checkpointReply,
 } from "./sessionBoxCheckpointProtocol.ts";
+import { runSessionBoxWorker } from "./sessionBoxWorker.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 
@@ -36,8 +28,6 @@ import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 const WORKER_TIMEOUT_MS = 10 * 60_000;
 /** What a stopped worker may take to remove its scratch files and end its git commands. */
 const WORKER_STOP_GRACE_MS = 30_000;
-const WORKER_MISSING_EXIT_CODE = 97;
-const RUN_WORKER_SCRIPT = `[ -f "$1" ] || exit ${WORKER_MISSING_EXIT_CODE}; exec node --no-warnings "$1"`;
 
 const encodeRequest = Schema.encodeEffect(Schema.fromJsonString(CheckpointRequest));
 const decodeRange = Schema.decodeUnknownEffect(
@@ -53,37 +43,6 @@ const decodeCommit = Schema.decodeUnknownEffect(
 type WorkerReply<Value> =
   | { readonly ok: true; readonly value: Value }
   | { readonly ok: false; readonly error: VcsError; readonly prepareObjectsIn?: string };
-
-const WORKER_FILE = "session-box-checkpoint-worker.mjs";
-
-const readWorker = async () => {
-  if (!import.meta.url.endsWith(".ts")) {
-    return NodeFSP.readFile(new URL(`./${WORKER_FILE}`, import.meta.url));
-  }
-  const outDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-checkpoint-pack-"));
-  try {
-    const script = new URL("../../../scripts/checkpoint-worker-pack.ts", import.meta.url).pathname;
-    await NodeUtil.promisify(NodeChildProcess.execFile)(process.execPath, [script, outDir]);
-    return await NodeFSP.readFile(NodePath.join(outDir, WORKER_FILE));
-  } finally {
-    await NodeFSP.rm(outDir, { recursive: true, force: true });
-  }
-};
-
-let worker: Promise<{ readonly path: string; readonly content: Buffer }> | undefined;
-export const loadCheckpointWorker = () => {
-  worker ??= readWorker().then(
-    (content) => {
-      const version = NodeCrypto.createHash("sha256").update(content).digest("hex").slice(0, 16);
-      return { path: `/tmp/t3-checkpoint-worker-${version}.mjs`, content };
-    },
-    (cause) => {
-      worker = undefined;
-      throw cause;
-    },
-  );
-  return worker;
-};
 
 /** `local` with the operations that also read or write files sent to the box of a box's folder. */
 export const routeCheckpointsToSessionBox = Effect.fn("routeCheckpointsToSessionBox")(function* (
@@ -109,37 +68,18 @@ export const routeCheckpointsToSessionBox = Effect.fn("routeCheckpointsToSession
       !(yield* VcsProcess.RunningSessionBoxOnly) &&
       !(yield* VcsProcess.Background) &&
       !(yield* VcsProcess.BackgroundGitWork);
-    const { path, content } = yield* Effect.tryPromise({
-      try: loadCheckpointWorker,
-      catch: spawnError,
-    });
-    const stdin = yield* encodeRequest(request).pipe(Effect.orDie);
-    const run = boxes
-      .runCommand(box.boxId, {
-        command: "sh",
-        args: ["-c", RUN_WORKER_SCRIPT, "sh", path],
-        // The worktree itself may be missing, which the operation answers for.
-        cwd: "/",
-        cgroup: "work",
-        stdin,
-        timeoutMs: WORKER_TIMEOUT_MS,
-        stopGraceMs: WORKER_STOP_GRACE_MS,
-        wakeIfStopped,
-      })
-      .pipe(
-        Effect.mapError(spawnError),
-        Effect.filterOrFail(
-          (result) => result !== null,
-          () => spawnError(new Error(VcsProcess.SESSION_BOX_NOT_RUNNING_DETAIL)),
-        ),
-      );
-    let result = yield* run;
-    if (result.code === WORKER_MISSING_EXIT_CODE) {
-      yield* boxes
-        .fsWrite(box, { path, content, mode: 0o600 }, { wakeIfStopped })
-        .pipe(Effect.mapError(spawnError));
-      result = yield* run;
-    }
+    const result = yield* runSessionBoxWorker(boxes, box, "checkpoint", {
+      stdin: yield* encodeRequest(request).pipe(Effect.orDie),
+      timeoutMs: WORKER_TIMEOUT_MS,
+      stopGraceMs: WORKER_STOP_GRACE_MS,
+      wakeIfStopped,
+    }).pipe(
+      Effect.mapError(spawnError),
+      Effect.filterOrFail(
+        (ended) => ended !== null,
+        () => spawnError(new Error(VcsProcess.SESSION_BOX_NOT_RUNNING_DETAIL)),
+      ),
+    );
     if (result.timedOut) {
       return yield* new VcsProcessTimeoutError({ ...context, timeoutMs: WORKER_TIMEOUT_MS });
     }

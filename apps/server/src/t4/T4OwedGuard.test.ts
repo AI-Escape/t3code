@@ -62,7 +62,8 @@ const harness = (input: {
   readonly standingRoles?: ReadonlyMap<string, T4Ledger.T4StandingRole>;
   readonly scheduled?: ReadonlyArray<Record<string, unknown>>;
   readonly runWatches?: ReadonlyArray<{ threadId: string; runId: string; name: string | null }>;
-  readonly replyWatches?: ReadonlyArray<{ threadId: string; who: string }>;
+  readonly replyWatches?: ReadonlyArray<{ threadId: string; who: string }> | "unreadable";
+  readonly childTasks?: ReadonlyArray<Record<string, unknown>>;
   readonly escalationCachePath?: string;
 }) => {
   const senderId = input.senderId ?? "t4-sender";
@@ -114,6 +115,8 @@ const harness = (input: {
     notice: boolean;
   }> = [];
 
+  const ownLooks: Array<string> = [];
+
   const makeWorld = () =>
     Effect.succeed({
       threads: [...byId.values()],
@@ -153,7 +156,11 @@ const harness = (input: {
     }),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed(byId.get(id) ?? null),
-      getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+      getThreadRecords: (id) =>
+        Effect.sync(() => {
+          ownLooks.push(id);
+          return { subagents: input.childTasks ?? [] } as never;
+        }),
     }),
     Layer.mock(T4Delivery.T4Delivery)({
       deliver: (d) =>
@@ -177,7 +184,10 @@ const harness = (input: {
       watches: Effect.succeed((input.runWatches ?? []) as never),
     }),
     Layer.mock(T4ReplyWatch.T4ReplyWatch)({
-      watches: Effect.succeed((input.replyWatches ?? []) as never),
+      watches:
+        input.replyWatches === "unreadable"
+          ? Effect.fail(new T4ReplyWatch.T4ReplyWatchError({ message: "unreadable" }))
+          : Effect.succeed((input.replyWatches ?? []) as never),
     }),
     TestClock.layer(),
   );
@@ -186,7 +196,7 @@ const harness = (input: {
     escalationCachePath: input.escalationCachePath ?? "/nonexistent/t4-escalations/open.json",
   });
   const run = (effect: Effect.Effect<void, never, never>) => effect.pipe(Effect.provide(layer));
-  return { target, sender, handoffs, delivered, sweep, run };
+  return { target, sender, handoffs, delivered, ownLooks, sweep, run };
 };
 
 describe("T4OwedGuard (AI-558)", () => {
@@ -229,6 +239,9 @@ describe("T4OwedGuard (AI-558)", () => {
           expect(h.delivered[1]!.notice).toBe(true);
           expect(h.delivered[1]!.text).toContain('Thread "USA-2603 Feature"');
           expect(h.delivered[1]!.text).toContain("did not recover after a t4 nudge");
+          const looks = h.ownLooks.length;
+          yield* h.sweep;
+          expect(h.ownLooks).toHaveLength(looks);
 
           // A fresh update to the handoff resets the fingerprint and allows one new nudge after 30m.
           h.handoffs[0] = {
@@ -274,6 +287,7 @@ describe("T4OwedGuard (AI-558)", () => {
       const cases: ReadonlyArray<{
         readonly name: string;
         readonly opts: Parameters<typeof harness>[0];
+        readonly looksOnItsOwn?: boolean;
       }> = [
         {
           name: "running",
@@ -367,16 +381,31 @@ describe("T4OwedGuard (AI-558)", () => {
           name: "merged release in flight",
           opts: { releases: [{ ownerThreadId: "t4-target", pr: 6734, state: "merged" }] },
         },
+        {
+          name: "helper at work",
+          opts: {
+            childTasks: [
+              { origin: "app_owned", completionWake: "always", status: "running", title: "review" },
+            ],
+          },
+          looksOnItsOwn: true,
+        },
+        {
+          name: "reply watches that cannot be read",
+          opts: { replyWatches: "unreadable" },
+          looksOnItsOwn: true,
+        },
       ];
       return Effect.forEach(
         cases,
-        ({ name, opts }) => {
+        ({ name, opts, looksOnItsOwn = false }) => {
           const h = harness(opts);
           return h.run(
             Effect.gen(function* () {
               yield* TestClock.adjust("45 minutes");
               yield* h.sweep;
               expect(h.delivered, `expected ${name} to be skipped`).toEqual([]);
+              expect(h.ownLooks, name).toHaveLength(looksOnItsOwn ? 1 : 0);
             }) as never,
           );
         },

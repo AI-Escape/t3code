@@ -37,14 +37,14 @@ import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as T4Sql from "../T4Sql.ts";
 import { startMockSessionAgent } from "./SessionBoxMockAgent.testkit.ts";
-import { loadCheckpointWorker } from "./sessionBoxCheckpoints.ts";
 import { ensureSessionBoxKeyPair, type SessionBoxConfig } from "./sessionBoxConfig.ts";
+import { loadSessionBoxWorker } from "./sessionBoxWorker.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
 
 // A built server reads a finished file; packing it from source would use up a baseline's budget.
 beforeAll(async () => {
-  await loadCheckpointWorker();
+  await loadSessionBoxWorker("checkpoint");
 });
 
 const BOX_ID = "box-ckpt";
