@@ -375,7 +375,7 @@ it.effect("a used-up account holds a delegated start only when its pool has no r
       assert.deepEqual((yield* starts(waited)).later, [fable], `${report}, Fable just reset`);
       assert.deepEqual(
         (yield* starts({ ...waited, waitMs: resetMs + 5 * 60_000 })).later,
-        waited.models,
+        [...waited.models],
         `${report}, all of them in the end`,
       );
       // A longer wait ends the start, and its parent hears until when.
