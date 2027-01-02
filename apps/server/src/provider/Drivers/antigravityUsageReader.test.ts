@@ -1,5 +1,8 @@
+import * as NodeSqlite from "node:sqlite";
+import type * as NodeWorkerThreads from "node:worker_threads";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -12,6 +15,7 @@ import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Tracer from "effect/Tracer";
 
+import * as AntigravityUsageThread from "../../t4/antigravityUsageThread.ts";
 import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
 
 import {
@@ -659,6 +663,44 @@ describe("readAntigravityUsage", () => {
       cache.dirty = false;
       yield* readAntigravityUsage(dir, 0, cache);
       assert.isFalse(cache.dirty);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("counts in a thread, and in the next when that one died (AI-968)", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* tempDir;
+      const fileOf = (name: string) => path.join(dir, `${name}.db`);
+      for (const name of ["first", "second"]) {
+        yield* seedDatabase(fileOf(name), (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (0, ?)", [
+              new Uint8Array(
+                protoBytes(1, protoBytes(4, [...protoNumber(2, 1000), ...protoText(11, name)])),
+              ),
+            ]);
+          }),
+        );
+      }
+      yield* fs.writeFileString(fileOf("unreadable"), "not a database");
+
+      using readHere = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "exec");
+      const [scanOfTheDead, nextScan] = yield* Effect.gen(function* () {
+        process.once("worker", (thread: NodeWorkerThreads.Worker) => void thread.terminate());
+        return [yield* readAntigravityUsage(dir, 0), yield* readAntigravityUsage(dir, 0)] as const;
+      }).pipe(Effect.provide(AntigravityUsageThread.layer));
+      assert.deepEqual(readHere.mock.calls, []);
+
+      assert.deepEqual(scanOfTheDead.errors, [fileOf("first"), fileOf("unreadable")]);
+      assert.deepEqual(
+        records(scanOfTheDead).map((record) => record.dedupeKey),
+        ["antigravity:11:second"],
+      );
+      assert.deepEqual(nextScan.errors, [fileOf("unreadable")]);
+      assert.deepStrictEqual(nextScan, yield* readAntigravityUsage(dir, 0));
+      assert.isNotEmpty(readHere.mock.calls);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

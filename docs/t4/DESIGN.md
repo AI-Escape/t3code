@@ -196,7 +196,10 @@ for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (`LocalSnapshotExportThread`) and the databases Antigravity keeps for its
 sessions (`antigravityDatabases.ts`). That last thread runs queries and knows
 nothing of Antigravity: with the readers in it, it would load the contracts too,
-122 MB for as long as T3 runs. Nor does t4 start a process from T3's own, on any
+122 MB for as long as T3 runs. Counting usage reads those databases from start to
+end, so that has a thread with the reader in it, which ends when there was
+nothing to read (`antigravityUsageThread.ts`).
+Nor does t4 start a process from T3's own, on any
 thread: the kernel copies T3's memory map for it and holds up the main thread
 meanwhile, so code outside Effect starts them with `launchProcess.ts`. Only the
 main thread has T3's launcher, so the packing asks it to run git and tar, and to
