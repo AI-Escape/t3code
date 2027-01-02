@@ -10,9 +10,7 @@ import * as Stream from "effect/Stream";
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-
-export const UNREAD_STEER_NOTE =
-  "You were stopped before you read this message, which arrived while your last turn ran:";
+import { withUnreadNote } from "./answerReceipts.ts";
 
 export class T4UnreadSteerReactor extends Context.Service<
   T4UnreadSteerReactor,
@@ -50,7 +48,7 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`server:t4-unread-steer:${item.messageId}`),
         threadId: item.threadId,
         messageId: MessageId.make(`message:t4-unread-steer:${item.messageId}`),
-        text: `${UNREAD_STEER_NOTE}\n\n${message.text}`,
+        text: withUnreadNote(message),
         attachments: message.attachments,
         dispatchMode: { type: "queue_after_active" },
         createdBy: "agent",

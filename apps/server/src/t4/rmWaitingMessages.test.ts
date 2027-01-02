@@ -27,6 +27,7 @@ const waiting = (
     },
     message: {
       id: `message:${id}`,
+      role: "user",
       text: `text ${id}`,
       attachments: [],
       createdBy: "agent",
@@ -64,6 +65,7 @@ describe("what a release manager reads together", () => {
     ["an attachment", { attachments: [{}] }, {}],
     ["composer context", { context: { records: [] } }, {}],
     ["a slash command", { text: "/compact" }, {}],
+    ["a skill mention", { text: "$release-manager" }, {}],
     ["a notification", { notification: {} }, {}],
     ["a helper's result", { delegatedCompletion: {} }, {}],
     ["a wake", { scheduledTaskId: "task:1" }, {}],
@@ -85,12 +87,13 @@ describe("what a release manager reads together", () => {
       createdBy: "system",
       senderThreadId: undefined,
     });
-    const { message, others } = read(waiting(1, { text: `${LINE}text 1` }), watch);
+    // A path at the start is no command behind a queue line, so its sender stays named.
+    const { message, others } = read(waiting(1, { text: `${LINE}/srv/Code/app text 1` }), watch);
     expect(others).toEqual(["run:2"]);
     expect(message.senderThreadId).toBeUndefined();
     expect(message.text.split("(t4: Your queue")).toHaveLength(2);
     expect(message.text).toMatch(
-      /2 messages waited[^]*=== 1 of 2, sent 12:00 PM PT ===\n[^]*thread:1[^]*text 1\n\n=== 2 of 2, sent 12:00 PM PT ===\ntext 2$/,
+      /2 messages waited[^]*=== 1 of 2, sent 12:00 PM PT ===\n[^]*thread:1[^]*\/srv\/Code\/app text 1\n\n=== 2 of 2, sent 12:00 PM PT ===\ntext 2$/,
     );
   });
 

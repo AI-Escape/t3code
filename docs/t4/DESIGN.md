@@ -509,7 +509,9 @@ waited for five minutes, T3 steers no new request into the running turn, so thos
 - **Nothing in the ledger changes.** An answer settles what its thread asked, whatever turn read it. The
   joined message has no sender for that reason; each part names its own.
 - **What the user wrote goes first and alone**: typed, a card's answer, or notes saved while the release
-  manager was stopped. Joined with 20 handoffs, a "stop" would be read last.
+  manager was stopped. Joined with 20 handoffs, a "stop" would be read last. A typed message that Stop
+  dropped unread is sent again as an agent's message, so its first line says that the user wrote it
+  (`typedByUser`).
 - **A message that T3 follows by its run keeps its turn**: a wake, a notification, a helper's result, a
   required output, a fresh session, another model. So does one with files, or with a slash command.
 - **48,000 characters a turn.** A turn that fails before the provider got its message brings it along

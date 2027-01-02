@@ -13,7 +13,7 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 
 import { isSlashCommandMessage } from "../orchestration-v2/ContextHandoffDelivery.ts";
-import { carriesCardAnswer } from "./answerReceipts.ts";
+import { carriesCardAnswer, typedByUser } from "./answerReceipts.ts";
 import { formatPacificTime } from "./pacificTime.ts";
 import { withoutBrief } from "./rmBrief.ts";
 import { carriesNotes } from "./rmHeldNotes.ts";
@@ -31,13 +31,11 @@ export interface Waiting {
  * The most one turn takes. When a turn fails before the provider got its message, the next turn
  * brings it along whole only up to 64,000 bytes (`handoffBudget.ts`).
  */
-export const MAX_TOGETHER_CHARS = 48_000;
+const MAX_TOGETHER_CHARS = 48_000;
 
 /** What the user typed or answered, also when another thread's message brings it along. */
 export const isUsersWord = (message: Message): boolean =>
-  (message.createdBy === "user" && message.scheduledTaskId === undefined) ||
-  carriesCardAnswer(message.id) ||
-  carriesNotes(message.text);
+  typedByUser(message) || carriesCardAnswer(message.id) || carriesNotes(message.text);
 
 /** The user's own words come first in a release manager's line; the rest keeps its order. */
 export const usersWordsFirst = (
@@ -51,6 +49,13 @@ export const usersWordsFirst = (
   ];
 };
 
+const senderNote = (message: Message): string => withMessageSenderNote(message, "");
+
+/** A command or skill mention, which the provider only runs when it opens the prompt. */
+const isCommand = (message: Message): boolean =>
+  isSlashCommandMessage(message) ||
+  (senderNote(message) !== "" && withMessageSenderNote(message, message.text) === message.text);
+
 /** A plain message from a thread or from t4. Whatever T3 follows up by its run keeps its own turn. */
 const canJoin = ({ run, message }: Waiting): boolean =>
   message.createdBy !== "user" &&
@@ -62,7 +67,7 @@ const canJoin = ({ run, message }: Waiting): boolean =>
   message.context === undefined &&
   message.joinedMessageIds === undefined &&
   message.attachments.length === 0 &&
-  !isSlashCommandMessage(message) &&
+  !isCommand(message) &&
   run.queueHeld !== true &&
   run.freshContext !== true &&
   run.outputSchema === undefined &&
@@ -85,7 +90,9 @@ export const readTogether = (input: {
   if (!canJoin(first)) return { message: first.message, others: [] };
   const part = ({ message, run }: Waiting) => ({
     at: formatPacificTime(DateTime.toEpochMillis(run.requestedAt), now),
-    text: withMessageSenderNote(message, withoutBrief(message.text)),
+    text: [senderNote(message), withoutBrief(message.text)]
+      .filter((text) => text !== "")
+      .join("\n\n"),
   });
   const parts = [part(first)];
   const others: Array<Waiting> = [];

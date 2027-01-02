@@ -26,6 +26,7 @@ import {
   formatQuestionAnswerReply,
   isCardAnswer,
   restartsReleaseManager,
+  typedByUser,
 } from "../t4/answerReceipts.ts";
 import {
   normalizeThreadPullRequestKey,
@@ -169,7 +170,7 @@ import {
 } from "../t4/questionBrief.ts";
 import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
 import { currentBriefFor } from "../t4/rmBrief.ts";
-import { readTogether, usersWordsFirst } from "../t4/rmWaitingMessages.ts";
+import { isUsersWord, readTogether, usersWordsFirst } from "../t4/rmWaitingMessages.ts";
 // t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
 import { bookedLogin } from "../t4/limitResumePace.ts";
 import {
@@ -9848,16 +9849,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.createdBy === "agent" &&
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
+      // t4 fork (AI-901): to a release manager, what the user types goes behind their own words only.
+      const goesFirst = typedByUser(command) && (yield* isReleaseManager(command.threadId));
+      const usersWords = new Set(
+        goesFirst ? projection.messages.filter(isUsersWord).map((message) => message.id) : [],
+      );
       // Only an early place is set here: the runs from it on move back by one.
       let earlyQueuePosition: number | undefined;
       if (carriesCardAnswer(command.messageId)) {
         earlyQueuePosition = cardAnswerQueuePosition(projection, incomingMessage);
-      } else if (
-        command.createdBy === "user" &&
-        command.scheduledTaskId === undefined &&
-        (yield* isReleaseManager(command.threadId))
-      ) {
-        earlyQueuePosition = usersWordQueuePosition(projection);
       } else if (command.steerFollowUpAfterRunOrdinal !== undefined) {
         const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
         const steerOrdinal =
@@ -9877,12 +9877,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               .filter(
                 (candidate) =>
                   candidate.status === "queued" &&
+                  !(goesFirst && !usersWords.has(candidate.userMessageId)) &&
                   (candidate.ordinal <= afterRunOrdinal ||
                     carriesCardAnswer(candidate.userMessageId) ||
                     earlierSteerMessageIds.has(candidate.userMessageId)),
               )
               .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
           ) + 1;
+      } else if (goesFirst) {
+        earlyQueuePosition = usersWordQueuePosition(projection);
       }
       const run: OrchestrationV2Run = {
         id: runId,

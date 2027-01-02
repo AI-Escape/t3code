@@ -8,9 +8,11 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import { constant } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as SqlError from "effect/sql/SqlError";
 
+import { isShownUserMessageItem } from "../src/orchestration-v2/modelSwitch.ts";
 import * as T4Sql from "../src/t4/T4Sql.ts";
 import * as T4Store from "../src/t4/T4Store.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
@@ -42,16 +44,15 @@ const messageOf = (p: OrchestrationV2ThreadProjection, runIndex: number) => {
 const count = (text: string, part: string) => text.split(part).length - 1;
 
 /** A story whose server knows `rm` as the release manager of the story's project. */
-const withReleaseManager = <A, E, R>(
+const withReleaseManager = Effect.fn("withReleaseManager")(function* <A, E, R>(
   name: string,
   rm: ThreadId,
   body: (store: T4Store.T4StoreShape) => Effect.Effect<A, E, R>,
-) =>
-  Effect.gen(function* () {
-    const store = yield* T4Store.T4Store;
-    yield* store.setReleaseManager(ProjectId.make(`project:${name}`), rm);
-    return yield* body(store);
-  }).pipe(Effect.provide(layerStore));
+) {
+  const store = yield* T4Store.T4Store;
+  yield* store.setReleaseManager(ProjectId.make(`project:${name}`), rm);
+  return yield* body(store);
+}, Effect.provide(layerStore));
 
 describe("Spec: a release manager reads what waits for it together (AI-901)", () => {
   it.effect("reads 50 handoffs in one turn and can answer each one", () => {
@@ -208,6 +209,48 @@ describe("Spec: a release manager reads what waits for it together (AI-901)", ()
     );
   });
 
+  it.effect("keeps the user's words in order and first when they could not be steered", () => {
+    const name = "rm-user-steer";
+    const rm = Thread.ref("rm-user-steer");
+    const story = Story.make({ name });
+    return withReleaseManager(name, rm, () =>
+      story(
+        Story.runningTurn(rm, "release what is green"),
+        Story.when(handoff(rm, 1)),
+        Story.when(Thread.steer(rm, "hold #7")),
+        Story.call(Provider.steerTurn, { threadId: rm, text: "hold #7" }),
+        Story.when(Thread.queue(rm, "and skip #8")),
+        Story.when(handoff(rm, 2)),
+        // The turn no longer takes it, so it joins the line behind what was typed later.
+        Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+        Story.when(Thread.stop(rm)),
+        Story.call(Provider.interruptTurn, { threadId: rm }),
+        // T4UnreadSteerReactor sends what Stop dropped unread again like this.
+        Story.when(
+          Thread.queue(
+            rm,
+            "You were stopped before you read this message from the user, which arrived while your last turn ran:\n\nand look at #9",
+            {
+              createdBy: "agent",
+              creationSource: "server",
+              messageId: "message:t4-unread-steer:message:typed",
+            },
+          ),
+        ),
+        Story.succeed(Provider.interruptTurn),
+        Story.emit(Provider.turnInterrupted(rm)),
+        Story.when(Thread.resumeQueue(rm)),
+        Story.turnStarts(rm, /hold #7$/),
+        Story.emit(Provider.turnCompleted(rm)),
+        Story.turnStarts(rm, /and skip #8$/),
+        Story.emit(Provider.turnCompleted(rm)),
+        Story.turnStarts(rm, /and look at #9$/),
+        Story.emit(Provider.turnCompleted(rm)),
+        Story.turnStarts(rm, /2 messages waited[^]*PR #1 is green[^]*PR #2 is green$/),
+      ),
+    );
+  });
+
   it.effect("keeps a wake, a notice and a message for another model in turns of their own", () => {
     const name = "rm-own-turn";
     const rm = Thread.ref("rm-own-turn");
@@ -299,7 +342,7 @@ describe("Spec: a release manager reads what waits for it together (AI-901)", ()
                 }),
                 Story.advance("61 minutes"),
                 Story.when(Thread.send(rm, "Continue where you left off.")),
-                Story.turnStarts(rm, "Continue where you left off."),
+                Story.turnStarts(rm, /Continue where you left off\.$/),
               ]),
           // The cut turn had them: they stay in the thread for the turn that goes on.
           Story.projection(rm, (p) => {
@@ -329,21 +372,24 @@ describe("Spec: a release manager reads what waits for it together (AI-901)", ()
         Story.call(Provider.steerTurn, { threadId: rm }),
         Story.fail(Provider.steerTurn, Provider.steerDeclined()),
         Story.when(handoff(rm, 2)),
+        Story.when(ask(5)),
+        Story.call(Provider.steerTurn, { threadId: rm }),
+        Story.fail(Provider.steerTurn, Provider.steerDeclined()),
 
         // A message that waits for 5 minutes keeps new asks out of the running turn.
         Story.advance("5 minutes"),
         Story.when(ask(3)),
-        Story.runs(rm, ["running", "queued", "queued", "queued"]),
+        Story.runs(rm, ["running", "queued", "queued", "queued", "queued"]),
 
         Story.emit(Provider.turnCompleted(rm)),
-        Story.turnStarts(rm, /3 messages waited[^]*ask 1\n[^]*PR #2 is green\n[^]*ask 3$/),
+        Story.turnStarts(rm, /4 messages waited[^]*ask 1\n[^]*PR #2 is green\n[^]*ask 3$/),
         Story.projection(rm, (p) => {
-          const shown = p.turnItems.filter(
-            (item) => item.type === "user_message" && item.runId === p.runs[1]!.id,
-          );
+          // The thread shows the joined message, and none of them again.
           assert.deepEqual(
-            shown.map((item) => item.type === "user_message" && item.text),
-            [messageOf(p, 1).text],
+            p.turnItems
+              .filter(isShownUserMessageItem)
+              .map((item) => item.type === "user_message" && item.text),
+            ["release what is green", messageOf(p, 1).text],
           );
         }),
 
@@ -397,6 +443,9 @@ describe("Spec: a release manager reads what waits for it together (AI-901)", ()
 
   it.effect("starts without the queue line when that can't be read", () => {
     const name = "rm-no-line";
+    const locked = Effect.fail(
+      new SqlError.SqlError({ reason: new SqlError.LockTimeoutError({ cause: null }) }),
+    );
     const rm = Thread.ref("rm-no-line");
     const story = Story.make({ name });
     return withReleaseManager(name, rm, (store) =>
@@ -413,10 +462,7 @@ describe("Spec: a release manager reads what waits for it together (AI-901)", ()
           T4Store.T4Store,
           T4Store.T4Store.of({
             ...store,
-            openHandoffs: () =>
-              Effect.fail(
-                new SqlError.SqlError({ reason: new SqlError.LockTimeoutError({ cause: null }) }),
-              ),
+            openHandoffs: constant(locked),
           }),
         ),
       ),
