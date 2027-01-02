@@ -4641,6 +4641,166 @@ it.effect(
 );
 
 it.effect(
+  "GET /api/t4/threads/:id/context returns the launch message and the project's other sessions on the issue (AI-906)",
+  () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+      const projectId = ProjectId.make("proj-same-issue");
+      const shell = (id: string): OrchestrationV2ThreadShell => ({
+        ...liveThreadShell(ThreadId.make(id)),
+        projectId,
+        title: `Session ${id}`,
+      });
+      const shells = new Map(["mine", "unlinked", "alone"].map((id) => [id, shell(id)]));
+      // What T3 still has: `gone` is deleted. Only `mine` is in the ledger's open world below.
+      const known: Record<string, { title: string; projectId: ProjectId }> = {
+        settled: { title: "Session settled", projectId },
+        both: { title: "Session both", projectId },
+        elsewhere: { title: "Session elsewhere", projectId: ProjectId.make("proj-other") },
+        mine: { title: "Session mine", projectId },
+      };
+
+      const services = yield* Layer.build(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          T4Store.layer.pipe(
+            Layer.provide(T4Sql.layerMemory),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+          Layer.mock(EnvironmentAuth)({
+            authenticateHttpRequest: () =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("dashboard"),
+                subject: "dashboard",
+                method: "bearer-access-token",
+                scopes: [AuthOrchestrationReadScope],
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+            getThreadLinkMetadata: (ids) =>
+              Effect.succeed(
+                Object.fromEntries(ids.flatMap((id) => (known[id] ? [[id, known[id]]] : []))),
+              ),
+          }),
+          Layer.mock(T4Ledger.T4Ledger)({
+            world: () =>
+              Effect.succeed({
+                threads: [shell("mine")],
+                byId: new Map([["mine", shell("mine")]]),
+                releaseManagers: new Set<string>(),
+                standingRoles: new Map(),
+                open: [],
+                live: [],
+              }),
+            isReleaseManager: () => false,
+            facts: () => ({ isReleaseManager: false, owes: 0, owedBy: 0 }),
+          }),
+        ),
+      );
+
+      const sql = Context.get(services, SqlClient.SqlClient);
+      const startedAt = "2026-12-30T09:00:00.000Z";
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, type, status, ordinal, updated_at, payload_json) VALUES
+        ('launch-item', 'mine', 'user_message', 'completed', 0, ${startedAt}, ${JSON.stringify({
+          id: "launch-item",
+          threadId: "mine",
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          status: "completed",
+          title: null,
+          driver: null,
+          startedAt,
+          completedAt: startedAt,
+          updatedAt: startedAt,
+          type: "user_message",
+          messageId: "launch-message",
+          inputIntent: "turn_start",
+          text: "Build the search box.",
+          createdBy: "agent",
+          creationSource: "mcp",
+          attachments: [],
+        })})`;
+
+      const store = Context.get(services, T4Store.T4Store);
+      const links = [
+        ["mine", "USA-1"],
+        ["both", "USA-1"],
+        ["settled", "USA-1"],
+        ["elsewhere", "USA-1"],
+        ["gone", "USA-1"],
+        ["mine", "USA-2"],
+        ["both", "USA-2"],
+        ["alone", "USA-3"],
+      ] as const;
+      for (const [index, [threadId, identifier]] of links.entries()) {
+        yield* store.linkIssue({
+          threadId,
+          provider: "linear",
+          identifier,
+          url: null,
+          title: null,
+          linkedAt: `2026-12-30T10:0${index}:00.000Z`,
+        });
+      }
+
+      const read = (path: string) =>
+        Effect.promise(async () => {
+          const res = await handler(
+            new Request(`http://t4.local/api/t4/threads/${path}`, {
+              headers: { authorization: "Bearer fixture" },
+            }),
+            Context.makeUnsafe(services.mapUnsafe),
+          );
+          expect(res.status).toBe(200);
+          return (await res.json()) as {
+            readonly issues: ReadonlyArray<string>;
+            readonly launch: unknown;
+            readonly sameIssue: ReadonlyArray<{ readonly threadId: string }>;
+          };
+        });
+
+      const mine = yield* read("mine/context");
+      expect(mine.launch).toEqual({ at: startedAt, by: "agent", text: "Build the search box." });
+      expect(mine.sameIssue).toEqual([
+        { threadId: "both", title: "Session both", issues: ["USA-2", "USA-1"] },
+        { threadId: "settled", title: "Session settled", issues: ["USA-1"] },
+      ]);
+
+      expect((yield* read("alone/context")).sameIssue).toEqual([]);
+
+      const unlinked = yield* read("unlinked/context");
+      expect(unlinked).toMatchObject({ launch: null, sameIssue: [] });
+      const asked = yield* read("unlinked/context?issue=usa-1");
+      expect(asked.issues).toEqual([]);
+      expect(asked.sameIssue.map(({ threadId }) => threadId)).toEqual(["settled", "both", "mine"]);
+
+      for (let index = 0; index < 25; index++) {
+        known[`many-${index}`] = { title: `Session ${index}`, projectId };
+        yield* store.linkIssue({
+          threadId: `many-${index}`,
+          provider: "linear",
+          identifier: "USA-3",
+          url: null,
+          title: null,
+          linkedAt: `2026-12-30T11:${index + 10}:00.000Z`,
+        });
+      }
+      const many = (yield* read("alone/context")).sameIssue;
+      expect(many).toHaveLength(20);
+      expect(many[0]?.threadId).toBe("many-24");
+    }),
+);
+
+it.effect(
   "POST /api/t4/internal/devbox-job and GET /api/t4/internal/devbox-job/:jobId/fetch enforce operate auth, validate payloads, strip spoofed fields, and stream archive headers (AI-766)",
   () =>
     Effect.gen(function* () {
