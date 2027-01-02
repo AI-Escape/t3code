@@ -112,9 +112,7 @@ export const sweep = Effect.gen(function* () {
   const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
   const waking = new Set(
     scheduledTasks._tag === "Some"
-      ? (yield* scheduledTasks.value.list()).tasks.flatMap((task) =>
-          task.threadId !== null && task.enabled && task.nextRunAt !== null ? [task.threadId] : [],
-        )
+      ? (yield* scheduledTasks.value.pendingWakes()).map((wake) => wake.threadId)
       : [],
   );
   const targets = toArchive(

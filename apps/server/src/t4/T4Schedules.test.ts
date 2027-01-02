@@ -22,6 +22,7 @@ const harness = () => {
       }),
       Layer.mock(ScheduledTasks.ScheduledTaskService)({
         list: () => Effect.sync(() => ({ tasks: [...tasks.values()] }) as never),
+        find: (id) => Effect.sync(() => (tasks.get(id) ?? null) as never),
         upsert: (input) =>
           Effect.sync(() => {
             const id = input.id ?? `task-${tasks.size + 1}`;

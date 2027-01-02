@@ -241,13 +241,11 @@ export const fallbackStatus = Effect.fn("t4.T4RoleFallback.status")(function* (
 const threadsWithTimedWake = Effect.gen(function* () {
   const scheduled = yield* ScheduledTasks.ScheduledTaskService;
   const now = yield* Clock.currentTimeMillis;
-  const { tasks } = yield* scheduled.list();
-  return new Set<string>(
-    tasks.flatMap(({ enabled, schedule, nextRunAt, threadId }) => {
+  const wakes = yield* scheduled.pendingWakes();
+  return new Set(
+    wakes.flatMap(({ schedule, threadId }) => {
       const dueAt = timedWakeDueAt(schedule);
-      return enabled && dueAt !== null && dueAt <= now && nextRunAt !== null && threadId !== null
-        ? [threadId]
-        : [];
+      return dueAt !== null && dueAt <= now ? [threadId] : [];
     }),
   );
 });

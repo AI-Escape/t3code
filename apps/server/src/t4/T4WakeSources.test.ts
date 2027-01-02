@@ -4,8 +4,11 @@ import { assert, describe, it } from "@effect/vitest";
 import { NodeId, ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import { makeScheduledTaskServiceLayer } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
 import { type WakeInputs, wakeSourcesFor, wakeSourcesOf } from "./T4WakeSources.ts";
@@ -96,6 +99,65 @@ it.effect("reports an open release-manager handoff even without a watched or que
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("finds only the scheduled wakes that will still reach this thread", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const at = "2026-12-01T17:00:00.000Z";
+    const later = "2099-01-01T00:00:00.000Z";
+    for (const [id, threadId, enabled, nextRunAt] of [
+      ["pending", "t1", 1, later],
+      ["finished", "t1", 1, null],
+      ["switched off", "t1", 0, later],
+      ["another thread's", "t2", 1, later],
+    ] as const) {
+      yield* sql`INSERT INTO scheduled_tasks ${sql.insert({
+        task_id: id,
+        title: id,
+        prompt: "Check it",
+        enabled,
+        schedule_json: `{"type":"once","runAt":"${nextRunAt ?? at}"}`,
+        project_id: "p",
+        thread_id: threadId,
+        workspace_strategy_json: '{"type":"root"}',
+        model_selection_json: '{"instanceId":"codex","model":"gpt-5"}',
+        runtime_mode: "full-access",
+        interaction_mode: "default",
+        created_by: "agent",
+        creation_source: "mcp",
+        created_at: at,
+        updated_at: at,
+        next_run_at: nextRunAt,
+        last_run_at: null,
+        last_run_status: "never",
+        last_run_error: null,
+        run_count: 0,
+      })}`;
+    }
+    const layer = Layer.mergeAll(
+      makeScheduledTaskServiceLayer({ sql }),
+      Layer.mock(T4Store.T4Store)({
+        wakes: () => Effect.succeed([]),
+        openHandoffs: () => Effect.succeed([]),
+        releaseQueue: () => Effect.succeed([]),
+        releaseWaiters: () => Effect.succeed([]),
+        settleRequests: () => Effect.succeed(new Map()),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(shell({ id }) as never),
+        getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, [
+        { kind: "wake", detail: "pending" },
+      ]);
+      // A list that cannot be read counts as no wake.
+      yield* sql`DROP TABLE scheduled_tasks`;
+      assert.deepStrictEqual((yield* wakeSourcesFor("t1"))?.sources, []);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 describe("wakeSourcesOf", () => {
   it("finds nothing for a thread with nothing set", () => {
     const result = wakeSourcesOf(inputs());
@@ -103,14 +165,10 @@ describe("wakeSourcesOf", () => {
     assert.equal(result.exempt, null);
   });
 
-  it("counts only this thread's own wakes, watches and debts", () => {
+  it("counts this thread's wakes, and only its own watches and debts", () => {
     const result = kinds(
       inputs({
-        scheduled: [
-          { threadId: "t1", enabled: true, nextRunAt: "2026-12-01T17:00:00Z", title: "check prod" },
-          { threadId: "t1", enabled: false, nextRunAt: "2026-12-01T17:00:00Z", title: "paused" },
-          { threadId: "t2", enabled: true, nextRunAt: "2026-12-01T17:00:00Z", title: "other" },
-        ],
+        scheduled: [{ title: "check prod" }],
         runWatches: [
           { threadId: "t1", runId: "1", name: "deploy" },
           { threadId: "t2", runId: "2", name: null },
