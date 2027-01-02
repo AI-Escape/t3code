@@ -22,6 +22,7 @@ import {
   type BoxFileRoute,
   type BoxFilesAnswer,
 } from "./sessionBoxFiles.ts";
+import { askMainThreadForTurns } from "./sessionBoxFileWrites.ts";
 import type { FoundHomeFiles } from "./sessionBoxHomeFileList.ts";
 
 const main = NodeWorkerThreads.parentPort!;
@@ -31,6 +32,22 @@ const reply = (message: BoxFilesThreadReply) => {
   // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker thread has no origin.
   main.postMessage(message);
 };
+
+const turnsToCome = new Map<number, () => void>();
+let nextTurnId = 0;
+askMainThreadForTurns((filePath) => {
+  const id = nextTurnId++;
+  const { promise: came, resolve } = Promise.withResolvers<void>();
+  turnsToCome.set(id, resolve);
+  reply({ type: "take-turn", id, filePath });
+  return {
+    came,
+    end: () => {
+      turnsToCome.delete(id);
+      reply({ type: "end-turn", id });
+    },
+  };
+});
 
 const files = makeSessionBoxFiles(options, (level, message, fields) =>
   reply({ type: "log", level, message, fields }),
@@ -42,6 +59,14 @@ const reasonOf = (cause: unknown) => (cause instanceof Error ? cause.message : S
 /** Requests that wait for a turn or write; aborted, those that wait give up. */
 const running = new Set<AbortController>();
 let isStopping = false;
+/** All that may still ask for a turn, which comes only while this thread hears the main thread. */
+const underway = new Set<Promise<unknown>>();
+const keepUnderway = <T>(work: Promise<T>): Promise<T> => {
+  underway.add(work);
+  const forget = () => underway.delete(work);
+  work.then(forget, forget);
+  return work;
+};
 
 /** Null when the request gave up, so nobody may be told that the file is here. */
 const take = async (
@@ -52,7 +77,7 @@ const take = async (
   if (isStopping) return null;
   running.add(giveUp);
   try {
-    return await files.take(route, body, giveUp.signal);
+    return await keepUnderway(files.take(route, body, giveUp.signal));
   } catch (cause) {
     if (giveUp.signal.aborted) return null;
     reply({
@@ -192,7 +217,8 @@ const stop = async () => {
     // It waits for its token or the rest of its body, so nothing was written for it.
     if (!running.has(giveUp) && !response.writableEnded) response.destroy();
   }
-  await Promise.all([
+  await Promise.allSettled([
+    ...underway,
     ...Array.from(openRequests.values(), ({ closed }) => closed),
     ...Array.from(handedOver.values(), ({ ended }) => ended),
   ]);
@@ -202,7 +228,7 @@ const stop = async () => {
 };
 
 const answerAboutList = (id: number, work: Promise<FoundHomeFiles | null>) => {
-  work.then(
+  keepUnderway(work).then(
     (found) => reply({ type: "list-answer", id, found, failure: null }),
     (cause: unknown) => reply({ type: "list-answer", id, found: null, failure: reasonOf(cause) }),
   );
@@ -250,6 +276,10 @@ main.on("message", (message: BoxFilesThreadMessage) => {
     case "token-checked":
       tokenAnswers.get(message.id)?.(message.refusal);
       tokenAnswers.delete(message.id);
+      return;
+    case "turn":
+      turnsToCome.get(message.id)?.();
+      turnsToCome.delete(message.id);
       return;
     case "close":
       void stop();
