@@ -595,6 +595,25 @@ first asks the machine, with the same rule as `working()` in t4's `devbox`: a jo
 5-minute load of 0.6 or more keeps the box, and so does a healthy box that cannot answer. The question
 never counts as activity, so the box stops at the first sweep after its job. A forced stop does not ask.
 
+## A Session Box whose agent hangs (AI-960)
+
+An agent that hangs still takes connections and never answers, on a machine AWS calls healthy. T3 asked
+it again forever, and the session stood still. After 5 minutes and 5 failed tries T3 restarts the machine
+on the same disk, at most once an hour, and then sets it up like any box that rebooted.
+
+- **Silence counts only while the link is known to work.** After a relay outage, or after T3 itself stood
+  still, every box is silent at once, and a restart ends the commands of all of them. So another box
+  must have answered within the minute, or this is the only silent box and its own port still takes
+  connections. Two hanging boxes therefore wait until a third one answers.
+- **The last look before a restart waits much longer than the others.** The agent on a busy machine can
+  be slow for minutes, and a restart would end the work that makes it slow.
+- **A box is looked at until it is set up, not until it answers.** After a restart the agent answers
+  `/health` and refuses everything else, a save before an idle stop too, and an idle session asks for
+  nothing that would set it up.
+- **The restart gives the sessions their tries back**, because those failed on the silent agent, and
+  tells them what stopped. A turn cut off by it is resumed whatever its error says: the provider only
+  sees its process end.
+
 ## Waiting for a place (AI-844)
 
 `maxRunning` limits how many boxes run. Waiting for a place once was a loop in each waiting session,
@@ -816,6 +835,9 @@ that took seconds and ran hundreds of times a day.
   the newest completed run with some other property gets a wrong answer when that run is an old one. Add
   the property to `readTurnStartRuns`, or read all runs with `getThreadRecords` when the step is rare.
 - **There is no separate path for short threads,** so the stories run the same read and catch this.
+- **Look at the plan of a new query, not at its time.** `thread_id = ? AND <id> IN (…)` can use the index
+  on the thread and visit every row of it. In memory that takes 50 ms, from disk over a second, and in a
+  small test database nothing. `+thread_id` makes SQLite use the key. `TurnStartReads.test.ts` checks it.
 
 ## Connections of a Session Box (AI-831)
 

@@ -174,9 +174,13 @@ export interface MockAgentState {
   codexLoginEqualAt: string | null;
   keepNullCodexLoginEqualAt: boolean;
   omitBootstrappedHealthFields: boolean;
-  rejectSecretsSyncWhenUnbootstrapped: boolean;
+  rejectWhenUnbootstrapped: boolean;
   healthCalls: number;
   failHealth: boolean;
+  /** AI-960: an agent that hangs. Its port takes connections, and no request gets an answer. */
+  hangs: boolean;
+  /** AI-960: the agent on a busy machine. Every request waits this long for its answer. */
+  answersAfterMs: number;
   snapshotTooLarge: boolean;
   /** AI-835: a box that cannot send its ~/private files in 10 seconds refuses the export. */
   refuseSnapshotForPrivate: boolean;
@@ -415,9 +419,11 @@ export async function startMockSessionAgent(
     codexLoginEqualAt: initialBootstrapped ? DateTime.formatIso(DateTime.nowUnsafe()) : null,
     keepNullCodexLoginEqualAt: false,
     omitBootstrappedHealthFields: false,
-    rejectSecretsSyncWhenUnbootstrapped: false,
+    rejectWhenUnbootstrapped: false,
     healthCalls: 0,
     failHealth: false,
+    hangs: false,
+    answersAfterMs: 0,
     snapshotTooLarge: false,
     refuseSnapshotForPrivate: false,
     snapshotPayloadText: "mock-tar-zst-snapshot-contents",
@@ -490,6 +496,8 @@ export async function startMockSessionAgent(
       res.end(text);
     };
 
+    if (state.hangs) return;
+    if (state.answersAfterMs > 0) await NodeTimersPromises.setTimeout(state.answersAfterMs);
     if (!checkAuth(req.headers.authorization)) {
       sendJson(401, { error: "unauthorized" });
       return;
@@ -564,7 +572,7 @@ export async function startMockSessionAgent(
       }
 
       if (req.method === "POST" && pathname === "/secrets/sync") {
-        if (state.rejectSecretsSyncWhenUnbootstrapped && !state.bootstrapped) {
+        if (state.rejectWhenUnbootstrapped && !state.bootstrapped) {
           sendJson(412, { error: "box_not_bootstrapped" });
           return;
         }
@@ -921,6 +929,10 @@ export async function startMockSessionAgent(
       if (req.method === "POST" && pathname === "/snapshot/export") {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as RemoteSnapshotExportRequest;
+        if (state.rejectWhenUnbootstrapped && !state.bootstrapped) {
+          sendJson(412, { error: "box_not_bootstrapped" });
+          return;
+        }
         state.snapshotExports.push(body);
         if (input.onBeforeSnapshotExport !== undefined) {
           await input.onBeforeSnapshotExport(body);

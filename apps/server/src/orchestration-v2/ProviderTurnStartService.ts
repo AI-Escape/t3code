@@ -2837,7 +2837,8 @@ export const layer: Layer.Layer<
         // The rollback already opened that fresh session; until something reaches it, it can take the recovery handoff.
         const nativeSessionUnprompted =
           nativeSessionLacksKeptTurns &&
-          !projection.attempts.some(
+          // An old run can have used it under another provider thread, so this needs every attempt.
+          !(yield* projectionStore.getThreadRecords(input.threadId, ["attempts"])).attempts.some(
             (source) => source.nativeThreadId === providerThread.nativeThreadRef?.nativeId,
           ) &&
           !projection.contextHandoffs.some(

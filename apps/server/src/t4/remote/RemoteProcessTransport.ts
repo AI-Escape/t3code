@@ -157,6 +157,8 @@ export class RemoteSessionTransportError extends Schema.TaggedError<RemoteSessio
     boxId: Schema.String,
     status: Schema.optional(Schema.Number),
     reason: Schema.String,
+    /** How long the box held an open connection without a word, when that is how the request failed (AI-960). */
+    unansweredMs: Schema.optional(Schema.Number),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -595,6 +597,20 @@ function openAgentSocket(
   });
 }
 
+/**
+ * The box took the connection and did not answer in time. Not used when T3 itself stood still: then
+ * the timer is late too, and the answer may be waiting here.
+ */
+class NoAnswerError extends Schema.TaggedError<NoAnswerError>()("NoAnswerError", {
+  reason: Schema.String,
+}) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+const isNoAnswerError = Schema.is(NoAnswerError);
+const LATE_TIMER_MS = 1_000;
+
 export interface RawHttpResponse {
   readonly status: number;
   readonly headers: NodeHttp.IncomingHttpHeaders;
@@ -663,12 +679,16 @@ async function requestRaw(
         });
       },
     );
+    const askedAt = performance.now();
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      req.destroy(new Error(`HTTP ${input.method} ${input.path} timed out after ${timeoutMs}ms`));
+      const reason = `HTTP ${input.method} ${input.path} timed out after ${timeoutMs}ms`;
+      const isLate = performance.now() - askedAt > timeoutMs + LATE_TIMER_MS;
+      const error = isLate ? new Error(reason) : new NoAnswerError({ reason });
+      req.destroy(error);
       socket.destroy();
-      reject(new Error(`HTTP ${input.method} ${input.path} timed out after ${timeoutMs}ms`));
+      reject(error);
     }, timeoutMs);
     req.on("error", (err) => {
       if (settled) return;
@@ -717,6 +737,9 @@ async function requestJson<T>(
       operation: `${input.method} ${input.path}`,
       boxId: target.boxId,
       reason: cause instanceof Error ? cause.message : String(cause),
+      ...(isNoAnswerError(cause)
+        ? { unansweredMs: input.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS }
+        : {}),
       cause,
     });
   }
