@@ -11,6 +11,7 @@ import {
   type RmModel,
   type RmModels,
   switchLabel,
+  timedSwitchLabel,
   withEffort,
 } from "./rmModels.ts";
 
@@ -19,6 +20,8 @@ export interface RmModelPick {
   readonly selection: ModelSelection;
   /** `GPT-6.2 Sol, high` */
   readonly label: string;
+  /** `1:00 AM PT` when the card's option for that time was picked; null for a switch now. */
+  readonly at: string | null;
 }
 
 export type RmModelAnswer = {
@@ -113,14 +116,17 @@ interface Wanted {
   readonly effort: string | undefined;
 }
 
-const pickOf = ({ model, effort }: Wanted): RmModelPick | { readonly reason: string } => {
+const pickOf = (
+  { model, effort }: Wanted,
+  at: string | null,
+): RmModelPick | { readonly reason: string } => {
   const selection = effort === undefined ? model.selection : withEffort(model, effort);
   if (selection === null) {
     return {
       reason: `${model.name} has no effort "${effort}". It has ${model.efforts.join(", ") || "none to choose"}.`,
     };
   }
-  return { model, selection, label: describeModel(model.name, effortOf(selection)) };
+  return { model, selection, label: describeModel(model.name, effortOf(selection)), at };
 };
 
 const resolve = (
@@ -166,7 +172,11 @@ export const readRmModelAnswer = (input: {
   const namesModel = new RegExp(String.raw`\b(?:${families.join("|")})\b|\bgpt-?\s?\d`, "i");
 
   const [firstLine = "", ...below] = input.text.replace(/\r\n?/g, "\n").split("\n");
-  const option = models.all.find((model) => switchLabel(model) === firstLine.trim());
+  const label = firstLine.trim().replace(/ \(Recommended\)$/, "");
+  const at = /^At (.+? PT), /.exec(label)?.[1] ?? null;
+  const option = models.all.find(
+    (model) => label === (at === null ? switchLabel(model) : timedSwitchLabel(model, at)),
+  );
   const text = option === undefined ? input.text : below.join("\n").trim();
   const readable = ASKS_FIRST.test(text)
     ? ""
@@ -226,7 +236,7 @@ export const readRmModelAnswer = (input: {
       note,
     };
   }
-  const pick = pickOf({ model, effort: efforts[0] });
+  const pick = pickOf({ model, effort: efforts[0] }, option === undefined ? null : at);
   return "reason" in pick
     ? { kind: "refused", reason: pick.reason, note }
     : { kind: "pick", pick, note };

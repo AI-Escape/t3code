@@ -304,6 +304,8 @@ export const sweep = Effect.gen(function* () {
       queue,
       world,
       store,
+      delivery,
+      threads,
       now,
     });
     if (reconciled.suppressFollowUp || T4ReleaseAlert.shouldSuppressReleaseGuardFollowUp(rm, now)) {

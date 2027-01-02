@@ -6,19 +6,21 @@
  */
 import {
   CommandId,
-  type ModelSelection,
+  ModelSelection,
   type OrchestrationV2ThreadShell,
   type ProjectId,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import type * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type * as Project from "../project/ProjectService.ts";
-import { isThreadProviderBlocked, limitStillOn } from "./limitCapacity.ts";
+import { accountPoolBlockedUntil, isThreadProviderBlocked, limitStillOn } from "./limitCapacity.ts";
 import { formatPacificTime } from "./pacificTime.ts";
 import {
   type KeyedMessage,
@@ -37,6 +39,7 @@ import {
   type RmCapacity,
   type RmModels,
   switchLabel,
+  timedSwitchLabel,
 } from "./rmModels.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import type * as T4Ledger from "./T4Ledger.ts";
@@ -60,9 +63,18 @@ const RM_ALERT_MIN_REMAINING_MS = 15 * 60_000;
 const RM_RUNNING_HEALTHY_MS = 30_000;
 /** Fallback acknowledgement expiry when no reset timestamp is known. */
 const ACK_FALLBACK_MS = 24 * 3600_000;
+/** A stop that lasts longer is worth another model (AI-928). */
+const LONG_WAIT_MS = 60 * 60_000;
+const MINUTE_MS = 60_000;
 const MAX_WAITING_LIST = 15;
 const KEPT_SUBMISSIONS = 20;
 const QUESTION_ID = "question-1";
+
+/** A switch the user picked for the time that model has quota again. */
+interface TimedSwitch {
+  readonly at: number;
+  readonly selection: ModelSelection;
+}
 
 export interface BlockedReleaseManagerState {
   readonly blockedSince: number;
@@ -79,6 +91,8 @@ export interface BlockedReleaseManagerState {
   readonly errorSnippet: string | null;
   readonly acknowledgedAt: number | null;
   readonly ackUntil: number | null;
+  /** Set while the card is closed until then; the sweep then does what the user picked. */
+  readonly timed: TimedSwitch | null;
   /** Why the last answer left the card open. */
   readonly refusal: string | null;
   /** What the user wrote for the release manager while it could not run. */
@@ -117,6 +131,16 @@ const rmHasNonSecretCard = (t: {
   readonly pendingRuntimeRequest?: Shell["pendingRuntimeRequest"];
 }): boolean => t.pendingRuntimeRequest != null && t.pendingRuntimeRequest.userOnly !== true;
 
+const isModelSelection = Schema.is(ModelSelection);
+
+const parseTimed = (value: unknown): TimedSwitch | null => {
+  const { at, selection } = (value ?? {}) as {
+    readonly at?: unknown;
+    readonly selection?: unknown;
+  };
+  return typeof at === "number" && isModelSelection(selection) ? { at, selection } : null;
+};
+
 export const parseBlockedState = (raw: string | undefined): BlockedReleaseManagerState | null => {
   if (!raw) return null;
   try {
@@ -141,6 +165,7 @@ export const parseBlockedState = (raw: string | undefined): BlockedReleaseManage
       errorSnippet: typeof parsed.errorSnippet === "string" ? parsed.errorSnippet : null,
       acknowledgedAt: typeof parsed.acknowledgedAt === "number" ? parsed.acknowledgedAt : null,
       ackUntil: typeof parsed.ackUntil === "number" ? parsed.ackUntil : null,
+      timed: parseTimed(parsed.timed),
       refusal: typeof parsed.refusal === "string" ? parsed.refusal : null,
       notes: parseNotes(parsed.notes),
       outgoing: parseOutgoing(parsed.outgoing),
@@ -263,8 +288,26 @@ const stoppedOn = (rm: Shell) => ({
 });
 
 /**
+ * When T3 starts the release manager again by itself: both its own limit and its account pool must
+ * be over. Null when nobody knows, as T3 does not resume a stop without a known reset.
+ */
+const limitOverAt = (
+  state: Pick<BlockedReleaseManagerState, "resetAt" | "providerInstanceId" | "model">,
+  env?: NodeJS.ProcessEnv,
+): number | null => {
+  const until = Math.max(Date.parse(state.resetAt ?? ""), poolBlockedUntil(state, env) ?? 0);
+  return Number.isFinite(until) ? until : null;
+};
+
+const poolBlockedUntil = (
+  state: Pick<BlockedReleaseManagerState, "providerInstanceId" | "model">,
+  env?: NodeJS.ProcessEnv,
+) => accountPoolBlockedUntil(ProviderInstanceId.make(state.providerInstanceId), state.model, env);
+
+/**
  * The stop that goes on, or a new one: none was known, or "Wait until <reset>" is over and the
- * release manager is still down, so the user is asked again.
+ * release manager is still down, so the user is asked again. A switch picked for later is done
+ * before its stop is over.
  */
 const stoppageOf = (
   rm: Shell,
@@ -272,7 +315,10 @@ const stoppageOf = (
   now: number,
 ): BlockedReleaseManagerState =>
   existing !== null &&
-  (existing.acknowledgedAt === null || existing.ackUntil === null || now < existing.ackUntil)
+  (existing.acknowledgedAt === null ||
+    existing.ackUntil === null ||
+    existing.timed !== null ||
+    now < existing.ackUntil)
     ? existing
     : {
         blockedSince: now,
@@ -283,6 +329,7 @@ const stoppageOf = (
         ...stopReasonOf(rm),
         acknowledgedAt: null,
         ackUntil: null,
+        timed: null,
         refusal: null,
         notes: existing?.notes ?? [],
         outgoing: existing?.outgoing ?? null,
@@ -305,6 +352,7 @@ const closed = (state: BlockedReleaseManagerState, now: number): BlockedReleaseM
   openedAt: null,
   acknowledgedAt: now,
   ackUntil: now,
+  timed: null,
   refusal: null,
 });
 
@@ -343,22 +391,35 @@ export const reconcileReleaseManager = Effect.fn("t4.T4ReleaseAlert.reconcile")(
   readonly queue: ReadonlyArray<Row>;
   readonly world: T4Ledger.T4World;
   readonly store: T4Store.T4StoreShape;
+  readonly delivery: T4Delivery.T4DeliveryShape;
+  readonly threads: ThreadManagementService.ThreadManagementService["Service"];
   readonly now: number;
   readonly env?: NodeJS.ProcessEnv;
 }) {
-  const { rm, queue, world, store, now } = input;
+  const { queue, world, store, delivery, threads, now } = input;
   const env = input.env ?? process.env;
-  const key = rmAlertKey(rm.id);
+  const key = rmAlertKey(input.rm.id);
   const existingMap = yield* store
     .metaValues([key])
     .pipe(Effect.orElseSucceed(() => new Map<string, string>()));
   const rawExisting = existingMap.get(key);
   const hadExisting = rawExisting !== undefined && rawExisting !== "";
-  const existing = parseBlockedState(rawExisting);
+  const saved = parseBlockedState(rawExisting);
+  // The sweep's list can be older than an answer or a model picked on the thread.
+  const fresh =
+    saved === null || saved.timed === null
+      ? null
+      : yield* threads.getThreadShell(input.rm.id).pipe(Effect.orElseSucceed(() => null));
+  const rm = fresh ?? input.rm;
+  // The user's newer choice counts. The release manager is still stopped, so the card comes back.
+  const existing =
+    saved !== null && saved.timed !== null && wasSwitched(rm, saved) && !runsOn(rm, saved.timed)
+      ? closed(saved, now)
+      : saved;
 
   const work = collectActionableWork(rm.id, queue, world, now);
   if (work.length === 0 || isReleaseManagerHealthy(rm, now)) {
-    yield* clearAlertMeta(store, key, existing, hadExisting, now);
+    yield* clearAlertMeta(store, key, saved, hadExisting, now);
     return { suppressFollowUp: false, alertOpen: false };
   }
 
@@ -376,20 +437,54 @@ export const reconcileReleaseManager = Effect.fn("t4.T4ReleaseAlert.reconcile")(
   }
 
   // Here `rm.status === "failed"` and actionable PRs are waiting.
+  if (existing !== null && existing.timed !== null && now >= existing.timed.at) {
+    const models = yield* loadRmModels({
+      projectId: rm.projectId,
+      current: existing.model,
+      env,
+    });
+    const { at, selection } = existing.timed;
+    const { start, askAgain } = followThrough({
+      store,
+      delivery,
+      threads,
+      thread: rm,
+      stored: existing,
+      // Asked again hours later, it is a new question. What a failed resume left unsent are the
+      // same notes, which go along here.
+      state: { ...existing, openedAt: null, outgoing: null },
+      answerKey: `${existing.requestId}:timed`,
+      now,
+    });
+    const { status } = yield* start({
+      models,
+      selection: runsOn(rm, existing.timed) ? rm.modelSelection : selection,
+      isSwitch: true,
+      note: "",
+    });
+    // The next sweep tries again, but not for hours without a word.
+    if (status !== 200 && now - at >= RM_ALERT_AFTER_MS) {
+      yield* askAgain(`The switch to ${labelOf(models, selection)} did not go through.`, "");
+    }
+    return { suppressFollowUp: true, alertOpen: false };
+  }
+
   const isLimit = rm.lastErrorClass === "usage_limit";
   const providerBlocked = isLimit && isThreadProviderBlocked(rm, now, env);
   const stopReason = stopReasonOf(rm);
-  const resetMs = stopReason.resetAt ? Date.parse(stopReason.resetAt) : NaN;
+  const overAt = isLimit
+    ? limitOverAt({ ...stoppedOn(rm), resetAt: stopReason.resetAt }, env)
+    : null;
   const resetImminent =
-    isLimit &&
-    Number.isFinite(resetMs) &&
-    resetMs > now &&
-    resetMs - now <= RM_ALERT_MIN_REMAINING_MS;
+    overAt !== null && overAt > now && overAt - now <= RM_ALERT_MIN_REMAINING_MS;
 
   const stoppage = stoppageOf(rm, existing, now);
   let next: BlockedReleaseManagerState = {
     ...stoppage,
-    ...(stoppage.runId !== null && stoppage.runId === rm.latestRunId ? {} : stoppedOn(rm)),
+    // Until a switch picked for later, what stopped stays what it was picked for.
+    ...(stoppage.timed !== null || (stoppage.runId !== null && stoppage.runId === rm.latestRunId)
+      ? {}
+      : stoppedOn(rm)),
     ...stopReason,
     errorSnippet: stopReason.errorSnippet ?? stoppage.errorSnippet,
   };
@@ -456,6 +551,17 @@ const stoppedLabelOf = (models: RmModels, rm: Shell, state: BlockedReleaseManage
 const wasSwitched = (rm: Shell, state: BlockedReleaseManagerState): boolean =>
   rm.providerInstanceId !== state.providerInstanceId || rm.modelSelection.model !== state.model;
 
+/** After a failed send the thread is on the picked model already. */
+const runsOn = (rm: Shell, { selection }: TimedSwitch): boolean =>
+  rm.providerInstanceId === selection.instanceId && rm.modelSelection.model === selection.model;
+
+/** The usual model that has quota again well before the release manager goes on by itself. */
+const returningSooner = ({ returning }: RmModels, overAt: number | null, now: number) => {
+  if (returning === null || (overAt !== null && overAt - returning.at < LONG_WAIT_MS)) return null;
+  const time = formatPacificTime(returning.at, now);
+  return time === null ? null : { ...returning, time };
+};
+
 const buildAlertCardContent = (input: {
   readonly rm: Shell;
   readonly state: BlockedReleaseManagerState;
@@ -467,10 +573,16 @@ const buildAlertCardContent = (input: {
   const { rm, state, work, models, now } = input;
   const project = projectLabelOf(rm, input.projectTitle);
   const isLimit = state.reason === "usage_limit";
-  const resetText = isLimit ? formatPacificTime(state.resetAt, now) : null;
+  const overAt = isLimit ? limitOverAt(state) : null;
+  const resetText = formatPacificTime(overAt, now);
+  const isLongWait = isLimit && (overAt === null || overAt - now > LONG_WAIT_MS);
+  // For example after a login was added. T3 itself still waits for the old reset.
+  const hasRoomAgain = isLongWait && (poolBlockedUntil(state) ?? Infinity) <= now;
   const stoppedFor = ago(state.blockedSince, now);
   const stoppedModel = stoppedModelOf(models, state);
-  const usedUp = `${stoppedModel} is used up${resetText === null ? "" : ` until ${resetText}`}`;
+  const usedUp = hasRoomAgain
+    ? `${stoppedModel} hit its usage limit but has room again`
+    : `${stoppedModel} is used up${resetText === null ? "" : ` until ${resetText}`}`;
 
   const question =
     state.refusal !== null
@@ -479,25 +591,42 @@ const buildAlertCardContent = (input: {
 
   // The brief says once what each of them does.
   const switches = models.offered.map((model) => ({ label: switchLabel(model), description: "" }));
-  const options = isLimit
-    ? [
-        {
-          label: resetText
-            ? `Wait until ${resetText} (Recommended)`
-            : "Wait for reset (Recommended)",
-          description: "Releases carry on by themselves.",
-        },
-        ...switches,
-        {
-          label: "Retry now",
-          description: `Try ${stoppedModel} again, for example after adding credits.`,
-        },
-      ]
-    : [
-        { label: "Retry now (Recommended)", description: `Start ${stoppedModel} again.` },
+  // Not on a thread set to another model since: there any answer starts it.
+  const returning =
+    isLongWait && !hasRoomAgain && switches.length === 0 && !wasSwitched(rm, state)
+      ? returningSooner(models, overAt, now)
+      : null;
+  const wait = {
+    label: resetText === null ? "Wait for reset" : `Wait until ${resetText}`,
+    description: resetText === null ? "I ask again tomorrow." : "Releases carry on by themselves.",
+  };
+  const retry = {
+    label: "Retry now",
+    description: hasRoomAgain
+      ? `${stoppedModel} has room again.`
+      : `Try ${stoppedModel} again, for example after adding credits.`,
+  };
+  const ordered = () => {
+    if (!isLimit) {
+      return [
+        { label: "Retry now", description: `Start ${stoppedModel} again.` },
         ...switches,
         { label: "Got it", description: "Close this question without starting anything." },
       ];
+    }
+    if (hasRoomAgain) return [retry, wait, ...switches];
+    if (returning !== null) {
+      const label = timedSwitchLabel(returning.model, returning.time);
+      return [{ label, description: "If it has no room then, I ask again." }, wait, retry];
+    }
+    return isLongWait
+      ? [...switches.slice(0, 1), wait, ...switches.slice(1), retry]
+      : [wait, ...switches, retry];
+  };
+  const options = ordered().map(({ label, description }, index) => ({
+    label: index === 0 ? `${label} (Recommended)` : label,
+    description,
+  }));
 
   const countLabel = work.length === 1 ? "1 PR is waiting" : `${work.length} PRs are waiting`;
   const listed = work.slice(0, MAX_WAITING_LIST).map((item) => `  - ${item.label}`);
@@ -517,7 +646,9 @@ const buildAlertCardContent = (input: {
       : []),
     switches.length > 0
       ? "Pick a model or type its name to carry on now with everything that waits."
-      : "No usual model has known quota left. You can still type another model's name.",
+      : returning !== null
+        ? `No usual model has known quota left. ${returning.model.name} is back first. You can also type another model's name.`
+        : "No usual model has known quota left. You can still type another model's name.",
     "",
     ":::details Waiting PRs & status",
     `- **Release manager:** ${rm.title} (${stoppedLabelOf(models, rm, state)})`,
@@ -737,6 +868,12 @@ const cannotRun = (models: RmModels, rm: Shell, now: number): boolean => {
   );
 };
 
+/** Whether the card showed `until` as `text`: maybe a day ago, or a minute apart by another reading. */
+const isShownAs = (text: string | null, until: number, now: number): boolean =>
+  [-MINUTE_MS, 0, MINUTE_MS].some((off) =>
+    [now, 0].some((readAt) => formatPacificTime(until + off, readAt) === text),
+  );
+
 const unavailableReason = (model: string, capacity: RmCapacity, now: number): string | null => {
   if (capacity.state === "off") return `${capacity.why}, so ${model} can't run.`;
   if (capacity.state !== "used-up") return null;
@@ -822,6 +959,8 @@ export const deliverHeldNotes = Effect.fn("t4.T4ReleaseAlert.deliverHeldNotes")(
     if (rm === null || rm.deletedAt !== null || isRetired(rm) || isShortRunningBlip(rm, now))
       continue;
     if (!isReleaseManagerHealthy(rm, now)) {
+      // The switch the user picked brings them.
+      if (state.timed !== null) continue;
       // After an error only an answer starts it again, and that answer brings the notes along.
       if (state.outgoing === null && rm.lastErrorClass !== "usage_limit") continue;
       const models = yield* loadRmModels({ projectId: rm.projectId, current: state.model });
@@ -879,6 +1018,116 @@ const refusedSwitch = (error: unknown, label: string): string | null => {
   }
 };
 
+/** What an answer leads to. A switch picked for a later time takes the same steps then. */
+const followThrough = (input: {
+  readonly store: T4Store.T4StoreShape;
+  readonly delivery: T4Delivery.T4DeliveryShape;
+  readonly threads: ThreadManagementService.ThreadManagementService["Service"];
+  readonly thread: Shell;
+  /** As it was saved: what a failed send goes back to. */
+  readonly stored: BlockedReleaseManagerState;
+  readonly state: BlockedReleaseManagerState;
+  readonly answerKey: string;
+  readonly now: number;
+}) => {
+  const { store, delivery, threads, thread, stored, state, answerKey, now } = input;
+  const key = rmAlertKey(thread.id);
+  const save = (next: BlockedReleaseManagerState, body: Record<string, unknown> = { ok: true }) =>
+    store.setMeta(key, serializeBlockedState(next)).pipe(
+      Effect.as({ status: 200, body }),
+      Effect.catch((cause) =>
+        Effect.logWarning("t4.rm-blocked-answer-not-saved", { threadId: thread.id, cause }).pipe(
+          Effect.as(TRY_AGAIN),
+        ),
+      ),
+    );
+  const askAgain = (refusal: string, note: string) =>
+    save({
+      ...state,
+      requestId: requestIdOf(thread.id, state.blockedSince, state.revision + 1),
+      revision: state.revision + 1,
+      openedAt: state.openedAt ?? now,
+      acknowledgedAt: null,
+      ackUntil: null,
+      timed: null,
+      refusal,
+      notes: note.length === 0 ? state.notes : [...state.notes, note],
+    });
+  /** Sends `lead` and every saved note in one message, so none is read after work began. */
+  const tell = Effect.fnUntraced(function* (
+    lead: string,
+    target: ModelSelection,
+    body?: Record<string, unknown>,
+  ) {
+    const outgoing = { key: answerKey, text: withNotes(lead, state.notes) };
+    // From here the saved message stands for the switch: after a crash only that is sent.
+    const sending = { ...stored, timed: null };
+    if (!(yield* sendOutgoing({ store, delivery, rm: thread, state: sending, outgoing }))) {
+      yield* store.setMeta(key, serializeBlockedState(stored)).pipe(Effect.ignore);
+      return TRY_AGAIN;
+    }
+    return yield* save(
+      {
+        ...closed(state, now),
+        providerInstanceId: target.instanceId,
+        model: target.model,
+        notes: [],
+      },
+      body,
+    );
+  });
+  /** Starts the release manager on `selection`, or asks again when that model can't run. */
+  const start = Effect.fnUntraced(function* (request: {
+    readonly models: RmModels;
+    readonly selection: ModelSelection;
+    readonly isSwitch: boolean;
+    readonly note: string;
+  }) {
+    const { models, selection, isSwitch, note } = request;
+    // A turn that just began decides by itself whether the model works.
+    if (isRunning(thread)) return TRY_AGAIN;
+    const label = labelOf(models, selection);
+    const nothingDone = isSwitch ? "Nothing was switched." : "Nothing was sent.";
+    const unavailable = unavailableReason(
+      entryOf(models, selection)?.name ?? modelName(selection.model),
+      capacityOf(models, selection),
+      now,
+    );
+    if (unavailable !== null) return yield* askAgain(`${unavailable} ${nothingDone}`, note);
+
+    if (isSwitch) {
+      const refused = yield* threads
+        .dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make(`t4:rm-switch:${thread.id}:${now}`),
+          threadId: thread.id,
+          modelSelection: selection,
+          moveQueued: true,
+        })
+        .pipe(
+          Effect.as(null),
+          Effect.catch((error) =>
+            Effect.logWarning("t4.rm-switch-failed", { threadId: thread.id, error }).pipe(
+              Effect.as({ reason: refusedSwitch(error, label) }),
+            ),
+          ),
+        );
+      if (refused !== null) {
+        return refused.reason === null
+          ? TRY_AGAIN
+          : yield* askAgain(`${refused.reason} Nothing was switched.`, note);
+      }
+    }
+
+    const resume = isSwitch
+      ? `You were switched to ${label} because ${stoppedLabelOf(models, thread, state)} ${state.reason === "usage_limit" ? "hit its usage limit" : "stopped on an error"}. Check release_queue and t3_owed and carry on with the releases.`
+      : "The user asked to retry now while releases were paused. Check release_queue and t3_owed and resume releasing.";
+    // AI-837: the card counts as answered only once its answer is in the thread.
+    return yield* tell(note.length === 0 ? resume : `${resume}\n\n${note}`, selection);
+  });
+  return { save, askAgain, tell, start };
+};
+
 /**
  * Handle `POST /api/t4/threads/:threadId/answer` for a `t4:rm-blocked:*` card. An answer that can't
  * be followed asks again under a new request id, with the reason, and keeps what the user wrote.
@@ -927,47 +1176,15 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
         : [...stored.submissionIds, submissionId].slice(-KEPT_SUBMISSIONS),
   };
   const isCurrent = state.acknowledgedAt === null && isRequestOf(thread.id, state, requestId);
-
-  const save = (next: BlockedReleaseManagerState, body: Record<string, unknown> = { ok: true }) =>
-    store.setMeta(key, serializeBlockedState(next)).pipe(
-      Effect.as({ status: 200, body }),
-      Effect.catch((cause) =>
-        Effect.logWarning("t4.rm-blocked-answer-not-saved", { threadId: thread.id, cause }).pipe(
-          Effect.as(TRY_AGAIN),
-        ),
-      ),
-    );
-  const askAgain = (refusal: string, note: string) =>
-    save({
-      ...state,
-      requestId: requestIdOf(thread.id, state.blockedSince, state.revision + 1),
-      revision: state.revision + 1,
-      openedAt: state.openedAt ?? now,
-      acknowledgedAt: null,
-      ackUntil: null,
-      refusal,
-      notes: note.length === 0 ? state.notes : [...state.notes, note],
-    });
-  /** Sends `lead` and every saved note in one message, so none is read after work began. */
-  const tell = Effect.fnUntraced(function* (
-    lead: string,
-    target: ModelSelection,
-    body?: Record<string, unknown>,
-  ) {
-    const outgoing = { key: answerKey, text: withNotes(lead, state.notes) };
-    if (!(yield* sendOutgoing({ store, delivery, rm: thread, state: stored, outgoing }))) {
-      yield* store.setMeta(key, serializeBlockedState(stored)).pipe(Effect.ignore);
-      return TRY_AGAIN;
-    }
-    return yield* save(
-      {
-        ...closed(state, now),
-        providerInstanceId: target.instanceId,
-        model: target.model,
-        notes: [],
-      },
-      body,
-    );
+  const { save, askAgain, tell, start } = followThrough({
+    store,
+    delivery,
+    threads,
+    thread,
+    stored,
+    state,
+    answerKey,
+    now,
   });
 
   const option = optionOf(text);
@@ -987,7 +1204,12 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
   if (answer.kind === "refused") {
     return yield* askAgain(`${answer.reason} Nothing was switched.`, answer.note);
   }
-  if (answer.kind === "pick" && !isCurrent) {
+  const later = answer.kind === "pick" && answer.pick.at !== null ? answer.pick : null;
+  const isRepeated =
+    later !== null &&
+    state.timed?.selection.model === later.selection.model &&
+    isRequestOf(thread.id, state, requestId);
+  if (answer.kind === "pick" && !isCurrent && !isRepeated) {
     return yield* askAgain(
       "Your answer came after this question had changed, so nothing was switched.",
       answer.note,
@@ -1002,6 +1224,28 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
       answer.note,
     );
   }
+  if (later !== null) {
+    const { capacity, name } = later.model;
+    if (capacity.state === "unknown") {
+      return yield* askAgain(
+        `I can't see now when ${name} has room again. Nothing was switched.`,
+        answer.note,
+      );
+    }
+    const until = capacity.state === "used-up" ? capacity.until : null;
+    if (until !== null && !wasSwitchedBefore && isShownAs(later.at, until, now)) {
+      // A minute later, so that the switch does not come before the reset itself.
+      const at = until + MINUTE_MS;
+      return yield* save({
+        ...state,
+        acknowledgedAt: now,
+        ackUntil: at,
+        timed: { at, selection: later.selection },
+        refusal: null,
+        notes: answer.note.length === 0 ? state.notes : [...state.notes, answer.note],
+      });
+    }
+  }
   const selection =
     answer.kind === "pick"
       ? answer.pick.selection
@@ -1013,13 +1257,16 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
     if (answer.note.length === 0) {
       if (!isCurrent) return yield* save(state);
       // Quiet acknowledgement: a message would only fail on the exhausted provider.
-      const resetMs = state.resetAt ? Date.parse(state.resetAt) : NaN;
+      const overAt = limitOverAt(state);
       return yield* save({
         ...state,
         acknowledgedAt: now,
-        ackUntil: Number.isFinite(resetMs) && resetMs > now ? resetMs : now + ACK_FALLBACK_MS,
+        ackUntil: overAt !== null && overAt > now ? overAt : now + ACK_FALLBACK_MS,
       });
     }
+    // It goes along with the switch the user picked.
+    if (state.timed !== null)
+      return yield* save({ ...state, notes: [...state.notes, answer.note] });
     if (cannotRun(models, thread, now)) {
       return yield* askAgain(
         "Your note is saved. The release manager gets it as soon as it can run.",
@@ -1031,48 +1278,12 @@ export const answerBlockedAlert = Effect.fn("t4.T4ReleaseAlert.answer")(function
       thread.modelSelection,
     );
   }
-
-  // A turn that just began decides by itself whether the model works.
-  if (isRunning(thread)) return TRY_AGAIN;
-  const label = answer.kind === "pick" ? answer.pick.label : labelOf(models, selection);
-  const isSwitch = answer.kind === "pick" || wasSwitchedBefore;
-  const nothingDone = isSwitch ? "Nothing was switched." : "Nothing was sent.";
-  const unavailable = unavailableReason(
-    entryOf(models, selection)?.name ?? modelName(selection.model),
-    capacityOf(models, selection),
-    now,
-  );
-  if (unavailable !== null) return yield* askAgain(`${unavailable} ${nothingDone}`, answer.note);
-
-  if (isSwitch) {
-    const refused = yield* threads
-      .dispatch({
-        type: "thread.model-selection.set",
-        commandId: CommandId.make(`t4:rm-switch:${thread.id}:${now}`),
-        threadId: thread.id,
-        modelSelection: selection,
-        moveQueued: true,
-      })
-      .pipe(
-        Effect.as(null),
-        Effect.catch((error) =>
-          Effect.logWarning("t4.rm-switch-failed", { threadId: thread.id, error }).pipe(
-            Effect.as({ reason: refusedSwitch(error, label) }),
-          ),
-        ),
-      );
-    if (refused !== null) {
-      return refused.reason === null
-        ? TRY_AGAIN
-        : yield* askAgain(`${refused.reason} Nothing was switched.`, answer.note);
-    }
-  }
-
-  const resume = isSwitch
-    ? `You were switched to ${label} because ${stoppedLabelOf(models, thread, state)} ${state.reason === "usage_limit" ? "hit its usage limit" : "stopped on an error"}. Check release_queue and t3_owed and carry on with the releases.`
-    : "The user asked to retry now while releases were paused. Check release_queue and t3_owed and resume releasing.";
-  // AI-837: the card counts as answered only once its answer is in the thread.
-  return yield* tell(answer.note.length === 0 ? resume : `${resume}\n\n${answer.note}`, selection);
+  return yield* start({
+    models,
+    selection,
+    isSwitch: answer.kind === "pick" || wasSwitchedBefore,
+    note: answer.note,
+  });
 }, blockedStateLock.withPermit);
 
 export const shouldSuppressReleaseGuardFollowUp = (
