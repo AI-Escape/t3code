@@ -8,6 +8,8 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 
@@ -19,4 +21,14 @@ const main = Effect.gen(function* () {
   yield* Console.log(yield* answerAntigravityHelperQuestion(question));
 });
 
-NodeRuntime.runMain(main.pipe(Effect.provide(NodeServices.layer)));
+NodeRuntime.runMain(
+  main.pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        // Stdout carries the answer alone.
+        Logger.layer([Logger.withConsoleError(Logger.formatLogFmt)]),
+      ),
+    ),
+  ),
+);

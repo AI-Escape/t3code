@@ -2608,8 +2608,8 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       if (!duringPrompt) {
         yield* TestClock.adjust("10 minutes");
         yield* report;
-        // A Session Box's "still works" is asked again after this long.
-        if (onBox) yield* TestClock.adjust("5 seconds");
+        // A Session Box's "still works" is reused for at most this long.
+        if (onBox) yield* TestClock.adjust("14 seconds");
         yield* agy.send(u.msg("The researcher found it."));
         yield* agy.send(AGY_USAGE);
         yield* TestClock.adjust("3 seconds");

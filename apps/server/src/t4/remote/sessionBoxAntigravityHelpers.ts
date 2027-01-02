@@ -17,11 +17,12 @@ import { runSessionBoxWorker } from "./sessionBoxWorker.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 
-const WORKER_TIMEOUT_MS = 10_000;
+/** T3 asks two questions in a row under the lock that Stop needs, and Stop waits 15 seconds. */
+const WORKER_TIMEOUT_MS = 7_000;
 /** T3 polls each running helper on its own; one answer serves them all for this long. */
 const REUSE_MS = 5_000;
 /** A machine too busy to answer is most likely busy with the helper it last reported. */
-const REUSE_AFTER_FAILURE_MS = 30_000;
+const KEEP_WITHOUT_ANSWER_MS = 30_000;
 
 interface SessionBox {
   readonly manager: T4SessionBoxManager.T4SessionBoxManager["Service"];
@@ -86,25 +87,41 @@ const ask = Effect.fn("SessionBoxAntigravityHelpers.ask")(
     ),
 );
 
-/** Reuses an answer that keeps a turn open, never one that lets it end. */
+/**
+ * Reuses an answer that keeps a turn open, never one that lets it end. Helpers wait for each other
+ * to ask, so an answer that took long is reused for longer: otherwise it is old before the next
+ * helper's turn, and each of them asks again.
+ */
 const reuseWhileAtWork = <Answer>(
   decode: (text: string) => Effect.Effect<Answer, Schema.SchemaError>,
   none: Answer,
   atWork: (answer: Answer) => number,
 ) => {
-  const recent = new Map<string, { readonly at: number; readonly answer: Answer }>();
+  const recent = new Map<
+    string,
+    { readonly answer: Answer; readonly heardAt: number; readonly reuseUntil: number }
+  >();
   return Effect.fnUntraced(function* (remote: SessionBox, question: AntigravityHelperQuestion) {
-    const at = yield* Clock.currentTimeMillis;
+    const startedAt = yield* Clock.currentTimeMillis;
     for (const [key, entry] of recent) {
-      if (at - entry.at >= REUSE_AFTER_FAILURE_MS) recent.delete(key);
+      if (startedAt - entry.heardAt >= KEEP_WITHOUT_ANSWER_MS) recent.delete(key);
     }
     const key = `${remote.box.boxId} ${encodeQuestion(question)}`;
     const last = recent.get(key);
-    if (last !== undefined && at - last.at < REUSE_MS) return last.answer;
-    const answer = yield* ask(remote, question, decode, none);
-    if (answer === undefined) return last?.answer ?? none;
-    if (atWork(answer) > 0) recent.set(key, { at, answer });
-    else recent.delete(key);
+    if (last !== undefined && startedAt < last.reuseUntil) return last.answer;
+    const heard = yield* ask(remote, question, decode, none);
+    const endedAt = yield* Clock.currentTimeMillis;
+    const answer = heard ?? last?.answer ?? none;
+    if (atWork(answer) === 0) {
+      recent.delete(key);
+      return answer;
+    }
+    const took = Math.min(endedAt - startedAt, WORKER_TIMEOUT_MS);
+    recent.set(key, {
+      answer,
+      heardAt: heard === undefined && last !== undefined ? last.heardAt : endedAt,
+      reuseUntil: endedAt + Math.max(REUSE_MS, 2 * took),
+    });
     return answer;
   });
 };

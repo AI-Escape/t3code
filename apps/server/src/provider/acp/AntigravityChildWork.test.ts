@@ -4,6 +4,7 @@ import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -1114,14 +1115,16 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-box-helpers-" });
       const { box, manager } = sessionBoxOnThisDisk();
       let runs = 0;
+      let takes: Duration.Input = 0;
       let atWork: ReadonlyArray<string> | undefined = ["call_a"];
       const remote = {
         box,
         manager: {
           ...manager,
           runCommand: () =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               runs += 1;
+              yield* TestClock.adjust(takes);
               return {
                 code: atWork === undefined ? null : 0,
                 signal: null,
@@ -1162,16 +1165,29 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       yield* TestClock.adjust("4 seconds");
       expect(yield* ask("call_a")).toEqual([["call_a"], 0]);
       expect(yield* ask("call_a", "call_b")).toEqual([["call_a"], 1]);
-
-      // A box that gives no answer keeps its helper for a while, then no longer holds the turn.
-      atWork = undefined;
       yield* TestClock.adjust("1 second");
       expect(yield* ask("call_a")).toEqual([["call_a"], 1]);
-      yield* TestClock.adjust("25 seconds");
+
+      // "Nothing works" ends a turn, so it is asked each time.
+      atWork = [];
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* ask("call_a")).toEqual([[], 1]);
       expect(yield* ask("call_a")).toEqual([[], 1]);
 
-      atWork = [];
-      expect(yield* ask("call_a")).toEqual([[], 1]);
+      // On a slow box a second question of 6 seconds fits in before the answer is asked again.
+      atWork = ["call_a"];
+      takes = "6 seconds";
+      expect(yield* ask("call_a")).toEqual([["call_a"], 1]);
+      yield* TestClock.adjust("11 seconds");
+      expect(yield* ask("call_a")).toEqual([["call_a"], 0]);
+
+      // Without an answer a helper stays at work until the last one is 30 seconds old.
+      atWork = undefined;
+      takes = "7 seconds";
+      yield* TestClock.adjust("1 second");
+      expect(yield* ask("call_a")).toEqual([["call_a"], 1]);
+      expect(yield* ask("call_a")).toEqual([["call_a"], 0]);
+      yield* TestClock.adjust("14 seconds");
       expect(yield* ask("call_a")).toEqual([[], 1]);
     }),
   );
