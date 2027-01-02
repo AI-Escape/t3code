@@ -812,6 +812,9 @@ that took seconds and ran hundreds of times a day.
   the newest completed run with some other property gets a wrong answer when that run is an old one. Add
   the property to `readTurnStartRuns`, or read all runs with `getThreadRecords` when the step is rare.
 - **There is no separate path for short threads,** so the stories run the same read and catch this.
+- **Look at the plan of a new query, not at its time.** `thread_id = ? AND <id> IN (…)` can use the index
+  on the thread and visit every row of it. In memory that takes 50 ms, from disk over a second, and in a
+  small test database nothing. `+thread_id` makes SQLite use the key. `TurnStartReads.test.ts` checks it.
 
 ## Connections of a Session Box (AI-831)
 
