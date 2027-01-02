@@ -78,6 +78,7 @@ function resendsCutMessage(
   runs: ReadonlyArray<OrchestrationV2Run>,
   providerTurns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "runAttemptId">>,
 ): boolean {
+  if (run.restartContinuationOfRunId === undefined) return false;
   const cut = runs.find((candidate) => candidate.id === run.restartContinuationOfRunId);
   return cut !== undefined && cutBeforePrompt(cut, providerTurns);
 }
@@ -334,10 +335,11 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         (run) =>
           run.id !== source.id &&
           run.status !== "queued" &&
+          // First, because the checks below walk the thread's lists (AI-951).
+          runRanAfter(run, source) &&
           !cutBeforePrompt(run, projection.providerTurns) &&
           // t4 fork: a re-sent message the same restart cut carries old work, not newer (AI-88).
-          !resendsCutMessage(run, projection.runs, projection.providerTurns) &&
-          runRanAfter(run, source),
+          !resendsCutMessage(run, projection.runs, projection.providerTurns),
       )
     )
       return yield* skip("newer-run");

@@ -725,10 +725,26 @@ whether one item was already accounted for.
   skips what is already accounted for. A new caller that skips other items of a run would have a later
   turn take them for delivered.
 - **Older records list every ID, in `history` and in `delivery`.** They are never rewritten, so both
-  lists are still read. A turn start loads the lists only from records it can use (`getTurnStartContext`).
+  lists still count. A turn start does not load them (AI-951): SQLite parses a whole record for each
+  field, 91 MB on our largest thread. `getTurnStartContext` keeps the rest of such a record in memory and
+  names it in `longHandoffIds`. Ask about single items with `getLeftOutItemIds`, and read the record with
+  `getContextHandoffs` before writing it back, or its lists are lost.
 - **At the next merge of T3:** take #62926 and #62961 as they come, and turn the `omittedRuns` entries
   of #62961 into pairs in `omittedHistory`. Upstream's own form lists messages by ID and would be about
   7 MB on our largest thread. Keep our copy of #65290 through v0.1.18, which does not have it.
+
+## What a turn start reads of its thread (AI-951)
+
+A turn start used to read every run, attempt and provider turn. On a release manager with 16,776 runs
+that took seconds and ran hundreds of times a day.
+
+- **`getTurnStartContext` leaves out old completed runs.** Each question a start asks walks back to the
+  newest run that answers it, or is about runs that did not complete. The store finds the first kind
+  with one query each and keeps everything from the oldest of them on, and all runs of the second kind.
+- **A new question needs its own run in that read.** Code in `ProviderTurnStartService` that asks about
+  the newest completed run with some other property gets a wrong answer when that run is an old one. Add
+  the property to `readTurnStartRuns`, or read all runs with `getThreadRecords` when the step is rare.
+- **There is no separate path for short threads,** so the stories run the same read and catch this.
 
 ## Connections of a Session Box (AI-831)
 
