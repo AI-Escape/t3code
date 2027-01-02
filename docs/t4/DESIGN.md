@@ -657,5 +657,11 @@ one after another. It makes 3 now.
   "the file is not there". A folder on this machine keeps Effect's own file system.
 - **A box's own clone has the path of this machine's clone.** To ask whether two worktrees belong to one
   repository, compare the box and the path, or T3 pushes the server's branch in place of the box's.
+- **A second worktree of a session is on its box too** (AI-915, `FolderOnSessionBox`). T3 finds the box of a
+  folder by the session's own folder, so a branch in `~/work/<issue>` on the box was looked up on this
+  machine and its pull request refused. Git on the box named that folder, so `createPullRequest` says for
+  the length of its call that it is there. The server or another box may hold another folder at the same
+  path. Nothing read there is saved on the box's record, which shows a stopped box's own branch and files.
+  The box's own clone stays refused: T3 remembers what it read at the clone's path by path.
 - **A writer of text runs on this machine**, in a fixed folder of the server when the session's folder is
   on a box. It needs nothing from the folder: the prompt carries the changes and the repository's rules.
