@@ -1,4 +1,3 @@
-import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
@@ -6,6 +5,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import {
+  openAntigravityDatabase,
+  type AntigravityDatabase,
+} from "../../t4/antigravityDatabases.ts";
 import { protoFields } from "./AntigravityConfig.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
@@ -68,11 +71,11 @@ async function readDatabaseWorkspacePaths(
   )?.path;
   if (databasePath === undefined) return undefined;
 
-  let database: NodeSqlite.DatabaseSync | undefined;
+  let database: AntigravityDatabase | undefined;
   try {
-    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-    database.exec("PRAGMA busy_timeout = 100");
-    const rows = database
+    database = await openAntigravityDatabase(databasePath);
+    await database.exec("PRAGMA busy_timeout = 100");
+    const rows = await database
       .prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ? LIMIT 2")
       .all(MAX_METADATA_BLOB_BYTES);
     if (rows.length !== 1) return undefined;
@@ -97,7 +100,7 @@ async function readDatabaseWorkspacePaths(
   } catch {
     return undefined;
   } finally {
-    database?.close();
+    await database?.close();
   }
 }
 

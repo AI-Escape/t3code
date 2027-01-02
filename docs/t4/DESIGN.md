@@ -192,8 +192,14 @@ transaction, or a lock that is not held while a message is delivered. No
 database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (T4UsageStoreThread), and so have the files that come from Session Boxes
-(below) and each packing of a session's files for its own machine
-(`LocalSnapshotExportThread`). Nor does t4 start a process from T3's own, on any
+(below), each packing of a session's files for its own machine
+(`LocalSnapshotExportThread`) and the databases Antigravity keeps for its
+sessions (`antigravityDatabases.ts`). That last thread runs queries and knows
+nothing of Antigravity: with the readers in it, it would load the contracts too,
+122 MB for as long as T3 runs. Counting usage reads those databases from start to
+end, so that has a thread with the reader in it, which ends when there was
+nothing to read (`antigravityUsageThread.ts`).
+Nor does t4 start a process from T3's own, on any
 thread: the kernel copies T3's memory map for it and holds up the main thread
 meanwhile, so code outside Effect starts them with `launchProcess.ts`. Only the
 main thread has T3's launcher, so the packing asks it to run git and tar, and to
@@ -602,6 +608,25 @@ first asks the machine, with the same rule as `working()` in t4's `devbox`: a jo
 5-minute load of 0.6 or more keeps the box, and so does a healthy box that cannot answer. The question
 never counts as activity, so the box stops at the first sweep after its job. A forced stop does not ask.
 
+## A Session Box whose agent hangs (AI-960)
+
+An agent that hangs still takes connections and never answers, on a machine AWS calls healthy. T3 asked
+it again forever, and the session stood still. After 5 minutes and 5 failed tries T3 restarts the machine
+on the same disk, at most once an hour, and then sets it up like any box that rebooted.
+
+- **Silence counts only while the link is known to work.** After a relay outage, or after T3 itself stood
+  still, every box is silent at once, and a restart ends the commands of all of them. So another box
+  must have answered within the minute, or this is the only silent box and its own port still takes
+  connections. Two hanging boxes therefore wait until a third one answers.
+- **The last look before a restart waits much longer than the others.** The agent on a busy machine can
+  be slow for minutes, and a restart would end the work that makes it slow.
+- **A box is looked at until it is set up, not until it answers.** After a restart the agent answers
+  `/health` and refuses everything else, a save before an idle stop too, and an idle session asks for
+  nothing that would set it up.
+- **The restart gives the sessions their tries back**, because those failed on the silent agent, and
+  tells them what stopped. A turn cut off by it is resumed whatever its error says: the provider only
+  sees its process end.
+
 ## Waiting for a place (AI-844)
 
 `maxRunning` limits how many boxes run. Waiting for a place once was a loop in each waiting session,
@@ -911,9 +936,10 @@ connections from outside.
   older boxes and hand it their bytes, so both answer alike. What it loads may not reach the session
   manager or the contracts: that is 48 MB and half a second at each start.
 - **The order per file and the limit of two copies hold for the whole process.** The main thread copies
-  the same files when it pulls. Both stand in line with Node's locks (`sessionBoxFileWrites.ts`), which
-  all threads of a process share. Node 26 frees the locks of a thread that died but wakes nobody for
-  them until the next request, hence `moveLinesOn`, and `locks.query` names only the caller's own.
+  the same files when it pulls, so it keeps the lines for both (`sessionBoxFileWrites.ts`), not Node's
+  locks, for the reason packing has (above). The thread asks for each turn, file and copy slot in one
+  question, so its files wait while the main thread is held up. When the thread dies, its turns end only
+  once it is gone, because a write it began can still land until then.
 - **What the main thread knows about a box reaches the thread first.** Whether an old private file is a
   copy or a change depends on how the box started, so `boxStarts` and `placing` are awaited before the
   box can send. `SessionBoxFilesThread` keeps it all, because a thread that starts again has to know too.

@@ -3,6 +3,8 @@
  */
 import * as Layer from "effect/Layer";
 
+import * as AntigravityDatabases from "./antigravityDatabases.ts";
+import * as AntigravityUsageThread from "./antigravityUsageThread.ts";
 import * as LaunchProcess from "./launchProcess.ts";
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Config from "./T4Config.ts";
@@ -37,4 +39,6 @@ export const layer = Layer.mergeAll(T4Settle.layer, T4RunWatch.layer, T4ReplyWat
   Layer.provideMerge(layerStore),
   Layer.provideMerge(layerSessionBoxes),
   Layer.provideMerge(T4Config.layer),
+  Layer.provideMerge(AntigravityDatabases.layer),
+  Layer.provideMerge(AntigravityUsageThread.layer),
 );
