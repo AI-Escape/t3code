@@ -61,6 +61,8 @@ const harness = () => {
     listError: "failed to determine base repo",
     deliveryFailures: 0,
     storeFails: false,
+    /** Runs just before GitHub answers with a commit's runs. */
+    beforeList: () => {},
   };
   const layer = T4RunWatch.layer.pipe(
     Layer.provide(
@@ -117,7 +119,10 @@ const harness = () => {
             }
             if (/\/actions\/runs\?/.test(path)) {
               const commit = query.get("head_sha");
-              if (commit !== null) listed.push(commit);
+              if (commit !== null) {
+                listed.push(commit);
+                state.beforeList();
+              }
               if (state.listFails) return reply("", state.listError, 1);
               const list = [...runs.entries()]
                 .filter(([, r]) =>
@@ -144,7 +149,30 @@ const harness = () => {
       built ??= yield* Effect.scoped(Layer.build(layer));
       return yield* T4RunWatch.T4RunWatch.pipe(Effect.flatMap(f), Effect.provide(built));
     });
-  return { meta, delivered, runs, listed, calls, settled, pendingByThread, state, use };
+  /** Ends a run. */
+  const end = (id: string, conclusion = "success") =>
+    void runs.set(id, { ...runs.get(id), status: "completed", conclusion });
+  /** Sweeps once a minute, as the job does. */
+  const sweepFor = (minutes: number) =>
+    Effect.gen(function* () {
+      for (let minute = 0; minute < minutes; minute++) {
+        yield* TestClock.adjust("1 minute");
+        yield* use((w) => w.sweep);
+      }
+    });
+  return {
+    meta,
+    delivered,
+    runs,
+    listed,
+    calls,
+    settled,
+    pendingByThread,
+    state,
+    use,
+    end,
+    sweepFor,
+  };
 };
 
 const input = { threadId: "t4-rm", repository: null, cwd: "/srv/Code/usa-rs", note: null };
@@ -404,7 +432,7 @@ describe("t4 watch_workflow_run", () => {
     }),
   );
 
-  it.effect("does not watch a run twice when its commit is already watched", () =>
+  it.effect("tells a run once when its commit is already watched", () =>
     Effect.gen(function* () {
       const h = harness();
       h.runs.set("30", {
@@ -417,7 +445,11 @@ describe("t4 watch_workflow_run", () => {
       yield* h.use((w) => w.watchCommit({ ...input, commit: "aaa1111" }));
       const watched = yield* h.use((w) => w.watch({ ...input, runId: "30" }));
       expect(watched.watching).toBe(true);
-      expect(h.meta.get("workflow-run-watches")).toBeUndefined();
+      h.end("30");
+      yield* h.sweepFor(30);
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]!.text).toContain("WORKFLOW RUN finished: run #30 - success.");
+      expect(yield* h.use((w) => w.watches)).toEqual([]);
     }),
   );
 
@@ -451,22 +483,25 @@ describe("t4 watch_workflow_run", () => {
         attempt: 2,
         jobs: [],
       });
-      // The run-id watch the agent makes is covered by the commit watch.
-      const watched = yield* h.use((w) => w.watch({ ...input, runId: "40" }));
+      const watched = yield* h.use((w) => w.watch({ ...input, runId: "40", note: "merge it" }));
       expect(watched.watching).toBe(true);
-      expect(h.meta.get("workflow-run-watches")).toBeUndefined();
 
       // Longer than the commit watch's quiet spell: a running re-run keeps it.
       yield* TestClock.adjust("30 minutes");
       yield* h.use((w) => w.sweep);
       expect(h.delivered).toHaveLength(1);
 
-      h.runs.set("40", { ...h.runs.get("40"), status: "completed", conclusion: "success" });
-      yield* h.use((w) => w.sweep);
+      h.end("40");
+      yield* h.sweepFor(6);
       expect(h.delivered).toHaveLength(2);
-      expect(h.delivered[1]!.text).toContain("PR checks #40 (re-run, attempt 2): success");
-      yield* h.use((w) => w.sweep);
-      expect(h.delivered).toHaveLength(2);
+      expect(h.delivered[1]!.text).toContain("WORKFLOW RUN finished: run #40 - success.");
+      expect(h.delivered[1]!.text).toContain("Your note: merge it");
+
+      // Nobody asked for the next attempt by its id: the commit watch tells it.
+      h.runs.set("40", { ...h.runs.get("40"), attempt: 3 });
+      yield* h.sweepFor(6);
+      expect(h.delivered).toHaveLength(3);
+      expect(h.delivered[2]!.text).toContain("PR checks #40 (re-run, attempt 3): success");
     }),
   );
 
@@ -522,6 +557,192 @@ describe("t4 watch_workflow_run", () => {
       expect(h.delivered[0]!.threadId).toBe("t4-rm");
       expect(h.delivered[0]!.text).toContain("ended after six hours");
       expect(JSON.parse(h.meta.get("workflow-commit-watches")!)).toEqual([]);
+    }),
+  );
+});
+
+describe("a run watched by its id beside its commit (AI-910)", () => {
+  // usa-rs's release manager, Jan 1 2027: the check ended 15 minutes before the thread heard of it.
+  const commit = full("b1ebe0552a");
+  const other = full("e49d7ad3fe");
+  const check = "53241100423";
+  const deploy = "53233179602";
+  const dispatched = { commit, headSha: commit, event: "workflow_dispatch", status: "in_progress" };
+  const combinedCheck = {
+    ...dispatched,
+    workflowName: "Combined check",
+    displayTitle: `Combined check on ${commit}`,
+  };
+  const backendDeploy = (ships: string) => ({
+    ...dispatched,
+    workflowName: "Build & Deploy backend (ECR → ECS)",
+    displayTitle: `automatic-backend-production:${ships}:1:1`,
+  });
+  const note = "merge #8855";
+  const watchCommit = (h: ReturnType<typeof harness>) =>
+    h.use((w) => w.watchCommit({ ...input, commit, note: "verify production" }));
+  const watchRun = (h: ReturnType<typeof harness>, runId: string) =>
+    h.use((w) => w.watch({ ...input, runId, note }));
+  const expectToldOnce = (h: ReturnType<typeof harness>, runId: string) => {
+    expect(h.delivered).toHaveLength(1);
+    expect(h.delivered[0]!.text).toContain("WORKFLOW RUN finished:");
+    expect(h.delivered[0]!.text).toContain(`#${runId} - success.`);
+    expect(h.delivered[0]!.text).toContain(`Your note: ${note}`);
+  };
+
+  it.effect("is told when it ends, while the commit's deploy still runs", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      h.runs.set(deploy, backendDeploy(commit));
+      yield* watchCommit(h);
+      yield* watchRun(h, check);
+      h.end(check);
+      yield* h.sweepFor(1);
+      expectToldOnce(h, check);
+
+      h.end(deploy);
+      yield* h.sweepFor(30);
+      expect(h.delivered).toHaveLength(2);
+      expect(h.delivered[1]!.text).toContain(`#${deploy}: success`);
+      expect(h.delivered[1]!.text).toContain("Your note: verify production");
+      expect(h.delivered[1]!.text).not.toContain(check);
+    }),
+  );
+
+  it.effect("is told when it ships another commit than the one it started from", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      h.runs.set(deploy, backendDeploy(other));
+      yield* watchCommit(h);
+      yield* watchRun(h, deploy);
+      h.end(deploy);
+      yield* h.sweepFor(1);
+      expectToldOnce(h, deploy);
+    }),
+  );
+
+  it.effect("is told once when it was watched before its commit", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      yield* watchRun(h, check);
+      yield* watchCommit(h);
+      h.end(check);
+      yield* h.sweepFor(30);
+      expectToldOnce(h, check);
+      expect(yield* h.use((w) => w.watches)).toEqual([]);
+    }),
+  );
+
+  it.effect("is told once when the commit is looked at only after its own watch is gone", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set("1", { commit, displayTitle: "staging", status: "completed" });
+      yield* watchCommit(h);
+      yield* h.sweepFor(1);
+      // Nothing runs, so GitHub is asked for the commit's runs again only in five minutes.
+      const looks = h.listed.length;
+      h.runs.set(check, combinedCheck);
+      yield* watchRun(h, check);
+      h.end(check);
+      yield* h.sweepFor(1);
+      expect(h.listed).toHaveLength(looks);
+      expectToldOnce(h, check);
+
+      yield* h.sweepFor(40);
+      expect(h.listed.length).toBeGreaterThan(looks);
+      expect(h.delivered).toHaveLength(1);
+      expect(yield* h.use((w) => w.watches)).toEqual([]);
+    }),
+  );
+
+  it.effect("is told once when it ends between a sweep's two lookups", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      yield* watchCommit(h);
+      yield* watchRun(h, check);
+      h.state.beforeList = () => h.end(check);
+      yield* h.sweepFor(1);
+      expect(h.delivered).toEqual([]);
+      yield* h.sweepFor(1);
+      expectToldOnce(h, check);
+      yield* h.sweepFor(30);
+      expect(h.delivered).toHaveLength(1);
+    }),
+  );
+
+  it.effect("waits with its note for a thread that can't take messages yet", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      yield* watchCommit(h);
+      yield* watchRun(h, check);
+      h.pendingByThread.set(input.threadId, { id: "req-cmd", kind: "command", blocking: true });
+      h.end(check);
+      yield* h.sweepFor(30);
+      expect(h.delivered).toEqual([]);
+      h.pendingByThread.clear();
+      yield* h.sweepFor(1);
+      expectToldOnce(h, check);
+      yield* h.sweepFor(30);
+      expect(h.delivered).toHaveLength(1);
+    }),
+  );
+
+  it.effect("leaves the commit's list when it was held there before its own watch was saved", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      h.runs.set(deploy, backendDeploy(commit));
+      yield* watchCommit(h);
+      // The sweep sees it finished while `watch()` still has the answer "in progress".
+      h.end(check);
+      yield* h.sweepFor(1);
+      h.runs.set(check, combinedCheck);
+      yield* watchRun(h, check);
+      h.end(check);
+      yield* h.sweepFor(1);
+      expectToldOnce(h, check);
+
+      h.end(deploy);
+      yield* h.sweepFor(1);
+      expect(h.delivered).toHaveLength(2);
+      expect(h.delivered[1]!.text).not.toContain(check);
+    }),
+  );
+
+  it.effect("does not silence another commit whose runs never start (AI-80)", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      yield* h.use((w) => w.watchCommit({ ...input, commit: other }));
+      yield* watchRun(h, check);
+      h.end(check);
+      yield* h.sweepFor(1);
+      expectToldOnce(h, check);
+      yield* h.sweepFor(30);
+      expect(h.delivered).toHaveLength(2);
+      expect(h.delivered[1]!.text).toContain("No workflow run started for commit e49d7ad3fe");
+    }),
+  );
+
+  it.effect("the commit's stage still ends with a message when its other runs were skipped", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      h.runs.set(check, combinedCheck);
+      h.runs.set("1", { commit, displayTitle: "train decision", status: "in_progress" });
+      yield* watchCommit(h);
+      yield* watchRun(h, check);
+      h.end(check);
+      yield* h.sweepFor(1);
+      expectToldOnce(h, check);
+      h.end("1", "skipped");
+      yield* h.sweepFor(30);
+      expect(h.delivered).toHaveLength(2);
+      expect(h.delivered[1]!.text).toContain("1 skipped or cancelled, no other passed or failed.");
     }),
   );
 });

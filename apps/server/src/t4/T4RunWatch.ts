@@ -86,6 +86,11 @@ const CommitWatch = Schema.Struct({
   quietRuns: Schema.optional(Schema.Number),
   /** Whether this watch has posted to its thread yet. */
   posted: Schema.optional(Schema.Boolean),
+  /**
+   * Runs (`runKey`) this thread was told of by its own watch on them, also runs of other commits.
+   * Apart from `reported`, so a commit whose runs never start still says so (AI-910).
+   */
+  told: Schema.optional(Schema.Array(Schema.String)),
   backendPending: Schema.optional(Schema.Boolean),
   /** With nothing running, when GitHub is next asked (AI-544); absent, at the next sweep. */
   nextCheckAt: Schema.optional(Schema.Number),
@@ -190,11 +195,16 @@ const runKey = (run: { readonly databaseId: number; readonly attempt?: number | 
     ? `${run.databaseId}#${run.attempt}`
     : String(run.databaseId);
 
+/** How a commit's message names a run, after its title. */
+const runLabel = (run: RunItem) =>
+  `#${run.databaseId}${run.attempt !== undefined && run.attempt > 1 ? ` (re-run, attempt ${run.attempt})` : ""}:`;
+
 export interface WorkflowRun {
+  /** The run and its attempt (`runKey`). */
+  readonly key: string;
   readonly name: string;
   readonly title: string;
   readonly branch: string;
-  readonly headSha: string;
   readonly url: string;
   readonly status: string;
   readonly conclusion: string;
@@ -425,10 +435,10 @@ const make = Effect.gen(function* () {
         ? yield* jobsOf(runId, repository, cwd)
         : { failedJobs: [], cancelledJobs: [] };
     return {
+      key: runKey(run),
       name: run.name ?? "",
       title: run.displayTitle ?? "",
       branch: run.headBranch ?? "",
-      headSha: isProductionRun(run) ? deployedSha(run) : (run.headSha ?? ""),
       url: run.url ?? "",
       status: run.status ?? "",
       conclusion: run.conclusion ?? "",
@@ -679,6 +689,16 @@ const make = Effect.gen(function* () {
         (run) => run.status === "completed" && !w.reported.includes(runKey(run)),
       );
       const running = runs.filter((run) => run.status !== "completed");
+      // The thread hears of these from its own watch on the run, with its note: not again from
+      // here (AI-910). Read after GitHub's list, so a run watched meanwhile counts.
+      const asked = new Set(
+        (yield* load).filter((run) => run.threadId === w.threadId).map((run) => run.runId),
+      );
+      const own = runs.filter(
+        (run) =>
+          run.status === "completed" &&
+          (asked.has(String(run.databaseId)) || w.told?.includes(runKey(run))),
+      );
       // Every minute while a run is going (or none has started in the watch's first minutes);
       // otherwise the watch only waits for a later run, so every 5 minutes (AI-544).
       const nextCheckAt =
@@ -686,7 +706,10 @@ const make = Effect.gen(function* () {
           ? undefined
           : now + IDLE_CHECK_MS - SWEEP_SLACK_MS;
       let lastActivity = w.lastActivity;
-      const held = [...(w.held ?? [])];
+      // One may have been held here just before its own watch was saved.
+      const held = (w.held ?? []).filter(
+        (line) => !own.some((run) => line.includes(` ${runLabel(run)} `)),
+      );
       let quietRuns = w.quietRuns ?? 0;
       let failed = false;
       let cancelled = false;
@@ -701,6 +724,7 @@ const make = Effect.gen(function* () {
       );
       if (finished.length > 0) lastActivity = now;
       for (const run of finished) {
+        if (own.includes(run)) continue;
         const conclusion = run.conclusion || "completed";
         if (QUIET.has(conclusion) || (conclusion === "cancelled" && replaced)) {
           quietRuns += 1;
@@ -723,11 +747,13 @@ const make = Effect.gen(function* () {
           if (detail !== null && detail.failedJobs.length > 0) failed = true;
         } else if (conclusion !== "success") failed = true;
         held.push(
-          `- ${run.displayTitle || run.name || run.workflowName} #${run.databaseId}${run.attempt !== undefined && run.attempt > 1 ? ` (re-run, attempt ${run.attempt})` : ""}: ${conclusion}${jobsDetail(detail)} ${run.url ?? ""}`.trim(),
+          `- ${run.displayTitle || run.name || run.workflowName} ${runLabel(run)} ${conclusion}${jobsDetail(detail)} ${run.url ?? ""}`.trim(),
         );
       }
       const reported = [...w.reported, ...finished.map(runKey)];
-      let posted = w.posted ?? false;
+      // The last run to end wakes the thread by its own watch; with others still going, their end does.
+      let posted =
+        w.posted === true || (running.length === 0 && finished.some((run) => own.includes(run)));
       // Post on a failure, or once nothing for the commit is running (a
       // stage of the release is over); hold everything in between.
       if (held.length > 0 && (failed || running.length === 0 || expired)) {
@@ -776,8 +802,8 @@ const make = Effect.gen(function* () {
         const accepted = yield* post(
           w,
           [
-            `WORKFLOW RUNS finished for commit ${w.commit.slice(0, 10)}: ${quietRuns} skipped or cancelled, none passed or failed.`,
-            "Nothing ran to completion for this commit; `ci` shows the runs. A run it triggers later is still watched for 20 minutes.",
+            `WORKFLOW RUNS finished for commit ${w.commit.slice(0, 10)}: ${quietRuns} skipped or cancelled, ${own.length > 0 ? "no other" : "none"} passed or failed.`,
+            `${own.length > 0 ? "Nothing else is running" : "Nothing ran to completion"} for this commit; \`ci\` shows the runs. A run it triggers later is still watched for 20 minutes.`,
             w.note ? `Your note: ${w.note}` : null,
           ]
             .filter((line) => line !== null)
@@ -799,7 +825,8 @@ const make = Effect.gen(function* () {
       if (quiet || expired) {
         if (
           !replaced &&
-          (!posted || (expired && (running.length || backendPending) && !finished.length))
+          ((!posted && own.length === 0) ||
+            (expired && (running.length || backendPending) && !finished.length))
         ) {
           const accepted = yield* post(
             w,
@@ -840,7 +867,7 @@ const make = Effect.gen(function* () {
             if (!list.some((w) => sameWatch(w, current) && w.lastActivity === current.lastActivity))
               return [current];
             const updated = next.find((w) => sameWatch(w, current));
-            return updated ? [updated] : [];
+            return updated ? [{ ...updated, told: current.told }] : [];
           }),
         );
       }),
@@ -852,20 +879,6 @@ const make = Effect.gen(function* () {
   ) {
     const run = yield* view(input.runId, input.repository, input.cwd);
     if (run.status === "completed") return { run, watching: false };
-    // Already followed by this thread's watch on the run's commit: a second
-    // watch only posts the same finish twice (46 duplicates on 2026-10-30).
-    const commits = yield* loadCommits;
-    if (
-      run.headSha !== "" &&
-      commits.some(
-        (w) =>
-          w.threadId === input.threadId &&
-          sameRepo(w, input) &&
-          (run.headSha.startsWith(w.commit) || w.commit.startsWith(run.headSha)),
-      )
-    ) {
-      return { run, watching: true };
-    }
     const now = yield* Clock.currentTimeMillis;
     yield* lock.withPermits(1)(
       Effect.gen(function* () {
@@ -910,7 +923,7 @@ const make = Effect.gen(function* () {
   const post = Effect.fn("t4.T4RunWatch.post")(
     function* (w: Watch | CommitWatch, text: string, key: string) {
       const target = yield* threads.getThreadShell(ThreadId.make(w.threadId));
-      if (!target || target.deletedAt !== null || isRetired(target)) return true;
+      if (!target || target.deletedAt !== null || isRetired(target)) return "gone";
       if (
         hasBlockingRuntimeRequest(target) ||
         stateOf(target, yield* Clock.currentTimeMillis) === "snoozed"
@@ -926,17 +939,17 @@ const make = Effect.gen(function* () {
         createdBy: "system",
         creationSource: "server",
       });
-      return true;
+      return "told";
     },
     Effect.orElseSucceed(() => false),
   );
 
-  const sweep: T4RunWatchShape["sweep"] = Effect.gen(function* () {
-    yield* sweepCommits.pipe(Effect.ignoreCause({ log: true }));
+  const sweepRuns = Effect.gen(function* () {
     const watches = yield* load;
     if (watches.length === 0) return;
     const now = yield* Clock.currentTimeMillis;
     const done = new Set<Watch>();
+    const told = new Map<string, Array<string>>();
     for (const w of watches) {
       const hardExpired = now - w.since > HARD_MAX_AGE_MS;
       if (now < (yield* Ref.get(rateLimitedUntil))) {
@@ -955,11 +968,13 @@ const make = Effect.gen(function* () {
         }
         continue;
       }
-      if (!(yield* post(w, finishedMessage(w, run), "complete"))) {
+      const accepted = yield* post(w, finishedMessage(w, run), "complete");
+      if (!accepted) {
         if (hardExpired) done.add(w);
         continue;
       }
       done.add(w);
+      if (accepted === "told") told.set(w.threadId, [...(told.get(w.threadId) ?? []), run.key]);
       yield* Effect.logInfo("t4.workflow-run-finished", {
         threadId: w.threadId,
         runId: w.runId,
@@ -970,6 +985,16 @@ const make = Effect.gen(function* () {
     if (done.size === 0) return;
     yield* lock.withPermits(1)(
       Effect.gen(function* () {
+        // Before the run's watch goes, so a commit watch always finds one or the other.
+        const commits = yield* loadCommits;
+        if (commits.some((w) => told.has(w.threadId))) {
+          yield* saveCommits(
+            commits.map((w) => {
+              const keys = told.get(w.threadId);
+              return keys ? { ...w, told: [...new Set([...(w.told ?? []), ...keys])] } : w;
+            }),
+          );
+        }
         const latest = yield* load;
         yield* save(
           latest.filter(
@@ -981,7 +1006,16 @@ const make = Effect.gen(function* () {
         );
       }),
     );
-  }).pipe(Effect.ignoreCause({ log: true }));
+  });
+
+  // The runs first: a thread reads the run it asked for before its commit's list.
+  const sweep: T4RunWatchShape["sweep"] = Effect.all(
+    [
+      sweepRuns.pipe(Effect.ignoreCause({ log: true })),
+      sweepCommits.pipe(Effect.ignoreCause({ log: true })),
+    ],
+    { discard: true },
+  );
 
   const watchingThreads = Effect.all([load, loadCommits]).pipe(
     Effect.map(

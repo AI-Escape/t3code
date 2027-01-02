@@ -1280,7 +1280,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           url: "",
           failedJobs: [],
           runs: [...runs],
-          next: "End your turn now. You are woken as each run for this commit finishes, including runs that start later (checked every 30 s); handoffs reach you meanwhile.",
+          next: "End your turn now. You are woken when a run for this commit fails or when nothing for it is running, also for runs that start later (checked once a minute); handoffs reach you meanwhile.",
         };
       }
       const runId = String(input.runId ?? "").trim();
@@ -1298,7 +1298,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
         url: run.url,
         failedJobs: [...run.failedJobs],
         next: watching
-          ? "End your turn now. A message arrives here when the run finishes (checked every 30 s); handoffs reach you meanwhile."
+          ? "End your turn now. A message arrives here when the run finishes (checked once a minute); handoffs reach you meanwhile."
           : "The run already finished; act on its conclusion now.",
       };
     }),
