@@ -2071,6 +2071,7 @@ exit 0
           ScheduledTaskService.ScheduledTaskService,
           ScheduledTaskService.ScheduledTaskService.of({
             list: () => unimplementedTask("list"),
+            pendingWakes: () => unimplementedTask("pendingWakes"),
             find: () => unimplementedTask("find"),
             findSettled: () => unimplementedTask("findSettled"),
             subscribeList: () => Stream.empty,
@@ -5616,6 +5617,7 @@ exit 0
           stubProject,
           stubProcessRunner,
           stubServerConfig,
+          ServerSettings.layerTest(),
           layerNode,
           T4PlanBriefGate.layer,
           Layer.succeed(Clock.Clock, clock),
@@ -6792,6 +6794,7 @@ exit 0
           stubProject,
           stubProcessRunner,
           stubServerConfig,
+          ServerSettings.layerTest(),
           layerNode,
           T4PlanBriefGate.layer,
           Layer.succeed(Clock.Clock, clock),

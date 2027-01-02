@@ -34,8 +34,14 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../../config.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { useLauncher } from "../launchProcess.testkit.ts";
 import { RESTART_QUESTION_NOTE } from "../questionsAsMessages.ts";
+import * as T4Jobs from "../T4Jobs.ts";
 import * as T4Sql from "../T4Sql.ts";
 import * as T4Store from "../T4Store.ts";
 import { isSessionBoxThreadActive } from "../T4Threads.ts";
@@ -4700,6 +4706,129 @@ if (op === "launch") {
       }),
   );
 
+  it.effect.each([
+    { when: "the project has a setup script", runs: "project" },
+    { when: "the project has no setup script", runs: "plain", scripts: [] },
+    {
+      when: "a link below full access started the thread",
+      runs: "plain",
+      thread: Effect.succeed({
+        projectId: "p-1",
+        linkOrigin: { sessionId: "link-1", label: "Laptop", access: "auto" },
+      }),
+    },
+    { when: "the thread is not there", runs: "plain", thread: Effect.succeed(null) },
+    { when: "the thread cannot be read", runs: "plain", thread: Effect.fail("disk I/O error") },
+    { when: "the project cannot be read", runs: "plain", project: Effect.die("no database") },
+  ])("a rebuilt box runs the $runs setup when $when, a woken one none (AI-940)", (given) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* Effect.acquireRelease(Effect.sync(makeFixture), (fixture) =>
+        Effect.sync(() => fixture.cleanup()),
+      );
+      const agent = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startMockSessionAgent({
+            boxId: "box-rebuilt",
+            client: "usa-rs",
+            publicKey: f.pair.publicKey,
+            fsRoot: NodePath.join(f.tmp, "agent-rebuilt"),
+          }),
+        ),
+        (started) => Effect.promise(() => started.close()),
+      );
+      f.setDefaultAgent(agent);
+      const snapshotPath = NodePath.join(f.tmp, "saved.tar.zst");
+      NodeFS.writeFileSync(snapshotPath, "saved copy");
+      const setup = {
+        id: "setup",
+        name: "Setup",
+        command: `[[ -v T3CODE_WORKTREE_PATH || -v T3CODE_PROJECT_ROOT ]] || touch set-up`,
+        icon: "configure" as const,
+        runOnWorktreeCreate: true,
+      };
+      const other = { ...setup, id: "test", command: "touch wrong", runOnWorktreeCreate: false };
+
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        yield* T4Jobs.connectSessionBoxes(mgr).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                getThreadShell: () => given.thread ?? Effect.succeed({ projectId: "p-1" }),
+                hasUnsettledCheckpointCapture: () => Effect.succeed(false),
+              } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+              Layer.succeed(ProjectService.ProjectService, {
+                getById: () => given.project ?? Effect.succeedSome({ id: "p-1", scripts: [] }),
+              } as unknown as ProjectService.ProjectService["Service"]),
+              ServerSettings.layerTest({
+                defaultProjectScripts: [other, ...(given.scripts ?? [setup])],
+              }),
+              Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, {
+                releaseIdleOnBox: () => Effect.void,
+              } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+              Layer.succeed(
+                ProjectionStore.ProjectionStoreV2,
+                {} as unknown as ProjectionStore.ProjectionStoreV2["Service"],
+              ),
+            ),
+          ),
+        );
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const worktreePath = "/t3/worktrees/rebuilt";
+        yield* store.upsertBox(
+          makeBoxRow({
+            boxId: "box-rebuilt",
+            threadId: "t-rebuilt",
+            worktreePath,
+            state: "hibernated",
+            hibernatedAt: nowIso,
+            snapshotPath,
+            snapshotSha256: NodeCrypto.createHash("sha256").update("saved copy").digest("hex"),
+            snapshotCreatedAt: nowIso,
+            lastActiveAt: nowIso,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }),
+        );
+        const setups = () =>
+          agent.state.spawns
+            .filter(({ args }) => args.some((arg) => arg.includes("T3CODE_WORKTREE_PATH")))
+            .map(({ command, args, cwd, cgroup }) => ({ command, args, cwd, cgroup }));
+        const ran = {
+          command: "bash",
+          args: [
+            "-c",
+            `unset T3CODE_WORKTREE_PATH T3CODE_PROJECT_ROOT; ${
+              given.runs === "project"
+                ? setup.command
+                : "if [ -x /defaults/bin/t4-setup-worktree ]; then /defaults/bin/t4-setup-worktree; fi"
+            }`,
+          ],
+          cwd: worktreePath,
+          cgroup: "work",
+        };
+
+        expect((yield* mgr.ensureBoxReady("box-rebuilt")).box.state).toBe("running");
+        expect(agent.state.bootstraps[0]?.snapshotB64).toBeDefined();
+        expect(setups()).toEqual([ran]);
+        expect(NodeFS.readdirSync(NodePath.join(f.tmp, "agent-rebuilt", worktreePath))).toEqual(
+          given.runs === "project" ? ["set-up"] : [],
+        );
+
+        expect(yield* mgr.stopBox("box-rebuilt", { force: true })).toEqual({ ok: true });
+        expect((yield* mgr.ensureBoxReady("box-rebuilt")).box.state).toBe("running");
+        expect(f.awsCalls.map(({ op }) => op).filter((op) => op !== "describe")).toEqual([
+          "launch",
+          "stop",
+          "start",
+        ]);
+        expect(setups()).toEqual([ran]);
+      }).pipe(Effect.provide(buildManagerLayer(f, { config: { previewProxyUrl: null } })));
+    }),
+  );
+
   it.effect(
     "migrateLocalThread enforces activity guards, size caps, main-repo protection, rollback on wake/HEAD failure, post-hydrate setup, and local retirement",
     () =>
@@ -4968,7 +5097,7 @@ if (op === "launch") {
             expect(
               liveAgent.state.spawns.some(
                 (s) =>
-                  s.command === "sh" &&
+                  s.command === "bash" &&
                   s.cwd === NodePath.resolve(wtMain) &&
                   s.args.some((a) => a.includes("/defaults/bin/t4-setup-worktree")),
               ),
@@ -5026,6 +5155,23 @@ if (op === "launch") {
           expect(NodeFS.existsSync(NodePath.join(wtPlaud, "private", "plaud", "keep.txt"))).toBe(
             true,
           );
+
+          // 11. git refuses to remove a clone of its own, which is then deleted as a folder.
+          const wtClone = NodePath.join(worktreesDir, "wt-clone");
+          runTestGit(f.tmp, ["clone", originDir, wtClone]);
+          runTestGit(wtClone, ["checkout", "-b", "feat/clone"]);
+          const cloneMigrated = yield* mgr.migrateLocalThread({
+            threadId: "t-mig-clone",
+            projectId: project.id,
+            project,
+            worktreePath: wtClone,
+            branch: "feat/clone",
+            wake: false,
+            retireLocalWorktree: true,
+          });
+          expect(cloneMigrated).toMatchObject({ ok: true, localWorktreeRemoved: true });
+          expect(NodeFS.readdirSync(worktreesDir)).toEqual(["wt-plaud"]);
+          expect(NodeFS.existsSync(baseRepo)).toBe(true);
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -7149,7 +7295,7 @@ if (op === "launch") {
       }),
   );
 
-  it("extracts control-plane ~/artifacts paths across Markdown, quotes, bullets & prose while enforcing containment and secret guards (AI-796)", () => {
+  it("extracts control-plane ~/artifacts paths across Markdown, quotes, bullets & prose while enforcing containment and secret guards (AI-796)", async () => {
     const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-extract-"));
     const homeDir = NodePath.join(tmp, "home");
     const artifactsDir = NodePath.join(homeDir, "artifacts");
@@ -7211,7 +7357,10 @@ if (op === "launch") {
         `Missing ${abs("uploads/2026-12-30-a33d30/does-not-exist.pdf")}`,
       ].join("\n");
 
-      const extracted = T4SessionBoxManager.extractControlPlaneArtifactPaths([prompt], homeDir);
+      const extracted = await T4SessionBoxManager.extractControlPlaneArtifactPaths(
+        [prompt],
+        homeDir,
+      );
       expect(extracted.map((e) => e.relPath)).toEqual([
         "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
         "uploads/2026-12-30-a33d30/Chart (Final) (2026).png",
@@ -7228,7 +7377,7 @@ if (op === "launch") {
           ?.kind,
       ).toBe("upload_or_plaud");
       // Also handles percent-encoded parentheses in file:// URLs and Markdown bold/italic/blockquote/line-ref/ellipsis.
-      const encodedOnly = T4SessionBoxManager.extractControlPlaneArtifactPaths(
+      const encodedOnly = await T4SessionBoxManager.extractControlPlaneArtifactPaths(
         [
           `[PDF](file://${homeDir}/artifacts/uploads/2026-12-30-a33d30/Holiday%20Schedule%20%282026%29.pdf)`,
           `**${abs("uploads/2026-12-30-a33d30/password-reset-ui.png")}**`,
@@ -15737,6 +15886,94 @@ if (id === "i-camel") {
         expect(f.awsCalls).toEqual([]);
       }).pipe(Effect.provide(buildManagerLayer(f)));
     }),
+  );
+
+  it.effect(
+    "keeps working while a listing of ~/artifacts hangs, one listing at a time (AI-937)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* makeFixtureScoped;
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId: "box-slow-disk",
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent-slow-disk"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        const artifactsDir = NodePath.join(f.homeDir, "artifacts");
+        const [report, notes] = ["report.md", "notes.md"].map((name) =>
+          NodePath.join(artifactsDir, name),
+        ) as [string, string];
+        NodeFS.mkdirSync(artifactsDir, { recursive: true });
+        for (const file of [report, notes]) NodeFS.writeFileSync(file, file);
+
+        const hanging = Promise.withResolvers<void>();
+        const diskIsFree = Promise.withResolvers<void>();
+        const readdir = NodeFS.promises.readdir;
+        const listings = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(NodeFS.promises, "readdir").mockImplementation((async (
+              ...args: Parameters<typeof readdir>
+            ) => {
+              hanging.resolve();
+              await diskIsFree.promise;
+              return readdir(...args);
+            }) as typeof readdir),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId: "box-slow-disk",
+              threadId: "t-slow-disk",
+              worktreePath: "/t3/worktrees/slow-disk",
+              instanceId: "i-slow-disk",
+              directEndpoint: agent.url,
+              state: "running",
+              lastActiveAt: now,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          );
+
+          const first = yield* Effect.forkChild(
+            mgr.stageReferencedArtifacts("t-slow-disk", [`See ${report}`]),
+          );
+          yield* Effect.raceFirst(
+            Effect.promise(() => hanging.promise),
+            Fiber.await(first),
+          );
+          expect(listings).toHaveBeenCalledTimes(1);
+
+          const second = yield* Effect.forkChild(
+            mgr.stageReferencedArtifacts("t-slow-disk", [`See ${notes}`]),
+          );
+          // Requests to a box are answered meanwhile, and the second message gets its chance to list.
+          yield* mgr.ensureBoxReady("box-slow-disk");
+          expect(agent.state.healthCalls).toBeGreaterThan(0);
+          expect(listings).toHaveBeenCalledTimes(1);
+          expect(agent.state.fsWriteCalls).toEqual([]);
+
+          diskIsFree.resolve();
+          expect((yield* Fiber.join(first)).staged).toEqual([report]);
+          expect((yield* Fiber.join(second)).staged).toEqual([notes]);
+          expect(listings).toHaveBeenCalledTimes(2);
+        }).pipe(
+          // Also after a failed assertion, or the manager waits for the disk and never closes.
+          Effect.ensuring(Effect.sync(() => diskIsFree.resolve())),
+          Effect.provide(buildManagerLayer(f)),
+        );
+      }),
   );
 
   it.effect("the failure sweep reads only the threads that failed", () =>

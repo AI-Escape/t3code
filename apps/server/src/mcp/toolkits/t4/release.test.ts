@@ -69,6 +69,13 @@ describe("t4 release queue helpers", () => {
         "PR #6734 is green",
       ),
     ).toBe(6734);
+    const named = (state: string) =>
+      T4Releases.handedOffPr("PR #1038 is green, for the same restart as #1036.", [
+        { ...linkedIn("acme/app", 1036), snapshot: { state } } as never,
+      ])?.pr;
+    expect(named("open")).toBe(1036);
+    expect(named("merged")).toBe(1038);
+    expect(named("closed")).toBe(1038);
   });
 
   it("writes one notice per owner and state", () => {

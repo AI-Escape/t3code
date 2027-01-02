@@ -221,6 +221,14 @@ bearer token:
 
 - `GET /api/t4/state` — ledger, release managers, issue links, wakes
   (scheduled tasks posted into threads), settle requests, per-thread facts
+  - `?scope=active` is for the dashboard's overview, which asks at every build (AI-939). It gets only
+    what the overview reads, because T3 builds and writes the answer on its main thread: each
+    session's next wake, every release that has not shipped plus each owner's newest shipped one,
+    two fields of an issue link, and the start of a handoff's text. The limits are in
+    `t4/activeState.ts`. When the overview has to read more, change that file first.
+  - Lists keep the order of the full answer, because the overview takes the first entry on a tie.
+  - An open release stays also when this T3 does not list its owner: a session shows its PM's release,
+    and the PM can be archived or on another T3.
 - `GET /api/t4/tool-descriptions` — original names and descriptions from the
   agent tool registry. The editor needs these originals to show what removing
   an override restores. Agent lists and searches read `tool-descriptions.json`
@@ -474,6 +482,18 @@ conversation, so a helper there failed at its next message with "No conversation
 - **Before Claude resumes on a box, T3 asks the box for the conversation.** When it is missing, the
   thread goes on in a new one with its history, in the same run, as on this machine. A box that cannot
   answer leaves it to the CLI: a wrong "missing" would throw a conversation away.
+
+## The worktree of a rebuilt Session Box (AI-940)
+
+A saved copy holds commits, changes and untracked files, but nothing git ignores. So the worktree came
+back without its Python environment and without the record of its development database.
+
+- **After a rebuild T3 runs the project's own setup script, as in a new worktree.** A project without
+  one, and a thread that may not run project scripts, get the plain `t4-setup-worktree`. So does a
+  lookup that fails, because setup never keeps a box from starting. A box that only slept runs neither.
+  The start waits up to 60 seconds for it, so a longer setup belongs in the background.
+- **A saved copy takes an ignored file only by its full name** (`KEPT_IGNORED_FILES`, here and in the
+  box's agent). A pattern or a size rule would take key files along, and copies stay for 30 days.
 
 ## How T3 stops (AI-834)
 

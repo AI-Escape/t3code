@@ -14,7 +14,9 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as FyiDigest from "./fyiDigest.ts";
 import * as T4ArchivedHandoffs from "./T4ArchivedHandoffs.ts";
 import * as T4LegacyImport from "./T4LegacyImport.ts";
@@ -34,6 +36,7 @@ import * as T4Settle from "./T4Settle.ts";
 import * as T4Stalls from "./T4Stalls.ts";
 import { isSessionBoxThreadActive } from "./T4Threads.ts";
 import { readOpenConversation } from "./remote/sessionBoxConversations.ts";
+import { readSetupCommand } from "./remote/sessionBoxSetup.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
 /** Runs `job` at most once per `everyMs`. */
@@ -51,9 +54,10 @@ const throttled = Effect.fn("t4.T4Jobs.throttled")(function* <E, R>(
 });
 
 /**
- * Tells the boxes whether a thread still works, how to close an idle agent, and which conversation
- * a helper goes on with. All services are required: without one of them a box would stop under a
- * save, never stop early (AI-844), or come back without its helpers' conversations (AI-914).
+ * Tells the boxes whether a thread still works, how to close an idle agent, which conversation a
+ * helper goes on with, and how a project sets its worktrees up. All services are required: without
+ * one of them a box would stop under a save, never stop early (AI-844), or come back without its
+ * helpers' conversations (AI-914) or its project's setup (AI-940).
  */
 export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(function* (
   boxes: T4SessionBoxManager.T4SessionBoxManager["Service"],
@@ -61,7 +65,10 @@ export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(fu
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const reads = yield* Effect.context<
-    ThreadManagementService.ThreadManagementService | ProjectionStore.ProjectionStoreV2
+    | ThreadManagementService.ThreadManagementService
+    | ProjectionStore.ProjectionStoreV2
+    | ProjectService.ProjectService
+    | ServerSettings.ServerSettingsService
   >();
   const readThreadActive = (threadId: string) =>
     threads
@@ -86,6 +93,18 @@ export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(fu
         Effect.logWarning("t4 session box copy leaves out a helper", { threadId }, cause).pipe(
           Effect.as(null),
         ),
+      ),
+    ),
+  );
+  boxes.setSetupCommandReader((threadId) =>
+    readSetupCommand(threadId).pipe(
+      Effect.provideContext(reads),
+      Effect.catchCause((cause) =>
+        Effect.logWarning(
+          "t4 session box setup leaves out the project's own",
+          { threadId },
+          cause,
+        ).pipe(Effect.as(null)),
       ),
     ),
   );

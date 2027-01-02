@@ -73,6 +73,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -2958,15 +2959,63 @@ it.effect(
     }),
 );
 
+/** `GET /api/t4/state` on t4's real store, for these threads and scheduled tasks. */
+const serveState = Effect.fnUntraced(function* (input: {
+  readonly shells: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly tasks?: Partial<ScheduledTasks.ScheduledTaskService["Service"]>;
+}) {
+  const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+  yield* Effect.addFinalizer(() => Effect.promise(dispose));
+  const testClock = yield* Clock.Clock;
+  const services = yield* Layer.build(
+    Layer.mergeAll(
+      Layer.succeed(Clock.Clock, testClock),
+      T4Store.layer.pipe(
+        Layer.provide(T4Sql.layerMemory),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+      Layer.mock(EnvironmentAuth)({
+        authenticateHttpRequest: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("dashboard"),
+            subject: "dashboard",
+            method: "bearer-access-token",
+            scopes: [AuthOrchestrationReadScope],
+          }),
+      }),
+      Layer.mock(ThreadManagementService)({
+        getShellSnapshot: () =>
+          Effect.succeed({
+            schemaVersion: 1,
+            snapshotSequence: 1,
+            threads: input.shells.filter((s) => s.archivedAt === null),
+            archivedThreads: input.shells.filter((s) => s.archivedAt !== null),
+          }),
+      }),
+      Layer.mock(ScheduledTasks.ScheduledTaskService)({
+        list: () => Effect.succeed({ tasks: [], timeZone: "UTC" }),
+        pendingWakes: () => Effect.succeed([]),
+        ...input.tasks,
+      }),
+    ),
+  );
+  const get = (path: string) =>
+    Effect.promise(async () => {
+      const response = await handler(
+        new Request(`http://t4.local${path}`, { headers: { authorization: "Bearer fixture" } }),
+        Context.makeUnsafe(services.mapUnsafe),
+      );
+      return { status: response.status, json: await response.json() };
+    });
+  return { store: Context.get(services, T4Store.T4Store), get };
+});
+
 it.effect(
   "GET /api/t4/state?threads=0&scope=active scopes issueLinks to active+48h threads while preserving full ancestor parent chains",
   () =>
     Effect.gen(function* () {
       const nowMs = Date.parse("2026-12-28T18:00:00.000Z");
       yield* TestClock.setTime(nowMs);
-      const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
-      yield* Effect.addFinalizer(() => Effect.promise(dispose));
-
       const pmId = ThreadId.make("t4-pm-root");
       const archivedMidId = ThreadId.make("t4-archived-mid");
       const activeLeafId = ThreadId.make("t4-active-leaf");
@@ -2995,35 +3044,7 @@ it.effect(
         },
       ];
 
-      const testClock = yield* Clock.Clock;
-      const services = yield* Layer.build(
-        Layer.mergeAll(
-          Layer.succeed(Clock.Clock, testClock),
-          T4Store.layer.pipe(
-            Layer.provide(T4Sql.layerMemory),
-            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-          ),
-          Layer.mock(EnvironmentAuth)({
-            authenticateHttpRequest: () =>
-              Effect.succeed({
-                sessionId: AuthSessionId.make("dashboard"),
-                subject: "dashboard",
-                method: "bearer-access-token",
-                scopes: [AuthOrchestrationReadScope],
-              }),
-          }),
-          Layer.mock(ThreadManagementService)({
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 1,
-                threads: shells.filter((s) => s.archivedAt === null),
-                archivedThreads: shells.filter((s) => s.archivedAt !== null),
-              }),
-          }),
-        ),
-      );
-      const store = Context.get(services, T4Store.T4Store);
+      const { store, get } = yield* serveState({ shells });
       const linkedAt = "2026-12-20T00:00:00.000Z";
       // Spawn chains: pmId -> archivedMidId (>48h archived) -> activeLeafId (active);
       //               oldUnrelatedRoot -> oldUnrelatedLeaf (both >48h archived).
@@ -3069,22 +3090,6 @@ it.effect(
         });
       }
 
-      const get = (path: string) =>
-        Effect.promise(() =>
-          handler(
-            new Request(`http://t4.local${path}`, {
-              headers: { authorization: "Bearer fixture" },
-            }),
-            Context.makeUnsafe(services.mapUnsafe),
-          ),
-        ).pipe(
-          Effect.flatMap((res) =>
-            Effect.promise(() => res.json()).pipe(
-              Effect.map((json) => ({ status: res.status, json })),
-            ),
-          ),
-        );
-
       // Unscoped stays 100% unchanged.
       const unscoped = yield* get("/api/t4/state?threads=0");
       expect(unscoped.status).toBe(200);
@@ -3112,16 +3117,129 @@ it.effect(
         parents: Record<string, string>;
         issueLinks: Array<{ identifier: string }>;
       };
-      expect(scopedBody.issueLinks.map((l) => l.identifier).toSorted()).toEqual([
-        "AI-1",
-        "AI-2",
-        "AI-3",
+      expect(
+        scopedBody.issueLinks.toSorted((a, b) => (a.identifier < b.identifier ? -1 : 1)),
+      ).toEqual([
+        { threadId: pmId, identifier: "AI-1" },
+        { threadId: activeLeafId, identifier: "AI-2" },
+        { threadId: recentClosedId, identifier: "AI-3" },
       ]);
       expect(scopedBody.parents).toEqual({
         [activeLeafId]: archivedMidId,
         [archivedMidId]: pmId,
       });
     }),
+);
+
+it.effect("GET /api/t4/state?scope=active sends of each list only what the overview reads", () =>
+  Effect.gen(function* () {
+    const nowMs = Date.parse("2026-12-28T18:00:00.000Z");
+    yield* TestClock.setTime(nowMs);
+    const at = (time: string) => `2026-12-28T${time}:00.000Z`;
+    const mine = ThreadId.make("t4-mine");
+    const other = ThreadId.make("t4-other");
+    const closed = ThreadId.make("t4-closed");
+
+    const header = 'WAKE (scheduled 2026-12-28 17:00 UTC by "Fix"):\n\n';
+    const wakes = [
+      { threadId: mine, nextRunAt: at("19:00"), prompt: `${header}later` },
+      { threadId: mine, nextRunAt: at("18:30"), prompt: `${header}first ${"n".repeat(300)}` },
+      { threadId: mine, nextRunAt: at("18:30"), prompt: `${header}loses the tie` },
+      { threadId: other, nextRunAt: at("20:00"), prompt: `${header}${header}${"o".repeat(300)}` },
+      { threadId: closed, nextRunAt: at("18:10"), prompt: `${header}closed` },
+    ].map((wake, i) => ({
+      ...wake,
+      id: `task-${i}`,
+      title: `Wake ${i}`,
+      schedule: { type: "once" as const, runAt: wake.nextRunAt },
+    }));
+    const { store, get } = yield* serveState({
+      shells: [
+        { ...liveThreadShell(mine), archivedAt: null },
+        { ...liveThreadShell(other), archivedAt: null },
+        { ...liveThreadShell(closed), archivedAt: DateTime.makeUnsafe(nowMs - 120 * 3600_000) },
+      ],
+      tasks: {
+        list: () =>
+          Effect.succeed({
+            tasks: wakes.map((wake) => ({ ...wake, enabled: true })) as never,
+            timeZone: "UTC",
+          }),
+        pendingWakes: () =>
+          Effect.succeed(
+            wakes.map(({ threadId, prompt, schedule, nextRunAt }) => ({
+              threadId,
+              prompt,
+              schedule,
+              nextRunAt,
+            })),
+          ),
+      },
+    });
+
+    for (const [pr, ownerThreadId, state, queued, updated] of [
+      [1, mine, "shipped", "10:00", "12:00"],
+      [2, mine, "shipped", "10:05", "12:00"],
+      [3, mine, "shipped", "09:00", "11:00"],
+      [4, mine, "merged", "08:00", "10:30"],
+      [5, closed, "held", "09:30", "09:40"],
+      [6, closed, "shipped", "09:45", "12:00"],
+      [7, other, "failed", "10:02", "10:03"],
+      [8, undefined, "queued", "10:10", "10:10"],
+      [9, undefined, "shipped", "10:15", "12:00"],
+    ] as const) {
+      const key = { projectId: "p", pr };
+      yield* store.queueRelease({ ...key, ownerThreadId, title: `PR ${pr}`, at: at(queued) });
+      yield* store.updateRelease({ ...key, state, at: at(updated) });
+    }
+    yield* store.updateRelease({
+      projectId: "p",
+      pr: 10,
+      ownerThreadId: other,
+      state: "shipped",
+      at: "2026-12-25T17:59:00.000Z",
+    });
+    yield* store.recordHandoff({
+      kind: "handoff",
+      fromThreadId: mine,
+      fromTitle: "Mine",
+      toThreadId: other,
+      projectId: "p",
+      summary: "s".repeat(500),
+    });
+
+    type State = {
+      readonly wakes: unknown;
+      readonly releaseQueue: ReadonlyArray<{ readonly pr: number }>;
+      readonly handoffs: ReadonlyArray<{ readonly summary: string }>;
+    };
+    const full = (yield* get("/api/t4/state?threads=0")).json as State;
+    expect(full.wakes).toEqual(wakes);
+    expect(full.releaseQueue.map((row) => row.pr)).toEqual([4, 3, 5, 6, 1, 7, 2, 8, 9]);
+    expect(full.handoffs[0]?.summary).toHaveLength(500);
+
+    const active = (yield* get("/api/t4/state?threads=0&scope=active")).json as State;
+    const row = (pr: number) => full.releaseQueue.find((item) => item.pr === pr);
+    // PR 1 is its owner's newest and first in the queue's order. An open row stays whoever owns it.
+    expect(active.releaseQueue).toEqual([
+      row(4),
+      row(5),
+      { pr: 1, state: "shipped", ownerThreadId: mine, updatedAt: at("12:00") },
+      row(7),
+    ]);
+    expect(active.handoffs).toEqual([{ ...full.handoffs[0], summary: "s".repeat(200) }]);
+    const sent = (wake: (typeof wakes)[number], prompt: string) => ({
+      threadId: wake.threadId,
+      prompt,
+      schedule: wake.schedule,
+      nextRunAt: wake.nextRunAt,
+    });
+    expect(active.wakes).toEqual([
+      sent(wakes[1]!, `first ${"n".repeat(274)}`),
+      // The overview takes one header off itself, so it still reads this note as before.
+      sent(wakes[3]!, `${header}${header}${"o".repeat(280 - header.length)}`),
+    ]);
+  }),
 );
 
 it.effect(
@@ -3571,6 +3689,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3841,6 +3960,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -3912,6 +4032,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -4641,6 +4762,7 @@ it.effect(
             setThreadActivityChecker: () => {},
             setIdleAgentCloser: () => undefined,
             setConversationReader: () => undefined,
+            setSetupCommandReader: () => undefined,
             spawnNodeChildProcess: (() => {
               throw new Error("unused");
             }) as T4SessionBoxManager.T4SessionBoxManager["Service"]["spawnNodeChildProcess"],
@@ -4806,6 +4928,7 @@ it.effect.each([
               setThreadActivityChecker: vi.fn(),
               setIdleAgentCloser: vi.fn(),
               setConversationReader: vi.fn(),
+              setSetupCommandReader: vi.fn(),
               spawnNodeChildProcess: vi.fn(),
               openBoxFilesPort: ({ host, port }) =>
                 Effect.sync(() => {
