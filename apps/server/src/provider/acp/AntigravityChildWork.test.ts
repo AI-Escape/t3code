@@ -3,11 +3,14 @@ import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import { probeAntigravityPendingReply } from "../../t4/remote/antigravityRemoteProbe.ts";
+import { makeSessionBoxAntigravityHelpers } from "../../t4/remote/sessionBoxAntigravityHelpers.ts";
 import { sessionBoxOnThisDisk } from "../../t4/remote/SessionBoxMockAgent.testkit.ts";
 import {
   antigravitySubagentLaunches,
@@ -1081,7 +1084,96 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             .map((child) => child.nativeTaskId)
             .toSorted(),
         ).toEqual(expected);
+
+        // t4 fork (AI-953): a Session Box runs these readers in a file of its own, on its own clock.
+        yield* TestClock.setTime(yield* TestClock.withLive(Clock.currentTimeMillis));
+        const remote = sessionBoxOnThisDisk();
+        const onBox = makeSessionBoxAntigravityHelpers();
+        const question = {
+          profileDirectory: profile,
+          rootSessionId: ROOT,
+          toolCallIds: ["call_idle_summary", "call_running", "call_killed_summary", "call_known"],
+          childSessionIds: new Map([["call_known", [waitingBgChild]]]),
+        };
+        const children = yield* readAntigravityChildrenAtWork(question);
+        expect(children.atWork.toSorted()).toEqual(["call_known", "call_running"]);
+        expect(yield* onBox.readChildrenAtWork(remote, question)).toEqual(children);
+        const detached = yield* readAntigravityDetachedChildrenAtWork(question);
+        expect(detached).toHaveLength(3);
+        expect(yield* onBox.readDetachedChildrenAtWork(remote, question)).toEqual(
+          detached.map(({ parked: _, ...child }) => child),
+        );
       }),
+  );
+
+  // t4 fork (AI-953)
+  it.effect("asks a Session Box no more often than its helpers need", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-box-helpers-" });
+      const { box, manager } = sessionBoxOnThisDisk();
+      let runs = 0;
+      let atWork: ReadonlyArray<string> | undefined = ["call_a"];
+      const remote = {
+        box,
+        manager: {
+          ...manager,
+          runCommand: () =>
+            Effect.sync(() => {
+              runs += 1;
+              return {
+                code: atWork === undefined ? null : 0,
+                signal: null,
+                stdout: JSON.stringify({ atWork, ended: [] }),
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                timedOut: atWork === undefined,
+              };
+            }),
+        },
+      };
+      const onBox = makeSessionBoxAntigravityHelpers();
+      const ask = Effect.fnUntraced(function* (...toolCallIds: ReadonlyArray<string>) {
+        const before = runs;
+        const answer = yield* onBox.readChildrenAtWork(remote, {
+          profileDirectory: profile,
+          rootSessionId: ROOT,
+          toolCallIds,
+        });
+        return [answer.atWork, runs - before];
+      });
+
+      // A session that never started a helper starts nothing on the box.
+      expect(yield* ask("call_a")).toEqual([[], 0]);
+
+      const records = path.join(
+        profile,
+        "antigravity-acp",
+        "brain",
+        ROOT,
+        ".system_generated",
+        "subagents",
+      );
+      yield* fs.makeDirectory(records, { recursive: true });
+      yield* fs.writeFileString(path.join(records, `${CHILD}.json`), "{}");
+      expect(yield* ask("call_a")).toEqual([["call_a"], 1]);
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* ask("call_a")).toEqual([["call_a"], 0]);
+      expect(yield* ask("call_a", "call_b")).toEqual([["call_a"], 1]);
+
+      // A box that gives no answer keeps its helper for a while, then no longer holds the turn.
+      atWork = undefined;
+      yield* TestClock.adjust("1 second");
+      expect(yield* ask("call_a")).toEqual([["call_a"], 1]);
+      yield* TestClock.adjust("25 seconds");
+      expect(yield* ask("call_a")).toEqual([[], 1]);
+
+      atWork = [];
+      expect(yield* ask("call_a")).toEqual([[], 1]);
+      expect(yield* ask("call_a")).toEqual([[], 1]);
+    }),
   );
 
   it.effect(

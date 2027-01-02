@@ -86,12 +86,11 @@ import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityC
 // t4 fork (AI-770): batched remote `/antigravity/probe` support for Session Boxes.
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
-  probeAntigravityBackgroundActivity,
-  probeAntigravityChildrenAtWork,
   probeAntigravityExecutedModel,
   probeAntigravityLogTail,
   probeAntigravityPendingReply,
 } from "../../t4/remote/antigravityRemoteProbe.ts";
+import { makeSessionBoxAntigravityHelpers } from "../../t4/remote/sessionBoxAntigravityHelpers.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
@@ -181,6 +180,7 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
+  const helpersOnSessionBox = makeSessionBoxAntigravityHelpers();
   // t4 fork (AI-770): remember which thread/cwd owns each native Antigravity sessionId for remote probes.
   const sessionRouteByNativeId = new Map<
     string,
@@ -610,13 +610,12 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
             resolveRemoteSessionBox(sessionId).pipe(
               Effect.flatMap((remote) =>
                 remote !== null
-                  ? probeAntigravityChildrenAtWork(
-                      remote.manager,
-                      remote.box,
+                  ? helpersOnSessionBox.readChildrenAtWork(remote, {
                       profileDirectory,
-                      sessionId,
-                      nativeTaskIds,
-                    )
+                      rootSessionId: sessionId,
+                      toolCallIds: nativeTaskIds,
+                      childSessionIds,
+                    })
                   : readAntigravityChildrenAtWork({
                       profileDirectory,
                       rootSessionId: sessionId,
@@ -632,7 +631,10 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
             resolveRemoteSessionBox(sessionId).pipe(
               Effect.flatMap((remote) =>
                 remote !== null
-                  ? Effect.succeed([])
+                  ? helpersOnSessionBox.readDetachedChildrenAtWork(remote, {
+                      profileDirectory,
+                      rootSessionId: sessionId,
+                    })
                   : readAntigravityDetachedChildrenAtWork({
                       profileDirectory,
                       rootSessionId: sessionId,
@@ -682,12 +684,11 @@ Use the t3-code MCP tool \`mcp_t3-code_${REQUEST_USER_INPUT_ASYNC_TOOL_NAME}\` f
             resolveRemoteSessionBox(sessionId).pipe(
               Effect.flatMap((remote) =>
                 remote !== null
-                  ? probeAntigravityBackgroundActivity(
-                      remote.manager,
-                      remote.box,
+                  ? helpersOnSessionBox.readPromptBackgroundActivity(remote, {
                       profileDirectory,
-                      sessionId,
-                    )
+                      rootSessionId: sessionId,
+                      agentStartedAt,
+                    })
                   : readAntigravityPromptBackgroundActivity({
                       profileDirectory,
                       rootSessionId: sessionId,
