@@ -269,8 +269,8 @@ const makeWorld = (input: {
     only(ThreadLaunchService, {}),
     Logger.layer([
       Logger.make(({ message }) => {
-        const [text, details] = message as ReadonlyArray<any>;
-        if (text === "t4: role moved to another model") moves.push(details.why);
+        const [text, details] = message as readonly [unknown, { readonly why?: unknown }?];
+        if (text === "t4: role moved to another model") moves.push(details?.why);
       }),
     ]),
   );
@@ -540,7 +540,10 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
     );
   });
 
-  it.effect("leaves a stopped role on the model to which the user moved it", () =>
+  it.effect.each([
+    { saved: OPUS, told: /switched to Opus 5\.6, high because GPT-6\.2 Sol is used up/ },
+    { saved: SOL, told: /switched to GPT-6\.2 Sol, high because it can run again\./ },
+  ])("leaves a stopped role where the user moved it until $saved.model is saved", (next) =>
     withRole("rf-stopped-picked", {}, ({ thread, story, reads, look, pass, runsOn, saves }) =>
       story(
         Story.runningTurn(thread, "release what is green"),
@@ -553,11 +556,10 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
         runsOn(NEON, NEON),
         Story.runs(thread, ["failed"]),
         // Neon did not stop it.
+        reads(next.saved, "free"),
         Story.advance("1 second"),
-        saves({ model: OPUS }),
-        Story.turnStarts(thread, /switched to Opus 5\.6, high because GPT-6\.2 Sol is used up/, {
-          model: OPUS.model,
-        }),
+        saves({ model: next.saved }),
+        Story.turnStarts(thread, next.told, { model: next.saved.model }),
       ),
     ),
   );
@@ -956,6 +958,37 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
         Story.emit(Provider.turnCompleted(thread)),
         pass(2),
         Story.runs(thread, ["failed", "completed"]),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { what: "used up", reading: { until: START + 5 * HOUR }, class: "usage_limit" },
+    { what: "off", reading: "off", class: "provider_error" },
+  ] as const)("does not tell a role it left a model that was $what when it is back on it", (stop) =>
+    withRole("rf-lost-back", {}, ({ thread, story, reads, look, pass, runsOn, messagesFail }) =>
+      story(
+        Story.runningTurn(thread, "release what is green"),
+        look,
+        reads(SOL, stop.reading),
+        messagesFail(true),
+        Story.emit(
+          Provider.turnFailed(thread, {
+            message: "No.",
+            class: stop.class,
+            code: "provider_failed",
+          }),
+        ),
+        pass(1),
+        leaves(thread),
+        runsOn(OPUS),
+        reads(SOL, "free"),
+        messagesFail(false),
+        pass(1),
+        runsOn(SOL),
+        Story.turnStarts(thread, /switched to GPT-6\.2 Sol, high because it can run again\./, {
+          model: SOL.model,
+        }),
       ),
     ),
   );
