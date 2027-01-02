@@ -901,12 +901,17 @@ export const layer: Layer.Layer<
         // stays delivered; otherwise a missed run's retry would be sent into the copy again.
         const copyNativeThreadId = applied.nativeThreadRef.nativeId;
         const carriedHandoffs = yield* Effect.forEach(
-          input.projection.contextHandoffs.filter(
-            (handoff) =>
-              handoff.toProviderThreadId === providerThread.id &&
-              handoff.delivery !== undefined &&
-              handoff.delivery.status !== "pending" &&
-              handoff.delivery.nativeThreadId === sourceNativeId,
+          yield* projectionStore.getContextHandoffs(
+            run.threadId,
+            input.projection.contextHandoffs
+              .filter(
+                (handoff) =>
+                  handoff.toProviderThreadId === providerThread.id &&
+                  handoff.delivery !== undefined &&
+                  handoff.delivery.status !== "pending" &&
+                  handoff.delivery.nativeThreadId === sourceNativeId,
+              )
+              .map((handoff) => handoff.id),
           ),
           (handoff) =>
             Effect.gen(function* () {
@@ -997,6 +1002,12 @@ export const layer: Layer.Layer<
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,
       );
+      // A handoff written back keeps the lists this read may have left in the database.
+      const storedHandoffs = (handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>) =>
+        projectionStore.getContextHandoffs(
+          input.threadId,
+          handoffs.map((handoff) => handoff.id),
+        );
       // Older versions also stored subagent replies as history handoffs. Their
       // queued completion messages carry the results without a history budget.
       const subagentResultTransfers = new Set(
@@ -1165,7 +1176,7 @@ export const layer: Layer.Layer<
           runId,
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
-          events: yield* Effect.forEach(activeSideChatHandoffs, (handoff) =>
+          events: yield* Effect.forEach(yield* storedHandoffs(activeSideChatHandoffs), (handoff) =>
             Effect.map(idAllocator.allocate.event({ threadId: projection.thread.id }), (id) => ({
               id,
               type: "context-handoff.updated" as const,
@@ -1819,13 +1830,15 @@ export const layer: Layer.Layer<
               })),
             )),
             ...(yield* Effect.forEach(
-              projection.contextHandoffs.filter(
-                (handoff) =>
-                  handoff.delivery?.status === "inline" &&
-                  handoff.delivery.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
-                  (droppedCutTurns.some((dropped) => handoff.targetRunId === dropped.run.id) ||
-                    (cutStartedAt !== null &&
-                      DateTime.isGreaterThanOrEqualTo(handoff.updatedAt, cutStartedAt))),
+              yield* storedHandoffs(
+                projection.contextHandoffs.filter(
+                  (handoff) =>
+                    handoff.delivery?.status === "inline" &&
+                    handoff.delivery.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
+                    (droppedCutTurns.some((dropped) => handoff.targetRunId === dropped.run.id) ||
+                      (cutStartedAt !== null &&
+                        DateTime.isGreaterThanOrEqualTo(handoff.updatedAt, cutStartedAt))),
+                ),
               ),
               ({ delivery: _delivery, ...handoff }) => {
                 const owner =
@@ -2125,9 +2138,14 @@ export const layer: Layer.Layer<
         // sit in an earlier run's range. Older records list every ID.
         const coveredItemIds = new Set<string>(deliveredItemIds);
         const coveredThrough = new Map<number, number>();
-        for (const { history, delivery } of settledHandoffs) {
-          for (const id of history?.omittedItemIds ?? []) coveredItemIds.add(id);
-          for (const id of delivery?.omittedItemIds ?? []) coveredItemIds.add(id);
+        const coverListed = (handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>) => {
+          for (const { history, delivery } of handoffs) {
+            for (const id of history?.omittedItemIds ?? []) coveredItemIds.add(id);
+            for (const id of delivery?.omittedItemIds ?? []) coveredItemIds.add(id);
+          }
+        };
+        coverListed(settledHandoffs);
+        for (const { history } of settledHandoffs) {
           for (const [runOrdinal, through] of history?.omittedThrough ?? []) {
             coveredThrough.set(
               runOrdinal,
@@ -2135,81 +2153,113 @@ export const layer: Layer.Layer<
             );
           }
         }
-        const runOrdinals = new Map(projection.runs.map((source) => [source.id, source.ordinal]));
-        const isCovered = (item: OrchestrationV2TurnItem) => {
-          if (coveredItemIds.has(item.id)) return true;
-          const runOrdinal = item.runId === null ? undefined : runOrdinals.get(item.runId);
-          const through = runOrdinal === undefined ? undefined : coveredThrough.get(runOrdinal);
-          return through !== undefined && item.ordinal <= through;
+        const longHandoffIds = settledHandoffs
+          .map((handoff) => handoff.id)
+          .filter((id) => projection.longHandoffIds.has(id));
+        const readCovered = Effect.fn("ProviderTurnStartService.readCovered")(function* (
+          items: ReadonlyArray<OrchestrationV2TurnItem>,
+        ) {
+          if (longHandoffIds.length === 0 || items.length === 0) return;
+          const leftOut = yield* projectionStore.getLeftOutItemIds(
+            input.threadId,
+            longHandoffIds,
+            items.map((item) => item.id),
+          );
+          for (const id of leftOut) coveredItemIds.add(id);
+        });
+        const nativeInputOf = (
+          history: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts" | "providerTurns">,
+        ) => {
+          const runOrdinals = new Map(history.runs.map((source) => [source.id, source.ordinal]));
+          const isCovered = (item: OrchestrationV2TurnItem) => {
+            if (coveredItemIds.has(item.id)) return true;
+            const runOrdinal = item.runId === null ? undefined : runOrdinals.get(item.runId);
+            const through = runOrdinal === undefined ? undefined : coveredThrough.get(runOrdinal);
+            return through !== undefined && item.ordinal <= through;
+          };
+          const acceptedAttemptIds = new Set(
+            history.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
+          );
+          const acceptedAttempts = history.attempts.filter(
+            (source) =>
+              source.providerThreadId === providerThread.id && acceptedAttemptIds.has(source.id),
+          );
+          const nativeInputRunIds = new Set(
+            acceptedAttempts
+              .filter(
+                (source) =>
+                  source.nativeThreadId !== undefined &&
+                  source.nativeThreadId === loadedProviderThread.nativeThreadRef?.nativeId,
+              )
+              .map((source) => source.runId),
+          );
+          const legacyInputRunIds = new Set(
+            acceptedAttempts
+              .filter((source) => source.nativeThreadId === undefined)
+              .map((source) => source.runId),
+          );
+          return { isCovered, acceptedAttempts, nativeInputRunIds, legacyInputRunIds };
         };
+        const { isCovered, acceptedAttempts, nativeInputRunIds, legacyInputRunIds } =
+          nativeInputOf(projection);
         const droppedAttemptIds = new Set(
           projection.providerTurns
             .filter((turn) => !isDeliveredProviderTurn(turn))
             .map((turn) => turn.runAttemptId),
         );
-        const acceptedAttempts = projection.attempts.filter(
-          (source) =>
-            source.providerThreadId === providerThread.id && deliveredAttemptIds.has(source.id),
-        );
-        const nativeInputRunIds = new Set(
-          acceptedAttempts
-            .filter(
-              (source) =>
-                source.nativeThreadId !== undefined &&
-                source.nativeThreadId === loadedProviderThread.nativeThreadRef?.nativeId,
-            )
-            .map((source) => source.runId),
-        );
-        const legacyInputRunIds = new Set(
-          acceptedAttempts
-            .filter((source) => source.nativeThreadId === undefined)
-            .map((source) => source.runId),
-        );
-        const legacyRecoveredRunIds = new Set(
-          projection.runs
-            .filter(
-              (source) =>
-                source.providerThreadId === providerThread.id &&
-                settledHandoffs.some(
-                  (handoff) =>
-                    handoff.strategy === "full_thread_summary" &&
-                    handoff.fromProviderThreadIds.includes(providerThread.id) &&
-                    source.ordinal >= handoff.coveredRunOrdinals.from &&
-                    source.ordinal <= handoff.coveredRunOrdinals.to,
-                ),
-            )
-            .map((source) => source.id),
-        );
-        const rolledBackRunIds = new Set(
-          projection.runs
-            .filter((source) => source.status === "rolled_back")
-            .map((source) => source.id),
-        );
         // Row identity survives recovery; only accepted native input and delivered history occupy the new session.
         const nativeContextEstimate = Effect.gen(function* () {
-          return sameNativeThread
-            ? yield* projectionStore.sumTurnStartHistory(input.threadId, (item) => {
-                const acceptedNatively =
-                  item.providerThreadId === providerThread.id &&
-                  item.runId !== null &&
-                  (nativeInputRunIds.has(item.runId) ||
-                    (legacyInputRunIds.has(item.runId) &&
-                      !isCovered(item) &&
-                      !legacyRecoveredRunIds.has(item.runId) &&
-                      !rolledBackRunIds.has(item.runId)));
-                if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
-                  return 0;
-                const historical = historicalMessage(item);
-                const nativeAttachments =
-                  item.type === "user_message" && acceptedNatively
-                    ? attachmentTokenAllowance(item.attachments)
-                    : 0;
-                return (
-                  (historical === null ? 0 : estimateTextTokens(historical.text)) +
-                  nativeAttachments
-                );
-              })
-            : 0;
+          if (!sameNativeThread) return 0;
+          // This counts the whole conversation, so it needs the runs the start left out.
+          const history = yield* projectionStore.getThreadRecords(input.threadId, [
+            "runs",
+            "attempts",
+            "providerTurns",
+          ]);
+          const native = nativeInputOf(history);
+          if (native.legacyInputRunIds.size > 0) {
+            coverListed(yield* projectionStore.getContextHandoffs(input.threadId, longHandoffIds));
+          }
+          const legacyRecoveredRunIds = new Set(
+            history.runs
+              .filter(
+                (source) =>
+                  source.providerThreadId === providerThread.id &&
+                  settledHandoffs.some(
+                    (handoff) =>
+                      handoff.strategy === "full_thread_summary" &&
+                      handoff.fromProviderThreadIds.includes(providerThread.id) &&
+                      source.ordinal >= handoff.coveredRunOrdinals.from &&
+                      source.ordinal <= handoff.coveredRunOrdinals.to,
+                  ),
+              )
+              .map((source) => source.id),
+          );
+          const rolledBackRunIds = new Set(
+            history.runs
+              .filter((source) => source.status === "rolled_back")
+              .map((source) => source.id),
+          );
+          return yield* projectionStore.sumTurnStartHistory(input.threadId, (item) => {
+            const acceptedNatively =
+              item.providerThreadId === providerThread.id &&
+              item.runId !== null &&
+              (native.nativeInputRunIds.has(item.runId) ||
+                (native.legacyInputRunIds.has(item.runId) &&
+                  !native.isCovered(item) &&
+                  !legacyRecoveredRunIds.has(item.runId) &&
+                  !rolledBackRunIds.has(item.runId)));
+            if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
+              return 0;
+            const historical = historicalMessage(item);
+            const nativeAttachments =
+              item.type === "user_message" && acceptedNatively
+                ? attachmentTokenAllowance(item.attachments)
+                : 0;
+            return (
+              (historical === null ? 0 : estimateTextTokens(historical.text)) + nativeAttachments
+            );
+          });
         });
         const modelContextWindow =
           knownModelWindow ??
@@ -2233,6 +2283,7 @@ export const layer: Layer.Layer<
           handoffUsage,
           deliveredItemIds,
           isCovered,
+          readCovered,
           acceptedAttempts,
           nativeInputRunIds,
           legacyInputRunIds,
@@ -2255,13 +2306,14 @@ export const layer: Layer.Layer<
       };
       const prepareRetryHandoff = Effect.fn("ProviderTurnStartService.prepareRetryHandoff")(
         function* (context: ReturnType<typeof handoffContextForThread>) {
-          const { missedRunIds, isCovered, missedRuns, acceptedAttempts } = context;
+          const { missedRunIds, isCovered, readCovered, missedRuns, acceptedAttempts } = context;
           const missedHistory =
             missedRunIds.size === 0
               ? []
               : (yield* projectionStore.getTurnStartHistory(input.threadId, [
                   ...missedRunIds,
                 ])).filter((item) => item.runId !== null && missedRunIds.has(item.runId));
+          yield* readCovered(missedHistory);
           const missedItems = missedHistory.filter(
             (item) => !isCovered(item) && historicalMessage(item) !== null,
           );
@@ -2323,7 +2375,9 @@ export const layer: Layer.Layer<
           });
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
-          const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
+          // The summary covers the whole conversation, so it needs the runs the start left out.
+          const { runs } = yield* projectionStore.getThreadRecords(input.threadId, ["runs"]);
+          const boundary = contextBoundaryOrdinal({ runs, turnItems: history });
           const from = Math.max(1, boundary);
           // One kept-run predicate feeds both the stored range and the item filter below, so
           // coverage cannot claim a run the filter excludes. Seeding at `from` preserves
@@ -2334,7 +2388,7 @@ export const layer: Layer.Layer<
             source.status !== "rolled_back";
           const includedRunIds = new Set<OrchestrationV2Run["id"]>();
           let to = from;
-          for (const source of projection.runs) {
+          for (const source of runs) {
             if (!isIncludedRun(source)) continue;
             includedRunIds.add(source.id);
             to = Math.max(to, source.ordinal);
@@ -2349,7 +2403,7 @@ export const layer: Layer.Layer<
             toProviderInstanceId: run.providerInstanceId,
             coveredRunOrdinals: { from, to },
             strategy: "full_thread_summary",
-            runs: projection.runs,
+            runs,
             items: [
               ...(boundary === 0
                 ? yield* ContextHandoffService.readInheritedHandoffItems(
