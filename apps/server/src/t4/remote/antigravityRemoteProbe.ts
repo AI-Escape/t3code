@@ -7,7 +7,14 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import type { RemoteAntigravityProbePath } from "./RemoteProcessTransport.ts";
+import {
+  antigravityTranscriptAwaitsReply,
+  unreadAntigravityInbox,
+} from "../../provider/acp/AntigravityChildWork.ts";
+import type {
+  RemoteAntigravityProbePath,
+  RemoteAntigravityProbeResultItem,
+} from "./RemoteProcessTransport.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 
@@ -202,14 +209,6 @@ const REMOTE_ANTIGRAVITY_PROFILE_PREP_SCRIPT = [
   'process.stdout.write(JSON.stringify({ ok: true, tokenLinked, profileMcpNames }) + "\\n");',
 ].join("\n");
 
-interface RemoteTranscriptStep {
-  readonly type?: string;
-  readonly status?: string;
-  readonly content?: string;
-  readonly model?: string;
-  readonly tool_calls?: ReadonlyArray<{ readonly name?: string }>;
-}
-
 interface RemoteSwarmRoster {
   readonly members?: ReadonlyArray<{
     readonly conversationId?: string;
@@ -228,22 +227,6 @@ function parseSwarmRoster(content: string | undefined): RemoteSwarmRoster | null
   } catch {
     return null;
   }
-}
-
-function parseLastTranscriptStep(content: string | undefined): RemoteTranscriptStep | undefined {
-  if (!content) return undefined;
-  const lines = content.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]?.trim();
-    if (!line) continue;
-    try {
-      const parsed = JSON.parse(line) as RemoteTranscriptStep;
-      if (typeof parsed === "object" && parsed !== null) return parsed;
-    } catch {
-      // Partial first line from tail slice; skip.
-    }
-  }
-  return undefined;
 }
 
 function parseExecutedModel(content: string | undefined): string | undefined {
@@ -268,6 +251,7 @@ function parseExecutedModel(content: string | undefined): string | undefined {
   return undefined;
 }
 
+/** `readAntigravityPendingReply` for a Session Box: the same rule on the box's files. */
 export const probeAntigravityPendingReply = Effect.fn("t4.antigravityRemoteProbe.pendingReply")(
   function* (
     manager: T4SessionBoxManager.T4SessionBoxManager["Service"],
@@ -276,52 +260,39 @@ export const probeAntigravityPendingReply = Effect.fn("t4.antigravityRemoteProbe
     sessionId: string,
   ): Effect.fn.Return<boolean> {
     if (!NATIVE_ID_RE.test(sessionId)) return false;
-    const paths: ReadonlyArray<RemoteAntigravityProbePath> = [
-      {
-        kind: "readdir",
-        rel: ["antigravity-acp", "brain", sessionId, ".system_generated", "messages"],
-      },
+    const system = ["antigravity-acp", "brain", sessionId, ".system_generated"];
+    const probe = (paths: ReadonlyArray<RemoteAntigravityProbePath>) =>
+      manager
+        .antigravityProbe(box, { profileDirectory, paths })
+        .pipe(Effect.orElseSucceed(() => null));
+    const wholeFile = (item: RemoteAntigravityProbeResultItem | undefined) =>
+      item?.ok && item.truncated !== true ? item.content : undefined;
+
+    const results = yield* probe([
+      { kind: "readdir", rel: [...system, "messages"] },
+      { kind: "readFile", rel: [...system, "messages", "read.json"] },
       {
         kind: "readFile",
-        rel: [
-          "antigravity-acp",
-          "brain",
-          sessionId,
-          ".system_generated",
-          "logs",
-          "transcript.jsonl",
-        ],
+        rel: [...system, "logs", "transcript.jsonl"],
         tailBytes: TRANSCRIPT_TAIL_BYTES,
       },
-    ];
-    const results = yield* manager
-      .antigravityProbe(box, { profileDirectory, paths })
-      .pipe(Effect.orElseSucceed(() => null));
+    ]);
     if (results === null) return false;
-    const messagesEntry = results[0];
+    const [inbox, receipts, transcript] = results;
     if (
-      messagesEntry?.ok &&
-      Array.isArray(messagesEntry.entries) &&
-      messagesEntry.entries.some((name) => name.endsWith(".json") && !name.startsWith("."))
+      transcript?.ok &&
+      antigravityTranscriptAwaitsReply(transcript.content ?? "", transcript.truncated === true)
     ) {
       return true;
     }
-    const transcriptEntry = results[1];
-    const lastStep = transcriptEntry?.ok
-      ? parseLastTranscriptStep(transcriptEntry.content)
+    const unread = inbox?.ok
+      ? unreadAntigravityInbox(inbox.entries ?? [], wholeFile(receipts))
       : undefined;
-    if (lastStep === undefined) return false;
-    const status = lastStep.status?.trim().toUpperCase() ?? "";
-    if (status === "RUNNING" || status === "IN_PROGRESS" || status === "PENDING") return true;
-    if (
-      lastStep.type === "PLANNER_RESPONSE" &&
-      status !== "ERROR" &&
-      status !== "CANCELLED" &&
-      (lastStep.tool_calls?.some((c) => c.name !== "swarm_wait") ?? false)
-    ) {
-      return true;
-    }
-    return false;
+    if (unread === undefined || unread.names.length === 0) return false;
+    const messages = yield* probe(
+      unread.names.map((name) => ({ kind: "readFile", rel: [...system, "messages", name] })),
+    );
+    return messages?.some((message) => unread.wakes(wholeFile(message)) === true) ?? false;
   },
 );
 

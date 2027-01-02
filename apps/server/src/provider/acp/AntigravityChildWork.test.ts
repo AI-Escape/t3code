@@ -7,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
+import { probeAntigravityPendingReply } from "../../t4/remote/antigravityRemoteProbe.ts";
+import { sessionBoxOnThisDisk } from "../../t4/remote/SessionBoxMockAgent.testkit.ts";
 import {
   antigravitySubagentLaunches,
   describeAntigravitySubagentLaunches,
@@ -1102,14 +1104,17 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             .makeDirectory(path.dirname(file), { recursive: true })
             .pipe(Effect.andThen(fs.writeFileString(file, body)));
         };
-        const pending = () =>
-          readAntigravityPendingReply({ profileDirectory: profile, sessionId: ROOT });
+        // t4 fork (AI-952): a Session Box's files get the same answer as the ones here.
+        const { box, manager } = sessionBoxOnThisDisk();
+        const pending = Effect.fnUntraced(function* (sessionId = ROOT) {
+          const here = yield* readAntigravityPendingReply({ profileDirectory: profile, sessionId });
+          expect(yield* probeAntigravityPendingReply(manager, box, profile, sessionId)).toBe(here);
+          return here;
+        });
 
         // Empty profile or invalid session id fails closed.
         expect(yield* pending()).toBe(false);
-        expect(
-          yield* readAntigravityPendingReply({ profileDirectory: profile, sessionId: "../escape" }),
-        ).toBe(false);
+        expect(yield* pending("../escape")).toBe(false);
 
         // Low-priority unread notices (e.g. cancelled task / server restart) do not wake the agent.
         yield* write(
