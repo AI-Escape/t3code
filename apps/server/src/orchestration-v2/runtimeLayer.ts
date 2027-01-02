@@ -441,7 +441,9 @@ const layerLeaves = Layer.mergeAll(
   CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer))),
   TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
   // Terminal launch restores through it, so turn start still runs setup.
-  layerThreadWorktreeRestore,
+  layerThreadWorktreeRestore.pipe(
+    Layer.provide(Layer.merge(ProjectStore.layer, ProjectionStore.layer)),
+  ),
 );
 
 export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));

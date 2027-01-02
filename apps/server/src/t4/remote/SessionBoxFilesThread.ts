@@ -8,8 +8,8 @@ import * as NodeWorkerThreads from "node:worker_threads";
 import type {
   BoxFileRoute,
   BoxFilesAnswer,
+  BoxStart,
   FilesLog,
-  PlacedLate,
   SessionBoxFilesOptions,
 } from "./sessionBoxFiles.ts";
 import { moveLinesOn } from "./sessionBoxFileWrites.ts";
@@ -26,7 +26,7 @@ export interface BoxFilesPort {
 }
 
 export interface BoxFilesThreadData extends SessionBoxFilesOptions {
-  readonly boxes: ReadonlyMap<string, PlacedLate>;
+  readonly boxes: ReadonlyMap<string, BoxStart>;
 }
 
 export type BoxFilesThreadMessage =
@@ -41,7 +41,7 @@ export type BoxFilesThreadMessage =
       readonly type: "box-starts";
       readonly id: number;
       readonly boxId: string;
-      readonly placedLate: PlacedLate;
+      readonly start: BoxStart;
     }
   | {
       readonly type: "placing";
@@ -92,7 +92,7 @@ export class SessionBoxFilesThread {
   private readonly options: SessionBoxFilesOptions;
   private readonly log: FilesLog;
   /** What the next thread must know before it takes a file. */
-  private readonly boxes = new Map<string, Set<string> | null>();
+  private readonly boxes = new Map<string, BoxStart & { readonly placed: Set<string> }>();
   private readonly waiting = new Map<number, PromiseWithResolvers<BoxFilesAnswer | null>>();
   private readonly waitingForList = new Map<number, PromiseWithResolvers<FoundHomeFiles | null>>();
   private nextId = 0;
@@ -114,12 +114,7 @@ export class SessionBoxFilesThread {
 
   private start() {
     const startedAt = performance.now();
-    const data: BoxFilesThreadData = {
-      ...this.options,
-      boxes: new Map(
-        Array.from(this.boxes, ([boxId, late]) => [boxId, late === null ? null : [...late]]),
-      ),
-    };
+    const data: BoxFilesThreadData = { ...this.options, boxes: this.boxes };
     const worker = new NodeWorkerThreads.Worker(workerUrl, {
       workerData: data,
       name: "t4-box-files",
@@ -272,20 +267,20 @@ export class SessionBoxFilesThread {
   }
 
   /** Call before the box can send a file. */
-  async boxStarts(boxId: string, disk: "new" | "its own"): Promise<void> {
-    const placedLate = disk === "new" ? [] : null;
-    this.boxes.set(boxId, placedLate === null ? null : new Set());
-    await this.tell((id) => ({ type: "box-starts", id, boxId, placedLate }));
+  async boxStarts(boxId: string, disk: BoxStart["disk"]): Promise<void> {
+    const start = { disk, placed: new Set<string>() };
+    this.boxes.set(boxId, start);
+    await this.tell((id) => ({ type: "box-starts", id, boxId, start }));
   }
 
   /** Call right before and after T3 puts files in the `~/private` of a running box. */
   async placing(boxId: string, rels: ReadonlyArray<string>, when: "before" | "after") {
-    const late = this.boxes.get(boxId);
-    if (late === undefined) return;
+    const start = this.boxes.get(boxId);
+    if (start === undefined) return;
     // A new disk had nothing of its own there, so what came in between was T3's file or the session's
     // change to it, and the next content is no first one.
-    if (late !== null && when === "after") return;
-    for (const rel of rels) late?.add(rel);
+    if (start.disk === "new" && when === "after") return;
+    for (const rel of rels) start.placed.add(rel);
     await this.tell((id) => ({ type: "placing", id, boxId, rels }));
   }
 

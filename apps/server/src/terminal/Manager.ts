@@ -3129,28 +3129,35 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
   });
 
-  const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (cwd: string) {
-    // t4 fork (AI-770): validate Session Box cwd via remote `/fs/stat` instead of local mserv fs.
+  /**
+   * t4 fork (AI-770): validate Session Box cwd via remote `/fs/stat` instead of local mserv fs.
+   * False when no box holds it.
+   */
+  const assertValidCwdOnSessionBox = Effect.fn("terminal.assertValidCwdOnSessionBox")(function* (
+    cwd: string,
+  ) {
     const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-    if (Option.isSome(boxesOpt)) {
-      const remoteBox = yield* boxesOpt.value.getBoxForPath(cwd);
-      if (remoteBox !== null && remoteBox.state !== "terminated") {
-        // Interruptible also where the caller is not: nothing has started yet, and a box that hangs
-        // must not keep the server from stopping (AI-834).
-        const remoteStat = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
-          Effect.andThen(boxesOpt.value.fsStat(remoteBox, cwd, { wakeIfStopped: true })),
-          Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })),
-          Effect.interruptible,
-        );
-        if (remoteStat === null || !remoteStat.exists) {
-          return yield* new TerminalCwdNotFoundError({ cwd });
-        }
-        if (remoteStat.type !== "dir") {
-          return yield* new TerminalCwdNotDirectoryError({ cwd });
-        }
-        return;
-      }
+    if (Option.isNone(boxesOpt)) return false;
+    const remoteBox = yield* boxesOpt.value.getBoxForPath(cwd);
+    if (remoteBox === null || remoteBox.state === "terminated") return false;
+    // Interruptible also where the caller is not: nothing has started yet, and a box that hangs
+    // must not keep the server from stopping (AI-834).
+    const remoteStat = yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId).pipe(
+      Effect.andThen(boxesOpt.value.fsStat(remoteBox, cwd, { wakeIfStopped: true })),
+      Effect.mapError((cause) => new TerminalCwdStatError({ cwd, cause })),
+      Effect.interruptible,
+    );
+    if (remoteStat === null || !remoteStat.exists) {
+      return yield* new TerminalCwdNotFoundError({ cwd });
     }
+    if (remoteStat.type !== "dir") {
+      return yield* new TerminalCwdNotDirectoryError({ cwd });
+    }
+    return true;
+  });
+
+  const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (cwd: string) {
+    if (yield* assertValidCwdOnSessionBox(cwd)) return;
     const stat = fileSystem.stat(cwd).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
@@ -3162,12 +3169,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const stats = yield* stat.pipe(
       Effect.catchTags({
         TerminalCwdNotFoundError: (error) =>
-          Effect.flatMap(TerminalCwdRecovery, (recover) =>
-            recover(error).pipe(Effect.andThen(stat)),
+          Effect.flatMap(TerminalCwdRecovery, (recover) => recover(error)).pipe(
+            // The recovery can have opened the thread's Session Box again (AI-956).
+            Effect.andThen(assertValidCwdOnSessionBox(cwd)),
+            Effect.flatMap((isOnBox) => (isOnBox ? Effect.succeed(null) : stat)),
           ),
       }),
     );
-    if (stats.type !== "Directory") {
+    if (stats !== null && stats.type !== "Directory") {
       return yield* new TerminalCwdNotDirectoryError({ cwd });
     }
   });

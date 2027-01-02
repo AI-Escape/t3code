@@ -591,12 +591,15 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       readonly provider?: "codex" | "claudeAgent";
       readonly autoResume?: boolean;
       readonly backgroundWork?: boolean;
+      /** Each helper has a process of its own, as with Claude. */
+      readonly ownProcess?: boolean;
     } = {},
   ) {
     const {
       provider = "codex",
       autoResume = true,
       backgroundWork = false,
+      ownProcess = false,
       ...storyOptions
     } = options;
     const settings = Context.get(
@@ -619,6 +622,9 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
         [provider]: {
           driver: provider,
           ...(backgroundWork ? { hasPendingBackgroundWork: Effect.succeed(true) } : {}),
+          ...(ownProcess
+            ? { capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } } }
+            : {}),
         },
       },
     });
@@ -788,6 +794,444 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     }).pipe(atStopTime),
   );
 
+  const waitsForTests = Story.emit(
+    Provider.backgroundTasks(child, [{ taskId: "tests", kind: "command", awaited: true }]),
+  );
+  const notice = (text: string, kind: "command" | "monitor" = "command") =>
+    Story.when(
+      Thread.queue(child, text, {
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: {
+          source: { kind },
+          outcome: kind === "monitor" ? "updated" : "completed",
+          summary: text,
+        },
+      }),
+    );
+  const testsNotice = notice("TESTS ENDED");
+  const noTestsLeft = Story.emit(Provider.backgroundTasks(child, []));
+  /** The command ends and its notice queues behind the stop. */
+  const testsEnd = [noTestsLeft, testsNotice];
+  /** As with Claude, whose ended command stays in the list until its notice is read. */
+  const testsEndOwed = Story.emit(
+    Provider.backgroundTasks(child, [
+      { taskId: "tests", kind: "command", awaited: true, ended: true },
+    ]),
+  );
+  const testsNoticeRead = [...Story.turnStarts(child, "TESTS ENDED"), noTestsLeft];
+  const grandchild = Thread.ref("limit-grandchild");
+  const delegatesPart = [
+    Story.when(
+      Thread.delegate(child, "Check one part", { as: grandchild, completionWake: "always" }),
+    ),
+    ...Story.turnStarts(grandchild),
+  ];
+  const partEnds = [
+    Story.emit(Provider.assistantMessage(grandchild, "PART_OK")),
+    Story.emit(Provider.turnCompleted(grandchild)),
+  ];
+  const DUE_IN_AN_HOUR =
+    /\[failed\]:\nIt stopped at a usage limit\. T3 resumes it by itself at about 8:13 AM PT, and its answer then comes as a new message\./;
+
+  const followUp = [
+    ...answers(child, "FIRST_ANSWER"),
+    Story.when(
+      Thread.send(child, "Check the tests too", {
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: parent,
+      }),
+    ),
+    ...Story.turnStarts(child),
+  ];
+  const says = (text: string) => [
+    Story.emit(Provider.assistantMessage(child, text)),
+    Story.emit(Provider.turnCompleted(child)),
+  ];
+
+  it.effect.each([
+    { task: "its first task", lastWord: "REVIEWED" },
+    { task: "its first task", lastWord: null },
+    { task: "a follow-up", lastWord: "REVIEWED" },
+  ] as const)(
+    "tells its parent of a long stop once the command that $task left running ends, and the answer once (after the notice it says: $lastWord)",
+    ({ task, lastWord }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ ownProcess: true, backgroundWork: true });
+        const wait = parentWait();
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up" ? followUp : []),
+          waitsForTests,
+          wait.starts,
+          stops(60),
+          sweep,
+          Story.advance("6 minutes"),
+          told(...earlier),
+          testsEndOwed,
+          ...wakes(DUE_IN_AN_HOUR),
+          wait.endsWith("failed"),
+          testsNotice,
+          Story.advance("54 minutes"),
+          told(...earlier, DUE_IN_AN_HOUR),
+          sweep,
+          // After a long stop, T3 puts a note about the time in front.
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says(lastWord === null ? "REVIEWED" : "WAITING FOR TESTS"),
+          ...testsNoticeRead,
+          ...(lastWord === null ? [] : [Story.emit(Provider.assistantMessage(child, lastWord))]),
+          Story.emit(Provider.turnCompleted(child)),
+          ...wakes(ANSWER),
+          Story.advance("10 minutes"),
+          told(...earlier, DUE_IN_AN_HOUR, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  const dashboardResume = Story.server(
+    "the dashboard resumes the helper",
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { subagents } = yield* threads.getThreadProjection(parent);
+      const shell = yield* threads.getThreadShell(subagents[0]!.childThreadId!);
+      assert.deepEqual(yield* T4Http.resumeOnPace([shell!]), [shell!.id]);
+    }).pipe(
+      Effect.provide(
+        T4Delivery.layer.pipe(
+          Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+          Layer.provideMerge(NodeCrypto.layer),
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { task: "its first task", resumedBy: "T3" },
+    { task: "a follow-up", resumedBy: "T3" },
+    { task: "a follow-up", resumedBy: "the dashboard" },
+  ] as const)(
+    "tells its parent only the answer when the command that $task left running outlasts the reset (resumed by $resumedBy)",
+    ({ task, resumedBy }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ ownProcess: true, backgroundWork: true });
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up" ? followUp : []),
+          waitsForTests,
+          stops(60),
+          sweep,
+          Story.advance("60 minutes"),
+          resumedBy === "T3" ? sweep : dashboardResume,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says("WAITING FOR TESTS"),
+          Story.advance("1 minute"),
+          told(...earlier),
+          testsEndOwed,
+          testsNotice,
+          ...testsNoticeRead,
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...earlier, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each(
+    (["its first task", "a follow-up"] as const).flatMap((task) =>
+      (["another command's notice", "its own helper's result", "a Monitor update"] as const).map(
+        (wokenBy) => ({ task, wokenBy }),
+      ),
+    ),
+  )(
+    "tells its parent only the answer of $task when the limit stops a run that $wokenBy started, and an earlier command outlasts the reset",
+    ({ task, wokenBy }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ backgroundWork: true });
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up" ? followUp : []),
+          ...(wokenBy === "its own helper's result" ? delegatesPart : []),
+          waitsForTests,
+          ...says("WAITING FOR ALL OF IT"),
+          ...(wokenBy === "its own helper's result"
+            ? [...partEnds, ...Story.turnStarts(child, /PART_OK/)]
+            : [
+                notice("LINT SAYS", wokenBy === "a Monitor update" ? "monitor" : "command"),
+                ...Story.turnStarts(child, "LINT SAYS"),
+              ]),
+          stops(60),
+          sweep,
+          Story.advance("60 minutes"),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says("WAITING FOR TESTS"),
+          Story.advance("1 minute"),
+          told(...earlier),
+          testsEndOwed,
+          testsNotice,
+          ...testsNoticeRead,
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...earlier, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ stopped: "a Monitor update" }, { stopped: "another follow-up" }] as const)(
+    "keeps a follow-up open that waits for its command when the limit stops the run of $stopped",
+    ({ stopped }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ backgroundWork: true });
+        const other = stopped === "another follow-up";
+        const settled = (...expected: ReadonlyArray<boolean>) =>
+          Story.projection(parent, ({ subagents }) =>
+            assert.deepEqual(
+              subagents.map(({ result }) => result !== null),
+              expected,
+            ),
+          );
+        const open = settled(true, false, ...(other ? [true] : []));
+        yield* story(
+          ...delegates,
+          ...followUp,
+          waitsForTests,
+          ...says("WAITING FOR TESTS"),
+          ...(other
+            ? [
+                Story.when(
+                  Thread.send(child, "And the docs", {
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    senderThreadId: parent,
+                  }),
+                ),
+              ]
+            : [notice("ONE CHECK LEFT", "monitor")]),
+          ...Story.turnStarts(child),
+          stops(60),
+          ...(other ? wakes(DUE_IN_AN_HOUR) : []),
+          open,
+          sweep,
+          Story.advance("6 minutes"),
+          // Its command ends, and the notice waits for the reset.
+          testsEndOwed,
+          testsNotice,
+          open,
+          Story.advance("54 minutes"),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says("DOCS CHECKED"),
+          ...(other ? wakes(/\[completed\]:\nDOCS CHECKED$/) : []),
+          ...testsNoticeRead,
+          ...answers(),
+          Story.advance("10 minutes"),
+          settled(true, true, ...(other ? [true, true] : [])),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ owed: true }, { owed: false }])(
+    "keeps its process after a long stop only for the notice of a command that is still in it: $owed",
+    ({ owed }) =>
+      Effect.gen(function* () {
+        const { story } = yield* limitServer({ ownProcess: true });
+        yield* story(
+          ...delegates,
+          ...(owed ? [waitsForTests] : []),
+          stops(60),
+          ...(owed ? [testsEndOwed] : []),
+          ...wakes(DUE_IN_AN_HOUR),
+          Story.projection(child, ({ providerSessions }) =>
+            assert.deepEqual(
+              providerSessions.map(({ status }) => status),
+              owed ? ["ready"] : [],
+            ),
+          ),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ resumed: true }, { resumed: false }])(
+    "with a notice behind a short stop, tells its parent the answer once (resumed within 5 minutes: $resumed)",
+    ({ resumed }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer();
+        const due = /\[failed\]:\n.* \(it was due at about 7:14 AM PT\)/;
+        yield* story(
+          ...delegates,
+          waitsForTests,
+          stops(1),
+          ...testsEnd,
+          Story.advance("1 minute"),
+          told(),
+          ...(resumed ? [] : [Story.advance("4 minutes"), ...wakes(due), told(due)]),
+          sweep,
+          sweep,
+          ...Story.turnStarts(child, RESUME),
+          Story.emit(Provider.assistantMessage(child, "WAITING FOR TESTS")),
+          Story.emit(Provider.turnCompleted(child)),
+          ...Story.turnStarts(child, "TESTS ENDED"),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...(resumed ? [] : [due]), ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect("keeps its answer when a Monitor update waited behind a long stop", () =>
+    Effect.gen(function* () {
+      const { story, sweep } = yield* limitServer();
+      yield* story(
+        ...delegates,
+        stops(60),
+        ...wakes(DUE_IN_AN_HOUR),
+        sweep,
+        Story.when(
+          Thread.queue(child, "TWO CHECKS LEFT", {
+            createdBy: "agent",
+            creationSource: "provider",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "TWO CHECKS LEFT",
+            },
+          }),
+        ),
+        Story.advance("60 minutes"),
+        sweep,
+        ...Story.turnStarts(child, /Continue where you left off\./),
+        Story.emit(Provider.assistantMessage(child, "REVIEWED")),
+        Story.emit(Provider.turnCompleted(child)),
+        ...Story.turnStarts(child, "TWO CHECKS LEFT"),
+        Story.emit(Provider.assistantMessage(child, "NOTHING NEW")),
+        Story.emit(Provider.turnCompleted(child)),
+        ...wakes(ANSWER),
+        Story.advance("10 minutes"),
+        told(DUE_IN_AN_HOUR, ANSWER),
+      );
+    }).pipe(atStopTime),
+  );
+
+  // The result of a helper's own delegated task starts the helper at once, also before the reset.
+  it.effect.each([{ stopsAgain: false }, { stopsAgain: true }])(
+    "waits for its own helper after a long stop, which starts it at once (stopped again: $stopsAgain)",
+    ({ stopsAgain }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer();
+        yield* story(
+          ...delegates,
+          ...delegatesPart,
+          stops(60),
+          Story.advance("6 minutes"),
+          told(),
+          ...partEnds,
+          ...Story.turnStarts(child, /PART_OK/),
+          ...(stopsAgain
+            ? [
+                stops(54),
+                ...wakes(DUE_IN_AN_HOUR),
+                sweep,
+                Story.advance("54 minutes"),
+                sweep,
+                ...Story.turnStarts(child, /Continue where you left off\./),
+              ]
+            : []),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...(stopsAgain ? [DUE_IN_AN_HOUR] : []), ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ result: "read" }, { result: "queued" }] as const)(
+    "tells its parent at once when its own helper ended before a long stop, and the answer once (result: $result)",
+    ({ result }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer();
+        yield* story(
+          ...delegates,
+          ...delegatesPart,
+          ...partEnds,
+          Story.call(Provider.steerTurn, { threadId: child, text: /PART_OK/ }),
+          result === "read"
+            ? Story.succeed(Provider.steerTurn)
+            : Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+          stops(60),
+          ...wakes(DUE_IN_AN_HOUR),
+          sweep,
+          Story.advance("60 minutes"),
+          told(DUE_IN_AN_HOUR),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...(result === "read"
+            ? []
+            : [...says("WAITING FOR THE PART"), ...Story.turnStarts(child, /PART_OK/)]),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(DUE_IN_AN_HOUR, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([
+    { task: "its first task", ends: "before" },
+    { task: "its first task", ends: "after" },
+    { task: "a follow-up", ends: "before" },
+    { task: "a follow-up", ends: "after" },
+  ] as const)(
+    "with one result of its own helpers queued behind a long stop, tells its parent the answer of $task once (the other ends $ends the reset)",
+    ({ task, ends }) =>
+      Effect.gen(function* () {
+        const second = Thread.ref("limit-second-grandchild");
+        const secondEnds = [
+          Story.emit(Provider.assistantMessage(second, "SECOND_OK")),
+          Story.emit(Provider.turnCompleted(second)),
+        ];
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        const { story, sweep } = yield* limitServer();
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up" ? followUp : []),
+          ...delegatesPart,
+          Story.when(
+            Thread.delegate(child, "Check the other part", {
+              as: second,
+              completionWake: "always",
+            }),
+          ),
+          ...Story.turnStarts(second),
+          ...partEnds,
+          Story.call(Provider.steerTurn, { threadId: child, text: /PART_OK/ }),
+          Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+          stops(60),
+          sweep,
+          Story.advance("6 minutes"),
+          told(...earlier),
+          ...(ends === "before" ? [...secondEnds, ...wakes(DUE_IN_AN_HOUR)] : []),
+          Story.advance("54 minutes"),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...says("WAITING FOR THE PARTS"),
+          ...(ends === "before"
+            ? Story.turnStarts(child, /PART_OK[^]*SECOND_OK/)
+            : [
+                ...Story.turnStarts(child, /PART_OK/),
+                ...says("WAITING FOR THE SECOND"),
+                Story.advance("1 minute"),
+                ...secondEnds,
+                ...Story.turnStarts(child, /SECOND_OK/),
+              ]),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...earlier, ...(ends === "before" ? [DUE_IN_AN_HOUR] : []), ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
   /** Two accounts. `useUp` marks one of them used up for the next 3 hours. */
   const twoAccounts = Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -826,23 +1270,6 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
         }),
       );
   }).pipe(Effect.provide(NodeServices.layer));
-
-  const dashboardResume = Story.server(
-    "the dashboard resumes the helper",
-    Effect.gen(function* () {
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      const { subagents } = yield* threads.getThreadProjection(parent);
-      const shell = yield* threads.getThreadShell(subagents[0]!.childThreadId!);
-      assert.deepEqual(yield* T4Http.resumeOnPace([shell!]), [shell!.id]);
-    }).pipe(
-      Effect.provide(
-        T4Delivery.layer.pipe(
-          Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
-          Layer.provideMerge(NodeCrypto.layer),
-        ),
-      ),
-    ),
-  );
 
   it.effect.each([
     {
@@ -922,9 +1349,14 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     }).pipe(atStopTime),
   );
 
-  it.effect.each([{ resumed: true }, { resumed: false }])(
-    "keeps its 5 minutes over a T3 restart (resumed in them: $resumed)",
-    ({ resumed }) =>
+  it.effect.each([
+    { resumed: true, notice: false },
+    { resumed: false, notice: false },
+    { resumed: true, notice: true },
+    { resumed: false, notice: true },
+  ])(
+    "keeps its 5 minutes over a T3 restart (resumed in them: $resumed, a notice waits: $notice)",
+    ({ resumed, notice }) =>
       Effect.gen(function* () {
         const databaseLayer = Layer.succeedContext(
           yield* Layer.build(SqlitePersistence.layerMemory),
@@ -933,8 +1365,10 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
         const before = yield* limitServer({ databaseLayer });
         yield* before.story(
           ...delegates,
+          ...(notice ? [waitsForTests] : []),
           stops(1),
           before.sweep,
+          ...(notice ? testsEnd : []),
           Story.advance("2 minutes"),
           Story.projection(parent, ({ subagents }) => {
             helper = subagents[0]!.childThreadId!;

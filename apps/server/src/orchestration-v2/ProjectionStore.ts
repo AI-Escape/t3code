@@ -986,6 +986,14 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, string>, ProjectionStoreV2Error>;
+  /**
+   * t4 fork (AI-956): whether any thread in a folder, archived and deleted ones too, has a run that
+   * started after `after`. A run that is still starting, or failed before it started, has no start.
+   */
+  readonly hasRunStartedInWorktree: (input: {
+    readonly worktreePath: string;
+    readonly after: string;
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getThreadWorktreePaths: (options?: {
     readonly includeArchived?: boolean;
   }) => Effect.Effect<
@@ -13239,6 +13247,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const hasRunStartedInWorktree: ProjectionStoreV2Shape["hasRunStartedInWorktree"] = ({
+      worktreePath,
+      after,
+    }) =>
+      // The folder as in orchestration_v2_projection_threads_worktree_path_key_idx.
+      sql`
+        SELECT 1 FROM orchestration_v2_projection_threads AS t
+        CROSS JOIN orchestration_v2_projection_runs AS run ON run.thread_id = t.thread_id
+        WHERE CASE WHEN json_valid(t.payload_json)
+            THEN lower(rtrim(replace(trim(json_extract(t.payload_json, '$.worktreePath')), '\\', '/'), '/'))
+          END = lower(rtrim(replace(trim(${worktreePath}), '\\', '/'), '/'))
+          AND json_extract(run.payload_json, '$.startedAt') > ${after}
+        LIMIT 1
+      `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
       Effect.fnUntraced(function* (input: {
@@ -14296,6 +14322,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
+      hasRunStartedInWorktree: readOnReader(hasRunStartedInWorktree),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readHydratedOnReader(getThreadProjection),
       getTurnStartContext: readHydratedOnReader(getTurnStartContext),

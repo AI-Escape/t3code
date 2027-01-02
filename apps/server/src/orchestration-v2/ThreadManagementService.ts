@@ -84,8 +84,6 @@ import { cancelledBeforeStart, neverStarted } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
-import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import { FORCE_STOP_REASON, restartedRunId, stallNoteCutRunId } from "../t4/t4Notes.ts";
 import * as StallRestarts from "../t4/stallRestarts.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
@@ -988,18 +986,12 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const isOnSessionBox = Effect.fn("ThreadManagementService.isOnSessionBox")(function* (thread: {
-    readonly id: ThreadId;
-    readonly worktreePath: string | null;
-  }) {
-    const boxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-    if (Option.isNone(boxes)) return false;
-    const box = yield* sessionBoxForThread(boxes.value, {
-      threadId: thread.id,
-      folder: thread.worktreePath,
-    });
-    return box !== null;
-  });
+  const isOnSessionBox = (thread: Parameters<typeof worktreeRestore.findSessionBox>[0]) =>
+    worktreeRestore.findSessionBox(thread).pipe(
+      Effect.map((box) => box !== null),
+      // Turn start asks again and shows what is wrong.
+      Effect.orElseSucceed(() => true),
+    );
 
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
     "ThreadManagementService.sendToThread",
@@ -1103,8 +1095,8 @@ const make = Effect.gen(function* () {
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer, a receipt replay without a target turn and a compaction need no workspace.
-    // A Session Box wakes at turn start and no sender waits for one. Asked before `restore`, which
-    // takes the folder's lock that a turn waiting for its box holds (AI-863).
+    // No sender waits for a Session Box, also not for one opened again here (AI-956). Asked before
+    // `restore`, which takes the folder's lock that a turn waiting for its box holds (AI-863).
     if (
       !missingSteeringTarget &&
       dispatchMode.type !== "steer_active" &&
@@ -1481,7 +1473,7 @@ const make = Effect.gen(function* () {
           dropped.add(run.id);
       }
       const kept = (runId: RunId | null | undefined) => runId == null || !dropped.has(runId);
-      const records = {
+      const own = {
         ...all,
         runs: all.runs.filter((run) => kept(run.id)),
         messages: all.messages.filter((message) => kept(message.runId)),
@@ -1490,6 +1482,13 @@ const make = Effect.gen(function* () {
           ...thread,
           pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter((task) => kept(task.runId)),
         })),
+      };
+      // t4 fork (AI-856)
+      const records = {
+        ...own,
+        ...(yield* orchestrator
+          .helperOpenWork(input.threadId, own)
+          .pipe(Effect.mapError(loadError))),
       };
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.
@@ -2586,6 +2585,9 @@ const layerThreadWorktreeRestoreNoop = Layer.suspend(() =>
     }),
     restoreLeased: Effect.fn("ThreadWorktreeRestore.restoreLeased")(function () {
       return Effect.void;
+    }),
+    findSessionBox: Effect.fn("ThreadWorktreeRestore.findSessionBox")(function () {
+      return Effect.succeed(null);
     }),
     markSetupPending: Effect.fn("ThreadWorktreeRestore.markSetupPending")(function () {
       return Effect.void;

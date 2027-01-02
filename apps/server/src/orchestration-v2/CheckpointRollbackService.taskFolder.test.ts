@@ -163,6 +163,7 @@ const layerFor = (state: State) => {
   return Layer.mergeAll(
     layerGit,
     layerTaskFolders,
+    layerProjects,
     layerRuntime,
     layerCheckpoints,
     IdAllocator.layer,
@@ -844,4 +845,68 @@ it.live(
         assert.isFalse(yield* fileSystem.exists(taskFolder.root));
       }),
     ),
+);
+
+it.live("a rewind of a finished session opens its Session Box again (AI-956)", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, write, taskFolder, fileSystem } = thread;
+      yield* thread.turn(1, write(path.join(folders.shop, "a.txt"), "1"));
+      const at = DateTime.formatIso(yield* DateTime.now);
+      yield* (yield* ProjectStore.ProjectStoreV2).apply({
+        aggregateKind: "project",
+        aggregateId: projectId,
+        sequence: 1,
+        occurredAt: at,
+        eventId: EventId.make("event:rewind:project"),
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.created",
+        payload: {
+          projectId,
+          title: "Shop",
+          workspaceRoot: path.dirname(folders.shop),
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: at,
+          updatedAt: at,
+        },
+      });
+      const ended = {
+        boxId: "box-ended",
+        threadId,
+        projectId,
+        worktreePath: folders.shop,
+        state: "terminated",
+        terminatedAt: at,
+        snapshotPath: "/copies/box-ended.tar.zst",
+      };
+      let isOpen = false;
+      const openBox = () =>
+        Effect.sync(() => (isOpen ? { ...ended, state: "hibernated", terminatedAt: null } : null));
+      const ready: Array<string> = [];
+      const boxes = {
+        getBoxForThread: openBox,
+        getBoxForPath: openBox,
+        listBoxes: () => Effect.succeed([ended]),
+        isProjectOptedIn: () => true,
+        reopenBox: () =>
+          Effect.suspend(() => {
+            isOpen = true;
+            return openBox();
+          }),
+        ensureBoxReady: (boxId: string) => Effect.sync(() => ready.push(boxId)),
+        runCommand: () => Effect.succeed(null),
+      } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+
+      yield* fileSystem.remove(taskFolder.root, { recursive: true });
+      yield* thread
+        .rewind(1)
+        .pipe(Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes), Effect.flip);
+      assert.include(ready, "box-ended");
+      assert.isFalse(yield* fileSystem.exists(taskFolder.root));
+    }),
+  ),
 );
