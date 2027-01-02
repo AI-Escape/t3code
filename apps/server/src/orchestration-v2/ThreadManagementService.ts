@@ -90,7 +90,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
-import { decidedStop, FORCE_STOP_REASON } from "../t4/t4Notes.ts";
+import { FORCE_STOP_REASON, stallNoteCutRunId, stallRestarts } from "../t4/t4Notes.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -2297,22 +2297,14 @@ const make = Effect.gen(function* () {
         runs: child.runs,
       }).length > 0 ||
       child.turnItems.some(
-        (item) => item.type === "link_request" && item.linkStatus === "pending",
+        (item) =>
+          (item.type === "link_request" && item.linkStatus === "pending") ||
+          // A stall restart its ended turn never read, which T3 sends again.
+          (item.type === "user_message" && stallNoteCutRunId(item.messageId) !== undefined),
       ) ||
       hasPendingSubagent
     );
   };
-
-  /** t4 fork (AI-902): its stalled turn was cut, and the note that restarts it may be on its way. */
-  const wasCutByStallGuard = Effect.fnUntraced(function* (child: ProjectionRecords<"runs">) {
-    const latestRun = child.runs.findLast((run) => run.status !== "queued");
-    if (child.thread.deletedAt !== null || latestRun?.status !== "interrupted") return false;
-    const { turnItems } = yield* orchestrator.getThreadRecords(child.thread.id, ["turnItems"], {
-      turnItemTypes: ["run_interrupt_request"],
-      turnItemRunIds: [latestRun.id],
-    });
-    return turnItems.length > 0 && decidedStop(turnItems) === undefined;
-  });
 
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
@@ -2373,18 +2365,26 @@ const make = Effect.gen(function* () {
       if (stoppedChildThreadIds.has(threadId)) continue;
       stoppedChildThreadIds.add(threadId);
       yield* Effect.gen(function* () {
-        let shouldStop = activeChildThreadIds.has(threadId);
+        // t4 fork (AI-902): the note that restarts its stalled turn is on its way. Read before the
+        // child: once it is not, the note is among the child's turns or never comes.
+        let shouldStop = activeChildThreadIds.has(threadId) || stallRestarts.has(threadId);
         let hasAppOwnedChildren = true;
         if (!shouldStop) {
           const child = yield* orchestrator.getThreadRecords(
             threadId,
             ["runs", "providerThreads", "turnItems", "subagents"],
             {
-              turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "link_request"],
+              turnItemTypes: [
+                "command_execution",
+                "dynamic_tool",
+                "subagent",
+                "link_request",
+                "user_message",
+              ],
               turnItemStatuses: ["pending", "running", "waiting"],
             },
           );
-          shouldStop = childNeedsStop(child) || (yield* wasCutByStallGuard(child));
+          shouldStop = childNeedsStop(child);
           hasAppOwnedChildren = child.subagents.some(
             (childTask) => childTask.origin === "app_owned",
           );

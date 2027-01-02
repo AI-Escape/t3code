@@ -30,6 +30,7 @@ import {
   STALL_OPENING,
   STALL_RECOVERY_REASON,
   stallNoteId,
+  stallRestarts,
 } from "./t4Notes.ts";
 import { limitedT3Tool } from "./t3ToolTime.ts";
 
@@ -310,90 +311,93 @@ export const sweep = Effect.gen(function* () {
     // AI-875: what the cut takes with it is read before it: a held card, and a secret card of this
     // turn. Every other card stays open.
     const heldCard = yield* held.peek(thread.id, silent.runId);
-    const cut = yield* threads
-      .interruptThread({
-        projectId: thread.projectId,
-        commandId: CommandId.make(`t4:stall:${uuid}`),
-        threadId: thread.id,
-        runId: silent.runId,
-        reason: STALL_RECOVERY_REASON,
-      })
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (cut?.type !== "interrupt_requested") continue;
-    // AI-902: a Stop its provider did not act on is only repeated. A restart would undo it. Read
-    // from what the cut itself wrote, as a Stop can land after the turn was read.
-    const written = cut.dispatch.storedEvents.flatMap(({ event }) =>
-      event.type === "turn-item.updated" ? [event.payload] : [],
-    );
-    if (decidedStop(written) !== undefined) {
-      yield* Effect.logInfo("t4: repeated a stop its provider had not acted on", {
-        threadId: shortId(thread.id),
-        minutes,
-      });
-      continue;
-    }
-    if (finishedUnrecorded) {
-      yield* Effect.logInfo("t4: closed a finished turn its record had missed", {
-        threadId: shortId(thread.id),
-        minutes,
-      });
-      continue;
-    }
-    yield* store.addStall(thread.id, DateTime.formatIso(DateTime.makeUnsafe(now)));
-    if (previous.length > 0) {
-      yield* Effect.logInfo("t4: stalled again - interrupted, left for the user", {
-        threadId: thread.id,
-        minutes,
-        hungT3Tools,
-      });
-      yield* pushUser(
-        `${process.env.T4_LABEL ?? "t4"} · ${thread.title.slice(0, 80)}`,
-        `This thread's turn stalled twice within ${config.stallRecovery.repeatHours}h (no output for ${minutes} min). It was stopped, not restarted - it needs a look.`,
+    stallRestarts.set(thread.id, silent.runId);
+    yield* Effect.gen(function* () {
+      const cut = yield* threads
+        .interruptThread({
+          projectId: thread.projectId,
+          commandId: CommandId.make(`t4:stall:${uuid}`),
+          threadId: thread.id,
+          runId: silent.runId,
+          reason: STALL_RECOVERY_REASON,
+        })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (cut?.type !== "interrupt_requested") return;
+      // AI-902: a Stop its provider did not act on is only repeated. A restart would undo it. Read
+      // from what the cut itself wrote, as a Stop can land after the turn was read.
+      const written = cut.dispatch.storedEvents.flatMap(({ event }) =>
+        event.type === "turn-item.updated" ? [event.payload] : [],
       );
-      continue;
-    }
-    yield* Effect.sleep(Duration.seconds(2));
-    const fresh =
-      (yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null))) ?? thread;
-    const sent = yield* delivery
-      .deliver({
-        target: fresh,
-        text: stallNote(silent, {
-          question: heldCard !== undefined,
-          secret: silent.asksForSecret,
-        }),
-        force: true,
-        createdBy: "system",
-        creationSource: "server",
-        messageId: stallNoteId(silent.runId, uuid),
-        idempotencyKey: uuid,
-      })
-      .pipe(
-        // Without this note the agent stays cut, so one failed write is not the end of it.
-        Effect.retry({
-          while: (error) => !refusedByStop(error),
-          times: 3,
-          schedule: Schedule.spaced("1 second"),
-        }),
-        Effect.result,
-      );
-    if (Result.isSuccess(sent)) {
-      yield* Effect.logInfo("t4: stalled turn interrupted and restarted", {
-        threadId: shortId(thread.id),
-        minutes,
-        hungT3Tools,
-      });
-    } else if (refusedByStop(sent.failure)) {
-      yield* Effect.logInfo("t4: stalled turn interrupted, and left stopped as somebody asked", {
-        threadId: shortId(thread.id),
-        minutes,
-      });
-    } else {
-      yield* Effect.logWarning("t4: stalled turn interrupted, its restart could not be sent", {
-        threadId: shortId(thread.id),
-        minutes,
-        error: sent.failure,
-      });
-    }
+      if (decidedStop(written) !== undefined) {
+        yield* Effect.logInfo("t4: repeated a stop its provider had not acted on", {
+          threadId: shortId(thread.id),
+          minutes,
+        });
+        return;
+      }
+      if (finishedUnrecorded) {
+        yield* Effect.logInfo("t4: closed a finished turn its record had missed", {
+          threadId: shortId(thread.id),
+          minutes,
+        });
+        return;
+      }
+      yield* store.addStall(thread.id, DateTime.formatIso(DateTime.makeUnsafe(now)));
+      if (previous.length > 0) {
+        yield* Effect.logInfo("t4: stalled again - interrupted, left for the user", {
+          threadId: thread.id,
+          minutes,
+          hungT3Tools,
+        });
+        yield* pushUser(
+          `${process.env.T4_LABEL ?? "t4"} · ${thread.title.slice(0, 80)}`,
+          `This thread's turn stalled twice within ${config.stallRecovery.repeatHours}h (no output for ${minutes} min). It was stopped, not restarted - it needs a look.`,
+        );
+        return;
+      }
+      yield* Effect.sleep(Duration.seconds(2));
+      const fresh =
+        (yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null))) ?? thread;
+      const sent = yield* delivery
+        .deliver({
+          target: fresh,
+          text: stallNote(silent, {
+            question: heldCard !== undefined,
+            secret: silent.asksForSecret,
+          }),
+          force: true,
+          createdBy: "system",
+          creationSource: "server",
+          messageId: stallNoteId(silent.runId, uuid),
+          idempotencyKey: uuid,
+        })
+        .pipe(
+          // Without this note the agent stays cut, so one failed write is not the end of it.
+          Effect.retry({
+            while: (error) => !refusedByStop(error),
+            times: 3,
+            schedule: Schedule.spaced("1 second"),
+          }),
+          Effect.result,
+        );
+      if (Result.isSuccess(sent)) {
+        yield* Effect.logInfo("t4: stalled turn interrupted and restarted", {
+          threadId: shortId(thread.id),
+          minutes,
+          hungT3Tools,
+        });
+      } else if (refusedByStop(sent.failure)) {
+        yield* Effect.logInfo("t4: stalled turn interrupted, and left stopped as somebody asked", {
+          threadId: shortId(thread.id),
+          minutes,
+        });
+      } else {
+        yield* Effect.logWarning("t4: stalled turn interrupted, its restart could not be sent", {
+          threadId: shortId(thread.id),
+          minutes,
+          error: sent.failure,
+        });
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => stallRestarts.delete(thread.id))));
   }
 }).pipe(Effect.ignoreCause({ log: true }));

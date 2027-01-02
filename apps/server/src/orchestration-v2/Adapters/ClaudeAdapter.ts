@@ -234,6 +234,7 @@ import * as T4PlanBriefGate from "../../t4/planBriefGate.ts";
 import { awaitsOnItsOwn, isNonDaemonBackgroundTask } from "../../t4/autoAwait.ts";
 import * as T4ProviderActivity from "../../t4/providerActivity.ts";
 import { limitedT3Tool } from "../../t4/t3ToolTime.ts";
+import { stallNoteCutRunId } from "../../t4/t4Notes.ts";
 import {
   claudeAutoCompactWindowFor,
   compactAtTokensFor,
@@ -12024,7 +12025,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
 
           if (input.status === "interrupted") {
-            for (const [uuid, { text, liveQuery }] of droppedSteers) {
+            for (const [uuid, { messageId, text, liveQuery }] of droppedSteers) {
+              // t4 fork (AI-902): nobody wrote the note of a stall restart.
+              if (stallNoteCutRunId(messageId) !== undefined) continue;
               // Only a CLI proven to echo prompt uuids can leave a steer unconfirmed.
               if (
                 liveQuery.promptEchoMode !== "early" &&
