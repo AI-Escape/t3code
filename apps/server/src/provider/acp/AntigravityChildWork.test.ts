@@ -7,9 +7,11 @@ import * as Clock from "effect/Clock";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as AntigravityDatabases from "../../t4/antigravityDatabases.ts";
 import { probeAntigravityPendingReply } from "../../t4/remote/antigravityRemoteProbe.ts";
 import { makeSessionBoxAntigravityHelpers } from "../../t4/remote/sessionBoxAntigravityHelpers.ts";
 import { sessionBoxOnThisDisk } from "../../t4/remote/SessionBoxMockAgent.testkit.ts";
@@ -34,6 +36,9 @@ import {
   ROOT,
   transcriptLines,
 } from "./AntigravityChildWork.testkit.ts";
+
+/** The databases are read in the thread the server reads them in (AI-967). */
+const layer = Layer.merge(NodeServices.layer, AntigravityDatabases.layer);
 
 const read = (
   profileDirectory: string,
@@ -241,7 +246,7 @@ const childAtWork = (profileDirectory: string) =>
 const AT_WORK = [["call_child"], ["call_child"]];
 const STOPPED = [[], []];
 
-it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
+it.layer(layer)("readAntigravityChildWork", (it) => {
   it.effect("follows an auto-approved call id through its planner step to the record", () =>
     Effect.gen(function* () {
       const { profile } = yield* makeProfile({ steps: autoApproved });

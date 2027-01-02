@@ -5,13 +5,18 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import * as AntigravityDatabases from "../../t4/antigravityDatabases.ts";
 import {
   antigravitySessionBelongsToOtherWorkspace,
   removeAntigravitySessionFiles,
   retireAntigravityRuntimeTempDirs,
 } from "./AntigravitySessionFiles.ts";
+
+/** The databases are read in the thread the server reads them in (AI-967). */
+const layer = Layer.merge(NodeServices.layer, AntigravityDatabases.layer);
 
 const SESSION_ID = "047c62f6-607b-44db-bfbe-f83b67e9e8b1";
 
@@ -91,7 +96,7 @@ const makeNativeSessionFixture = Effect.fn("makeNativeSessionFixture")(function*
   return { root, profileDirectory, base, brain, annotationFile, sessionId };
 });
 
-it.layer(NodeServices.layer)("removeAntigravitySessionFiles", (it) => {
+it.layer(layer)("removeAntigravitySessionFiles", (it) => {
   it.effect(
     "removes Antigravity 1.5+ session files without a .meta sidecar when the DB matches cwd",
     () =>
@@ -162,7 +167,7 @@ it.layer(NodeServices.layer)("removeAntigravitySessionFiles", (it) => {
   );
 });
 
-it.layer(NodeServices.layer)("antigravitySessionBelongsToOtherWorkspace", (it) => {
+it.layer(layer)("antigravitySessionBelongsToOtherWorkspace", (it) => {
   it.effect("is true only when cwd is none of the session's recorded workspaces", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
