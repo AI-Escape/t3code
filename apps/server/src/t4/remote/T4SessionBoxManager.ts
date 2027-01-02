@@ -808,9 +808,9 @@ const BOX_WORK_TIMEOUT_MS = 10_000;
 const BOX_BUSY_LOAD = 0.6;
 const BOX_KEPT_LOG_INTERVAL_MS = 60 * 60_000;
 
-/** AI-839: why an idle box must stay on, from its answer to `BOX_WORK_COMMAND`; null when it may stop. */
 const isRemoteSessionTransportError = Schema.is(RemoteSessionTransportError);
 
+/** AI-839: why an idle box must stay on, from its answer to `BOX_WORK_COMMAND`; null when it may stop. */
 function sessionBoxWorkReason(answer: string) {
   const end = /^--- (\d+)\n\S+ (\d+\.\d+) /m.exec(answer);
   if (end === null) return "work_unknown" as const;
