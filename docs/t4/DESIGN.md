@@ -476,9 +476,11 @@ parent ends its turn for its helper and heard nothing of that wait, so it did no
 A box that loses its disk comes back from a saved copy. That copy held only the main session's
 conversation, so a helper there failed at its next message with "No conversation found".
 
-- **T3 names the open helpers' conversations at each save**, from its own records
-  (`readOpenConversation`), because what the box manager remembers is gone after a restart. Settled and
-  archived helpers are left out. The box keeps what fits, last used first, before the checkpoints.
+- **T3 names the open helpers' conversations at each save**: the open threads in the box's folder
+  (`readHelperConversations`), because what the box manager remembers is gone after a restart. Not the
+  box's attached threads: `delegate_task` attaches none, so its helpers were missing from every copy
+  until a test on a real box showed it. T3 settles a helper when its answer is delivered, and settled
+  and archived helpers are left out. The box keeps what fits, last used first, before the checkpoints.
 - **Before Claude resumes on a box, T3 asks the box for the conversation.** When it is missing, the
   thread goes on in a new one with its history, in the same run, as on this machine. A box that cannot
   answer leaves it to the CLI: a wrong "missing" would throw a conversation away.

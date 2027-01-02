@@ -4,7 +4,6 @@
  * failed with "No conversation found".
  */
 import type { OrchestrationV2ThreadShell, ProviderInstanceId } from "@t3tools/contracts";
-import { ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -15,7 +14,6 @@ import * as ServerConfig from "../../config.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { resolveAntigravityInstanceDirectories } from "../../provider/antigravityAuthSupport.ts";
-import { isRetired } from "../T4Threads.ts";
 import type * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
 
@@ -48,19 +46,13 @@ export const antigravityProfileDirOf = Effect.fn("t4.antigravityProfileDirOf")(f
   return directories?.profile ?? null;
 });
 
-const canGoOn = (thread: OrchestrationV2ThreadShell | null): thread is OrchestrationV2ThreadShell =>
-  thread !== null && thread.deletedAt === null && !isRetired(thread);
-
-/** The conversation an open thread goes on with, or null when it has none or is closed. */
-export const readOpenConversation = Effect.fn("t4.readOpenConversation")(function* (
-  threadId: string,
+/** The conversation an open thread goes on with, or null when it has none. */
+const readConversation = Effect.fn("t4.readConversation")(function* (
+  thread: OrchestrationV2ThreadShell,
 ) {
-  const threads = yield* ThreadManagementService.ThreadManagementService;
+  if (thread.activeProviderThreadId === null) return null;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const id = ThreadId.make(threadId);
-  const thread = yield* threads.getThreadShell(id);
-  if (!canGoOn(thread) || thread.activeProviderThreadId === null) return null;
-  const { providerThreads } = yield* projections.getThreadRecords(id, ["providerThreads"], {
+  const { providerThreads } = yield* projections.getThreadRecords(thread.id, ["providerThreads"], {
     providerThreadIds: [thread.activeProviderThreadId],
   });
   const current = providerThreads[0];
@@ -75,6 +67,35 @@ export const readOpenConversation = Effect.fn("t4.readOpenConversation")(functio
         : null,
     usedAtMs: DateTime.toEpochMillis(thread.updatedAt),
   } satisfies SessionBoxConversation;
+});
+
+/**
+ * The conversations of the open threads beside a box's main one. They come from the folder each
+ * thread works in: `delegate_task` does not attach its helpers to the box.
+ */
+export const readHelperConversations = Effect.fn("t4.readHelperConversations")(function* (
+  box: Pick<T4SessionBoxRow, "threadId" | "worktreePath">,
+) {
+  const management = yield* ThreadManagementService.ThreadManagementService;
+  const { threads } = yield* management.getShellSnapshot({
+    location: "active",
+    unsettledOnly: true,
+    worktreePath: box.worktreePath,
+  });
+  const found = yield* Effect.forEach(
+    threads.filter(({ id }) => id !== box.threadId),
+    (thread) =>
+      readConversation(thread).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            "t4 session box copy leaves out a helper",
+            { threadId: thread.id },
+            cause,
+          ).pipe(Effect.as(null)),
+        ),
+      ),
+  );
+  return found.filter((conversation) => conversation !== null);
 });
 
 const CLAUDE_PROJECTS = "/home/max/.claude/projects";
