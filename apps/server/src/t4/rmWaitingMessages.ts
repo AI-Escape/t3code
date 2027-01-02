@@ -31,7 +31,7 @@ export interface Waiting {
  * The most one turn takes. When a turn fails before the provider got its message, the next turn
  * brings it along whole only up to 64,000 bytes (`handoffBudget.ts`).
  */
-const MAX_TOGETHER_CHARS = 48_000;
+const MAX_TOGETHER_BYTES = 48_000;
 
 /** What the user typed or answered, also when another thread's message brings it along. */
 export const isUsersWord = (message: Message): boolean =>
@@ -96,14 +96,14 @@ export const readTogether = (input: {
   });
   const parts = [part(first)];
   const others: Array<Waiting> = [];
-  let length = parts[0]!.text.length;
+  let bytes = Buffer.byteLength(parts[0]!.text);
   for (const waiting of input.behind) {
     if (!canJoin(waiting) || !modelSelectionsEqual(waiting.modelSelection, first.modelSelection)) {
       continue;
     }
     const next = part(waiting);
-    length += next.text.length;
-    if (length > MAX_TOGETHER_CHARS) break;
+    bytes += Buffer.byteLength(next.text);
+    if (bytes > MAX_TOGETHER_BYTES) break;
     parts.push(next);
     others.push(waiting);
   }

@@ -115,6 +115,10 @@ export const releaseManagerBriefFor = Effect.fn("t4.releaseManagerBriefFor")(fun
   return releaseManagerBrief(rows, owed, now);
 });
 
+/** What can stand in front of the queue line: that Stop dropped it unread, and how to answer. */
+const DELIVERY_NOTES =
+  /^(?:You were stopped before you read this message[^\n]*\n\n)*(?:\(Thread tools: [^]*\)\n\n)?$/;
+
 /**
  * A message without the queue line it was sent with. Only the line in front of it, behind the
  * delivery notes: one that a message quotes stays.
@@ -123,7 +127,7 @@ export const withoutBrief = (text: string): string => {
   const start = text.indexOf(`${BRIEF_START}Your queue`);
   const end = text.indexOf(BRIEF_END, start);
   const notes = text.slice(0, Math.max(0, start));
-  return start === -1 || end === -1 || !(notes === "" || /^\(Thread tools: [^]*\)\n\n$/.test(notes))
+  return start === -1 || end === -1 || !DELIVERY_NOTES.test(notes)
     ? text
     : notes + text.slice(end + BRIEF_END.length).trimStart();
 };

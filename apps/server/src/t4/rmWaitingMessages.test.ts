@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
 import { usersWordQueuePosition } from "../orchestration-v2/QueuedRunOrder.ts";
+import { withUnreadNote } from "./answerReceipts.ts";
 import { withoutBrief } from "./rmBrief.ts";
 import { withNotes } from "./rmHeldNotes.ts";
 import { readTogether, usersWordsFirst, type Waiting } from "./rmWaitingMessages.ts";
@@ -54,6 +55,11 @@ describe("what a release manager reads together", () => {
       "behind the delivery notes",
       `(Thread tools: answer with t3_handoff)\n\n${LINE}ship #7`,
       "(Thread tools: answer with t3_handoff)\n\nship #7",
+    ],
+    [
+      "behind the note that Stop dropped it",
+      withUnreadNote({ createdBy: "agent", text: `${LINE}ship #7` }),
+      withUnreadNote({ createdBy: "agent", text: "ship #7" }),
     ],
     ["that it quotes", `It read:\n${LINE}Why?`, `It read:\n${LINE}Why?`],
     ["that it never had", "ship #7", "ship #7"],

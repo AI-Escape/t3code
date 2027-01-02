@@ -514,7 +514,7 @@ waited for five minutes, T3 steers no new request into the running turn, so thos
   (`typedByUser`).
 - **A message that T3 follows by its run keeps its turn**: a wake, a notification, a helper's result, a
   required output, a fresh session, another model. So does one with files, or with a slash command.
-- **48,000 characters a turn.** A turn that fails before the provider got its message brings it along
+- **48,000 bytes a turn.** A turn that fails before the provider got its message brings it along
   whole only up to 64,000 bytes (`handoffBudget.ts`). What does not fit waits for the next turn, and
   nothing behind it overtakes it.
 - **The queue line is read when the turn starts.** The line of each message said what was true when it was
