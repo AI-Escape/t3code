@@ -109,6 +109,7 @@ import { bookedLogin, resetResumePace, takeStart } from "../../t4/limitResumePac
 import { assembleQuestionBrief } from "../../t4/questionBrief.ts";
 import { QUESTION_POSTED_NOTE } from "../../t4/questionsAsMessages.ts";
 import { clearActiveThreadRoles, registerActiveThreadRole } from "../../t4/roleInstructions.ts";
+import { stallNoteId } from "../../t4/t4Notes.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
@@ -4018,6 +4019,11 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       title: "warns that a steer Claude never read before Stop was not delivered",
     },
     {
+      readBy: "none",
+      restartNote: true,
+      title: "does not ask the user to resend the note that restarts a stalled turn (AI-902)",
+    },
+    {
       readBy: "started",
       title: "leaves a command alone once Claude has read the steer",
     },
@@ -4025,8 +4031,9 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       readBy: "assistant",
       title: "lets Claude read a steer after moving its foreground command to the background",
     },
-  ] as const)("$title", ({ readBy }) =>
+  ] as const)("$title", ({ readBy, ...row }) =>
     Effect.gen(function* () {
+      const restartNote = "restartNote" in row;
       const toolUseId = "toolu-unread-steer-bash";
       const moves: Array<string> = [];
       const h = yield* makeClaudeHarness({
@@ -4050,7 +4057,11 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
         ),
       );
       yield* TestClock.adjust("2 seconds");
-      yield* h.steerTurn(turn, "Codeword: PELICAN. Remember it, I will ask for it later.");
+      yield* h.steerTurn(
+        turn,
+        "Codeword: PELICAN. Remember it, I will ask for it later.",
+        restartNote ? { messageId: stallNoteId(RunId.make("run:stalled"), "note") } : {},
+      );
       const steerUuid = h.claude.promptUuid(1);
       assert.equal(h.claude.offers()[1]?.priority, "next");
       yield* TestClock.adjust(999);
@@ -4100,7 +4111,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       const undelivered = notices.find((m) =>
         /not (have )?(been )?delivered|never (reached|delivered)/i.test(m ?? ""),
       );
-      if (readBy !== "none") {
+      if (readBy !== "none" || restartNote) {
         assert.isUndefined(undelivered);
         return;
       }

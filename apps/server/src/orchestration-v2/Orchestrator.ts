@@ -172,6 +172,7 @@ import {
   decidedStop,
   STALL_NOTE_STOPPED,
   STALL_RECOVERY_REASON,
+  stallRestarts,
   stallNoteCutRunId,
 } from "../t4/t4Notes.ts";
 import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
@@ -3006,13 +3007,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
   /**
-   * t4 fork (AI-902): the note that restarts a stalled turn must not outlive a Stop of that turn or
-   * of one that ran since. Decided under the thread lock, where every Stop is applied.
+   * t4 fork (AI-902): somebody stopped the turn the stall guard cut, or one that ran since. Decided
+   * under the thread lock, where every Stop is applied.
    */
-  const isStoppedStallNote = Effect.fn("Orchestrator.isStoppedStallNote")(
-    function* (threadId: ThreadId, messageId: MessageId) {
-      const cutRunId = stallNoteCutRunId(messageId);
-      if (cutRunId === undefined) return false;
+  const wasStoppedSinceCut = Effect.fn("Orchestrator.wasStoppedSinceCut")(
+    function* (threadId: ThreadId, cutRunId: RunId) {
       const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
       const cut = runs.find((run) => run.id === cutRunId);
       if (cut === undefined) return false;
@@ -3027,6 +3026,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect, threadId) =>
       effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
   );
+  /** The note that restarts a stalled turn must not outlive such a Stop. */
+  const isStoppedStallNote = (threadId: ThreadId, messageId: MessageId) => {
+    const cutRunId = stallNoteCutRunId(messageId);
+    return cutRunId === undefined ? Effect.succeed(false) : wasStoppedSinceCut(threadId, cutRunId);
+  };
 
   const cancelStaleQuestionWakes = Effect.fn("Orchestrator.cancelStaleQuestionWakes")(function* (
     projection: OrchestrationV2ThreadProjection,
@@ -4583,35 +4587,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             occurredAt: now,
             payload: { ...item, status: "cancelled" as const, completedAt: now, updatedAt: now },
           },
-          {
-            type: "turn-item.updated",
-            threadId,
-            runId: run.id,
-            ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
-            providerInstanceId: run.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: idAllocator.derive.runSignalTurnItem({
-                runId: run.id,
-                signal: `unread-steer:${message.id}`,
-              }),
-              threadId,
-              runId: run.id,
-              nodeId: item.nodeId,
-              providerThreadId: item.providerThreadId ?? null,
-              providerTurnId: item.providerTurnId ?? null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: item.ordinal,
-              type: "system_notice" as const,
-              status: "completed" as const,
-              title: "Steer delivery not confirmed",
-              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-            },
-          },
+          // t4 fork (AI-902): nobody wrote the note of a stall restart, so nobody has to resend it.
+          ...(stallNoteCutRunId(message.id) !== undefined
+            ? []
+            : [
+                {
+                  type: "turn-item.updated" as const,
+                  threadId,
+                  runId: run.id,
+                  ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: idAllocator.derive.runSignalTurnItem({
+                      runId: run.id,
+                      signal: `unread-steer:${message.id}`,
+                    }),
+                    threadId,
+                    runId: run.id,
+                    nodeId: item.nodeId,
+                    providerThreadId: item.providerThreadId ?? null,
+                    providerTurnId: item.providerTurnId ?? null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: item.ordinal,
+                    type: "system_notice" as const,
+                    status: "completed" as const,
+                    title: "Steer delivery not confirmed",
+                    message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                  },
+                },
+              ]),
         ]);
         continue;
       }
@@ -20689,27 +20698,63 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     });
 
+  /**
+   * t4 fork (AI-902): the cut turns whose restart has not reached the agent, when Force stop acts on
+   * `run`: the note is on its way, queued, or taken in unread.
+   */
+  const pendingStallRestarts = Effect.fnUntraced(
+    function* (run: OrchestrationV2Run) {
+      const { threadId } = run;
+      const sending = stallRestarts.get(threadId);
+      if (sending !== undefined) return [sending];
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+        runStatuses: ["queued"],
+      });
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["user_message"],
+        turnItemStatuses: ["pending", "cancelled"],
+      });
+      return [
+        ...runs.map((queued) => queued.userMessageId),
+        ...turnItems.flatMap((item) =>
+          // Only the turn that just ended may still get a dropped note again.
+          item.type === "user_message" && (item.status === "pending" || item.runId === run.id)
+            ? [item.messageId]
+            : [],
+        ),
+      ].flatMap((messageId) => stallNoteCutRunId(messageId) ?? []);
+    },
+    (effect, { threadId }) =>
+      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
+
   const settleForceStop: OrchestratorV2Shape["settleForceStop"] = Effect.fn(
     "Orchestrator.settleForceStop",
   )(function* ({ run, reason, settlement }) {
     const { threadId } = run;
-    const stallCut = yield* stallCutRecord(threadId, run.id);
-    if (stallCut !== undefined) {
+    const takeOverCut = Effect.fnUntraced(function* (cutRunId: RunId) {
+      const stallCut = yield* stallCutRecord(threadId, cutRunId);
+      if (stallCut === undefined) return;
       const now = yield* DateTime.now;
       yield* writeSystemEvents([
         {
           type: "turn-item.updated",
           threadId,
-          runId: run.id,
+          runId: cutRunId,
           ...(stallCut.nodeId === null ? {} : { nodeId: stallCut.nodeId }),
           providerInstanceId: run.providerInstanceId,
-          ...(isActiveRun(run) ? {} : { cleanup: true as const }),
+          ...(cutRunId === run.id && isActiveRun(run) ? {} : { cleanup: true as const }),
           occurredAt: now,
           payload: { ...stallCut, message: reason, updatedAt: now },
         },
       ]).pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-    }
+    });
+    yield* takeOverCut(run.id);
     if (settlement !== undefined) yield* dispatchWithReceiptEffect(settlement);
+    // A turn that ended before this, be it by the kill, shows no Stop that its restart would see.
+    for (const cutRunId of yield* pendingStallRestarts(run)) {
+      if (!(yield* wasStoppedSinceCut(threadId, cutRunId))) yield* takeOverCut(cutRunId);
+    }
   });
 
   // The committed child state is the recovery record (recoverDelegatedTasks).
