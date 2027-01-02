@@ -836,31 +836,36 @@ const takeBoxFiles = (kind: BoxFileRoute) =>
     }),
   );
 
-/** t4 fork (AI-923): the port where boxes send their files, at the address T3 itself listens on. */
+/** t4 fork (AI-923): opens the port where boxes send their files. Null when it is not free. */
+export const openBoxFilesPort = Effect.fn("t4.T4Http.openBoxFilesPort")(function* (at: {
+  readonly host: string | undefined;
+  readonly port: number;
+}) {
+  const boxes = yield* T4SessionBoxManager.T4SessionBoxManager;
+  const run = Effect.runPromiseWith(yield* Effect.context<EnvironmentAuth.EnvironmentAuth>());
+  return yield* boxes.openBoxFilesPort({
+    ...at,
+    checkToken: (token) => {
+      const headers = { authorization: `Bearer ${token}` };
+      const request = HttpServerRequest.fromWeb(new Request("http://t4.local", { headers }));
+      return run(refusalFor(request, AuthOrchestrationOperateScope));
+    },
+  });
+});
+
+/** That port at the address T3 itself listens on, where Session Boxes are configured. */
 export const layerBoxFilesPort = Layer.effectDiscard(
   Effect.gen(function* () {
     const boxes = yield* T4SessionBoxManager.T4SessionBoxManager;
     const { address } = yield* HttpServer.HttpServer;
     const { privateNetworkOnly } = yield* ServerConfig.ServerConfig;
     const port = boxFilesPort(process.env);
-    // T3 closes connections from outside when it is private, and this port does not.
+    // A private T3 closes connections from outside, which this port does not do.
     if (port === null || privateNetworkOnly || !boxes.getConfig().enabled) return;
-    const run = Effect.runPromiseWith(yield* Effect.context<EnvironmentAuth.EnvironmentAuth>());
-    yield* boxes
-      .openBoxFilesPort({
-        host: NetAddress.isInetAddress(address) ? NetAddress.formatIp(address.address) : undefined,
-        port,
-        checkToken: (token) =>
-          run(
-            refusalFor(
-              HttpServerRequest.fromWeb(
-                new Request("http://t4.local", { headers: { authorization: `Bearer ${token}` } }),
-              ),
-              AuthOrchestrationOperateScope,
-            ),
-          ),
-      })
-      .pipe(Effect.forkScoped);
+    const host = NetAddress.isInetAddress(address)
+      ? NetAddress.formatIp(address.address)
+      : undefined;
+    yield* openBoxFilesPort({ host, port }).pipe(Effect.forkScoped({ startImmediately: true }));
   }),
 );
 

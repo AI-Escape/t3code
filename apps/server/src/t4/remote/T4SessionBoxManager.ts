@@ -661,7 +661,7 @@ export interface T4SessionBoxManagerOptions {
   readonly homePullTimeoutMs?: number;
   /** First wait after a failed stopped-box pull; doubles up to an hour. */
   readonly homePullBackoffMs?: number;
-  /** `startLimitMs` and `keptLogDelayMs` of the thread that takes files from boxes. */
+  /** For the thread that takes files from boxes. */
   readonly boxFiles?: Omit<SessionBoxFilesOptions, "homeDir">;
   readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
 }
@@ -6103,11 +6103,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       catch: failedAnswer,
     }).pipe(Effect.catch(Effect.succeed));
 
-  const openBoxFilesPort: T4SessionBoxManager["Service"]["openBoxFilesPort"] = (port) =>
-    Effect.acquireRelease(
-      Effect.sync(() => boxFiles.openPort(port)),
-      () => Effect.promise(() => boxFiles.close()),
-    ).pipe(Effect.flatMap((opened) => Effect.promise(() => opened)));
+  const openBoxFilesPort: T4SessionBoxManager["Service"]["openBoxFilesPort"] = Effect.fn(
+    "T4SessionBoxManager.openBoxFilesPort",
+  )(function* (port) {
+    yield* Effect.addFinalizer(() => Effect.promise(() => boxFiles.close()));
+    return yield* Effect.promise(() => boxFiles.openPort(port));
+  });
 
   const leasePreviewPorts: T4SessionBoxManager["Service"]["leasePreviewPorts"] = Effect.fn(
     "T4SessionBoxManager.leasePreviewPorts",

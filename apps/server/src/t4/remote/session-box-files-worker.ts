@@ -23,10 +23,9 @@ import {
   type BoxFilesAnswer,
 } from "./sessionBoxFiles.ts";
 
-const TOKEN_GOOD_FOR_MS = 60_000;
-
 const main = NodeWorkerThreads.parentPort!;
 const { boxes, ...options } = NodeWorkerThreads.workerData as BoxFilesThreadData;
+const { tokenGoodForMs = 60_000 } = options;
 const reply = (message: BoxFilesThreadReply) => {
   // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker thread has no origin.
   main.postMessage(message);
@@ -87,7 +86,7 @@ const checkToken = (authorization: string | undefined): Promise<TokenRefusal> | 
   }).then((refusal) => {
     tokenQuestions.delete(key);
     for (const [known, until] of goodTokens) if (until <= askedAt) goodTokens.delete(known);
-    if (refusal === null) goodTokens.set(key, askedAt + TOKEN_GOOD_FOR_MS);
+    if (refusal === null) goodTokens.set(key, askedAt + tokenGoodForMs);
     return refusal;
   });
   tokenQuestions.set(key, question);
@@ -197,6 +196,7 @@ const stop = async () => {
     ...Array.from(handedOver.values(), ({ ended }) => ended),
   ]);
   server?.closeAllConnections();
+  files.logKept();
   main.close();
 };
 

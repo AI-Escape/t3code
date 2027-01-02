@@ -63,27 +63,29 @@ type BoxFileResult =
     }
   | { readonly state: "refused"; readonly status: number; readonly error: string };
 
-const STATUS_OF_REFUSAL = {
-  "artifact-sync": 400,
-  "private-sync": 400,
-  "private-sync-too-large": 413,
-  "artifact-sync-write": 500,
-  "private-sync-write": 500,
-} as const;
-
 /** A file that a box sent and T3 did not take. */
-class RefusedFileError extends Error {
-  readonly status: number;
-  constructor(
-    operation: keyof typeof STATUS_OF_REFUSAL,
-    boxId: string,
-    reason: string,
-    cause?: unknown,
-  ) {
-    super(`Session box ${operation} failed (${boxId}): ${reason}`, { cause });
-    this.status = STATUS_OF_REFUSAL[operation];
+class RefusedFileError extends Schema.TaggedError<RefusedFileError>()("RefusedFileError", {
+  operation: Schema.Literals([
+    "artifact-sync",
+    "artifact-sync-write",
+    "private-sync",
+    "private-sync-too-large",
+    "private-sync-write",
+  ]),
+  boxId: Schema.String,
+  reason: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {
+  override get message(): string {
+    return `Session box ${this.operation} failed (${this.boxId}): ${this.reason}`;
+  }
+  get status(): number {
+    if (this.operation === "artifact-sync" || this.operation === "private-sync") return 400;
+    return this.operation === "private-sync-too-large" ? 413 : 500;
   }
 }
+
+const isRefusedFile = Schema.is(RefusedFileError);
 
 const sentFile = {
   boxId: TrimmedText,
@@ -124,7 +126,7 @@ interface PrivateResend {
 export interface SessionBoxFilesOptions {
   readonly homeDir: string;
   readonly startLimitMs?: number | undefined;
-  readonly keptLogDelayMs?: number | undefined;
+  readonly tokenGoodForMs?: number | undefined;
 }
 
 export type FilesLog = (
@@ -136,26 +138,31 @@ export type FilesLog = (
 type FileToTake = Omit<BoxFile, "area"> & { readonly boxId: string };
 
 export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesLog) {
-  const { homeDir, startLimitMs = START_LIMIT_MS, keptLogDelayMs = KEPT_LOG_DELAY_MS } = options;
+  const { homeDir, startLimitMs = START_LIMIT_MS } = options;
   // Kept through a stop: a box still sends files while it shuts down.
   const resends = new Map<string, PrivateResend>();
+  const keptLogs = new Map<ReturnType<typeof setTimeout>, () => void>();
 
   const takeArtifact = async (input: FileToTake, signal: AbortSignal) => {
     const { boxId, bytes } = input;
     const normRel = normalizeSafeRelPath(input.relPath);
     if (normRel === null || SECRET_NAME_RE.test(normRel)) {
       const reason = `rejected unsafe artifact path '${input.relPath}'`;
-      throw new RefusedFileError("artifact-sync", boxId, reason);
+      throw new RefusedFileError({ operation: "artifact-sync", boxId, reason });
     }
     const actualSha = bytes === null ? input.sha256 : sha256Hex(bytes);
     if (actualSha !== input.sha256) {
       const reason = `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`;
-      throw new RefusedFileError("artifact-sync", boxId, reason);
+      throw new RefusedFileError({ operation: "artifact-sync", boxId, reason });
     }
     const artifactsRoot = NodePath.resolve(homeDir, "artifacts");
     const path = NodePath.resolve(artifactsRoot, normRel);
     if (!path.startsWith(`${artifactsRoot}${NodePath.sep}`)) {
-      throw new RefusedFileError("artifact-sync", boxId, "artifact path escapes ~/artifacts");
+      throw new RefusedFileError({
+        operation: "artifact-sync",
+        boxId,
+        reason: "artifact path escapes ~/artifacts",
+      });
     }
     try {
       const state = await inFileTurn(
@@ -173,7 +180,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     } catch (cause) {
       if (signal.aborted) throw cause;
       const reason = "failed writing artifact file";
-      throw new RefusedFileError("artifact-sync-write", boxId, reason, cause);
+      throw new RefusedFileError({ operation: "artifact-sync-write", boxId, reason, cause });
     }
   };
 
@@ -181,7 +188,8 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     const isWaitingForLog = resend.kept.size > 0;
     resend.kept.add(rel);
     if (isWaitingForLog) return;
-    setTimeout(() => {
+    const logNow = () => {
+      keptLogs.delete(timer);
       const names = [...resend.kept];
       resend.kept = new Set();
       log("info", "t4 session box sent older ~/private files again; mserv's stay", {
@@ -189,7 +197,10 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
         count: names.length,
         names: names.slice(0, 20),
       });
-    }, keptLogDelayMs).unref();
+    };
+    const timer = setTimeout(logNow, KEPT_LOG_DELAY_MS);
+    timer.unref();
+    keptLogs.set(timer, logNow);
   };
 
   const takePrivate = async (input: FileToTake, signal: AbortSignal) => {
@@ -197,7 +208,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     const normRel = normalizeSafePrivateRelPath(input.relPath);
     if (normRel === null) {
       const reason = `rejected unsafe private path '${input.relPath}'`;
-      throw new RefusedFileError("private-sync", boxId, reason);
+      throw new RefusedFileError({ operation: "private-sync", boxId, reason });
     }
     if (input.size > MAX_PRIVATE_SYNC_BYTES) {
       log("warning", "t4 session box rejected oversized ~/private sync file", {
@@ -207,12 +218,12 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
         maxBytes: MAX_PRIVATE_SYNC_BYTES,
       });
       const reason = `private file '${normRel}' exceeds ${MAX_PRIVATE_SYNC_BYTES} byte limit (${input.size} bytes)`;
-      throw new RefusedFileError("private-sync-too-large", boxId, reason);
+      throw new RefusedFileError({ operation: "private-sync-too-large", boxId, reason });
     }
     const actualSha = input.bytes === null ? input.sha256 : sha256Hex(input.bytes);
     if (actualSha !== input.sha256) {
       const reason = `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`;
-      throw new RefusedFileError("private-sync", boxId, reason);
+      throw new RefusedFileError({ operation: "private-sync", boxId, reason });
     }
     const noted = resends.get(boxId);
     const resend = noted?.placedLate?.has(normRel) === false ? undefined : noted;
@@ -228,11 +239,16 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     }).catch((cause: unknown) => {
       if (signal.aborted) throw cause;
       const reason = "failed writing private file";
-      throw new RefusedFileError("private-sync-write", boxId, reason, cause);
+      throw new RefusedFileError({ operation: "private-sync-write", boxId, reason, cause });
     });
     if (!outcome.ok) {
       const operation = outcome.kind === "validation" ? "private-sync" : "private-sync-write";
-      throw new RefusedFileError(operation, boxId, outcome.reason, outcome.cause);
+      throw new RefusedFileError({
+        operation,
+        boxId,
+        reason: outcome.reason,
+        cause: outcome.cause,
+      });
     }
     // An error would make the box refuse to be saved; `PRIVATE_FOLDER` decides the last copy alike.
     if (outcome.state === "kept" && resend !== undefined) noteKept(boxId, resend, normRel);
@@ -249,7 +265,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       const { path, size } = await take({ ...sent, bytes, size: bytes.byteLength }, signal);
       return boxFilesAnswer({ ok: true, path, size });
     } catch (cause) {
-      if (!(cause instanceof RefusedFileError)) throw cause;
+      if (!isRefusedFile(cause)) throw cause;
       return boxFilesAnswer({ error: cause.message }, cause.status);
     }
   };
@@ -266,7 +282,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       if (state === "needed") return { state: "send" };
       return { state: file.bytes === null ? "have" : "ok" };
     } catch (cause) {
-      if (!(cause instanceof RefusedFileError)) throw cause;
+      if (!isRefusedFile(cause)) throw cause;
       return { state: "refused", status: cause.status, error: cause.message };
     }
   };
@@ -346,6 +362,14 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
 
     boxGone: (boxId: string) => {
       resends.delete(boxId);
+    },
+
+    /** Logs what waits for its minute. */
+    logKept: () => {
+      for (const [timer, logNow] of keptLogs) {
+        clearTimeout(timer);
+        logNow();
+      }
     },
   };
 }

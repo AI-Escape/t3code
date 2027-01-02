@@ -73,7 +73,7 @@ const workerUrl = new URL(
   import.meta.url,
 );
 
-// One that dies at once every time must not keep T3 busy.
+// The first one starts again at once. One that dies every time must not keep T3 busy.
 const STEADY_MS = 60_000;
 const RESTART_STEP_MS = 1_000;
 const RESTART_MAX_MS = 60_000;
@@ -125,7 +125,7 @@ export class SessionBoxFilesThread {
       this.waiting.clear();
       void moveLinesOn();
       if (this.closed !== null) return;
-      this.quickDeaths = performance.now() - startedAt < STEADY_MS ? this.quickDeaths + 1 : 0;
+      if (performance.now() - startedAt >= STEADY_MS) this.quickDeaths = 0;
       this.log("warning", "t4 session box file thread stopped; T3 starts it again", {
         reason: reason || `exit code ${code}`,
       });
@@ -137,6 +137,7 @@ export class SessionBoxFilesThread {
         Math.min(this.quickDeaths * RESTART_STEP_MS, RESTART_MAX_MS),
       );
       this.restart.unref();
+      this.quickDeaths += 1;
     });
     worker.on("message", (reply: BoxFilesThreadReply) => this.receive(reply));
     if (this.port !== null) this.listen(this.port);
