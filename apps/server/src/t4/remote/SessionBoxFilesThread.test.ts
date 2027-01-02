@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- real files, a real port and threads.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -8,7 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { SessionBoxFilesThread, type TokenRefusal } from "./SessionBoxFilesThread.ts";
 import type { BoxFileRoute, SessionBoxFilesOptions } from "./sessionBoxFiles.ts";
-import { fileSyncBody, untilInTurn, untilTurnComes } from "./sessionBoxFiles.testkit.ts";
+import { fileSyncBody, untilInTurn } from "./sessionBoxFiles.testkit.ts";
 import { inFileTurn, replaceFile, withCopySlot } from "./sessionBoxFileWrites.ts";
 import { boxFile, withoutBytes } from "./SessionBoxMockAgent.testkit.ts";
 
@@ -48,23 +49,27 @@ async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir" | "li
     },
   });
   const atHome = (path: string) => NodePath.join(homeDir, path);
+  NodeFS.mkdirSync(listDir);
   return {
     thread,
     logged,
     keptLines,
     asked,
     atHome,
+    /** Where T3 notes the files that this box sent. */
+    sentList: (boxId: string) => NodePath.join(listDir, `${boxId}.sent`),
     readHome: (path: string) => NodeFS.readFileSync(atHome(path), "utf8"),
     setRefusal: (next: TokenRefusal) => {
       refusal = next;
     },
     /** As a request that came in on T3's own port. */
     take: (route: BoxFileRoute, body: Buffer) => thread.take(route, new Uint8Array(body), signal),
-    post: async (route: BoxFileRoute, body: Buffer, token = "box") => {
+    post: async (route: BoxFileRoute, body: Buffer, token = "box", dropped = signal) => {
       const response = await fetch(`http://127.0.0.1:${port}/api/t4/internal/${route}`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}` },
         body: new Uint8Array(body),
+        signal: dropped,
       });
       return { status: response.status, body: await response.text() };
     },
@@ -84,6 +89,15 @@ async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir" | "li
   };
 }
 const PORT_OPEN = "t4 session box files come in on a port of their own";
+
+const untilWriteBegins = (folder: string) =>
+  new Promise<void>((resolve) => {
+    const watcher = NodeFS.watch(folder, () => {
+      watcher.close();
+      resolve();
+    });
+  });
+const LARGE = "a line of a log\n".repeat((24 * 1024 * 1024) / 16);
 
 const artifact = (rel: string, text: string) =>
   fileSyncBody("box-1", [boxFile("artifacts", rel, text)]);
@@ -145,14 +159,8 @@ describe("the thread that takes files from Session Boxes (AI-923)", () => {
       box.post("file-sync", artifact("AI-1/waiting.txt", "never")),
     ]);
 
-    const began = new Promise<void>((resolve) => {
-      const watcher = NodeFS.watch(NodePath.dirname(waiting), () => {
-        watcher.close();
-        resolve();
-      });
-    });
-    const large = "a line of a log\n".repeat((24 * 1024 * 1024) / 16);
-    const begun = box.take("file-sync", artifact("AI-1/large.log", large));
+    const began = untilWriteBegins(NodePath.dirname(waiting));
+    const begun = box.take("file-sync", artifact("AI-1/large.log", LARGE));
     await began;
     const closed = box.thread.close();
 
@@ -162,8 +170,43 @@ describe("the thread that takes files from Session Boxes (AI-923)", () => {
     isOver.resolve();
     await held;
     expect(NodeFS.readdirSync(NodePath.dirname(waiting))).toEqual(["large.log"]);
-    expect(box.readHome("artifacts/AI-1/large.log") === large).toBe(true);
+    expect(box.readHome("artifacts/AI-1/large.log") === LARGE).toBe(true);
     await expect(box.take("file-sync", artifact("AI-1/late.txt", "late"))).rejects.toThrow();
+  });
+
+  it("notes the file of a dropped connection before it stops (AI-964)", async () => {
+    await using box = await startThread();
+    const folder = box.atHome("artifacts/AI-1");
+    NodeFS.mkdirSync(folder, { recursive: true });
+    const began = untilWriteBegins(folder);
+    const dropped = new AbortController();
+    const request = Promise.allSettled([
+      box.post("file-sync", artifact("AI-1/large.log", LARGE), "box", dropped.signal),
+    ]);
+    await began;
+    dropped.abort();
+    await request;
+    await box.thread.close();
+    expect(NodeFS.readFileSync(box.sentList("box-1"), "utf8")).toContain("AI-1/large.log");
+  });
+
+  it("gives back a turn that comes just as the request is given up (AI-964)", async () => {
+    await using box = await startThread();
+    const report = box.atHome("artifacts/AI-1/report.txt");
+    const copied = Promise.withResolvers<void>();
+    const copies = [1, 2].map(() => withCopySlot(() => copied.promise));
+    const gaveUp = new AbortController();
+    const body = new Uint8Array(artifact("AI-1/report.txt", "given up"));
+    const request = box.thread.take("file-sync", body, gaveUp.signal);
+    await untilInTurn(report);
+    // The turn comes in this thread before the other one can say that it is given up.
+    copied.resolve();
+    gaveUp.abort();
+    await expect(request).rejects.toThrow();
+    await Promise.all(copies);
+    // Needs the file and both slots.
+    await inFileTurn(report, () => withCopySlot(async () => undefined));
+    expect(NodeFS.existsSync(report)).toBe(false);
   });
 
   it("starts again after it died: no false ok, the lines move on, the same port, the same box", async () => {
@@ -181,19 +224,33 @@ describe("the thread that takes files from Session Boxes (AI-923)", () => {
     await box.thread.placing("box-new-disk", ["AI-1/placed.md"], "before");
 
     const copied = Promise.withResolvers<void>();
-    const copies = [1, 2].map(() => withCopySlot(() => copied.promise));
+    const copy = withCopySlot(() => copied.promise);
+    // Nobody reads this pipe yet, so the thread has the other slot and this turn when it dies.
+    const held = box.sentList("box-held");
+    NodeChildProcess.execFileSync("mkfifo", [held]);
+    const holding = box.take(
+      "file-sync",
+      fileSyncBody("box-held", [boxFile("artifacts", "AI-1/held.txt", "held")]),
+    );
+    await untilInTurn(held);
     const report = box.atHome("artifacts/AI-1/report.txt");
     const cutOff = Promise.allSettled([
+      holding,
       box.take("file-sync", artifact("AI-1/report.txt", "lost")),
       box.post("file-sync", artifact("AI-1/report.txt", "lost")),
     ]);
     await untilInTurn(report);
-    const turnCame = untilTurnComes(report);
-    const { isBack } = await box.killThread();
+    const turnsCame = [held, report].map((path) => inFileTurn(path, async () => undefined));
+    const killed = box.killThread();
+    // The thread ends once the call that it is in does.
+    const { O_RDONLY, O_NONBLOCK } = NodeFS.constants;
+    const reader = await NodeFS.promises.open(held, O_RDONLY | O_NONBLOCK);
+    const { isBack } = await killed;
     for (const { status } of await cutOff) expect(status).toBe("rejected");
-    await turnCame;
+    await Promise.all(turnsCame);
+    await reader.close();
     copied.resolve();
-    await Promise.all(copies);
+    await copy;
     expect(NodeFS.existsSync(report)).toBe(false);
 
     await isBack;

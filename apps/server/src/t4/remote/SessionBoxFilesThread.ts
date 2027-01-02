@@ -12,7 +12,7 @@ import type {
   FilesLog,
   SessionBoxFilesOptions,
 } from "./sessionBoxFiles.ts";
-import { moveLinesOn } from "./sessionBoxFileWrites.ts";
+import { takeTurn } from "./sessionBoxFileWrites.ts";
 import type { FindHomeFiles, FoundHomeFiles, SaveHomeFileList } from "./sessionBoxHomeFileList.ts";
 
 /** Why a token may not send files, as the HTTP answer. Null when it may. */
@@ -54,6 +54,7 @@ export type BoxFilesThreadMessage =
   | { readonly type: "find-files"; readonly id: number; readonly input: FindHomeFiles }
   | { readonly type: "listen"; readonly host: string | undefined; readonly port: number }
   | { readonly type: "token-checked"; readonly id: number; readonly refusal: TokenRefusal }
+  | { readonly type: "turn"; readonly id: number }
   | { readonly type: "close" };
 
 export type BoxFilesThreadReply =
@@ -66,6 +67,8 @@ export type BoxFilesThreadReply =
       readonly failure: string | null;
     }
   | { readonly type: "check-token"; readonly id: number; readonly token: string }
+  | { readonly type: "take-turn"; readonly id: number; readonly filePath: string | undefined }
+  | { readonly type: "end-turn"; readonly id: number }
   | { readonly type: "listening"; readonly port: number | null }
   | {
       readonly type: "log";
@@ -95,6 +98,8 @@ export class SessionBoxFilesThread {
   private readonly boxes = new Map<string, BoxStart & { readonly placed: Set<string> }>();
   private readonly waiting = new Map<number, PromiseWithResolvers<BoxFilesAnswer | null>>();
   private readonly waitingForList = new Map<number, PromiseWithResolvers<FoundHomeFiles | null>>();
+  /** The thread's turns, held and waiting. */
+  private readonly turns = new Map<number, ReturnType<typeof takeTurn>>();
   private nextId = 0;
   private worker: NodeWorkerThreads.Worker | null = null;
   private quickDeaths = 0;
@@ -131,7 +136,9 @@ export class SessionBoxFilesThread {
         for (const call of calls.values()) call.reject(new Error("The file thread stopped."));
         calls.clear();
       }
-      void moveLinesOn();
+      // Only now is the last thing it wrote on the disk.
+      for (const turn of this.turns.values()) turn.end();
+      this.turns.clear();
       if (this.closed !== null) return;
       if (performance.now() - startedAt >= STEADY_MS) this.quickDeaths = 0;
       this.log("warning", "t4 session box file thread stopped; T3 starts it again", {
@@ -171,6 +178,18 @@ export class SessionBoxFilesThread {
         this.port!.checkToken(reply.token).then(tell, () =>
           tell({ status: 500, error: "t4 api request failed" }),
         );
+        return;
+      }
+      case "take-turn": {
+        const { id } = reply;
+        const turn = takeTurn(reply.filePath);
+        this.turns.set(id, turn);
+        void turn.came.then(() => this.post({ type: "turn", id }));
+        return;
+      }
+      case "end-turn": {
+        this.turns.get(reply.id)?.end();
+        this.turns.delete(reply.id);
         return;
       }
       case "listening": {

@@ -901,9 +901,10 @@ connections from outside.
   older boxes and hand it their bytes, so both answer alike. What it loads may not reach the session
   manager or the contracts: that is 48 MB and half a second at each start.
 - **The order per file and the limit of two copies hold for the whole process.** The main thread copies
-  the same files when it pulls. Both stand in line with Node's locks (`sessionBoxFileWrites.ts`), which
-  all threads of a process share. Node 26 frees the locks of a thread that died but wakes nobody for
-  them until the next request, hence `moveLinesOn`, and `locks.query` names only the caller's own.
+  the same files when it pulls, so it keeps the lines for both (`sessionBoxFileWrites.ts`), not Node's
+  locks, for the reason packing has (above). The thread asks for each turn, file and copy slot in one
+  question, so its files wait while the main thread is held up. When the thread dies, its turns end only
+  once it is gone, because a write it began can still land until then.
 - **What the main thread knows about a box reaches the thread first.** Whether an old private file is a
   copy or a change depends on how the box started, so `boxStarts` and `placing` are awaited before the
   box can send. `SessionBoxFilesThread` keeps it all, because a thread that starts again has to know too.
