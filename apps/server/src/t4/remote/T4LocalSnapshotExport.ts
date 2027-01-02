@@ -1504,6 +1504,8 @@ function collectProviderFiles(input: {
         absPath,
         stageRel: `antigravity/${relPath}`,
         sizeBytes,
+        // SQLite removes the write log when the conversation is closed.
+        skipIfMissing: relPath.endsWith(".db-wal"),
       });
     };
 
