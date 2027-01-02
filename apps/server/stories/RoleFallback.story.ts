@@ -15,6 +15,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -201,6 +202,7 @@ const makeWorld = (input: {
   const thread = Thread.ref(name);
   const readings = new Map<string, Reading>();
   const tasks: Array<ScheduledTask> = [];
+  const moves: Array<unknown> = [];
   let isUnreachable = false;
   const layerDelivery = Layer.effect(
     T4Delivery.T4Delivery,
@@ -265,6 +267,12 @@ const makeWorld = (input: {
         ),
     }),
     only(ThreadLaunchService, {}),
+    Logger.layer([
+      Logger.make(({ message }) => {
+        const [text, details] = message as ReadonlyArray<any>;
+        if (text === "t4: role moved to another model") moves.push(details.why);
+      }),
+    ]),
   );
   const config = Effect.gen(function* () {
     const [role] = yield* store.roles();
@@ -362,6 +370,12 @@ const makeWorld = (input: {
         Effect.map(config, (saved) => assert.deepEqual(saved.model, own)),
       ),
     ],
+    /** What the log says about the last move. */
+    movedBecause: (why: string) =>
+      Story.server(
+        "the log says why",
+        Effect.sync(() => assert.equal(moves.at(-1), why)),
+      ),
     status: (check: (fallback: unknown) => void) =>
       Story.server(
         "Settings shows",
@@ -527,7 +541,7 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
   });
 
   it.effect("leaves a stopped role on the model to which the user moved it", () =>
-    withRole("rf-stopped-picked", {}, ({ thread, story, reads, look, pass, runsOn }) =>
+    withRole("rf-stopped-picked", {}, ({ thread, story, reads, look, pass, runsOn, saves }) =>
       story(
         Story.runningTurn(thread, "release what is green"),
         look,
@@ -538,12 +552,19 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
         pass(2),
         runsOn(NEON, NEON),
         Story.runs(thread, ["failed"]),
+        // Neon did not stop it.
+        Story.advance("1 second"),
+        saves({ model: OPUS }),
+        Story.turnStarts(thread, /switched to Opus 5\.6, high because GPT-6\.2 Sol is used up/, {
+          model: OPUS.model,
+        }),
       ),
     ),
   );
 
   it.effect("does not take the model of a wake that is right only now for a pick (AI-889)", () =>
-    withRole("rf-wake", {}, ({ thread, story, reads, look, pass, runsOn, schedules }) => {
+    withRole("rf-wake", {}, (world) => {
+      const { thread, story, reads, look, pass, runsOn, schedules, movedBecause } = world;
       const taskId = ScheduledTaskId.make("task:reboot");
       const wake = (nextRunAt: string | null) =>
         schedules({
@@ -584,9 +605,15 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
         reads(OPUS, "free"),
         pass(1),
         runsOn(OPUS),
+        movedBecause("the first in its list that has room"),
+        reads(OPUS, { until: null }),
+        pass(1),
+        runsOn(NEON),
+        movedBecause("Opus 5.6 is used up"),
         reads(SOL, "free"),
         pass(1),
         runsOn(SOL),
+        movedBecause("its own model has room"),
       );
     }),
   );

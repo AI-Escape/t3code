@@ -467,11 +467,13 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
     if (isLeftToUser(parseBlockedState(card), now)) return yield* save(current);
   }
 
+  // One that stopped can be on another model by now, which somebody picked and which has room.
+  const blamed = (block === null ? stoppedRun?.modelSelection : undefined) ?? current;
   const why =
     resume?.why ??
     describeUsedUp(
       {
-        name: entryOf(models, current.model)?.name ?? modelName(current.model),
+        name: entryOf(models, blamed.model)?.name ?? modelName(blamed.model),
         capacity: block ?? { state: "unknown" },
       },
       now,
@@ -504,7 +506,11 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
       threadId: thread.id,
       from: labelOf(models, current),
       to: label,
-      why: isSame(target, own) ? "its own model has room" : why,
+      why: isSame(target, own)
+        ? "its own model has room"
+        : pending === null && block === null
+          ? "the first in its list that has room"
+          : why,
       wasStopped: pending !== null,
     });
   }
