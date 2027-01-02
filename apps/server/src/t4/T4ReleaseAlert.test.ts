@@ -1,5 +1,4 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the account pools are files.
-// oxlint-disable effecttsgo/process-env-in-effect -- T4_CLAUDE_ACCOUNTS names them.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
