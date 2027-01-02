@@ -178,7 +178,7 @@ import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import { formatPacificTime } from "../t4/pacificTime.ts";
 import * as StallRestarts from "../t4/stallRestarts.ts";
-import { restartedRunId } from "../t4/t4Notes.ts";
+import { isScriptMessage, restartedRunId } from "../t4/t4Notes.ts";
 
 /**
  * t4 fork (AI-163): what a wait on a top-level thread says when it runs out. Upstream's tool
@@ -1594,7 +1594,13 @@ function timelineItem(input: {
     runId: input.row.item.runId,
     messageId,
     createdBy:
-      message === undefined ? null : idleCompactionOf(message) ? "system" : message.createdBy,
+      message === undefined
+        ? null
+        : idleCompactionOf(message)
+          ? "system"
+          : isScriptMessage(message)
+            ? "agent"
+            : message.createdBy,
     creationSource: message?.creationSource ?? null,
     ...(message?.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
     type: input.row.item.type,

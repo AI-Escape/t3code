@@ -16,7 +16,7 @@ import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import { formatPacificTime } from "./pacificTime.ts";
-import { isResumeMessage } from "./t4Notes.ts";
+import { isResumeMessage, isWrittenByUser } from "./t4Notes.ts";
 import {
   readTimedWakeHistory,
   readTimedWakes,
@@ -35,12 +35,12 @@ const MAX_STEP_CHARS = 400;
 
 type TurnMessage = Pick<
   OrchestrationV2ConversationMessage,
-  "id" | "text" | "createdBy" | "scheduledTaskId" | "notification"
+  "id" | "text" | "createdBy" | "creationSource" | "runId" | "scheduledTaskId" | "notification"
 >;
 
 /** The user's own words, as opposed to a resume, which the same button or API sends as the user. */
 const isOwnWord = (message: TurnMessage, run: OrchestrationV2Run): boolean =>
-  message.createdBy === "user" &&
+  isWrittenByUser(message) &&
   run.manualContinuationOfRunId === undefined &&
   message.scheduledTaskId === undefined &&
   message.notification === undefined &&

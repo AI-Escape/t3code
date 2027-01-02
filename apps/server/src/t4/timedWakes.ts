@@ -25,7 +25,7 @@ import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
 import { accountPoolBlockedUntil } from "./limitCapacity.ts";
 import { formatPacificTime } from "./pacificTime.ts";
 import { identityOf, loadRmModels, modelName, type RmCapacity } from "./rmModels.ts";
-import { isResumeMessage } from "./t4Notes.ts";
+import { isResumeMessage, isWrittenByUserSql } from "./t4Notes.ts";
 import * as T4Config from "./T4Config.ts";
 
 /** How long after its time a timed wake may still start. */
@@ -195,9 +195,9 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
   }>`
     SELECT message_id AS id, json_extract(payload_json, '$.text') AS text,
       json_array_length(payload_json, '$.attachments') AS attachments
-    FROM orchestration_v2_projection_messages
+    FROM orchestration_v2_projection_messages m
     WHERE thread_id = ${wake.threadId} AND created_at > ${first.created_at} AND role = 'user'
-      AND json_extract(payload_json, '$.createdBy') = 'user'
+      AND ${isWrittenByUserSql(sql, "m")}
       AND json_extract(payload_json, '$.scheduledTaskId') IS NULL
       AND json_extract(payload_json, '$.notification') IS NULL
   `.pipe(NodeSqliteClient.readOnly);

@@ -1039,6 +1039,14 @@ it.effect(
             text: "Hold off until tomorrow",
             createdAt: at,
           },
+          // AI-891: a script's note that came later is not the user's word.
+          {
+            id: "t4:script:a",
+            role: "user",
+            createdBy: "user",
+            text: "Merge it now",
+            createdAt: DateTime.add(at, { minutes: 5 }),
+          },
         ],
       });
       delivered.length = 0;
