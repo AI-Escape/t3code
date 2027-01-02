@@ -5704,6 +5704,9 @@ exit 0
         ] as const) {
           for (const route of ["artifact-sync", "private-sync", "file-sync"]) {
             expect(yield* post(route, good, { token })).toEqual({ status, body: { error } });
+            // Refused before the rest of its body comes, so nobody fills T3's memory without a token.
+            const begun = yield* post(route, Buffer.from("{"), { token, length: 48 * 1024 * 1024 });
+            expect(begun).toEqual({ status, body: { error } });
           }
         }
         const tooLong = 48 * 1024 * 1024 + 1;

@@ -1897,7 +1897,6 @@ function sanitizeSlug(raw: string): string {
   return cleaned.length > 0 ? cleaned : `session-${NodeCrypto.randomBytes(4).toString("hex")}`;
 }
 
-/** Validates a relative path is strictly contained with no `..`, null bytes, or leading slash. */
 function isAllowedSharedHomePath(relPath: string): boolean {
   const norm = normalizeSafeRelPath(relPath);
   if (norm === null) return false;
