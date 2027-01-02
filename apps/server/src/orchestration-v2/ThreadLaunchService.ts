@@ -1875,10 +1875,9 @@ const make = Effect.gen(function* () {
       return [true, new Map(scheduled).set(key, attempt)] as const;
     });
 
-  /** Without `attempt`, whichever attempt holds it: the run has ended, so that one prepares nothing. */
-  const releasePreparation = (key: PreparationKey, attempt?: CommandId) =>
+  const releasePreparation = (key: PreparationKey, attempt: CommandId) =>
     Ref.update(scheduledPreparations, (scheduled) => {
-      if (attempt !== undefined && scheduled.get(key) !== attempt) return scheduled;
+      if (scheduled.get(key) !== attempt) return scheduled;
       const next = new Map(scheduled);
       next.delete(key);
       return next;
@@ -2404,6 +2403,7 @@ const make = Effect.gen(function* () {
     if (runs[0]?.status === "interrupted")
       yield* Effect.raceFirst(setupTracker.awaitWorkspaceRelease(input.threadId), retry.awaitStop);
     return yield* Effect.gen(function* () {
+      const ended = (yield* Ref.get(scheduledPreparations)).get(input.runId);
       const dispatched = yield* threads
         .dispatch({
           type: "prepared-run.retry",
@@ -2412,8 +2412,11 @@ const make = Effect.gen(function* () {
           runId: input.runId,
         })
         .pipe(Effect.provideService(WorktreeSetupTracker.WorkspaceRetryStopped, retry.isStopped));
-      // The attempt that ended can still be cleaning up under the run's reservation.
-      if (dispatched.replayed !== true) yield* releasePreparation(input.runId);
+      // The attempt that ended can still be cleaning up under the run's reservation. Only that one is
+      // dropped: a repeated launch may have reserved the run since.
+      if (dispatched.replayed !== true && ended !== undefined) {
+        yield* releasePreparation(input.runId, ended);
+      }
       yield* prepareRun(input);
       return dispatched;
     }).pipe(Effect.uninterruptible);

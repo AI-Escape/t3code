@@ -551,9 +551,9 @@ it up again. Upstream does this for the steps of its workflows only.
   still writes under ids of its own, because an earlier attempt's ids only replay what it did.
 - **The setup starts only once the server accepts commands.** Before that, an update can still go back to
   the old version, which would then run beside a setup that the new one started.
-- **Three cuts are the limit**, as for a prompt that is sent again: a setup that brings the server down
-  would do so forever. The run then is `interrupted`, not `cancelled`. Only that offers Retry, and the next
-  message after a cancelled one would start in the project's main checkout.
+- **It is set up again three times at most**, as for a prompt that is sent again: a setup that brings the
+  server down would do so forever. At the fourth cut the run is `interrupted`, not `cancelled`. Only that
+  offers Retry, and the next message after a cancelled one would start in the project's main checkout.
 - **An empty box is ended before the next setup.** The cut setup had its box, which would run on and keep
   the folder name, so the session would get a second machine and a `-2` folder. If it cannot be ended, the
   setup fails: Retry and the sweep for failed setups (AI-766) end boxes by the same rule.
