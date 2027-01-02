@@ -450,14 +450,7 @@ it.effect.each(["none", "writer", "snapshots", "command"] as const)(
               raw === backlog.at(-1) ? Deferred.succeed(pulled, undefined) : Effect.void,
             ),
           ),
-          (raw) =>
-            recorder
-              .process(raw)
-              .pipe(
-                Effect.andThen(
-                  TestClock.adjust(waitingOn === "command" ? "1 millis" : "100 millis"),
-                ),
-              ),
+          (raw) => recorder.process(raw).pipe(Effect.andThen(TestClock.adjust("100 millis"))),
           Effect.succeed(false),
         )
         .pipe(Effect.forkScoped({ startImmediately: true }));
@@ -495,8 +488,9 @@ it.effect.each([
   // 200 ms holds it that long, and a later one holds it 400 ms.
   { writerWait: 0, command: false, batches: [5, 5, 10] },
   { writerWait: 500, command: false, batches: [20, 20, 20] },
-  // A waiting command still gets the writer after the current job, however late the line is.
-  { writerWait: 500, command: true, batches: [1, 1, 1] },
+  // A waiting command gets no shorter batches: most wait for their own thread's jobs in this line.
+  { writerWait: 0, command: true, batches: [5, 5, 10] },
+  { writerWait: 500, command: true, batches: [20, 20, 20] },
 ])(
   "stores more per turn at the writer the later it is ($writerWait ms, command $command)",
   ({ writerWait, command, batches }) =>
@@ -554,6 +548,31 @@ it.effect.each([
     }),
 );
 
+it.effect("stores the snapshots several commands wait for in one batch", () =>
+  Effect.gen(function* () {
+    const writer = yield* blockFirstCommit;
+    const recorder = yield* recordBatches(writer.block);
+    const start = (raw: ProviderAdapter.ProviderAdapterEvent) =>
+      recorder
+        .consume(Stream.make(raw), recorder.process, Effect.succeed(false))
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+    const leading = yield* start(event(-1));
+    yield* Deferred.await(writer.started);
+    const threads = ["a", "b", "c"];
+    const snapshots = threads.map((thread) => snapshot(thread, thread, thread));
+    const streams = yield* Effect.forEach(snapshots, start);
+    yield* TestClock.adjust(0);
+    const commands = yield* Effect.forEach(threads, (thread) =>
+      recorder
+        .barrier(Effect.void, [thread], "command")
+        .pipe(Effect.forkScoped({ startImmediately: true })),
+    );
+    yield* Deferred.succeed(writer.release, undefined);
+    yield* Effect.forEach([leading, ...streams, ...commands], Fiber.join, { discard: true });
+    assert.deepEqual(yield* Queue.takeAll(recorder.output), [[event(-1)], snapshots]);
+  }),
+);
+
 const blockFirstCommit = Effect.gen(function* () {
   const started = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
@@ -579,7 +598,13 @@ it.effect("serves a command's snapshots before resuming a cut batch", () =>
           (raw) =>
             recorder
               .process(raw)
-              .pipe(Effect.andThen(raw === first ? selected.block : Effect.void)),
+              .pipe(
+                Effect.andThen(
+                  raw === first
+                    ? selected.block.pipe(Effect.andThen(TestClock.adjust("100 millis")))
+                    : Effect.void,
+                ),
+              ),
           Effect.succeed(false),
         )
         .pipe(Effect.forkScoped({ startImmediately: true }));
