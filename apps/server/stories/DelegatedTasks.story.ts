@@ -1501,6 +1501,69 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       }).pipe(atStopTime),
   );
 
+  // t4 fork (AI-856)
+  it.effect.each([
+    { task: "its first task", otherCommand: false },
+    { task: "its first task", otherCommand: true },
+    { task: "a follow-up", otherCommand: false },
+    { task: "a follow-up", otherCommand: true },
+  ])(
+    "tells its parent of the limit that refuses the start of a command's notice, not what $task said before it (another command runs: $otherCommand)",
+    ({ task, otherCommand }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ launchQueue: true });
+        const useUp = yield* twoAccounts;
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        const usedUp =
+          /\[failed\]:\nIt stopped at a usage limit\. T3 resumes it by itself at about 10:13 AM PT, and its answer then comes as a new message\./;
+        // As with Claude, whose ended command stays in the list until its notice is read.
+        const commands = (tests: "runs" | "ended", build?: "runs" | "ended") =>
+          Story.emit(
+            Provider.backgroundTasks(
+              child,
+              Object.entries({ tests, ...(otherCommand ? { build } : {}) }).map(
+                ([taskId, state]) => ({
+                  taskId,
+                  kind: "command",
+                  awaited: true,
+                  ...(state === "ended" ? { ended: true } : {}),
+                }),
+              ),
+            ),
+          );
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up" ? followUp : []),
+          commands("runs", "runs"),
+          ...says("WAITING FOR TESTS"),
+          useUp("acct-1", "acct-2"),
+          commands("ended", "runs"),
+          told(...earlier),
+          testsNotice,
+          ...(otherCommand
+            ? [
+                Story.runs(child, [...earlier.map(() => "completed" as const), "completed", "failed"]),
+                told(...earlier),
+                commands("ended", "ended"),
+                notice("BUILD ENDED"),
+              ]
+            : []),
+          ...wakes(usedUp),
+          told(...earlier, usedUp),
+          sweep,
+          Story.advance("180 minutes"),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...(otherCommand
+            ? [...says("WAITING FOR THE BUILD"), ...Story.turnStarts(child, "BUILD ENDED")]
+            : []),
+          noTestsLeft,
+          ...answers(),
+          told(...earlier, usedUp, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
   it.effect("goes on with its helper on the free Codex account", () =>
     Effect.gen(function* () {
       const { story, sweep } = yield* limitServer();

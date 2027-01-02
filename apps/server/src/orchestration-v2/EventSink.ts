@@ -179,7 +179,11 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
-  /** Commits only if the expected attempt and ordinal still own the provider thread, protecting newer attempts. */
+  /**
+   * Commits only if the expected attempt and ordinal still own the provider thread, protecting newer
+   * attempts. t4 fork (AI-856): a newer run that ended before it started, as one a usage limit
+   * refuses does, took nothing over, and nobody else would save what the older run's work reports.
+   */
   readonly writeIfProviderThreadOwner: (input: {
     readonly guardPendingRequestCancellations?: boolean;
     readonly commandId?: CommandId;
@@ -1230,10 +1234,12 @@ const layerBase: Layer.Layer<
           const rows = yield* sql<{
             readonly active_attempt_id: string | null;
             readonly last_run_ordinal: number | null;
+            readonly thread_id: string;
           }>`
             SELECT
               json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
-              p.last_run_ordinal
+              p.last_run_ordinal,
+              p.thread_id
             FROM orchestration_v2_projection_provider_threads p
             JOIN orchestration_v2_projection_runs r
               ON r.run_id = ${input.runId}
@@ -1245,7 +1251,16 @@ const layerBase: Layer.Layer<
           if (
             current === undefined ||
             current.active_attempt_id !== input.activeAttemptId ||
-            current.last_run_ordinal !== input.expectedLastRunOrdinal
+            (current.last_run_ordinal !== input.expectedLastRunOrdinal &&
+              (yield* sql<{ readonly none_started: number | null }>`
+                SELECT MIN(
+                  completed_at IS NOT NULL AND json_extract(payload_json, '$.startedAt') IS NULL
+                ) AS none_started
+                FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${current.thread_id}
+                  AND ordinal > ${input.expectedLastRunOrdinal}
+                  AND ordinal <= ${current.last_run_ordinal}
+              `)[0]?.none_started !== 1)
           ) {
             return {
               committed: false as const,

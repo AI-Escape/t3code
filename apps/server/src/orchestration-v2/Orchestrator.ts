@@ -314,6 +314,7 @@ import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
   delegatedTaskProgress,
+  runHasOutcome,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
   subagentThreadTitle,
@@ -1682,7 +1683,8 @@ type HelperWork = Pick<DelegatedChildControls, "runs" | "subagents" | "providerT
 
 /**
  * Callers pass the task's latest work run. A cancel also covers it when the run the cancel stopped
- * can never be a result: it ended before starting, or it completed as a monitor acknowledgement.
+ * can never be a result: it was taken back before starting, or it completed as a monitor
+ * acknowledgement.
  */
 function cancelCoversRun(
   controls: Pick<DelegatedChildControls, "runs" | "messages">,
@@ -1694,7 +1696,7 @@ function cancelCoversRun(
   const cancelled = controls.runs.find((candidate) => candidate.id === cancelledRunId);
   if (cancelled === undefined || cancelled.completedAt === null) return false;
   const neverResult =
-    cancelled.startedAt === null ||
+    !runHasOutcome(cancelled) ||
     (cancelled.status === "completed" &&
       monitorUpdateRunIds(controls.messages, [cancelled]).has(cancelled.id));
   return neverResult && runRanAfter(cancelled, run);
@@ -1718,7 +1720,7 @@ function reportRunsRead(
   return controls.runs.some(
     (candidate) =>
       candidate.id !== run.id &&
-      candidate.startedAt !== null &&
+      runHasOutcome(candidate) &&
       candidate.status !== "rolled_back" &&
       !monitorRuns.has(candidate.id) &&
       runRanAfter(oldest, candidate) &&

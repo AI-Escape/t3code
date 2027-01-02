@@ -110,6 +110,7 @@ import {
   subagentResultForRun,
   subagentStopNotice,
   delegatedTaskProgress,
+  runHasOutcome,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
 } from "@t3tools/provider-core/server/subagentProjection";
@@ -960,7 +961,7 @@ function latestTerminalResultRun(
         !monitorRunIds.has(run.id) &&
         !supersededRunIds.has(run.id) &&
         run.status !== "rolled_back" &&
-        (run.id === delegatedRun?.id || run.startedAt !== null),
+        (run.id === delegatedRun?.id || runHasOutcome(run)),
     )
     .reduce<OrchestrationV2Run | undefined>(
       (latest, run) => (latest === undefined || runRanAfter(run, latest) ? run : latest),
