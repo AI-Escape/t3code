@@ -65,6 +65,8 @@ const workerUrl = new URL(
   import.meta.url,
 );
 
+const decodeFailure = Schema.decodeSync(LocalSnapshotFailure);
+
 const reasonOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
 /**
@@ -151,7 +153,7 @@ export async function exportLocalWorktreeSnapshot(
     });
   });
   if (answer?.type === "packed") return answer.result;
-  if (answer?.type === "failed") throw Schema.decodeSync(LocalSnapshotFailure)(answer.failure);
+  if (answer?.type === "failed") throw decodeFailure(answer.failure);
 
   // One that still runs would write there again.
   await Promise.all(commands);

@@ -1055,8 +1055,8 @@ describe("the thread an export runs in (AI-962)", () => {
         homeDir: at("home"),
         provider: null,
       },
-      useTar: (script: string) => {
-        NodeFS.writeFileSync(at("bin/tar"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      useInstead: (command: "git" | "tar", script: string) => {
+        NodeFS.writeFileSync(at(`bin/${command}`), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
         vi.stubEnv("PATH", `${at("bin")}:${process.env.PATH}`);
       },
       leftBehind: () => ["tmp", "snapshots"].flatMap((name) => NodeFS.readdirSync(at(name))),
@@ -1071,6 +1071,10 @@ describe("the thread an export runs in (AI-962)", () => {
       () => undefined,
       (cause: unknown) => cause,
     );
+  const nextThread = () =>
+    new Promise<NodeWorkerThreads.Worker>((resolve) => {
+      process.once("worker", resolve);
+    });
 
   it("keeps T3's event loop turning while it packs a folder with many files", async () => {
     using made = makeExport();
@@ -1117,7 +1121,7 @@ describe("the thread an export runs in (AI-962)", () => {
     expect(isT4LocalSnapshotError(noFolder)).toBe(false);
     expect(noFolder).toMatchObject({ message: expect.stringMatching(/^E[A-Z]+: .*notes\.txt/) });
 
-    made.useTar("echo half > \"$3\"; echo 'no space left' >&2; exit 2");
+    made.useInstead("tar", "echo half > \"$3\"; echo 'no space left' >&2; exit 2");
     const noArchive = await failureOf(exportLocalWorktreeSnapshot(made.input));
     expect(isT4LocalSnapshotError(noArchive)).toBe(true);
     expect(noArchive).toMatchObject({
@@ -1131,12 +1135,11 @@ describe("the thread an export runs in (AI-962)", () => {
   it("fails with a reason when the thread dies, and removes what it and its command wrote", async () => {
     using made = makeExport();
     NodeChildProcess.execFileSync("mkfifo", [made.at("began"), made.at("go-on")]);
-    made.useTar(
+    made.useInstead(
+      "tar",
       `echo half > "$3"; echo > ${made.at("began")}; cat ${made.at("go-on")}; echo more > "$3"`,
     );
-    const started = new Promise<NodeWorkerThreads.Worker>((resolve) => {
-      process.once("worker", resolve);
-    });
+    const started = nextThread();
     const failure = failureOf(exportLocalWorktreeSnapshot(made.input));
     const thread = await started;
     await NodeFS.promises.readFile(made.at("began"));
@@ -1176,5 +1179,33 @@ describe("the thread an export runs in (AI-962)", () => {
     );
     expect(packed).toEqual(heads.map(({ head }) => `${head} refs/t4-snap-head`));
     expect(runGit(baseRepo, ["for-each-ref", "refs/t4-snap-head"])).toBe("");
+  });
+
+  it("lets the next export of a repository begin when a thread dies while it pins refs there", async () => {
+    using made = makeExport();
+    const { baseRepo, worktreesDir } = setupMultiWorktreeRepo(made.at("tmp"));
+    const worktreePath = NodePath.join(worktreesDir, "wt");
+    runGit(baseRepo, ["worktree", "add", "--detach", worktreePath, "origin/main"]);
+    runGit(worktreePath, ["commit", "--allow-empty", "-m", "work"]);
+    NodeChildProcess.execFileSync("mkfifo", [made.at("began"), made.at("go-on")]);
+    const git = NodeChildProcess.execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" });
+    made.useInstead(
+      "git",
+      `case "$*" in *" bundle create "*)
+        mkdir ${made.at("first")} && echo > ${made.at("began")} && cat ${made.at("go-on")};;
+      esac
+      exec ${git.trim()} "$@"`,
+    );
+
+    const started = nextThread();
+    const failure = failureOf(exportLocalWorktreeSnapshot({ ...made.input, worktreePath }));
+    const thread = await started;
+    await NodeFS.promises.readFile(made.at("began"));
+    await thread.terminate();
+    const destPath = made.at("snapshots/next.tar.zst");
+    const next = exportLocalWorktreeSnapshot({ ...made.input, worktreePath, destPath });
+    await NodeFS.promises.writeFile(made.at("go-on"), "");
+    expect(await failure).toMatchObject({ code: "export_failed" });
+    expect(await next).toMatchObject({ snapshotPath: destPath, hasBundle: true });
   });
 });

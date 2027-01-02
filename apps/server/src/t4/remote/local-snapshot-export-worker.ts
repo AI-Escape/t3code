@@ -17,6 +17,7 @@ import {
 
 const main = NodeWorkerThreads.parentPort!;
 const { input, work } = NodeWorkerThreads.workerData as SnapshotExportThreadData;
+const encodeFailure = Schema.encodeSync(LocalSnapshotFailure);
 const reply = (message: SnapshotExportThreadReply) => {
   // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker thread has no origin.
   main.postMessage(message);
@@ -57,7 +58,6 @@ setLocalSnapshotHost({
 packLocalWorktree(input, work)
   .then(
     (result) => reply({ type: "packed", result }),
-    (cause: unknown) =>
-      reply({ type: "failed", failure: Schema.encodeSync(LocalSnapshotFailure)(cause) }),
+    (cause: unknown) => reply({ type: "failed", failure: encodeFailure(cause) }),
   )
   .finally(() => main.close());
