@@ -5,7 +5,7 @@ import * as NodeNet from "node:net";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as Effect from "effect/Effect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import { afterEach, describe, expect, it } from "@effect/vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "@effect/vitest";
 
 import * as HttpResponseErrorGuard from "./httpResponseErrorGuard.ts";
 
@@ -147,6 +147,33 @@ describe("keepIdleConnections", () => {
     const server = HttpResponseErrorGuard.keepIdleConnections(NodeHttp.createServer());
     expect(server.requestTimeout).toBe(0);
     expect(server.headersTimeout).toBe(60_000);
+  });
+
+  it.each([
+    { connection: "an accepted connection", upgrade: false, status: 204 },
+    { connection: "a connection that becomes a WebSocket", upgrade: true, status: 101 },
+  ])("probes $connection every 30 quiet seconds, 10 times", async ({ upgrade, status }) => {
+    const setKeepAlive = vi.spyOn(NodeNet.Socket.prototype, "setKeepAlive");
+    onTestFinished(() => setKeepAlive.mockRestore());
+    const server = HttpResponseErrorGuard.keepIdleConnections(NodeHttp.createServer());
+    const served: unknown[] = [];
+    server.on("request", (request, response) => {
+      served.push(request.socket);
+      response.writeHead(204).end();
+    });
+    server.on("upgrade", (_request, socket) => {
+      served.push(socket);
+      socket.end(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+      );
+    });
+    const port = await listen(server);
+
+    expect((await fetchResponse(port, "/", upgrade)).statusCode).toBe(status);
+    expect(setKeepAlive.mock.calls).toEqual([
+      [{ enable: true, initialDelay: 30_000, interval: 30_000, count: 10 }],
+    ]);
+    expect(setKeepAlive.mock.contexts[0]).toBe(served[0]);
   });
 
   it("closes a connection whose response finishes after the server stopped listening", async () => {
