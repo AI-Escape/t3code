@@ -1815,6 +1815,37 @@ const decodeInboxPriorityMessage = Schema.decodeUnknownOption(
   ),
 );
 
+/**
+ * t4 fork (AI-952): the unread messages of an inbox and whether one of them wakes the agent, for files
+ * here and on a Session Box. agy keeps read messages, so a file alone says nothing. `undefined` when
+ * the inbox cannot be judged in full.
+ */
+export function unreadAntigravityInbox(
+  entries: ReadonlyArray<string>,
+  rawReceipts: string | undefined,
+) {
+  const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
+  if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return undefined;
+  let readReceipts: Readonly<Record<string, boolean>> = {};
+  if (messageNames.length > 0 && (rawReceipts !== undefined || entries.includes("read.json"))) {
+    const decoded = rawReceipts === undefined ? Option.none() : decodeReadReceipts(rawReceipts);
+    if (Option.isNone(decoded)) return undefined;
+    readReceipts = decoded.value;
+  }
+  const names = messageNames.filter((name) => readReceipts[name.slice(0, -5)] !== true);
+  if (names.length > MAX_MESSAGE_FILES) return undefined;
+  return {
+    names,
+    wakes: (rawMessage: string | undefined): boolean | undefined => {
+      const message =
+        rawMessage === undefined ? Option.none() : decodeInboxPriorityMessage(rawMessage);
+      if (Option.isNone(message)) return undefined;
+      const { id, priority } = message.value;
+      return priority === HIGH_PRIORITY_MESSAGE && (id === undefined || readReceipts[id] !== true);
+    },
+  };
+}
+
 /** Whether a high-priority message waits unread; `undefined` when the inbox cannot be read in full. */
 async function readUnreadWakingInboxMessage(
   profileRoot: string,
@@ -1825,30 +1856,16 @@ async function readUnreadWakingInboxMessage(
   if (inbox === undefined) return false;
   const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
   if (entries === undefined) return undefined;
-  const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
-  if (messageNames.length === 0) return false;
-  if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return undefined;
-  let readReceipts: Readonly<Record<string, boolean>> = {};
-  if (entries.includes("read.json")) {
-    const rawReceipts = await readManagedChildFile(inbox.path, "read.json");
-    if (rawReceipts === undefined) return undefined;
-    const decodedReceipts = decodeReadReceipts(rawReceipts);
-    if (Option.isNone(decodedReceipts)) return undefined;
-    readReceipts = decodedReceipts.value;
-  }
-  const unreadNames = messageNames.filter((name) => readReceipts[name.slice(0, -5)] !== true);
-  if (unreadNames.length === 0) return false;
-  if (unreadNames.length > MAX_MESSAGE_FILES) return undefined;
+  const unread = unreadAntigravityInbox(
+    entries,
+    entries.includes("read.json") ? await readManagedChildFile(inbox.path, "read.json") : undefined,
+  );
+  if (unread === undefined) return undefined;
   let unreadable = false;
-  for (const name of unreadNames) {
-    const raw = await readManagedChildFile(inbox.path, name);
-    const decoded = raw === undefined ? Option.none() : decodeInboxPriorityMessage(raw);
-    if (Option.isNone(decoded)) {
-      unreadable = true;
-      continue;
-    }
-    if (decoded.value.id !== undefined && readReceipts[decoded.value.id] === true) continue;
-    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) return true;
+  for (const name of unread.names) {
+    const wakes = unread.wakes(await readManagedChildFile(inbox.path, name));
+    if (wakes === true) return true;
+    if (wakes === undefined) unreadable = true;
   }
   return unreadable ? undefined : false;
 }
@@ -2010,6 +2027,17 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
 );
 
 // t4 fork (AI-708): skip trailing CHECKPOINT markers when inspecting whether agy is still mid-turn.
+function lastSignificantStep(tail: string, cutOff: boolean): TranscriptStep | undefined {
+  const lines = tail.split("\n");
+  for (let index = lines.length - 1; index >= (cutOff ? 1 : 0); index -= 1) {
+    const line = lines[index]?.trim();
+    if (!line) continue;
+    const step = Option.getOrUndefined(decodeTranscriptLine(line));
+    if (step !== undefined && step.type !== "CHECKPOINT") return step;
+  }
+  return undefined;
+}
+
 async function readLastSignificantTranscriptStep(
   profileRoot: string,
   sessionId: string,
@@ -2031,23 +2059,49 @@ async function readLastSignificantTranscriptStep(
       const start = Math.max(0, stat.size - byteCap);
       const buffer = Buffer.alloc(stat.size - start);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-      const raw = buffer.toString("utf8", 0, bytesRead);
-      const lines = raw.split("\n");
-      const firstComplete = start > 0 ? 1 : 0;
-      for (let index = lines.length - 1; index >= firstComplete; index -= 1) {
-        const line = lines[index]?.trim();
-        if (!line) continue;
-        const step = Option.getOrUndefined(decodeTranscriptLine(line));
-        if (step === undefined) continue;
-        if (step.type === "CHECKPOINT") continue;
-        return step;
-      }
-      if (start === 0) return undefined;
+      const step = lastSignificantStep(buffer.toString("utf8", 0, bytesRead), start > 0);
+      if (step !== undefined || start === 0) return step;
     }
     return undefined;
   } finally {
     await handle.close();
   }
+}
+
+/** Whether agy still owes a reply after `step`, the last one of its transcript. */
+function stepAwaitsReply(step: TranscriptStep): boolean {
+  if (step.type === "SYSTEM_MESSAGE") {
+    return (
+      step.content === undefined ||
+      step.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
+      !step.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
+    );
+  }
+  // t4 fork (AI-708): agy emits usage_update before PreToolUse-delayed tool_call events land;
+  // treat tool-calling planner turns and trailing tool steps as in-flight so deferred finalize
+  // does not prematurely complete a continuation turn mid-tool-loop.
+  if (step.type === "PLANNER_RESPONSE") {
+    if (isRunningStep(step)) return true;
+    const status = step.status?.trim().toUpperCase() ?? "";
+    return (
+      !isCancelledStep(step) &&
+      status !== "ERROR" &&
+      (step.tool_calls?.some((call) => call.name !== "swarm_wait") ?? false)
+    );
+  }
+  if (!NON_TOOL_RESULT_STEP_TYPES.has(step.type)) {
+    return !isCancelledStep(step);
+  }
+  return false;
+}
+
+/**
+ * t4 fork (AI-952): the same question for a transcript's tail from a Session Box; `cutOff` when it
+ * starts inside a line.
+ */
+export function antigravityTranscriptAwaitsReply(tail: string, cutOff: boolean): boolean {
+  const step = lastSignificantStep(tail, cutOff);
+  return step !== undefined && stepAwaitsReply(step);
 }
 
 /**
@@ -2064,30 +2118,7 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
       if (profileRoot === undefined) return false;
       if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
       const lastStep = await readLastSignificantTranscriptStep(profileRoot, input.sessionId);
-      if (lastStep === undefined) return false;
-      if (lastStep.type === "SYSTEM_MESSAGE") {
-        return (
-          lastStep.content === undefined ||
-          lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
-          !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
-        );
-      }
-      // t4 fork (AI-708): agy emits usage_update before PreToolUse-delayed tool_call events land;
-      // treat tool-calling planner turns and trailing tool steps as in-flight so deferred finalize
-      // does not prematurely complete a continuation turn mid-tool-loop.
-      if (lastStep.type === "PLANNER_RESPONSE") {
-        if (isRunningStep(lastStep)) return true;
-        const status = lastStep.status?.trim().toUpperCase() ?? "";
-        return (
-          !isCancelledStep(lastStep) &&
-          status !== "ERROR" &&
-          (lastStep.tool_calls?.some((call) => call.name !== "swarm_wait") ?? false)
-        );
-      }
-      if (!NON_TOOL_RESULT_STEP_TYPES.has(lastStep.type)) {
-        return !isCancelledStep(lastStep);
-      }
-      return false;
+      return lastStep !== undefined && stepAwaitsReply(lastStep);
     };
     return yield* Effect.tryPromise({
       try: read,

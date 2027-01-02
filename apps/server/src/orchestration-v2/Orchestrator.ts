@@ -171,6 +171,7 @@ import {
 import {
   decidedStop,
   isResumeMessage,
+  isWrittenByUser,
   restartedRunId,
   STALL_NOTE_STOPPED,
   STALL_RECOVERY_REASON,
@@ -10077,7 +10078,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
       // t4 fork (AI-901): to a release manager, what the user types goes behind their own words only.
-      const goesFirst = typedByUser(command) && (yield* isReleaseManager(command.threadId));
+      const goesFirst =
+        typedByUser({ ...command, id: command.messageId, runId }) &&
+        (yield* isReleaseManager(command.threadId));
       const usersWords = new Set(
         goesFirst ? projection.messages.filter(isUsersWord).map((message) => message.id) : [],
       );
@@ -21375,8 +21378,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Another agent's result or a wake behind the card does not make it stale; the user does.
           sinceAsk.some(
             (message) =>
-              message.createdBy === "user" &&
-              DateTime.toEpochMillis(message.createdAt) > heldAskedAt,
+              isWrittenByUser(message) && DateTime.toEpochMillis(message.createdAt) > heldAskedAt,
           ) ||
           allRequests.some(
             (request) =>

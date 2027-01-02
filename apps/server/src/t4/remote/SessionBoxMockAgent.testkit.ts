@@ -14,16 +14,94 @@ import * as NodeTimersPromises from "node:timers/promises";
 import type * as NodeStream from "node:stream";
 
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
 import {
   encodeStdioFrame,
   STDIO_FRAME_TYPE,
   StdioFrameDecoder,
+  type RemoteAntigravityProbePath,
+  type RemoteAntigravityProbeResultItem,
   type RemoteBootstrapRequest,
   type RemoteSecretsSyncRequest,
   type RemoteSnapshotExportRequest,
 } from "./RemoteProcessTransport.ts";
 import { verifySessionBoxToken } from "./sessionBoxAuth.ts";
+import type * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
+import type { T4SessionBoxRow } from "./T4SessionBoxStore.ts";
+
+/** What a box answers to `/antigravity/probe` for the profile at `base`. */
+const answerAntigravityProbe = (
+  base: string,
+  paths: ReadonlyArray<RemoteAntigravityProbePath>,
+): ReadonlyArray<RemoteAntigravityProbeResultItem> =>
+  paths.map((item) => {
+    const full = NodePath.join(base, ...item.rel);
+    if (!NodeFS.existsSync(full)) return { ok: false, error: "not_found" };
+    // A box refuses a link that leaves the profile.
+    if (!NodeFS.realpathSync(full).startsWith(`${NodeFS.realpathSync(base)}/`)) {
+      return { ok: false, error: "outside allowed roots" };
+    }
+    if (item.kind === "readdir") {
+      return { ok: true, entries: NodeFS.readdirSync(full) };
+    }
+    if (item.kind === "readFile") {
+      const rawBytes = NodeFS.readFileSync(full);
+      const tail = item.tailBytes ?? rawBytes.byteLength;
+      const sliced =
+        rawBytes.byteLength > tail ? rawBytes.subarray(rawBytes.byteLength - tail) : rawBytes;
+      return {
+        ok: true,
+        content: sliced.toString("utf8"),
+        size: rawBytes.byteLength,
+        truncated: rawBytes.byteLength > tail,
+      };
+    }
+    return { ok: true, exists: true };
+  });
+
+/** A running box that every thread is on and whose disk is this one, for Antigravity's files. */
+export const sessionBoxOnThisDisk = () => {
+  const at = "2027-01-02T12:00:00.000Z";
+  const box: T4SessionBoxRow = {
+    boxId: "box-this-disk",
+    threadId: "thread-this-disk",
+    projectId: "project-this-disk",
+    worktreePath: "/t3/worktrees/this-disk",
+    branch: null,
+    instanceId: "i-this-disk",
+    privateIp: "172.31.4.26",
+    directEndpoint: null,
+    az: null,
+    instanceType: null,
+    pricingMode: "spot-first",
+    state: "running",
+    lastActiveAt: at,
+    stoppedAt: null,
+    hibernatedAt: null,
+    terminatedAt: null,
+    snapshotPath: null,
+    snapshotSha256: null,
+    snapshotCreatedAt: null,
+    cachedGitStatusJson: null,
+    preferredPortLo: null,
+    error: null,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const service: Pick<
+    T4SessionBoxManager.T4SessionBoxManager["Service"],
+    "getBoxForThread" | "getBoxForPath" | "getBoxById" | "setSessionMetadata" | "antigravityProbe"
+  > = {
+    getBoxForThread: () => Effect.succeed(box),
+    getBoxForPath: () => Effect.succeed(box),
+    getBoxById: () => Effect.succeed(box),
+    setSessionMetadata: () => Effect.void,
+    antigravityProbe: (_box, { profileDirectory, paths }) =>
+      Effect.sync(() => answerAntigravityProbe(profileDirectory, paths)),
+  };
+  return { box, manager: service as T4SessionBoxManager.T4SessionBoxManager["Service"] };
+};
 
 export interface MockAgentState {
   readonly boxId: string;
@@ -803,30 +881,11 @@ export async function startMockSessionAgent(
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8")) as {
           profileDirectory: string;
-          paths: ReadonlyArray<{ kind: string; rel: ReadonlyArray<string>; tailBytes?: number }>;
+          paths: ReadonlyArray<RemoteAntigravityProbePath>;
         };
         state.probes.push(body);
         const base = mapPath(state.fsRoot, body.profileDirectory);
-        const results = body.paths.map((item) => {
-          const full = NodePath.join(base, ...item.rel);
-          if (!NodeFS.existsSync(full)) return { ok: false, error: "not_found" };
-          if (item.kind === "readdir") {
-            return { ok: true, entries: NodeFS.readdirSync(full) };
-          }
-          if (item.kind === "readFile") {
-            const rawBytes = NodeFS.readFileSync(full);
-            const tail = item.tailBytes ?? rawBytes.byteLength;
-            const sliced =
-              rawBytes.byteLength > tail ? rawBytes.subarray(rawBytes.byteLength - tail) : rawBytes;
-            return {
-              ok: true,
-              content: sliced.toString("utf8"),
-              size: rawBytes.byteLength,
-              truncated: rawBytes.byteLength > tail,
-            };
-          }
-          return { ok: true, exists: true };
-        });
+        const results = answerAntigravityProbe(base, body.paths);
         sendJson(200, { results });
         return;
       }
@@ -1129,7 +1188,11 @@ export const boxFile = (
   area: "artifacts" | "private",
   relPath: string,
   text: string,
-  more: { readonly mode?: number; readonly mtimeMs?: number } = {},
+  more: {
+    readonly mode?: number;
+    readonly mtimeMs?: number;
+    readonly fromBefore?: boolean;
+  } = {},
 ) => {
   const bytes = Buffer.from(text);
   return { area, relPath, size: bytes.byteLength, sha256: sha256(bytes), bytes, ...more };

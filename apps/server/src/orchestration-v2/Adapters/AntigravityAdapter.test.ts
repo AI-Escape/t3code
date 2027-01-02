@@ -73,6 +73,7 @@ import * as EventStore from "../EventStore.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import { sessionBoxOnThisDisk } from "../../t4/remote/SessionBoxMockAgent.testkit.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
   type AntigravityAdapterOptions,
@@ -366,6 +367,7 @@ interface OpenAgyOptions {
   readonly threadId?: ThreadId;
   readonly cwd?: string;
   readonly profileDirectory?: string;
+  readonly sessionBoxes?: T4SessionBoxManager.T4SessionBoxManager["Service"];
   readonly agentVersion?: string;
   readonly runtimeMode?: RuntimeMode;
   readonly interactionMode?: "default" | "plan";
@@ -450,6 +452,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
             fileSystem: yield* FileSystem.FileSystem,
             path: yield* Path.Path,
             host: yield* ProviderHost.ProviderHost,
+            ...(options.sessionBoxes ? { sessionBoxes: options.sessionBoxes } : {}),
           }),
           ...options.flavorOverrides,
         },
@@ -517,6 +520,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
   commandInput: Record<string, unknown>,
   options: {
     readonly profileDirectory?: string;
+    readonly sessionBoxes?: OpenAgyOptions["sessionBoxes"];
     readonly detachedChild?: boolean;
     readonly agentVersion?: string;
     readonly holdsFirstPrompt?: boolean;
@@ -548,6 +552,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
 
   const agy = yield* openAgyHarness({
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
+    ...(options.sessionBoxes ? { sessionBoxes: options.sessionBoxes } : {}),
     ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
     ...(options.hasPendingReply
       ? { flavorOverrides: { hasPendingReply: () => options.hasPendingReply!() } }
@@ -1902,9 +1907,26 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect("handles two parallel background commands finishing 500 ms apart", () =>
+  it.effect.each([
+    { where: "on this machine", sessionBoxes: undefined },
+    { where: "on a Session Box", sessionBoxes: sessionBoxOnThisDisk().manager },
+  ])("handles two parallel background commands finishing 500 ms apart $where", ({ sessionBoxes }) =>
     Effect.gen(function* () {
       const profile = yield* makeAgyProfile("t3-agy-race-");
+      // agy keeps a message it has read, so every later turn finds the ones of the turns before.
+      const markRead = (...ids: ReadonlyArray<string>) =>
+        profile.writeJson(
+          SESSION_ID,
+          "messages",
+          "read.json",
+          Object.fromEntries(["msg-0", ...ids].map((id) => [id, true])),
+        );
+      yield* profile.writeJson(SESSION_ID, "messages", "msg-0.json", {
+        id: "msg-0",
+        priority: "MESSAGE_PRIORITY_HIGH",
+        sender: `${SESSION_ID}/task-0`,
+      });
+      yield* markRead();
       const cmd1 = {
         toolCallId: "call_gates",
         kind: "execute",
@@ -1921,6 +1943,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
         {},
         {
           profileDirectory: profile.dir,
+          ...(sessionBoxes === undefined ? {} : { sessionBoxes }),
           initialToolCalls: [
             { sessionUpdate: "tool_call", ...cmd1, status: "in_progress" },
             { sessionUpdate: "tool_call", ...cmd2, status: "in_progress" },
@@ -1929,13 +1952,15 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       );
       const turn = yield* agy.thread.startTurn("run checks");
       yield* agy.awaitPromptSettled();
+      yield* TestClock.adjust("5 minutes");
+      assert.lengthOf(agy.harness.terminals(), 0);
 
       yield* profile.writeJson(SESSION_ID, "messages", "msg-1.json", {
         id: "msg-1",
         priority: "MESSAGE_PRIORITY_HIGH",
         sender: `${SESSION_ID}/task-1`,
       });
-      yield* profile.writeJson(SESSION_ID, "messages", "read.json", { "msg-1": true });
+      yield* markRead("msg-1");
       yield* profile.writeTranscript(SESSION_ID, [
         tStep(1, "SYSTEM_MESSAGE", "priority=MESSAGE_PRIORITY_HIGH task-1"),
       ]);
@@ -1953,10 +1978,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* TestClock.adjust("8 seconds");
       yield* agy.send(u.msg("gates passed; waiting for tests."));
       assert.equal((yield* Queue.takeAll(agy.scheduledFinalizes)).at(-1), "2 minutes");
-      yield* profile.writeJson(SESSION_ID, "messages", "read.json", {
-        "msg-1": true,
-        "msg-2": true,
-      });
+      yield* markRead("msg-1", "msg-2");
       const stepsBeforeReply2 = [
         tStep(1, "SYSTEM_MESSAGE", "priority=MESSAGE_PRIORITY_HIGH task-1"),
         tStep(2, "PLANNER_RESPONSE", "gates passed; waiting for tests."),
@@ -4098,6 +4120,54 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
 });
 
 describe("AntigravityAdapter Session Box remote parity", () => {
+  it.effect("ends the turn with its answer after a background command's message was read", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-agy-box-answer-");
+      const command = {
+        toolCallId: "call_checks",
+        kind: "execute",
+        title: "sleep 20; bin/checks",
+        rawInput: { CommandLine: "sleep 20; bin/checks", WaitMsBeforeAsync: 10000 },
+      } as const;
+      const agy = yield* openAgyHarness({
+        profileDirectory: profile.dir,
+        sessionBoxes: sessionBoxOnThisDisk().manager,
+        runtime: {
+          onPrompt: Effect.fn(function* (_payload, _options, ctrl) {
+            const emit = (update: EffectAcpSchema.SessionUpdate) =>
+              ctrl.emitSessionUpdate(
+                normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+              );
+            yield* emit({ sessionUpdate: "tool_call", ...command, status: "in_progress" });
+            yield* emit(u.msg("Waiting for the command to finish."));
+            yield* emit(AGY_USAGE);
+            yield* profile.writeJson(SESSION_ID, "messages", "msg-1.json", {
+              id: "msg-1",
+              priority: "MESSAGE_PRIORITY_HIGH",
+              sender: `${SESSION_ID}/task-1`,
+            });
+            yield* emit(u.cmdDone(command));
+            yield* profile.writeJson(SESSION_ID, "messages", "read.json", { "msg-1": true });
+            yield* emit(u.msg("All checks passed."));
+            yield* profile.writeTranscript(SESSION_ID, [
+              tStep(1, "SYSTEM_MESSAGE", "priority=MESSAGE_PRIORITY_HIGH task-1"),
+              tStep(2, "PLANNER_RESPONSE", "All checks passed."),
+            ]);
+            yield* emit(AGY_USAGE);
+            return END_TURN;
+          }),
+        },
+      });
+      const turn = yield* agy.thread.startTurn("run the checks");
+      yield* Queue.take(agy.promptCallbacks);
+      assert.include(agy.harness.assistantText(turn), "All checks passed.");
+      assert.deepEqual(
+        agy.harness.terminals().map((terminal) => terminal.status),
+        ["completed"],
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect(
     "skips local profileMcpLogFile wait and local workspace check, and diagnoses exit via remote probe on Session Boxes",
     () =>

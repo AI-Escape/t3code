@@ -30,22 +30,26 @@ type MessageDispatch = Extract<OrchestrationV2Command, { readonly type: "message
 export const mayWaitInLine = (
   command: MessageDispatch,
   thread: Pick<OrchestrationV2AppThread, "lineage">,
-): boolean =>
-  (command.dispatchMode.type === "start_immediately" ||
-    command.dispatchMode.type === "queue_after_active") &&
-  // A helper belongs to a session that has its place, and that one stands still without it.
-  thread.lineage.relationshipToParent !== "subagent" &&
-  command.delegatedCompletion === undefined &&
-  !carriesCardAnswer(command.messageId) &&
-  (!typedByUser(command) || isT4Note({ id: command.messageId, text: command.text })) &&
-  (command.scheduledTaskId === undefined || command.timerDueAt !== undefined) &&
-  command.creationSource !== "provider" &&
-  command.idleCompaction === undefined &&
-  command.restartContinuationOfRunId === undefined &&
-  command.usageLimitContinuationOfRunId === undefined &&
-  command.manualContinuationOfRunId === undefined &&
-  command.steerFollowUpOfRunId === undefined &&
-  stallNoteCutRunId(command.messageId) === undefined;
+): boolean => {
+  const message = { ...command, id: command.messageId, runId: undefined };
+  return (
+    (command.dispatchMode.type === "start_immediately" ||
+      command.dispatchMode.type === "queue_after_active") &&
+    // A helper belongs to a session that has its place, and that one stands still without it.
+    thread.lineage.relationshipToParent !== "subagent" &&
+    command.delegatedCompletion === undefined &&
+    !carriesCardAnswer(command.messageId) &&
+    (!typedByUser(message) || isT4Note(message)) &&
+    (command.scheduledTaskId === undefined || command.timerDueAt !== undefined) &&
+    command.creationSource !== "provider" &&
+    command.idleCompaction === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined &&
+    command.manualContinuationOfRunId === undefined &&
+    command.steerFollowUpOfRunId === undefined &&
+    stallNoteCutRunId(command.messageId) === undefined
+  );
+};
 
 /** The prompt the `remind` skill schedules, also behind the header of a wake. */
 export const isUserReminder = (prompt: string): boolean =>

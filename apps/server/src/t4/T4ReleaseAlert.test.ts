@@ -1,5 +1,4 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the account pools are files.
-// oxlint-disable effecttsgo/process-env-in-effect -- T4_CLAUDE_ACCOUNTS names them.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -396,7 +395,7 @@ const makeEnvHarness = (
     }),
     Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
     Layer.mock(ScheduledTasks.ScheduledTaskService)({
-      list: () => Effect.succeed({ tasks: [] } as never),
+      pendingWakes: () => Effect.succeed([]),
     }),
   );
 
@@ -788,7 +787,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
           }),
           Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
           Layer.mock(ScheduledTasks.ScheduledTaskService)({
-            list: () => Effect.succeed({ tasks: [] } as never),
+            pendingWakes: () => Effect.succeed([]),
           }),
           TestClock.layer(),
         );

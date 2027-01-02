@@ -5,6 +5,8 @@
  */
 import { CommandId, type OrchestrationV2ConversationMessage } from "@t3tools/contracts";
 
+import { CARD_ANSWER_ID_PREFIXES, isScriptMessage } from "./t4Notes.ts";
+
 export const RUNTIME_REQUEST_REPLACED_MESSAGE =
   "This question was closed before your answer arrived - a newer question replaced it or it was dismissed.";
 export const RUNTIME_REQUEST_ALREADY_ANSWERED_MESSAGE = "This question was already answered.";
@@ -23,12 +25,6 @@ export const dashboardAnswerCommandId = (
       : `t4:dashboard-answer:${random}`,
   );
 
-/**
- * Ids of the messages that bring the user's answer to a card: a question's, one whose card was
- * closed or replaced meanwhile (T4Http), a secret card's, a link card's and a timed wake's.
- */
-const CARD_ANSWER_ID =
-  /^(?:async-answer:|message:t4:dashboard-answer:|message:secret-request:|message:link-request:|t4:timed-wake:)/;
 /** Put before the id of a message that Stop dropped unread, once per Stop (T4UnreadSteerReactor). */
 const SENT_AGAIN = /^(?:message:t4-unread-steer:)+/;
 
@@ -38,20 +34,25 @@ const UNREAD_STEER_NOTE =
 const UNREAD_USER_NOTE =
   "You were stopped before you read this message from the user, which arrived while your last turn ran:";
 
+type SentMessage = Pick<
+  OrchestrationV2ConversationMessage,
+  "id" | "createdBy" | "creationSource" | "scheduledTaskId" | "text"
+> & { readonly runId: OrchestrationV2ConversationMessage["runId"] | undefined };
+
 /** The user typed this message, also when Stop dropped it unread and it is sent again. */
-export const typedByUser = (
-  message: Pick<OrchestrationV2ConversationMessage, "createdBy" | "scheduledTaskId" | "text">,
-): boolean =>
-  (message.createdBy === "user" && message.scheduledTaskId === undefined) ||
+export const typedByUser = (message: SentMessage): boolean =>
+  (message.createdBy === "user" &&
+    message.scheduledTaskId === undefined &&
+    !isScriptMessage(message)) ||
   message.text.startsWith(UNREAD_USER_NOTE);
 
 /** The text of a message that Stop dropped unread, as it is sent again. */
-export const withUnreadNote = (
-  message: Pick<OrchestrationV2ConversationMessage, "createdBy" | "scheduledTaskId" | "text">,
-): string => `${typedByUser(message) ? UNREAD_USER_NOTE : UNREAD_STEER_NOTE}\n\n${message.text}`;
+export const withUnreadNote = (message: SentMessage): string =>
+  `${typedByUser(message) ? UNREAD_USER_NOTE : UNREAD_STEER_NOTE}\n\n${message.text}`;
 
 /** The user answers a card with this message, now. */
-export const isCardAnswer = (messageId: string): boolean => CARD_ANSWER_ID.test(messageId);
+export const isCardAnswer = (messageId: string): boolean =>
+  CARD_ANSWER_ID_PREFIXES.some((prefix) => messageId.startsWith(prefix));
 
 /** The session waits for this message, so it is read next (AI-866). Also when it is sent again. */
 export const carriesCardAnswer = (messageId: string): boolean =>

@@ -623,6 +623,23 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           ),
           makeRun({ id: activeRunId, ordinal: 6, status: "running" }),
         ],
+        // t4 fork (AI-891): a script's note, signed as the user.
+        messages: [
+          {
+            id: MessageId.make("reply"),
+            threadId: parentThreadId,
+            runId: activeRunId,
+            nodeId: null,
+            createdBy: "user",
+            creationSource: "server",
+            role: "user",
+            text: reply,
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
       });
       const rows: ReadonlyArray<OrchestrationV2ThreadProjection["visibleTurnItems"][number]> = [
         makeTimelineRow({
@@ -797,6 +814,7 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(page.text).toContain("冬も追加してください。\n\n<assistant_citations>");
         expect(page.text).not.toContain("t3-citation://");
         expect(page.textTruncated).toBe(true);
+        expect(page.createdBy).toBe("agent");
         const rest = yield* service.readThread(makeScope(), {
           ...read,
           textOffset: page.nextTextOffset!,

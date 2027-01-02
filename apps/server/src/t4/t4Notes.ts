@@ -1,8 +1,7 @@
 /**
- * t4 fork (AI-868): notes t4 sends through the same API as the user's words, so they arrive with
- * `createdBy: "user"`. Signed `system` they would reopen no task for a helper's parent and leave the
- * user's queued messages on hold. The Resume button of one session sends "Continue where you left
- * off." under an ordinary id: that counts as the user's word, they picked that session.
+ * t4 fork (AI-868, AI-891): t4's notes and the messages of agents and scripts arrive signed
+ * `createdBy: "user"` and keep that (docs/t4/DESIGN.md), so `isWrittenByUser` tells them apart. One
+ * session's Resume button, "Continue where you left off.", counts as the user: they picked it.
  */
 import {
   MessageId,
@@ -28,6 +27,52 @@ const opensWith = (text: string, opening: string): boolean =>
 export const isT4Note = (message: { readonly id: string; readonly text: string }): boolean =>
   MESSAGE_ID_PREFIXES.some((prefix) => message.id.startsWith(prefix)) ||
   OPENINGS.some((opening) => opensWith(message.text, opening));
+
+/**
+ * Ids of the messages that bring the user's answer to a card: a question's, one whose card was
+ * closed or replaced meanwhile (T4Http), a secret card's, a link card's and a timed wake's.
+ */
+export const CARD_ANSWER_ID_PREFIXES = [
+  "async-answer:",
+  "message:t4:dashboard-answer:",
+  "message:secret-request:",
+  "message:link-request:",
+  "t4:timed-wake:",
+] as const;
+const USER_ANSWER_ID_PREFIXES = [
+  ...CARD_ANSWER_ID_PREFIXES,
+  // What the user types when they decline an approval (Orchestrator.ts).
+  "approval-feedback:",
+] as const;
+
+/** Before the whole id of a message whose sender said it is a script (`x-t4-sender`, T4Http.ts). */
+export const SCRIPT_NOTE_ID_PREFIX = "t4:script:";
+/** The same for the first message of a session that a script started. */
+export const SCRIPT_LAUNCH_ID_PREFIX = "t4:launch:script:";
+const SCRIPT_ID_PREFIXES = [SCRIPT_NOTE_ID_PREFIX, SCRIPT_LAUNCH_ID_PREFIX] as const;
+
+interface SignedMessage {
+  readonly id: string;
+  readonly createdBy: string | undefined;
+  readonly creationSource: string | undefined;
+  /** Null for imported history, undefined for a command, whose message always gets a run. */
+  readonly runId: string | null | undefined;
+}
+
+/**
+ * An agent or a script sent it, signed as the user. Over the WebSocket T3 signs every message so,
+ * and only the source still tells. Imported history has the same signature and source, but no run.
+ */
+export const isScriptMessage = ({ id, createdBy, creationSource, runId }: SignedMessage): boolean =>
+  createdBy === "user" &&
+  (SCRIPT_ID_PREFIXES.some((prefix) => id.startsWith(prefix)) ||
+    (creationSource === "server" &&
+      runId !== null &&
+      !USER_ANSWER_ID_PREFIXES.some((prefix) => id.startsWith(prefix))));
+
+/** The user wrote this message, or answered with it. */
+export const isWrittenByUser = (message: SignedMessage & { readonly text: string }): boolean =>
+  message.createdBy === "user" && !isT4Note(message) && !isScriptMessage(message);
 
 /** Begins the note of the resume that follows a limit's reset (`POST /api/t4/resume-limited`). */
 export const LIMIT_RESET_OPENING =
@@ -85,18 +130,32 @@ export const isResumeMessage = (message: { readonly id: string; readonly text: s
   opensWith(message.text, STALL_OPENING) ||
   isT4Note(message);
 
-/** `isT4Note` for a row of `orchestration_v2_projection_messages`. */
-export const isT4NoteSql = (sql: SqlClient.SqlClient, alias: string) => {
-  const id = sql`${sql.literal(alias)}.message_id`;
-  const text = sql`json_extract(${sql.literal(alias)}.payload_json, '$.text')`;
+/** `isWrittenByUser` for a row of `orchestration_v2_projection_messages`. */
+export const isWrittenByUserSql = (sql: SqlClient.SqlClient, alias: string) => {
+  const row = sql.literal(alias);
+  const id = sql`${row}.message_id`;
+  const text = sql`json_extract(${row}.payload_json, '$.text')`;
   const startsWith = (value: Statement.Fragment, prefix: string) =>
     sql`substr(${value}, 1, ${prefix.length}) = ${prefix}`;
-  return sql.or([
+  const isT4NoteRow = sql.or([
     ...MESSAGE_ID_PREFIXES.map((prefix) => startsWith(id, prefix)),
     ...OPENINGS.map((opening) => startsWith(text, opening)),
     sql.and([
       startsWith(text, DELIVERY_NOTE_OPENING),
       sql.or(OPENINGS.map((opening) => sql`instr(${text}, ${afterLastDeliveryNote(opening)}) > 0`)),
     ]),
+  ]);
+  const isScriptRow = sql.or([
+    ...SCRIPT_ID_PREFIXES.map((prefix) => startsWith(id, prefix)),
+    sql.and([
+      sql`json_extract(${row}.payload_json, '$.creationSource') IS 'server'`,
+      sql`${row}.run_id IS NOT NULL`,
+      sql`NOT ${sql.or(USER_ANSWER_ID_PREFIXES.map((prefix) => startsWith(id, prefix)))}`,
+    ]),
+  ]);
+  return sql.and([
+    sql`json_extract(${row}.payload_json, '$.createdBy') = 'user'`,
+    sql`NOT ${isScriptRow}`,
+    sql`NOT ${isT4NoteRow}`,
   ]);
 };

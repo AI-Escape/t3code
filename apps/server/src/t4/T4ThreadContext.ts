@@ -21,6 +21,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { isHostVerifiedSystemMessage } from "./systemMessages.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
 import { sharedKeywords } from "./T4Spawn.ts";
+import { isScriptMessage } from "./t4Notes.ts";
 import * as T4Store from "./T4Store.ts";
 
 /** The fields of a turn item this reads; `OrchestrationV2TurnItem` fits it. */
@@ -32,6 +33,8 @@ export interface ContextItem {
   readonly completedAt?: unknown;
   readonly updatedAt?: unknown;
   readonly createdBy?: string;
+  readonly creationSource?: string;
+  readonly runId?: string | null;
   readonly messageId?: string;
   readonly inputIntent?: string;
   readonly text?: string;
@@ -141,6 +144,8 @@ const contextItemOf = (item: OrchestrationV2TurnItem): ContextItem | undefined =
       startedAt: item.startedAt,
       updatedAt: item.updatedAt,
       createdBy: item.createdBy,
+      creationSource: item.creationSource,
+      runId: item.runId,
       messageId: item.messageId,
       ...(item.inputIntent === undefined ? {} : { inputIntent: item.inputIntent }),
       text: item.text,
@@ -164,7 +169,8 @@ const contextItemOf = (item: OrchestrationV2TurnItem): ContextItem | undefined =
 /** The user's own words in a message, or undefined when someone else wrote it. */
 export const userWords = (item: ContextItem): string | undefined => {
   if (item.type !== "user_message" || item.createdBy !== "user") return undefined;
-  const id = item.messageId ?? "";
+  const { messageId: id = "", createdBy, creationSource, runId } = item;
+  if (isScriptMessage({ id, createdBy, creationSource, runId })) return undefined;
   // A card answer is in its question's item; a schedule or resume is t4's.
   if (/^(async-answer:|scheduled-task|limit-resume)/.test(id)) return undefined;
   const text = item.text ?? "";
@@ -396,7 +402,7 @@ export const readThreadLaunch = Effect.fn("t4.readThreadLaunch")(function* (thre
   if (item?.type !== "user_message") return null;
   return {
     at: iso(item.startedAt ?? item.updatedAt),
-    by: item.createdBy,
+    by: isScriptMessage({ ...item, id: item.messageId }) ? "agent" : item.createdBy,
     text: clip(item.text, 16_000),
   };
 });

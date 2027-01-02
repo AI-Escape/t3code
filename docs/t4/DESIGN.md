@@ -263,8 +263,9 @@ bearer token:
   `t4-rules-hook` after a compaction and before a card goes up). A repo script on
   a session machine, where there is no `t3` command, reads these too (AI-906):
   - `launch`: `{at, by, text}`, the session's first message whoever sent it (`by`
-    is `user`, `agent` or `system`), cut at 16,000 characters, or null. It can be
-    an agent's brief, so it stays out of what an agent gets after a compaction.
+    is `user`, `agent` or `system`; `agent` also when a script started the
+    session), cut at 16,000 characters, or null. It can be an agent's brief, so it
+    stays out of what an agent gets after a compaction.
   - `sameIssue`: `[{threadId, title, issues}]`, the project's other sessions linked
     to one of this session's issues, settled and archived ones too, newest link
     first, at most 20. `issues` holds the issues they share, not all of the other
@@ -278,9 +279,22 @@ waits hours (`t4/limitResumeOrder.ts`; T3's own sweep, this route and the
 dashboard all use it): release managers, then threads with a word from the user
 no more than 24 hours before their stop, newest word first, then the oldest
 stop. A helper takes the place of the thread it works for. The user's last word
-is `latestUserAuthoredMessageAt`, which leaves out t4's own notes
-(`t4/t4Notes.ts`): they arrive as `createdBy: "user"`, and signing them `system`
-would reopen no task for a helper's parent and leave queued messages on hold.
+is `latestUserAuthoredMessageAt`.
+
+`createdBy: "user"` does not mean that the user wrote it (AI-891). t4's own notes
+and the messages of agents and scripts arrive with it, and signing them `system`
+would reopen no task for a helper's parent and leave queued messages on hold. So
+whatever asks what the user said asks `isWrittenByUser` (`t4/t4Notes.ts`), and
+whatever asks how a message is delivered goes by `createdBy`. Two things tell a
+script's message:
+
+- **Its source.** T3 signs every WebSocket message as the user and keeps only the
+  `creationSource` that the sender gave. `server` is a script's, unless the
+  message carries an answer of the user or belongs to no run, as imported history.
+- **Its id.** The operator API has one token for the dashboard and for t4's
+  scripts. A script sends `x-t4-sender: script` with
+  `POST /api/t4/threads/:id/message` and `POST /api/t4/launch`, and T3 starts the
+  message's id with `t4:script:` or `t4:launch:script:`.
 
 How many go on at a time is counted per login (`t4/limitResumePace.ts`, AI-877):
 one count for all of them let three sessions start every five minutes however
@@ -822,6 +836,14 @@ connections from outside.
 - **What the main thread knows about a box reaches the thread first.** Whether an old private file is a
   copy or a change depends on how the box started, so `boxStarts` and `placing` are awaited before the
   box can send. `SessionBoxFilesThread` keeps it all, because a thread that starts again has to know too.
+- **The box says which files are old copies (AI-905).** A box that starts again offers every file once
+  more, and only it knows which ones it had before: it marks them `fromBefore`, with their time. Such a
+  file never replaces a newer one here, in either folder. T3 remembers nothing for that, so it also
+  holds when T3 restarts in the middle of it.
+- **Only `~/private` has a memory rule besides**, for boxes from before the mark and for files T3 itself
+  puts on a running box. `~/artifacts` must not get one: a file there has the time it arrived here, so
+  it nearly always looks newer than the box's, and a file unpacked with an old date after the start
+  would be lost.
 - **No answer means "send it again".** When T3 stops or the thread dies, the connection closes, or T3's
   own port answers 500. A write that began is done first, and only then is it `ok`.
 - **The main thread decides about tokens**, and the thread remembers a good one for a minute, by its

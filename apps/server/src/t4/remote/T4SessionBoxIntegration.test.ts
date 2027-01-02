@@ -533,7 +533,7 @@ exit 0
           NodeFS.mkdirSync(NodePath.dirname(transcriptPath), { recursive: true });
           NodeFS.writeFileSync(
             transcriptPath,
-            `${JSON.stringify({ type: "PLANNER_RESPONSE", status: "RUNNING", model: "gemini-4-neon" })}\n`,
+            `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "RUNNING", model: "gemini-4-neon" })}\n`,
           );
           expect(yield* probeAntigravityPendingReply(mgr, runningBox, profileDir, "conv-1")).toBe(
             true,

@@ -113,6 +113,13 @@ export const isNewerOnMserv = (
   remoteMtimeMs: number,
 ): boolean => local.mtimeMs > remoteMtimeMs + MTIME_TOLERANCE_MS;
 
+/** Whether mserv's file stays when a box sends other content that may be an old copy. */
+export const staysOnMserv = (
+  local: { readonly mtimeMs: number },
+  sentMtimeMs: number | null | undefined,
+  mayBeOld: boolean | undefined,
+): boolean => mayBeOld === true && sentMtimeMs != null && isNewerOnMserv(local, sentMtimeMs);
+
 const isSameTime = (local: NodeFS.Stats, remoteMtimeMs: number): boolean =>
   Math.abs(local.mtimeMs - remoteMtimeMs) <= MTIME_TOLERANCE_MS;
 
@@ -469,12 +476,7 @@ export const writeHomeFile = (
         const { mtimeMs } = place.stat;
         return { ok: true, state: "same", path: place.path, size, mtimeMs };
       }
-      if (
-        opts?.keepNewer === true &&
-        opts.mtimeMs != null &&
-        place.kind === "file" &&
-        isNewerOnMserv(place.stat, opts.mtimeMs)
-      ) {
+      if (place.kind === "file" && staysOnMserv(place.stat, opts?.mtimeMs, opts?.keepNewer)) {
         const { size: keptSize, mtimeMs } = place.stat;
         return { ok: true, state: "kept", path: place.path, size: keptSize, mtimeMs };
       }

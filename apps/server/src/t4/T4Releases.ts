@@ -27,6 +27,7 @@ import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { userMessageText } from "./T4ThreadContext.ts";
 import { stateSinceOf } from "./rmBrief.ts";
+import { isScriptMessage } from "./t4Notes.ts";
 import { ago, hasBlockingRuntimeRequest, isRetired, isSnoozed, shortId } from "./T4Threads.ts";
 import { waitAtMost } from "./waitAtMost.ts";
 
@@ -565,6 +566,7 @@ export const latestUserWordFor = Effect.fn("t4.latestUserWordFor")(function* (
               (message) =>
                 message.role === "user" &&
                 message.createdBy === "user" &&
+                !isScriptMessage(message) &&
                 message.senderThreadId === undefined &&
                 message.linkedSender === undefined &&
                 message.scheduledTaskId === undefined &&

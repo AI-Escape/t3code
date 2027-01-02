@@ -10,7 +10,7 @@ import { SessionBoxFilesThread, type TokenRefusal } from "./SessionBoxFilesThrea
 import type { BoxFileRoute, SessionBoxFilesOptions } from "./sessionBoxFiles.ts";
 import { fileSyncBody, untilInTurn, untilTurnComes } from "./sessionBoxFiles.testkit.ts";
 import { inFileTurn, replaceFile, withCopySlot } from "./sessionBoxFileWrites.ts";
-import { boxFile } from "./SessionBoxMockAgent.testkit.ts";
+import { boxFile, withoutBytes } from "./SessionBoxMockAgent.testkit.ts";
 
 const HOUR_MS = 3_600_000;
 const NOW_MS = Date.parse("2026-12-29T12:00:00.000Z");
@@ -22,13 +22,18 @@ async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir" | "li
   const homeDir = NodePath.join(tmp, "home");
   const listDir = NodePath.join(tmp, "home-files");
   const logged: Array<string> = [];
+  const keptLines: Array<unknown> = [];
   const asked: Array<string> = [];
   let refusal: TokenRefusal = null;
   let onLog = (_message: string) => {};
-  const thread = new SessionBoxFilesThread({ ...options, homeDir, listDir }, (_level, message) => {
-    logged.push(message);
-    onLog(message);
-  });
+  const thread = new SessionBoxFilesThread(
+    { ...options, homeDir, listDir },
+    (_level, message, fields) => {
+      logged.push(message);
+      if (message.startsWith("t4 session box sent older files")) keptLines.push(fields);
+      onLog(message);
+    },
+  );
   let current: NodeWorkerThreads.Worker;
   const keepCurrent = (worker: NodeWorkerThreads.Worker) => {
     current = worker;
@@ -46,6 +51,7 @@ async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir" | "li
   return {
     thread,
     logged,
+    keptLines,
     asked,
     atHome,
     readHome: (path: string) => NodeFS.readFileSync(atHome(path), "utf8"),
@@ -208,6 +214,71 @@ describe("the thread that takes files from Session Boxes (AI-923)", () => {
     expect(
       ["plan.md", "placed.md", "own.md"].map((name) => box.readHome(`private/AI-1/${name}`)),
     ).toEqual(["newer on mserv", "newer on mserv", "older"]);
+  });
+
+  it("leaves a newer file when a box marks what it sends as from before its start, in both folders (AI-905)", async () => {
+    await using box = await startThread();
+    const areas = ["artifacts", "private"] as const;
+    // T3 heard of no start, as after a restart of its own while the box sends its files.
+    for (const area of areas) {
+      const at = (name: string) => box.atHome(`${area}/AI-1/${name}`);
+      NodeFS.mkdirSync(box.atHome(`${area}/AI-1`), { recursive: true });
+      for (const [name, atMs] of [
+        ["newer.txt", NOW_MS + HOUR_MS],
+        ["older.txt", NOW_MS - HOUR_MS],
+      ] as const) {
+        NodeFS.writeFileSync(at(name), "on mserv");
+        NodeFS.utimesSync(at(name), atMs / 1000, atMs / 1000);
+      }
+      const marked = (name: string) =>
+        boxFile(area, `AI-1/${name}`, "from before", { mtimeMs: NOW_MS, fromBefore: true });
+      const send = (...files: Parameters<typeof fileSyncBody>[1]) =>
+        box.post("file-sync", fileSyncBody("box-1", files));
+
+      const [newer, older] = [marked("newer.txt"), marked("older.txt")];
+      expect(await send(withoutBytes(newer), newer, withoutBytes(older), older)).toEqual(
+        answered("kept", "kept", "send", "ok"),
+      );
+      const { bytes, ...sent } = newer;
+      const single = await box.post(
+        area === "private" ? "private-sync" : "artifact-sync",
+        Buffer.from(
+          JSON.stringify({ ...sent, boxId: "box-1", contentB64: bytes.toString("base64") }),
+        ),
+      );
+      expect(single).toEqual({
+        status: 200,
+        body: JSON.stringify({ ok: true, path: at("newer.txt"), size: "on mserv".length }),
+      });
+      expect(box.readHome(`${area}/AI-1/newer.txt`)).toBe("on mserv");
+      expect(box.readHome(`${area}/AI-1/older.txt`)).toBe("from before");
+      // An artifact has the time it arrived here, a private file its own.
+      expect(NodeFS.statSync(at("older.txt")).mtimeMs === NOW_MS).toBe(area === "private");
+
+      const unpacked = boxFile(area, "AI-1/newer.txt", "unpacked", { mtimeMs: NOW_MS - HOUR_MS });
+      expect(await send(withoutBytes(unpacked), unpacked)).toEqual(answered("send", "ok"));
+      expect(box.readHome(`${area}/AI-1/newer.txt`)).toBe("unpacked");
+      // A box from before the mark sends no time for an artifact either.
+      expect(await send(boxFile(area, "AI-1/newer.txt", "older box"))).toEqual(answered("ok"));
+    }
+
+    // Only ~/private remembers the start: the first content of an artifact is no old copy by itself.
+    await box.thread.boxStarts("box-1", "its own");
+    const first = areas.map((area) =>
+      boxFile(area, "AI-1/newer.txt", "first content", { mtimeMs: NOW_MS - HOUR_MS }),
+    );
+    expect(await box.post("file-sync", fileSyncBody("box-1", first))).toEqual(
+      answered("ok", "kept"),
+    );
+
+    await box.thread.close();
+    expect(box.keptLines).toEqual([
+      {
+        boxId: "box-1",
+        count: 2,
+        names: ["~/artifacts/AI-1/newer.txt", "~/private/AI-1/newer.txt"],
+      },
+    ]);
   });
 
   it("asks about a good token once while it is remembered, and about a bad one every time", async () => {

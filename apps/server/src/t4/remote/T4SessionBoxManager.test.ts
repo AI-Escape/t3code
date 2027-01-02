@@ -14487,14 +14487,14 @@ if (id === "i-camel") {
         }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
         // One line for them all, after a minute or, as here, when T3 stops.
         expect(keptLines).toEqual(
-          disk === "new" ? [] : [{ boxId, count: 1, names: ["AI-895/plan.md"] }],
+          disk === "new" ? [] : [{ boxId, count: 1, names: ["~/private/AI-895/plan.md"] }],
         );
       }).pipe(
         Effect.provide(
           Logger.layer([
             Logger.make(({ message }) => {
               const [text, details] = Array.isArray(message) ? message : [message];
-              if (String(text).startsWith("t4 session box sent older ~/private files")) {
+              if (String(text).startsWith("t4 session box sent older files")) {
                 keptLines.push(details);
               }
             }),

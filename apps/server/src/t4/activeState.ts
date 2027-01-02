@@ -23,14 +23,19 @@ const dueMs = (wake: PendingWake) => Date.parse(wake.nextRunAt) || 0;
 export function nextWakes(
   pending: ReadonlyArray<PendingWake>,
   scope: ReadonlySet<string>,
-): ReadonlyArray<PendingWake> {
+): ReadonlyArray<Omit<PendingWake, "title">> {
   const next = new Map<string, PendingWake>();
   for (const wake of pending) {
     if (!scope.has(wake.threadId)) continue;
     const first = next.get(wake.threadId);
     if (first === undefined || dueMs(wake) < dueMs(first)) next.set(wake.threadId, wake);
   }
-  return Array.from(next.values(), (wake) => ({ ...wake, prompt: wakeNote(wake.prompt) }));
+  return Array.from(next.values(), ({ threadId, prompt, schedule, nextRunAt }) => ({
+    threadId,
+    prompt: wakeNote(prompt),
+    schedule,
+    nextRunAt,
+  }));
 }
 
 type ShippedRelease = Pick<T4ReleaseRow, "pr" | "state" | "ownerThreadId" | "updatedAt">;

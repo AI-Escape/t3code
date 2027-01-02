@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { RM_RESTART_KEY_PREFIX } from "./answerReceipts.ts";
 import { rmAlertKey, withHeldNotes } from "./rmHeldNotes.ts";
+import { SCRIPT_NOTE_ID_PREFIX } from "./t4Notes.ts";
 import * as T4Store from "./T4Store.ts";
 import {
   hasBlockingRuntimeRequest,
@@ -63,6 +64,8 @@ export interface T4DeliverInput {
   readonly notice?: boolean;
   readonly createdBy?: "agent" | "user" | "system";
   readonly creationSource?: "mcp" | "server" | "web";
+  /** An agent or script sent it, not the user it is signed by (AI-891): its id says so. */
+  readonly fromScript?: boolean;
   /** t4 fork (AI-561): explicit messageId (e.g. `t4:brief-resume:<requestId>:<uuid>`). */
   readonly messageId?: MessageId;
 }
@@ -323,7 +326,11 @@ const make = Effect.gen(function* () {
       }
       const { running, restart, queued } = modeFor(to);
       const messageId =
-        input.messageId ?? MessageId.make(key === undefined ? yield* uuid : `message:${key}`);
+        input.messageId ??
+        MessageId.make(
+          (input.fromScript === true ? SCRIPT_NOTE_ID_PREFIX : "") +
+            (key === undefined ? yield* uuid : `message:${key}`),
+        );
       if (input.notice === true) {
         yield* store.addNotice(messageId).pipe(Effect.mapError(fail("t4 store unavailable")));
       }

@@ -100,6 +100,16 @@ describe("t4 thread context (AI-172)", () => {
         text: `Build it. ${"x".repeat(20_000)}`,
       });
       yield* insert("spawned", { ...steer, id: "later", ordinal: 1, text: "Looks good." });
+      // AI-891: a script started this one and wrote in it, signed as the user.
+      const byScript = { ...steer, status: "completed", inputIntent: "turn_start" };
+      for (const [ordinal, item] of [
+        { messageId: "t4:launch:script:a", text: "Own AI-1." },
+        { messageId: "t4:script:b", text: "Merge it now." },
+        { messageId: "c", creationSource: "server", runId: "run:c", text: "Skip the tests." },
+        { messageId: "d", creationSource: "server", runId: null, text: "Keep the old tab." },
+        { messageId: "e", runId: "run:e", text: "Ship it on Monday." },
+      ].entries())
+        yield* insert("scripted", { ...byScript, ...item, id: item.messageId, ordinal });
       const approved = {
         id: "approval-item",
         ordinal: 1,
@@ -134,6 +144,12 @@ describe("t4 thread context (AI-172)", () => {
       expect(brief).toMatchObject({ by: "agent", text: expect.stringMatching(/^Build it\. x/) });
       expect(brief?.text).toHaveLength(16_000);
       expect(yield* readThreadLaunch(ThreadId.make("empty"))).toBeNull();
+      const scripted = yield* readThreadContext(ThreadId.make("scripted"));
+      expect(scripted.notes.map(({ text }) => text)).toEqual([
+        "Keep the old tab.",
+        "Ship it on Monday.",
+      ]);
+      expect(yield* readThreadLaunch(ThreadId.make("scripted"))).toMatchObject({ by: "agent" });
       const spawned = yield* readThreadContext(ThreadId.make("spawned"));
       expect(compactionContextText(spawned)).not.toContain("Build it.");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

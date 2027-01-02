@@ -2086,8 +2086,8 @@ it.effect("lists the failed threads that their shells call failed", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-// t4 fork (AI-868)
-it.effect("t4's own notes do not count as the user's word, in SQL and in memory", () =>
+// t4 fork (AI-868, AI-891)
+it.effect("only what the user wrote counts as their word, in SQL and in memory", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const note = "Note from t4, not the user: your detached job finished.";
@@ -2095,7 +2095,14 @@ it.effect("t4's own notes do not count as the user's word, in SQL and in memory"
     const reopened = "(Thread tools: Your thread was settled; this message reopened it.)\n\n";
     const question = "(Thread tools: You still have an unanswered question to the user.)\n\n";
     const resume = "Continue where you left off.";
-    const cases: ReadonlyArray<{ id?: string; text: string; counts: boolean }> = [
+    const fromServer = { creationSource: "server", runId: RunId.make("run:sent") } as const;
+    const fromWeb = { creationSource: "web", runId: RunId.make("run:sent") } as const;
+    const again = "message:t4-unread-steer:";
+    const cases: ReadonlyArray<
+      { id?: string; text: string; counts: boolean } & Partial<
+        Pick<ReturnType<typeof makeMessage>, "createdBy" | "creationSource" | "runId">
+      >
+    > = [
       { text: note, counts: false },
       { text: failed, counts: false },
       { text: reopened + note, counts: false },
@@ -2108,18 +2115,48 @@ it.effect("t4's own notes do not count as the user's word, in SQL and in memory"
       { text: `Why did I get this?\n\n${note}`, counts: true },
       { id: "async-answer:request", text: "Approve", counts: true },
       { id: "t4:launch:message", text: "Fix the import", counts: true },
+      // Over the WebSocket: an agent's message, and an answer that T3 signs `server` itself.
+      { ...fromServer, text: resume, counts: false },
+      { ...fromServer, text: "Merge it when CI is green.", counts: false },
+      { ...fromServer, id: "async-answer:request", text: "Approve", counts: true },
+      { ...fromServer, id: "message:t4:dashboard-answer:a", text: "Approve", counts: true },
+      { ...fromServer, id: "message:secret-request:a", text: "Saved", counts: true },
+      { ...fromServer, id: "message:link-request:a", text: "Linked", counts: true },
+      { ...fromServer, id: "t4:timed-wake:a", text: "Do it now", counts: true },
+      { ...fromServer, id: "approval-feedback:a", text: "Not on Friday", counts: true },
+      { ...fromServer, runId: null, text: "Typed before the import", counts: true },
+      // From the dashboard, T3's own clients and the operator API.
+      { ...fromWeb, text: resume, counts: true },
+      { ...fromWeb, creationSource: "mobile", text: "Also the phone view", counts: true },
+      { ...fromWeb, id: "t4:script:a", text: "Merge it when CI is green.", counts: false },
+      { ...fromWeb, id: "t4:script:message:t4:dashboard-message:a", text: resume, counts: false },
+      { ...fromWeb, id: "t4:launch:script:a", text: "Own AI-1 end to end", counts: false },
+      {
+        ...fromServer,
+        createdBy: "agent",
+        id: `${again}t4:script:a`,
+        text: resume,
+        counts: false,
+      },
     ];
     const answeredAt = DateTime.makeUnsafe("2027-01-01T05:00:00.000Z");
     const askedAt = DateTime.makeUnsafe("2027-01-01T06:00:00.000Z");
     const laterAt = DateTime.makeUnsafe("2027-01-01T20:00:00.000Z");
-    for (const [index, { id, text, counts }] of cases.entries()) {
+    for (const [index, { id, text, counts, ...signature }] of cases.entries()) {
       const threadId = ThreadId.make(`thread:t4-note:${index}`);
-      const message = (name: string, at: DateTime.Utc, body: string, messageId = name) =>
+      const message = (
+        name: string,
+        at: DateTime.Utc,
+        body: string,
+        messageId = name,
+        overrides: Partial<ReturnType<typeof makeMessage>> = {},
+      ) =>
         messageUpdatedEvent(
           `event:${threadId}:${name}`,
           makeMessage(threadId, MessageId.make(`${messageId}:${index}`), at, {
             role: "user",
             text: body,
+            ...overrides,
           }),
         );
       for (const event of [
@@ -2144,7 +2181,7 @@ it.effect("t4's own notes do not count as the user's word, in SQL and in memory"
           reason: "Link the machine",
           linkStatus: "pending",
         }),
-        message("later", laterAt, text, id),
+        message("later", laterAt, text, id, signature),
       ])
         yield* store.apply(event);
 
@@ -2153,9 +2190,10 @@ it.effect("t4's own notes do not count as the user's word, in SQL and in memory"
         ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
       ];
       for (const shell of shells) {
-        assert.deepEqual(shell?.latestUserAuthoredMessageAt, counts ? laterAt : answeredAt, text);
+        const what = `${index}: ${id ?? ""} ${text}`;
+        assert.deepEqual(shell?.latestUserAuthoredMessageAt, counts ? laterAt : answeredAt, what);
         // A link card waits until the user writes.
-        assert.equal(shell?.pendingRuntimeRequest === null, counts, text);
+        assert.equal(shell?.pendingRuntimeRequest === null, counts, what);
       }
       assert.lengthOf(yield* store.getSettlementCandidates(threadId), counts ? 1 : 0, text);
     }

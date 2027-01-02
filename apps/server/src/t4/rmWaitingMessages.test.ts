@@ -49,6 +49,7 @@ const read = (first: Waiting, ...behind: ReadonlyArray<Waiting>) => {
 };
 
 describe("what a release manager reads together", () => {
+  const { message: sent } = waiting(1);
   it.each([
     ["sent with it", `${LINE}ship #7`, "ship #7"],
     [
@@ -58,8 +59,8 @@ describe("what a release manager reads together", () => {
     ],
     [
       "behind the note that Stop dropped it",
-      withUnreadNote({ createdBy: "agent", text: `${LINE}ship #7` }),
-      withUnreadNote({ createdBy: "agent", text: "ship #7" }),
+      withUnreadNote({ ...sent, text: `${LINE}ship #7` }),
+      withUnreadNote({ ...sent, text: "ship #7" }),
     ],
     ["that it quotes", `It read:\n${LINE}Why?`, `It read:\n${LINE}Why?`],
     ["that it never had", "ship #7", "ship #7"],
@@ -110,10 +111,11 @@ describe("what a release manager reads together", () => {
       waiting(3),
       waiting(4, { createdBy: "user" }),
       waiting(5, { createdBy: "user", scheduledTaskId: "task:1" }),
+      waiting(6, { createdBy: "user", id: "t4:script:6" }, { userMessageId: "t4:script:6" }),
     ];
     const runs = line.map(({ run }) => run);
     const messages = line.map(({ message }) => message);
-    expect(usersWordsFirst(runs, messages).map((run) => run.ordinal)).toEqual([2, 4, 1, 3, 5]);
+    expect(usersWordsFirst(runs, messages).map((run) => run.ordinal)).toEqual([2, 4, 1, 3, 5, 6]);
     expect(usersWordQueuePosition({ runs, messages })).toBe(5);
     expect(usersWordQueuePosition({ runs: [runs[0]!], messages })).toBe(1);
   });

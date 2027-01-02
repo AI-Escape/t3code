@@ -63,12 +63,8 @@ type Shell = Pick<
 
 export interface WakeInputs {
   readonly shell: Shell;
-  readonly scheduled: ReadonlyArray<{
-    readonly threadId: string | null;
-    readonly enabled: boolean;
-    readonly nextRunAt: unknown;
-    readonly title: string;
-  }>;
+  /** This thread's own, still to run. */
+  readonly scheduled: ReadonlyArray<Pick<ScheduledTasks.PendingWake, "title">>;
   readonly legacyWakes: number;
   readonly childTasks: ReadonlyArray<
     Pick<OrchestrationV2Subagent, "origin" | "status" | "title" | "id" | "completionWake">
@@ -109,11 +105,7 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
   if (shell.pendingRuntimeRequest !== null) {
     sources.push({ kind: "card", detail: shell.pendingRuntimeRequest.kind });
   }
-  for (const task of input.scheduled) {
-    if (task.threadId === id && task.enabled && task.nextRunAt != null) {
-      sources.push({ kind: "wake", detail: clip(task.title) });
-    }
-  }
+  for (const task of input.scheduled) sources.push({ kind: "wake", detail: clip(task.title) });
   if (input.legacyWakes > 0)
     sources.push({ kind: "wake", detail: `${input.legacyWakes} t4 wake(s)` });
   for (const link of shell.pullRequests ?? []) {
@@ -188,8 +180,7 @@ export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId
   const scheduledService = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
   const scheduled =
     scheduledService._tag === "Some"
-      ? (yield* scheduledService.value.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] }))))
-          .tasks
+      ? yield* scheduledService.value.pendingWakes(threadId).pipe(Effect.orElseSucceed(() => []))
       : [];
   const runWatch = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
   const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);

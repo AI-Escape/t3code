@@ -294,6 +294,8 @@ describe("who waits in the line after a usage limit", () => {
       { ...byUser, scheduledTaskId: ScheduledTaskId.make("s"), timerDueAt: "x" },
     ],
     ["t4's own note", true, { ...byUser, text: "Note from t4, not the user: the job finished." }],
+    ["a script's note", true, { ...byUser, messageId: MessageId.make("t4:script:1") }],
+    ["an agent over the WebSocket", true, { ...byUser, creationSource: "server" }],
     ["what the user types", false, byUser],
     ["a card's answer", false, { ...byAgent, messageId: MessageId.make("async-answer:1") }],
     ["Run now", false, { ...byUser, scheduledTaskId: ScheduledTaskId.make("s") }],
