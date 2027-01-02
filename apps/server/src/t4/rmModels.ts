@@ -70,6 +70,8 @@ export interface RmModels {
   readonly returning: { readonly model: RmModel; readonly at: number } | null;
   /** Why no model of a provider can run, by its instance: one that is off may list none at all. */
   readonly offProviders: ReadonlyMap<string, string>;
+  /** The providers T3 has yet to check, and how their model ids begin: they may list none so far. */
+  readonly unchecked: ReadonlyMap<string, string>;
 }
 
 /** `opus` and `5.6` of `claude-opus-5-6`. */
@@ -216,10 +218,22 @@ const usedUpUntil = (provider: ServerProvider, model: string, now: number): numb
   }
 };
 
-const offReason = (provider: ServerProvider, enabledForProject: boolean): string | null => {
+/**
+ * Whether this is the placeholder T3 holds until the first check. One that is missing reports an
+ * error, and Codex that was never set up is signed out. The registry can put a saved sign-in on it.
+ */
+const isPlaceholder = ({ installed, status, auth }: ServerProvider): boolean =>
+  !installed && status === "warning" && auth.status !== "unauthenticated";
+
+const offReason = (
+  provider: ServerProvider,
+  enabledForProject: boolean,
+  isChecked: boolean,
+): string | null => {
   const label = providerLabel(provider.driver);
   if (!provider.enabled || provider.status === "disabled") return `${label} is turned off`;
   if (!enabledForProject) return `${label} is turned off for this project`;
+  if (!isChecked) return null;
   if (!provider.installed || !isProviderAvailable(provider)) return `${label} is not installed`;
   return provider.auth.status === "unauthenticated" ? `${label} is signed out` : null;
 };
@@ -264,7 +278,13 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
   const now = yield* Clock.currentTimeMillis;
   const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   if (Option.isNone(registry)) {
-    return { all: [], offered: [], returning: null, offProviders: new Map() } as RmModels;
+    return {
+      all: [],
+      offered: [],
+      returning: null,
+      offProviders: new Map(),
+      unchecked: new Map(),
+    } as RmModels;
   }
   const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const settings = Option.isNone(settingsService)
@@ -281,6 +301,7 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
 
   const all: Array<RmModel> = [];
   const offProviders = new Map<string, string>();
+  const unchecked = new Map<string, string>();
   for (const reported of yield* registry.value.getProviders) {
     const prefix = DRIVER_PREFIXES[reported.driver];
     if (prefix === undefined) continue;
@@ -297,8 +318,10 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
             input.projectId,
             reported.instanceId,
           );
-    const why = offReason(provider, enabledForProject);
+    const isChecked = !isPlaceholder(reported);
+    const why = offReason(provider, enabledForProject, isChecked);
     if (why !== null) offProviders.set(provider.instanceId, why);
+    else if (!isChecked) unchecked.set(provider.instanceId, prefix);
     for (const model of provider.models) {
       // Antigravity also resells Claude models, without the quota of the Claude accounts.
       if (
@@ -322,6 +345,7 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
           ? undefined
           : [{ id: descriptor.id, value: effort }];
       const options = preset?.options ?? derived;
+      const capacity = capacityOf({ provider, model: model.slug, now, env });
       all.push({
         selection: {
           instanceId: ProviderInstanceId.make(provider.instanceId),
@@ -335,7 +359,10 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
         capacity:
           why !== null
             ? { state: "off", why }
-            : capacityOf({ provider, model: model.slug, now, env }),
+            : // Quota left does not tell whether it can run.
+              !isChecked && capacity.state === "free"
+              ? { state: "unknown" }
+              : capacity,
       });
     }
   }
@@ -356,5 +383,6 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
     offered: listed.filter((model) => model.capacity.state === "free"),
     returning: returning ?? null,
     offProviders,
+    unchecked,
   } as RmModels;
 });

@@ -316,6 +316,13 @@ const blockOf = (
     : { state: "used-up", until: entry.until };
 };
 
+/** Whether T3 has yet to check a provider of `model`. */
+const isUnchecked = (
+  models: RmModels,
+  { instanceId, model }: { readonly instanceId?: string; readonly model: string },
+): boolean =>
+  [...models.unchecked].some(([id, prefix]) => id === instanceId || model.startsWith(prefix));
+
 /** The roles as `T4Roles` saves them. */
 interface SavedRoles<E, R> {
   readonly read: (roleId: string) => Effect.Effect<RoleWithModel | undefined, E, R>;
@@ -400,9 +407,10 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
       ? { ...read, [current.model]: { until, at: now, runId: stoppedRunId } }
       : read;
 
+  const fallbacks = role.fallbacks ?? (yield* allRolesFallbacks);
   const order = [
     own,
-    ...(role.fallbacks ?? (yield* allRolesFallbacks)).flatMap(({ model, effort }) => {
+    ...fallbacks.flatMap(({ model, effort }) => {
       const entry = model === own.model ? undefined : entryOf(models, model);
       const selection = entry === undefined ? null : withEffort(entry, effort);
       return selection === null ? [] : [selection];
@@ -434,7 +442,11 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
 
   const target = order.find((selection) => blockOf(models, usedUp, selection) === null);
   const isThere = target !== undefined && isSame(target, current);
-  if (target === undefined || (isThere && resume === null)) return yield* save(current);
+  // For about a minute after T3 starts, nothing tells which of them can run.
+  const isTooEarly = [own, current, ...fallbacks].some((entry) => isUnchecked(models, entry));
+  if (isTooEarly || target === undefined || (isThere && resume === null)) {
+    return yield* save(current);
+  }
   const isHeld =
     !role.enabled ||
     isRetired(thread) ||

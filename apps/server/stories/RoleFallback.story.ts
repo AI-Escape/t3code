@@ -53,7 +53,22 @@ const NEON = selection("antigravity", "gemini-4-neon", "thought_level");
 const FALLBACKS = [OPUS, NEON].map(({ model }) => ({ model, effort: "high" }));
 
 /** What T3 reads about a model: room, nothing at all, off, or used up until then (null: unknown). */
-type Reading = "free" | "unknown" | "off" | { readonly until: number | null };
+type Reading =
+  | "free"
+  | "unknown"
+  | "off"
+  | "missing"
+  | "signed-out"
+  | "unchecked"
+  | { readonly until: number | null };
+
+const HEALTHY = { installed: true, status: "ready", auth: { status: "authenticated" } };
+const UNHEALTHY: Readonly<Record<string, Partial<ServerProvider>>> = {
+  missing: { installed: false, status: "error", auth: { status: "unknown" } },
+  "signed-out": { status: "error", auth: { status: "unauthenticated" } },
+  // The placeholder that T3 holds until the first check.
+  unchecked: { installed: false, status: "warning", auth: { status: "unknown" } },
+};
 
 const providerOf = (
   { instanceId, model, options }: ReturnType<typeof selection>,
@@ -65,12 +80,11 @@ const providerOf = (
     instanceId,
     driver: instanceId,
     enabled: reading !== "off",
-    installed: true,
-    status: "ready",
-    auth: { status: "authenticated" },
-    // A provider that is off lists none.
+    ...HEALTHY,
+    ...(typeof reading === "string" ? UNHEALTHY[reading] : {}),
+    // A provider that is off lists none, and neither does an unchecked one that has no catalog.
     models:
-      reading === "off"
+      reading === "off" || (reading === "unchecked" && instanceId !== "claudeAgent")
         ? []
         : [
             {
@@ -90,7 +104,7 @@ const providerOf = (
     usageLimits: {
       checkedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
       windows:
-        reading === "unknown" || reading === "off"
+        typeof reading === "string" && reading !== "free"
           ? []
           : [
               {
@@ -779,6 +793,83 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
         reads(SOL, "free"),
         pass(1),
         runsOn(SOL),
+      ),
+    ),
+  );
+
+  it.effect(
+    "stays on its own model until T3 has checked it, and leaves it when it is missing",
+    () =>
+      withRole("rf-unchecked", {}, ({ thread, story, reads, look, pass, runsOn }) =>
+        story(
+          Story.when(Thread.create(thread)),
+          reads(SOL, "unchecked"),
+          look,
+          runsOn(SOL),
+          reads(SOL, "free"),
+          pass(1),
+          runsOn(SOL),
+          reads(SOL, "missing"),
+          pass(1),
+          runsOn(OPUS),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    { on: OPUS, list: [OPUS, NEON] },
+    { on: NEON, list: [NEON, OPUS] },
+  ])("stays on its fallback $on.model through a restart", ({ on, list }) =>
+    withRole(
+      `rf-restart-${on.instanceId}`,
+      { config: { fallbacks: list.map(({ model }) => ({ model, effort: "high" })) } },
+      ({ thread, story, reads, look, pass, runsOn, status }) => {
+        const isAway = (reason: string, until: string | null) =>
+          status((fallback) => assert.deepEqual(fallback, { model: on, own: SOL, reason, until }));
+        return story(
+          Story.when(Thread.create(thread)),
+          reads(SOL, "signed-out"),
+          look,
+          runsOn(on),
+          // One provider is checked before the other, in either order.
+          reads(SOL, "unchecked"),
+          pass(1),
+          runsOn(on),
+          reads(on, "unchecked"),
+          pass(1),
+          runsOn(on),
+          isAway("off", null),
+          reads(SOL, "signed-out"),
+          pass(1),
+          runsOn(on),
+
+          // What was used up before the restart still is when its quota can't be read after it.
+          reads(on, "free"),
+          reads(SOL, { until: START + 5 * HOUR }),
+          pass(1),
+          ...[SOL, on].map((model) => reads(model, "unchecked")),
+          pass(1),
+          reads(SOL, "unknown"),
+          reads(on, "free"),
+          pass(1),
+          runsOn(on),
+          isAway("used-up", "2027-01-04T22:00:00.000Z"),
+        );
+      },
+    ),
+  );
+
+  it.effect("waits for the check of a fallback before it leaves a used-up model", () =>
+    withRole("rf-unchecked-fallback", {}, ({ thread, story, reads, look, pass, runsOn }) =>
+      story(
+        Story.when(Thread.create(thread)),
+        reads(SOL, { until: START + 5 * HOUR }),
+        reads(OPUS, "unchecked"),
+        look,
+        runsOn(SOL),
+        reads(OPUS, "free"),
+        pass(1),
+        runsOn(OPUS),
       ),
     ),
   );
