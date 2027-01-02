@@ -517,6 +517,33 @@ A stop waits for every open request, so a wait inside `Effect.uninterruptible` h
 keep only the write that must finish in there, never the wait for a box, a lock or a turn before it.
 Each stop adds one line with the time per step to `<userdata>/logs/stop-times.log`.
 
+## A session that a restart cut during its setup (AI-959)
+
+A restart cancelled every run whose workspace was still being set up. Nobody was told, a helper's parent
+got a cancelled task, and a schedule lost its run. Now the run stays `preparing` and the next start sets
+it up again. Upstream does this for the steps of its workflows only.
+
+- **Recovery decides, not the setup.** When the server stops, the setup is interrupted like any other work.
+  It used to record that as a failure, which would undo what recovery had just kept, so
+  `ThreadLaunchService` leaves a setup that the stop itself cut alone.
+- **A setup is reserved by its run.** The start, and the caller who repeats a launch or a delegation under
+  its own key, can ask for the same run at once. By command id, each of them would set it up. Every attempt
+  still writes under ids of its own, because an earlier attempt's ids only replay what it did.
+- **The setup starts only once the server accepts commands.** Before that, an update can still go back to
+  the old version, which would then run beside a setup that the new one started.
+- **Three cuts are the limit**, as for a prompt that is sent again: a setup that brings the server down
+  would do so forever. The run then is `interrupted`, not `cancelled`. Only that offers Retry, and the next
+  message after a cancelled one would start in the project's main checkout.
+- **An empty box is ended before the next setup.** The cut setup had its box, which would run on and keep
+  the folder name, so the session would get a second machine and a `-2` folder. If it cannot be ended, the
+  setup fails: Retry and the sweep for failed setups (AI-766) end boxes by the same rule.
+- **A recorded worktree is used again only when it is there.** A clean stop removes it, and the write that
+  clears its path can be lost with the server.
+- **A new session's first message is sent again even after a crash.** Upstream holds it unless the stop was
+  planned and under five minutes ago. This server runs unattended, an agent's prompt is already sent again
+  after a crash, and nothing tells the user that the new session waits for a click. Later messages of a user
+  stay held, because they may no longer fit after what the crash cut.
+
 ## Idle stop of a Session Box (AI-839)
 
 T3 stops a box 10 minutes after its thread goes quiet, and sees only the processes it started. So it

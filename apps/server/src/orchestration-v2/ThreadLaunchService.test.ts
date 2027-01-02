@@ -6,6 +6,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -13,20 +15,26 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ServerConfig from "../config.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import type * as ServerSettings from "../serverSettings.ts";
+import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -37,7 +45,10 @@ import {
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -59,10 +70,18 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 
 interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
+  /** Where the checkouts go. Default: a folder that is deleted with the server. */
+  readonly worktreesDirectory?: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly databaseLayer?: NonNullable<
+    Parameters<typeof McpToolkitSupport.makeMcpTestBaseLayer>[0]
+  >["databaseLayer"];
+  readonly adapter?: ProviderAdapter.ProviderAdapter["Service"];
+  /** Runs before Git makes a checkout. */
+  readonly beforeCheckout?: Effect.Effect<void>;
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -88,7 +107,8 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     prefix: "t3-launch-test-",
     name: "thread-launch",
     baseDir: options.workspaceRoot,
-    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter]),
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([options.adapter ?? codexAdapter]),
+    ...(options.databaseLayer === undefined ? {} : { databaseLayer: options.databaseLayer }),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -119,6 +139,25 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
           generateThreadTitle: () => Effect.succeed({ title: "Generated title" }),
           generateBranchName:
             options.generateBranchName ?? (() => Effect.succeed({ branch: "generated-branch" })),
+        }),
+      ),
+    ),
+    Layer.effect(
+      GitWorkflow.GitWorkflowService,
+      Effect.map(GitWorkflow.GitWorkflowService, (service) =>
+        GitWorkflow.GitWorkflowService.of({
+          ...service,
+          createWorktree: (input, checkout) =>
+            (options.beforeCheckout ?? Effect.void).pipe(
+              Effect.andThen(
+                service.createWorktree(input, {
+                  ...checkout,
+                  ...(options.worktreesDirectory === undefined
+                    ? {}
+                    : { worktreesDirectory: options.worktreesDirectory }),
+                }),
+              ),
+            ),
         }),
       ),
     ),
@@ -225,7 +264,8 @@ const preparationSettled = (threadId: ThreadId) =>
     if (
       initialStatus === "starting" ||
       initialStatus === "failed" ||
-      initialStatus === "cancelled"
+      initialStatus === "cancelled" ||
+      initialStatus === "interrupted"
     ) {
       return initial;
     }
@@ -233,7 +273,12 @@ const preparationSettled = (threadId: ThreadId) =>
       Stream.filter((stored) => {
         if (stored.event.type !== "run.updated") return false;
         const status = stored.event.payload.status;
-        return status === "starting" || status === "failed" || status === "cancelled";
+        return (
+          status === "starting" ||
+          status === "failed" ||
+          status === "cancelled" ||
+          status === "interrupted"
+        );
       }),
       Stream.take(1),
       Stream.runDrain,
@@ -865,6 +910,476 @@ it.live(
             assert.lengthOf(createdFolder?.repositories ?? [], count - 1);
           }).pipe(Effect.provide(fixture.layer));
         }).pipe(Effect.provide(layerTaskFolders));
+      }),
+    ),
+);
+
+/** Servers that run one after the other on one database, as a restart leaves them. */
+const withRestarts = <A, E>(
+  prefix: string,
+  run: (ctx: {
+    readonly repo: string;
+    readonly git: GitVcsDriver.GitVcsDriver["Service"];
+    readonly turns: Array<McpToolkitSupport.ScriptedStartedTurn>;
+    readonly startServer: (
+      options?: Omit<LaunchFixtureOptions, "workspaceRoot"> & {
+        readonly sessionBoxes?: T4SessionBoxManager.T4SessionBoxManager["Service"];
+      },
+    ) => Effect.Effect<
+      {
+        readonly setupCalls: ReadonlyArray<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput>;
+        readonly use: <B, F>(effect: Effect.Effect<B, F, LaunchServer>) => Effect.Effect<B, F>;
+        readonly close: Effect.Effect<void>;
+      },
+      never,
+      Scope.Scope
+    >;
+  }) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>,
+) =>
+  withGitRepo(prefix, ({ tmp, repo, git }) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const databaseLayer = SqlitePersistence.layerFromPath(path.join(tmp, "state.sqlite")).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      // Migrate the file first, as an existing install's database already is.
+      yield* Effect.provide(Effect.void, databaseLayer);
+      const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+        instanceId: modelSelection.instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        model: modelSelection.model,
+        cwd: repo,
+        capabilities: CodexProviderCapabilities,
+        turns,
+      });
+      return yield* run({
+        repo,
+        git,
+        turns,
+        startServer: ({ sessionBoxes, ...options } = {}) =>
+          Effect.gen(function* () {
+            const scope = yield* Scope.make();
+            yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+            const fixture = makeLaunchFixture({
+              workspaceRoot: repo,
+              worktreesDirectory: path.join(tmp, "worktrees"),
+              databaseLayer,
+              adapter,
+              ...options,
+            });
+            const context = yield* Layer.buildWithScope(Layer.fresh(fixture.layer), scope).pipe(
+              Effect.orDie,
+            );
+            return {
+              setupCalls: fixture.setupCalls,
+              use: (effect) =>
+                (sessionBoxes === undefined
+                  ? effect
+                  : Effect.provideService(
+                      effect,
+                      T4SessionBoxManager.T4SessionBoxManager,
+                      sessionBoxes,
+                    )
+                ).pipe(Effect.provideContext(context)),
+              close: Scope.close(scope, Exit.void),
+            };
+          }),
+      });
+    }).pipe(Effect.scoped),
+  );
+
+type LaunchServer = Layer.Success<ReturnType<typeof makeLaunchFixture>["layer"]>;
+
+/** What the server does with the runs its recovery kept, once it accepts commands. */
+const recoverAndPrepare = Effect.gen(function* () {
+  const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+  const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const { preparingRuns } = yield* recovery.recover;
+  for (const { threadId, runId } of preparingRuns) {
+    yield* launches.prepareRun({
+      commandId: CommandId.make(`command:restart:${runId}`),
+      threadId,
+      runId,
+    });
+  }
+  return preparingRuns;
+});
+
+const hold = Effect.gen(function* () {
+  const entered = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  return {
+    entered: Deferred.await(entered),
+    release: Deferred.succeed(release, undefined),
+    wait: Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+  };
+});
+
+const noScript = { status: "no-script" as const };
+
+it.live.each([
+  { createdBy: "user", cut: "stop" },
+  { createdBy: "agent", cut: "stop" },
+  { createdBy: "user", cut: "crash" },
+  { createdBy: "agent", cut: "crash before the checkout" },
+  { createdBy: "user", cut: "crash, and the worktree is gone" },
+  { createdBy: "user", cut: "stop, while the setup ends" },
+] as const)("a setup for a $createdBy that a restart cuts is done once more: $cut", (scenario) =>
+  withRestarts("launch-restart-", ({ repo, git, turns, startServer }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cut = yield* hold;
+      const beforeCheckout = scenario.cut === "crash before the checkout";
+      const first = yield* startServer(
+        beforeCheckout
+          ? { beforeCheckout: cut.wait }
+          : { runSetup: () => cut.wait.pipe(Effect.as(noScript)) },
+      );
+      const request = {
+        ...launchInput({
+          command: "command:launch:cut",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main", branch: "feature/cut" },
+        }),
+        createdBy: scenario.createdBy,
+        creationSource: scenario.createdBy === "agent" ? "mcp" : "web",
+      } as const;
+      const threads = ThreadManagement.ThreadManagementService;
+      const threadId = yield* first.use(
+        Effect.gen(function* () {
+          const { threadId } = yield* (yield* ThreadLaunch.ThreadLaunchService).launch(request);
+          yield* cut.entered;
+          const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+          const { thread } = yield* (yield* threads).getThreadProjection(threadId);
+          assert.equal(thread.worktreePath === null, beforeCheckout);
+          if (scenario.cut.startsWith("stop")) yield* recovery.reconcile("shutdown");
+          if (scenario.cut === "stop, while the setup ends") {
+            yield* cut.release;
+            yield* preparationSettled(threadId);
+          }
+          if (scenario.cut === "crash, and the worktree is gone") {
+            yield* git.removeWorktree({ cwd: repo, path: thread.worktreePath!, force: true });
+          }
+          return threadId;
+        }),
+      );
+      // A crashed server wrote nothing more, so that one just stays open and idle.
+      if (scenario.cut.startsWith("stop")) yield* first.close;
+
+      const again = yield* hold;
+      const second = yield* startServer({
+        runSetup: () => again.wait.pipe(Effect.as(noScript)),
+      });
+      const settled = yield* second.use(
+        Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const before = yield* (yield* threads).getThreadProjection(threadId);
+          const kept = yield* recoverAndPrepare;
+          const after = yield* (yield* threads).getThreadProjection(threadId);
+          if (scenario.cut === "stop, while the setup ends") {
+            assert.deepEqual(kept, []);
+            assert.equal(after.runs[0]?.status, "starting");
+            return after;
+          }
+          assert.deepEqual(kept, [{ threadId, runId: before.runs[0]!.id }]);
+          for (const { runs, turnItems } of [before, after]) {
+            assert.deepEqual(
+              runs.map((run) => run.status),
+              ["preparing"],
+            );
+            assert.deepEqual(
+              turnItems.filter(
+                ({ type, status }) =>
+                  type === "system_notice" ||
+                  type === "run_interrupt_result" ||
+                  status === "cancelled",
+              ),
+              [],
+            );
+          }
+          // The caller asks again under its own key while the setup runs.
+          const repeated = yield* launches.launch(request);
+          assert.equal(repeated.threadId, threadId);
+          yield* again.entered;
+          yield* launches.launch(request);
+          yield* again.release;
+          return yield* preparationSettled(threadId);
+        }),
+      );
+      assert.deepEqual(
+        settled.runs.map((run) => run.status),
+        ["starting"],
+      );
+      assert.equal(second.setupCalls.length, scenario.cut === "stop, while the setup ends" ? 0 : 1);
+      assert.equal(settled.thread.branch, "feature/cut");
+      assert.isTrue(yield* fs.exists(settled.thread.worktreePath!));
+      const { stdout } = yield* git.execute({
+        operation: "launch-test",
+        cwd: repo,
+        args: ["worktree", "list", "--porcelain"],
+      });
+      assert.equal(stdout.split("\n").filter((line) => line.startsWith("worktree ")).length, 2);
+      yield* second.use(
+        Effect.gen(function* () {
+          yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+        }),
+      );
+      assert.deepEqual(
+        turns.map(({ turn }) => turn.threadId),
+        [threadId],
+      );
+    }),
+  ),
+);
+
+it.live("a helper whose setup a restart cuts still gives its parent a result", () =>
+  withRestarts("launch-restart-helper-", ({ repo, turns, startServer }) =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread:restart-parent");
+      const delegate = Effect.fn("launchTest.delegate")(function* (parentRunId: RunId) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+        const parentRun = parent.runs.find((run) => run.id === parentRunId)!;
+        const commandId = CommandId.make("command:restart-delegate");
+        const { storedEvents } = yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId,
+          parentThreadId,
+          parentRunId,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Review the change",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const created = storedEvents.find(({ event }) => event.type === "run.created")!.event;
+        if (created.type !== "run.created") return assert.fail("no run was created");
+        yield* (yield* ThreadLaunch.ThreadLaunchService).prepareRun({
+          commandId,
+          threadId: created.threadId,
+          runId: created.payload.id,
+        });
+        return { threadId: created.threadId, runId: created.payload.id };
+      });
+      const task = Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+      });
+
+      const cut = yield* hold;
+      const first = yield* startServer({ runSetup: () => cut.wait.pipe(Effect.as(noScript)) });
+      const { parentRunId, child } = yield* first.use(
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          yield* threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("command:restart-parent"),
+            threadId: parentThreadId,
+            projectId,
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: repo,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:restart-parent:message"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:restart-parent"),
+            text: "Have it reviewed",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+          const parentRunId = (yield* threads.getThreadProjection(parentThreadId)).runs[0]!.id;
+          const child = yield* delegate(parentRunId);
+          yield* cut.entered;
+          yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(
+            "shutdown",
+          );
+          return { parentRunId, child };
+        }),
+      );
+      yield* first.close;
+      turns.splice(0);
+
+      const second = yield* startServer();
+      yield* second.use(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          assert.deepEqual(yield* recoverAndPrepare, [child]);
+          yield* orchestrator.recoverDelegatedTasks;
+          assert.include(yield* task, { status: "running", result: null });
+          assert.deepEqual(yield* delegate(parentRunId), child);
+          yield* preparationSettled(child.threadId);
+          yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+          assert.equal(second.setupCalls.length, 1);
+          const started = turns.filter(({ turn }) => turn.threadId === child.threadId);
+          assert.equal(started.length, 1);
+
+          const { events, turn } = started[0]!;
+          const driver = ProviderDriverKind.make("codex");
+          const providerTurnId = ProviderTurnId.make(`provider-turn:${turn.attemptId}`);
+          const finished = yield* (yield* ThreadManagement.ThreadManagementService)
+            .streamStoredEventsFrom({ threadId: parentThreadId })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" && event.payload.status === "completed",
+              ),
+              Stream.runHead,
+              Effect.forkScoped,
+            );
+          yield* Queue.offer(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: turn.providerThread.id,
+            providerTurnId,
+            runOrdinal: turn.runOrdinal,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          yield* Fiber.join(finished);
+          assert.include(yield* task, { status: "completed" });
+        }).pipe(Effect.scoped),
+      );
+    }),
+  ),
+);
+
+/** Session Boxes in memory. They outlive the servers, as the machines do. */
+const makeSessionBoxes = () => {
+  const boxes: Array<{
+    readonly boxId: string;
+    readonly threadId: string;
+    readonly worktreePath: string;
+    hasWorktree: boolean;
+    state: "running" | "terminated";
+  }> = [];
+  const state = { mayEnd: true, afterProvision: Effect.void as Effect.Effect<void> };
+  const live = (match: (box: (typeof boxes)[number]) => boolean) =>
+    boxes.find((box) => box.state === "running" && match(box)) ?? null;
+  const service = {
+    getConfig: () => ({ worktreesDir: "/boxes" }),
+    isProjectOptedIn: () => true,
+    getBoxForPath: (worktreePath: string) =>
+      Effect.sync(() => live((box) => box.worktreePath === worktreePath)),
+    getBoxForThread: (threadId: string) =>
+      Effect.sync(() => live((box) => box.threadId === threadId)),
+    attachThreadToWorktree: () => Effect.succeed(null),
+    fsStat: (box: (typeof boxes)[number]) => Effect.sync(() => ({ exists: box.hasWorktree })),
+    endEmptyBoxes: (threadId: string) =>
+      Effect.suspend(() => {
+        const box = live((candidate) => candidate.threadId === threadId);
+        if (box === null) return Effect.void;
+        if (!state.mayEnd) {
+          return Effect.fail(
+            new T4SessionBoxManager.T4SessionBoxError({
+              operation: "terminate",
+              boxId: box.boxId,
+              reason: "terminate_failed",
+            }),
+          );
+        }
+        box.state = "terminated";
+        return Effect.void;
+      }),
+    provisionBoxForThread: (input: { readonly threadId: string; readonly worktreePath: string }) =>
+      Effect.suspend(() => {
+        const box = {
+          boxId: `box-${boxes.length + 1}`,
+          threadId: input.threadId,
+          worktreePath: input.worktreePath,
+          hasWorktree: false,
+          state: "running" as const,
+        };
+        boxes.push(box);
+        return Effect.as(state.afterProvision, { box });
+      }),
+    runCommand: (boxId: string, command: { readonly args: ReadonlyArray<string> }) =>
+      Effect.sync(() => {
+        if (command.args[0] === "worktree") {
+          live((box) => box.boxId === boxId)!.hasWorktree = true;
+        }
+        return { code: 0, timedOut: false, stdout: "", stderr: "" };
+      }),
+    terminateBox: () => Effect.succeed({ ok: true }),
+  } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+  return { boxes, state, service };
+};
+
+it.live.each(["empty", "not ended", "with its worktree", "without its worktree"] as const)(
+  "a Session Box that a crash during the setup left: $0",
+  (left) =>
+    withRestarts("launch-restart-box-", ({ startServer }) =>
+      Effect.gen(function* () {
+        const { boxes, state, service } = makeSessionBoxes();
+        const cut = yield* hold;
+        const made = left === "with its worktree" || left === "without its worktree";
+        if (!made) state.afterProvision = cut.wait;
+        const first = yield* startServer({
+          sessionBoxes: service,
+          runSetup: () => cut.wait.pipe(Effect.as(noScript)),
+        });
+        const threadId = yield* first.use(
+          Effect.gen(function* () {
+            const launched = yield* (yield* ThreadLaunch.ThreadLaunchService).launch(
+              launchInput({
+                command: "command:launch:box",
+                message: "Start",
+                workspace: { type: "worktree", baseRef: "main", branch: "feature/cut" },
+              }),
+            );
+            yield* cut.entered;
+            return launched.threadId;
+          }),
+        );
+        state.afterProvision = Effect.void;
+        if (left === "without its worktree") boxes[0]!.hasWorktree = false;
+        if (left === "not ended") state.mayEnd = false;
+
+        const second = yield* startServer({ sessionBoxes: service });
+        const settled = yield* second.use(
+          Effect.gen(function* () {
+            const launches = yield* ThreadLaunch.ThreadLaunchService;
+            const [run] = yield* recoverAndPrepare;
+            const settled = yield* preparationSettled(threadId);
+            if (left !== "not ended") return settled;
+            assert.equal(settled.runs[0]?.status, "failed");
+            const failure = settled.turnItems.find((item) => item.type === "error");
+            assert.include(
+              failure?.type === "error" ? failure.failure.message : "",
+              "Session box terminate failed (box-1): terminate_failed",
+            );
+            assert.equal(boxes.length, 1);
+            state.mayEnd = true;
+            yield* launches.retryPreparation({ ...run!, commandId: CommandId.make("retry-box") });
+            return yield* preparationSettled(threadId);
+          }),
+        );
+        assert.equal(settled.runs[0]?.status, "starting");
+        assert.equal(settled.thread.worktreePath, "/boxes/feature-cut");
+        assert.deepEqual(
+          boxes.map((box) => [box.worktreePath, box.state]),
+          left === "with its worktree"
+            ? [["/boxes/feature-cut", "running"]]
+            : [
+                ["/boxes/feature-cut", "terminated"],
+                ["/boxes/feature-cut", "running"],
+              ],
+        );
       }),
     ),
 );
