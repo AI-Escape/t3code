@@ -270,6 +270,10 @@ export class T4SessionBoxStore extends Context.Service<
     readonly getByThreadId: (
       threadId: string,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
+    /** Every box this thread had itself, the terminated ones too. */
+    readonly listByThreadId: (
+      threadId: string,
+    ) => Effect.Effect<ReadonlyArray<T4SessionBoxRow>, SqlError.SqlError>;
     readonly findByAttachedThread: (
       threadId: string,
     ) => Effect.Effect<T4SessionBoxRow | null, SqlError.SqlError>;
@@ -446,6 +450,9 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
         attachedTo(threadId) ??
         firstRow(byThread.get(threadId) ?? [], byLatestUpdate),
     );
+
+  const listByThreadId: T4SessionBoxStore["Service"]["listByThreadId"] = (threadId) =>
+    Effect.sync(() => Array.from(byThread.get(threadId) ?? [], (box) => box.row));
 
   const activeAtPath = (path: string, order: BoxOrder) =>
     firstRow(activeIn(byWorktreePath, path), order);
@@ -766,6 +773,7 @@ const make = Effect.fn("T4SessionBoxStore.make")(function* (
   return T4SessionBoxStore.of({
     getByBoxId,
     getByThreadId,
+    listByThreadId,
     findByAttachedThread,
     getByWorktreePath,
     findOwningBoxByPath,

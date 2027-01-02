@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -17,11 +18,18 @@ import {
 } from "./SessionBoxMockAgent.testkit.ts";
 import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
 import { copyForRequest, inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
+import {
+  makeHomeFileLists,
+  packFiles,
+  sentBytesOf,
+  type FindHomeFiles,
+} from "./sessionBoxHomeFileList.ts";
 import { ARTIFACTS_FOLDER, PRIVATE_FOLDER } from "./sessionBoxHomeFiles.ts";
 import {
   artifactsToUnpack,
   type CopyLimits,
   collectSafeFiles,
+  type HomeFileEntry,
   listTree,
   pullHomeFolders,
   pullLinkedArtifacts,
@@ -348,7 +356,7 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
       NodePath.join(homeDir, "private"),
       "USA-1",
     );
-    expect(await restorePrivateFiles({ target, homeDir, files })).toEqual({
+    expect(await restorePrivateFiles({ target, homeDir, files, disk: "checked" })).toEqual({
       sent: 2,
       noRoom: 0,
       taken: { count: 0, names: [] },
@@ -392,7 +400,12 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     }
 
     expect(
-      await restorePrivateFiles({ target, homeDir, files: await filesOf(PRIVATE_FOLDER) }),
+      await restorePrivateFiles({
+        target,
+        homeDir,
+        files: await filesOf(PRIVATE_FOLDER),
+        disk: "checked",
+      }),
     ).toEqual({ sent: 1, noRoom: 0, taken: { count: 5, names } });
     expect(
       await restoreArtifactFiles({
@@ -603,20 +616,29 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     agent.writeArtifactFile("USA-5727/written-by-thread.txt", "from the thread");
     agent.syncArtifacts(NodePath.join(tmp, "nowhere"));
 
-    const restore = async (maxFiles = 100) =>
+    const writeListed = (rel: string): HomeFileEntry => {
+      writeArtifact(rel, "", MTIME_MS);
+      return { rel, size: 0, mtimeMs: MTIME_MS, isLast: true };
+    };
+    const restore = async (maxFiles = 100, listed: ReadonlyArray<HomeFileEntry> = []) =>
       restoreArtifactFiles({
         target,
         homeDir,
-        files: await collectSafeFiles(
-          ARTIFACTS_FOLDER,
-          NodePath.join(homeDir, "artifacts"),
-          "USA-5727",
-        ),
+        files: [
+          ...listed,
+          ...(await collectSafeFiles(
+            ARTIFACTS_FOLDER,
+            NodePath.join(homeDir, "artifacts"),
+            "USA-5727",
+          )),
+        ],
         maxBytes: 25 * MIB,
         maxFiles,
         shouldStop: () => false,
       });
-    expect(await restore(1)).toMatchObject({ sent: 1, leftBehind: 3 });
+    // A list's file goes after the others, however small (AI-944).
+    const last = writeListed("plain/tiny.txt");
+    expect(await restore(1, [last])).toMatchObject({ sent: 1, leftBehind: 4 });
     expect(await restore()).toEqual({
       sent: 2,
       sentBytes: 22 * MIB,
@@ -679,6 +701,71 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
         },
       ),
     ).toHaveLength(20);
+  });
+
+  it("writes the list t4's script writes too, and keeps what arrives while it is saved (AI-944)", async () => {
+    const dir = NodePath.join(tmp, "home-files");
+    const lists = makeHomeFileLists({ homeDir, dir }, () => undefined);
+    const save = (instanceId: string, sentBytes: number, rels: ReadonlyArray<string>) =>
+      lists.save({
+        boxId: "box-818",
+        instanceId,
+        earlierBoxIds: [],
+        sentBytes,
+        folders: {
+          private: null,
+          artifacts: {
+            held: packFiles(rels.map((rel) => ({ rel, size: 1, mtimeMs: MTIME_MS }))),
+            notHeld: [],
+          },
+        },
+      });
+    const saved = () =>
+      NodeZlib.gunzipSync(NodeFS.readFileSync(NodePath.join(dir, "box-818.json.gz"))).toString();
+    await save("i-1", 0, ["plain/a.txt", "USA-1/b.txt"]);
+    await lists.noteSent("box-818", [["artifacts", "plain/old.txt", 1, MTIME_MS]]);
+    const sentBytes = await sentBytesOf(dir, "box-818");
+    await lists.noteSent("box-818", [["private", "during.txt", 2, MTIME_MS + 1]]);
+    await save("i-2", sentBytes, ["plain/a.txt"]);
+    expect(saved()).toBe(
+      `{"version":1,"instanceId":"i-2","private":[],` +
+        `"artifacts":[["plain/a.txt",1,${MTIME_MS}],["USA-1/b.txt",1,${MTIME_MS},1]]}`,
+    );
+    expect(NodeFS.readFileSync(NodePath.join(dir, "box-818.sent"), "utf8")).toBe(
+      `["private","during.txt",2,${MTIME_MS + 1}]\n`,
+    );
+    const modes = ["", "box-818.json.gz", "box-818.sent"].map(
+      (name) => NodeFS.statSync(NodePath.join(dir, name)).mode & 0o777,
+    );
+    expect(modes).toEqual([0o700, 0o600, 0o600]);
+    await expect(lists.noteSent("../box", [["private", "a", 1, 1]])).resolves.toBeUndefined();
+    expect(NodeFS.readdirSync(tmp).some((name) => name.startsWith("box."))).toBe(false);
+
+    // What the disk has, and what goes to it anyway, is not looked for on mserv (AI-893).
+    writeArtifact("plain/a.txt", "a", MTIME_MS);
+    writeArtifact("USA-1/b.txt", "b", MTIME_MS);
+    using lookedAt = vi.spyOn(NodeFS.promises, "lstat");
+    const find = (more: Partial<FindHomeFiles>) =>
+      lists.find({
+        boxId: "box-818",
+        instanceId: "i-2",
+        earlierBoxIds: ["box-earlier"],
+        disk: "its own",
+        artifactsUnfinished: false,
+        covered: { private: [], artifacts: [] },
+        ...more,
+      });
+    expect(await find({})).toEqual({ private: [], artifacts: [] });
+    const covered = { private: [], artifacts: ["USA-1"] };
+    expect(await find({ artifactsUnfinished: true, covered })).toEqual({
+      private: [],
+      artifacts: [],
+    });
+    expect(lookedAt).not.toHaveBeenCalled();
+    expect(await find({ artifactsUnfinished: true })).toEqual({
+      private: [],
+      artifacts: [{ rel: "USA-1/b.txt", size: 1, mtimeMs: MTIME_MS }],
+    });
   });
 });
 

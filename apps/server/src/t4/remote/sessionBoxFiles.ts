@@ -13,11 +13,13 @@ import * as Schema from "effect/Schema";
 
 import { Count, parseFileSyncBody, TrimmedText, type BoxFile } from "./sessionBoxFileSync.ts";
 import { COPY_WRITES_AT_ONCE, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
+import { makeHomeFileLists, type SentHomeFile } from "./sessionBoxHomeFileList.ts";
 import {
   hasSameContent,
   normalizeSafePrivateRelPath,
   PRIVATE_FOLDER,
   sha256Hex,
+  timeOf,
   writeHomeFile,
 } from "./sessionBoxHomeFiles.ts";
 import { normalizeSafeRelPath, SECRET_NAME_RE } from "./sessionBoxPaths.ts";
@@ -125,6 +127,8 @@ interface PrivateResend {
 
 export interface SessionBoxFilesOptions {
   readonly homeDir: string;
+  /** Where the lists of the boxes' files lie (AI-944). */
+  readonly listDir: string;
   readonly startLimitMs?: number | undefined;
   readonly tokenGoodForMs?: number | undefined;
 }
@@ -135,10 +139,15 @@ export type FilesLog = (
   fields: Record<string, unknown>,
 ) => void;
 
-type FileToTake = Omit<BoxFile, "area"> & { readonly boxId: string };
+type FileToTake = Omit<BoxFile, "area"> & {
+  readonly boxId: string;
+  /** Gets what this request wrote, for the box's list. */
+  readonly written: Array<SentHomeFile>;
+};
 
 export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesLog) {
   const { homeDir, startLimitMs = START_LIMIT_MS } = options;
+  const lists = makeHomeFileLists({ homeDir, dir: options.listDir }, log);
   // Kept through a stop: a box still sends files while it shuts down.
   const resends = new Map<string, PrivateResend>();
   const keptLogs = new Map<ReturnType<typeof setTimeout>, () => void>();
@@ -172,6 +181,8 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
           if (st?.isFile() && (await hasSameContent(path, st.size, input))) return "same";
           if (bytes === null) return "needed";
           await writeFileAtomically(path, bytes);
+          const mtimeMs = await timeOf(path);
+          if (mtimeMs !== null) input.written.push(["artifacts", normRel, input.size, mtimeMs]);
           return "written";
         },
         signal,
@@ -252,6 +263,9 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     }
     // An error would make the box refuse to be saved; `PRIVATE_FOLDER` decides the last copy alike.
     if (outcome.state === "kept" && resend !== undefined) noteKept(boxId, resend, normRel);
+    if (outcome.state === "written" && outcome.mtimeMs !== null) {
+      input.written.push(["private", normRel, outcome.size, outcome.mtimeMs]);
+    }
     return outcome;
   };
 
@@ -273,11 +287,12 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
   const takeListed = async (
     boxId: string,
     { area, ...file }: BoxFile,
+    written: Array<SentHomeFile>,
     signal: AbortSignal,
   ): Promise<BoxFileResult> => {
     const take = area === "private" ? takePrivate : takeArtifact;
     try {
-      const { state } = await take({ ...file, boxId }, signal);
+      const { state } = await take({ ...file, boxId, written }, signal);
       if (state === "kept") return { state };
       if (state === "needed") return { state: "send" };
       return { state: file.bytes === null ? "have" : "ok" };
@@ -290,6 +305,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
   const takeList = async (
     boxId: string,
     files: ReadonlyArray<BoxFile>,
+    written: Array<SentHomeFile>,
     signal: AbortSignal,
   ): Promise<ReadonlyArray<BoxFileResult>> => {
     const startedAt = performance.now();
@@ -302,7 +318,7 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
         results[at] =
           performance.now() - startedAt >= startLimitMs
             ? { state: "later" }
-            : await takeListed(boxId, files[at]!, signal);
+            : await takeListed(boxId, files[at]!, written, signal);
       }
     };
     // More would only wait in the line for a copy slot, ahead of other boxes.
@@ -311,7 +327,22 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
     return results;
   };
 
+  /** Also notes what a request wrote that failed or gave up: the box finds it here the next time. */
+  const noteWritten = async <T>(
+    boxId: string,
+    takeAll: (written: Array<SentHomeFile>) => Promise<T>,
+  ): Promise<T> => {
+    const written: Array<SentHomeFile> = [];
+    try {
+      return await takeAll(written);
+    } finally {
+      await lists.noteSent(boxId, written);
+    }
+  };
+
   return {
+    lists,
+
     /**
      * Rejects when `signal` ended the wait for a turn, once every write that began is done: whoever
      * asked gets no answer then.
@@ -324,22 +355,26 @@ export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesL
       if (route === "file-sync") {
         const sent = parseFileSyncBody(body);
         if (sent === null) return invalidAnswer(route);
-        return boxFilesAnswer({
-          ok: true,
-          results: await takeList(sent.boxId, sent.files, signal),
-        });
+        const results = await noteWritten(sent.boxId, (written) =>
+          takeList(sent.boxId, sent.files, written, signal),
+        );
+        return boxFilesAnswer({ ok: true, results });
       }
       const text = body.toString("utf8");
       if (route === "artifact-sync") {
         const sent = decodeArtifact(text);
         return Option.isNone(sent)
           ? invalidAnswer(route)
-          : takeSingle(takeArtifact, sent.value, signal);
+          : noteWritten(sent.value.boxId, (written) =>
+              takeSingle(takeArtifact, { ...sent.value, written }, signal),
+            );
       }
       const sent = decodePrivate(text);
       return Option.isNone(sent)
         ? invalidAnswer(route)
-        : takeSingle(takePrivate, sent.value, signal);
+        : noteWritten(sent.value.boxId, (written) =>
+            takeSingle(takePrivate, { ...sent.value, written }, signal),
+          );
     },
 
     boxStarts: (boxId: string, placedLate: PlacedLate) => {

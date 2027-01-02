@@ -13,6 +13,7 @@ import type {
   SessionBoxFilesOptions,
 } from "./sessionBoxFiles.ts";
 import { moveLinesOn } from "./sessionBoxFileWrites.ts";
+import type { FindHomeFiles, FoundHomeFiles, SaveHomeFileList } from "./sessionBoxHomeFileList.ts";
 
 /** Why a token may not send files, as the HTTP answer. Null when it may. */
 export type TokenRefusal = { readonly status: number; readonly error: string } | null;
@@ -49,12 +50,21 @@ export type BoxFilesThreadMessage =
       readonly rels: ReadonlyArray<string>;
     }
   | { readonly type: "box-gone"; readonly boxId: string }
+  | { readonly type: "save-list"; readonly id: number; readonly input: SaveHomeFileList }
+  | { readonly type: "find-files"; readonly id: number; readonly input: FindHomeFiles }
   | { readonly type: "listen"; readonly host: string | undefined; readonly port: number }
   | { readonly type: "token-checked"; readonly id: number; readonly refusal: TokenRefusal }
   | { readonly type: "close" };
 
 export type BoxFilesThreadReply =
   | { readonly type: "answer"; readonly id: number; readonly answer: BoxFilesAnswer | null }
+  | {
+      readonly type: "list-answer";
+      readonly id: number;
+      /** Null when a list was saved, or when it failed. */
+      readonly found: FoundHomeFiles | null;
+      readonly failure: string | null;
+    }
   | { readonly type: "check-token"; readonly id: number; readonly token: string }
   | { readonly type: "listening"; readonly port: number | null }
   | {
@@ -84,6 +94,7 @@ export class SessionBoxFilesThread {
   /** What the next thread must know before it takes a file. */
   private readonly boxes = new Map<string, Set<string> | null>();
   private readonly waiting = new Map<number, PromiseWithResolvers<BoxFilesAnswer | null>>();
+  private readonly waitingForList = new Map<number, PromiseWithResolvers<FoundHomeFiles | null>>();
   private nextId = 0;
   private worker: NodeWorkerThreads.Worker | null = null;
   private quickDeaths = 0;
@@ -121,8 +132,10 @@ export class SessionBoxFilesThread {
     });
     worker.on("exit", (code) => {
       this.worker = null;
-      for (const call of this.waiting.values()) call.reject(new Error("The file thread stopped."));
-      this.waiting.clear();
+      for (const calls of [this.waiting, this.waitingForList]) {
+        for (const call of calls.values()) call.reject(new Error("The file thread stopped."));
+        calls.clear();
+      }
       void moveLinesOn();
       if (this.closed !== null) return;
       if (performance.now() - startedAt >= STEADY_MS) this.quickDeaths = 0;
@@ -148,6 +161,13 @@ export class SessionBoxFilesThread {
       case "answer": {
         this.waiting.get(reply.id)?.resolve(reply.answer);
         this.waiting.delete(reply.id);
+        return;
+      }
+      case "list-answer": {
+        const call = this.waitingForList.get(reply.id);
+        this.waitingForList.delete(reply.id);
+        if (reply.failure === null) call?.resolve(reply.found);
+        else call?.reject(new Error(reply.failure));
         return;
       }
       case "check-token": {
@@ -200,13 +220,42 @@ export class SessionBoxFilesThread {
     return this.opened.promise;
   }
 
+  private startIfNeeded() {
+    if (this.closed !== null || this.restart !== null) throw new Error("The file thread is off.");
+    if (this.worker === null) this.start();
+  }
+
+  private askAboutList(
+    message: (id: number) => BoxFilesThreadMessage,
+    transfer?: ReadonlyArray<ArrayBuffer>,
+  ): Promise<FoundHomeFiles | null> {
+    this.startIfNeeded();
+    const id = this.nextId++;
+    const answer = Promise.withResolvers<FoundHomeFiles | null>();
+    this.waitingForList.set(id, answer);
+    this.post(message(id), transfer);
+    return answer.promise;
+  }
+
+  /** Rejects when the list is not saved. */
+  async saveList(input: SaveHomeFileList): Promise<void> {
+    const numbers = Object.values(input.folders).flatMap((folder) =>
+      folder === null ? [] : [folder.held.numbers.buffer],
+    );
+    await this.askAboutList((id) => ({ type: "save-list", id, input }), numbers);
+  }
+
+  async findListed(input: FindHomeFiles): Promise<FoundHomeFiles> {
+    const found = await this.askAboutList((id) => ({ type: "find-files", id, input }));
+    return found ?? { private: [], artifacts: [] };
+  }
+
   /**
    * Hands over a request that came in on T3's own port; `body` is empty afterwards. An aborted
    * `signal` ends only the wait for a turn: this settles once a write that began is done.
    */
   async take(route: BoxFileRoute, body: Uint8Array<ArrayBuffer>, signal: AbortSignal) {
-    if (this.closed !== null || this.restart !== null) throw new Error("The file thread is off.");
-    if (this.worker === null) this.start();
+    this.startIfNeeded();
     const { id, answer } = this.ask(
       (next) => ({ type: "take", id: next, route, body }),
       [body.buffer],

@@ -22,6 +22,7 @@ import {
   type BoxFileRoute,
   type BoxFilesAnswer,
 } from "./sessionBoxFiles.ts";
+import type { FoundHomeFiles } from "./sessionBoxHomeFileList.ts";
 
 const main = NodeWorkerThreads.parentPort!;
 const { boxes, ...options } = NodeWorkerThreads.workerData as BoxFilesThreadData;
@@ -200,8 +201,24 @@ const stop = async () => {
   main.close();
 };
 
+const answerAboutList = (id: number, work: Promise<FoundHomeFiles | null>) => {
+  work.then(
+    (found) => reply({ type: "list-answer", id, found, failure: null }),
+    (cause: unknown) => reply({ type: "list-answer", id, found: null, failure: reasonOf(cause) }),
+  );
+};
+
 main.on("message", (message: BoxFilesThreadMessage) => {
   switch (message.type) {
+    case "save-list":
+      answerAboutList(
+        message.id,
+        files.lists.save(message.input).then(() => null),
+      );
+      return;
+    case "find-files":
+      answerAboutList(message.id, files.lists.find(message.input));
+      return;
     case "take": {
       const { id, route, body } = message;
       const giveUp = new AbortController();
