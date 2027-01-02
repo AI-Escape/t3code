@@ -1,8 +1,7 @@
-// oxlint-disable effecttsgo/node-builtin-import -- node:sqlite reads the native session database read-only.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the native session files read-only.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import type {
@@ -21,6 +20,10 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import {
+  openAntigravityDatabase,
+  type AntigravityDatabase,
+} from "../../t4/antigravityDatabases.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 import { protoFields } from "./AntigravityConfig.ts";
 export { protoFields };
@@ -224,9 +227,9 @@ interface BatchLaunch {
   readonly prompt: string;
 }
 
-const plannerCallIdsAt = (database: NodeSqlite.DatabaseSync, plannerIdx: number) => {
+const plannerCallIdsAt = async (database: AntigravityDatabase, plannerIdx: number) => {
   const planner = payloadOf(
-    database
+    await database
       .prepare(
         "SELECT step_payload FROM steps WHERE idx = ? AND step_format = 0 AND length(step_payload) <= ?",
       )
@@ -240,15 +243,15 @@ const plannerCallIdsAt = (database: NodeSqlite.DatabaseSync, plannerIdx: number)
  * is the proof. Permission prompts carry a random id, so the launch text must match one record
  * no auto-approved sibling claims, and no sibling may share the text.
  */
-function findInvokeRecord(
-  database: NodeSqlite.DatabaseSync,
+async function findInvokeRecord(
+  database: AntigravityDatabase,
   input: {
     readonly rootSessionId: string;
     readonly nativeTaskId: string;
     readonly launch: BatchLaunch;
     readonly siblings: ReadonlyArray<BatchLaunch & { readonly nativeTaskId: string }>;
   },
-): InvokeRecord | undefined {
+): Promise<InvokeRecord | undefined> {
   const plannerIdxOf = (nativeTaskId: string) => {
     const stepId = /^(.+):(\d+)$/.exec(nativeTaskId);
     return stepId === null ? undefined : stepId[1] === input.rootSessionId ? Number(stepId[2]) : -1;
@@ -256,13 +259,13 @@ function findInvokeRecord(
   const plannerIdx = plannerIdxOf(input.nativeTaskId);
   if (plannerIdx !== undefined) {
     if (plannerIdx < 0) return undefined;
-    const callIds = plannerCallIdsAt(database, plannerIdx) ?? [];
+    const callIds = (await plannerCallIdsAt(database, plannerIdx)) ?? [];
     const [callId] = callIds;
     if (callIds.length !== 1) return undefined;
     // The record follows the planner step that issued the call.
     let rows = 0;
     let bytes = 0;
-    for (const row of database
+    for await (const row of database
       .prepare(
         // SQLite returns only in-bound payloads, so an oversized row never reaches this process.
         "SELECT length(step_payload) AS size, CASE WHEN length(step_payload) <= ? THEN step_payload END AS step_payload FROM steps WHERE step_type = ? AND step_format = 0 AND idx > ? ORDER BY idx",
@@ -279,7 +282,7 @@ function findInvokeRecord(
     }
     return undefined;
   }
-  const totals = database
+  const totals = await database
     .prepare(
       "SELECT count(*) AS rows, coalesce(sum(length(step_payload)), 0) AS bytes, coalesce(max(length(step_payload)), 0) AS largest, sum(step_format != 0) AS other FROM steps WHERE step_type = ?",
     )
@@ -313,12 +316,12 @@ function findInvokeRecord(
       continue;
     }
     if (idx < 0) continue;
-    const callIds = plannerCallIdsAt(database, idx);
+    const callIds = await plannerCallIdsAt(database, idx);
     if (callIds === undefined || callIds.length === 0) return undefined;
     for (const callId of callIds) claimed.add(callId);
   }
   const matches: Array<InvokeRecord> = [];
-  for (const row of database
+  for await (const row of database
     .prepare("SELECT step_payload FROM steps WHERE step_type = ? ORDER BY idx")
     .iterate(INVOKE_SUBAGENT_STEP_TYPE)) {
     const payload = payloadOf(row);
@@ -1060,11 +1063,11 @@ async function resolveAntigravityInvokeRecord(
     )
   )?.path;
   if (databasePath === undefined) return undefined;
-  const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+  const database = await openAntigravityDatabase(databasePath);
   try {
-    return findInvokeRecord(database, input);
+    return await findInvokeRecord(database, input);
   } finally {
-    database.close();
+    await database.close();
   }
 }
 
@@ -1396,17 +1399,17 @@ async function readAntigravityConversationSummaries(
   )?.path;
   if (databasePath === undefined) return summaries;
   const ids = [...childIds];
-  let database: NodeSqlite.DatabaseSync | undefined;
+  let database: AntigravityDatabase | undefined;
   try {
-    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    database = await openAntigravityDatabase(databasePath);
     const placeholders = ids.map(() => "?").join(", ");
-    const rows = database
+    const rows = (await database
       .prepare(
         `SELECT conversation_id, status, not_fully_idle, killed, step_count, last_modified_time
          FROM conversation_summaries
          WHERE conversation_id IN (${placeholders})`,
       )
-      .all(...ids) as ReadonlyArray<{
+      .all(...ids)) as ReadonlyArray<{
       readonly conversation_id?: unknown;
       readonly status?: unknown;
       readonly not_fully_idle?: unknown;
@@ -1430,7 +1433,7 @@ async function readAntigravityConversationSummaries(
     // Missing table/columns or transient lock: fall back to inbox-based tracking.
     return new Map();
   } finally {
-    database?.close();
+    await database?.close();
   }
   return summaries;
 }

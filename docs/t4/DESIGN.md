@@ -192,8 +192,11 @@ transaction, or a lock that is not held while a message is delivered. No
 database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
 (T4UsageStoreThread), and so have the files that come from Session Boxes
-(below) and each packing of a session's files for its own machine
-(`LocalSnapshotExportThread`). Nor does t4 start a process from T3's own, on any
+(below), each packing of a session's files for its own machine
+(`LocalSnapshotExportThread`) and the databases Antigravity keeps for its
+sessions (`antigravityDatabases.ts`). That last thread runs queries and knows
+nothing of Antigravity: with the readers in it, it would load the contracts too,
+122 MB for as long as T3 runs. Nor does t4 start a process from T3's own, on any
 thread: the kernel copies T3's memory map for it and holds up the main thread
 meanwhile, so code outside Effect starts them with `launchProcess.ts`. Only the
 main thread has T3's launcher, so the packing asks it to run git and tar, and to

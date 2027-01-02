@@ -117,6 +117,8 @@ export default mergeConfig(
               "src/t4/remote/session-box-files-worker.ts",
               // t4 fork (AI-962): the thread that packs a session's files for its own machine.
               "src/t4/remote/local-snapshot-export-worker.ts",
+              // t4 fork (AI-967): the thread that opens Antigravity's session databases.
+              "src/t4/antigravity-databases-worker.ts",
             ],
       outDir: packBootstrap ? "dist-exe" : packExecutable ? cliAssetDir : "dist",
       sourcemap: !packExecutable,
