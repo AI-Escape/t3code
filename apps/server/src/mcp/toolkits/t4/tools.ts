@@ -229,7 +229,7 @@ const WatchWorkflowRunTool = Tool.make("watch_workflow_run", {
   ...common,
   dependencies: [...common.dependencies, T4RunWatch.T4RunWatch],
   description:
-    "Be woken when GitHub Actions runs finish, instead of blocking on `gh run watch` / `ci watch` or polling, then END YOUR TURN. `commit` (a merge commit's SHA) follows EVERY run for that commit, including runs that start later - a staging train and the production deploy it triggers - and wakes you when a run fails or when nothing for the commit is still running (each stage's end; checked every 30 s); use it for a release. `runId` follows one run. While you wait, handoffs and messages start your turn at once. A run that already finished is reported right away.",
+    "Be woken when GitHub Actions runs finish, instead of blocking on `gh run watch` / `ci watch` or polling, then END YOUR TURN. `commit` (a merge commit's SHA) follows EVERY run for that commit, including runs that start later - a staging train and the production deploy it triggers - and wakes you when a run fails or when nothing for the commit is still running (a stage's end; checked once a minute); use it for a release. `runId` follows one run. While you wait, handoffs and messages start your turn at once. A run that already finished is reported right away.",
   parameters: Schema.Struct({
     commit: Schema.optional(
       Schema.String.annotate({
