@@ -1,13 +1,34 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { RUN_STOPPED_BY_USER_REASON, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2DomainEvent,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RUN_STOPPED_BY_PROVIDER_REASON,
+  RUN_STOPPED_BY_USER_REASON,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -15,6 +36,7 @@ import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Stalls from "./T4Stalls.ts";
 import * as T4Store from "./T4Store.ts";
+import * as T4UnreadSteerReactor from "./T4UnreadSteerReactor.ts";
 import {
   SUPERSEDED_COMMAND_SILENCE_MINUTES,
   isStallEligible,
@@ -23,6 +45,12 @@ import {
   stallNote,
   type StallTurnItem,
 } from "./T4Stalls.ts";
+import {
+  decidedStop,
+  FORCE_STOP_REASON,
+  STALL_RECOVERY_REASON,
+  stallNoteCutRunId,
+} from "./t4Notes.ts";
 
 const MINUTE = 60_000;
 const NOW = 1_000 * MINUTE;
@@ -348,15 +376,10 @@ const sweepStalledTurn = Effect.fn(function* (input: {
   readonly items: ReadonlyArray<StallTurnItem>;
   readonly onCut?: Effect.Effect<void>;
   readonly cutResult?: "interrupt_requested" | "already_terminal";
-  /** Somebody else's Stop, pressed while the cut turn was still ending. */
-  readonly stopAfterCut?: string;
 }) {
   yield* TestClock.setTime(NOW);
   const notes: Array<string> = [];
   const cuts: Array<{ readonly runId: unknown; readonly reason: unknown }> = [];
-  // As the orchestrator keeps it: one stop per run, the last one.
-  let stop = input.items.find((entry) => entry.type === "run_interrupt_request");
-  const others = input.items.filter((entry) => entry.type !== "run_interrupt_request");
   const layer = sweepLayer(
     {
       getShellSnapshot: () => Effect.succeed({ threads: [stalled], archivedThreads: [] } as never),
@@ -365,18 +388,21 @@ const sweepStalledTurn = Effect.fn(function* (input: {
           () =>
             ({
               runs: [{ id: runId, startedAt: utcAt(40) }],
-              turnItems: [...others, ...(stop === undefined ? [] : [stop])].map((entry) => ({
-                ...entry,
-                runId,
-              })),
+              turnItems: input.items.map((entry) => ({ ...entry, runId })),
             }) as never,
         ),
       interruptThread: (request) =>
         Effect.gen(function* () {
           cuts.push({ runId: request.runId, reason: request.reason });
-          stop = stopItem(99, input.stopAfterCut ?? request.reason!, 0);
           yield* input.onCut ?? Effect.void;
-          return { type: input.cutResult ?? "interrupt_requested" } as never;
+          return {
+            type: input.cutResult ?? "interrupt_requested",
+            dispatch: {
+              storedEvents: [
+                { event: { type: "turn-item.updated", payload: stopItem(99, request.reason!, 0) } },
+              ],
+            },
+          } as never;
         }),
       getThreadShell: () =>
         Effect.succeed({ ...stalled, activeRunId: null, status: "interrupted" }),
@@ -459,40 +485,26 @@ describe("who stopped the turn (AI-902)", () => {
     }
   });
 
+  it("counts no Stop that was taken back, and no end its provider chose", () => {
+    const stop = (status: string) =>
+      decidedStop([stopItem(3, RUN_STOPPED_BY_USER_REASON, 20, status) as never]);
+    expect(stop("completed")).toBe(RUN_STOPPED_BY_USER_REASON);
+    expect(stop("cancelled")).toBeUndefined();
+    const end = (message: string) =>
+      decidedStop([{ ...item(3, "run_interrupt_result", "interrupted", 20), message } as never]);
+    expect(end(FORCE_STOP_REASON)).toBe(FORCE_STOP_REASON);
+    expect(end(RUN_STOPPED_BY_PROVIDER_REASON)).toBeUndefined();
+  });
+
   it.effect("cuts a hung T3 call under its own name and tells the agent", () =>
     Effect.gen(function* () {
       const { notes, cuts, stalls } = yield* sweepStalledTurn({
-        // A Stop taken back is no Stop.
-        items: [hungCall, stopItem(3, RUN_STOPPED_BY_USER_REASON, 20, "cancelled")],
+        items: [hungCall],
       });
-      expect(cuts).toEqual([{ runId, reason: T4Stalls.STALL_RECOVERY_REASON }]);
+      expect(cuts).toEqual([{ runId, reason: STALL_RECOVERY_REASON }]);
       expect(notes).toHaveLength(1);
       expect(notes[0]).toContain("T3 itself stopped the unanswered calls named here");
       expect(stalls).toBe(1);
-    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
-  );
-
-  it.effect.each([
-    ["the user's", RUN_STOPPED_BY_USER_REASON],
-    ["another agent's", "Stopped by an agent: the plan changed"],
-  ] as const)("repeats %s Stop its provider did not act on, and does not restart", ([, reason]) =>
-    Effect.gen(function* () {
-      const { notes, cuts, stalls } = yield* sweepStalledTurn({
-        items: [hungCall, stopItem(3, reason, 20)],
-      });
-      expect(cuts).toEqual([{ runId, reason }]);
-      expect(notes).toEqual([]);
-      expect(stalls).toBe(0);
-    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
-  );
-
-  it.effect("does not restart a turn the user stopped while T3 was cutting it", () =>
-    Effect.gen(function* () {
-      const { notes } = yield* sweepStalledTurn({
-        items: [hungCall],
-        stopAfterCut: RUN_STOPPED_BY_USER_REASON,
-      });
-      expect(notes).toEqual([]);
     }).pipe(Effect.provide(T4PlanBriefGate.layer)),
   );
 
@@ -505,5 +517,403 @@ describe("who stopped the turn (AI-902)", () => {
       expect(notes).toEqual([]);
       expect(stalls).toBe(0);
     }).pipe(Effect.provide(T4PlanBriefGate.layer)),
+  );
+});
+
+type Moment = "before its silence" | "before the cut" | "before the note";
+interface StalledTurn {
+  readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
+  readonly threads: ThreadManagementService.ThreadManagementServiceShape;
+  readonly worker: EffectWorker.OrchestrationEffectWorkerV2["Service"];
+  readonly threadId: ThreadId;
+  readonly parentId: ThreadId;
+}
+const stop = (reason?: string) => (turn: StalledTurn) =>
+  turn.orchestrator
+    .dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("somebodys-stop"),
+      threadId: turn.threadId,
+      ...(reason === undefined ? {} : { reason }),
+    })
+    .pipe(Effect.orDie);
+const forceStop = ({ threads, threadId }: StalledTurn) =>
+  threads.forceStopThread({ threadId }).pipe(Effect.orDie);
+
+/** One sweep over a silent turn of the real orchestrator, with somebody acting at one moment. */
+const recoverTurn = Effect.fn(function* (input: {
+  readonly at?: Partial<Record<Moment, (turn: StalledTurn) => Effect.Effect<unknown>>>;
+  /** The turn is a helper's, and its parent runs. */
+  readonly helper?: true;
+  /** The user's next message waits, so it runs as soon as the cut turn ends. */
+  readonly nextMessage?: true;
+  /** The provider has not acted on the cut when the note goes out, so the note waits its turn. */
+  readonly cutStaysOpen?: true;
+  /** The running turn takes the note in but has not read it: Claude's command still runs. */
+  readonly noteUnread?: true;
+  readonly failedSends?: number;
+  readonly afterwards?: (turn: StalledTurn) => Effect.Effect<unknown>;
+  readonly onKill?: (turn: StalledTurn) => Effect.Effect<unknown>;
+}) {
+  const instanceId = ProviderInstanceId.make("codex");
+  const modelSelection = { instanceId, model: "gpt-5.4" };
+  const parentId = ThreadId.make("thread:stall");
+  const cwd = yield* checkpointWorkspace("t4-stall");
+  const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+  const driver = ProviderDriverKind.make("codex");
+  let turn: StalledTurn | undefined;
+  const at = (moment: Moment) => input.at?.[moment]?.(turn!) ?? Effect.void;
+  const layer = McpToolkitSupport.makeMcpTestBaseLayer({
+    name: "t4-stall",
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([
+      McpToolkitSupport.makeScriptedProviderAdapter({
+        instanceId,
+        driver,
+        model: modelSelection.model,
+        cwd,
+        capabilities: CodexProviderCapabilities,
+        turns,
+        onInterrupt: ({ providerThread, providerTurnId }) => {
+          const { turn, events } = turns.findLast(
+            (started) => started.turn.providerThread.id === providerThread.id,
+          )!;
+          return Queue.offer(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: providerThread.id,
+            providerTurnId,
+            runOrdinal: turn.runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+          }).pipe(Effect.asVoid);
+        },
+        onSteer: ({ threadId, runId, message }) =>
+          Queue.offer(turns.at(-1)!.events, {
+            type: "steer.updated",
+            driver,
+            threadId,
+            runId,
+            messageId: message.messageId,
+            status: "pending",
+          }).pipe(Effect.asVoid),
+      }),
+    ]),
+  }).pipe(
+    Layer.provide(
+      Layer.succeed(AgentScope, {
+        ...AgentScope.defaultValue(),
+        kill: () => (input.onKill?.(turn!) ?? Effect.void).pipe(Effect.as(true)),
+      }),
+    ),
+  );
+  return yield* Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const heard = (matches: (event: OrchestrationV2DomainEvent) => boolean) =>
+      orchestrator.streamDomainEvents.pipe(
+        Stream.filter(matches),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+    const isRunning = heard(
+      (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+    );
+    const startsRunning = <A, EA, R>(starts: Effect.Effect<A, EA, R>) =>
+      Effect.gen(function* () {
+        const running = yield* isRunning;
+        yield* starts;
+        yield* worker.drain();
+        yield* Fiber.join(running);
+      });
+    const say = (text: string, type: "start_immediately" | "queue_after_active") =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`say:${text}`),
+        threadId: parentId,
+        messageId: MessageId.make(`message:${text}`),
+        text,
+        attachments: [],
+        dispatchMode: { type },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId: parentId,
+      projectId: ProjectId.make("project:stall"),
+      title: "Stalled",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: cwd,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* startsRunning(say("work", "start_immediately"));
+    let threadId = parentId;
+    if (input.helper === true) {
+      const run = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+      yield* startsRunning(
+        orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate"),
+          parentThreadId: parentId,
+          parentRunId: run.id,
+          parentNodeId: run.rootNodeId!,
+          task: "help",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+      );
+      threadId = (yield* orchestrator.getThreadProjection(parentId)).subagents[0]!.childThreadId!;
+    }
+    if (input.nextMessage === true) yield* say("next", "queue_after_active");
+    turn = { orchestrator, threads, worker, threadId, parentId };
+
+    const clock = yield* Clock.Clock;
+    let sends = 0;
+    const layerThreads = Layer.succeed(ThreadManagementService.ThreadManagementService, {
+      ...threads,
+      interruptThread: (request) =>
+        Effect.gen(function* () {
+          const ended = yield* heard(
+            (event) => event.type === "run.updated" && event.payload.status === "interrupted",
+          );
+          const nextRuns = yield* isRunning;
+          yield* at("before the cut");
+          const cut = yield* threads.interruptThread(request);
+          if (input.cutStaysOpen !== true) {
+            yield* Effect.orDie(worker.drain());
+            yield* Fiber.join(ended);
+          }
+          if (input.nextMessage === true) {
+            yield* Effect.orDie(worker.drain());
+            yield* Fiber.join(nextRuns);
+          }
+          return cut;
+        }).pipe(Effect.orDie, Effect.scoped, Effect.provideService(Clock.Clock, clock)),
+      sendToThread: (request) =>
+        Effect.gen(function* () {
+          sends += 1;
+          if (sends <= (input.failedSends ?? 0)) {
+            return yield* new ThreadManagementService.ThreadManagementThreadNotFoundError(request);
+          }
+          yield* at("before the note");
+          return yield* threads.sendToThread(request);
+        }).pipe(Effect.provideService(Clock.Clock, clock)),
+    });
+    const noteDecided = yield* heard(
+      (event) =>
+        event.type === "run.updated" &&
+        stallNoteCutRunId(event.payload.userMessageId) !== undefined &&
+        event.payload.status !== "queued",
+    );
+    yield* at("before its silence");
+    yield* TestClock.adjust("20 minutes");
+    const stalls = yield* Effect.gen(function* () {
+      // Its own waits pass at once: what happens in between is placed by `at`.
+      yield* T4Stalls.sweep.pipe(
+        Effect.provideService(Clock.Clock, { ...clock, sleep: () => Effect.void }),
+      );
+      const store = yield* T4Store.T4Store;
+      return (yield* store.recentStalls(threadId, "1970-01-01T00:00:00.000Z")).length;
+    }).pipe(
+      Effect.provide(
+        T4Delivery.layer.pipe(
+          Layer.provideMerge(T4Store.layer.pipe(Layer.provide(T4Sql.layerMemory))),
+          Layer.provideMerge(
+            Layer.mergeAll(
+              layerThreads,
+              T4PlanBriefGate.layer,
+              NodeCrypto.layer,
+              Layer.succeed(T4Config.T4ServerConfig, {
+                ...T4Config.defaultT4ServerConfig,
+                stallRecovery: { ...T4Config.defaultT4ServerConfig.stallRecovery, enabled: true },
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (input.noteUnread === true) {
+      const noteItem = orchestrator
+        .getThreadProjection(threadId)
+        .pipe(
+          Effect.map(({ turnItems }) =>
+            turnItems.find(
+              (item) => item.type === "user_message" && item.messageId.startsWith("t4:stall-note:"),
+            )!,
+          ),
+        );
+      const isUnread = yield* heard(
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "user_message" &&
+          event.payload.messageId.startsWith("t4:stall-note:") &&
+          event.payload.status === "pending",
+      );
+      yield* worker.drain();
+      yield* Fiber.join(isUnread);
+      const ended = yield* heard(
+        (event) => event.type === "run.updated" && event.payload.status === "interrupted",
+      );
+      yield* input.afterwards!(turn);
+      yield* worker.drain();
+      yield* Fiber.join(ended);
+      // The user goes on before T3 sends again what the Stop dropped unread.
+      yield* say("something else", "queue_after_active");
+      const dropped = yield* noteItem;
+      expect(dropped.status).toBe("cancelled");
+      const reactor = yield* T4UnreadSteerReactor.T4UnreadSteerReactor.pipe(
+        Effect.provide(T4UnreadSteerReactor.layer),
+      );
+      yield* reactor.handle({ type: "turn-item.updated", threadId, payload: dropped } as never);
+    } else if (input.afterwards !== undefined) {
+      yield* input.afterwards(turn);
+      yield* Fiber.join(noteDecided);
+    }
+    const { runs, turnItems } = yield* orchestrator.getThreadProjection(threadId);
+    return {
+      stops: turnItems.flatMap((item) =>
+        item.type === "run_interrupt_request" ? [item.message] : [],
+      ),
+      restarts: runs.flatMap((run) =>
+        run.userMessageId.includes("t4:stall-note:") ? [run.status] : [],
+      ),
+      stalls,
+    };
+  }).pipe(Effect.provide(layer));
+});
+
+describe("a Stop T3 accepted outlives stall recovery (AI-902)", () => {
+  it.effect("restarts a turn nobody stopped, also when the note's first send fails", () =>
+    Effect.gen(function* () {
+      const { stops, restarts } = yield* recoverTurn({ failedSends: 1 });
+      expect(stops).toEqual([STALL_RECOVERY_REASON]);
+      expect(restarts).toHaveLength(1);
+      expect(restarts[0]).not.toBe("cancelled");
+    }),
+  );
+
+  const byAgent = "Stopped by an agent: the plan changed";
+  it.effect.each([
+    [
+      "the user's Stop its provider has not acted on",
+      { at: { "before its silence": stop() } },
+      { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 0 },
+    ],
+    [
+      "another agent's Stop its provider has not acted on",
+      { at: { "before its silence": stop(byAgent) } },
+      { stops: [byAgent], stalls: 0 },
+    ],
+    [
+      "a Stop between the guard's read and its cut",
+      { at: { "before the cut": stop() } },
+      { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 0 },
+    ],
+    [
+      "a Stop while the cut turn is still ending",
+      { cutStaysOpen: true, at: { "before the note": stop() } },
+      { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "a Stop once the cut turn has ended",
+      { at: { "before the note": stop() } },
+      { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "a Force stop once the cut turn has ended",
+      { at: { "before the note": forceStop } },
+      { stops: [FORCE_STOP_REASON], stalls: 1 },
+    ],
+    [
+      "a Stop of the message that ran after the cut",
+      { nextMessage: true, at: { "before the note": stop() } },
+      { stops: [STALL_RECOVERY_REASON, RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "a Force stop of the message that ran after the cut",
+      { nextMessage: true, at: { "before the note": forceStop } },
+      { stops: [STALL_RECOVERY_REASON], stalls: 1 },
+    ],
+    [
+      "a Stop of the parent whose helper was cut",
+      {
+        helper: true,
+        at: {
+          "before the note": (turn: StalledTurn) =>
+            stop()({ ...turn, threadId: turn.parentId }).pipe(
+              Effect.andThen(Effect.orDie(turn.worker.drain())),
+            ),
+        },
+      },
+      { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "a Stop of the message that holds the note unread",
+      { nextMessage: true, noteUnread: true, afterwards: stop() },
+      { stops: [STALL_RECOVERY_REASON, RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "a Force stop of the message that holds the note unread",
+      { nextMessage: true, noteUnread: true, afterwards: forceStop },
+      { stops: [STALL_RECOVERY_REASON], stalls: 1 },
+    ],
+  ] as const)("keeps %s", ([, input, expected]) =>
+    Effect.gen(function* () {
+      expect(yield* recoverTurn(input)).toEqual({ ...expected, restarts: [] });
+    }),
+  );
+
+  it.effect("drops a note that still waits behind the turn a Force stop ends", () =>
+    Effect.gen(function* () {
+      const { stops, restarts } = yield* recoverTurn({
+        cutStaysOpen: true,
+        afterwards: forceStop,
+      });
+      expect(stops).toEqual([FORCE_STOP_REASON]);
+      expect(restarts).toEqual(["cancelled"]);
+    }),
+  );
+
+  it.effect("lets no cut in between a Force stop's kill and its end of the turn", () =>
+    Effect.gen(function* () {
+      // The guard's own cut, first in line for the thread while the kill holds it.
+      let cut: Fiber.Fiber<unknown, unknown> | undefined;
+      const { stops, restarts } = yield* recoverTurn({
+        onKill: ({ orchestrator, threadId }) =>
+          orchestrator.getThreadProjection(threadId).pipe(
+            Effect.orDie,
+            Effect.flatMap(({ runs }) =>
+              orchestrator
+                .dispatch({
+                  type: "run.interrupt",
+                  commandId: CommandId.make("waiting-cut"),
+                  threadId,
+                  runId: runs[0]!.id,
+                  reason: STALL_RECOVERY_REASON,
+                })
+                .pipe(Effect.forkDetach({ startImmediately: true })),
+            ),
+            Effect.tap((fiber) => Effect.sync(() => (cut = fiber))),
+          ),
+        at: {
+          "before the cut": (turn) =>
+            forceStop(turn).pipe(Effect.andThen(Effect.suspend(() => Fiber.await(cut!)))),
+        },
+      });
+      expect(stops).toEqual([]);
+      expect(restarts).toEqual([]);
+    }),
   );
 });

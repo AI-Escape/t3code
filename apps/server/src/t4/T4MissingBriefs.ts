@@ -19,7 +19,7 @@ import { isNonBlockingMessageQuestion, readOpenCard } from "./openQuestionBrief.
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import { briefResumeMessagePrefix } from "./questionBrief.ts";
 import * as T4Delivery from "./T4Delivery.ts";
-import { decidedStop } from "./T4Stalls.ts";
+import { decidedStop } from "./t4Notes.ts";
 import {
   hasBlockingRuntimeRequest,
   isRetired,

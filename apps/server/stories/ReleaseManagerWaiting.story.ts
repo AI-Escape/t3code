@@ -4,6 +4,7 @@ import {
   type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -13,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as SqlError from "effect/sql/SqlError";
 
 import { isShownUserMessageItem } from "../src/orchestration-v2/modelSwitch.ts";
+import { stallNoteId } from "../src/t4/t4Notes.ts";
 import * as T4Sql from "../src/t4/T4Sql.ts";
 import * as T4Store from "../src/t4/T4Store.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
@@ -247,6 +249,38 @@ describe("Spec: a release manager reads what waits for it together (AI-901)", ()
         Story.turnStarts(rm, /and look at #9$/),
         Story.emit(Provider.turnCompleted(rm)),
         Story.turnStarts(rm, /2 messages waited[^]*PR #1 is green[^]*PR #2 is green$/),
+      ),
+    );
+  });
+
+  it.effect("leaves the restart of a stalled turn out once somebody stopped it (AI-902)", () => {
+    const name = "rm-stopped-restart";
+    const rm = Thread.ref("rm-stopped-restart");
+    const story = Story.make({ name });
+    return withReleaseManager(name, rm, () =>
+      story(
+        Story.runningTurn(rm, "release what is green"),
+        Story.when(
+          handoff(rm, 1),
+          Thread.queue(rm, "(Thread tools: your turn stalled.)", {
+            createdBy: "agent",
+            creationSource: "server",
+            messageId: stallNoteId(
+              RunId.make(`run:thread:${encodeURIComponent(rm)}:ordinal:1`),
+              "restart",
+            ),
+          }),
+          handoff(rm, 2),
+        ),
+        Story.when(Thread.stop(rm)),
+        Story.turnInterrupts(rm),
+        Story.when(Thread.resumeQueue(rm)),
+        Story.turnStarts(
+          rm,
+          /2 messages waited[^]*=== 1 of 2, [^]*PR #1 is green[^]*PR #2 is green$/,
+        ),
+        Story.emit(Provider.turnCompleted(rm)),
+        Story.runs(rm, ["interrupted", "completed", "cancelled", "cancelled"]),
       ),
     );
   });

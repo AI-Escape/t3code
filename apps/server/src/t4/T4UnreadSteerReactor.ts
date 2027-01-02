@@ -11,6 +11,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { withUnreadNote } from "./answerReceipts.ts";
+import { STALL_NOTE_STOPPED } from "./t4Notes.ts";
 
 export class T4UnreadSteerReactor extends Context.Service<
   T4UnreadSteerReactor,
@@ -43,17 +44,25 @@ const make = Effect.gen(function* () {
       );
       if (message === undefined) return;
       // Ids derive from the dropped message, so a replayed event sends it once.
-      yield* engine.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make(`server:t4-unread-steer:${item.messageId}`),
-        threadId: item.threadId,
-        messageId: MessageId.make(`message:t4-unread-steer:${item.messageId}`),
-        text: withUnreadNote(message),
-        attachments: message.attachments,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "agent",
-        creationSource: "server",
-      });
+      yield* engine
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`server:t4-unread-steer:${item.messageId}`),
+          threadId: item.threadId,
+          messageId: MessageId.make(`message:t4-unread-steer:${item.messageId}`),
+          text: withUnreadNote(message),
+          attachments: message.attachments,
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        })
+        .pipe(
+          // The note that restarts a stalled turn: that Stop stands (AI-902).
+          Effect.catchIf(
+            (error) => error.cause === STALL_NOTE_STOPPED,
+            () => Effect.void,
+          ),
+        );
     },
     (effect, event) =>
       effect.pipe(
