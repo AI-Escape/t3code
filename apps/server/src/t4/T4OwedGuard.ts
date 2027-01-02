@@ -108,6 +108,9 @@ const lastTouchMs = (
   return stamps.length === 0 ? Number.NaN : Math.max(...stamps);
 };
 
+const isStalled = (wake: T4WakeSources.WakeSources | null): boolean =>
+  wake !== null && wake.exempt === null && !wake.settling && wake.sources.length === 0;
+
 const summarizeHandoffs = (incoming: ReadonlyArray<Pick<T4Store.T4Handoff, "summary">>): string =>
   incoming
     .slice(0, 3)
@@ -212,17 +215,21 @@ export const sweepWith = Effect.fn("t4.T4OwedGuard.sweepWith")(
     );
     const metaKeys = candidates.map(({ thread }) => `owed-guard:${thread.id}`);
     const marks = yield* store.metaValues(metaKeys);
+    const inLists = yield* T4WakeSources.wakeSourcesInLists();
 
     for (const { thread, incoming, idleMs } of candidates) {
       if (openEscalations.has(thread.id)) continue;
-      const wake = yield* readWakeSources(thread.id);
-      if (wake === null || wake.exempt !== null || wake.settling || wake.sources.length > 0) {
-        continue;
-      }
-
       const key = handoffFingerprint(incoming);
       const metaKey = `owed-guard:${thread.id}`;
       const prev = parseRecord(marks.get(metaKey));
+      if (
+        prev?.key === key &&
+        (prev.escalatedAt !== undefined || now - prev.nudgedAt < ESCALATE_AFTER_MS)
+      ) {
+        continue;
+      }
+      // Nearly every thread waits for something in the lists; only the others get a look of their own.
+      if (!isStalled(inLists(thread)) || !isStalled(yield* readWakeSources(thread.id))) continue;
 
       const stillStalled = Effect.fn("t4.T4OwedGuard.stillStalled")(
         function* (requiredSender?: string) {
@@ -248,13 +255,7 @@ export const sweepWith = Effect.fn("t4.T4OwedGuard.sweepWith")(
                 : entry.fromThreadId === requiredSender),
           );
           if (!stillOwes) return false;
-          const freshWake = yield* readWakeSources(thread.id);
-          return (
-            freshWake !== null &&
-            freshWake.exempt === null &&
-            !freshWake.settling &&
-            freshWake.sources.length === 0
-          );
+          return isStalled(yield* readWakeSources(thread.id));
         },
         (effect, _requiredSender?: string) => Effect.orElseSucceed(effect, () => false),
       );
@@ -279,10 +280,6 @@ export const sweepWith = Effect.fn("t4.T4OwedGuard.sweepWith")(
           owes: incoming.length,
           idleMinutes: Math.round(idleMs / 60_000),
         });
-        continue;
-      }
-
-      if (prev.escalatedAt !== undefined || now - prev.nudgedAt < ESCALATE_AFTER_MS) {
         continue;
       }
 

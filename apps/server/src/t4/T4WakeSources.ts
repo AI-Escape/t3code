@@ -169,53 +169,81 @@ export function wakeSourcesOf(input: WakeInputs): WakeSources {
   return { threadId: id, sources, exempt, settling: input.settling };
 }
 
-/** A thread's wake sources, or null when the thread does not exist. Each part read fails soft. */
+/** The lists that can hold a wake source, for one thread or for all. Each part read fails soft. */
+const readLists = Effect.fnUntraced(function* (threadId?: string) {
+  const store = yield* T4Store.T4Store;
+  const scheduled = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
+  const runWatch = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
+  const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
+  const one = threadId === undefined ? undefined : { threadId };
+  return {
+    scheduled:
+      scheduled._tag === "Some"
+        ? yield* scheduled.value.pendingWakes(threadId).pipe(Effect.orElseSucceed(() => []))
+        : [],
+    legacyWakes: yield* store.wakes(threadId).pipe(Effect.orElseSucceed(() => [])),
+    // An unreadable list may hold this thread's wait, so it counts as one.
+    runWatches:
+      runWatch._tag === "Some"
+        ? yield* runWatch.value.watches.pipe(
+            Effect.orElseSucceed(() => (one ? [{ ...one, name: "(unreadable)", runId: "" }] : [])),
+          )
+        : [],
+    replyWatches:
+      replyWatch._tag === "Some"
+        ? yield* replyWatch.value.watches.pipe(
+            Effect.orElseSucceed(() => (one ? [{ ...one, who: "(unreadable)" }] : [])),
+          )
+        : [],
+    handoffs: yield* store.openHandoffs(one && [one.threadId]).pipe(Effect.orElseSucceed(() => [])),
+    releases: yield* store
+      .releaseQueue(one && { wakeThreadId: one.threadId })
+      .pipe(Effect.orElseSucceed(() => [])),
+    waitingOn: yield* store.releaseWaiters(one ?? {}).pipe(Effect.orElseSucceed(() => [])),
+    settling: yield* store.settleRequests().pipe(Effect.orElseSucceed(() => new Map())),
+  };
+});
+
+const wakeSourcesIn = (
+  lists: Effect.Success<ReturnType<typeof readLists>>,
+  shell: Shell,
+  childTasks: WakeInputs["childTasks"],
+) => {
+  const isMine = (entry: { readonly threadId: string }) => entry.threadId === shell.id;
+  return wakeSourcesOf({
+    ...lists,
+    shell,
+    childTasks,
+    scheduled: lists.scheduled.filter(isMine),
+    legacyWakes: lists.legacyWakes.filter(isMine).length,
+    waitingOn: lists.waitingOn.filter(isMine),
+    settling: lists.settling.has(shell.id),
+  });
+};
+
+/** A thread's wake sources, or null when the thread does not exist. */
 export const wakeSourcesFor = Effect.fn("t4.wakeSourcesFor")(function* (threadId: string) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const shell = yield* threads
     .getThreadShell(ThreadId.make(threadId))
     .pipe(Effect.orElseSucceed(() => null));
   if (shell === null) return null;
-  const store = yield* T4Store.T4Store;
-  const scheduledService = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
-  const scheduled =
-    scheduledService._tag === "Some"
-      ? yield* scheduledService.value.pendingWakes(threadId).pipe(Effect.orElseSucceed(() => []))
-      : [];
-  const runWatch = yield* Effect.serviceOption(T4RunWatch.T4RunWatch);
-  const replyWatch = yield* Effect.serviceOption(T4ReplyWatch.T4ReplyWatch);
-  return wakeSourcesOf({
-    shell,
-    childTasks: yield* threads
-      .getThreadRecords(ThreadId.make(threadId), ["subagents"], { omitSettledSubagents: true })
-      .pipe(
-        Effect.map((records) => records.subagents),
-        Effect.orElseSucceed(() => []),
-      ),
-    scheduled,
-    legacyWakes: (yield* store.wakes(threadId).pipe(Effect.orElseSucceed(() => []))).length,
-    // An unreadable list may hold this thread's wait, so it counts as one.
-    runWatches:
-      runWatch._tag === "Some"
-        ? yield* runWatch.value.watches.pipe(
-            Effect.orElseSucceed(() => [{ threadId, name: "(unreadable)", runId: "" }]),
-          )
-        : [],
-    replyWatches:
-      replyWatch._tag === "Some"
-        ? yield* replyWatch.value.watches.pipe(
-            Effect.orElseSucceed(() => [{ threadId, who: "(unreadable)" }]),
-          )
-        : [],
-    handoffs: yield* store.openHandoffs([threadId]).pipe(Effect.orElseSucceed(() => [])),
-    releases: yield* store
-      .releaseQueue({ wakeThreadId: threadId })
-      .pipe(Effect.orElseSucceed(() => [])),
-    waitingOn: yield* store.releaseWaiters({ threadId }).pipe(Effect.orElseSucceed(() => [])),
-    settling: (yield* store.settleRequests().pipe(Effect.orElseSucceed(() => new Map()))).has(
-      threadId,
-    ),
-  });
+  const childTasks = yield* threads
+    .getThreadRecords(shell.id, ["subagents"], { omitSettledSubagents: true })
+    .pipe(
+      Effect.map((records) => records.subagents),
+      Effect.orElseSucceed(() => []),
+    );
+  return wakeSourcesIn(yield* readLists(threadId), shell, childTasks);
+});
+
+/**
+ * For a look at many threads: each list is read once, for all of them. It leaves out child tasks and
+ * lists that cannot be read, so only `wakeSourcesFor` can tell that nothing wakes a thread.
+ */
+export const wakeSourcesInLists = Effect.fn("t4.wakeSourcesInLists")(function* () {
+  const lists = yield* readLists();
+  return (shell: Shell) => wakeSourcesIn(lists, shell, []);
 });
 
 /**
