@@ -15,12 +15,13 @@ export type WakeSchedule =
   | { readonly type: "fixed_time"; readonly timeOfDay: string }
   | { readonly type: "webhook" };
 
-const MAX_WAKE_NOTE_CHARS = 2000;
+const MAX_WAKE_NOTE_CHARS = 4000;
 
 /**
  * A wake's note is read by the user too, and it was being used as storage:
  * usa-rs's release manager rewrote a 10-30 KB queue into it every 10 minutes
  * (3.4 MB of wake messages in a week, 2026-10-29).
+ * At 2,000 it refused 7 of 908 notes in a week, each under 2,700 characters (AI-919).
  */
 export function wakeNoteRefusal(note: string): string | undefined {
   return note.length <= MAX_WAKE_NOTE_CHARS
