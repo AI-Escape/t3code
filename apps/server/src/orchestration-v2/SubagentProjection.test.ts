@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   delegatedTaskProgress,
+  delegatedTaskReportRuns,
   subagentResultForRun,
   makeSubagentChildThread,
   makeSubagentConversationArtifacts,
@@ -213,6 +214,27 @@ it("waits for nested work and retains the report across monitor acknowledgements
   });
   assert.equal(held.state, "result_available");
   assert.equal(held.resultRun?.id, cancelled.id);
+  // t4 fork (AI-856): a start that failed is the task's outcome, a message taken back is not.
+  for (const [status, result] of [
+    ["failed", "followup"],
+    ["cancelled", "initial"],
+  ] as const) {
+    const unstarted = { ...pending, status, completedAt: childCreatedAt };
+    const silent = {
+      ...run,
+      id: RunId.make("silent"),
+      ordinal: 3,
+      completedAt: DateTime.add(childCreatedAt, { seconds: 1 }),
+    };
+    const runs = [run, unstarted];
+    assert.equal(delegatedTaskProgress({ ...projection, runs }).resultRun?.id, RunId.make(result));
+    assert.deepEqual(
+      delegatedTaskReportRuns({ ...projection, runs: [...runs, silent] }, silent).map(
+        ({ id }) => id,
+      ),
+      status === "failed" ? [] : [run.id],
+    );
+  }
   const report = { ...pending, status: "completed" as const, startedAt: parentCreatedAt };
   const monitor = { ...report, id: RunId.make("monitor"), ordinal: 3 };
   const artifacts = makeSubagentConversationArtifacts({

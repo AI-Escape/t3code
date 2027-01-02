@@ -301,7 +301,7 @@ export function delegatedTaskReportRuns(
     .filter(
       (candidate) =>
         candidate.id !== run.id &&
-        candidate.startedAt !== null &&
+        runHasOutcome(candidate) &&
         candidate.status !== "rolled_back" &&
         !monitorRuns.has(candidate.id) &&
         runRanAfter(run, candidate),
@@ -440,6 +440,14 @@ export function subagentHoldsCompletion(
 }
 
 /**
+ * A run taken back before it started has no outcome. t4 fork (AI-856): one that failed to start has
+ * one, such as the usage limit that refused it.
+ */
+export function runHasOutcome(run: Pick<OrchestrationV2Run, "startedAt" | "status">): boolean {
+  return run.startedAt !== null || run.status === "failed";
+}
+
+/**
  * `unsettled`: the task has no result and no cancel, so a Monitor-woken run that completed
  * continued its wait and is its work, not an acknowledgement after its report. A cancel keeps
  * the run it stopped as the result.
@@ -487,7 +495,7 @@ export function delegatedTaskProgress(
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
     );
   const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+    .filter((run) => terminal(run.status) && (runHasOutcome(run) || run.ordinal === 1))
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
   return {
     state:

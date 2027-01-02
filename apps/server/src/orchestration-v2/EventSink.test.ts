@@ -1952,6 +1952,84 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
       assert.equal(providerThread?.lastRunOrdinal, 2);
       assert.equal(providerThread?.status, "active");
       assert.deepEqual(providerThread?.pendingBackgroundTasks ?? [], []);
+
+      // t4 fork (AI-856): until the newer run ends without a start, it may still take the thread over.
+      const newerRun = makeRun(threadId, RunId.make(`${runId}:newer`), now, {
+        ordinal: 2,
+        providerThreadId,
+      });
+      for (const [status, committed] of [
+        ["starting", false],
+        ["failed", true],
+      ] as const) {
+        yield* eventSink.write({
+          events: [
+            runEvent(
+              `event:foundation-provider-thread-owner:newer-${status}`,
+              status === "starting" ? "run.created" : "run.updated",
+              {
+                ...newerRun,
+                status,
+                startedAt: null,
+                completedAt: status === "failed" ? afterReplacement : null,
+              },
+              afterReplacement,
+            ),
+          ],
+        });
+        const write = yield* eventSink.writeIfProviderThreadOwner({
+          providerThreadId,
+          runId,
+          activeAttemptId: replacementAttemptId,
+          expectedLastRunOrdinal: 1,
+          events: [
+            providerThreadUpdatedEvent(
+              `event:foundation-provider-thread-owner:after-${status}`,
+              baseProviderThread,
+              afterReplacement,
+            ),
+          ],
+        });
+        assert.equal(write.committed, committed, status);
+      }
+
+      // The next run that starts takes the thread over again.
+      yield* eventSink.write({
+        events: [
+          runEvent(
+            "event:foundation-provider-thread-owner:later-run",
+            "run.created",
+            {
+              ...newerRun,
+              id: RunId.make(`${runId}:later`),
+              ordinal: 3,
+              status: "running",
+              startedAt: afterReplacement,
+              completedAt: null,
+            },
+            afterReplacement,
+          ),
+          providerThreadUpdatedEvent(
+            "event:foundation-provider-thread-owner:later-run-owns",
+            { ...baseProviderThread, lastRunOrdinal: 3, updatedAt: afterReplacement },
+            afterReplacement,
+          ),
+        ],
+      });
+      const afterLaterRun = yield* eventSink.writeIfProviderThreadOwner({
+        providerThreadId,
+        runId,
+        activeAttemptId: replacementAttemptId,
+        expectedLastRunOrdinal: 1,
+        events: [
+          providerThreadUpdatedEvent(
+            "event:foundation-provider-thread-owner:after-later-run",
+            baseProviderThread,
+            afterReplacement,
+          ),
+        ],
+      });
+      assert.isFalse(afterLaterRun.committed);
     }),
   );
 });

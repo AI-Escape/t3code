@@ -521,6 +521,13 @@ after the stop and started the same work again, so both were paid for.
 - **A notice that waits behind the stop continues the resumed run's task.** On a task of its own, the
   parent got a second, empty result, or the answer under the name of the notice. A Monitor update is
   left out, as always: its "nothing new" took the place of the answer.
+- **A start that the limit refuses is a stop too** (`runHasOutcome`). A command of a helper can end
+  while every account is used up, and the run with its notice then never starts (AI-932). T3 passed over
+  that run, because it has no start time, and the parent got the run before it as the answer: "I'm
+  waiting for the tests". Only a message taken back before it started has no outcome.
+- **A refused run takes nothing over** (`writeIfProviderThreadOwner`). Only the newest run saves the
+  helper's background list, and the refused one never does. The run before it goes on, so that the end
+  of another command still reaches the parent.
 
 ## A helper that cannot start because of a usage limit (AI-932)
 
