@@ -12,9 +12,10 @@ import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
-import type * as Tracer from "effect/Tracer";
+import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
 import * as SqliteClient from "./nodeSqliteClient.ts";
@@ -26,7 +27,19 @@ const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefi
 const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 const checkpointWorkerOverrides = vi.hoisted(() => ({
   frames: undefined as number | undefined,
+  restartFrames: undefined as number | undefined,
   maxAgeMs: undefined as number | undefined,
+}));
+const failingRestarts = vi.hoisted(() => ({
+  on: false,
+  source: `{
+    const { DatabaseSync } = require("node:sqlite");
+    const { prepare } = DatabaseSync.prototype;
+    DatabaseSync.prototype.prepare = function (sql) {
+      if (sql.includes("(RESTART)")) throw new Error("disk I/O error");
+      return prepare.call(this, sql);
+    };
+  }`,
 }));
 
 vi.mock("node:worker_threads", async (importOriginal) => {
@@ -37,8 +50,10 @@ vi.mock("node:worker_threads", async (importOriginal) => {
       const data = args[1]?.workerData;
       if (data?.frames !== undefined) {
         data.frames = checkpointWorkerOverrides.frames ?? data.frames;
+        data.restartFrames = checkpointWorkerOverrides.restartFrames ?? data.restartFrames;
         data.maxAgeMs = checkpointWorkerOverrides.maxAgeMs ?? 25;
       }
+      if (failingRestarts.on) args[0] = failingRestarts.source + String(args[0]);
       super(
         ...((silentWorkers.on
           ? ["setInterval(() => {}, 1 << 30);", { eval: true }]
@@ -1044,6 +1059,229 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       yield* sql`DELETE FROM blobs WHERE rowid = 2`;
       assert.isAtMost(yield* walSize, limit);
       assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[23]]);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const currentWriter = () =>
+  startedWorkers.filter((entry) => !checkpointWorkers.includes(entry)).at(-1)!;
+
+/** The checkpoint worker's look at the WAL, with the outcome of the restart it asked for. */
+type Look = readonly [log: number, restart?: unknown];
+
+interface BusyLog {
+  readonly sql: SqlClient.SqlClient;
+  readonly other: NodeSqlite.DatabaseSync;
+  readonly look: Effect.Effect<Look>;
+  /** One save amid overlapping short reads: there is always one, and it keeps the last frame uncopied. */
+  readonly save: Effect.Effect<Look, SqlError>;
+}
+
+const startReading = (database: NodeSqlite.DatabaseSync) => {
+  database.exec("BEGIN");
+  database.prepare("SELECT value FROM counters").get();
+  return database;
+};
+
+// The WAL is copied every 4 frames and may restart from 8 on.
+const withBusyLog = <A, E>(use: (busy: BusyLog) => Effect.Effect<A, E>) =>
+  Effect.gen(function* () {
+    const { filename, other } = yield* makeTempDatabase;
+    other.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const readers = yield* Effect.forEach([0, 1], () =>
+      Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(filename)),
+        (database) => Effect.sync(() => database.close()),
+      ),
+    );
+    const checked = yield* Queue.unbounded<{ readonly log: number; readonly restart: boolean }>();
+    const restarts = yield* Queue.unbounded<unknown>();
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        if (options.name !== "SqliteClient.restartWal") return span;
+        const end = span.end.bind(span);
+        return Object.assign(span, {
+          end: (...args: Parameters<typeof end>) => {
+            end(...args);
+            Queue.offerUnsafe(restarts, span.attributes.get("db.wal_restart.outcome"));
+          },
+        });
+      },
+    });
+    yield* fakeCheckpointNotifications;
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        checkpointWorkerOverrides.frames = 4;
+        checkpointWorkerOverrides.restartFrames = 8;
+        checkpointWorkerOverrides.maxAgeMs = 60_000;
+      }),
+      () =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          let reading: NodeSqlite.DatabaseSync | undefined;
+          const stopReading = () => {
+            reading?.exec("COMMIT");
+            reading = undefined;
+          };
+          // Listens before the client does, so a short read has ended when the writer is asked.
+          checkpointWorkers
+            .at(-1)!
+            .prependListener(
+              "message",
+              (message: { type: string; log: number; restart: boolean }) => {
+                if (message.type !== "checked") return;
+                if (message.restart) stopReading();
+                Queue.offerUnsafe(checked, message);
+              },
+            );
+          const look = Effect.gen(function* () {
+            vi.advanceTimersByTime(50);
+            const { log, restart } = yield* Queue.take(checked);
+            return (restart ? [log, yield* Queue.take(restarts)] : [log]) satisfies Look;
+          });
+          const save = Effect.gen(function* () {
+            reading ??= startReading(readers[0]!);
+            yield* sql`UPDATE counters SET value = value + 1`;
+            const seen = yield* look;
+            const next = startReading(readers.find((reader) => reader !== reading)!);
+            stopReading();
+            reading = next;
+            return seen;
+          });
+          yield* sql`PRAGMA busy_timeout = 4321`;
+          const result = yield* use({ sql, other, look, save });
+          stopReading();
+          return result;
+        }).pipe(
+          Effect.provide(SqliteClient.layer({ filename, writerWorker: true })),
+          Effect.provideService(Tracer.Tracer, tracer),
+        ),
+      () =>
+        Effect.sync(() => {
+          checkpointWorkerOverrides.frames = undefined;
+          checkpointWorkerOverrides.restartFrames = undefined;
+          checkpointWorkerOverrides.maxAgeMs = undefined;
+        }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+it.effect("restarts a long WAL between two saves while short reads go on", () =>
+  withBusyLog(({ sql, look, save }) =>
+    Effect.gen(function* () {
+      const untilRestart: ReadonlyArray<Look> = [[1], [2], [3], [4], [5], [6], [7], [8, "done"]];
+      assert.deepEqual(yield* Effect.replicateEffect(save, 8), untilRestart);
+      // The WAL keeps its old length until the next save, which is no reason to ask again.
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 8 }]);
+      assert.deepEqual(yield* look, [8]);
+      assert.deepEqual(yield* Effect.replicateEffect(save, 10), [...untilRestart, [1], [2]]);
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 18 }]);
+      assert.deepEqual(yield* sql`PRAGMA busy_timeout`, [{ timeout: 4321 }]);
+    }),
+  ),
+);
+
+it.effect("asks for a restart less often while long reads refuse it, and saves go on", () =>
+  withBusyLog(({ sql, other, save }) =>
+    Effect.gen(function* () {
+      yield* Effect.replicateEffect(save, 7);
+      startReading(other);
+      assert.deepEqual(yield* save, [8, "refused"]);
+      assert.deepEqual(yield* Effect.replicateEffect(save, 3), [[9], [10], [11]]);
+      other.exec("COMMIT");
+      startReading(other);
+      assert.deepEqual(yield* save, [12, "refused"]);
+      other.exec("COMMIT");
+      const looks = yield* Effect.replicateEffect(save, 9);
+      assert.deepEqual(looks.slice(0, 7), [[13], [14], [15], [16], [17], [18], [19]]);
+      assert.deepEqual(looks.slice(7), [[20, "done"], [1]]);
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 21 }]);
+    }),
+  ),
+);
+
+it.effect("restarts the WAL after an open transaction commits, not inside it", () =>
+  withBusyLog(({ sql, look, save }) =>
+    Effect.gen(function* () {
+      yield* Effect.replicateEffect(save, 7);
+      yield* sql`UPDATE counters SET value = value + 1`;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`UPDATE counters SET value = value + 1`;
+          assert.deepEqual(yield* look, [8, "not now"]);
+          yield* sql`UPDATE counters SET value = value + 1`;
+        }),
+      );
+      assert.deepEqual(yield* look, [9, "done"]);
+      assert.deepEqual(yield* save, [1]);
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 11 }]);
+    }),
+  ),
+);
+
+it.effect("keeps the writer's lock timeout when a restart of the WAL fails", () =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      failingRestarts.on = true;
+    }),
+    () =>
+      withBusyLog(({ sql, save }) =>
+        Effect.gen(function* () {
+          yield* Effect.replicateEffect(save, 7);
+          assert.deepEqual(yield* save, [8, "refused"]);
+          assert.deepEqual(yield* sql`PRAGMA busy_timeout`, [{ timeout: 4321 }]);
+          assert.deepEqual(yield* save, [9]);
+          yield* Effect.promise(() => currentWriter().terminate());
+          assert.deepEqual(yield* sql`PRAGMA busy_timeout`, [{ timeout: 4321 }]);
+        }),
+      ),
+    () =>
+      Effect.sync(() => {
+        failingRestarts.on = false;
+      }),
+  ),
+);
+
+it.effect("leaves copying a long WAL to the checkpoint worker at a save", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-long-wal-" });
+    const filename = path.join(directory, "state.sqlite");
+    const other = yield* Effect.acquireRelease(
+      Effect.sync(() => new NodeSqlite.DatabaseSync(filename)),
+      (database) => Effect.sync(() => database.close()),
+    );
+    other.exec("PRAGMA page_size = 512; PRAGMA journal_mode = WAL; CREATE TABLE blobs(data BLOB)");
+    other.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    // The checkpoint worker hears of nothing, so only the writer can copy.
+    yield* fakeCheckpointNotifications;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO blobs VALUES (zeroblob(11000000))`;
+      const wal = other.prepare("PRAGMA wal_checkpoint(NOOP)").get();
+      assert.isAbove(Number(wal?.log), 20_000);
+      assert.equal(wal?.checkpointed, 0);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("gives the writer its own checkpoints back once the checkpoint worker stops", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const limit = sql<{ frames: number }>`PRAGMA wal_autocheckpoint`.values;
+      const stopWriter = Effect.promise(() => currentWriter().terminate());
+      assert.deepEqual(yield* limit, [[200_000]]);
+      yield* stopWriter;
+      assert.deepEqual(yield* limit, [[200_000]]);
+      // No writer hears of this one: the next starts with it.
+      yield* stopWriter;
+      yield* Effect.promise(() => checkpointWorkers.at(-1)!.terminate());
+      assert.deepEqual(yield* limit, [[20_000]]);
+      yield* stopWriter;
+      assert.deepEqual(yield* limit, [[20_000]]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
