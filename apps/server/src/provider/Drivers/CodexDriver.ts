@@ -395,8 +395,8 @@ export const CodexDriver: ProviderDriver<
           // t4 fork (AI-932)
           Effect.tap((reading) =>
             Effect.sync(() => {
-              if (side.accountKey !== undefined && reading && "usageLimits" in reading)
-                endCodexAccountMark(side.accountKey, reading.usageLimits);
+              if (side.account && reading && "usageLimits" in reading)
+                endCodexAccountMark(side.account, reading.usageLimits);
             }),
           ),
         ),

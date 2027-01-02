@@ -627,8 +627,8 @@ export const codexSideProcessLaunch = (
   readonly homePath: string;
   readonly launchArgs: string;
   readonly environment: NodeJS.ProcessEnv;
-  /** The listed account it runs on; absent without t4 Codex accounts. */
-  readonly accountKey?: string;
+  /** The listed account it runs on and its used-up mark; absent without t4 Codex accounts. */
+  readonly account?: { readonly key: string; readonly markedUntil: number | undefined };
 } => {
   if (!hasCodexAccounts(env)) {
     return {
@@ -638,17 +638,18 @@ export const codexSideProcessLaunch = (
     };
   }
   const picked = pickCodexAccount(nowMs, env);
+  const account = { key: picked.key, markedUntil: loadState(env).get(picked.key) };
   if (picked.home === undefined) {
     return {
       homePath: settings.homePath,
       launchArgs: settings.launchArgs,
       environment,
-      accountKey: picked.key,
+      account,
     };
   }
   ensureCodexShadowHome(picked.home, env);
   return {
-    accountKey: picked.key,
+    account,
     homePath: picked.home,
     launchArgs: codexShadowLaunchArgs(picked.home, settings.launchArgs),
     environment: codexAccountEnvironment(environment, picked),
@@ -679,12 +680,12 @@ export const markCodexAccountExhausted = (
 };
 
 /**
- * Ends `key`'s used-up mark when a usage reading of that account shows room (AI-932): after an early
- * reset it would otherwise count as used up until the reset first named. A limit that names models
- * does not use up the account.
+ * Ends an account's used-up mark when a usage reading shows room (AI-932): after an early reset it
+ * would otherwise count as used up until the reset first named. `account` is from before the reading,
+ * so a mark made meanwhile stays. A limit that names models does not use up the account.
  */
 export const endCodexAccountMark = (
-  key: string,
+  { key, markedUntil }: { readonly key: string; readonly markedUntil: number | undefined },
   usage: Pick<ServerProviderUsageLimits, "windows" | "unavailable">,
   env: NodeJS.ProcessEnv = process.env,
 ): void => {
@@ -692,7 +693,7 @@ export const endCodexAccountMark = (
   if (usage.unavailable !== undefined || windows.length === 0) return;
   if (windows.some((window) => (window.usedPercent ?? 100) >= 100)) return;
   const marks = loadState(env);
-  if (marks.delete(key)) saveState(env, marks);
+  if (marks.get(key) === markedUntil && marks.delete(key)) saveState(env, marks);
 };
 
 /** Whether a limit on `current` hands the thread to another Codex account at once. */

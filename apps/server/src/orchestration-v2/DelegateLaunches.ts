@@ -360,7 +360,10 @@ function opensAt(
   return at;
 }
 
-/** t4 fork (AI-932): takes away what still holds `model` once its pool has an account again. */
+/**
+ * t4 fork (AI-932): takes away what still holds `model` once its pool has an account again. The
+ * starts that waited for it then go one after the other, as at the hold's own end.
+ */
 function open(account: Account, model: string | undefined, now: number) {
   if (account.quota?.reset) {
     delete account.quota;
@@ -368,7 +371,10 @@ function open(account: Account, model: string | undefined, now: number) {
   }
   if (model)
     for (const [id, hold] of account.modelResets)
-      if (limitsModel(id, hold, model)) account.modelResets.delete(id);
+      if (limitsModel(id, hold, model)) {
+        account.modelResets.delete(id);
+        limit(account, now);
+      }
 }
 
 function nextJob(account: Account, waiting: ReadonlySet<string>) {

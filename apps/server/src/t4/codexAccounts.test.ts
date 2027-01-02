@@ -168,21 +168,30 @@ describe("t4 codexAccounts", () => {
     });
     markCodexAccountExhausted("acct-1", 50_000, 1_000, env);
     markCodexAccountExhausted("acct-2", 60_000, 1_000, env);
+    const marked = () => {
+      const side = codexSideProcessLaunch({ homePath: "", launchArgs: "" }, {}, 1_000, env);
+      expect(side.account?.key).toBe("acct-1");
+      return side.account!;
+    };
     for (const usage of [
       { windows: [] },
       { windows: [window(20), window(100)] },
       { windows: [window(20, ["gpt-6.3-astra"])] },
       { windows: [window(20)], unavailable: { reason: "probeFailed" as const } },
     ]) {
-      endCodexAccountMark("acct-1", usage, env);
+      endCodexAccountMark(marked(), usage, env);
       expect(everyCodexAccountUsedUp(1_000, env)).toBe(true);
     }
-    endCodexAccountMark("acct-1", { windows: [window(20), window(0)] }, env);
+    const room = { windows: [window(20), window(0)] };
+    // The account ran out again while its usage was being read.
+    const before = marked();
+    markCodexAccountExhausted("acct-1", 55_000, 1_000, env);
+    endCodexAccountMark(before, room, env);
+    expect(everyCodexAccountUsedUp(1_000, env)).toBe(true);
+    endCodexAccountMark(marked(), room, env);
     expect(isCodexAccountExhausted("acct-1", 1_000, env)).toBe(false);
     expect(isCodexAccountExhausted("acct-2", 1_000, env)).toBe(true);
-    expect(
-      codexSideProcessLaunch({ homePath: "", launchArgs: "" }, {}, 1_000, env).accountKey,
-    ).toBe("acct-1");
+    expect(marked().markedUntil).toBeUndefined();
   });
 
   it("sees state clears and list reorders made externally by the dashboard", async () => {

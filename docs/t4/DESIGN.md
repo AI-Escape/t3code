@@ -429,11 +429,13 @@ parent ends its turn for its helper and heard nothing of that wait, so it did no
 - **The account pool decides, not the account that ran out** (`opensAt`). The queue saw only that one,
   while another account can be free earlier. Without any signed-in account the start goes on, so the
   provider says what is wrong.
+- **Starts that waited go one after the other** once there is room, also those held for one model: a
+  whole batch at once would hit the limit again.
 - **`quotaBlocks` leaves out the long waits.** It keeps the worker from claiming a start, and a start
   that is never claimed cannot leave the queue.
 - **A refusal for Codex reads its usage again.** Nothing else does between two starts of T3, so an
-  account that was reset early stayed used up. A reading with room ends the mark
-  (`endCodexAccountMark`). For Claude the dashboard does that.
+  account that was reset early stayed used up. A reading with room ends the mark it began with
+  (`endCodexAccountMark`), not one made meanwhile. For Claude the dashboard does that.
 
 ## Conversations on a rebuilt Session Box (AI-914)
 
