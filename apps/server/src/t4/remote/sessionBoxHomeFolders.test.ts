@@ -19,9 +19,11 @@ import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
 import { copyForRequest, inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
+  artifactsToUnpack,
   type CopyLimits,
   collectSafeFiles,
   listTree,
+  PRIVATE_FOLDER,
   pullHomeFolders,
   pullLinkedArtifacts,
   restoreArtifactFiles,
@@ -342,12 +344,15 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     agent.writePrivateFile("USA-1/newer-on-box.bin", "box", { mtimeMs: MTIME_MS + 60_000 });
     agent.writePrivateFile("USA-1/same.bin", "from mserv", { mtimeMs: MTIME_MS });
 
-    const relPaths = ["missing", "older-on-box", "newer-on-box", "same"].map(
-      (name) => `USA-1/${name}.bin`,
+    const files = await collectSafeFiles(
+      PRIVATE_FOLDER,
+      NodePath.join(homeDir, "private"),
+      "USA-1",
     );
-    expect(await restorePrivateFiles({ target, homeDir, relPaths })).toEqual({
+    expect(await restorePrivateFiles({ target, homeDir, files })).toEqual({
       sent: 2,
       noRoom: 0,
+      taken: { count: 0, names: [] },
     });
     expect(startedHere("t4-private-restore-")).toEqual([]);
     const boxDir = NodePath.join(tmp, "box/home/max/private");
@@ -358,6 +363,58 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     expect(onBox("newer-on-box.bin")).toBe("box");
     expect(NodeFS.statSync(NodePath.join(boxDir, "USA-1/missing.bin")).mode & 0o777).toBe(0o600);
     expect(NodeFS.readdirSync(boxDir)).toEqual(["USA-1"]);
+  });
+
+  it("sends nothing to a place where the session has a link or a file now (AI-895)", async () => {
+    const taken = ["dangling/a", "file/a", "folder", "link", "linked/sub/a"];
+    const boxHome = NodePath.join(tmp, "box/home/max");
+    const work = NodePath.join(boxHome, "work/base");
+    NodeFS.mkdirSync(work, { recursive: true });
+    for (const folder of [PRIVATE_FOLDER, ARTIFACTS_FOLDER]) {
+      for (const rel of [...taken, "plain/a"]) {
+        writeOnMserv(NodePath.join(homeDir, folder.name, "USA-1", rel), "mserv", MTIME_MS);
+      }
+      const onBox = (rel: string) => NodePath.join(boxHome, folder.name, "USA-1", rel);
+      NodeFS.mkdirSync(onBox("folder"), { recursive: true });
+      NodeFS.mkdirSync(onBox("plain"));
+      NodeFS.symlinkSync(work, onBox("linked"));
+      NodeFS.symlinkSync("gone", onBox("dangling"));
+      NodeFS.symlinkSync("gone", onBox("link"));
+      NodeFS.writeFileSync(onBox("file"), "box");
+    }
+    const filesOf = (folder: typeof PRIVATE_FOLDER) =>
+      collectSafeFiles(folder, NodePath.join(homeDir, folder.name), "USA-1");
+    const names = taken.map((rel) => `USA-1/${rel}`);
+    const artifacts = await filesOf(ARTIFACTS_FOLDER);
+    for (const disk of ["checked", "unchecked"] as const) {
+      const found = await artifactsToUnpack({ target, files: artifacts, disk });
+      expect(found.files.map(({ rel }) => rel)).toEqual(["USA-1/plain/a"]);
+      expect(found.taken).toEqual({ count: 5, names });
+    }
+
+    expect(
+      await restorePrivateFiles({ target, homeDir, files: await filesOf(PRIVATE_FOLDER) }),
+    ).toEqual({ sent: 1, noRoom: 0, taken: { count: 5, names } });
+    expect(
+      await restoreArtifactFiles({
+        target,
+        homeDir,
+        files: artifacts,
+        maxBytes: MIB,
+        maxFiles: 100,
+        shouldStop: () => false,
+      }),
+    ).toMatchObject({ sent: 1, taken: { count: 5, names }, failed: { count: 0 } });
+    for (const folder of ["private", "artifacts"]) {
+      const onBox = (rel: string) => NodePath.join(boxHome, folder, "USA-1", rel);
+      expect(NodeFS.readFileSync(onBox("plain/a"), "utf8")).toBe("mserv");
+      expect(NodeFS.readlinkSync(onBox("linked"))).toBe(work);
+      expect(NodeFS.readlinkSync(onBox("dangling"))).toBe("gone");
+      expect(NodeFS.readlinkSync(onBox("link"))).toBe("gone");
+      expect(NodeFS.readFileSync(onBox("file"), "utf8")).toBe("box");
+      expect(NodeFS.readdirSync(onBox("folder"))).toEqual([]);
+    }
+    expect(NodeFS.readdirSync(work)).toEqual([]);
   });
 
   it("keeps every ~/artifacts file whatever its size, readable for /dl/, and never moves a credential", async () => {
@@ -567,6 +624,7 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
       leftBehind: 1,
       leftBehindBytes: 30 * MIB,
       failed: { count: 0, names: [] },
+      taken: { count: 0, names: [] },
     });
     expect(agent.state.fsWriteCalls.map(({ size }) => size).toSorted((a, b) => a - b)).toEqual([
       10,

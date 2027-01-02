@@ -470,10 +470,13 @@ it.effect("a Session Box that fails to start ends the turn with the box's own er
       }
       const failed = yield* orchestrator.getThreadProjection(box.boxThreadId);
       expect(failed.runs.map((run) => run.status)).toEqual(["failed"]);
-      // The automatic recovery finds a failed box by this text.
+      // The automatic recovery finds a failed box by the box's own text at its end.
       expect(failed.turnItems.find((item) => item.type === "error")).toMatchObject({
         title: "Couldn't start the Session Box",
-        failure: { message: failure.message, code: null },
+        failure: {
+          message: `This session's work is saved, but its machine did not start. ${failure.message}`,
+          code: null,
+        },
       });
 
       yield* Ref.set(boxWorks, true);

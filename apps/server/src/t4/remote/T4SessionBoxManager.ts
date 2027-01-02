@@ -81,7 +81,7 @@ import { sendChangedFolders, type SessionBoxFolderBundle } from "./sessionBoxDef
 import { copyForRequest, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
-  artifactsSafeToUnpack,
+  artifactsToUnpack,
   collectSafeFiles,
   hasSameContent,
   isExcludedPrivateDirSegment,
@@ -95,6 +95,7 @@ import {
   restorePrivateFiles,
   writeHomeFile,
   type HomeFileEntry,
+  type NotedNames,
 } from "./sessionBoxHomeFolders.ts";
 import {
   ensureSessionBoxKeyPair,
@@ -8938,9 +8939,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     },
   );
 
+  const logTakenPlaces = (box: T4SessionBoxRow, folder: string, taken: NotedNames) =>
+    taken.count === 0
+      ? Effect.void
+      : Effect.logInfo("t4 session box keeps its own links and files where mserv has other files", {
+          boxId: box.boxId,
+          folder,
+          ...taken,
+        });
+
   /**
    * A new disk gets the smallest files of a folder over the budget, and the rest (`overflow`) after
-   * bootstrap. An existing disk still has its own copies, so a folder that does not fit is left out.
+   * bootstrap. An existing disk has most of it, so a folder whose missing files do not fit is left out.
    */
   const collectArtifactsBundle = Effect.fn("T4SessionBoxManager.collectArtifactsBundle")(function* (
     box: T4SessionBoxRow,
@@ -8948,9 +8958,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     disk: BootstrapDisk,
   ) {
     let groups = yield* collectArtifactGroupsForBox(box);
-    if (disk === "unchecked" && groups.length > 0) {
-      const safe = yield* Effect.tryPromise({
-        try: (signal) => artifactsSafeToUnpack({ target, files: groups.flat(), signal }),
+    if (disk !== "new" && groups.length > 0) {
+      const files = groups.flat();
+      const wanted = yield* Effect.tryPromise({
+        try: (signal) => artifactsToUnpack({ target, files, disk, signal }),
         catch: (cause) =>
           new T4SessionBoxError({
             operation: "bootstrap-artifacts-list",
@@ -8959,6 +8970,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             cause,
           }),
       }).pipe(
+        Effect.tap(({ taken }) => logTakenPlaces(box, "~/artifacts", taken)),
+        Effect.map((found) => new Set(found.files.map((file) => file.rel))),
         Effect.tapError((cause) =>
           Effect.logWarning(
             "t4 session box could not list its ~/artifacts before a wake; its own files stay as they are",
@@ -8968,7 +8981,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         Effect.orElseSucceed(() => new Set<string>()),
       );
       groups = groups
-        .map((group) => group.filter((file) => safe.has(file.rel)))
+        .map((group) => group.filter((file) => wanted.has(file.rel)))
         .filter((group) => group.length > 0);
     }
     if (groups.length === 0) return { bundleB64: undefined, overflow: [] };
@@ -8986,25 +8999,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     };
   });
 
-  const buildPrivateBundleB64 = async (
+  /** The ~/private files a box's threads work with: a folder and single files for each issue. */
+  const collectPrivateGroups = async (
     box: T4SessionBoxRow,
     linkedIssueIds: ReadonlyArray<string>,
-    maxBytes: number,
-  ): Promise<{
-    readonly bundleB64: string | undefined;
-    /** Files that did not fit the bundle; they follow as one streamed archive after bootstrap. */
-    readonly overflow: ReadonlyArray<string>;
-    readonly keptCount: number;
-  }> => {
+  ): Promise<ReadonlyArray<ReadonlyArray<HomeFileEntry>>> => {
     const privateRoot = NodePath.join(homeDir, "private");
     let rootStat: NodeFS.Stats;
     try {
       rootStat = NodeFS.lstatSync(privateRoot);
     } catch {
-      return { bundleB64: undefined, overflow: [], keptCount: 0 };
+      return [];
     }
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      return { bundleB64: undefined, overflow: [], keptCount: 0 };
+      return [];
     }
 
     const cachedGitStatusBranch = parseValidBranchFromGitStatusJson(box.cachedGitStatusJson);
@@ -9015,7 +9023,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       NodePath.basename(box.worktreePath),
     ]);
     if (issueIds.length === 0) {
-      return { bundleB64: undefined, overflow: [], keptCount: 0 };
+      return [];
     }
     const issueIdSet = new Set(issueIds);
 
@@ -9023,7 +9031,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     try {
       rootEntries = await NodeFS.promises.readdir(privateRoot, { withFileTypes: true });
     } catch {
-      return { bundleB64: undefined, overflow: [], keptCount: 0 };
+      return [];
     }
 
     const dirsByUpperIssueId = new Map<string, Array<string>>();
@@ -9051,7 +9059,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         if (entry.name.toUpperCase() === upperKey) continue;
         if (normalizeSafePrivateRelPath(entry.name) === null) continue;
         const bucket = rootFilesByUpperIssueId.get(upperKey);
-        const item: HomeFileEntry = { rel: entry.name, size: st.size };
+        const item: HomeFileEntry = { rel: entry.name, size: st.size, mtimeMs: st.mtimeMs };
         if (bucket === undefined) rootFilesByUpperIssueId.set(upperKey, [item]);
         else bucket.push(item);
       }
@@ -9081,26 +9089,12 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }
     }
 
-    if (groups.length === 0) {
-      return { bundleB64: undefined, overflow: [], keptCount: 0 };
-    }
-    const packed = await packFileGroups({
-      root: privateRoot,
-      groups,
-      maxBytes,
-      split: { maxTries: Number.POSITIVE_INFINITY },
-    });
-    return {
-      bundleB64: packed.bytes?.toString("base64"),
-      overflow: packed.overflow.map((file) => file.rel),
-      keptCount: packed.keptCount,
-    };
+    return groups;
   };
 
-  const collectPrivateBundleB64 = Effect.fn("T4SessionBoxManager.collectPrivateBundleB64")(
-    function* (box: T4SessionBoxRow, maxBytes = maxPrivateBundleBytes) {
-      const privateRoot = NodePath.join(homeDir, "private");
-      if (!NodeFS.existsSync(privateRoot)) return { bundleB64: undefined, overflow: [] };
+  const collectPrivateGroupsForBox = Effect.fn("T4SessionBoxManager.collectPrivateGroupsForBox")(
+    function* (box: T4SessionBoxRow) {
+      if (!NodeFS.existsSync(NodePath.join(homeDir, "private"))) return [];
       const threadIds = [
         ...new Set(
           [box.threadId, ...parseAttachedThreadsJson(box.attachedThreadsJson)]
@@ -9111,35 +9105,49 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const linkedIssueIds = yield* store
         .listLinkedIssuesForThreads(threadIds)
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
-      const outcome = yield* Effect.promise(() =>
-        buildPrivateBundleB64(box, linkedIssueIds, maxBytes),
+      return yield* Effect.promise(() => collectPrivateGroups(box, linkedIssueIds));
+    },
+  );
+
+  /** For a new disk. Files that do not fit (`overflow`) follow as one streamed archive after bootstrap. */
+  const collectPrivateBundleB64 = Effect.fn("T4SessionBoxManager.collectPrivateBundleB64")(
+    function* (box: T4SessionBoxRow, maxBytes: number) {
+      const groups = yield* collectPrivateGroupsForBox(box);
+      if (groups.length === 0) return { bundleB64: undefined, overflow: [] };
+      const packed = yield* Effect.promise(() =>
+        packFileGroups({
+          root: NodePath.join(homeDir, "private"),
+          groups,
+          maxBytes,
+          split: { maxTries: Number.POSITIVE_INFINITY },
+        }),
       );
-      if (outcome.overflow.length > 0) {
+      if (packed.overflow.length > 0) {
         yield* Effect.logInfo(
           "t4 session box sends ~/private files over the bundle budget after bootstrap",
           {
             boxId: box.boxId,
             maxBytes,
-            keptCount: outcome.keptCount,
-            overflowCount: outcome.overflow.length,
-            overflow: outcome.overflow.slice(0, 20),
+            keptCount: packed.keptCount,
+            overflowCount: packed.overflow.length,
+            overflow: packed.overflow.slice(0, 20).map((file) => file.rel),
           },
         );
       }
-      return { bundleB64: outcome.bundleB64, overflow: outcome.overflow };
+      return { bundleB64: packed.bytes?.toString("base64"), overflow: packed.overflow };
     },
   );
 
-  /** Puts ~/private files the bundle had no room for on the box; logs what could not be sent. */
-  const restorePrivateOverflow = Effect.fn("T4SessionBoxManager.restorePrivateOverflow")(function* (
+  /** Puts the ~/private files the box lacks or has older on it; logs what could not be sent. */
+  const restorePrivate = Effect.fn("T4SessionBoxManager.restorePrivate")(function* (
     box: T4SessionBoxRow,
     target: SessionBoxTarget,
-    relPaths: ReadonlyArray<string>,
+    files: ReadonlyArray<HomeFileEntry>,
   ) {
-    if (restoringPrivateBoxes.has(box.boxId)) return;
+    if (files.length === 0 || restoringPrivateBoxes.has(box.boxId)) return;
     restoringPrivateBoxes.add(box.boxId);
     yield* Effect.tryPromise({
-      try: (signal) => restorePrivateFiles({ target, homeDir, relPaths, signal }),
+      try: (signal) => restorePrivateFiles({ target, homeDir, files, signal }),
       catch: (cause) =>
         new T4SessionBoxError({
           operation: "private-restore",
@@ -9149,21 +9157,23 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }),
     }).pipe(
       Effect.retry({ times: 1 }),
-      Effect.tap((result) =>
-        result.noRoom > 0
+      Effect.tap(({ taken }) => logTakenPlaces(box, "~/private", taken)),
+      Effect.tap(({ sent, noRoom }) =>
+        noRoom > 0
           ? Effect.logWarning("t4 session box has no room for some ~/private files", {
               boxId: box.boxId,
-              ...result,
+              sent,
+              noRoom,
             })
-          : Effect.logInfo("t4 session box restored large ~/private files", {
+          : Effect.logInfo("t4 session box restored the ~/private files it lacked", {
               boxId: box.boxId,
-              ...result,
+              sent,
             }),
       ),
       Effect.tapError((cause) =>
-        Effect.logWarning("t4 session box failed to restore large ~/private files", {
+        Effect.logWarning("t4 session box failed to restore ~/private files", {
           boxId: box.boxId,
-          files: relPaths.length,
+          files: files.length,
           cause,
         }),
       ),
@@ -9461,8 +9471,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       });
     }
     let privateBundleB64: string | undefined;
-    let privateOverflow: ReadonlyArray<string> = [];
-    if (opts.includeArtifactsBundle !== false && opts.disk !== "unchecked") {
+    let privateOverflow: ReadonlyArray<HomeFileEntry> = [];
+    if (opts.includeArtifactsBundle !== false && opts.disk === "new") {
       const otherBundlesB64Bytes =
         (snapshotB64 !== undefined ? Buffer.byteLength(snapshotB64, "utf8") : 0) +
         (artifactsBundleB64 !== undefined ? Buffer.byteLength(artifactsBundleB64, "utf8") : 0) +
@@ -9756,9 +9766,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (opts.disk === "new" && opts.includeArtifactsBundle !== false) {
       yield* setArtifactsRestorePending(box.boxId, artifactsBundle.overflow.length > 0);
     }
+    // A checked disk has nearly all of ~/private, and lists it with one command now that it takes
+    // commands. Before, it answers folder by folder, and a repo's copy has thousands (AI-895).
+    const comparesPrivate = opts.disk === "checked" && opts.includeArtifactsBundle !== false;
+    const privateFiles = comparesPrivate
+      ? collectPrivateGroupsForBox(box).pipe(Effect.map((groups) => groups.flat()))
+      : Effect.succeed(privateOverflow);
     const privateRestore =
-      privateOverflow.length > 0
-        ? yield* restorePrivateOverflow(box, target, privateOverflow).pipe(
+      comparesPrivate || privateOverflow.length > 0
+        ? yield* privateFiles.pipe(
+            Effect.flatMap((files) => restorePrivate(box, target, files)),
             Effect.forkIn(managerScope),
           )
         : null;
