@@ -178,6 +178,15 @@ function parseProjectList(raw: unknown): ReadonlyArray<string> {
   return [];
 }
 
+const DEFAULT_BOX_FILES_PORT = 3774;
+
+/** Where boxes send their files (AI-923), `T4_BOX_FILES_PORT`. Null when that is 0: off. */
+export function boxFilesPort(env: NodeJS.ProcessEnv): number | null {
+  const port = Number(nonEmptyString(env.T4_BOX_FILES_PORT) ?? DEFAULT_BOX_FILES_PORT);
+  if (port === 0) return null;
+  return Number.isInteger(port) && port > 0 && port < 65_536 ? port : DEFAULT_BOX_FILES_PORT;
+}
+
 /**
  * Loads Session Box configuration from `~/.config/t4/devbox.json` (`sessionBoxes` block)
  * layered with `T4_SESSION_BOX_*` environment overrides. When neither configures any projects,
