@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/process-env-in-effect -- t4 account tests swap the container's Claude account env.
 // oxlint-disable effecttsgo/node-builtin-import -- the test writes Claude account files in a temp folder.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

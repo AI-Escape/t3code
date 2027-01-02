@@ -1441,13 +1441,10 @@ if (mode === "deny") {
       yield* fs.chmod(hook, 0o755);
       // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
       const previous = process.env.T4_HANDOFF_GUARD;
-      // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
       process.env.T4_HANDOFF_GUARD = hook;
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
-          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
           if (previous === undefined) delete process.env.T4_HANDOFF_GUARD;
-          // oxlint-disable-next-line effecttsgo/process-env-in-effect -- t4 runtime helper
           else process.env.T4_HANDOFF_GUARD = previous;
         }),
       );
