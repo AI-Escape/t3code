@@ -221,6 +221,14 @@ bearer token:
 
 - `GET /api/t4/state` — ledger, release managers, issue links, wakes
   (scheduled tasks posted into threads), settle requests, per-thread facts
+  - `?scope=active` is for the dashboard's overview, which asks at every build (AI-939). It gets only
+    what the overview reads, because T3 builds and writes the answer on its main thread: each
+    session's next wake, every release that has not shipped plus each owner's newest shipped one,
+    two fields of an issue link, and the start of a handoff's text. The limits are in
+    `t4/activeState.ts`. When the overview has to read more, change that file first.
+  - Lists keep the order of the full answer, because the overview takes the first entry on a tie.
+  - An open release stays also when this T3 does not list its owner: a session shows its PM's release,
+    and the PM can be archived or on another T3.
 - `GET /api/t4/tool-descriptions` — original names and descriptions from the
   agent tool registry. The editor needs these originals to show what removing
   an override restores. Agent lists and searches read `tool-descriptions.json`
