@@ -5026,6 +5026,23 @@ if (op === "launch") {
           expect(NodeFS.existsSync(NodePath.join(wtPlaud, "private", "plaud", "keep.txt"))).toBe(
             true,
           );
+
+          // 11. git refuses to remove a clone of its own, which is then deleted as a folder.
+          const wtClone = NodePath.join(worktreesDir, "wt-clone");
+          runTestGit(f.tmp, ["clone", originDir, wtClone]);
+          runTestGit(wtClone, ["checkout", "-b", "feat/clone"]);
+          const cloneMigrated = yield* mgr.migrateLocalThread({
+            threadId: "t-mig-clone",
+            projectId: project.id,
+            project,
+            worktreePath: wtClone,
+            branch: "feat/clone",
+            wake: false,
+            retireLocalWorktree: true,
+          });
+          expect(cloneMigrated).toMatchObject({ ok: true, localWorktreeRemoved: true });
+          expect(NodeFS.readdirSync(worktreesDir)).toEqual(["wt-plaud"]);
+          expect(NodeFS.existsSync(baseRepo)).toBe(true);
         }).pipe(Effect.provide(layer));
       }),
   );
