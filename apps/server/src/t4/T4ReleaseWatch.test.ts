@@ -451,6 +451,7 @@ const byHand = (github: {
     store: T4Store.layer.pipe(
       Layer.provide(T4Sql.layerMemory),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.orDie,
     ),
     github: (args) => {
       const json = (value: unknown) => (value === null ? null : JSON.stringify(value));
@@ -473,7 +474,7 @@ const LIVE_TO_WAITER = (pr: number, via: number, title = "t4") =>
   `release: PR #${pr} in ${title}, which you were waiting on, is live in production. You are no longer waiting on it. It went out with PR #${via}.`;
 
 describe("t4 release watch: a repository released by hand (AI-966)", () => {
-  for (const { name, pr, via, owned, github } of [
+  it.effect.each([
     {
       name: "merged inside another one",
       pr: 993,
@@ -489,7 +490,6 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
       github: { view: closed(HEAD_998), commits: { [HEAD_998]: [PR_1024] } },
     },
     {
-      // home-dashboard #392, into a train branch that #391 brought in.
       name: "merged into a branch that was promoted",
       pr: 392,
       via: 391,
@@ -504,7 +504,6 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
       },
     },
     {
-      // A promotion that itself went in with another one, as t4 #1008 did.
       name: "merged into a branch whose promotion went in with another one",
       pr: 1007,
       via: 1024,
@@ -515,8 +514,9 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
         commits: { [LATER]: [PR_1024] },
       },
     },
-  ])
-    it.effect(`tells its people once, when that one is recorded live: ${name}`, () => {
+  ])(
+    "tells its people once, when that one is recorded live: $name",
+    ({ pr, via, owned, github }) => {
       const h = byHand(github);
       return Effect.gen(function* () {
         yield* TestClock.setTime(START);
@@ -543,7 +543,8 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
         expect(h.gh.filter((args) => args.startsWith("pr view"))).toHaveLength(1);
         expect(yield* store.metaByPrefix("release-watch:")).toEqual(new Map());
       }).pipe(Effect.provide(h.layer));
-    });
+    },
+  );
 
   it.effect("says that a closed PR was dropped when no other one holds its commits", () => {
     const h = byHand({ view: closed(LATER), commits: { [LATER]: [] } });
@@ -561,9 +562,9 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
     }).pipe(Effect.provide(h.layer));
   });
 
-  for (const { name, pr, github } of [
+  it.effect.each([
     {
-      // #1095, docs, was live at once. Its commit contains #1094, which waited for a rollout.
+      // The later one was documentation, live at once. This one waited for a rollout.
       name: "it was merged by itself and a later one is live",
       pr: 1094,
       github: {
@@ -593,26 +594,26 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
         commits: { [HEAD_998]: [{ ...PR_1024, merged_at: "2026-08-04T23:17:57Z" }] },
       },
     },
-  ])
-    it.effect(`tells nobody while ${name}`, () => {
-      const h = byHand(github);
-      return Effect.gen(function* () {
-        yield* TestClock.setTime(START);
-        const store = yield* T4Store.T4Store;
-        for (const shipped of [1024, 1095])
-          yield* store.updateRelease({ projectId: "p1", pr: shipped, state: "shipped" });
-        yield* store.updateRelease({ projectId: "p1", pr, ...OWNER });
-        yield* store.waitForRelease({ projectId: "p1", pr, threadId: "t-waiter" });
-        yield* T4ReleaseWatch.sweep;
-        yield* TestClock.adjust("10 minutes");
-        yield* T4ReleaseWatch.sweep;
-        expect(h.delivered).toEqual([]);
-        expect(yield* store.releaseWaiters({})).toHaveLength(1);
-      }).pipe(Effect.provide(h.layer));
-    });
+  ])("tells nobody while $name", ({ pr, github }) => {
+    const h = byHand(github);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(START);
+      const store = yield* T4Store.T4Store;
+      for (const shipped of [1024, 1095])
+        yield* store.updateRelease({ projectId: "p1", pr: shipped, state: "shipped" });
+      yield* store.updateRelease({ projectId: "p1", pr, ...OWNER });
+      yield* store.waitForRelease({ projectId: "p1", pr, threadId: "t-waiter" });
+      yield* T4ReleaseWatch.sweep;
+      yield* TestClock.adjust("10 minutes");
+      yield* T4ReleaseWatch.sweep;
+      expect(h.delivered).toEqual([]);
+      expect(yield* store.releaseWaiters({})).toHaveLength(1);
+    }).pipe(Effect.provide(h.layer));
+  });
 
-  for (const view of [VIEW_993, closed(MERGED_993)])
-    it.effect(`reads a failed GitHub answer again after 10 minutes (${view.state})`, () => {
+  it.effect.each([VIEW_993, closed(MERGED_993)])(
+    "reads a failed GitHub answer again after 10 minutes ($state)",
+    (view) => {
       const commits: Record<string, ReadonlyArray<object> | null> = { [MERGED_993]: null };
       const github: Parameters<typeof byHand>[0] = { view, commits, runs: null };
       const h = byHand(github);
@@ -633,7 +634,8 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
         yield* T4ReleaseWatch.sweep;
         expect(h.delivered).toEqual([{ to: "t-waiter", text: LIVE_TO_WAITER(993, 1024) }]);
       }).pipe(Effect.provide(h.layer));
-    });
+    },
+  );
 
   it.effect("reminds of a missing production deploy only where there are such deploys", () => {
     const runs: Array<object> = [];

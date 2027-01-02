@@ -374,8 +374,8 @@ export const sweep = Effect.gen(function* () {
               };
           }
           if (byHand && cache.mergeSha !== null) {
-            // "Contained in a shipped commit" proves nothing here: t4 #1095 (docs) was live at once,
-            // while #1093 and #1094 in the same commit still waited for a rollout.
+            // "Contained in a shipped commit" proves nothing here: documentation is live at once,
+            // while other PRs in the same commit still wait for a rollout.
             const carrier = yield* carrierOf(cache.mergeSha, pr);
             cache = {
               ...cache,
