@@ -24,6 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
 import {
@@ -949,8 +950,23 @@ it.effect("a turn start leaves out a session's old completed runs, not what is s
     yield* putRun(11);
     yield* putRun(12, { status: "starting", completedAt: null });
 
+    const queries = new Set<string>();
+    const tracer = Tracer.make({
+      span(options) {
+        const span = new Tracer.NativeSpan(options);
+        const end = span.end.bind(span);
+        span.end = (endTime, exit) => {
+          end(endTime, exit);
+          const query = span.attributes.get("db.query.text");
+          if (typeof query === "string") queries.add(query);
+        };
+        return span;
+      },
+    });
     const read = Effect.fn(function* () {
-      const context = yield* store.getTurnStartContext(threadId, runId(12));
+      const context = yield* store
+        .getTurnStartContext(threadId, runId(12))
+        .pipe(Effect.withTracer(tracer));
       return {
         runs: context.runs.map((run) => run.ordinal),
         attempts: context.attempts.length,
@@ -968,5 +984,31 @@ it.effect("a turn start leaves out a session's old completed runs, not what is s
       attempts: 5,
       turns: [3, 4, 9],
     });
+
+    // No query visits every row of the session. Only its plan shows that, not its time here.
+    const sql = yield* SqlClient.SqlClient;
+    const partialIndexes = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_schema WHERE type = 'index' AND sql LIKE '%WHERE%'
+    `;
+    // A session has only a few rows in these tables.
+    const fewRows =
+      /projection_(provider_threads|provider_session_bindings|checkpoint_scopes|context_handoffs)_thread_idx/;
+    const wholeSessionReads: Array<string> = [];
+    for (const query of queries) {
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
+      for (const { detail } of plan) {
+        const index = /INDEX (\S+) \((?:source_|target_)?thread_id=\?\)$/.exec(detail)?.[1];
+        const wholeSession =
+          index !== undefined &&
+          !index.startsWith("sqlite_autoindex_") &&
+          !fewRows.test(index) &&
+          !partialIndexes.some(({ name }) => name === index);
+        if (wholeSession || /^SCAN orchestration_/.test(detail)) {
+          wholeSessionReads.push(`${detail} in ${query}`);
+        }
+      }
+    }
+    assert.isAbove(queries.size, 15);
+    assert.deepEqual(wholeSessionReads, []);
   }).pipe(Effect.provide(layerDatabase)),
 );
