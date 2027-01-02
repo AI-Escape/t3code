@@ -79,6 +79,10 @@ describe("t4 handoff guard (AI-609)", () => {
         ask: true,
       },
     });
+    const pullRequest = { repository: "acme/theme", number: 12, checkout: "/srv/Code/theme" };
+    expect(handoffGuardPayload({ ...sampleInput, pullRequest }).tool_input).toMatchObject({
+      pullRequest,
+    });
   });
 
   it.effect(

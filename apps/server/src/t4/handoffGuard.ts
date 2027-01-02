@@ -20,6 +20,10 @@ export interface HandoffGuardInput {
   readonly toReleaseManager: boolean;
   readonly done: boolean;
   readonly ask: boolean;
+  /** Only for a PR of another project's repository: `cwd` is not a checkout of it (AI-924). */
+  readonly pullRequest?:
+    | { readonly repository: string; readonly number: number; readonly checkout: string }
+    | undefined;
 }
 
 export const handoffGuardCommands = (
@@ -43,6 +47,7 @@ export const handoffGuardPayload = (input: HandoffGuardInput) => ({
     toReleaseManager: input.toReleaseManager,
     done: input.done,
     ask: input.ask,
+    ...(input.pullRequest === undefined ? {} : { pullRequest: input.pullRequest }),
   },
 });
 
