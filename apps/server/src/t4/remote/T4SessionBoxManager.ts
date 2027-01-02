@@ -86,6 +86,7 @@ import {
   type BoxFilesAnswer,
   type SessionBoxFilesOptions,
 } from "./sessionBoxFiles.ts";
+import { exportLocalWorktreeSnapshot } from "./LocalSnapshotExportThread.ts";
 import { SessionBoxFilesThread, type BoxFilesPort } from "./SessionBoxFilesThread.ts";
 import type { SessionBoxConversation } from "./sessionBoxConversations.ts";
 import { copyForRequest, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
@@ -135,7 +136,6 @@ import {
 } from "./sessionBoxPreviewPorts.ts";
 import {
   DEFAULT_LOCAL_SNAPSHOT_MAX_BYTES,
-  exportLocalWorktreeSnapshot,
   isT4LocalSnapshotError,
   isT4LocalSnapshotTooLargeError,
   type LocalSnapshotOffender,
