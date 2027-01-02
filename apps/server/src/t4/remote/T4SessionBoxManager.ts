@@ -3810,9 +3810,9 @@ export class T4SessionBoxManager extends Context.Service<
     ) => void;
     /** Closes the idle agents on a box, so it can stop early for a session that waits (AI-844). */
     readonly setIdleAgentCloser: (fn: (boxId: string) => Effect.Effect<void>) => void;
-    /** Reads which conversation an open helper goes on with, so the saved copy keeps it (AI-914). */
+    /** Reads the conversations of a box's open helpers, so the saved copy keeps them (AI-914). */
     readonly setConversationReader: (
-      fn: (threadId: string) => Effect.Effect<SessionBoxConversation | null>,
+      fn: (box: T4SessionBoxRow) => Effect.Effect<ReadonlyArray<SessionBoxConversation>>,
     ) => void;
     /** Reads what a thread's project runs in a new worktree, or null for none (AI-940). */
     readonly setSetupCommandReader: (
@@ -5032,19 +5032,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     closeIdleAgents = fn;
   };
 
-  let readConversation: (threadId: string) => Effect.Effect<SessionBoxConversation | null> = () =>
-    Effect.succeed(null);
+  let readHelpers: (
+    box: T4SessionBoxRow,
+  ) => Effect.Effect<ReadonlyArray<SessionBoxConversation>> = () => Effect.succeed([]);
   const setConversationReader: T4SessionBoxManager["Service"]["setConversationReader"] = (fn) => {
-    readConversation = fn;
+    readHelpers = fn;
   };
   const helperConversations = Effect.fn("T4SessionBoxManager.helperConversations")(function* (
     box: T4SessionBoxRow,
   ) {
-    const found = yield* Effect.forEach(getAttachedThreadsForBox(box), (id) =>
-      readConversation(id),
-    );
-    return found
-      .filter((conversation) => conversation !== null)
+    return (yield* readHelpers(box))
       .toSorted((a, b) => b.usedAtMs - a.usedAtMs)
       .flatMap(({ driver, nativeSessionId, antigravityProfileDir }) => {
         const provider = normalizeSnapshotProvider(driver);
