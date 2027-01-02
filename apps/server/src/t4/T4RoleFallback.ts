@@ -215,9 +215,9 @@ const threadsWithTimedWake = Effect.gen(function* () {
   const now = yield* Clock.currentTimeMillis;
   const { tasks } = yield* scheduled.list();
   return new Set<string>(
-    tasks.flatMap(({ schedule, nextRunAt, threadId }) => {
+    tasks.flatMap(({ enabled, schedule, nextRunAt, threadId }) => {
       const dueAt = timedWakeDueAt(schedule);
-      return dueAt !== null && dueAt <= now && nextRunAt !== null && threadId !== null
+      return enabled && dueAt !== null && dueAt <= now && nextRunAt !== null && threadId !== null
         ? [threadId]
         : [];
     }),

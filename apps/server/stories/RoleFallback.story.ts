@@ -504,6 +504,7 @@ describe("Spec: a standing role falls back to another model (AI-930)", () => {
       const wake = (nextRunAt: string | null) =>
         schedules({
           id: taskId,
+          enabled: true,
           threadId: thread,
           schedule: { type: "once", runAt: "2027-01-04T17:00:00.000Z", onlyAtThisTime: true },
           nextRunAt,
