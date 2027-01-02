@@ -114,6 +114,20 @@ const SHARED_CHILD = ThreadId.make("t4-shared-child-0001");
 const CROSS_PM = ThreadId.make("t4-pm-cross");
 const HELPER = ThreadId.make("t4-helper-0001");
 const OTHER_PROJECT = ProjectId.make("project:other-pm");
+const THEME_PROJECT = ProjectId.make("project:theme");
+const THEME_RM = ThreadId.make("t4-theme-rm-0001");
+const TWO_REPOS = ThreadId.make("t4-two-repos-0001");
+const linkedIn = (repository: string, number: number) => ({
+  host: "github.com",
+  repository,
+  number,
+  url: `https://github.com/${repository}/pull/${number}`,
+  source: "agent",
+  linkedAt: "2026-12-30T00:00:00.000Z",
+  snapshot: { state: "open", baseBranch: "main" },
+  stack: null,
+  watch: { startedAt: "2026-12-30T00:00:00.000Z" },
+});
 const linkedTo = (number: number, baseBranch: string) => ({
   host: "github.com",
   repository: "acme/app",
@@ -255,7 +269,49 @@ const shells = new Map([
       title: "Release manager — app",
     },
   ],
+  [
+    THEME_RM,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(THEME_RM),
+      title: "Release manager — theme",
+      projectId: THEME_PROJECT,
+    },
+  ],
+  [
+    TWO_REPOS,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(TWO_REPOS),
+      title: "USA-77 Works in two repositories",
+      pullRequests: [
+        linkedIn("acme/app", 31),
+        linkedIn("acme/theme", 12),
+        linkedIn("acme/app", 50),
+        linkedIn("acme/theme", 50),
+      ] as unknown as OrchestrationV2ThreadShell["pullRequests"],
+    },
+  ],
 ]);
+
+const projectRow = (id: ProjectId, name: string) => ({
+  id,
+  title: name,
+  workspaceRoot: `/srv/Code/${name}`,
+  repositoryIdentity: {
+    canonicalKey: `github.com/acme/${name}`,
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: `https://github.com/acme/${name}.git`,
+    },
+    provider: "github",
+    owner: "acme",
+    name,
+  },
+});
+const projectRows = [
+  projectRow(McpToolAccessTestkit.liveThreadShell(OWNER).projectId, "app"),
+  projectRow(THEME_PROJECT, "theme"),
+];
 
 const client = McpSchema.McpServerClient.of({
   clientId: 1,
@@ -307,7 +363,7 @@ const ledgerLayer = Layer.effect(
         Effect.map((open) => ({
           threads: [...shells.values()],
           byId: new Map([...shells.entries()].map(([id, shell]) => [id as string, shell])),
-          releaseManagers: new Set<string>([RM]),
+          releaseManagers: new Set<string>([RM, THEME_RM]),
           open,
           live: open,
         })),
@@ -315,8 +371,10 @@ const ledgerLayer = Layer.effect(
     return T4Ledger.T4Ledger.of({
       world,
       worldForOpenHandoffs: world,
-      isReleaseManager: (_world: unknown, thread: { readonly id: string }) => thread.id === RM,
-      findReleaseManager: () => Effect.succeed(shells.get(RM)),
+      isReleaseManager: (_world: unknown, thread: { readonly id: string }) =>
+        thread.id === RM || thread.id === THEME_RM,
+      findReleaseManager: (_world: unknown, projectId: string) =>
+        Effect.succeed(shells.get(projectId === THEME_PROJECT ? THEME_RM : RM)),
     } as never);
   }),
 );
@@ -361,11 +419,20 @@ const layerOn = <E, R>(sql: Layer.Layer<SqlClient.SqlClient, E, R>) =>
         }),
         Layer.mock(Project.ProjectService)({
           getById: (id) =>
-            Effect.succeedSome({ id, title: "app", workspaceRoot: "/srv/Code/app" } as never),
-          listShells: () =>
-            Effect.succeed([
-              { id: McpToolAccessTestkit.liveThreadShell(OWNER).projectId, title: "app" },
-            ] as never),
+            Effect.succeedSome(
+              (projectRows.find((project) => project.id === id) ?? {
+                id,
+                title: "app",
+                workspaceRoot: "/srv/Code/app",
+              }) as never,
+            ),
+          listShells: () => Effect.succeed(projectRows as never),
+          // One per page, so a lookup that stops at the first page misses a project.
+          listPage: ({ cursor }) =>
+            Effect.succeed({
+              projects: projectRows.slice(cursor, cursor + 1),
+              nextCursor: cursor + 1 < projectRows.length ? cursor + 1 : null,
+            } as never),
         }),
         Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
         Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
@@ -1866,8 +1933,7 @@ describe("direct owner-to-RM handoffs vs release handoffs and scoped unwatching 
           }),
           Layer.mock(T4Delivery.T4Delivery)({}),
           Layer.mock(Project.ProjectService)({
-            getById: (id) =>
-              Effect.succeedSome({ id, title: "app", workspaceRoot: "/srv/Code/app" } as never),
+            getById: (id) => Effect.succeedSome(projectRow(id, "app") as never),
           }),
           Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
           Layer.mock(ScheduledTasks.ScheduledTaskService)({
@@ -2576,5 +2642,99 @@ describe("t3_decisions candidateThreadIds scoping (AI-770)", () => {
           expect(worldArgs).toEqual([{ includeArchived: true, threadIds: [matchedArchivedId] }]);
         }).pipe(Effect.provide(testLayer));
       }),
+  );
+});
+
+describe("handing off a PR of another project's repository (AI-924)", () => {
+  const appProject = McpToolAccessTestkit.liveThreadShell(OWNER).projectId;
+  const ready = { message: "PR #12 is green and reviewed (USA-77)." };
+
+  it.effect("queues it once with that project's release manager until it ships", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      yield* store.setReleaseManager(THEME_PROJECT, THEME_RM);
+      delivered.length = 0;
+      dispatched.length = 0;
+
+      const check = yield* call(TWO_REPOS, "t3_handoff", { ...ready, check: true });
+      expect(check.body.to.threadId).toBe(THEME_RM);
+      expect(delivered).toEqual([]);
+
+      const sent = yield* call(TWO_REPOS, "t3_handoff", ready);
+      expect(sent.body.to.threadId).toBe(THEME_RM);
+      expect(delivered.map(({ to }) => to)).toEqual([THEME_RM]);
+      expect(delivered[0]!.text).toMatch(/^\(t4: Your queue: 1 open - #12 queued/);
+      expect(yield* store.releaseQueue()).toMatchObject([
+        { projectId: THEME_PROJECT, pr: 12, state: "queued", ownerThreadId: TWO_REPOS },
+      ]);
+      expect(dispatched).toMatchObject([
+        { type: "thread.pull-request.watch", repository: "acme/theme", number: 12 },
+      ]);
+
+      // The owner finds it, and the way back from that release manager queues it again.
+      const mine = yield* call(TWO_REPOS, "release_queue", {});
+      expect(mine.body.entries).toMatchObject([{ pr: 12, project: "theme" }]);
+      yield* call(THEME_RM, "release_queue", {
+        prs: [{ pr: 12, state: "failed", note: "conflicts with main" }],
+      });
+      yield* call(THEME_RM, "t3_handoff", {
+        to: TWO_REPOS,
+        done: true,
+        ask: true,
+        message: "Please rebase PR #12.",
+      });
+      expect(delivered.at(-1)).toMatchObject({ to: TWO_REPOS });
+      expect(delivered.at(-1)!.text).toContain("call `t3_handoff` without `to` and name the PR");
+      expect(yield* store.openHandoffs()).toMatchObject([
+        { fromThreadId: THEME_RM, toThreadId: TWO_REPOS, projectId: THEME_PROJECT },
+      ]);
+      const again = yield* call(TWO_REPOS, "t3_handoff", {
+        done: true,
+        message: "Rebased, PR #12 is green again.",
+      });
+      expect(again.body).toMatchObject({ settled: 1, to: { threadId: THEME_RM } });
+      expect(yield* store.releaseQueue()).toMatchObject([
+        { projectId: THEME_PROJECT, pr: 12, state: "queued", ownerThreadId: TWO_REPOS },
+      ]);
+
+      delivered.length = 0;
+      yield* call(THEME_RM, "release_queue", { prs: [{ pr: 12, state: "shipped" }] });
+      yield* T4Releases.deliverReleases();
+      expect(delivered.map(({ to }) => to)).toEqual([TWO_REPOS]);
+      expect(delivered[0]!.text).toContain("shipped: PR #12 live in production.");
+      expect(yield* store.openHandoffs()).toEqual([]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps its own project's PRs where they go today and refuses to guess", () =>
+    Effect.gen(function* () {
+      const store = yield* T4Store.T4Store;
+      const queued = Effect.map(store.releaseQueue(), (rows) =>
+        rows.map((row) => `${row.projectId === appProject ? "app" : "theme"}#${row.pr}`),
+      );
+      for (const message of [
+        // Two linked PRs have this number.
+        "PR #50 is green.",
+        // No project has this repository.
+        "https://github.com/acme/elsewhere/pull/7 is green.",
+      ]) {
+        delivered.length = 0;
+        const refused = yield* call(TWO_REPOS, "t3_handoff", { message });
+        expect(refused.isError, message).toBe(true);
+        expect(JSON.stringify(refused.body)).toContain("Nothing was sent");
+        expect(delivered).toEqual([]);
+        expect(yield* queued).toEqual([]);
+      }
+
+      yield* call(TWO_REPOS, "t3_handoff", {
+        message: "PR #31 is green. The theme follows in https://github.com/acme/theme/pull/12.",
+      });
+      expect(yield* queued).toEqual(["app#31"]);
+      yield* call(TWO_REPOS, "t3_handoff", {
+        message: "PR #50 is green: https://github.com/acme/theme/pull/50",
+      });
+      yield* call(TWO_REPOS, "t3_handoff", { message: "acme/app#50 is green." });
+      expect((yield* queued).toSorted()).toEqual(["app#31", "app#50", "theme#50"]);
+    }).pipe(Effect.provide(layer)),
   );
 });

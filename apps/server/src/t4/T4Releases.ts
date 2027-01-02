@@ -2,7 +2,13 @@
  * t4 fork: what release managers, owners and waiters are told about the release queue, so none
  * of them polls it: a release manager's handoffs and wakes carry its queue and debts.
  */
-import { ProjectId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  ProjectId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+  type Project as ProjectRow,
+  type ThreadPullRequestLink,
+} from "@t3tools/contracts";
 import { isLongLivedBranchName } from "@t3tools/shared/git";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -11,6 +17,10 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Project from "../project/ProjectService.ts";
+import {
+  ownPullRequestRepositories,
+  pullRequestSyncKey,
+} from "../pullRequest/pullRequestSyncKey.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Ledger from "./T4Ledger.ts";
@@ -61,6 +71,137 @@ export const releasePrForOwner = (
   if (ownedInFallback !== undefined) return ownedInFallback;
   return bodyPrs[0] ?? fallbackPrs[0];
 };
+
+/** Where a PR is. `owner/repo#12` in a message names no host. */
+export interface PrRepository {
+  readonly host?: string | undefined;
+  readonly repository: string;
+}
+
+const PR_LINK = /(?:https?:\/\/)?([\w-]+(?:\.[\w-]+)+(?::\d+)?)\/([^\s?#]+?)\/pull\/(\d{1,6})\b/gi;
+const REPO_AND_NUMBER = /(?:^|[^\w./-])()((?:[\w.-]+\/)?[\w.-]+)#(\d{1,6})\b/g;
+
+const isIn = (link: ThreadPullRequestLink, { host, repository }: PrRepository) => {
+  const own = link.repository.toLowerCase();
+  return (
+    (host === undefined || link.host.toLowerCase() === host) &&
+    (own === repository || (!repository.includes("/") && own.endsWith(`/${repository}`)))
+  );
+};
+
+export const isOpenLink = (link: ThreadPullRequestLink) =>
+  link.snapshot?.state !== "merged" && link.snapshot?.state !== "closed";
+
+/** The PR a release handoff names (AI-924): a number alone names a PR in every repository. */
+export type HandedOffPr =
+  | {
+      readonly pr: number;
+      readonly link?: ThreadPullRequestLink | undefined;
+      readonly repository?: PrRepository | undefined;
+    }
+  | { readonly pr: number; readonly sameNumber: ReadonlyArray<ThreadPullRequestLink> };
+
+/**
+ * Prefers the owner's open PRs, then its other linked ones, then whatever the message names first.
+ * Of PRs in several repositories, the one that comes first in the message decides the repository.
+ */
+export const handedOffPr = (
+  body: string,
+  links: ReadonlyArray<ThreadPullRequestLink>,
+): HandedOffPr | undefined => {
+  // The repository the message gives for a number, by a link or as `owner/repo#12`. A name without
+  // an owner (`repo#12`, or `PR#12`) counts only when it is the repository of a linked PR.
+  const repositories = new Map<number, PrRepository>();
+  for (const [, host, path, digits] of [
+    ...body.matchAll(PR_LINK),
+    ...body.matchAll(REPO_AND_NUMBER),
+  ].toSorted((left, right) => left.index - right.index)) {
+    const number = Number(digits);
+    const named = { host: host?.toLowerCase() || undefined, repository: path!.toLowerCase() };
+    if (number === 0 || repositories.has(number)) continue;
+    const linked = links.find((link) => link.number === number && isIn(link, named));
+    if (linked !== undefined) repositories.set(number, linked);
+    else if (named.repository.includes("/")) repositories.set(number, named);
+  }
+  const plain = prsOfHandoff(body);
+  const numbers = [...new Set([...plain, ...repositories.keys()])];
+  const positionOf = (pr: number) => body.search(new RegExp(`(?:#|\\bPR\\s+|/pull/)${pr}\\b`, "i"));
+  for (const pool of [links.filter(isOpenLink), links]) {
+    const named = numbers.flatMap((pr) => {
+      const repository = repositories.get(pr);
+      const found = pool.filter(
+        (link) => link.number === pr && (repository === undefined || isIn(link, repository)),
+      );
+      return found.length === 0 ? [] : [{ pr, found }];
+    });
+    const first = named.toSorted((left, right) => positionOf(left.pr) - positionOf(right.pr))[0];
+    if (first === undefined) continue;
+    if (first.found.length > 1) return { pr: first.pr, sameNumber: first.found };
+    const repository = first.found[0]!;
+    for (const { pr, found } of named) {
+      const link = found.find((candidate) => isIn(candidate, repository));
+      if (link !== undefined) return { pr, link, repository: link };
+    }
+  }
+  const pr = numbers[0];
+  return pr === undefined ? undefined : { pr, repository: repositories.get(pr) };
+};
+
+type ProjectWithRepository = Pick<ProjectRow, "id"> &
+  Partial<Pick<ProjectRow, "repositoryIdentity" | "trackedFolders">>;
+
+/** False when the folder's repository could not be read, or holds more repositories than one. */
+const knowsItsRepositories = (project: ProjectWithRepository) =>
+  project.repositoryIdentity?.provider !== undefined && !project.trackedFolders?.length;
+
+/** Whether a PR of this repository is the project's own. A fork's project has two repositories. */
+export const holdsRepository = (project: ProjectWithRepository, pr: PrRepository): boolean => {
+  const identity = project.repositoryIdentity;
+  const wanted = pullRequestSyncKey(
+    { projectId: project.id, host: pr.host, repository: pr.repository, number: 1 },
+    identity,
+  );
+  return (
+    wanted !== null &&
+    ownPullRequestRepositories(identity).some(
+      ({ key }) => key.host === wanted.host && key.repository === wanted.repository,
+    )
+  );
+};
+
+/** The thread's linked PRs that a project's release manager handles. */
+export const linksIn = (
+  project: ProjectWithRepository,
+  links: ReadonlyArray<ThreadPullRequestLink>,
+): ReadonlyArray<ThreadPullRequestLink> =>
+  knowsItsRepositories(project) ? links.filter((link) => holdsRepository(project, link)) : links;
+
+const PROJECTS_PER_PAGE = 50;
+
+/** The projects whose release manager can handle a PR of this repository: `own` when it can. */
+export const projectsHolding = Effect.fn("t4.projectsHolding")(function* (
+  own: ProjectRow,
+  pr: PrRepository,
+) {
+  if (holdsRepository(own, pr)) return [own];
+  const projects = yield* Project.ProjectService;
+  const found: Array<ProjectRow> = [];
+  let self = own;
+  let cursor: number | null = 0;
+  while (cursor !== null) {
+    const page: {
+      readonly projects: ReadonlyArray<ProjectRow>;
+      readonly nextCursor: number | null;
+    } = yield* projects.listPage({ cursor, limit: PROJECTS_PER_PAGE });
+    for (const project of page.projects) {
+      if (project.id === own.id) self = project;
+      if (holdsRepository(project, pr)) found.push(project);
+    }
+    cursor = page.nextCursor;
+  }
+  if (found.some((project) => project.id === own.id)) return [own];
+  return found.length === 0 && !knowsItsRepositories(self) ? [own] : found;
+});
 
 export const dependencyFields = (row: Row) => {
   const d = row.dependency;
@@ -177,6 +318,11 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
   const notes: string[] = [];
   if (!pending.length) return { notified, notes };
   const managers = yield* store.releaseManagers();
+  const projectTitle = (id: string) =>
+    projects.getById(ProjectId.make(id)).pipe(
+      Effect.map((project) => Option.getOrUndefined(project)?.title ?? id),
+      Effect.orElseSucceed(() => id),
+    );
   const groups = Map.groupBy(pending, (r) =>
     JSON.stringify([r.batch, r.projectId, r.threadId, r.state, r.owner ? "owner" : r.pr]),
   );
@@ -200,16 +346,13 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
       text =
         (manual?.header ?? "(From t4's release watch, not the user) ") +
         body +
-        (manual ? yield* manual.wakes(target.id) : "");
+        (manual
+          ? yield* manual.wakes(target.id)
+          : target.projectId === first.projectId
+            ? ""
+            : ` Project: ${yield* projectTitle(first.projectId)}.`);
     } else {
-      const project = yield* projects
-        .getById(ProjectId.make(first.projectId))
-        .pipe(Effect.orElseSucceed(() => Option.none()));
-      text = waiterNotice(
-        first.state,
-        first,
-        Option.getOrUndefined(project)?.title ?? first.projectId,
-      );
+      text = waiterNotice(first.state, first, yield* projectTitle(first.projectId));
     }
     const stillCurrent = store.pendingReleaseNotices(first.batch).pipe(
       Effect.map((current) =>
@@ -291,11 +434,10 @@ export const deliverReleases = Effect.fn("t4.deliverReleases")(function* (manual
 
 /** The branch a PR targets, from its owner's linked PR (T3 keeps the snapshot current). */
 export const baseBranchOf = (
-  owner: Pick<OrchestrationV2ThreadShell, "pullRequests"> | undefined,
+  links: ReadonlyArray<ThreadPullRequestLink>,
   pr: number,
 ): string | undefined =>
-  owner?.pullRequests?.find((link) => link.number === pr && link.snapshot !== null)?.snapshot
-    ?.baseBranch;
+  links.find((link) => link.number === pr && link.snapshot !== null)?.snapshot?.baseBranch;
 
 /**
  * A base that is not the release branch: the release manager's checkout sits on that one. Also true

@@ -8,8 +8,10 @@ import {
   MessageId,
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
+  type Project as ProjectRow,
   ProjectId,
   ThreadId,
+  type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import { isLongLivedBranchName } from "@t3tools/shared/git";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -340,34 +342,73 @@ const parseIssue = (input: {
   return Effect.succeed({ provider: "linear", identifier, url: input.url ?? null });
 };
 
-const openLinkedPrsOf = (me: Shell): ReadonlySet<number> =>
-  new Set(
-    threadPullRequestsOf(me)
-      .filter(
-        (link) =>
-          link.source !== "stack-dismissed" &&
-          link.snapshot?.state !== "merged" &&
-          link.snapshot?.state !== "closed",
-      )
-      .map((link) => link.number),
+/** The thread's PRs, without the ones the user took off its stack. */
+const linkedPrsOf = (thread: Shell) =>
+  threadPullRequestsOf(thread).filter((link) => link.source !== "stack-dismissed");
+
+interface ReleaseRoute {
+  /** Whose release manager gets it, and whose queue. */
+  readonly project: ProjectRow;
+  readonly pr?: number | undefined;
+  /** Set when the PR is not one of the sender's own project. */
+  readonly elsewhere?: string | undefined;
+  /** The sender's linked PRs this hands over. */
+  readonly links: ReadonlyArray<ThreadPullRequestLink>;
+}
+
+/** A release handoff goes to the project whose repository holds the PR it names (AI-924). */
+const releaseRouteOf = Effect.fn("t4.releaseRouteOf")(function* (
+  me: Shell,
+  own: ProjectRow,
+  body: string,
+) {
+  const links = linkedPrsOf(me);
+  const named = T4Releases.handedOffPr(body, links);
+  if (named === undefined) {
+    return { project: own, links: T4Releases.linksIn(own, links) } satisfies ReleaseRoute;
+  }
+  const { pr } = named;
+  if ("sameNumber" in named) {
+    return yield* invalid(
+      `Nothing was sent: this thread has a PR #${pr} in ${named.sameNumber.map((link) => link.repository).join(" and in ")}. Name the one you hand off by its URL or as \`${named.sameNumber[0]!.repository}#${pr}\`.`,
+    );
+  }
+  const handedOver = named.link === undefined ? [] : [named.link];
+  if (named.repository === undefined) {
+    return { project: own, pr, links: handedOver } satisfies ReleaseRoute;
+  }
+  const { repository } = named.repository;
+  const holding = yield* T4Releases.projectsHolding(own, named.repository).pipe(
+    Effect.mapError(unavailable),
   );
+  const project = holding[0];
+  if (project === undefined || holding.length > 1) {
+    return yield* invalid(
+      `Nothing was sent: ${
+        project === undefined
+          ? `no project here has the repository ${repository}, so PR #${pr} has no release manager`
+          : `${holding.map(({ title }) => `"${title}"`).join(" and ")} each have the repository ${repository} of PR #${pr}`
+      }. To ask a release manager yourself, pass \`to\` and \`ask\`.`,
+    );
+  }
+  return {
+    project,
+    pr,
+    links: handedOver,
+    ...(project.id === own.id ? {} : { elsewhere: repository }),
+  } satisfies ReleaseRoute;
+});
 
 /** An owner's handoff to the release manager queues the PR it names (AI-71, AI-558). */
-const queueHandedOffPr = Effect.fn("t4.queueHandedOffPr")(function* (me: Shell, body: string) {
-  const openLinkedPrs = openLinkedPrsOf(me);
-  const linkedPrs = new Set(
-    threadPullRequestsOf(me)
-      .filter((link) => link.source !== "stack-dismissed")
-      .map((link) => link.number),
-  );
-  const pr =
-    T4Releases.prsOfHandoff(body).find((n) => openLinkedPrs.has(n)) ??
-    T4Releases.releasePrForOwner(body, linkedPrs);
+const queueHandedOffPr = Effect.fn("t4.queueHandedOffPr")(function* (
+  me: Shell,
+  { project, pr, elsewhere }: ReleaseRoute,
+) {
   if (pr === undefined) return undefined;
   const store = yield* T4Store.T4Store;
   yield* store
     .queueRelease({
-      projectId: me.projectId,
+      projectId: project.id,
       pr,
       ownerThreadId: me.id,
       ownerTitle: me.title,
@@ -375,7 +416,9 @@ const queueHandedOffPr = Effect.fn("t4.queueHandedOffPr")(function* (me: Shell, 
       issue: issueIdIn(me.title) ?? undefined,
     })
     .pipe(Effect.ignoreCause({ log: true }));
-  return pr;
+  return elsewhere === undefined
+    ? `PR #${pr} is in the release manager's queue`
+    : `PR #${pr} of ${elsewhere} is in the queue of ${project.title}'s release manager`;
 });
 
 type HandoffInput = Tool.Parameters<typeof HandoffTool>;
@@ -468,16 +511,8 @@ const handoffOnce = Effect.fn("t4.handoffOnce")(function* (input: HandoffInput) 
  * from here, and 405 unwatches a week came right before such a handoff (AI-125).
  * When a specific PR was queued, unwatch only that PR so sibling PRs stay watched (AI-806).
  */
-const dropPrWatches = Effect.fn("t4.dropPrWatches")(function* (
-  me: OrchestrationV2ThreadShell,
-  pr?: number,
-) {
-  const watched = threadPullRequestsOf(me).filter(
-    (link) =>
-      link.watch !== undefined &&
-      link.source !== "stack-dismissed" &&
-      (pr === undefined || link.number === pr),
-  );
+const dropPrWatches = Effect.fn("t4.dropPrWatches")(function* (me: Shell, { links }: ReleaseRoute) {
+  const watched = links.filter((link) => link.watch !== undefined);
   if (watched.length === 0) return undefined;
   const { threads } = yield* readCaller();
   const crypto = yield* SecureRandom.SecureRandom;
@@ -512,9 +547,11 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   );
   if (project === undefined) return yield* invalid("Your thread's project was not found.");
   const includeRetired = input.includeRetired === true;
+  const body = input.message?.trim() ?? "";
 
   if (input.check === true) {
-    const rm = yield* findProjectReleaseManager(project.id, includeRetired);
+    const { project: releasing } = yield* releaseRouteOf(me, project, body);
+    const rm = yield* findProjectReleaseManager(releasing.id, includeRetired);
     return {
       to: rm === undefined ? null : summaryOf(rm, now),
       isReleaseManager: rm !== undefined,
@@ -524,7 +561,9 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       nowOwesYou: false,
       youStillOweThem: false,
       notes: [
-        rm === undefined ? "no release manager for this project" : `release manager: ${rm.title}`,
+        rm === undefined
+          ? `no release manager for ${releasing.id === project.id ? "this project" : releasing.title}`
+          : `release manager: ${rm.title}`,
       ],
     };
   }
@@ -548,13 +587,13 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       "a handoff to the release manager without `to` asks it to release - for information only, pass `to` with `fyi: true` or use `t3_thread_send`",
     );
   }
-  const body = input.message?.trim() ?? "";
   if (body.length === 0) return yield* invalid("empty handoff: pass `message`");
 
   const notes: Array<string> = [];
   const rms = yield* store.releaseManagers().pipe(Effect.mapError(ledgerUnavailable));
   const meIsRm = ledger.isReleaseManager(probeWorldFor(me, rms), me);
   let target: Shell | undefined;
+  let route: ReleaseRoute = { project, links: [] };
   if (input.to !== undefined) {
     target = yield* resolveTargetThread(input.to);
     if (target.id === me.id) return yield* invalid("that is this thread");
@@ -564,7 +603,8 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
         "you are the release manager - answer owners with `t3_handoff` and `to`",
       );
     }
-    target = yield* findProjectReleaseManager(project.id, includeRetired);
+    route = yield* releaseRouteOf(me, project, body);
+    target = yield* findProjectReleaseManager(route.project.id, includeRetired);
     ask = true;
   }
 
@@ -588,6 +628,15 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       toReleaseManager: true,
       done,
       ask,
+      ...(route.pr === undefined || route.elsewhere === undefined
+        ? {}
+        : {
+            pullRequest: {
+              repository: route.elsewhere,
+              number: route.pr,
+              checkout: route.project.workspaceRoot,
+            },
+          }),
     });
     if (refused !== undefined) return yield* invalid(refused);
   }
@@ -595,23 +644,30 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   // t4 fork: a release manager's queue and debts ride on the handoff, and it answers through
   // release_queue, so it gets no footer (AI-93: 984 queue reads and 514 t3_owed in 98 h).
   // Queued first, so the brief the release manager reads already lists it.
-  const queuedPr =
-    isReleaseHandoff && target !== undefined ? yield* queueHandedOffPr(me, body) : undefined;
-  if (queuedPr !== undefined) notes.push(`PR #${queuedPr} is in the release manager's queue`);
+  if (isReleaseHandoff && target !== undefined) {
+    const queued = yield* queueHandedOffPr(me, route);
+    if (queued !== undefined) notes.push(queued);
+  }
   if (directToRm) {
-    const bodyPrs = T4Releases.prsOfHandoff(body);
-    const openLinkedPrs = openLinkedPrsOf(me);
-    const targetPr = bodyPrs.find((pr) => openLinkedPrs.has(pr)) ?? bodyPrs[0];
-    if (targetPr !== undefined) {
+    const named = T4Releases.handedOffPr(body, linkedPrsOf(me).filter(T4Releases.isOpenLink));
+    if (named !== undefined) {
+      const targetPr = named.pr;
+      const isLinked = "sameNumber" in named || named.link !== undefined;
+      const holding =
+        "link" in named && named.link !== undefined
+          ? yield* T4Releases.projectsHolding(project, named.link).pipe(
+              Effect.orElseSucceed(() => []),
+            )
+          : [];
       const queueProjectId =
-        openLinkedPrs.has(targetPr) || target === undefined ? me.projectId : target.projectId;
+        isLinked || target === undefined ? (holding[0] ?? project).id : target.projectId;
       const states = yield* store
         .releaseStates(queueProjectId, [targetPr])
         .pipe(Effect.orElseSucceed(() => new Map<number, string>()));
       const existingState = states.get(targetPr);
       if (existingState === undefined || existingState === "failed") {
         notes.push(
-          openLinkedPrs.has(targetPr)
+          isLinked
             ? `PR #${targetPr} was NOT queued or handed off for release (explicit \`to\` sends a direct message); to hand off PR #${targetPr} for release, call \`t3_handoff\` without \`to\`.`
             : `PR #${targetPr} was NOT queued (explicit \`to\` sends a direct message, and PR #${targetPr} is not linked to this thread); to release a PR, link it and call \`t3_handoff\` without \`to\`.`,
         );
@@ -638,52 +694,49 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
           : undefined) ??
         world.live.find((entry) => entry.fromThreadId === me.id && entry.toThreadId === target.id))
       : undefined;
+  const targetLinks =
+    meIsRm && ask && target !== undefined ? T4Releases.linksIn(project, linkedPrsOf(target)) : [];
   const targetOwnedPrs =
     meIsRm && ask && target !== undefined
       ? new Set<number>([
           ...(yield* store
-            .releaseQueue({ projectId: target.projectId, ownerThreadId: target.id })
+            .releaseQueue({ projectId: project.id, ownerThreadId: target.id })
             .pipe(Effect.orElseSucceed(() => [])))
             .filter((row) => row.state !== "shipped")
             .map((row) => row.pr),
-          ...threadPullRequestsOf(target)
-            .filter((link) => link.source !== "stack-dismissed")
-            .map((link) => link.number),
+          ...targetLinks.map((link) => link.number),
         ])
       : new Set<number>();
   const releasePr =
-    meIsRm && ask ? T4Releases.releasePrForOwner(body, targetOwnedPrs, replyTo?.summary) : queuedPr;
+    meIsRm && ask ? T4Releases.releasePrForOwner(body, targetOwnedPrs, replyTo?.summary) : route.pr;
   const firstLine = (body.split("\n")[0] ?? "").slice(0, 160);
   const summary =
     releasePr && prOfHandoff(firstLine) !== releasePr
       ? `PR #${releasePr} ${firstLine}`.slice(0, 160)
       : firstLine;
-  const unwatchedPr =
-    meIsRm && ask && target !== undefined
-      ? threadPullRequestsOf(target).find(
-          (link) =>
-            link.source !== "stack-dismissed" &&
-            link.watch === undefined &&
-            link.snapshot?.state !== "merged" &&
-            link.snapshot?.state !== "closed" &&
-            (releasePr === undefined ? targetOwnedPrs.has(link.number) : link.number === releasePr),
-        )
-      : undefined;
+  const unwatchedPr = targetLinks.find(
+    (link) =>
+      link.watch === undefined &&
+      T4Releases.isOpenLink(link) &&
+      (releasePr === undefined || link.number === releasePr),
+  );
   const unwatchedNote =
     unwatchedPr === undefined
       ? ""
       : `\nNote: PR #${unwatchedPr.number} is not currently watched (t4 stopped watching it when you handed off). Call \`watch_pull_request\` after you push so CI wakes you.`;
+  // A thread of another project gets back here only by naming a PR of this one's repository.
+  const releasesHere =
+    target?.projectId === me.projectId ||
+    targetLinks.some((link) => T4Releases.holdsRepository(project, link));
   const footer =
     ask && !targetIsRm
-      ? meIsRm &&
-        target !== undefined &&
-        !ledger.isReleaseManager(world, target) &&
-        target.projectId === me.projectId
-        ? `\n\n---\nWhen ready to hand off a PR for release, call \`t3_handoff\` without \`to\` (pass \`done: true\` to settle this request). To reply or ask a question without releasing, call \`t3_handoff\` with \`to: "${shortId(me.id)}"\` (\`done: true\`; add \`fyi: true\` if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
+      ? meIsRm && target !== undefined && !ledger.isReleaseManager(world, target) && releasesHere
+        ? `\n\n---\nWhen ready to hand off a PR for release, call \`t3_handoff\` without \`to\`${target.projectId === me.projectId ? "" : " and name the PR"} (pass \`done: true\` to settle this request). To reply or ask a question without releasing, call \`t3_handoff\` with \`to: "${shortId(me.id)}"\` (\`done: true\`; add \`fyi: true\` if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
         : `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
       : "";
 
   if (target === undefined) {
+    const { project } = route;
     // No release manager yet: start one with this handoff as its first turn.
     const crypto = yield* SecureRandom.SecureRandom;
     const launches = yield* ThreadLaunch.ThreadLaunchService;
@@ -746,12 +799,12 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
         summary,
       })
       .pipe(Effect.mapError(ledgerUnavailable));
-    const launchedPr = yield* queueHandedOffPr(me, body);
-    if (launchedPr !== undefined) notes.push(`PR #${launchedPr} is in the release manager's queue`);
+    const queued = yield* queueHandedOffPr(me, route);
+    if (queued !== undefined) notes.push(queued);
     notes.push(
       `no release manager for ${project.title} - started "${title}", pinned, and handed it this`,
     );
-    const unwatched = yield* dropPrWatches(me, launchedPr);
+    const unwatched = yield* dropPrWatches(me, route);
     if (unwatched !== undefined) notes.push(unwatched);
     const rmShell = yield* threads.getThreadShell(rmId).pipe(Effect.mapError(unavailable));
     return {
@@ -838,7 +891,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   const settled = done ? yield* settleOwed.pipe(Effect.orElseSucceed(() => null)) : 0;
   if (pureFyi) yield* FyiDigest.noteDelivered(me.id, target.id);
   if (isReleaseHandoff) {
-    const unwatched = yield* dropPrWatches(me, queuedPr);
+    const unwatched = yield* dropPrWatches(me, route);
     if (unwatched !== undefined) notes.push(unwatched);
   } else if (ask) {
     const watched = threadPullRequestsOf(me).filter(
@@ -858,7 +911,9 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
         fromThreadId: me.id,
         fromTitle: me.title,
         toThreadId: target.id,
-        projectId: target.projectId,
+        // T4ReleaseGuard looks for who works on a queued PR among its own project's entries.
+        projectId:
+          releasePr !== undefined && targetOwnedPrs.has(releasePr) ? project.id : target.projectId,
         summary,
       })
       .pipe(Effect.mapError(ledgerUnavailable));
@@ -1571,6 +1626,7 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       const ledger = yield* T4Ledger.T4Ledger;
       const store = yield* T4Store.T4Store;
       const delivery = yield* T4Delivery.T4Delivery;
+      const projects = yield* Project.ProjectService;
       const now = yield* nowMs;
       const me = yield* callerThread;
       const rms = yield* store.releaseManagers().pipe(Effect.mapError(ledgerUnavailable));
@@ -1804,12 +1860,19 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
           // A PR merged into a feature branch: its owner, the thread working on that
           // branch (a PM) and its waiters hear it. Only the release manager merges, so nobody
           // else would tell the PM its child landed.
+          const project = Option.getOrElse(
+            yield* projects.getById(me.projectId).pipe(Effect.orElseSucceed(() => Option.none())),
+            () => ({ id: me.projectId }),
+          );
           const merges = new Map<string, Array<T4Store.T4ReleaseRow>>();
           for (const row of changed) {
             if (row.state !== "merged") continue;
             const owner =
               row.ownerThreadId === null ? undefined : ownerWorld.byId.get(row.ownerThreadId);
-            const base = T4Releases.baseBranchOf(owner, row.pr);
+            const base = T4Releases.baseBranchOf(
+              owner === undefined ? [] : T4Releases.linksIn(project, threadPullRequestsOf(owner)),
+              row.pr,
+            );
             if (base === undefined || !T4Releases.isFeatureBranch(base, me.branch)) continue;
             merges.set(base, [...(merges.get(base) ?? []), row]);
           }
@@ -2016,13 +2079,35 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                 (waiter) => waiter.projectId === row.projectId && waiter.pr === row.pr,
               ),
             );
+      // Its own PRs in the queues of other projects (AI-924).
+      const ownElsewhere = meIsRm
+        ? []
+        : (yield* store
+            .releaseQueue({ ownerThreadId: me.id, shippedSince })
+            .pipe(Effect.mapError(ledgerUnavailable))).filter(
+            (row) =>
+              row.projectId !== me.projectId &&
+              !otherRows.some((other) => other.projectId === row.projectId && other.pr === row.pr),
+          );
       const isWaited = (row: T4Store.T4ReleaseRow) =>
         waited.some((waiter) => waiter.projectId === row.projectId && waiter.pr === row.pr);
       const scoped =
         meIsRm || input.all === true
           ? projectRows
           : projectRows.filter((row) => row.ownerThreadId === me.id || isWaited(row));
-      const rows = [...scoped, ...otherRows];
+      const rows = [...scoped, ...ownElsewhere, ...otherRows];
+      const titles = new Map(
+        rows.length === scoped.length
+          ? []
+          : (yield* projects.listShells().pipe(Effect.orElseSucceed(() => []))).map((shell) => [
+              shell.id as string,
+              shell.title,
+            ]),
+      );
+      const elsewhere = (row: T4Store.T4ReleaseRow) =>
+        row.projectId === me.projectId
+          ? {}
+          : { project: titles.get(row.projectId) ?? row.projectId };
       const hidden = projectRows.length - scoped.length;
       if (hidden > 0) {
         notes.push(
@@ -2043,12 +2128,18 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
       lastReads.set(me.id, DateTime.formatIso(DateTime.makeUnsafe(now)));
       if (input.detail === true) {
         return {
-          entries: rows.map((row) => releaseEntryOf(row, readWorld, now)),
+          entries: rows.map((row) => ({
+            ...elsewhere(row),
+            ...releaseEntryOf(row, readWorld, now),
+          })),
           notified,
           notes,
         };
       }
-      const entries = rows.map((row) => T4Releases.compactEntry(row, readWorld, now, lastReadAt));
+      const entries = rows.map((row) => ({
+        ...elsewhere(row),
+        ...T4Releases.compactEntry(row, readWorld, now, lastReadAt),
+      }));
       if (
         lastReadAt !== undefined &&
         entries.length > 0 &&

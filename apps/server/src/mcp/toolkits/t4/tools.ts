@@ -55,10 +55,10 @@ export const HandoffTool = Tool.make("t3_handoff", {
   ...common,
   description: [
     "Hand work to another thread with an explicit effect on the handoff ledger (who owes whom an answer). The ledger moves only on these flags, never on wording.",
-    "Without `to`: hand finished work to this project's release manager (queues the PR, stops your watch on it, asks it to release; combine with `done` when answering a spawn/handback). Creates and pins a release manager if none exists; the release manager itself must pass `to`.",
+    "Without `to`: hand finished work to the release manager of the PR's project (queues the PR, stops your watch on it, asks it to release; combine with `done` when answering a spawn/handback). Creates and pins a release manager if none exists; the release manager itself must pass `to`.",
     "With `to` (even to a release manager): send a direct thread-to-thread handoff honoring `done` (settles what you owe them), `ask` (they owe you a reply), or `fyi` (neither) without queuing any PR. `done` combines with `ask` or `fyi`.",
     "A running recipient gets `ask` steered into its turn at once; `done` and `fyi` wait until that turn ends so its command is never cut; `interrupt` restarts the turn with your message.",
-    "`check` returns the project's release manager without sending anything.",
+    "`check` returns that release manager without sending anything.",
   ].join(" "),
   parameters: Schema.Struct({
     message: Schema.optional(
@@ -427,8 +427,12 @@ const ReleaseDependency = {
   userPause: Schema.optional(Schema.Boolean),
 };
 
+/** Only on rows of another project's queue. */
+const OtherProject = { project: Schema.optional(Schema.String) };
+
 const ReleaseEntry = Schema.Struct({
   ...ReleaseDependency,
+  ...OtherProject,
   pr: Schema.Number,
   state: ReleaseState,
   title: Schema.NullOr(Schema.String),
@@ -444,6 +448,7 @@ const ReleaseEntry = Schema.Struct({
 
 const CompactReleaseEntry = Schema.Struct({
   ...ReleaseDependency,
+  ...OtherProject,
   pr: Schema.Number,
   state: ReleaseState,
   since: Schema.String.annotate({ description: "How long it has been in this state." }),
