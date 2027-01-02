@@ -6,6 +6,7 @@ import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as PlatformNodeServices from "@effect/platform-node/NodeServices";
@@ -44,6 +45,8 @@ import {
   loadSessionBoxConfig,
   type SessionBoxConfig,
 } from "./sessionBoxConfig.ts";
+import type { BoxFile } from "./sessionBoxFileSync.ts";
+import { sendArtifact, sendFiles, sendPrivate, untilInTurn } from "./sessionBoxFiles.testkit.ts";
 import { withCopySlot } from "./sessionBoxFileWrites.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
@@ -245,6 +248,7 @@ function buildManagerLayer(
     readonly homePullTimeoutMs?: number;
     readonly homePullBackoffMs?: number;
     readonly stopConcurrency?: number;
+    readonly boxFiles?: T4SessionBoxManager.T4SessionBoxManagerOptions["boxFiles"];
     readonly sql?: typeof T4Sql.layerMemory;
   } = {},
 ) {
@@ -290,6 +294,7 @@ function buildManagerLayer(
     ...(overrides.homePullBackoffMs !== undefined
       ? { homePullBackoffMs: overrides.homePullBackoffMs }
       : {}),
+    ...(overrides.boxFiles !== undefined ? { boxFiles: overrides.boxFiles } : {}),
     ...(overrides.stopConcurrency !== undefined
       ? { stopConcurrency: overrides.stopConcurrency }
       : {}),
@@ -5873,7 +5878,7 @@ if (op === "launch") {
           expect(readySymlink.box.state).toBe("running");
           expect(agentSymlink.state.bootstraps[0]?.artifactsBundleB64).toBeUndefined();
 
-          // syncArtifactFromBox keeps accepting non-secret dot-dir and node_modules paths sent by
+          // artifact-sync keeps accepting non-secret dot-dir and node_modules paths sent by
           // the box agent's artifact sync tick (avoiding 400 retry loops) while still rejecting .env.
           const safeBytes = Buffer.from("ok", "utf8");
           const safeSha = NodeCrypto.createHash("sha256").update(safeBytes).digest("hex");
@@ -5882,7 +5887,7 @@ if (op === "launch") {
             "USA-6047/.claude/settings.json",
             "USA-6047/node_modules/lodash/index.js",
           ]) {
-            const synced = yield* mgr.syncArtifactFromBox({
+            const synced = yield* sendArtifact(mgr, {
               boxId: "box-artifacts-filter",
               relPath: acceptedRelPath,
               sha256: safeSha,
@@ -5891,7 +5896,7 @@ if (op === "launch") {
             expect(synced.ok).toBe(true);
           }
           const rejectedEnv = yield* Effect.result(
-            mgr.syncArtifactFromBox({
+            sendArtifact(mgr, {
               boxId: "box-artifacts-filter",
               relPath: "USA-6047/.env",
               sha256: safeSha,
@@ -7215,7 +7220,7 @@ if (op === "launch") {
   });
 
   it.effect(
-    "enforces overwrite protection, fail-closed stat, syncArtifactFromBox no-op skip, metadata preservation, and wake/replacement restore (AI-796)",
+    "enforces overwrite protection, fail-closed stat, artifact-sync no-op skip, metadata preservation, and wake/replacement restore (AI-796)",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(BASE_TIME_MS);
@@ -7392,13 +7397,13 @@ if (op === "launch") {
             { localPath: nativeAttachPath, remotePath: remoteNativePath },
           ]);
 
-          // 5. syncArtifactFromBox no-op skip preserves mtime & inode when SHA256 matches.
+          // 5. artifact-sync no-op skip preserves mtime & inode when SHA256 matches.
           const payloadBytes = Buffer.from("%PDF-holiday-2026", "utf8");
           const payloadSha = NodeCrypto.createHash("sha256").update(payloadBytes).digest("hex");
           const fixedPastSec = Date.parse("2025-01-02T03:04:05.000Z") / 1000;
           NodeFS.utimesSync(uploadPath, fixedPastSec, fixedPastSec);
           const statBeforeSync = NodeFS.statSync(uploadPath);
-          const syncSame = yield* mgr.syncArtifactFromBox({
+          const syncSame = yield* sendArtifact(mgr, {
             boxId: "box-ai796",
             relPath: "uploads/2026-12-30-a33d30/Holiday Schedule (2026).pdf",
             sha256: payloadSha,
@@ -10423,7 +10428,7 @@ if (id === "i-camel") {
             f.awsCalls.filter((c) => c.op === "terminate" && c.boxId === "box-spot-normal"),
           ).toEqual([{ op: "terminate", boxId: "box-spot-normal", instanceId: "i-spot-normal" }]);
 
-          // 5. syncArtifactFromBox uses operation "artifact-sync-write" on disk write failure vs "artifact-sync" on validation errors.
+          // 5. artifact-sync uses operation "artifact-sync-write" on disk write failure vs "artifact-sync" on validation errors.
           const payload = Buffer.from("artifact-body", "utf8");
           const payloadSha = NodeCrypto.createHash("sha256").update(payload).digest("hex");
           const blockedParent = NodePath.join(f.homeDir, "artifacts", "blocked-parent");
@@ -10431,7 +10436,7 @@ if (id === "i-camel") {
           NodeFS.writeFileSync(blockedParent, "not-a-directory", "utf8");
 
           const writeErr = yield* Effect.result(
-            mgr.syncArtifactFromBox({
+            sendArtifact(mgr, {
               boxId: "box-spot-normal",
               relPath: "blocked-parent/report.txt",
               sha256: payloadSha,
@@ -10440,12 +10445,11 @@ if (id === "i-camel") {
           );
           expect(writeErr._tag).toBe("Failure");
           if (writeErr._tag === "Failure") {
-            expect(writeErr.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
-            expect(writeErr.failure.operation).toBe("artifact-sync-write");
+            expect(writeErr.failure).toEqual({ status: 500, operation: "artifact-sync-write" });
           }
 
           const badShaErr = yield* Effect.result(
-            mgr.syncArtifactFromBox({
+            sendArtifact(mgr, {
               boxId: "box-spot-normal",
               relPath: "AI-802/report.txt",
               sha256: "0".repeat(64),
@@ -10454,8 +10458,7 @@ if (id === "i-camel") {
           );
           expect(badShaErr._tag).toBe("Failure");
           if (badShaErr._tag === "Failure") {
-            expect(badShaErr.failure).toBeInstanceOf(T4SessionBoxManager.T4SessionBoxError);
-            expect(badShaErr.failure.operation).toBe("artifact-sync");
+            expect(badShaErr.failure).toEqual({ status: 400, operation: "artifact-sync" });
           }
         }).pipe(Effect.provide(layer));
       }),
@@ -11976,7 +11979,7 @@ if (id === "i-camel") {
   );
 
   it.effect(
-    "syncPrivateFromBox enforces 0700 dirs, 0600/0700 modes, path/symlink/size/sha filters, and allows non-credential working names (AI-807)",
+    "private-sync enforces 0700 dirs, 0600/0700 modes, path/symlink/size/sha filters, and allows non-credential working names (AI-807)",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(BASE_TIME_MS);
@@ -12036,7 +12039,7 @@ if (id === "i-camel") {
 
           for (const item of allowedFiles) {
             const bytes = Buffer.from(`content:${item.rel}\n`, "utf8");
-            const res = yield* mgr.syncPrivateFromBox({
+            const res = yield* sendPrivate(mgr, {
               boxId: "box-priv-sync",
               relPath: item.rel,
               sha256: shaOf(bytes),
@@ -12064,7 +12067,7 @@ if (id === "i-camel") {
           const tokensBytes = NodeFS.readFileSync(tokensPath);
           NodeFS.chmodSync(tokensPath, 0o644);
           const beforeIno = NodeFS.lstatSync(tokensPath).ino;
-          const sameRes = yield* mgr.syncPrivateFromBox({
+          const sameRes = yield* sendPrivate(mgr, {
             boxId: "box-priv-sync",
             relPath: "AI-807/tokens.json",
             sha256: shaOf(tokensBytes),
@@ -12077,7 +12080,7 @@ if (id === "i-camel") {
 
           // Exact 32 MiB succeeds; 32 MiB + 1 fails with private-sync-too-large (413).
           const exact32 = Buffer.alloc(32 * 1024 * 1024, 0x42);
-          const exactRes = yield* mgr.syncPrivateFromBox({
+          const exactRes = yield* sendPrivate(mgr, {
             boxId: "box-priv-sync",
             relPath: "AI-807/exact-32m.bin",
             sha256: shaOf(exact32),
@@ -12088,7 +12091,7 @@ if (id === "i-camel") {
 
           const over32 = Buffer.alloc(32 * 1024 * 1024 + 1, 0x43);
           const overErr = yield* Effect.result(
-            mgr.syncPrivateFromBox({
+            sendPrivate(mgr, {
               boxId: "box-priv-sync",
               relPath: "AI-807/over-32m.bin",
               sha256: shaOf(over32),
@@ -12097,13 +12100,13 @@ if (id === "i-camel") {
           );
           expect(overErr._tag).toBe("Failure");
           if (overErr._tag === "Failure") {
-            expect(overErr.failure.operation).toBe("private-sync-too-large");
+            expect(overErr.failure).toEqual({ status: 413, operation: "private-sync-too-large" });
           }
 
           // SHA-256 mismatch -> private-sync (400).
           const sample = Buffer.from("hello", "utf8");
           const shaErr = yield* Effect.result(
-            mgr.syncPrivateFromBox({
+            sendPrivate(mgr, {
               boxId: "box-priv-sync",
               relPath: "AI-807/good.json",
               sha256: "0".repeat(64),
@@ -12144,7 +12147,7 @@ if (id === "i-camel") {
           ];
           for (const badRel of rejectedPaths) {
             const err = yield* Effect.result(
-              mgr.syncPrivateFromBox({
+              sendPrivate(mgr, {
                 boxId: "box-priv-sync",
                 relPath: badRel,
                 sha256: shaOf(sample),
@@ -12164,7 +12167,7 @@ if (id === "i-camel") {
           NodeFS.mkdirSync(outsideDir, { recursive: true });
           NodeFS.symlinkSync(outsideDir, NodePath.join(privateRoot, "sym-issue"));
           const symParentErr = yield* Effect.result(
-            mgr.syncPrivateFromBox({
+            sendPrivate(mgr, {
               boxId: "box-priv-sync",
               relPath: "sym-issue/write.json",
               sha256: shaOf(sample),
@@ -12180,7 +12183,7 @@ if (id === "i-camel") {
           NodeFS.writeFileSync(outsideFile, "outside", "utf8");
           NodeFS.symlinkSync(outsideFile, NodePath.join(privateRoot, "AI-807", "sym-dest.json"));
           const symDestErr = yield* Effect.result(
-            mgr.syncPrivateFromBox({
+            sendPrivate(mgr, {
               boxId: "box-priv-sync",
               relPath: "AI-807/sym-dest.json",
               sha256: shaOf(sample),
@@ -12195,7 +12198,7 @@ if (id === "i-camel") {
           // Non-directory parent collision -> private-sync-write (500).
           NodeFS.writeFileSync(NodePath.join(privateRoot, "blocked-parent"), "file", "utf8");
           const writeErr = yield* Effect.result(
-            mgr.syncPrivateFromBox({
+            sendPrivate(mgr, {
               boxId: "box-priv-sync",
               relPath: "blocked-parent/write.json",
               sha256: shaOf(sample),
@@ -14244,9 +14247,9 @@ if (id === "i-camel") {
           yield* Effect.promise(() => bootstrapped.promise);
           const firstRound = agent.takeUnsentPrivate();
           expect(firstRound).toHaveLength(disk === "new" ? 0 : 2);
-          yield* Effect.forEach(firstRound, mgr.syncPrivateFromBox);
+          yield* Effect.forEach(firstRound, (file) => sendPrivate(mgr, file));
           // A box that missed the answer sends the same files once more.
-          yield* Effect.forEach(firstRound, mgr.syncPrivateFromBox);
+          yield* Effect.forEach(firstRound, (file) => sendPrivate(mgr, file));
           expect(textOnMserv("plan.md")).toBe("the other session's");
           expect(textOnMserv("report.md")).toBe(disk === "new" ? "old" : "this session's");
           firstRoundSent.resolve();
@@ -14257,20 +14260,19 @@ if (id === "i-camel") {
 
           // The box sends back what T3 just put there; the other session went on writing.
           writeOnMserv("plan.md", "the other session's next", 120_000);
-          yield* Effect.forEach(agent.takeUnsentPrivate(), mgr.syncPrivateFromBox);
+          yield* Effect.forEach(agent.takeUnsentPrivate(), (file) => sendPrivate(mgr, file));
           expect(textOnMserv("plan.md")).toBe("the other session's next");
 
           // A file put back with its old time is a change this session made.
           for (const name of ["plan.md", "report.md"]) writeOnBox(name, "put back", -3_600_000);
-          yield* Effect.forEach(agent.takeUnsentPrivate(), mgr.syncPrivateFromBox);
+          yield* Effect.forEach(agent.takeUnsentPrivate(), (file) => sendPrivate(mgr, file));
           expect(textOnMserv("plan.md")).toBe("put back");
           expect(textOnMserv("report.md")).toBe("put back");
-
-          yield* TestClock.adjust("1 minute");
-          expect(keptLines).toEqual(
-            disk === "new" ? [] : [{ boxId, count: 1, names: ["AI-895/plan.md"] }],
-          );
         }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+        // One line for them all, after a minute or, as here, when T3 stops.
+        expect(keptLines).toEqual(
+          disk === "new" ? [] : [{ boxId, count: 1, names: ["AI-895/plan.md"] }],
+        );
       }).pipe(
         Effect.provide(
           Logger.layer([
@@ -14342,10 +14344,10 @@ if (id === "i-camel") {
         yield* Effect.gen(function* () {
           const store = yield* T4SessionBoxStore.T4SessionBoxStore;
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
-          const sync = (...files: ReadonlyArray<T4SessionBoxManager.BoxFile>) =>
-            mgr
-              .syncFilesFromBox({ boxId, files })
-              .pipe(Effect.map((results) => results.map(({ state }) => state)));
+          const sync = (...files: ReadonlyArray<BoxFile>) =>
+            sendFiles(mgr, boxId, files).pipe(
+              Effect.map((results) => results.map(({ state }) => state)),
+            );
           yield* store.upsertBox(
             makeBoxRow({
               boxId,
@@ -14405,7 +14407,7 @@ if (id === "i-camel") {
   );
 
   it.effect(
-    "starts no further file of a request after five seconds, and forgets that the rest came (AI-912)",
+    "starts no further file of a request after its time limit, and forgets that the rest came (AI-912)",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(BASE_TIME_MS);
@@ -14413,6 +14415,7 @@ if (id === "i-camel") {
           Effect.sync(() => makeFixture()),
           (fixture) => Effect.sync(() => fixture.cleanup()),
         );
+        const START_LIMIT_MS = 400;
         const boxId = "box-912-later";
         const agent = yield* Effect.acquireRelease(
           Effect.promise(() =>
@@ -14453,18 +14456,17 @@ if (id === "i-camel") {
 
           const slowDisk = Promise.withResolvers<void>();
           for (let slot = 0; slot < 2; slot += 1) void withCopySlot(() => slowDisk.promise);
-          const request = yield* mgr
-            .syncFilesFromBox({
-              boxId,
-              files: [
-                boxFile("artifacts", "AI-912/1.txt", "1"),
-                boxFile("artifacts", "AI-912/2.txt", "2"),
-                boxFile("artifacts", "AI-912/3.txt", "3"),
-                oldPlan("old"),
-              ],
-            })
-            .pipe(Effect.forkChild({ startImmediately: true }));
-          yield* TestClock.adjust("5 seconds");
+          const request = yield* sendFiles(mgr, boxId, [
+            boxFile("artifacts", "AI-912/1.txt", "1"),
+            boxFile("artifacts", "AI-912/2.txt", "2"),
+            boxFile("artifacts", "AI-912/3.txt", "3"),
+            oldPlan("old"),
+          ]).pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.promise(() =>
+            untilInTurn(NodePath.join(f.homeDir, "artifacts/AI-912/2.txt")),
+          );
+          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- the file thread has its own, real clock.
+          yield* Effect.promise(() => NodeTimersPromises.setTimeout(START_LIMIT_MS));
           slowDisk.resolve();
           expect((yield* Fiber.join(request)).map(({ state }) => state)).toEqual([
             "ok",
@@ -14478,11 +14480,18 @@ if (id === "i-camel") {
           ]);
 
           // Had the late one counted as the first content, this one would be a change and be written.
-          expect(
-            yield* mgr.syncFilesFromBox({ boxId, files: [oldPlan("old, but another text")] }),
-          ).toEqual([{ state: "kept" }]);
+          expect(yield* sendFiles(mgr, boxId, [oldPlan("old, but another text")])).toEqual([
+            { state: "kept" },
+          ]);
           expect(NodeFS.readFileSync(plan, "utf8")).toBe("the other session's");
-        }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+        }).pipe(
+          Effect.provide(
+            buildManagerLayer(f, {
+              healthPollIntervalMs: 10,
+              boxFiles: { startLimitMs: START_LIMIT_MS },
+            }),
+          ),
+        );
       }),
   );
 

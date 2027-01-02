@@ -1,0 +1,375 @@
+// oxlint-disable effecttsgo/node-builtin-import -- file I/O in the thread that takes files from boxes.
+// oxlint-disable effecttsgo/global-timers -- this thread runs no Effect, so it has no clock of one.
+/**
+ * t4 fork (AI-923): takes the files Session Boxes send as they change, `~/artifacts` and
+ * `~/private`, and answers each request. It runs in a thread of its own (`session-box-files-worker`)
+ * and is the only code that writes what a box sent, whichever port the request came in on.
+ */
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import { Count, parseFileSyncBody, TrimmedText, type BoxFile } from "./sessionBoxFileSync.ts";
+import { COPY_WRITES_AT_ONCE, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
+import {
+  hasSameContent,
+  normalizeSafePrivateRelPath,
+  PRIVATE_FOLDER,
+  sha256Hex,
+  writeHomeFile,
+} from "./sessionBoxHomeFiles.ts";
+import { normalizeSafeRelPath, SECRET_NAME_RE } from "./sessionBoxPaths.ts";
+
+export const BOX_FILE_ROUTES = ["artifact-sync", "private-sync", "file-sync"] as const;
+export type BoxFileRoute = (typeof BOX_FILE_ROUTES)[number];
+
+export const boxFileRoutePath = (route: BoxFileRoute) => `/api/t4/internal/${route}` as const;
+
+// A 32 MiB file is ~42.67 MiB as base64 on private-sync, and file-sync takes several files at once.
+export const BOX_FILES_MAX_BODY_BYTES = 48 * 1024 * 1024;
+// Cap on one file of ~/private, not on what is kept: larger files come with the pull.
+const MAX_PRIVATE_SYNC_BYTES = 32 * 1024 * 1024;
+// The box waits for the whole answer, so what does not fit comes with its next request.
+const START_LIMIT_MS = 5_000;
+// A box sends all its files one after the other, so one line can name them together.
+const KEPT_LOG_DELAY_MS = 60_000;
+
+/** One HTTP answer, the same on both ports. `body` is JSON. */
+export interface BoxFilesAnswer {
+  readonly status: number;
+  readonly body: string;
+}
+
+export const boxFilesAnswer = (body: unknown, status = 200): BoxFilesAnswer => ({
+  status,
+  body: JSON.stringify(body),
+});
+export const invalidAnswer = (route: BoxFileRoute) =>
+  boxFilesAnswer({ error: `invalid ${route} payload` }, 400);
+export const tooLargeAnswer = (route: BoxFileRoute) =>
+  boxFilesAnswer({ error: `${route} payload too large` }, 413);
+/** The box got no file in and sends it again. */
+export const failedAnswer = () => boxFilesAnswer({ error: "t4 api request failed" }, 500);
+
+type BoxFileResult =
+  | {
+      /**
+       * `ok`: bytes came and mserv has them now. `have`: none came and mserv has the same content.
+       * `kept`: mserv's newer copy stays. `send`: none came and mserv needs them. `later`: not begun.
+       */
+      readonly state: "ok" | "have" | "kept" | "send" | "later";
+    }
+  | { readonly state: "refused"; readonly status: number; readonly error: string };
+
+/** A file that a box sent and T3 did not take. */
+class RefusedFileError extends Schema.TaggedError<RefusedFileError>()("RefusedFileError", {
+  operation: Schema.Literals([
+    "artifact-sync",
+    "artifact-sync-write",
+    "private-sync",
+    "private-sync-too-large",
+    "private-sync-write",
+  ]),
+  boxId: Schema.String,
+  reason: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {
+  override get message(): string {
+    return `Session box ${this.operation} failed (${this.boxId}): ${this.reason}`;
+  }
+  get status(): number {
+    if (this.operation === "artifact-sync" || this.operation === "private-sync") return 400;
+    return this.operation === "private-sync-too-large" ? 413 : 500;
+  }
+}
+
+const isRefusedFile = Schema.is(RefusedFileError);
+
+const sentFile = {
+  boxId: TrimmedText,
+  relPath: TrimmedText,
+  sha256: TrimmedText,
+  contentB64: Schema.String,
+};
+const decodeArtifact = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct(sentFile)));
+const decodePrivate = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      ...sentFile,
+      mode: Schema.optional(Schema.NullOr(Count)),
+      mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
+    }),
+  ),
+);
+
+/**
+ * Null: every path. On a new disk only what T3 put there after the start can come back, so this names
+ * those files, and all others are the session's own work.
+ */
+export type PlacedLate = ReadonlyArray<string> | null;
+
+/**
+ * A box forgets what it sent when its power goes, so after a start on its own disk it sends all of
+ * `~/private` again, each file with its own time. Only the first content of a path is such a copy;
+ * the next one is a change made on the box, also when `cp -p` gave it an old time.
+ */
+interface PrivateResend {
+  readonly placedLate: Set<string> | null;
+  /** The hash of the first content per path, or null once the box sent another. */
+  readonly firstSha: Map<string, string | null>;
+  /** Files mserv had newer, for the log. */
+  kept: Set<string>;
+}
+
+export interface SessionBoxFilesOptions {
+  readonly homeDir: string;
+  readonly startLimitMs?: number | undefined;
+  readonly tokenGoodForMs?: number | undefined;
+}
+
+export type FilesLog = (
+  level: "info" | "warning",
+  message: string,
+  fields: Record<string, unknown>,
+) => void;
+
+type FileToTake = Omit<BoxFile, "area"> & { readonly boxId: string };
+
+export function makeSessionBoxFiles(options: SessionBoxFilesOptions, log: FilesLog) {
+  const { homeDir, startLimitMs = START_LIMIT_MS } = options;
+  // Kept through a stop: a box still sends files while it shuts down.
+  const resends = new Map<string, PrivateResend>();
+  const keptLogs = new Map<ReturnType<typeof setTimeout>, () => void>();
+
+  const takeArtifact = async (input: FileToTake, signal: AbortSignal) => {
+    const { boxId, bytes } = input;
+    const normRel = normalizeSafeRelPath(input.relPath);
+    if (normRel === null || SECRET_NAME_RE.test(normRel)) {
+      const reason = `rejected unsafe artifact path '${input.relPath}'`;
+      throw new RefusedFileError({ operation: "artifact-sync", boxId, reason });
+    }
+    const actualSha = bytes === null ? input.sha256 : sha256Hex(bytes);
+    if (actualSha !== input.sha256) {
+      const reason = `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`;
+      throw new RefusedFileError({ operation: "artifact-sync", boxId, reason });
+    }
+    const artifactsRoot = NodePath.resolve(homeDir, "artifacts");
+    const path = NodePath.resolve(artifactsRoot, normRel);
+    if (!path.startsWith(`${artifactsRoot}${NodePath.sep}`)) {
+      throw new RefusedFileError({
+        operation: "artifact-sync",
+        boxId,
+        reason: "artifact path escapes ~/artifacts",
+      });
+    }
+    try {
+      const state = await inFileTurn(
+        path,
+        async () => {
+          const st = await NodeFS.promises.lstat(path).catch(() => null);
+          if (st?.isFile() && (await hasSameContent(path, st.size, input))) return "same";
+          if (bytes === null) return "needed";
+          await writeFileAtomically(path, bytes);
+          return "written";
+        },
+        signal,
+      );
+      return { state, path, size: input.size } as const;
+    } catch (cause) {
+      if (signal.aborted) throw cause;
+      const reason = "failed writing artifact file";
+      throw new RefusedFileError({ operation: "artifact-sync-write", boxId, reason, cause });
+    }
+  };
+
+  const noteKept = (boxId: string, resend: PrivateResend, rel: string) => {
+    const isWaitingForLog = resend.kept.size > 0;
+    resend.kept.add(rel);
+    if (isWaitingForLog) return;
+    const logNow = () => {
+      keptLogs.delete(timer);
+      const names = [...resend.kept];
+      resend.kept = new Set();
+      log("info", "t4 session box sent older ~/private files again; mserv's stay", {
+        boxId,
+        count: names.length,
+        names: names.slice(0, 20),
+      });
+    };
+    const timer = setTimeout(logNow, KEPT_LOG_DELAY_MS);
+    timer.unref();
+    keptLogs.set(timer, logNow);
+  };
+
+  const takePrivate = async (input: FileToTake, signal: AbortSignal) => {
+    const { boxId } = input;
+    const normRel = normalizeSafePrivateRelPath(input.relPath);
+    if (normRel === null) {
+      const reason = `rejected unsafe private path '${input.relPath}'`;
+      throw new RefusedFileError({ operation: "private-sync", boxId, reason });
+    }
+    if (input.size > MAX_PRIVATE_SYNC_BYTES) {
+      log("warning", "t4 session box rejected oversized ~/private sync file", {
+        boxId,
+        path: normRel,
+        size: input.size,
+        maxBytes: MAX_PRIVATE_SYNC_BYTES,
+      });
+      const reason = `private file '${normRel}' exceeds ${MAX_PRIVATE_SYNC_BYTES} byte limit (${input.size} bytes)`;
+      throw new RefusedFileError({ operation: "private-sync-too-large", boxId, reason });
+    }
+    const actualSha = input.bytes === null ? input.sha256 : sha256Hex(input.bytes);
+    if (actualSha !== input.sha256) {
+      const reason = `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`;
+      throw new RefusedFileError({ operation: "private-sync", boxId, reason });
+    }
+    const noted = resends.get(boxId);
+    const resend = noted?.placedLate?.has(normRel) === false ? undefined : noted;
+    const firstSha = resend?.firstSha.get(normRel);
+    // The same content again: the box missed the answer, or asked before it sent the bytes.
+    const isResent = resend !== undefined && (firstSha === undefined || firstSha === actualSha);
+    resend?.firstSha.set(normRel, isResent ? actualSha : null);
+    const outcome = await writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, input, {
+      mode: input.mode,
+      mtimeMs: input.mtimeMs,
+      keepNewer: isResent,
+      signal,
+    }).catch((cause: unknown) => {
+      if (signal.aborted) throw cause;
+      const reason = "failed writing private file";
+      throw new RefusedFileError({ operation: "private-sync-write", boxId, reason, cause });
+    });
+    if (!outcome.ok) {
+      const operation = outcome.kind === "validation" ? "private-sync" : "private-sync-write";
+      throw new RefusedFileError({
+        operation,
+        boxId,
+        reason: outcome.reason,
+        cause: outcome.cause,
+      });
+    }
+    // An error would make the box refuse to be saved; `PRIVATE_FOLDER` decides the last copy alike.
+    if (outcome.state === "kept" && resend !== undefined) noteKept(boxId, resend, normRel);
+    return outcome;
+  };
+
+  const takeSingle = async (
+    take: typeof takeArtifact | typeof takePrivate,
+    { contentB64, ...sent }: Omit<FileToTake, "bytes" | "size"> & { readonly contentB64: string },
+    signal: AbortSignal,
+  ) => {
+    const bytes = Buffer.from(contentB64, "base64");
+    try {
+      const { path, size } = await take({ ...sent, bytes, size: bytes.byteLength }, signal);
+      return boxFilesAnswer({ ok: true, path, size });
+    } catch (cause) {
+      if (!isRefusedFile(cause)) throw cause;
+      return boxFilesAnswer({ error: cause.message }, cause.status);
+    }
+  };
+
+  const takeListed = async (
+    boxId: string,
+    { area, ...file }: BoxFile,
+    signal: AbortSignal,
+  ): Promise<BoxFileResult> => {
+    const take = area === "private" ? takePrivate : takeArtifact;
+    try {
+      const { state } = await take({ ...file, boxId }, signal);
+      if (state === "kept") return { state };
+      if (state === "needed") return { state: "send" };
+      return { state: file.bytes === null ? "have" : "ok" };
+    } catch (cause) {
+      if (!isRefusedFile(cause)) throw cause;
+      return { state: "refused", status: cause.status, error: cause.message };
+    }
+  };
+
+  const takeList = async (
+    boxId: string,
+    files: ReadonlyArray<BoxFile>,
+    signal: AbortSignal,
+  ): Promise<ReadonlyArray<BoxFileResult>> => {
+    const startedAt = performance.now();
+    const results: Array<BoxFileResult> = [];
+    let next = 0;
+    const takeNext = async () => {
+      while (next < files.length) {
+        const at = next;
+        next += 1;
+        results[at] =
+          performance.now() - startedAt >= startLimitMs
+            ? { state: "later" }
+            : await takeListed(boxId, files[at]!, signal);
+      }
+    };
+    // More would only wait in the line for a copy slot, ahead of other boxes.
+    const ended = await Promise.allSettled(Array.from({ length: COPY_WRITES_AT_ONCE }, takeNext));
+    for (const one of ended) if (one.status === "rejected") throw one.reason;
+    return results;
+  };
+
+  return {
+    /**
+     * Rejects when `signal` ended the wait for a turn, once every write that began is done: whoever
+     * asked gets no answer then.
+     */
+    take: async (
+      route: BoxFileRoute,
+      body: Buffer,
+      signal: AbortSignal,
+    ): Promise<BoxFilesAnswer> => {
+      if (route === "file-sync") {
+        const sent = parseFileSyncBody(body);
+        if (sent === null) return invalidAnswer(route);
+        return boxFilesAnswer({
+          ok: true,
+          results: await takeList(sent.boxId, sent.files, signal),
+        });
+      }
+      const text = body.toString("utf8");
+      if (route === "artifact-sync") {
+        const sent = decodeArtifact(text);
+        return Option.isNone(sent)
+          ? invalidAnswer(route)
+          : takeSingle(takeArtifact, sent.value, signal);
+      }
+      const sent = decodePrivate(text);
+      return Option.isNone(sent)
+        ? invalidAnswer(route)
+        : takeSingle(takePrivate, sent.value, signal);
+    },
+
+    boxStarts: (boxId: string, placedLate: PlacedLate) => {
+      resends.set(boxId, {
+        placedLate: placedLate === null ? null : new Set(placedLate),
+        firstSha: new Map(),
+        kept: new Set(),
+      });
+    },
+
+    /** T3 puts these files on the box, so their next content is no change made there. */
+    placing: (boxId: string, rels: ReadonlyArray<string>) => {
+      const resend = resends.get(boxId);
+      if (resend === undefined) return;
+      for (const rel of rels) {
+        resend.placedLate?.add(rel);
+        resend.firstSha.delete(rel);
+      }
+    },
+
+    boxGone: (boxId: string) => {
+      resends.delete(boxId);
+    },
+
+    /** Logs what waits for its minute. */
+    logKept: () => {
+      for (const [timer, logNow] of keptLogs) {
+        clearTimeout(timer);
+        logNow();
+      }
+    },
+  };
+}

@@ -33,9 +33,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
-import * as HttpServerError from "effect/http/HttpServerError";
+import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as NetAddress from "effect/net/NetAddress";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
@@ -129,7 +130,15 @@ import {
 import * as T4Usage from "./T4Usage.ts";
 // t4 fork (AI-770): Session Box control-plane manager.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
-import { parseFileSyncBody } from "./remote/sessionBoxFileSync.ts";
+import { boxFilesPort } from "./remote/sessionBoxConfig.ts";
+import {
+  BOX_FILE_ROUTES,
+  BOX_FILES_MAX_BODY_BYTES,
+  boxFileRoutePath,
+  invalidAnswer,
+  tooLargeAnswer,
+  type BoxFileRoute,
+} from "./remote/sessionBoxFiles.ts";
 import { previewPortCapacity } from "./remote/sessionBoxPreviewPorts.ts";
 
 type Shell = OrchestrationV2ThreadShell;
@@ -147,16 +156,15 @@ const pendingByThread = new Map<
   }
 >();
 
-/** The request's session, or a 401/403 response to return instead. */
-const authorize = Effect.fn("t4.T4Http.authorize")(function* (
+/** Why the request may not go on, or null when its session has the scope. */
+const refusalFor = Effect.fn("t4.T4Http.authorize")(function* (
+  request: HttpServerRequest.HttpServerRequest,
   scope: typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope,
 ) {
-  const request = yield* HttpServerRequest.HttpServerRequest;
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
   const session = yield* auth.authenticateHttpRequest(request).pipe(Effect.option);
-  if (Option.isNone(session)) return json({ error: "unauthorized" }, 401);
-  if (!session.value.scopes.includes(scope)) return json({ error: `needs ${scope}` }, 403);
-  return undefined;
+  if (Option.isNone(session)) return { status: 401, error: "unauthorized" };
+  return session.value.scopes.includes(scope) ? null : { status: 403, error: `needs ${scope}` };
 });
 
 const route = <E, R>(
@@ -171,8 +179,8 @@ const route = <E, R>(
     method,
     path,
     Effect.gen(function* () {
-      const denied = yield* authorize(scope);
-      if (denied !== undefined) return denied;
+      const refusal = yield* refusalFor(yield* HttpServerRequest.HttpServerRequest, scope);
+      if (refusal !== null) return json({ error: refusal.error }, refusal.status);
       const params = yield* HttpRouter.params;
       return yield* handle(params);
     }).pipe(
@@ -362,49 +370,6 @@ const decodeSharedHomeSyncBody = Schema.decodeUnknownOption(
     deleted: Schema.optional(Schema.Boolean),
   }),
 );
-const decodeArtifactSyncBody = Schema.decodeUnknownOption(
-  Schema.Struct({
-    boxId: TrimmedNonEmptyString,
-    relPath: TrimmedNonEmptyString,
-    sha256: TrimmedNonEmptyString,
-    contentB64: Schema.String,
-  }),
-);
-// A 32 MiB file is ~42.67 MiB as base64 on private-sync, and file-sync takes several files at once.
-const BOX_FILES_MAX_BODY_BYTES = 48 * 1024 * 1024;
-const decodePrivateSyncBody = Schema.decodeUnknownOption(
-  Schema.Struct({
-    boxId: TrimmedNonEmptyString,
-    relPath: TrimmedNonEmptyString,
-    sha256: TrimmedNonEmptyString,
-    contentB64: Schema.String,
-    mode: Schema.optional(Schema.NullOr(NonNegativeFiniteInt)),
-    mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
-  }),
-);
-/** Reads the body of a request that brings files, or says that it is too large or unreadable. */
-const readBoxFilesBody = Effect.fn("t4.T4Http.readBoxFilesBody")(function* <A>(
-  read: (
-    request: HttpServerRequest.HttpServerRequest,
-  ) => Effect.Effect<A, HttpServerError.HttpServerError>,
-) {
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const contentLength = Number(request.headers["content-length"] ?? "0");
-  if (Number.isFinite(contentLength) && contentLength > BOX_FILES_MAX_BODY_BYTES) {
-    return { ok: false, tooLarge: true } as const;
-  }
-  return yield* read(request).pipe(
-    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.bytes(BOX_FILES_MAX_BODY_BYTES)),
-    Effect.map((value) => ({ ok: true, value }) as const),
-    Effect.catch((err) => {
-      const tooLarge =
-        HttpServerError.isHttpServerError(err) &&
-        err.reason._tag === "RequestParseError" &&
-        err.reason.reason === "BodyTooLarge";
-      return Effect.succeed({ ok: false, tooLarge } as const);
-    }),
-  );
-});
 /** Puts each piece where it belongs as it arrives, so the body is never in memory twice. */
 const readWholeBody = Effect.fnUntraced(function* (request: HttpServerRequest.HttpServerRequest) {
   const length = Number(request.headers["content-length"]);
@@ -420,6 +385,21 @@ const readWholeBody = Effect.fnUntraced(function* (request: HttpServerRequest.Ht
     }),
   );
   return body.subarray(0, at);
+});
+/** The body of a request that brings files, or the answer when it is too large or unreadable. */
+const readBoxFilesBody = Effect.fn("t4.T4Http.readBoxFilesBody")(function* (route: BoxFileRoute) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  if (Number(request.headers["content-length"]) > BOX_FILES_MAX_BODY_BYTES) {
+    return yield* Effect.fail(tooLargeAnswer(route));
+  }
+  return yield* readWholeBody(request).pipe(
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.bytes(BOX_FILES_MAX_BODY_BYTES)),
+    Effect.mapError((error) =>
+      error.reason._tag === "RequestParseError" && error.reason.reason === "BodyTooLarge"
+        ? tooLargeAnswer(route)
+        : invalidAnswer(route),
+    ),
+  );
 });
 const decodePreviewPortLeaseBody = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -839,6 +819,56 @@ const handleUsageIngest = Effect.fn("t4.T4Http.handleUsageIngest")(function* (
   return json({ ok: true, ...result });
 });
 
+/**
+ * t4 fork (AI-923): files of a Session Box that come in on T3's own port. Boxes send them to the
+ * port below, and here when they do not get through to it.
+ */
+const takeBoxFiles = (kind: BoxFileRoute) =>
+  route("POST", boxFileRoutePath(kind), AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const { status, body } = yield* readBoxFilesBody(kind).pipe(
+        Effect.flatMap((sent) => boxesOpt.value.takeBoxFiles(kind, sent)),
+        Effect.catch(Effect.succeed),
+      );
+      return HttpServerResponse.text(body, { status, contentType: "application/json" });
+    }),
+  );
+
+/** t4 fork (AI-923): opens the port where boxes send their files. Null when it is not free. */
+export const openBoxFilesPort = Effect.fn("t4.T4Http.openBoxFilesPort")(function* (at: {
+  readonly host: string | undefined;
+  readonly port: number;
+}) {
+  const boxes = yield* T4SessionBoxManager.T4SessionBoxManager;
+  const run = Effect.runPromiseWith(yield* Effect.context<EnvironmentAuth.EnvironmentAuth>());
+  return yield* boxes.openBoxFilesPort({
+    ...at,
+    checkToken: async (token) => {
+      const headers = { authorization: `Bearer ${token}` };
+      const request = HttpServerRequest.fromWeb(new Request("http://t4.local", { headers }));
+      return run(refusalFor(request, AuthOrchestrationOperateScope));
+    },
+  });
+});
+
+/** That port at the address T3 itself listens on, where Session Boxes are configured. */
+export const layerBoxFilesPort = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const boxes = yield* T4SessionBoxManager.T4SessionBoxManager;
+    const { address } = yield* HttpServer.HttpServer;
+    const { privateNetworkOnly } = yield* ServerConfig.ServerConfig;
+    const port = boxFilesPort(process.env);
+    // A private T3 closes connections from outside, which this port does not do.
+    if (port === null || privateNetworkOnly || !boxes.getConfig().enabled) return;
+    const host = NetAddress.isInetAddress(address)
+      ? NetAddress.formatIp(address.address)
+      : undefined;
+    yield* openBoxFilesPort({ host, port }).pipe(Effect.forkScoped({ startImmediately: true }));
+  }),
+);
+
 export const layer = Layer.mergeAll(
   route("GET", "/api/t4/tool-descriptions", AuthOrchestrationReadScope, () =>
     Effect.map(McpHttpServer.registeredAgentTools, (tools) => json({ tools })),
@@ -933,75 +963,7 @@ export const layer = Layer.mergeAll(
     }),
   ),
 
-  route("POST", "/api/t4/internal/artifact-sync", AuthOrchestrationOperateScope, () =>
-    Effect.gen(function* () {
-      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const decoded = Option.flatMap(yield* Effect.option(request.json), decodeArtifactSyncBody);
-      if (Option.isNone(decoded)) return json({ error: "invalid artifact-sync payload" }, 400);
-      const result = yield* boxesOpt.value.syncArtifactFromBox(decoded.value).pipe(
-        Effect.catchTags({
-          T4SessionBoxError: (err) =>
-            Effect.succeed({
-              error: err.message,
-              status: T4SessionBoxManager.boxFileErrorStatus(err),
-            }),
-        }),
-      );
-      if ("error" in result) return json({ error: result.error }, result.status);
-      return json(result);
-    }),
-  ),
-
-  route("POST", "/api/t4/internal/private-sync", AuthOrchestrationOperateScope, () =>
-    Effect.gen(function* () {
-      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
-      const parsedJson = yield* readBoxFilesBody((request) => request.json);
-      if (!parsedJson.ok) {
-        return parsedJson.tooLarge
-          ? json({ error: "private-sync payload too large" }, 413)
-          : json({ error: "invalid private-sync payload" }, 400);
-      }
-      const decoded = decodePrivateSyncBody(parsedJson.value);
-      if (Option.isNone(decoded)) return json({ error: "invalid private-sync payload" }, 400);
-      const body = decoded.value;
-      const result = yield* boxesOpt.value
-        .syncPrivateFromBox({
-          boxId: body.boxId,
-          relPath: body.relPath,
-          sha256: body.sha256,
-          contentB64: body.contentB64,
-          ...(body.mode !== undefined ? { mode: body.mode } : {}),
-          ...(body.mtimeMs !== undefined ? { mtimeMs: body.mtimeMs } : {}),
-        })
-        .pipe(
-          Effect.catchTags({
-            T4SessionBoxError: (err) =>
-              Effect.succeed({
-                error: err.message,
-                status: T4SessionBoxManager.boxFileErrorStatus(err),
-              }),
-          }),
-        );
-      if ("error" in result) return json({ error: result.error }, result.status);
-      return json(result);
-    }),
-  ),
-
-  // t4 fork (AI-912): several files at once as plain bytes, or a list that asks which T3 needs.
-  route("POST", "/api/t4/internal/file-sync", AuthOrchestrationOperateScope, () =>
-    Effect.gen(function* () {
-      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
-      const body = yield* readBoxFilesBody(readWholeBody);
-      if (!body.ok && body.tooLarge) return json({ error: "file-sync payload too large" }, 413);
-      const sent = body.ok ? parseFileSyncBody(body.value) : null;
-      if (sent === null) return json({ error: "invalid file-sync payload" }, 400);
-      return json({ ok: true, results: yield* boxesOpt.value.syncFilesFromBox(sent) });
-    }),
-  ),
+  ...BOX_FILE_ROUTES.map(takeBoxFiles),
 
   route("POST", "/api/t4/internal/preview-ports/lease", AuthOrchestrationOperateScope, () =>
     Effect.gen(function* () {

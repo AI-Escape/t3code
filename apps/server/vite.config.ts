@@ -113,6 +113,8 @@ export default mergeConfig(
               // t4 fork (AI-827): the thread that owns t4-usage.sqlite. A single-file executable
               // does not have it, and t4 ships none.
               "src/t4/usage-store-worker.ts",
+              // t4 fork (AI-923): the thread that takes files from Session Boxes, the same way.
+              "src/t4/remote/session-box-files-worker.ts",
             ],
       outDir: packBootstrap ? "dist-exe" : packExecutable ? cliAssetDir : "dist",
       sourcemap: !packExecutable,

@@ -5,26 +5,35 @@
  */
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString } from "@t3tools/contracts";
 
-import type { BoxFile } from "./T4SessionBoxManager.ts";
+import type { BoxFileContent } from "./sessionBoxHomeFiles.ts";
+
+/** A file as a box sends it. */
+export interface BoxFile extends BoxFileContent {
+  readonly area: "artifacts" | "private";
+  readonly relPath: string;
+  readonly mode?: number | null | undefined;
+  readonly mtimeMs?: number | null | undefined;
+}
 
 const MAX_FILES = 500;
 const MAX_FILES_WITH_BYTES = 32;
 
-const Count = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
+// Not from `@t3tools/contracts`, which would triple what the thread for these files loads (AI-923).
+export const TrimmedText = Schema.Trim.check(Schema.isMinLength(1));
+export const Count = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
 const decodeList = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       v: Schema.Literal(1),
-      boxId: TrimmedNonEmptyString,
+      boxId: TrimmedText,
       files: Schema.Array(
         Schema.Struct({
           area: Schema.Literals(["artifacts", "private"]),
           // Trimmed like on the older routes. One bad path is that file's own answer.
           relPath: Schema.Trim,
           size: Count,
-          sha256: TrimmedNonEmptyString,
+          sha256: TrimmedText,
           mode: Schema.optional(Schema.NullOr(Count)),
           mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
           bytes: Schema.Boolean,
