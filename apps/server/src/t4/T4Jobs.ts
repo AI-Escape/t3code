@@ -35,7 +35,7 @@ import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Settle from "./T4Settle.ts";
 import * as T4Stalls from "./T4Stalls.ts";
 import { isSessionBoxThreadActive } from "./T4Threads.ts";
-import { readOpenConversation } from "./remote/sessionBoxConversations.ts";
+import { readHelperConversations } from "./remote/sessionBoxConversations.ts";
 import { readSetupCommand } from "./remote/sessionBoxSetup.ts";
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
 
@@ -86,13 +86,15 @@ export const connectSessionBoxes = Effect.fn("t4.T4Jobs.connectSessionBoxes")(fu
     );
   boxes.setThreadActivityChecker(isThreadActive);
   boxes.setIdleAgentCloser(providerSessions.releaseIdleOnBox);
-  boxes.setConversationReader((threadId) =>
-    readOpenConversation(threadId).pipe(
+  boxes.setConversationReader((box) =>
+    readHelperConversations(box).pipe(
       Effect.provideContext(reads),
       Effect.catchCause((cause) =>
-        Effect.logWarning("t4 session box copy leaves out a helper", { threadId }, cause).pipe(
-          Effect.as(null),
-        ),
+        Effect.logWarning(
+          "t4 session box copy leaves out its helpers",
+          { boxId: box.boxId },
+          cause,
+        ).pipe(Effect.as([])),
       ),
     ),
   );

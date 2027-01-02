@@ -1720,16 +1720,16 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           yield* Effect.gen(function* () {
             const mgr2 = yield* T4SessionBoxManager.T4SessionBoxManager;
             // t4 fork (AI-914): the box's open helpers, last used first.
-            mgr2.setConversationReader((threadId) =>
+            mgr2.setConversationReader(({ threadId, worktreePath }) =>
               Effect.succeed(
-                threadId === "helper-closed"
-                  ? null
-                  : {
-                      driver: threadId === "helper-codex" ? "codex" : "claudeAgent",
-                      nativeSessionId: `native-${threadId}`,
+                threadId === "thread-meta" && worktreePath === "/t3/worktrees/usa-7700"
+                  ? (["claudeAgent", "codex"] as const).map((driver, index) => ({
+                      driver,
+                      nativeSessionId: `native-helper-${driver}`,
                       antigravityProfileDir: null,
-                      usedAtMs: threadId === "helper-codex" ? 2 : 1,
-                    },
+                      usedAtMs: index,
+                    }))
+                  : [],
               ),
             );
             const res = yield* mgr2.stopBox("box-meta", { force: true });
@@ -1752,7 +1752,7 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
                 },
                 {
                   provider: "claude",
-                  nativeSessionId: "native-helper-claude",
+                  nativeSessionId: "native-helper-claudeAgent",
                   antigravityProfileDir: null,
                 },
               ],

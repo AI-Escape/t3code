@@ -17,7 +17,7 @@ import { resetClaudeAccountState } from "../src/t4/claudeAccounts.ts";
 import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
 import { resetResumePace, takeStart } from "../src/t4/limitResumePace.ts";
 import {
-  readOpenConversation,
+  readHelperConversations,
   type SessionBoxConversation,
 } from "../src/t4/remote/sessionBoxConversations.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
@@ -1000,32 +1000,40 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
 
   // t4 fork (AI-914)
   it.effect(
-    "the saved copy of its box keeps an open helper's conversation, not a closed one's",
+    "the saved copy of its box keeps the conversation of a helper a limit stopped, not a closed one's",
     () =>
       Effect.gen(function* () {
         const { story } = yield* limitServer();
-        const read = (check: (found: SessionBoxConversation | null) => void) =>
+        const fs = yield* FileSystem.FileSystem;
+        const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "t4-helper-box-" });
+        const read = (check: (found: ReadonlyArray<SessionBoxConversation>) => void) =>
           Story.server(
-            "the box asks for the helper's conversation",
+            "the box asks for its helpers' conversations",
             Effect.gen(function* () {
               const threads = yield* ThreadManagementService.ThreadManagementService;
-              const { subagents } = yield* threads.getThreadProjection(parent);
-              check(yield* readOpenConversation(subagents[0]!.childThreadId!));
+              const { thread } = yield* threads.getThreadProjection(parent);
+              check(yield* readHelperConversations({ threadId: thread.id, worktreePath }));
             }),
           );
         yield* story(
-          ...delegates,
+          Story.when(Thread.create(parent, { worktreePath })),
+          // Without the step that creates the parent outside a worktree.
+          ...delegates.slice(1),
+          stops(180),
+          ...wakes(/\[failed\]:/),
           read((found) => {
-            assert.equal(found?.driver, "codex");
-            assert.isNotEmpty(found?.nativeSessionId);
+            assert.deepEqual(
+              found.map(({ driver }) => driver),
+              ["codex"],
+            );
+            assert.isNotEmpty(found[0]?.nativeSessionId);
           }),
-          ...answers(),
           Story.when(Thread.settle(child)),
           Story.call(Provider.unloadThread, { threadId: child }),
           Story.succeed(Provider.unloadThread),
-          read((found) => assert.isNull(found)),
+          read((found) => assert.isEmpty(found)),
         );
-      }).pipe(atStopTime),
+      }).pipe(atStopTime, Effect.provide(NodeServices.layer)),
   );
 
   // t4 fork (AI-932)
