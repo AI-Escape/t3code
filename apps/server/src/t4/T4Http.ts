@@ -52,6 +52,7 @@ import {
 } from "../orchestration-v2/usageLimitRecovery.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import { activeReleases, HANDOFF_SUMMARY_CHARS, nextWakes } from "./activeState.ts";
 import { CLAUDE_INSTANCE_ID } from "./claudeAccounts.ts";
 import { CODEX_INSTANCE_ID, codexAccountFromSessionId, hasCodexAccounts } from "./codexAccounts.ts";
 import { isThreadProviderBlocked } from "./limitCapacity.ts";
@@ -1604,27 +1605,42 @@ export const layer = Layer.mergeAll(
       const issueLinks =
         activeScopeIds === undefined
           ? allIssueLinks
-          : allIssueLinks.filter((link) => activeScopeIds.has(link.threadId));
+          : allIssueLinks.flatMap(({ threadId, identifier }) =>
+              activeScopeIds.has(threadId) ? [{ threadId, identifier }] : [],
+            );
       // Wakes: scheduled tasks posted into a thread (V2 lists them only over WebSocket).
       const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks.ScheduledTaskService);
-      const tasks =
-        scheduledTasks._tag === "Some"
-          ? (yield* scheduledTasks.value.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] }))))
-              .tasks
-          : [];
+      const wakes = Option.isNone(scheduledTasks)
+        ? []
+        : activeScopeIds === undefined
+          ? (yield* scheduledTasks.value
+              .list()
+              .pipe(Effect.orElseSucceed(() => ({ tasks: [] })))).tasks
+              .filter((task) => task.threadId !== null && task.enabled && task.nextRunAt !== null)
+              .map((task) => ({
+                id: task.id,
+                threadId: task.threadId,
+                title: task.title,
+                prompt: task.prompt,
+                schedule: task.schedule,
+                nextRunAt: task.nextRunAt,
+              }))
+          : nextWakes(
+              yield* scheduledTasks.value.pendingWakes().pipe(Effect.orElseSucceed(() => [])),
+              activeScopeIds,
+            );
+      // With what shipped in the last three days.
+      const shippedSince = DateTime.formatIso(DateTime.makeUnsafe(nowMs - 3 * 86_400_000));
       return json({
         messageSubmissionId: true,
-        wakes: tasks
-          .filter((task) => task.threadId !== null && task.enabled && task.nextRunAt !== null)
-          .map((task) => ({
-            id: task.id,
-            threadId: task.threadId,
-            title: task.title,
-            prompt: task.prompt,
-            schedule: task.schedule,
-            nextRunAt: task.nextRunAt,
-          })),
-        handoffs: open,
+        wakes,
+        handoffs:
+          activeScopeIds === undefined
+            ? open
+            : open.map((entry) => ({
+                ...entry,
+                summary: entry.summary.slice(0, HANDOFF_SUMMARY_CHARS),
+              })),
         releaseManagers: Object.fromEntries(yield* store.releaseManagers()),
         // Roles threads were given (AI-58) and who launched whom, for the
         // dashboard's roles and By PM view.
@@ -1636,11 +1652,11 @@ export const layer = Layer.mergeAll(
         settleRequests: Object.fromEntries(yield* store.settleRequests()),
         // Threads the user kept open (AI-167): no agent settles or archives them.
         keepOpen: Object.fromEntries(yield* store.keepOpen()),
-        // Release managers' queues (AI-71): the dashboard's "on staging" list,
-        // with what shipped in the last three days.
-        releaseQueue: yield* store.releaseQueue({
-          shippedSince: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 3 * 86_400_000)),
-        }),
+        // Release managers' queues (AI-71): the dashboard's "on staging" list.
+        releaseQueue:
+          activeScopeIds === undefined
+            ? yield* store.releaseQueue({ shippedSince })
+            : activeReleases(yield* store.ownerReleases(shippedSince), activeScopeIds),
         threads: Object.fromEntries(facts.entries()),
         // Runs a thread waits on (watch_workflow_run): it is working, not idle.
         runWatches: yield* Effect.serviceOption(T4RunWatch.T4RunWatch).pipe(

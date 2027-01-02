@@ -399,6 +399,13 @@ export interface T4StoreShape {
     readonly ownerThreadId?: string | undefined;
     readonly shippedSince?: string | undefined;
   }) => Effect.Effect<ReadonlyArray<T4ReleaseRow>, StoreError>;
+  /**
+   * What the overview counts per owner: every row that has not shipped, and the newest of those
+   * shipped since `shippedSince`, in `releaseQueue`'s order. Rows without an owner are left out.
+   */
+  readonly ownerReleases: (
+    shippedSince: string,
+  ) => Effect.Effect<ReadonlyArray<T4ReleaseRow>, StoreError>;
   readonly releaseStates: (
     projectId: string,
     prs: ReadonlyArray<number>,
@@ -945,6 +952,23 @@ const make = Effect.gen(function* () {
       ORDER BY queued_at, project_id, pr
     `.pipe(Effect.map((rows) => rows.map(releaseOf)));
   };
+
+  const ownerReleases: T4StoreShape["ownerReleases"] = (shippedSince) =>
+    sql<ReleaseDbRow>`
+      SELECT * FROM t4_release_queue WHERE state != 'shipped' AND owner_thread_id IS NOT NULL
+      UNION ALL
+      SELECT queue.* FROM (
+        SELECT project_id, pr, row_number() OVER (
+          PARTITION BY owner_thread_id
+          ORDER BY julianday(updated_at) DESC, queued_at, project_id, pr
+        ) AS place
+        FROM t4_release_queue INDEXED BY t4_release_recent
+        WHERE state = 'shipped' AND shipped_at >= ${shippedSince} AND owner_thread_id IS NOT NULL
+      ) AS newest
+      JOIN t4_release_queue AS queue USING (project_id, pr)
+      WHERE newest.place = 1
+      ORDER BY queued_at, project_id, pr
+    `.pipe(Effect.map((rows) => rows.map(releaseOf)));
 
   const releaseStates: T4StoreShape["releaseStates"] = (projectId, prs) =>
     sql<Pick<ReleaseDbRow, "pr" | "state">>`
@@ -1606,6 +1630,7 @@ const make = Effect.gen(function* () {
     recentStalls,
     addStall,
     releaseQueue,
+    ownerReleases,
     releaseStates,
     releaseHistory,
     releaseOutcome,

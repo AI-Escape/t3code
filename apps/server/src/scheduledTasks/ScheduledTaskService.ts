@@ -290,6 +290,12 @@ interface ScheduledTaskRow {
   readonly webhook_secret: string | null;
 }
 
+/** t4 fork (AI-939): a task that still posts into a thread. */
+export type PendingWake = Pick<ScheduledTask, "prompt" | "schedule"> & {
+  readonly threadId: string;
+  readonly nextRunAt: string;
+};
+
 interface WebhookDeliveryRow {
   readonly delivery_id: string;
   readonly task_id: string;
@@ -312,6 +318,11 @@ export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
+    /**
+     * t4 fork (AI-939): the tasks in `list` that still post into a thread, in its order. `list`
+     * decodes every task, and most are wakes that already ran.
+     */
+    readonly pendingWakes: () => Effect.Effect<ReadonlyArray<PendingWake>, ScheduledTaskError>;
     readonly find: (id: ScheduledTaskId) => Effect.Effect<ScheduledTask | null, ScheduledTaskError>;
     /** Like `find`, but waits out a run in progress so `nextRunAt` reflects its completion. */
     readonly findSettled: (
@@ -2421,6 +2432,34 @@ export const layer = Layer.effect(
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
       );
 
+    const pendingWakes: ScheduledTaskService["Service"]["pendingWakes"] = Effect.fn(
+      "ScheduledTaskService.pendingWakes",
+    )(
+      function* () {
+        const rows = yield* sql<{
+          readonly thread_id: string;
+          readonly next_run_at: string;
+          readonly prompt: string;
+          readonly schedule_json: string;
+        }>`
+          SELECT thread_id, next_run_at, prompt, schedule_json FROM scheduled_tasks
+          WHERE enabled = 1 AND thread_id IS NOT NULL AND next_run_at IS NOT NULL
+          ORDER BY created_at DESC, task_id ASC
+        `.pipe(NodeSqliteClient.readOnly);
+        return yield* Effect.forEach(rows, (row) =>
+          decodeScheduleJson(row.schedule_json).pipe(
+            Effect.map((schedule) => ({
+              threadId: row.thread_id,
+              prompt: row.prompt,
+              schedule,
+              nextRunAt: row.next_run_at,
+            })),
+          ),
+        );
+      },
+      Effect.mapError((cause) => taskError("Could not list pending wakes.", { cause })),
+    );
+
     const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = () =>
       Stream.unwrap(
         Effect.gen(function* () {
@@ -3704,6 +3743,7 @@ export const layer = Layer.effect(
 
     return ScheduledTaskService.of({
       list,
+      pendingWakes,
       find: findTask,
       findSettled,
       subscribeList,

@@ -117,6 +117,7 @@ const insertRow = (
     scheduleJson?: string;
     prompt?: string;
     modelJson?: string;
+    threadId?: string | undefined;
   },
   now: string,
 ) =>
@@ -127,7 +128,7 @@ const insertRow = (
     enabled: row.enabled,
     schedule_json: row.scheduleJson ?? '{"type":"interval","everyMs":60000}',
     project_id: "project:test",
-    thread_id: null,
+    thread_id: row.threadId ?? null,
     workspace_strategy_json: '{"type":"root"}',
     model_selection_json: row.modelJson ?? '{"instanceId":"codex","model":"gpt-5"}',
     runtime_mode: "full-access",
@@ -142,6 +143,47 @@ const insertRow = (
     last_run_error: null,
     run_count: 0,
   })}`;
+
+it.effect("lists pending wakes as the full list has them", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-09-09T12:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(now));
+    const wake = { next: "2026-09-10T12:00:00.000Z", enabled: 1, status: "never", threadId: "a" };
+    for (const row of [
+      { ...wake, id: "2", prompt: "second" },
+      {
+        ...wake,
+        id: "1",
+        prompt: "first",
+        scheduleJson: '{"type":"cron","expression":"0 9 * * 1"}',
+      },
+      { ...wake, id: "ran", next: null, scheduleJson: `{"type":"once","runAt":"${now}"}` },
+      { ...wake, id: "off", enabled: 0 },
+      { ...wake, id: "unbound", threadId: undefined },
+    ]) {
+      yield* insertRow(sql, row, now);
+    }
+    yield* insertRow(sql, { ...wake, id: "3", prompt: "older" }, "2026-09-08T12:00:00.000Z");
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const pending = yield* service.pendingWakes();
+      assert.deepEqual(
+        pending.map((task) => task.prompt),
+        ["first", "second", "older"],
+      );
+      const { tasks } = yield* service.list();
+      assert.deepEqual(
+        pending,
+        tasks.flatMap(({ enabled, threadId, prompt, schedule, nextRunAt }) =>
+          enabled && threadId !== null && nextRunAt !== null
+            ? [{ threadId, prompt, schedule, nextRunAt }]
+            : [],
+        ),
+      );
+    }).pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
 
 it.effect("loads only due tasks and skips corrupt due rows without decoding settled tasks", () =>
   Effect.gen(function* () {
