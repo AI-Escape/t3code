@@ -396,7 +396,10 @@ export const baseBranchOf = (
   owner?.pullRequests?.find((link) => link.number === pr && link.snapshot !== null)?.snapshot
     ?.baseBranch;
 
-/** A base that is not the release branch: the release manager's checkout sits on that one. */
+/**
+ * A base that is not the release branch: the release manager's checkout sits on that one. Also true
+ * of a shared branch such as `staging` when the release manager has no branch recorded.
+ */
 export const isFeatureBranch = (base: string, releaseBranch: string | null): boolean =>
   base !== releaseBranch && base !== "main" && base !== "master";
 
