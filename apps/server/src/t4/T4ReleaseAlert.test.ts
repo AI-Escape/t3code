@@ -1293,7 +1293,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
       Effect.gen(function* () {
         const { h, sweep, card, question, answer } = yield* waiting();
         expect((yield* question).brief).toContain(
-          "No usual model has room now, but Fable 5.2 is due back at 5:19 AM PT, and its room is checked again then.",
+          "No usual model has room now. Fable 5.2 is back first. You can also type another model's name.",
         );
         const requestId = yield* answer(`${PICK} (Recommended)\n\nShip #7147 first.`);
         // Sent again by another window.
