@@ -381,6 +381,12 @@ describe("a place in the line", () => {
       expect(ask()).toEqual({ login: "a" });
       cancelStart("booked");
       expect(ask()).toMatchObject({ retryAt: RESET + 5_000 });
+      // A click on one that T3 is about to start, also once it runs.
+      setLine([], RESET);
+      takeStart(request("running"), RESET);
+      expectClick(request("running"), RESET + 3 * MINUTE, RESET);
+      const later = RESET + 3 * MINUTE;
+      expect(findStart(request("last"), later, { place: place(3, 9) })).toEqual({ login: "a" });
     }),
   );
 

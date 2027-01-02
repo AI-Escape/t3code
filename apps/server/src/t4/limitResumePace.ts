@@ -456,6 +456,8 @@ export const setWeeklyUse = (
 export const expectClick = (request: StartRequest, askedAt: number, nowMs: number): void => {
   for (const [threadId, click] of clicked)
     if (nowMs - click.askedAt > CLICK_GRACE_MS) clicked.delete(threadId);
+  // One that is about to start, or has no login to wait for, needs no place.
+  if (isBooked(request.threadId, request.instanceId, nowMs) || askedAt === Infinity) return;
   clicked.set(request.threadId, { request, askedAt });
 };
 
