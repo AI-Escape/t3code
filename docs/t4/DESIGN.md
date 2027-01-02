@@ -450,15 +450,20 @@ after the stop and started the same work again, so both were paid for.
   12pm") is the reset of one account, and a parent that read it planned around the wrong time.
 - **A dashboard resume is known by its message id** (`isDashboardResume`), because it has to bring the
   helper's answer to the parent, and a continuation field would also mark the run as T3's own retry.
-- **After the stop only the stop decides, not the work the helper left** (`openWork`). A command it
-  waits on, its own sub-helpers and their queued notices can't bring an answer before the same reset.
-  While they still counted as work, a parent heard of the stop when the notice was handled (USA-RS,
-  Jan 2: 9 and 11 minutes late, and only because T3 restarted). A thread that waits for the helper
-  asks the same question; one that waits for a launched thread still waits for its commands, since a
-  launched thread is nobody's helper. `task_cancel` and the closing of a finished helper's process
-  don't use the rule: the command still runs, and the first has to stop it and the second must not.
+- **A command the helper left running does not hold back the word of the stop** (`openWork`), and
+  neither do its queued notices: none of them can bring an answer before the same reset. While they
+  counted as work, a parent heard of the stop when the notice was handled (USA-RS, Jan 2: 9 and 11
+  minutes late, and only because T3 restarted). A thread that waits for the helper asks the same
+  question; one that waits for a launched thread still waits for its commands, since a launched thread
+  is nobody's helper. `task_cancel` and the closing of a finished helper's process don't use the rule:
+  the command still runs, and the first has to stop it and the second must not.
+- **The helper's own sub-helpers still count as its work.** Their result starts the helper at once, also
+  before the reset, in a run that continues the open task. A parent that was told of the stop before
+  that never got this run's answer. A result that is queued behind the stop does wait for the reset,
+  and so do later results of the same run, which join it.
 - **A notice that waits behind the stop continues the resumed run's task.** On a task of its own, the
-  parent got a second, empty result, or the answer under the name of the notice.
+  parent got a second, empty result, or the answer under the name of the notice. A Monitor update is
+  left out, as always: its "nothing new" took the place of the answer.
 
 ## A helper that cannot start because of a usage limit (AI-932)
 

@@ -12419,7 +12419,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         stopped !== null &&
         (yield* limitStop(stopped).pipe(mapDispatchError(command))) !== null
       ) {
-        waitingNotices = yield* queuedNotices(child.id, runs).pipe(mapDispatchError(command));
+        waitingNotices = (yield* queuedNotices(child.id, runs).pipe(mapDispatchError(command))).map(
+          (notice) => notice.run,
+        );
         followupIds = runs
           .flatMap((row) => row.delegatedTaskId ?? [])
           .filter((id) => {
@@ -18409,19 +18411,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queued.map((run) => run.userMessageId),
       )
       .pipe(
-        Effect.map((messages) =>
-          queued.filter((run) => {
+        Effect.map((messages) => {
+          // A Monitor update only reports progress, so it is nobody's work and never an answer.
+          const monitorRuns = monitorUpdateRunIds([...messages.values()], queued);
+          return queued.flatMap((run) => {
             const message = messages.get(run.userMessageId);
-            return (
-              message?.notification !== undefined || message?.delegatedCompletion !== undefined
-            );
-          }),
-        ),
+            return !monitorRuns.has(run.id) &&
+              (message?.notification !== undefined || message?.delegatedCompletion !== undefined)
+              ? [{ run, resultsOfRunId: message.delegatedCompletion?.parentRunId }]
+              : [];
+          });
+        }),
       );
   };
-  // t4 fork (AI-856): the work a limit-stopped helper left running, and the notices of its end, wait
-  // for the same reset, so only the stop decides when it has a result. For that question alone: a
-  // command can still run in the helper, so its process must stay.
+  // t4 fork (AI-856): a limit-stopped helper's background work and queued notices wait for the same
+  // reset, so they don't hold back the word of the stop. Its own delegated tasks do: a result starts
+  // the helper at once, unless it joins a queued one of the same run. This only decides when there is
+  // a result: a command can still run in the helper, so its process must stay.
   const openWork = Effect.fn("Orchestrator.openWork")(function* (
     childThreadId: ThreadId,
     { runs, subagents, providerThreads }: HelperWork,
@@ -18431,9 +18437,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return { runs, subagents, providerThreads };
     const notices = yield* queuedNotices(childThreadId, runs);
     return {
-      runs: runs.filter((run) => !notices.includes(run)),
-      subagents: [],
-      providerThreads: [],
+      runs: runs.filter((run) => !notices.some((notice) => notice.run === run)),
+      subagents: subagents.filter(
+        (task) =>
+          task.origin === "app_owned" &&
+          !notices.some((notice) => notice.resultsOfRunId === task.runId),
+      ),
+      providerThreads: providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
     };
   });
 

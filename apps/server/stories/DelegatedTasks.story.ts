@@ -812,6 +812,17 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       }),
     ),
   ];
+  const grandchild = Thread.ref("limit-grandchild");
+  const delegatesPart = [
+    Story.when(
+      Thread.delegate(child, "Check one part", { as: grandchild, completionWake: "always" }),
+    ),
+    ...Story.turnStarts(grandchild),
+  ];
+  const partEnds = [
+    Story.emit(Provider.assistantMessage(grandchild, "PART_OK")),
+    Story.emit(Provider.turnCompleted(grandchild)),
+  ];
   const DUE_IN_AN_HOUR =
     /\[failed\]:\nIt stopped at a usage limit\. T3 resumes it by itself at about 8:13 AM PT, and its answer then comes as a new message\./;
 
@@ -911,6 +922,130 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
           ...answers(),
           Story.advance("10 minutes"),
           told(...(resumed ? [] : [due]), ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect("keeps its answer when a Monitor update waited behind a long stop", () =>
+    Effect.gen(function* () {
+      const { story, sweep } = yield* limitServer();
+      yield* story(
+        ...delegates,
+        stops(60),
+        ...wakes(DUE_IN_AN_HOUR),
+        sweep,
+        Story.when(
+          Thread.queue(child, "TWO CHECKS LEFT", {
+            createdBy: "agent",
+            creationSource: "provider",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "TWO CHECKS LEFT",
+            },
+          }),
+        ),
+        Story.advance("60 minutes"),
+        sweep,
+        ...Story.turnStarts(child, /Continue where you left off\./),
+        Story.emit(Provider.assistantMessage(child, "REVIEWED")),
+        Story.emit(Provider.turnCompleted(child)),
+        ...Story.turnStarts(child, "TWO CHECKS LEFT"),
+        Story.emit(Provider.assistantMessage(child, "NOTHING NEW")),
+        Story.emit(Provider.turnCompleted(child)),
+        ...wakes(ANSWER),
+        Story.advance("10 minutes"),
+        told(DUE_IN_AN_HOUR, ANSWER),
+      );
+    }).pipe(atStopTime),
+  );
+
+  // The result of a helper's own delegated task starts the helper at once, also before the reset.
+  it.effect.each([{ stopsAgain: false }, { stopsAgain: true }])(
+    "waits for its own helper after a long stop, which starts it at once (stopped again: $stopsAgain)",
+    ({ stopsAgain }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer();
+        yield* story(
+          ...delegates,
+          ...delegatesPart,
+          stops(60),
+          Story.advance("6 minutes"),
+          told(),
+          ...partEnds,
+          ...Story.turnStarts(child, /PART_OK/),
+          ...(stopsAgain
+            ? [
+                stops(54),
+                ...wakes(DUE_IN_AN_HOUR),
+                sweep,
+                Story.advance("54 minutes"),
+                sweep,
+                ...Story.turnStarts(child, /Continue where you left off\./),
+              ]
+            : []),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...(stopsAgain ? [DUE_IN_AN_HOUR] : []), ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([
+    { results: "read" },
+    { results: "queued" },
+    { results: "partly queued" },
+  ] as const)(
+    "tells its parent at once when its own helpers ended before a long stop, and the answer once (results: $results)",
+    ({ results }) =>
+      Effect.gen(function* () {
+        const second = Thread.ref("limit-second-grandchild");
+        const secondEnds = [
+          Story.emit(Provider.assistantMessage(second, "SECOND_OK")),
+          Story.emit(Provider.turnCompleted(second)),
+        ];
+        const { story, sweep } = yield* limitServer();
+        yield* story(
+          ...delegates,
+          ...delegatesPart,
+          ...(results === "partly queued"
+            ? [
+                Story.when(
+                  Thread.delegate(child, "Check the other part", {
+                    as: second,
+                    completionWake: "always",
+                  }),
+                ),
+                ...Story.turnStarts(second),
+              ]
+            : []),
+          ...partEnds,
+          Story.call(Provider.steerTurn, { threadId: child, text: /PART_OK/ }),
+          results === "read"
+            ? Story.succeed(Provider.steerTurn)
+            : Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+          stops(60),
+          ...wakes(DUE_IN_AN_HOUR),
+          sweep,
+          Story.advance("6 minutes"),
+          ...(results === "partly queued" ? secondEnds : []),
+          Story.advance("54 minutes"),
+          told(DUE_IN_AN_HOUR),
+          sweep,
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          ...(results === "read"
+            ? []
+            : [
+                Story.emit(Provider.assistantMessage(child, "WAITING FOR THE PARTS")),
+                Story.emit(Provider.turnCompleted(child)),
+                ...Story.turnStarts(
+                  child,
+                  results === "queued" ? /PART_OK/ : /PART_OK[^]*SECOND_OK/,
+                ),
+              ]),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(DUE_IN_AN_HOUR, ANSWER),
         );
       }).pipe(atStopTime),
   );
