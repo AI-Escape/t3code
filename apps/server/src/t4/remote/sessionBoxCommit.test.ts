@@ -317,6 +317,7 @@ it.live("a pull request of a branch on a box never comes from the server's clone
       // The box has `main` in its own clone, which has the same path as the server's clone.
       const refused = yield* open("main").pipe(Effect.flip);
       assert.include(String(refused.message), "not a worktree of this repository");
+      assert.include(String(refused.message), "Check main out in a worktree, then try again.");
       assert.deepEqual(created, []);
       yield* open(box.branch);
       assert.deepEqual(created, [{ title: box.branch, body: "Body" }]);
