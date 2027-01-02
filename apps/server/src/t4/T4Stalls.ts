@@ -5,7 +5,12 @@
  * T3's own, which end long before that) is interrupted and restarted with a note; one that stalls
  * again within `repeatHours` is stopped and pushed to the user instead of looped.
  */
-import { CommandId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  CommandId,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
+  type RunId,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -26,6 +31,16 @@ import { limitedT3Tool } from "./t3ToolTime.ts";
 
 /** What a turn cut here shows as its stop; any other stop is somebody's decision. */
 export const STALL_RECOVERY_REASON = "t4 stall recovery";
+
+/** The reason of a Stop somebody decided on. A turn keeps one: a later Stop replaces it. */
+export const decidedStop = (items: ReadonlyArray<OrchestrationV2TurnItem>): string | undefined =>
+  items.flatMap((item) =>
+    item.type === "run_interrupt_request" &&
+    item.status !== "cancelled" &&
+    item.message !== STALL_RECOVERY_REASON
+      ? [item.message]
+      : [],
+  )[0];
 
 const TOOL_ITEM_TYPES = new Set([
   "command_execution",
@@ -149,7 +164,10 @@ export const stallNote = (
     ? ""
     : ` These T3 tools never answered: ${hungT3Tools.join(", ")}. Each may still have done its ` +
       "work, so check for its effect before you call it again. Other calls of that step may not " +
-      "have run at all.") +
+      "have run at all. T3 itself stopped the unanswered calls named here. Claude Code may mark " +
+      'them "User rejected" and say to stop and wait: for those calls alone, that was this restart ' +
+      "and not the user, so don't wait or ask for a go-ahead because of it. Anything the user did " +
+      "stop or decline still stands.") +
   ")";
 
 /** A phone push (Pushover; keys from the environment) linking the t4 dashboard. */
@@ -212,10 +230,28 @@ const readSilentTurn = Effect.fn("t4.readSilentTurn")(function* (
     ? undefined
     : {
         ...silent,
+        runId: thread.activeRunId,
+        decidedStop: decidedStop(items),
         asksForSecret: items.some(
           (item) => item.type === "secret_request" && item.status === "waiting",
         ),
       };
+});
+
+const stoppedMeanwhile = Effect.fn("t4.stoppedMeanwhile")(function* (
+  thread: OrchestrationV2ThreadShell,
+  runId: RunId,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  return yield* threads
+    .getProjectThreadRecords({ projectId: thread.projectId, threadId: thread.id }, ["turnItems"], {
+      turnItemTypes: ["run_interrupt_request"],
+      turnItemRunIds: [runId],
+    })
+    .pipe(
+      Effect.map(({ turnItems }) => decidedStop(turnItems) !== undefined),
+      Effect.orElseSucceed(() => false),
+    );
 });
 
 /**
@@ -295,20 +331,28 @@ export const sweep = Effect.gen(function* () {
     const uuid = yield* crypto.uuidV4().pipe(Effect.orDie);
     // AI-875: what the cut takes with it is read before it: a held card, and a secret card of this
     // turn. Every other card stays open.
-    const heldCard =
-      thread.activeRunId === null ? undefined : yield* held.peek(thread.id, thread.activeRunId);
+    const heldCard = yield* held.peek(thread.id, silent.runId);
     const interrupted = yield* threads
       .interruptThread({
         projectId: thread.projectId,
         commandId: CommandId.make(`t4:stall:${uuid}`),
         threadId: thread.id,
-        reason: STALL_RECOVERY_REASON,
+        runId: silent.runId,
+        reason: silent.decidedStop ?? STALL_RECOVERY_REASON,
       })
       .pipe(
-        Effect.as(true),
+        Effect.map((result) => result.type === "interrupt_requested"),
         Effect.orElseSucceed(() => false),
       );
     if (!interrupted) continue;
+    // AI-902: a Stop its provider did not act on is only repeated. A restart would undo it.
+    if (silent.decidedStop !== undefined) {
+      yield* Effect.logInfo("t4: repeated a stop its provider had not acted on", {
+        threadId: shortId(thread.id),
+        minutes,
+      });
+      continue;
+    }
     if (finishedUnrecorded) {
       yield* Effect.logInfo("t4: closed a finished turn its record had missed", {
         threadId: shortId(thread.id),
@@ -330,6 +374,7 @@ export const sweep = Effect.gen(function* () {
       continue;
     }
     yield* Effect.sleep(Duration.seconds(2));
+    if (yield* stoppedMeanwhile(thread, silent.runId)) continue;
     const fresh =
       (yield* threads.getThreadShell(thread.id).pipe(Effect.orElseSucceed(() => null))) ?? thread;
     yield* delivery

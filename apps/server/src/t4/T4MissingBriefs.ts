@@ -19,7 +19,7 @@ import { isNonBlockingMessageQuestion, readOpenCard } from "./openQuestionBrief.
 import * as T4PlanBriefGate from "./planBriefGate.ts";
 import { briefResumeMessagePrefix } from "./questionBrief.ts";
 import * as T4Delivery from "./T4Delivery.ts";
-import { STALL_RECOVERY_REASON } from "./T4Stalls.ts";
+import { decidedStop } from "./T4Stalls.ts";
 import {
   hasBlockingRuntimeRequest,
   isRetired,
@@ -83,12 +83,7 @@ const isLost = Effect.fn("t4.isLostPlanCard")(function* (
       request.kind === "user_input" &&
       (request.id === mark.requestId || DateTime.toEpochMillis(request.createdAt) > mark.askedAt),
   );
-  const stopped = turnItems.some(
-    (item) =>
-      item.type === "run_interrupt_request" &&
-      item.status !== "cancelled" &&
-      item.message !== STALL_RECOVERY_REASON,
-  );
+  const stopped = decidedStop(turnItems) !== undefined;
   // The session was told and ended that turn without the question, so it no longer wants it.
   const toldAlready = runs.some(
     (run) =>

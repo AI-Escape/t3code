@@ -6,7 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { RUN_STOPPED_BY_USER_REASON, RunId, ThreadId } from "@t3tools/contracts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as T4Config from "./T4Config.ts";
@@ -334,12 +334,72 @@ describe("T4Stalls.sweep scoping (AI-770)", () => {
   });
 });
 
-describe("T4Stalls.sweep's note about a question (AI-875)", () => {
-  const runId = RunId.make("run:stalled");
-  const stalled = McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-stalled"), {
-    activeRunId: runId,
-  });
+const runId = RunId.make("run:stalled");
+const stalled = McpToolAccessTestkit.liveThreadShell(ThreadId.make("t4-stalled"), {
+  activeRunId: runId,
+});
+const stopItem = (ordinal: number, message: string, minutesAgo: number, status = "completed") => ({
+  ...item(ordinal, "run_interrupt_request", status, minutesAgo),
+  message,
+});
 
+/** One sweep over a turn silent for 20 minutes: its cuts, and the notes its agent got. */
+const sweepStalledTurn = Effect.fn(function* (input: {
+  readonly items: ReadonlyArray<StallTurnItem>;
+  readonly onCut?: Effect.Effect<void>;
+  readonly cutResult?: "interrupt_requested" | "already_terminal";
+  /** Somebody else's Stop, pressed while the cut turn was still ending. */
+  readonly stopAfterCut?: string;
+}) {
+  yield* TestClock.setTime(NOW);
+  const notes: Array<string> = [];
+  const cuts: Array<{ readonly runId: unknown; readonly reason: unknown }> = [];
+  // As the orchestrator keeps it: one stop per run, the last one.
+  let stop = input.items.find((entry) => entry.type === "run_interrupt_request");
+  const others = input.items.filter((entry) => entry.type !== "run_interrupt_request");
+  const layer = sweepLayer(
+    {
+      getShellSnapshot: () => Effect.succeed({ threads: [stalled], archivedThreads: [] } as never),
+      getProjectThreadRecords: () =>
+        Effect.sync(
+          () =>
+            ({
+              runs: [{ id: runId, startedAt: utcAt(40) }],
+              turnItems: [...others, ...(stop === undefined ? [] : [stop])].map((entry) => ({
+                ...entry,
+                runId,
+              })),
+            }) as never,
+        ),
+      interruptThread: (request) =>
+        Effect.gen(function* () {
+          cuts.push({ runId: request.runId, reason: request.reason });
+          stop = stopItem(99, input.stopAfterCut ?? request.reason!, 0);
+          yield* input.onCut ?? Effect.void;
+          return { type: input.cutResult ?? "interrupt_requested" } as never;
+        }),
+      getThreadShell: () =>
+        Effect.succeed({ ...stalled, activeRunId: null, status: "interrupted" }),
+    },
+    {
+      deliver: (message) =>
+        Effect.sync(() => {
+          notes.push(message.text);
+          return {} as never;
+        }),
+    },
+  );
+  return yield* Effect.gen(function* () {
+    const sweep = yield* Effect.forkChild(T4Stalls.sweep);
+    yield* TestClock.adjust("2 seconds");
+    yield* Fiber.join(sweep);
+    const store = yield* T4Store.T4Store;
+    const stalls = yield* store.recentStalls(stalled.id, "1970-01-01T00:00:00.000Z");
+    return { notes, cuts, stalls: stalls.length };
+  }).pipe(Effect.provide(layer));
+});
+
+describe("T4Stalls.sweep's note about a question (AI-875)", () => {
   it.effect.each([
     ["a card still held until the turn ends is lost: ask it again", "held"],
     ["a secret card of the turn is cancelled: ask for it again", "secret"],
@@ -347,44 +407,103 @@ describe("T4Stalls.sweep's note about a question (AI-875)", () => {
     ["any other card is open, also when T3 has not saved it yet", "other"],
   ] as const)("%s", ([, card]) =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(NOW);
       const held = yield* T4PlanBriefGate.T4PlanBriefHold;
       if (card === "held") yield* held.hold({ threadId: stalled.id, runId } as never);
-      const notes: Array<string> = [];
-      const layer = sweepLayer(
-        {
-          getShellSnapshot: () =>
-            Effect.succeed({ threads: [stalled], archivedThreads: [] } as never),
-          getProjectThreadRecords: () =>
-            Effect.succeed({
-              runs: [{ id: runId, startedAt: utcAt(40) }],
-              turnItems: [
-                { ...item(1, "assistant_message", "completed", 20), runId },
-                ...(card === "secret"
-                  ? [{ ...item(2, "secret_request", "waiting", 20), runId }]
-                  : []),
-              ],
-            } as never),
-          // As when the real run ends: its held card goes with it.
-          interruptThread: () => held.discard(stalled.id, runId).pipe(Effect.as({} as never)),
-          getThreadShell: () =>
-            Effect.succeed({ ...stalled, activeRunId: null, status: "interrupted" }),
-        },
-        {
-          deliver: (input) =>
-            Effect.sync(() => {
-              notes.push(input.text);
-              return {} as never;
-            }),
-        },
-      );
-      const sweep = yield* Effect.forkChild(T4Stalls.sweep.pipe(Effect.provide(layer)));
-      yield* TestClock.adjust("2 seconds");
-      yield* Fiber.join(sweep);
+      const { notes } = yield* sweepStalledTurn({
+        items: [
+          item(1, "assistant_message", "completed", 20),
+          ...(card === "secret" ? [item(2, "secret_request", "waiting", 20)] : []),
+        ],
+        // As when the real run ends: its held card goes with it.
+        onCut: held.discard(stalled.id, runId),
+      });
       expect(notes).toHaveLength(1);
       expect(notes[0]!.includes("was lost with that turn")).toBe(card === "held");
       expect(notes[0]!.includes("it is still open: don't ask again")).toBe(card !== "held");
       expect(notes[0]!.includes("request for a secret was cancelled")).toBe(card === "secret");
+    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
+  );
+});
+
+describe("who stopped the turn (AI-902)", () => {
+  const everyLoss = [
+    { question: false, secret: false },
+    { question: true, secret: false },
+    { question: false, secret: true },
+    { question: true, secret: true },
+  ];
+  const hungCall = item(2, "dynamic_tool", "running", 20, {
+    toolName: "mcp__t3-code__pull_request_create",
+  });
+
+  it("says T3 stopped the hung T3 calls, for those alone, and keeps every other instruction", () => {
+    for (const lost of everyLoss) {
+      const ordinary = stallNote({ minutes: 20, hungT3Tools: [] }, lost);
+      const note = stallNote({ minutes: 20, hungT3Tools: ["pull_request_create"] }, lost);
+      expect(note.startsWith(ordinary.slice(0, -1))).toBe(true);
+      const added = note.slice(ordinary.length - 1);
+      expect(added).toContain("These T3 tools never answered: pull_request_create.");
+      expect(added).toContain("check for its effect before you call it again");
+      expect(added).toMatch(
+        /T3 itself stopped the unanswered calls named here\..*"User rejected".*for those calls alone.*not the user/,
+      );
+      expect(added).toContain("Anything the user did stop or decline still stands.");
+    }
+  });
+
+  it("says nothing about a rejection when no T3 tool hung", () => {
+    for (const lost of everyLoss) {
+      expect(stallNote({ minutes: 20, hungT3Tools: [] }, lost)).not.toMatch(
+        /reject|stopped the calls|not the user|go-ahead/i,
+      );
+    }
+  });
+
+  it.effect("cuts a hung T3 call under its own name and tells the agent", () =>
+    Effect.gen(function* () {
+      const { notes, cuts, stalls } = yield* sweepStalledTurn({
+        // A Stop taken back is no Stop.
+        items: [hungCall, stopItem(3, RUN_STOPPED_BY_USER_REASON, 20, "cancelled")],
+      });
+      expect(cuts).toEqual([{ runId, reason: T4Stalls.STALL_RECOVERY_REASON }]);
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toContain("T3 itself stopped the unanswered calls named here");
+      expect(stalls).toBe(1);
+    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
+  );
+
+  it.effect.each([
+    ["the user's", RUN_STOPPED_BY_USER_REASON],
+    ["another agent's", "Stopped by an agent: the plan changed"],
+  ] as const)("repeats %s Stop its provider did not act on, and does not restart", ([, reason]) =>
+    Effect.gen(function* () {
+      const { notes, cuts, stalls } = yield* sweepStalledTurn({
+        items: [hungCall, stopItem(3, reason, 20)],
+      });
+      expect(cuts).toEqual([{ runId, reason }]);
+      expect(notes).toEqual([]);
+      expect(stalls).toBe(0);
+    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
+  );
+
+  it.effect("does not restart a turn the user stopped while T3 was cutting it", () =>
+    Effect.gen(function* () {
+      const { notes } = yield* sweepStalledTurn({
+        items: [hungCall],
+        stopAfterCut: RUN_STOPPED_BY_USER_REASON,
+      });
+      expect(notes).toEqual([]);
+    }).pipe(Effect.provide(T4PlanBriefGate.layer)),
+  );
+
+  it.effect("does not restart a turn that ended before the cut", () =>
+    Effect.gen(function* () {
+      const { notes, stalls } = yield* sweepStalledTurn({
+        items: [hungCall],
+        cutResult: "already_terminal",
+      });
+      expect(notes).toEqual([]);
+      expect(stalls).toBe(0);
     }).pipe(Effect.provide(T4PlanBriefGate.layer)),
   );
 });
