@@ -10,11 +10,14 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ContextHandoff,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -25,7 +28,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
 import {
   makeProviderThread,
+  makeRun,
+  makeThread,
   providerThreadUpdatedEvent,
+  runEvent,
+  TEST_PROVIDER_DRIVER,
+  TEST_PROVIDER_INSTANCE_ID,
+  threadCreatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -618,6 +627,60 @@ it.effect.each(["sqlite"] as const)(
         assert.deepEqual(read.delivery?.omittedItemIds, delivery && ids, name);
         assert.deepEqual(read.delivery?.itemIds, delivery && [item.id], name);
       }
+
+      // A list of megabytes stays in the database until a start needs it.
+      yield* putRun({ ...run, id: earlierRunId, ordinal: 4, status: "completed" });
+      const leftOut = Array.from({ length: 10_000 }, (_, index) =>
+        TurnItemId.make(`item:left-out:${String(index).padStart(20, "0")}`),
+      );
+      const long: OrchestrationV2ContextHandoff = {
+        ...contextHandoffs.find((handoff) => handoff.id === "here")!,
+        history: {
+          messages: [],
+          coverage: "",
+          omittedItems: leftOut.length,
+          omittedItemIds: leftOut,
+        },
+      };
+      const putLong = (payload: OrchestrationV2ContextHandoff) =>
+        store.apply({
+          id: EventId.make(`event:handoff:long:${DateTime.formatIso(payload.updatedAt)}`),
+          type: "context-handoff.updated",
+          threadId,
+          runId: earlierRunId,
+          occurredAt: payload.updatedAt,
+          payload,
+        });
+      const readLong = store
+        .getTurnStartContext(threadId, runId)
+        .pipe(
+          Effect.map((context) => [
+            [...context.longHandoffIds],
+            context.contextHandoffs.find((handoff) => handoff.id === long.id),
+          ]),
+        );
+      yield* putLong(long);
+      assert.deepEqual(yield* readLong, [
+        [long.id],
+        {
+          ...long,
+          history: { messages: [], coverage: "", omittedItems: leftOut.length },
+          delivery: { nativeThreadId: "native:earlier", status: "inline", itemIds: [item.id] },
+        },
+      ]);
+      const asked = [item.id, leftOut.at(-1)!, ...omitted];
+      for (const _again of [1, 2]) {
+        assert.deepEqual(
+          [...(yield* store.getLeftOutItemIds(threadId, [long.id], asked))],
+          asked.slice(1),
+        );
+      }
+      assert.deepEqual(yield* store.getContextHandoffs(threadId, [long.id]), [long]);
+      // Taken back, it can be delivered again, so the start has all of it.
+      const { delivery: _delivery, ...undelivered } = long;
+      const takenBack = { ...undelivered, updatedAt: DateTime.add(now, { seconds: 1 }) };
+      yield* putLong(takenBack);
+      assert.deepEqual(yield* readLong, [[], takenBack]);
     }).pipe(Effect.provide(layerDatabase)),
 );
 
@@ -762,4 +825,148 @@ it.effect(
 
       assert.strictEqual(again.runs[0], first.runs[0]);
     }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect("a turn start leaves out a session's old completed runs, not what is still open", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const begun = yield* DateTime.now;
+    const at = (minutes: number) => DateTime.add(begun, { minutes });
+    const threadId = ThreadId.make("thread:long");
+    const runId = (ordinal: number) => RunId.make(`run:long:${ordinal}`);
+    const here = ProviderThreadId.make("provider-thread:long:here");
+    const switched = ProviderThreadId.make("provider-thread:long:switched");
+    yield* store.apply(threadCreatedEvent("event:long", makeThread(threadId, begun)));
+    for (const id of [here, switched]) {
+      const providerThread = makeProviderThread(threadId, id, begun, {
+        nativeThreadRef:
+          id === here
+            ? { driver: TEST_PROVIDER_DRIVER, nativeId: "native:here", strength: "strong" }
+            : null,
+      });
+      yield* store.apply(providerThreadUpdatedEvent(`event:${id}`, providerThread));
+    }
+    let turnOrdinal = 0;
+    const putRun = Effect.fn(function* (
+      ordinal: number,
+      overrides: Partial<OrchestrationV2Run> = {},
+      reportsUsage = true,
+    ) {
+      const attemptId = RunAttemptId.make(`attempt:long:${ordinal}`);
+      const rootNodeId = NodeId.make(`node:long:${ordinal}`);
+      const run = makeRun(threadId, runId(ordinal), at(ordinal * 10), {
+        ordinal,
+        providerThreadId: here,
+        rootNodeId,
+        activeAttemptId: attemptId,
+        completedAt: at(ordinal * 10 + 5),
+        ...overrides,
+      });
+      yield* store.apply(runEvent(`event:run:long:${ordinal}`, "run.created", run));
+      if (run.status === "starting") return;
+      yield* store.apply({
+        id: EventId.make(`event:attempt:long:${ordinal}`),
+        type: "run-attempt.created",
+        threadId,
+        runId: run.id,
+        occurredAt: run.requestedAt,
+        payload: {
+          id: attemptId,
+          nativeThreadId: "native:here",
+          runId: run.id,
+          attemptOrdinal: 1,
+          rootNodeId,
+          providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
+          providerThreadId: here,
+          providerTurnId: null,
+          reason: "initial",
+          status: run.status === "completed" ? "completed" : "failed",
+          startedAt: run.startedAt,
+          completedAt: run.completedAt,
+        },
+      });
+      if (run.status !== "completed") return;
+      yield* store.apply({
+        id: EventId.make(`event:turn:long:${ordinal}`),
+        type: "provider-turn.updated",
+        threadId,
+        runId: run.id,
+        occurredAt: run.requestedAt,
+        payload: {
+          id: ProviderTurnId.make(`turn:long:${ordinal}`),
+          providerThreadId: here,
+          nodeId: rootNodeId,
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: (turnOrdinal += 1),
+          status: "completed",
+          startedAt: run.startedAt,
+          completedAt: run.completedAt,
+          ...(reportsUsage
+            ? {
+                tokenUsage: {
+                  usedTokens: ordinal,
+                  updatedAt: DateTime.formatIso(run.completedAt!),
+                },
+              }
+            : {}),
+        },
+      });
+    });
+    yield* putRun(1);
+    yield* putRun(2, { status: "failed" });
+    yield* putRun(3);
+    // A restart continued run 4, and that continuation never ran.
+    yield* putRun(4);
+    yield* putRun(5, { status: "cancelled", restartContinuationOfRunId: runId(4) });
+    // A provider switch handed its history to run 6.
+    yield* putRun(6);
+    yield* store.apply({
+      id: EventId.make("event:handoff:long"),
+      type: "context-handoff.updated",
+      threadId,
+      runId: runId(6),
+      occurredAt: begun,
+      payload: {
+        id: ContextHandoffId.make("handoff:long"),
+        threadId,
+        targetRunId: runId(6),
+        fromProviderThreadIds: [],
+        toProviderThreadId: here,
+        coveredRunOrdinals: { from: 1, to: 5 },
+        strategy: "full_thread_summary",
+        status: "ready",
+        summaryMessageId: null,
+        summaryText: "Earlier work",
+        createdByProviderInstanceId: null,
+        createdAt: begun,
+        updatedAt: begun,
+      },
+    });
+    for (const ordinal of [8, 9, 10]) yield* putRun(ordinal);
+    // Held back, so it ran after later ones.
+    yield* putRun(7, { completedAt: at(107) }, false);
+    yield* putRun(11);
+    yield* putRun(12, { status: "starting", completedAt: null });
+
+    const read = Effect.fn(function* () {
+      const context = yield* store.getTurnStartContext(threadId, runId(12));
+      return {
+        runs: context.runs.map((run) => run.ordinal),
+        attempts: context.attempts.length,
+        turns: context.providerTurns.map((turn) => turn.ordinal),
+      };
+    });
+    assert.deepEqual(yield* read(), {
+      runs: [2, 4, 5, 6, 7, 10, 11, 12],
+      attempts: 7,
+      turns: [3, 4, 7, 8, 9],
+    });
+    yield* putRun(12, { status: "starting", completedAt: null, providerThreadId: switched });
+    assert.deepEqual(yield* read(), {
+      runs: [2, 4, 5, 6, 11, 12],
+      attempts: 5,
+      turns: [3, 4, 9],
+    });
+  }).pipe(Effect.provide(layerDatabase)),
 );
