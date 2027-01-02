@@ -360,7 +360,7 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
   if (!isSame(own, configured)) yield* savedRoles.keepModel(role, own);
 
   const isLimitStop = thread.status === "failed" && thread.lastErrorClass === "usage_limit";
-  const stoppedRunId = isLimitStop ? thread.latestRunId : null;
+  const stoppedRunId = thread.status === "failed" ? thread.latestRunId : null;
   const [stoppedRun] =
     stoppedRunId === null
       ? []
@@ -369,7 +369,8 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
           ["runs"],
           { runIds: [stoppedRunId] },
         )).runs;
-  const isStoppedHere = stoppedRun?.modelSelection.model === current.model;
+  const stoppedOn = stoppedRun?.modelSelection.model;
+  const isStoppedHere = isLimitStop && stoppedOn === current.model;
   const stop =
     isStoppedHere && saved?.stop?.model !== current.model
       ? { model: current.model, since: stoppedAtMs(thread) }
@@ -467,18 +468,17 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
     if (isLeftToUser(parseBlockedState(card), now)) return yield* save(current);
   }
 
-  const why =
-    resume?.why ??
-    describeUsedUp(
-      {
-        name: entryOf(models, current.model)?.name ?? modelName(current.model),
-        capacity: block ?? { state: "unknown" },
-      },
-      now,
-    );
+  const nameOf = (model: string) => entryOf(models, model)?.name ?? modelName(model);
+  const whyItLeaves =
+    block === null ? null : describeUsedUp({ name: nameOf(current.model), capacity: block }, now);
+  // Since it stopped, somebody can have picked another model, and either can have room by now.
+  const whyItStopped =
+    resume?.why ?? whyItLeaves ?? `${nameOf(stoppedOn ?? current.model)} hit its usage limit`;
   const isStopped = isLimitStop || (thread.status === "failed" && block?.state === "off");
   const pending =
-    isStopped && thread.latestRunId !== null ? { runId: thread.latestRunId, why } : resume;
+    isStopped && thread.latestRunId !== null
+      ? { runId: thread.latestRunId, why: whyItStopped }
+      : resume;
   const label = labelOf(models, target);
   if (!isThere) {
     // After a crash in between, the thread is on one of the two and its run is not told yet.
@@ -504,12 +504,15 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
       threadId: thread.id,
       from: labelOf(models, current),
       to: label,
-      why: isSame(target, own) ? "its own model has room" : why,
+      why: isSame(target, own)
+        ? "its own model has room"
+        : (whyItLeaves ?? "the first in its list that has room"),
       wasStopped: pending !== null,
     });
   }
   if (pending === null) return yield* save(target);
   const isReleaseManager = role.kind === RELEASE_MANAGER_KIND;
+  const reason = stoppedOn === target.model ? "it can run again" : pending.why;
   const isTold = yield* carryOn({
     store,
     threads,
@@ -517,7 +520,7 @@ const placeRole = Effect.fn("t4.T4RoleFallback.placeRole")(function* <E, R>(
     thread: { ...thread, modelSelection: target, providerInstanceId: target.instanceId },
     // Opens like T3's own resume, so that it counts as one and not as a new request.
     lead: [
-      `Continue where you left off. You were switched to ${label} because ${pending.why}.`,
+      `Continue where you left off. You were switched to ${label} because ${reason}.`,
       ...(isReleaseManager
         ? ["Check release_queue and t3_owed and carry on with the releases."]
         : []),
