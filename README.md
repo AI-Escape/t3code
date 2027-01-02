@@ -89,8 +89,9 @@ The server reports its version as `<upstream release>-t4.<commit>`.
 
 ### Developing
 
-Tests run in the Node 26 build container: `./.t4-test.sh <paths>` (it installs
-the pnpm that `packageManager` pins, since Node 26 has no corepack). Install the
+Tests run in a Node 26 container: `./.t4-test.sh <paths>`. Its image holds the
+tools they call (git 2.48+, PowerShell, `rsync`, `zstd`, the pinned pnpm) and is
+built when missing; add a tool in that script. Install the
 packages with `./.t4-test.sh --cmd "cd /src && pnpm install --frozen-lockfile"`;
 a worktree in `~/.t3/worktrees` shares the package store there instead of
 keeping its own copy. Check format, lint and types with
