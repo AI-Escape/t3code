@@ -225,6 +225,13 @@ export const layer = Layer.effectDiscard(
         ),
       );
       yield* scheduler.register(
+        "t4-session-box-silent",
+        yield* throttled(
+          30_000,
+          sessionBoxesOpt.value.checkTroubledBoxes().pipe(Effect.ignoreCause({ log: true })),
+        ),
+      );
+      yield* scheduler.register(
         "t4-session-box-spot-resume",
         yield* throttled(
           15_000,

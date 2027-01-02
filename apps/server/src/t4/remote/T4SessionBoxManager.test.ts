@@ -65,7 +65,7 @@ import {
 } from "./SessionBoxMockAgent.testkit.ts";
 
 interface RecordedAwsCall {
-  readonly op: "launch" | "start" | "stop" | "terminate" | "describe";
+  readonly op: "launch" | "start" | "stop" | "restart" | "terminate" | "describe";
   readonly boxId: string;
   readonly instanceId?: string;
   readonly pricingMode?: string;
@@ -247,6 +247,7 @@ function buildManagerLayer(
     readonly healthPollIntervalMs?: number;
     readonly healthTimeoutMs?: number;
     readonly runningHealthRecheckMs?: number;
+    readonly answerTimeoutMs?: number;
     readonly maxArtifactsBundleBytes?: number;
     readonly maxPrivateBundleBytes?: number;
     readonly maxArtifactsRestoreBytes?: number;
@@ -281,6 +282,9 @@ function buildManagerLayer(
     healthTimeoutMs: overrides.healthTimeoutMs ?? 5_000,
     ...(overrides.runningHealthRecheckMs !== undefined
       ? { runningHealthRecheckMs: overrides.runningHealthRecheckMs }
+      : {}),
+    ...(overrides.answerTimeoutMs !== undefined
+      ? { answerTimeoutMs: overrides.answerTimeoutMs }
       : {}),
     ...(overrides.maxArtifactsBundleBytes !== undefined
       ? { maxArtifactsBundleBytes: overrides.maxArtifactsBundleBytes }
@@ -8014,7 +8018,7 @@ if (op === "launch") {
           // 5. Reboot inside 15s cache window -> broadcastSecretsToRunningBoxes recovers via 412 without touching lastActiveAt.
           const lastActiveBeforeBroadcast = (yield* store.getByBoxId("box-412-rec"))!.lastActiveAt;
           yield* TestClock.adjust("3 seconds");
-          agent.state.rejectSecretsSyncWhenUnbootstrapped = true;
+          agent.state.rejectWhenUnbootstrapped = true;
           agent.simulateReboot();
           const delivered = yield* mgr.broadcastSecretsToRunningBoxes({
             antigravityToken: "fresh-ag-token",
@@ -16531,4 +16535,307 @@ if (id === "i-camel") {
         }),
       ),
   );
+
+  describe("a running box whose agent stops answering (AI-960)", () => {
+    /** Running boxes, each with its own agent. `start` gives a T3 over the same database file. */
+    const runBoxes = Effect.fn(function* (boxIds: ReadonlyArray<string>) {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* makeFixtureScoped;
+      const tokenFile = NodePath.join(f.tmp, "ai-proxy.token");
+      NodeFS.writeFileSync(tokenFile, "token", { mode: 0o600 });
+      for (const boxId of boxIds) {
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: f.baseConfig.client,
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, boxId),
+              initialBootstrapped: true,
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+      }
+      const agentOf = (boxId: string) => f.agentByBoxId.get(boxId)!;
+      const start = Effect.gen(function* () {
+        const context = yield* Layer.build(
+          buildManagerLayer(f, {
+            awsDriver: {
+              ...f.awsDriver,
+              restart: async ({ boxId, instanceId }) => {
+                f.awsCalls.push({ op: "restart", boxId, instanceId });
+                agentOf(boxId).simulateReboot();
+                agentOf(boxId).state.hangs = false;
+              },
+            },
+            env: { T4_AI_PROXY_TOKEN_FILE: tokenFile },
+            answerTimeoutMs: 150,
+            healthTimeoutMs: 150,
+            sql: Layer.fresh(T4Sql.layer).pipe(
+              Layer.provide(ServerConfig.layerTest("/work", NodePath.join(f.tmp, "t3"))),
+              Layer.provide(PlatformNodeServices.layer),
+              Layer.orDie,
+            ),
+          }),
+        );
+        return {
+          store: Context.get(context, T4SessionBoxStore.T4SessionBoxStore),
+          mgr: Context.get(context, T4SessionBoxManager.T4SessionBoxManager),
+        };
+      });
+      const t3 = yield* start;
+      const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+      for (const boxId of boxIds) {
+        yield* t3.store.upsertBox(
+          makeBoxRow({
+            boxId,
+            threadId: `t-${boxId}`,
+            worktreePath: `/t3/worktrees/${boxId}`,
+            instanceId: `i-${boxId}`,
+            privateIp: "172.31.10.20",
+            directEndpoint: agentOf(boxId).url,
+            state: "running",
+            lastActiveAt: now,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+      }
+      const machineCalls = () =>
+        f.awsCalls
+          .filter(({ op }) => op !== "describe")
+          .map(({ op, instanceId }) => `${op} ${instanceId}`);
+      return { ...t3, start, agentOf, machineCalls };
+    });
+
+    /** What T3 does every 30 seconds, with a turn on `box-well` in between. */
+    const looks = Effect.fn(function* (
+      mgr: T4SessionBoxManager.T4SessionBoxManager["Service"],
+      times: number,
+    ) {
+      for (let look = 0; look < times; look += 1) {
+        yield* TestClock.adjust("30 seconds");
+        yield* mgr.ensureBoxReady("box-well").pipe(Effect.ignore);
+        yield* mgr.checkTroubledBoxes();
+      }
+    });
+
+    it.effect("restarts the machine after 5 minutes, on its disk, and at most once an hour", () =>
+      Effect.gen(function* () {
+        const { mgr, store, start, agentOf, machineCalls } = yield* runBoxes([
+          "box-hangs",
+          "box-well",
+        ]);
+        const agent = agentOf("box-hangs");
+        agent.state.hangs = true;
+        expect(Exit.isFailure(yield* Effect.exit(mgr.ensureBoxReady("box-hangs")))).toBe(true);
+        yield* looks(mgr, 9);
+        expect(machineCalls()).toEqual([]);
+        yield* looks(mgr, 1);
+        expect(machineCalls()).toEqual(["restart i-box-hangs"]);
+
+        yield* looks(mgr, 1);
+        expect(agent.state.bootstraps).toHaveLength(1);
+        expect(agent.state.bootstraps[0]?.snapshotB64).toBeUndefined();
+        expect(yield* store.getByBoxId("box-hangs")).toMatchObject({
+          state: "running",
+          instanceId: "i-box-hangs",
+        });
+
+        // It hangs again within the hour, and a T3 that starts anew knows of the restart too.
+        agent.state.hangs = true;
+        yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
+        yield* looks(mgr, 11);
+        const next = yield* start;
+        yield* next.mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
+        yield* looks(next.mgr, 11);
+        expect(machineCalls()).toEqual(["restart i-box-hangs"]);
+        yield* TestClock.adjust("50 minutes");
+        yield* looks(next.mgr, 1);
+        expect(machineCalls()).toEqual(["restart i-box-hangs", "restart i-box-hangs"]);
+      }),
+    );
+
+    it.effect(
+      "restarts no machine when every box is silent, or when one answers in between or late",
+      () =>
+        Effect.gen(function* () {
+          const { mgr, store, agentOf, machineCalls } = yield* runBoxes(["box-hangs", "box-well"]);
+          const both = ["box-hangs", "box-well"];
+          for (const boxId of both) agentOf(boxId).state.hangs = true;
+          yield* Effect.forEach(both, (boxId) => mgr.ensureBoxReady(boxId).pipe(Effect.ignore));
+          yield* looks(mgr, 11);
+          expect(machineCalls()).toEqual([]);
+
+          for (const boxId of both) agentOf(boxId).state.hangs = false;
+          for (const answered of [
+            mgr.ensureBoxReady("box-hangs"),
+            mgr.pollCredentialChangesAndBroadcast(),
+          ]) {
+            yield* answered;
+            agentOf("box-hangs").state.hangs = true;
+            yield* TestClock.adjust("16 seconds");
+            yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
+            yield* looks(mgr, 8);
+            agentOf("box-hangs").state.hangs = false;
+          }
+          expect(machineCalls()).toEqual([]);
+
+          // Its machine is busy, so the agent needs longer than a look waits.
+          agentOf("box-hangs").state.answersAfterMs = 400;
+          yield* looks(mgr, 12);
+          expect(machineCalls()).toEqual([]);
+          agentOf("box-hangs").state.answersAfterMs = 0;
+
+          // The relay is down: nothing takes the connection, of this box or any other.
+          for (const boxId of both) {
+            yield* store.updateBox(boxId, {
+              directEndpoint: "http://127.0.0.1:1",
+              updatedAt: DateTime.formatIso(yield* DateTime.now),
+            });
+          }
+          yield* TestClock.adjust("2 minutes");
+          yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
+          yield* looks(mgr, 11);
+          expect(machineCalls()).toEqual([]);
+        }),
+    );
+
+    it.effect("sets an idle box up again after its restart, so that it can save and stop", () =>
+      Effect.gen(function* () {
+        const { mgr, store, agentOf, machineCalls } = yield* runBoxes(["box-hangs", "box-well"]);
+        const agent = agentOf("box-hangs");
+        agent.state.rejectWhenUnbootstrapped = true;
+        const idleStop = Effect.gen(function* () {
+          return yield* mgr.stopBox("box-hangs", { idleBeforeMs: yield* Clock.currentTimeMillis });
+        });
+        const findSilent = Effect.gen(function* () {
+          agent.state.hangs = true;
+          yield* TestClock.adjust("16 seconds");
+          yield* mgr.ensureBoxReady("box-hangs", { touchActivity: false }).pipe(Effect.ignore);
+        });
+
+        // Restarted by hand while T3 knew that it was silent.
+        yield* findSilent;
+        agent.simulateReboot();
+        agent.state.hangs = false;
+        yield* looks(mgr, 1);
+        expect(agent.state.bootstraps).toHaveLength(1);
+
+        yield* findSilent;
+        yield* looks(mgr, 10);
+        expect(machineCalls()).toEqual(["restart i-box-hangs"]);
+        // The box answers by now, and has no copy to give until the next look.
+        expect(yield* idleStop).toEqual({ ok: false, reason: "machine_restarted" });
+        yield* looks(mgr, 1);
+        expect(agent.state.bootstraps).toHaveLength(2);
+        expect(yield* idleStop).toEqual({ ok: true });
+        expect(agent.state.snapshotExports).toHaveLength(1);
+        expect((yield* store.getByBoxId("box-hangs"))?.snapshotPath).not.toBeNull();
+      }),
+    );
+
+    it.effect("restarts the only running box, found by the start of a turn or a secrets sync", () =>
+      Effect.gen(function* () {
+        type Manager = T4SessionBoxManager.T4SessionBoxManager["Service"];
+        const finders = [
+          {
+            find: (mgr: Manager) => mgr.ensureBoxReady("box-alone").pipe(Effect.ignore),
+            restartedAfter: 300_000,
+          },
+          // The first failed sync does not ask AWS yet.
+          {
+            find: (mgr: Manager) => mgr.pollCredentialChangesAndBroadcast(),
+            restartedAfter: 330_000,
+          },
+        ];
+        for (const { find, restartedAfter } of finders) {
+          const { mgr, agentOf, machineCalls } = yield* runBoxes(["box-alone"]);
+          const { state } = agentOf("box-alone");
+          state.rejectWhenUnbootstrapped = true;
+          state.hangs = true;
+          yield* find(mgr);
+          let afterMs = 0;
+          while (machineCalls().length === 0 && afterMs < 600_000) {
+            yield* TestClock.adjust("30 seconds");
+            afterMs += 30_000;
+            yield* find(mgr);
+          }
+          expect(afterMs).toBe(restartedAfter);
+          yield* TestClock.adjust("30 seconds");
+          yield* find(mgr);
+          expect(machineCalls()).toEqual(["restart i-box-alone"]);
+          expect(state.bootstraps).toHaveLength(1);
+        }
+      }),
+    );
+
+    it.effect(
+      "resumes its sessions after the restart, also when their three tries are used up",
+      () =>
+        Effect.gen(function* () {
+          const { mgr, store, agentOf, machineCalls } = yield* runBoxes(["box-hangs", "box-well"]);
+          yield* store.updateBox("box-hangs", {
+            attachedThreadsJson: JSON.stringify(["t-cut-off", "t-other-error"]),
+            updatedAt: DateTime.formatIso(yield* DateTime.now),
+          });
+          const failedRun = (id: string, lastError: string, failedAtMs: number) =>
+            [
+              id,
+              {
+                id: ThreadId.make(id),
+                projectId:
+                  "p-1" as T4SessionBoxManager.SessionBoxInfraFailureThreadShell["projectId"],
+                status: "failed",
+                activeRunId: null,
+                latestRunId: RunId.make(`run-${id}`),
+                latestRunRequestedAt: DateTime.makeUnsafe(BASE_TIME_MS - 60_000),
+                latestRunCompletedAt: DateTime.makeUnsafe(failedAtMs),
+                latestRunStopRequested: false,
+                deletedAt: null,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                snoozedUntil: null,
+                lastError,
+                lastErrorClass: null,
+                updatedAt: DateTime.makeUnsafe(failedAtMs),
+              } satisfies T4SessionBoxManager.SessionBoxInfraFailureThreadShell,
+            ] as const;
+          const shells = new Map<string, T4SessionBoxManager.SessionBoxInfraFailureThreadShell>([
+            failedRun("t-box-hangs", "Session box 'box-hangs' failed", BASE_TIME_MS - 20_000),
+            failedRun("t-other-error", "The model was not found", BASE_TIME_MS - 20_000),
+          ]);
+          const told = new Map<string, string>();
+          const sweep = mgr.sweepSessionBoxInfraFailures({
+            findFailedThreads: failedAmong(shells),
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+            deliver: ({ target, text }) => Effect.sync(() => void told.set(target.id, text)),
+          });
+
+          agentOf("box-hangs").state.hangs = true;
+          const reasons: Array<string | undefined> = [];
+          while (machineCalls().length === 0 && reasons.length < 20) {
+            const { skipped } = yield* sweep;
+            reasons.push(skipped.find(({ threadId }) => threadId === "t-box-hangs")?.reason);
+            yield* looks(mgr, 1);
+          }
+          expect(machineCalls()).toEqual(["restart i-box-hangs"]);
+          expect(reasons.at(-1)).toBe("rate_limited");
+
+          // The restart also ended the command of a turn that was still waiting for it.
+          const restartedAtMs = yield* Clock.currentTimeMillis;
+          const [id, shell] = failedRun("t-cut-off", "exited with code 1", restartedAtMs + 5_000);
+          shells.set(id, shell);
+          yield* looks(mgr, 1);
+          expect((yield* sweep).recovered.toSorted()).toEqual(["t-box-hangs", "t-cut-off"]);
+          expect([...told.keys()].toSorted()).toEqual(["t-box-hangs", "t-cut-off"]);
+          for (const text of told.values()) {
+            expect(text).toContain("The machine of your Session Box was restarted");
+          }
+        }),
+    );
+  });
 });
