@@ -292,7 +292,7 @@ const shells = new Map([
   ],
 ]);
 
-const projectRow = (id: ProjectId, name: string) => ({
+const projectRow = (id: ProjectId, name: string, origin?: object) => ({
   id,
   title: name,
   workspaceRoot: `/srv/Code/${name}`,
@@ -306,11 +306,18 @@ const projectRow = (id: ProjectId, name: string) => ({
     provider: "github",
     owner: "acme",
     name,
+    ...origin,
   },
 });
 const projectRows = [
   projectRow(McpToolAccessTestkit.liveThreadShell(OWNER).projectId, "app"),
-  projectRow(THEME_PROJECT, "theme"),
+  // A fork: its own pull requests are on `origin`, next to the `upstream` it follows.
+  projectRow(THEME_PROJECT, "theme-upstream", {
+    origin: {
+      canonicalKey: "github.com/acme/theme",
+      remoteUrl: "https://github.com/acme/theme.git",
+    },
+  }),
 ];
 
 const client = McpSchema.McpServerClient.of({
@@ -2673,7 +2680,7 @@ describe("handing off a PR of another project's repository (AI-924)", () => {
 
       // The owner finds it, and the way back from that release manager queues it again.
       const mine = yield* call(TWO_REPOS, "release_queue", {});
-      expect(mine.body.entries).toMatchObject([{ pr: 12, project: "theme" }]);
+      expect(mine.body.entries).toMatchObject([{ pr: 12, project: "theme-upstream" }]);
       yield* call(THEME_RM, "release_queue", {
         prs: [{ pr: 12, state: "failed", note: "conflicts with main" }],
       });

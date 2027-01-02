@@ -652,22 +652,26 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
     const named = T4Releases.handedOffPr(body, linkedPrsOf(me).filter(T4Releases.isOpenLink));
     if (named !== undefined) {
       const targetPr = named.pr;
-      const isLinked = "sameNumber" in named || named.link !== undefined;
-      const holding =
-        "link" in named && named.link !== undefined
-          ? yield* T4Releases.projectsHolding(project, named.link).pipe(
-              Effect.orElseSucceed(() => []),
-            )
-          : [];
-      const queueProjectId =
-        isLinked || target === undefined ? (holding[0] ?? project).id : target.projectId;
-      const states = yield* store
-        .releaseStates(queueProjectId, [targetPr])
-        .pipe(Effect.orElseSucceed(() => new Map<number, string>()));
-      const existingState = states.get(targetPr);
-      if (existingState === undefined || existingState === "failed") {
+      const links =
+        "sameNumber" in named ? named.sameNumber : named.link === undefined ? [] : [named.link];
+      const queues =
+        links.length === 0
+          ? [(target ?? me).projectId]
+          : yield* Effect.forEach(links, (link) =>
+              T4Releases.projectsHolding(project, link).pipe(
+                Effect.map((holding) => (holding[0] ?? project).id),
+                Effect.orElseSucceed(() => project.id),
+              ),
+            );
+      const states = yield* Effect.forEach(queues, (projectId) =>
+        store.releaseStates(projectId, [targetPr]).pipe(
+          Effect.map((found) => found.get(targetPr)),
+          Effect.orElseSucceed(() => undefined),
+        ),
+      );
+      if (states.every((state) => state === undefined || state === "failed")) {
         notes.push(
-          isLinked
+          links.length > 0
             ? `PR #${targetPr} was NOT queued or handed off for release (explicit \`to\` sends a direct message); to hand off PR #${targetPr} for release, call \`t3_handoff\` without \`to\`.`
             : `PR #${targetPr} was NOT queued (explicit \`to\` sends a direct message, and PR #${targetPr} is not linked to this thread); to release a PR, link it and call \`t3_handoff\` without \`to\`.`,
         );
@@ -696,17 +700,16 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
       : undefined;
   const targetLinks =
     meIsRm && ask && target !== undefined ? T4Releases.linksIn(project, linkedPrsOf(target)) : [];
-  const targetOwnedPrs =
+  const targetRows =
     meIsRm && ask && target !== undefined
-      ? new Set<number>([
-          ...(yield* store
-            .releaseQueue({ projectId: project.id, ownerThreadId: target.id })
-            .pipe(Effect.orElseSucceed(() => [])))
-            .filter((row) => row.state !== "shipped")
-            .map((row) => row.pr),
-          ...targetLinks.map((link) => link.number),
-        ])
-      : new Set<number>();
+      ? (yield* store
+          .releaseQueue({ projectId: project.id, ownerThreadId: target.id })
+          .pipe(Effect.orElseSucceed(() => []))).filter((row) => row.state !== "shipped")
+      : [];
+  const targetOwnedPrs = new Set<number>([
+    ...targetRows.map((row) => row.pr),
+    ...targetLinks.map((link) => link.number),
+  ]);
   const releasePr =
     meIsRm && ask ? T4Releases.releasePrForOwner(body, targetOwnedPrs, replyTo?.summary) : route.pr;
   const firstLine = (body.split("\n")[0] ?? "").slice(0, 160);
@@ -727,11 +730,12 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   // A thread of another project gets back here only by naming a PR of this one's repository.
   const releasesHere =
     target?.projectId === me.projectId ||
+    targetRows.length > 0 ||
     targetLinks.some((link) => T4Releases.holdsRepository(project, link));
   const footer =
     ask && !targetIsRm
       ? meIsRm && target !== undefined && !ledger.isReleaseManager(world, target) && releasesHere
-        ? `\n\n---\nWhen ready to hand off a PR for release, call \`t3_handoff\` without \`to\`${target.projectId === me.projectId ? "" : " and name the PR"} (pass \`done: true\` to settle this request). To reply or ask a question without releasing, call \`t3_handoff\` with \`to: "${shortId(me.id)}"\` (\`done: true\`; add \`fyi: true\` if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
+        ? `\n\n---\nWhen ready to hand off a PR for release, call \`t3_handoff\` without \`to\`${target.projectId === me.projectId ? "" : " and name the PR by its URL"} (pass \`done: true\` to settle this request). To reply or ask a question without releasing, call \`t3_handoff\` with \`to: "${shortId(me.id)}"\` (\`done: true\`; add \`fyi: true\` if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
         : `\n\n---\nAnswer with \`t3_handoff\` (to: "${shortId(me.id)}", done: true; add fyi: true if you ask nothing back). \`t3_owed\` lists what you still owe.${unwatchedNote}`
       : "";
 

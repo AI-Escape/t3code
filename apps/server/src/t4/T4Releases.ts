@@ -78,8 +78,10 @@ export interface PrRepository {
   readonly repository: string;
 }
 
-const PR_LINK = /(?:https?:\/\/)?([\w-]+(?:\.[\w-]+)+(?::\d+)?)\/([^\s?#]+?)\/pull\/(\d{1,6})\b/gi;
-const REPO_AND_NUMBER = /(?:^|[^\w./-])()((?:[\w.-]+\/)?[\w.-]+)#(\d{1,6})\b/g;
+// Bounded: a handoff can carry pasted text with very long words.
+const PR_LINK =
+  /(?<![\w.-])([\w-]{1,63}(?:\.[\w-]{1,63}){1,8}(?::\d{1,5})?)\/([^\s?#]{1,200}?)\/pull\/(\d{1,6})\b/gi;
+const REPO_AND_NUMBER = /(?<![\w./-])()((?:[\w.-]{1,100}\/)?[\w.-]{1,100})#(\d{1,6})\b/g;
 
 const isIn = (link: ThreadPullRequestLink, { host, repository }: PrRepository) => {
   const own = link.repository.toLowerCase();
