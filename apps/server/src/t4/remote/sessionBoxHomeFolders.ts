@@ -1100,10 +1100,11 @@ function runTool(
 }
 
 // Runs in the box's home. rsync renames each finished file in with its time kept, so a thread never
-// sees half a file, and a file it changed meanwhile stays.
+// sees half a file, and a file it changed meanwhile stays. With --checksum a file with the same content
+// is not replaced, so a job that has it open keeps writing to it (AI-895).
 const RESTORE_SCRIPT = `umask 077
 dir="private/$1"
-mkdir -p "$dir" && tar -xf "$dir.tar" -C "$dir" && rsync -a --update "$dir/" private/
+mkdir -p "$dir" && tar -xf "$dir.tar" -C "$dir" && rsync -a --update --checksum "$dir/" private/
 code=$?
 rm -rf "$dir" "$dir.tar"
 exit $code`;

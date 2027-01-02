@@ -372,6 +372,30 @@ describe("~/private and ~/artifacts copies between a Session Box and mserv (AI-8
     expect(NodeFS.readdirSync(boxDir)).toEqual(["USA-1"]);
   });
 
+  it("keeps a file with the same content in place, so a job can go on writing to it (AI-895)", async () => {
+    writeOnMserv(onMserv("USA-1/job.log"), "line 1\n", MTIME_MS);
+    const path = agent.writePrivateFile("USA-1/job.log", "line 1\n", {
+      mtimeMs: MTIME_MS - 60_000,
+    });
+    const { ino } = NodeFS.statSync(path);
+    const job = NodeFS.openSync(path, "a");
+    try {
+      const files = await collectSafeFiles(
+        PRIVATE_FOLDER,
+        NodePath.join(homeDir, "private"),
+        "USA-1",
+      );
+      expect(await restorePrivateFiles({ target, homeDir, files, disk: "checked" })).toMatchObject({
+        sent: 1,
+      });
+      expect(NodeFS.statSync(path)).toMatchObject({ ino, mtimeMs: MTIME_MS });
+      NodeFS.writeSync(job, "line 2\n");
+    } finally {
+      NodeFS.closeSync(job);
+    }
+    expect(NodeFS.readFileSync(path, "utf8")).toBe("line 1\nline 2\n");
+  });
+
   it("sends nothing to a place where the session has a link or a file now (AI-895)", async () => {
     const taken = ["dangling/a", "file/a", "folder", "link", "linked/sub/a"];
     const boxHome = NodePath.join(tmp, "box/home/max");
