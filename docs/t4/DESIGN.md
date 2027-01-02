@@ -144,8 +144,10 @@ newline; selecting the message copies it back as a `copy` fence.
 
 ## 3. Settings
 
-- `releaseManager.model` — selection release managers run on (t4: Codex
-  gpt-6.1-sol, high).
+- `releaseManager.model` — selection release managers run on that have no model
+  of their own (t4: Codex gpt-6.1-sol, high).
+- `roleFallbacks` — what standing roles fall back to until the user saves a list
+  in the dashboard (AI-930, below). That list is in `t4_meta`.
 - `worktreeNaming` — `branch` (upstream behaviour) or `issueId` (t4: flat
   `<worktreesDirectory>/<issue-id or slug>`). A thread whose worktree is
   gone (t4's reaper removes clean ones after 48 h settled) gets it back at
@@ -169,7 +171,7 @@ newline; selecting the message copies it back as a `copy` fence.
 | ------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Wake delivery            | `tick_wakes`                  | T3's `Scheduler`.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Settle cancel rule       | `tick_settles`                | On message dispatch.                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Release-manager model    | `deliver` (`RM_MODEL`)        | Every turn delivered to a release manager by these tools runs on `releaseManager.model` within its provider.                                                                                                                                                                                                                                                                                                                                                             |
+| Models of standing roles | (new, AI-930)                 | Every minute, and right after a role is saved: each role's thread goes on the first of its models that has room (below).                                                                                                                                                                                                                                                                                                                                                 |
 | Stall recovery           | `tick_stalled_turns`          | 15 min silence (no output, no tool call executing, not waiting on the user) → interrupt + restart note; a second stall within 6 h → stop + push. A T3 tool still running then has hung (AI-865): PR tools and the worktree handoff answer within 2 min, and one that may run longer is in `UNLIMITED_T3_TOOLS`. A Stop T3 accepted at any point wins over the restart (AI-902). Whoever waits for the cut turn, or stops it, follows it into the restarted one (AI-908). |
 | Orphaned questions       | `tick_orphan_questions`       | Ported only where V2's own restart handling of pending requests doesn't already cover it (verified first).                                                                                                                                                                                                                                                                                                                                                               |
 | Interrupted background   | `tick_interrupted_background` | Same: V2 already reports background work killed by a restart; ours fills gaps only.                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -514,6 +516,36 @@ of the 29 waiting messages named that model themselves, and moving the thread al
 - **A switch at a later time is the user's pick, never the card's.** It is saved with the card and takes
   the steps of an answer at that time, so a model that has no room then is a new question, not a wait
   nobody asked for. Whoever moves the release manager before that, or gets it going, ends it.
+
+## A standing role falls back to another model (AI-930)
+
+Max, January 2, 2027: "Roles should have the same kind of fallback config options as reviews, so if a role
+like release manager on codex runs out of usage it can fall back to Claude or something else. Build it
+out same way as review fallback system." Until then a release manager that ran out asked its card's
+question, and any other role stood still: its check-ins were held, or failed on Gemini.
+
+- **The role's saved model is its own, and the thread is put on the first of it and its fallbacks that
+  has room** (`T4RoleFallback.ts`). A list of the role's own replaces the All roles list, and an empty one
+  turns this off. That is unlike reviews, where empty means the shared list.
+- **A model on the thread that this job did not put there was picked by hand, and becomes the role's
+  own.** Max had moved a release manager to Neon while its saved model still was Sol; going by the saved
+  one would have undone that. So each move is noted before it is made. A wake that is right only now
+  (AI-889) also brings a model along, and that one is nobody's pick.
+- **Not being able to read a quota is no reason to move or to skip a model**, as for reviews. What was
+  known to be used up stays so until its reset, or for an hour when nobody knows that.
+- **A model that stopped the role counts as used up although it reads as free**, but only after five
+  minutes: T3 goes on with another account of the same model within a minute or two. Without the first
+  rule a wrong reading would move the role back and forth every minute.
+- **A stopped role moves like the answer to its card does** (`carryOn`, under the same lock), and that
+  message is its resume. T3's own resume at the reset finds a newer run and does nothing. An idle role
+  moves without a message, both ways.
+- **"Wait" and a switch for later are the user's decision, and stand.** An open question that nobody has
+  answered is not one: the role moves and the card closes.
+- **Nothing moves under work that still runs**: a turn, its question, a command in the background.
+- **It runs as a job of its own and again before the triggers of each sweep.** The triggers of one sweep
+  can take minutes, which must not hold up a stopped role, and what they start must not go to a model
+  that is used up. The two start in the same tick, and a save can come in between, so each reads the role
+  again under the lock: an older copy would undo a pick that the other one had just kept.
 
 ## A release manager reads what waits together (AI-901)
 

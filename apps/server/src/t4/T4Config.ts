@@ -13,6 +13,10 @@ import * as Schema from "effect/Schema";
 
 export const T4WorktreeNaming = Schema.Literals(["branch", "issueId"]);
 
+/** A model and its effort by their ids, the shape of t4's `review-models.json`. */
+export const RoleFallback = Schema.Struct({ model: Schema.String, effort: Schema.String });
+export type RoleFallback = typeof RoleFallback.Type;
+
 export const T4ServerConfigJson = Schema.Struct({
   /** Release managers: thread title prefix and the selection they always run on. */
   releaseManager: Schema.optional(
@@ -36,6 +40,8 @@ export const T4ServerConfigJson = Schema.Struct({
       idleMinTokens: Schema.optional(Schema.NullOr(Schema.Number)),
     }),
   ),
+  /** AI-930: what standing roles fall back to, in order, until the user saves a list of their own. */
+  roleFallbacks: Schema.optional(Schema.Array(RoleFallback)),
   /** `issueId`: worktrees at `<worktrees>/<issue id or slug>` (t4); `branch`: upstream. */
   worktreeNaming: Schema.optional(T4WorktreeNaming),
   /** Named model selections for launches (the dashboard's Linear spawn presets). */
@@ -64,6 +70,7 @@ export interface T4ServerConfigShape {
   readonly standingCompactAtTokens: number | null;
   readonly pmCompactAtTokens: number | null;
   readonly idleCompactionMinTokens: number | null;
+  readonly roleFallbacks: ReadonlyArray<RoleFallback>;
   readonly worktreeNaming: "branch" | "issueId";
   readonly launchPresets: Readonly<Record<string, ModelSelection>>;
   readonly stallRecovery: {
@@ -87,6 +94,7 @@ export const defaultT4ServerConfig: T4ServerConfigShape = {
   pmCompactAtTokens: DEFAULT_STANDING_COMPACT_AT_TOKENS,
   // Claude Code's own floor for idle compaction; below it a cold re-read costs little.
   idleCompactionMinTokens: 100_000,
+  roleFallbacks: [],
   worktreeNaming: "branch",
   launchPresets: {},
   stallRecovery: { enabled: false, silenceMinutes: 15, repeatHours: 6 },
@@ -118,6 +126,7 @@ export function resolveT4ServerConfig(json: T4ServerConfigJson): T4ServerConfigS
       json.compaction?.idleMinTokens === undefined
         ? d.idleCompactionMinTokens
         : json.compaction.idleMinTokens,
+    roleFallbacks: json.roleFallbacks ?? d.roleFallbacks,
     worktreeNaming: json.worktreeNaming ?? d.worktreeNaming,
     launchPresets: json.launchPresets ?? d.launchPresets,
     stallRecovery: {

@@ -535,12 +535,23 @@ export const pickWakeModel = (
 };
 
 /** Why `model` was not used, for the prompt and the card. */
-export const describeUsedUp = (model: WakeModel, now: number): string => {
+export const describeUsedUp = (
+  model: Pick<WakeModel, "name" | "capacity">,
+  now: number,
+): string => {
   if (model.capacity.state === "off") return model.capacity.why;
   const until =
     model.capacity.state === "used-up" ? formatPacificTime(model.capacity.until, now) : null;
   return `${model.name} is used up${until === null ? "" : ` until ${until}`}`;
 };
+
+const SWITCHED_BY_WAKE = ", so this thread now runs on ";
+
+/** Whether the wake in `message` brought its thread to another model. */
+export const isSwitchedByWake = (message: {
+  readonly text: string;
+  readonly scheduledTaskId?: ScheduledTaskId | undefined;
+}): boolean => message.scheduledTaskId !== undefined && message.text.includes(SWITCHED_BY_WAKE);
 
 /**
  * What a timed wake's prompt ends with. A turn that is busy can read it much later, and no new turn
@@ -567,7 +578,7 @@ export const timedWakeFooter = (input: {
     ...(reason === null
       ? []
       : [
-          `${reason.charAt(0).toUpperCase()}${reason.slice(1)}${switched === null ? "" : `, so this thread now runs on ${switched.to.name}`}. The step is not done yet: do it once.`,
+          `${reason.charAt(0).toUpperCase()}${reason.slice(1)}${switched === null ? "" : `${SWITCHED_BY_WAKE}${switched.to.name}`}. The step is not done yet: do it once.`,
         ]),
   ]
     .join(" ")
