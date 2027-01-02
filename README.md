@@ -89,11 +89,13 @@ The server reports its version as `<upstream release>-t4.<commit>`.
 
 ### Developing
 
-Tests run in the Node 26 build container: `./.t4-test.sh <paths>` (the helper
-is local and gitignored; it installs the pnpm `packageManager` pins, since Node
-26 has no corepack). Typecheck everything from the root:
-`./.t4-test.sh --cmd "cd /src && pnpm run typecheck"`. Format with
-`pnpm exec vp fmt <files>` before committing. Browser tests need Chromium,
+Tests run in the Node 26 build container: `./.t4-test.sh <paths>` (it installs
+the pnpm that `packageManager` pins, since Node 26 has no corepack). Install the
+packages with `./.t4-test.sh --cmd "cd /src && pnpm install --frozen-lockfile"`;
+a worktree in `~/.t3/worktrees` shares the package store there instead of
+keeping its own copy. Check format, lint and types with
+`./.t4-test.sh --cmd "cd /src && pnpm exec effect-tsgo vp check <paths>"`. Format
+with `pnpm exec vp fmt <files>` before committing. Browser tests need Chromium,
 which that container lacks.
 
 ---
