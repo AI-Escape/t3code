@@ -15839,7 +15839,11 @@ if (id === "i-camel") {
           expect((yield* Fiber.join(first)).staged).toEqual([report]);
           expect((yield* Fiber.join(second)).staged).toEqual([notes]);
           expect(listings).toHaveBeenCalledTimes(2);
-        }).pipe(Effect.provide(buildManagerLayer(f)));
+        }).pipe(
+          // Also after a failed assertion, or the manager waits for the disk and never closes.
+          Effect.ensuring(Effect.sync(() => diskIsFree.resolve())),
+          Effect.provide(buildManagerLayer(f)),
+        );
       }),
   );
 
