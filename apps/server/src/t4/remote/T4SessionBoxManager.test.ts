@@ -15846,7 +15846,8 @@ if (id === "i-camel") {
       Effect.gen(function* () {
         yield* TestClock.setTime(BASE_TIME_MS);
         const f = yield* makeFixtureScoped;
-        const aws = { whileAnswering: async () => {} };
+        const asked = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<void>();
         yield* Effect.gen(function* () {
           const store = yield* T4SessionBoxStore.T4SessionBoxStore;
           const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
@@ -15864,11 +15865,12 @@ if (id === "i-camel") {
             stoppedAt: DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS)),
           } as const;
           for (const row of [old, reopened, stopped]) yield* store.upsertBox(row);
-          aws.whileAnswering = async () => {
-            await Effect.runPromise(mgr.reopenBox("box-reopened"));
-          };
 
-          expect((yield* mgr.reap()).prunedSnapshots).toBe(1);
+          const pass = yield* mgr.reap().pipe(Effect.forkChild);
+          yield* Effect.promise(() => asked.promise);
+          yield* mgr.reopenBox("box-reopened");
+          answer.resolve();
+          expect((yield* Fiber.join(pass)).prunedSnapshots).toBe(1);
 
           expect(NodeFS.existsSync(old.snapshotPath!)).toBe(false);
           expect(NodeFS.existsSync(reopened.snapshotPath!)).toBe(true);
@@ -15884,7 +15886,8 @@ if (id === "i-camel") {
               awsDriver: {
                 ...f.awsDriver,
                 describeAll: async () => {
-                  await aws.whileAnswering();
+                  asked.resolve();
+                  await answer.promise;
                   return new Map();
                 },
               },

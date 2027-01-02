@@ -3169,12 +3169,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const stats = yield* stat.pipe(
       Effect.catchTags({
         TerminalCwdNotFoundError: (error) =>
-          Effect.gen(function* () {
-            const recover = yield* TerminalCwdRecovery;
-            yield* recover(error);
+          Effect.flatMap(TerminalCwdRecovery, (recover) => recover(error)).pipe(
             // The recovery can have opened the thread's Session Box again (AI-956).
-            return (yield* assertValidCwdOnSessionBox(cwd)) ? null : yield* stat;
-          }),
+            Effect.andThen(assertValidCwdOnSessionBox(cwd)),
+            Effect.flatMap((isOnBox) => (isOnBox ? Effect.succeed(null) : stat)),
+          ),
       }),
     );
     if (stats !== null && stats.type !== "Directory") {

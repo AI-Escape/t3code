@@ -1095,9 +1095,8 @@ const make = Effect.gen(function* () {
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer, a receipt replay without a target turn and a compaction need no workspace.
-    // A Session Box wakes at turn start and no sender waits for one; a finished thread's box is only
-    // put back on record here (AI-956). Asked before `restore`, which takes the folder's lock that a
-    // turn waiting for its box holds (AI-863).
+    // No sender waits for a Session Box, also not for one opened again here (AI-956). Asked before
+    // `restore`, which takes the folder's lock that a turn waiting for its box holds (AI-863).
     if (
       !missingSteeringTarget &&
       dispatchMode.type !== "steer_active" &&

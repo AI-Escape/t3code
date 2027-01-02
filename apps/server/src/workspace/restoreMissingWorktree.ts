@@ -30,7 +30,10 @@ import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 // t4 fork (AI-770): remote Session Box worktrees live on EC2, not on mserv local disk.
-import { SessionBoxNotStartedError, sessionBoxToWorkOn } from "../t4/remote/sessionBoxConnection.ts";
+import {
+  SessionBoxNotStartedError,
+  sessionBoxToWorkOn,
+} from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
 import type { T4SessionBoxRow } from "../t4/remote/T4SessionBoxStore.ts";
 

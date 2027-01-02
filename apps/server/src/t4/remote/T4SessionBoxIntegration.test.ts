@@ -6886,7 +6886,7 @@ describe("a finished session that is opened again (AI-956)", () => {
       (started) => Effect.promise(() => started.close()),
     );
     const launches: Array<string> = [];
-    const hooks = { onDelete: async () => {} };
+    const hooks = { onDelete: async () => {}, onLaunch: async () => {}, onWait: () => {} };
     const config = { projects: ["usa-rs"] };
     const cfg: SessionBoxConfig = {
       enabled: true,
@@ -6918,6 +6918,7 @@ describe("a finished session that is opened again (AI-956)", () => {
       awsDriver: {
         launch: async (input) => {
           launches.push(input.boxId);
+          await hooks.onLaunch();
           return {
             instanceId: `i-${launches.length}`,
             privateIp: "127.0.0.1",
@@ -6964,37 +6965,45 @@ describe("a finished session that is opened again (AI-956)", () => {
                       .ensureThread(thread)
                       .pipe(Effect.tap(() => Effect.sync(() => conversations.push("new")))),
                   resumeThread: (thread) =>
-                    session.resumeThread(thread).pipe(
-                      Effect.tap(({ nativeThreadRef }) =>
-                        Effect.sync(() => conversations.push(`${nativeThreadRef?.nativeId}`)),
+                    session
+                      .resumeThread(thread)
+                      .pipe(
+                        Effect.tap(({ nativeThreadRef }) =>
+                          Effect.sync(() => conversations.push(`${nativeThreadRef?.nativeId}`)),
+                        ),
                       ),
-                    ),
                 } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
               }),
             ),
         },
       ]),
-      { databaseLayer: layerDatabase, runEffectWorker: false },
+      { databaseLayer: layerDatabase },
     );
     const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+    const managerContext = yield* Layer.build(layerManager);
+    const boxes = Context.get(managerContext, T4SessionBoxManager.T4SessionBoxManager);
+    const store = Context.get(managerContext, T4SessionBoxStore.T4SessionBoxStore);
+    const onBoxes = Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, {
+      ...boxes,
+      ensureBoxReady: (...args) =>
+        Effect.suspend(() => {
+          hooks.onWait();
+          return boxes.ensureBoxReady(...args);
+        }),
+    });
     const context = yield* Layer.build(
       Layer.mergeAll(
-        layerManager,
         layerRuntime,
         ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
         Layer.fresh(ThreadManagementService.layerWithLegacyImporter).pipe(
           Layer.provide(Layer.mergeAll(layerRuntime, layerReceipts, layerSettings)),
         ),
       ).pipe(Layer.provideMerge(NodeCryptoLayer.layer)),
-    );
-    const boxes = Context.get(context, T4SessionBoxManager.T4SessionBoxManager);
-    const store = Context.get(context, T4SessionBoxStore.T4SessionBoxStore);
+    ).pipe(onBoxes);
     const orchestrator = Context.get(context, Orchestrator.OrchestratorV2);
     const projections = Context.get(context, ProjectionStore.ProjectionStoreV2);
     const sessions = Context.get(context, ProviderSessionManager.ProviderSessionManagerV2);
     const threads = Context.get(context, ThreadManagementService.ThreadManagementService);
-    const worker = Context.get(context, EffectWorker.OrchestrationEffectWorkerV2);
-    const onBoxes = Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes);
 
     const at = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
     yield* Context.get(context, ProjectStore.ProjectStoreV2).apply({
@@ -7091,10 +7100,12 @@ describe("a finished session that is opened again (AI-956)", () => {
           creationSource: "mcp",
         })
         .pipe(onBoxes);
-    const work = (manager = boxes) =>
-      worker.drain().pipe(
-        Effect.andThen(threads.waitForThread({ projectId, threadId })),
-        Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, manager),
+    const turnsEnd = threads
+      .waitForThread({ projectId, threadId, timeoutMs: 60_000 })
+      .pipe(
+        Effect.tap(({ run }) =>
+          Effect.sync(() => expect(run).toMatchObject({ status: "completed" })),
+        ),
       );
     const finish = Effect.gen(function* () {
       yield* TestClock.adjust("1 minute");
@@ -7105,7 +7116,7 @@ describe("a finished session that is opened again (AI-956)", () => {
 
     agent.state.bootstrapped = true;
     yield* startTurn("first");
-    yield* work();
+    yield* turnsEnd;
     yield* finish;
     agent.state.bootstraps.length = 0;
     expect((yield* store.getByBoxId(boxId))?.state).toBe("terminated");
@@ -7126,7 +7137,7 @@ describe("a finished session that is opened again (AI-956)", () => {
       send,
       startTurn,
       store,
-      work,
+      turnsEnd,
       worktreePath,
       box: store.getByBoxId(boxId).pipe(Effect.map((box) => box!)),
     };
@@ -7140,9 +7151,13 @@ describe("a finished session that is opened again (AI-956)", () => {
         session.agent.state.snapshotPayloadText = `the work after round ${round}`;
 
         yield* session.startTurn(`round ${round}`);
-        yield* session.work();
+        yield* session.turnsEnd;
 
-        expect(yield* session.box).toMatchObject({ threadId, state: "running", terminatedAt: null });
+        expect(yield* session.box).toMatchObject({
+          threadId,
+          state: "running",
+          terminatedAt: null,
+        });
         expect(session.launches).toEqual(Array.from({ length: round }, () => boxId));
         expect(session.agent.state.bootstraps).toHaveLength(round);
         expect(
@@ -7165,15 +7180,16 @@ describe("a finished session that is opened again (AI-956)", () => {
     }),
   );
 
-  it.effect("takes two messages at once before its machine runs, and starts one machine", () =>
+  it.effect("takes two messages at once while its machine starts, and starts one machine", () =>
     Effect.gen(function* () {
       const session = yield* makeFinishedSession;
+      const launched = Promise.withResolvers<void>();
+      session.hooks.onLaunch = () => launched.promise;
       yield* Effect.all([session.send("one"), session.send("two")], { concurrency: "unbounded" });
-      expect(session.launches).toEqual([]);
-      expect((yield* session.box).state).toBe("hibernated");
+      expect(yield* Ref.get(session.capturedTurns)).toHaveLength(1);
 
-      yield* session.work();
-      yield* session.work();
+      launched.resolve();
+      yield* session.turnsEnd;
       expect(session.launches).toEqual([boxId]);
       const texts = (yield* Ref.get(session.capturedTurns)).map(({ text }) => text).join("\n");
       expect(texts).toContain("one");
@@ -7185,25 +7201,20 @@ describe("a finished session that is opened again (AI-956)", () => {
     Effect.gen(function* () {
       const session = yield* makeFinishedSession;
       yield* session.startTurn("again");
-      yield* session.work();
+      yield* session.turnsEnd;
 
-      const deleting = yield* Deferred.make<void>();
-      const asked = yield* Deferred.make<void>();
-      session.hooks.onDelete = () =>
-        Effect.runPromise(
-          Deferred.succeed(deleting, undefined).pipe(Effect.andThen(Deferred.await(asked))),
-        );
-      const finishing = yield* session.finish.pipe(Effect.forkChild);
-      yield* Deferred.await(deleting);
+      const deleting = Promise.withResolvers<void>();
+      const waited = Promise.withResolvers<void>();
+      session.hooks.onDelete = () => {
+        deleting.resolve();
+        return waited.promise;
+      };
+      const finishing = yield* session.boxes.terminateBox(boxId).pipe(Effect.forkChild);
+      yield* Effect.promise(() => deleting.promise);
+      session.hooks.onWait = () => waited.resolve();
       yield* session.startTurn("during the end");
-      yield* session.work({
-        ...session.boxes,
-        ensureBoxReady: (...args) =>
-          Deferred.succeed(asked, undefined).pipe(
-            Effect.andThen(session.boxes.ensureBoxReady(...args)),
-          ),
-      });
-      yield* Fiber.join(finishing);
+      yield* session.turnsEnd;
+      expect(yield* Fiber.join(finishing)).toEqual({ ok: true });
 
       expect(session.launches).toEqual([boxId, boxId]);
       expect((yield* session.box).state).toBe("running");
@@ -7252,7 +7263,11 @@ describe("a finished session that is opened again (AI-956)", () => {
           break;
         }
         case "the box has no copy":
-          yield* session.store.updateBox(boxId, { snapshotPath: null, snapshotSha256: null });
+          yield* session.store.updateBox(boxId, {
+            snapshotPath: null,
+            snapshotSha256: null,
+            updatedAt: DateTime.formatIso(now),
+          });
           break;
         case "the copy's file is gone":
           NodeFS.rmSync(snapshotPath!);
@@ -7267,7 +7282,7 @@ describe("a finished session that is opened again (AI-956)", () => {
       NodeFS.mkdirSync(session.worktreePath, { recursive: true });
 
       yield* session.startTurn("again");
-      yield* session.work();
+      yield* session.turnsEnd;
 
       expect((yield* session.box).state).toBe("terminated");
       expect(session.launches).toEqual([]);

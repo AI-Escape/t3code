@@ -116,9 +116,7 @@ export const sessionBoxToWorkOn = Effect.fn("sessionBoxToWorkOn")(function* (
       after: ended.terminatedAt,
     });
     return isNewerHere ? null : yield* boxes.reopenBox(ended.boxId);
-  }).pipe(
-    Effect.mapError((cause) => new SessionBoxNotStartedError({ boxId: ended.boxId, cause })),
-  );
+  }).pipe(Effect.mapError((cause) => new SessionBoxNotStartedError({ boxId: ended.boxId, cause })));
 });
 
 /**

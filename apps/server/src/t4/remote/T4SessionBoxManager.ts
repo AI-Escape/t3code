@@ -3970,9 +3970,7 @@ export class T4SessionBoxManager extends Context.Service<
      * Makes an ended box hibernated again, so that the next start makes a machine from its saved copy
      * (AI-956). Null when that copy cannot be used. Starts nothing itself.
      */
-    readonly reopenBox: (
-      boxId: string,
-    ) => Effect.Effect<T4SessionBoxRow | null, T4SessionBoxError>;
+    readonly reopenBox: (boxId: string) => Effect.Effect<T4SessionBoxRow | null, T4SessionBoxError>;
     readonly reap: (options?: ReapOptions) => Effect.Effect<ReapResult>;
     readonly sweepSpotReclaimResumes: <
       TThread extends SpotReclaimResumeThreadShell = OrchestrationV2ThreadShell,
@@ -7594,7 +7592,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const hadMigrationFlag = metadata.needsOnDemandMigration === true;
     const hadPreserveArtifacts = metadata.preserveLocalArtifactsOnNextWake === true;
     if (!hadMigrationFlag && !hadPreserveArtifacts) return {};
-    let sessionMetadataJson = box.sessionMetadataJson;
+    let sessionMetadataJson = box.sessionMetadataJson ?? null;
     if (hadMigrationFlag) {
       sessionMetadataJson = mergeNeedsOnDemandMigration(sessionMetadataJson, box.threadId, false);
     }
@@ -8055,50 +8053,53 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
 
   const reopenBox: T4SessionBoxManager["Service"]["reopenBox"] = Effect.fn(
     "T4SessionBoxManager.reopenBox",
-  )(function* (boxId) {
-    const box = yield* getBoxById(boxId);
-    if (box === null || box.state !== "terminated") return box;
-    const safety = yield* verifySnapshotSafeForHibernation(box);
-    if (!safety.safe) {
-      yield* Effect.logWarning("t4 session box cannot be opened again", {
+  )(
+    function* (boxId) {
+      const box = yield* getBoxById(boxId);
+      if (box === null || box.state !== "terminated") return box;
+      const safety = yield* verifySnapshotSafeForHibernation(box);
+      if (!safety.safe) {
+        yield* Effect.logWarning("t4 session box cannot be opened again", {
+          boxId,
+          threadId: box.threadId,
+          reason: safety.reason,
+        });
+        return null;
+      }
+      const now = yield* nowIso;
+      // `lastActiveAt` stays: a later one would make the saved copy look too old for the next start.
+      const reopened = yield* withBoxMetaLock(
+        boxId,
+        Effect.gen(function* () {
+          const latest = (yield* getBoxById(boxId)) ?? box;
+          return yield* store.updateBox(boxId, {
+            state: "hibernated",
+            hibernatedAt: now,
+            terminatedAt: null,
+            ...metadataWithoutDisk(latest),
+            updatedAt: now,
+          });
+        }),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new T4SessionBoxError({
+              operation: "reopen",
+              boxId,
+              reason: "the box's record could not be saved",
+              cause,
+            }),
+        ),
+      );
+      yield* Effect.logInfo("t4 session box opened again from its saved copy", {
         boxId,
         threadId: box.threadId,
-        reason: safety.reason,
+        endedAt: box.terminatedAt,
       });
-      return null;
-    }
-    const now = yield* nowIso;
-    // `lastActiveAt` stays: a later one would make the saved copy look too old for the next start.
-    const reopened = yield* withBoxMetaLock(
-      boxId,
-      Effect.gen(function* () {
-        const latest = (yield* getBoxById(boxId)) ?? box;
-        return yield* store.updateBox(boxId, {
-          state: "hibernated",
-          hibernatedAt: now,
-          terminatedAt: null,
-          ...metadataWithoutDisk(latest),
-          updatedAt: now,
-        });
-      }),
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new T4SessionBoxError({
-            operation: "reopen",
-            boxId,
-            reason: "the box's record could not be saved",
-            cause,
-          }),
-      ),
-    );
-    yield* Effect.logInfo("t4 session box opened again from its saved copy", {
-      boxId,
-      threadId: box.threadId,
-      endedAt: box.terminatedAt,
-    });
-    return reopened;
-  }, (reopen, boxId) => withBoxLock(boxId, reopen));
+      return reopened;
+    },
+    (reopen, boxId) => withBoxLock(boxId, reopen),
+  );
 
   /** Hibernates a box only if it is still stopped once its lock is held: it may have woken since. */
   const hibernateStoppedBox = (
