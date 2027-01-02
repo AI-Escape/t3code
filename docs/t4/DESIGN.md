@@ -360,7 +360,7 @@ t4's doctrine and skills are updated to name the MCP tools.
 
 - The t4 image builds this fork (pnpm 11, Node 24) and runs the server bundle
   (`node apps/server/scripts/cli.ts build`, `node dist/bin.mjs`), pinned to a fork commit.
-  `build:bundle` alone leaves out the checkpoint worker for Session Boxes.
+  `build:bundle` alone leaves out the workers for Session Boxes.
 - Upstream releases merge into `t4`; fork code lives in new files where
   possible, with small marked hooks in upstream files.
 
@@ -445,6 +445,26 @@ server, so every capture failed with "not a git repository".
 - **Moving a session to a box** brings the checkpoints of the threads in that worktree in
   `git/checkpoints.bundle`. Other sessions' checkpoints in the shared clone stay. It is a separate
   file so that an agent that does not know it ignores it, and it never fails the move.
+
+## Antigravity's own helpers on a Session Box (AI-953)
+
+T3 tells from Antigravity's files whether a helper that it started itself (`invoke_subagent`) still works.
+AI-770 had a second, shorter version of those rules for boxes. It read a file Antigravity never writes, so
+a turn there ended while its helpers still worked.
+
+- **The same readers run on the box**, in a worker of their own (`session-box-antigravity-worker.ts`,
+  sent and started like the checkpoint worker). The files cannot be copied instead: one is a live SQLite
+  database, a missing one makes a finished helper look busy, and a session with 58 helpers has 20 MB.
+- **Nothing is started for a session without helper records.** One small file request says so.
+- **"Still works" is reused** for 5 seconds, because T3 polls each helper on its own. "Nothing works"
+  ends a turn and is always asked again.
+- **A slow answer is reused for twice the time it took.** Helpers ask one after the other, under the lock
+  that Stop needs for its 15 seconds. With a fixed time, an answer of 6 seconds was old before the next
+  helper's turn, so 8 helpers kept Stop waiting for over a minute. A question is given up after 7 seconds.
+- **"Still works" outlives failed runs for 30 seconds.** A box is slowest to answer while its helpers
+  work hard.
+- **A swarm worker that waits for a message shows as idle on a box.** T3 would otherwise ask about it
+  every 3 seconds for as long as it waits.
 
 ## A helper that a usage limit stops (AI-856)
 

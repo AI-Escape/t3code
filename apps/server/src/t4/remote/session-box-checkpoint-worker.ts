@@ -1,7 +1,7 @@
 /**
  * t4 fork (AI-823): T3's own checkpoint code, run whole on a Session Box. A capture or a restore
  * mixes file steps with git on the same paths, so it cannot be split between two machines.
- * Packed as one file (`scripts/checkpoint-worker-pack.ts`) for the Node 22 of the boxes.
+ * Packed as one file (`scripts/session-box-worker-pack.ts`) for the Node 22 of the boxes.
  */
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
