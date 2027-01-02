@@ -340,6 +340,8 @@ type LocalFile =
 interface LocateOptions {
   /** Makes missing parent folders. */
   readonly create: boolean;
+  /** Closes parent folders that others can read, as `create` does too. */
+  readonly tighten?: boolean;
   /** Answers already given for a folder; only while nothing is written. */
   readonly seen?: Map<string, LocalDir>;
 }
@@ -427,7 +429,7 @@ async function inspectDir(
   if (!st.isDirectory()) {
     return { kind: "invalid", failure: "write", reason: `non-directory blocking ${label}` };
   }
-  if (options.create && folder.ownerOnly && (st.mode & 0o077) !== 0) {
+  if ((options.create || options.tighten) && folder.ownerOnly && (st.mode & 0o077) !== 0) {
     try {
       await NodeFS.promises.chmod(path, 0o700);
     } catch (cause) {
@@ -496,14 +498,24 @@ async function destinationPath(folder: HomeFolder, homeDir: string, rel: string)
   return place.path;
 }
 
+/** What a box says about one of its files. */
+export interface BoxFileContent {
+  readonly size: number;
+  readonly sha256: string;
+  /** Null when the box only asks whether mserv needs them. */
+  readonly bytes: Buffer | null;
+}
+
 type WriteHomeFileOutcome =
   | {
       readonly ok: true;
+      /**
+       * `same`: mserv already has this content. `kept`: `keepNewer` left mserv's own file in place.
+       * `needed`: mserv lacks it and no bytes came.
+       */
+      readonly state: "written" | "same" | "kept" | "needed";
       readonly path: string;
       readonly size: number;
-      readonly written: boolean;
-      /** `keepNewer` left mserv's own file in place. */
-      readonly kept?: true;
     }
   | {
       readonly ok: false;
@@ -521,27 +533,50 @@ const inHomeFileTurn = <T>(
   signal?: AbortSignal,
 ): Promise<T> => inFileTurn(NodePath.resolve(homeDir, folder.name, rel), work, signal);
 
-/** Whether `filePath`, a file of `size` bytes, already holds this content. */
+const COMPARE_PIECE_BYTES = 1024 * 1024;
+// Used again and again, or a list of 500 files would make 50 MB of them. Every caller holds a copy
+// slot, so there are never more than those.
+const sparePieces: Array<Buffer> = [];
+
+/** Whether `filePath`, a file of `size` bytes, already holds this content. Reads it in pieces. */
 export async function hasSameContent(
   filePath: string,
   size: number,
-  bytes: Buffer,
-  sha256: string,
+  content: BoxFileContent,
 ): Promise<boolean> {
-  if (size !== bytes.byteLength) return false;
+  if (size !== content.size) return false;
+  const piece = sparePieces.pop() ?? Buffer.allocUnsafeSlow(COMPARE_PIECE_BYTES);
   try {
-    return sha256Hex(await NodeFS.promises.readFile(filePath)) === sha256;
+    const handle = await NodeFS.promises.open(filePath, "r");
+    try {
+      const hash = NodeCrypto.createHash("sha256");
+      // One byte of room past the end shows a file that grew, mostly without another read.
+      const length = Math.min(size + 1, COMPARE_PIECE_BYTES);
+      let read = 0;
+      for (;;) {
+        const { bytesRead } = await handle.read(piece, 0, length, read);
+        read += bytesRead;
+        if (read > size) return false;
+        hash.update(piece.subarray(0, bytesRead));
+        if (bytesRead < length) break;
+      }
+      return read === size && hash.digest("hex") === content.sha256;
+    } finally {
+      await handle.close();
+    }
   } catch {
     return false;
+  } finally {
+    sparePieces.push(piece);
   }
 }
 
+/** Without bytes it does all but the writing: no folder is made, and the answer is `needed`. */
 export const writeHomeFile = (
   folder: HomeFolder,
   homeDir: string,
   rel: string,
-  bytes: Buffer,
-  sha256: string,
+  content: BoxFileContent,
   opts?: {
     readonly mode?: number | null | undefined;
     readonly mtimeMs?: number | null | undefined;
@@ -555,32 +590,30 @@ export const writeHomeFile = (
     homeDir,
     rel,
     async () => {
-      const place = await locateFile(folder, homeDir, rel, { create: true });
+      const { bytes, size } = content;
+      const place = await locateFile(folder, homeDir, rel, {
+        create: bytes !== null,
+        tighten: true,
+      });
       const label = placeLabel(folder, rel);
       if (place.kind === "invalid") {
         return { ok: false, kind: place.failure, reason: place.reason, cause: place.cause };
       }
-      if (place.path === null)
-        return { ok: false, kind: "write", reason: `no folder for ${label}` };
-      const destPath = place.path;
       const finalMode = folder.fileMode(opts?.mode);
 
-      if (
-        place.kind === "file" &&
-        (await hasSameContent(destPath, place.stat.size, bytes, sha256))
-      ) {
+      if (place.kind === "file" && (await hasSameContent(place.path, place.stat.size, content))) {
         const currentMode = place.stat.mode & 0o777;
         if (
           folder.ownerOnly &&
           ((currentMode & ~finalMode) !== 0 || (finalMode === 0o700 && (currentMode & 0o100) === 0))
         ) {
           try {
-            await NodeFS.promises.chmod(destPath, finalMode);
+            await NodeFS.promises.chmod(place.path, finalMode);
           } catch (cause) {
             return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
           }
         }
-        return { ok: true, path: destPath, size: bytes.byteLength, written: false };
+        return { ok: true, state: "same", path: place.path, size };
       }
       if (
         opts?.keepNewer === true &&
@@ -588,12 +621,18 @@ export const writeHomeFile = (
         place.kind === "file" &&
         isNewerOnMserv(place.stat, opts.mtimeMs)
       ) {
-        return { ok: true, path: destPath, size: place.stat.size, written: false, kept: true };
+        return { ok: true, state: "kept", path: place.path, size: place.stat.size };
       }
+      if (bytes === null) {
+        const path = place.path ?? NodePath.join(homeDir, folder.name, rel);
+        return { ok: true, state: "needed", path, size };
+      }
+      if (place.path === null)
+        return { ok: false, kind: "write", reason: `no folder for ${label}` };
 
       try {
-        await replaceFile(destPath, bytes, finalMode, opts?.mtimeMs);
-        return { ok: true, path: destPath, size: bytes.byteLength, written: true };
+        await replaceFile(place.path, bytes, finalMode, opts?.mtimeMs);
+        return { ok: true, state: "written", path: place.path, size };
       } catch (cause) {
         return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
       }
@@ -1087,18 +1126,18 @@ async function pullFile(
       folder,
       homeDir,
       file.rel,
-      first.bytes,
-      sha256Hex(first.bytes),
+      { size: first.bytes.byteLength, sha256: sha256Hex(first.bytes), bytes: first.bytes },
       {
         mode: stat.mode,
         mtimeMs: first.mtimeMs > 0 ? first.mtimeMs : (stat.mtimeMs ?? file.mtimeMs),
       },
     );
     if (!written.ok) throw new Error(written.reason, { cause: written.cause });
-    if (written.written && local.kind === "file" && local.stat.size < written.size) {
+    const isWritten = written.state === "written";
+    if (isWritten && local.kind === "file" && local.stat.size < written.size) {
       noteName(notes.replaced, file.rel);
     }
-    return written.written;
+    return isWritten;
   }
   const size = stat.size ?? file.size;
   const mtimeMs = stat.mtimeMs ?? file.mtimeMs;
@@ -1471,7 +1510,7 @@ export async function restorePrivateFiles(input: {
   readonly homeDir: string;
   readonly files: ReadonlyArray<HomeFileEntry>;
   /** Told right before and after files appear on the box, also when only some of them did. */
-  readonly onPlacing?: (rels: ReadonlyArray<string>) => void;
+  readonly onPlacing?: (rels: ReadonlyArray<string>, when: "before" | "after") => void;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly sent: number; readonly noRoom: number; readonly taken: NotedNames }> {
   const session = makeCopySession({
@@ -1536,14 +1575,14 @@ export async function restorePrivateFiles(input: {
       { path: `${REMOTE_HOME}/private/${name}.tar`, localPath: archivePath, mode: 0o600 },
       input.signal !== undefined ? { signal: input.signal } : undefined,
     );
-    input.onPlacing?.(sending);
+    input.onPlacing?.(sending, "before");
     const unpacked = await runRemoteCommand(input.target, {
       command: "sh",
       args: ["-c", RESTORE_SCRIPT, "sh", name],
       cwd: REMOTE_HOME,
       cgroup: "work",
       timeoutMs: RESTORE_UNPACK_TIMEOUT_MS,
-    }).finally(() => input.onPlacing?.(sending));
+    }).finally(() => input.onPlacing?.(sending, "after"));
     if (unpacked.code !== 0) {
       throw new Error(`unpack exited ${unpacked.code}: ${unpacked.stderr.slice(0, 300)}`);
     }

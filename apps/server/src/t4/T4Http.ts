@@ -31,6 +31,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -128,6 +129,7 @@ import {
 import * as T4Usage from "./T4Usage.ts";
 // t4 fork (AI-770): Session Box control-plane manager.
 import * as T4SessionBoxManager from "./remote/T4SessionBoxManager.ts";
+import { parseFileSyncBody } from "./remote/sessionBoxFileSync.ts";
 import { previewPortCapacity } from "./remote/sessionBoxPreviewPorts.ts";
 
 type Shell = OrchestrationV2ThreadShell;
@@ -368,8 +370,8 @@ const decodeArtifactSyncBody = Schema.decodeUnknownOption(
     contentB64: Schema.String,
   }),
 );
-// 32 MiB raw file base64-encodes to ~42.67 MiB; allow 48 MiB JSON body headroom on private-sync.
-const PRIVATE_SYNC_MAX_BODY_BYTES = 48 * 1024 * 1024;
+// A 32 MiB file is ~42.67 MiB as base64 on private-sync, and file-sync takes several files at once.
+const BOX_FILES_MAX_BODY_BYTES = 48 * 1024 * 1024;
 const decodePrivateSyncBody = Schema.decodeUnknownOption(
   Schema.Struct({
     boxId: TrimmedNonEmptyString,
@@ -380,6 +382,45 @@ const decodePrivateSyncBody = Schema.decodeUnknownOption(
     mtimeMs: Schema.optional(Schema.NullOr(Schema.Number)),
   }),
 );
+/** Reads the body of a request that brings files, or says that it is too large or unreadable. */
+const readBoxFilesBody = Effect.fn("t4.T4Http.readBoxFilesBody")(function* <A>(
+  read: (
+    request: HttpServerRequest.HttpServerRequest,
+  ) => Effect.Effect<A, HttpServerError.HttpServerError>,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const contentLength = Number(request.headers["content-length"] ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > BOX_FILES_MAX_BODY_BYTES) {
+    return { ok: false, tooLarge: true } as const;
+  }
+  return yield* read(request).pipe(
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.bytes(BOX_FILES_MAX_BODY_BYTES)),
+    Effect.map((value) => ({ ok: true, value }) as const),
+    Effect.catch((err) => {
+      const tooLarge =
+        HttpServerError.isHttpServerError(err) &&
+        err.reason._tag === "RequestParseError" &&
+        err.reason.reason === "BodyTooLarge";
+      return Effect.succeed({ ok: false, tooLarge } as const);
+    }),
+  );
+});
+/** Puts each piece where it belongs as it arrives, so the body is never in memory twice. */
+const readWholeBody = Effect.fnUntraced(function* (request: HttpServerRequest.HttpServerRequest) {
+  const length = Number(request.headers["content-length"]);
+  if (!Number.isSafeInteger(length)) return Buffer.from(yield* request.arrayBuffer);
+  const body = Buffer.allocUnsafeSlow(length);
+  let at = 0;
+  yield* Stream.runForEachArray(request.stream, (pieces) =>
+    Effect.sync(() => {
+      for (const piece of pieces) {
+        body.set(piece, at);
+        at += piece.byteLength;
+      }
+    }),
+  );
+  return body.subarray(0, at);
+});
 const decodePreviewPortLeaseBody = Schema.decodeUnknownOption(
   Schema.Struct({
     boxId: TrimmedNonEmptyString,
@@ -904,7 +945,7 @@ export const layer = Layer.mergeAll(
           T4SessionBoxError: (err) =>
             Effect.succeed({
               error: err.message,
-              status: err.operation === "artifact-sync" ? (400 as const) : (500 as const),
+              status: T4SessionBoxManager.boxFileErrorStatus(err),
             }),
         }),
       );
@@ -917,25 +958,7 @@ export const layer = Layer.mergeAll(
     Effect.gen(function* () {
       const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
       if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const contentLength = Number(request.headers["content-length"] ?? "0");
-      if (Number.isFinite(contentLength) && contentLength > PRIVATE_SYNC_MAX_BODY_BYTES) {
-        return json({ error: "private-sync payload too large" }, 413);
-      }
-      const parsedJson = yield* request.json.pipe(
-        Effect.provideService(
-          HttpServerRequest.MaxBodySize,
-          ByteSize.bytes(PRIVATE_SYNC_MAX_BODY_BYTES),
-        ),
-        Effect.map((value) => ({ ok: true as const, value })),
-        Effect.catch((err) => {
-          const tooLarge =
-            HttpServerError.isHttpServerError(err) &&
-            err.reason._tag === "RequestParseError" &&
-            err.reason.reason === "BodyTooLarge";
-          return Effect.succeed({ ok: false as const, tooLarge });
-        }),
-      );
+      const parsedJson = yield* readBoxFilesBody((request) => request.json);
       if (!parsedJson.ok) {
         return parsedJson.tooLarge
           ? json({ error: "private-sync payload too large" }, 413)
@@ -958,17 +981,25 @@ export const layer = Layer.mergeAll(
             T4SessionBoxError: (err) =>
               Effect.succeed({
                 error: err.message,
-                status:
-                  err.operation === "private-sync"
-                    ? (400 as const)
-                    : err.operation === "private-sync-too-large"
-                      ? (413 as const)
-                      : (500 as const),
+                status: T4SessionBoxManager.boxFileErrorStatus(err),
               }),
           }),
         );
       if ("error" in result) return json({ error: result.error }, result.status);
       return json(result);
+    }),
+  ),
+
+  // t4 fork (AI-912): several files at once as plain bytes, or a list that asks which T3 needs.
+  route("POST", "/api/t4/internal/file-sync", AuthOrchestrationOperateScope, () =>
+    Effect.gen(function* () {
+      const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+      if (Option.isNone(boxesOpt)) return json({ error: "session box service unavailable" }, 501);
+      const body = yield* readBoxFilesBody(readWholeBody);
+      if (!body.ok && body.tooLarge) return json({ error: "file-sync payload too large" }, 413);
+      const sent = body.ok ? parseFileSyncBody(body.value) : null;
+      if (sent === null) return json({ error: "invalid file-sync payload" }, 400);
+      return json({ ok: true, results: yield* boxesOpt.value.syncFilesFromBox(sent) });
     }),
   ),
 

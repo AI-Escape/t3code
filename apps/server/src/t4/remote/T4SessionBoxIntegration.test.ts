@@ -130,11 +130,15 @@ import {
   probeAntigravityExecutedModel,
   probeAntigravityPendingReply,
 } from "./antigravityRemoteProbe.ts";
-import { ensureSessionBoxKeyPair, type SessionBoxConfig } from "./sessionBoxConfig.ts";
+import {
+  loadSessionBoxConfig,
+  ensureSessionBoxKeyPair,
+  type SessionBoxConfig,
+} from "./sessionBoxConfig.ts";
 import { connectionBoxId } from "./sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
-import { startMockSessionAgent } from "./SessionBoxMockAgent.testkit.ts";
+import { boxFile, startMockSessionAgent, withoutBytes } from "./SessionBoxMockAgent.testkit.ts";
 
 const BASE_TIME_MS = Date.parse("2026-12-29T12:00:00.000Z");
 
@@ -158,6 +162,22 @@ function restoreHookGuardEnv(prev: {
   if (prev.prevHandoff === undefined) delete process.env.T4_HANDOFF_GUARD;
   else process.env.T4_HANDOFF_GUARD = prev.prevHandoff;
 }
+
+/** The body of `/api/t4/internal/file-sync`, as a box makes it. */
+const fileSyncBody = (
+  files: ReadonlyArray<Omit<T4SessionBoxManager.BoxFile, "area"> & { readonly area: string }>,
+  version = 1,
+) =>
+  Buffer.concat([
+    Buffer.from(
+      `${JSON.stringify({
+        v: version,
+        boxId: "box-912",
+        files: files.map((file) => ({ ...file, bytes: file.bytes !== null })),
+      })}\n`,
+    ),
+    ...files.flatMap(({ bytes }) => (bytes === null ? [] : [bytes])),
+  ]);
 
 describe("t4 Session Box cross-seam integrations", () => {
   it("parses Codex per-box providerSessionId cleanly for account and box routing", () => {
@@ -5554,6 +5574,156 @@ exit 0
         yield* infraJob!;
         expect(recordQueries).toHaveLength(1);
         expect(delivered).toHaveLength(1);
+      }),
+  );
+
+  it.effect(
+    "takes several files of a box in one request and answers for each; a bad list writes nothing (AI-912)",
+    () =>
+      Effect.gen(function* () {
+        const clock = yield* Clock.Clock;
+        const tmp = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-files-"))),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const homeDir = NodePath.join(tmp, "home");
+        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+        const managerLayer = T4SessionBoxManager.layerWithOptions({
+          config: () => loadSessionBoxConfig({ HOME: homeDir }),
+          homeDir,
+        }).pipe(
+          Layer.provide(
+            T4SessionBoxStore.layerWithOptions({ activeIndexPath: NodePath.join(tmp, "active") }),
+          ),
+          Layer.provide(T4Sql.layerMemory),
+        );
+        const layerConfig = ServerConfig.layerTest(tmp, { prefix: "t4-sb-files-auth-" }).pipe(
+          Layer.provide(layerNode),
+        );
+        const layerAuth = EnvironmentAuth.layer.pipe(
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(
+            ServerSecretStore.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
+          ),
+          Layer.provide(ServerEnvironment.layerIdentity),
+          Layer.provide(layerConfig),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(layerNode),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+        const services = yield* Layer.build(
+          Layer.mergeAll(managerLayer, layerAuth, layerNode, Layer.succeed(Clock.Clock, clock)),
+        );
+        const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+        const box = yield* auth.issueSession({ scopes: [AuthOrchestrationOperateScope] });
+        const reader = yield* auth.issueSession({ scopes: [AuthOrchestrationReadScope] });
+        const post = (body: Buffer, token = box.token, length = body.byteLength) =>
+          Effect.promise(async () => {
+            const response = await handler(
+              new Request("http://t4.local/api/t4/internal/file-sync", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${token}`,
+                  "content-type": "application/octet-stream",
+                  "content-length": String(length),
+                },
+                body: new Uint8Array(body),
+              }),
+              Context.makeUnsafe(services.mapUnsafe),
+            );
+            return { status: response.status, body: (await response.json()) as unknown };
+          });
+        const onMserv = (area: string, rel: string) => NodePath.join(homeDir, area, "AI-912", rel);
+        const textOnMserv = (area: string, rel: string) =>
+          NodeFS.readFileSync(onMserv(area, rel), "utf8");
+
+        const good = boxFile("artifacts", "AI-912/new.txt", "new");
+        const big = { ...withoutBytes(good), area: "private" as const, size: 32 * 1024 * 1024 + 1 };
+        for (const [body, status] of [
+          [Buffer.from("no list"), 400],
+          [Buffer.from("{}\n"), 400],
+          [fileSyncBody([good], 2), 400],
+          [fileSyncBody([{ ...good, area: "secrets" }]), 400],
+          [fileSyncBody([good, { ...good, size: 4 }]), 400],
+          [fileSyncBody([good, { ...good, size: 2 }]), 400],
+          [Buffer.concat([fileSyncBody([good, withoutBytes(good)]), Buffer.from("x")]), 400],
+          [fileSyncBody(Array.from({ length: 33 }, () => good)), 400],
+          [fileSyncBody([good, ...Array.from({ length: 500 }, () => withoutBytes(good))]), 400],
+        ] as const) {
+          expect((yield* post(body)).status).toBe(status);
+        }
+        const tooLong = 48 * 1024 * 1024 + 1;
+        expect((yield* post(fileSyncBody([good]), box.token, tooLong)).status).toBe(413);
+        expect((yield* post(fileSyncBody([good]), reader.token)).status).toBe(403);
+        expect(NodeFS.existsSync(NodePath.join(homeDir, "artifacts"))).toBe(false);
+
+        NodeFS.mkdirSync(NodePath.join(homeDir, "private/AI-912"), { recursive: true });
+        NodeFS.mkdirSync(onMserv("private", "open"), { mode: 0o755 });
+        NodeFS.writeFileSync(onMserv("private", "open/same.md"), "same", { mode: 0o644 });
+        NodeFS.writeFileSync(onMserv("private", "same-size.md"), "mine", { mode: 0o600 });
+        NodeFS.writeFileSync(onMserv("private", "blocked"), "a file");
+        // Two pieces for the comparison, and a bit.
+        const long = "a line of a log\n".repeat((2 * 1024 * 1024) / 16 + 1);
+        const answers: ReadonlyArray<readonly [unknown, T4SessionBoxManager.BoxFile]> = [
+          [{ state: "ok" }, good],
+          [{ state: "ok" }, boxFile("private", "AI-912/new.txt", "private", { mode: 0o755 })],
+          [{ state: "ok" }, boxFile("artifacts", "AI-912/empty.txt", "")],
+          [{ state: "have" }, withoutBytes(boxFile("artifacts", "AI-912/empty.txt", ""))],
+          [
+            {
+              state: "refused",
+              status: 400,
+              error:
+                "Session box artifact-sync failed (box-912): rejected unsafe artifact path 'AI-912/.env'",
+            },
+            boxFile("artifacts", "AI-912/.env", "KEY=1"),
+          ],
+          [
+            { state: "refused", status: 400, error: expect.stringContaining("sha256 mismatch") },
+            { ...boxFile("private", "AI-912/cut.md", "half"), sha256: "0".repeat(64) },
+          ],
+          [{ state: "refused", status: 413, error: expect.stringContaining("byte limit") }, big],
+          [
+            { state: "refused", status: 500, error: expect.stringContaining("non-directory") },
+            boxFile("private", "AI-912/blocked/in.md", "x"),
+          ],
+          [{ state: "have" }, withoutBytes(boxFile("private", "AI-912/open/same.md", "same"))],
+          [{ state: "ok" }, boxFile("artifacts", "AI-912/long.log", long)],
+          [{ state: "have" }, withoutBytes(boxFile("artifacts", "AI-912/long.log", long))],
+          [{ state: "send" }, withoutBytes(boxFile("artifacts", "AI-912/long.log", `${long}!`))],
+          [
+            { state: "send" },
+            withoutBytes(boxFile("artifacts", "AI-912/long.log", `${long.slice(1)}!`)),
+          ],
+          [{ state: "send" }, withoutBytes(boxFile("private", "AI-912/same-size.md", "gone"))],
+          [{ state: "send" }, withoutBytes(boxFile("private", "AI-912/lacks/new.md", "x"))],
+          [{ state: "send" }, withoutBytes(boxFile("artifacts", "AI-912/lacks/new.md", "x"))],
+          [{ state: "ok" }, boxFile("private", "AI-912/twice.log", "first line")],
+          [{ state: "ok" }, boxFile("private", "AI-912/twice.log", "first line, second line")],
+        ];
+        expect(yield* post(fileSyncBody(answers.map(([, file]) => file)))).toEqual({
+          status: 200,
+          body: { ok: true, results: answers.map(([answer]) => answer) },
+        });
+
+        expect(textOnMserv("artifacts", "new.txt")).toBe("new");
+        expect(textOnMserv("private", "new.txt")).toBe("private");
+        expect(textOnMserv("private", "twice.log")).toBe("first line, second line");
+        expect(textOnMserv("private", "same-size.md")).toBe("mine");
+        expect(NodeFS.readdirSync(onMserv("artifacts", "")).toSorted()).toEqual([
+          "empty.txt",
+          "long.log",
+          "new.txt",
+        ]);
+        expect(NodeFS.existsSync(onMserv("private", "lacks"))).toBe(false);
+        for (const [name, mode] of [
+          ["new.txt", 0o700],
+          ["open", 0o700],
+          ["open/same.md", 0o600],
+        ] as const) {
+          expect(NodeFS.statSync(onMserv("private", name)).mode & 0o777).toBe(mode);
+        }
       }),
   );
 
