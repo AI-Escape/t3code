@@ -21,6 +21,12 @@ const isBareAnyOf = (value: Json): value is { anyOf: Array<Json> } =>
   Predicate.isObject(value) && Array.isArray(value.anyOf) && Object.keys(value).length === 1;
 
 // A `Schema.fromJsonString` fallback. Advertised beside object shapes, it invites stringified input.
+// t4 fork (AI-889): a date for `schedule_task` is `at` in every text; `runAt` says the same.
+const isRunAtForm = (schema: unknown) =>
+  Predicate.isObject(schema) &&
+  Predicate.isObject(schema.properties) &&
+  "runAt" in schema.properties;
+
 const isJsonStringSchema = (value: Json) =>
   Predicate.isObject(value) &&
   value.type === "string" &&
@@ -127,7 +133,12 @@ const compact = (
   if (Array.isArray(result.anyOf)) {
     const branches = result.anyOf
       .flatMap((branch) => (isBareAnyOf(branch) ? branch.anyOf : [branch]))
-      .filter((branch) => !(optional && isNullSchema(branch)) && !isJsonStringSchema(branch))
+      .filter(
+        (branch) =>
+          !(optional && isNullSchema(branch)) &&
+          !isJsonStringSchema(branch) &&
+          !isRunAtForm(branch),
+      )
       .filter(
         (branch, index, all) =>
           all.findIndex((other) => JSON.stringify(other) === JSON.stringify(branch)) === index,
@@ -229,15 +240,10 @@ const scheduleShape = (schema: ToolProperty | undefined): ToolProperty => {
   );
   if (branches.length !== schema.anyOf.length) return schema;
   const types = [...new Set(branches.map((branch) => tagOf(branch, "type")))];
-  // t4 fork: `at` is the same as `runAt`, and the description needs its room.
-  const { runAt: _runAt, ...fields }: JsonObject = Object.assign(
-    {},
-    ...branches.map((branch) => branch.properties),
-  );
   return {
     ...objectShape,
     properties: {
-      ...fields,
+      ...Object.assign({}, ...branches.map((branch) => branch.properties)),
       type: { type: "string", enum: types },
       dedupe: objectShape,
       filters: objectArrayShape,

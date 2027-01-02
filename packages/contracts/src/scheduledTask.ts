@@ -216,7 +216,7 @@ const ScheduledTaskLegacyOnceSchedule = Schema.Struct({
   onlyAtThisTime: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "true for a wake whose step is right only at its time, e.g. a reboot or send the user approved for 11:00. Never done late: if it can't run within 10 minutes, the user is asked. Not for checks.",
+        "For a step approved for this time (a reboot, a send): done within 10 minutes, or the user is asked. Not for checks.",
     }),
   ),
 }).pipe(
