@@ -5725,7 +5725,9 @@ exit 0
         expect(NodeFS.existsSync(NodePath.join(homeDir, "private"))).toBe(false);
 
         const artifact = NodePath.join(homeDir, "artifacts/AI-802/out.txt");
-        expect(yield* post("artifact-sync", sent("AI-802/out.txt"))).toEqual({
+        // In pieces, without its length first.
+        const inPieces = [Buffer.from(JSON.stringify(sent("AI-802/out.txt")))];
+        expect(yield* post("artifact-sync", inPieces)).toEqual({
           status: 200,
           body: { ok: true, path: artifact, size: 4 },
         });

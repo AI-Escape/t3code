@@ -845,7 +845,7 @@ export const openBoxFilesPort = Effect.fn("t4.T4Http.openBoxFilesPort")(function
   const run = Effect.runPromiseWith(yield* Effect.context<EnvironmentAuth.EnvironmentAuth>());
   return yield* boxes.openBoxFilesPort({
     ...at,
-    checkToken: (token) => {
+    checkToken: async (token) => {
       const headers = { authorization: `Bearer ${token}` };
       const request = HttpServerRequest.fromWeb(new Request("http://t4.local", { headers }));
       return run(refusalFor(request, AuthOrchestrationOperateScope));
